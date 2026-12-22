@@ -1635,10 +1635,20 @@ std::unique_ptr<Kernel> declare_unified_kernel(
     const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
     const DeviceCapabilityConfig &device_caps,
     const std::vector<std::vector<SNode *>> &storage) {
+  return declare_unified_kernel(program, name, root_digest,
+      UnifiedSignature{aot_artifact_sha256(signature), liong::json::parse_complete(signature), {}},
+      constant_int_args, device_caps, storage);
+}
+
+std::unique_ptr<Kernel> declare_unified_kernel(
+    Program &program, const std::string &name, const std::string &root_digest,
+    const UnifiedSignature &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const std::vector<std::vector<SNode *>> &storage) {
   // Include the immutable closure (callee digests are encoded in the root),
   // ABI and the facts substituted by this prepare. Public aliases are bound
   // separately by the caller.
-  std::string identity = root_digest + aot_artifact_sha256(signature);
+  std::string identity = root_digest + signature.digest;
   for (const auto &[path, replacement] : constant_int_args)
     identity += fmt::format("|arg[{}]={}", fmt::join(path, ","), replacement);
   for (const auto &tree : storage) {
@@ -1649,7 +1659,7 @@ std::unique_ptr<Kernel> declare_unified_kernel(
     }
   }
   using namespace liong::json;
-  auto description = parse(signature);
+  const auto &description = signature.description;
   auto mode = AutodiffMode::kNone;
   const bool tagged = description.obj.inner.count("autodiff") != 0;
   if (tagged) {
@@ -1661,7 +1671,20 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   }
   auto kernel = std::make_unique<Kernel>(program, std::make_unique<Block>(),
                                          "unified_" + aot_artifact_sha256(identity), mode);
-  deserialize(description["arguments"], kernel->parameter_list, true);
+  if (description.obj.inner.count("parameter_types")) {
+    const auto &slots = description["arguments"];
+    if (!slots.is_arr())
+      throw aot::ArtifactLoadError("Invalid unified parameter slots: " + name);
+    kernel->parameter_list.reserve(slots.size());
+    for (const auto &slot : slots.elems()) {
+      if (slot.ty != L_JSON_INT || slot.num_int < 0 ||
+          static_cast<size_t>(slot.num_int) >= signature.parameters.size())
+        throw aot::ArtifactLoadError("Invalid unified parameter slot: " + name);
+      kernel->parameter_list.push_back(*signature.parameters[slot.num_int]);
+    }
+  } else {
+    deserialize(description["arguments"], kernel->parameter_list, true);
+  }
   const auto arch = program.compile_config().arch;
   for (const auto &param : kernel->parameter_list) {
     TI_ERROR_IF((param.ptype == ParameterType::kAccelerationStructure ||
@@ -1717,6 +1740,20 @@ std::unique_ptr<Kernel> declare_unified_kernel(
 std::unique_ptr<Kernel> read_bound_unified_kernel(
     Program &program, const std::string &name, const std::string &bitcode,
     const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
+    const std::vector<int> &absent_inputs, bool *needs_bound_device,
+    const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings, ExactProductMode products) {
+  return read_bound_unified_kernel(program, name, bitcode,
+      UnifiedSignature{aot_artifact_sha256(signature), liong::json::parse_complete(signature), {}},
+      constant_int_args, device_caps, load_helper, storage, absent_inputs, needs_bound_device,
+      source_identity, bindings, products);
+}
+
+std::unique_ptr<Kernel> read_bound_unified_kernel(
+    Program &program, const std::string &name, const std::string &bitcode,
+    const UnifiedSignature &signature, const std::map<std::vector<int>, int> &constant_int_args,
     const DeviceCapabilityConfig &device_caps,
     const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
     const std::vector<int> &absent_inputs, bool *needs_bound_device,

@@ -97,6 +97,7 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     if (auto it = imports_.find(object.unit); it != imports_.end())
       object.imports = it->second;
     object.signature = entry_signatures_.at(name);
+    object.parameters = signature_parameters_.at(object.signature);
     object.effects = kernel_resource_effects(name);
     const auto &trees = kernel_snode_tree_ids(name);
     for (int id : trees)
@@ -194,11 +195,19 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     // An intact archive already owns the signature as records/<SHA>. An
     // optional damaged baseline can still salvage individually valid objects.
     if (!signatures_.count(object.signature)) {
-      std::string bytes;
-      const auto member = "records/" + object.signature;
-      if (!baseline_members_.count(member) && !read_baseline_member(member, object.signature, bytes))
+      std::map<std::string, std::string> pending;
+      auto retain = [&](const std::string &digest) {
+        if (signatures_.count(digest))
+          return true;
+        const auto member = "records/" + digest;
+        auto &bytes = pending[digest];
+        return baseline_members_.count(member) || read_baseline_member(member, digest, bytes);
+      };
+      if (!retain(object.signature) ||
+          !std::all_of(object.parameters.begin(), object.parameters.end(), retain))
         return false;
-      signatures_.emplace(object.signature, std::move(bytes));
+      signatures_.merge(pending);
+      signature_parameters_.emplace(object.signature, object.parameters);
     }
     for (const auto &[digest, bytes] : missing)
       write_unit(digest, bytes);
@@ -262,11 +271,14 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     const auto signatures = taichi::join_path(dir, "signatures");
     taichi::create_directories(signatures);
     std::ostringstream referenced_signatures;
+    if (!parameter_ids_.empty() || !signature_parameters_.empty())
+      taichi::create_directories(taichi::join_path(signatures, "parameters"));
     for (const auto &[hash, description] : signatures_) {
+      const auto path = signature_parameters_.count(hash) ? hash : "parameters/" + hash;
       if (description.empty())
-        referenced_signatures << hash << '\n';
+        referenced_signatures << path << '\n';
       else
-        write_file(taichi::join_path(signatures, hash + ".json"), description);
+        write_file(taichi::join_path(signatures, path + ".json"), description);
     }
     if (referenced_signatures.tellp() > 0)
       write_file((directory_ / "signatures.index").string(), referenced_signatures.str());
@@ -299,11 +311,21 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
   DeviceCapabilityConfig caps_;
   std::map<std::string, std::string> entries_, units_, helpers_;
   std::map<std::string, std::string> signatures_, entry_signatures_;
+  // Parameter equality covers the serialized fields, excluding source names.
+  // Hash only selects a bucket. The persistent identity uses the complete bytes.
+  struct ParameterHash {
+    size_t operator()(const CallableBase::Parameter &p) const {
+      return p.get_dtype().hash();
+    }
+  };
+  std::unordered_map<CallableBase::Parameter, std::string, ParameterHash> parameter_ids_;
+  std::map<std::string, std::vector<std::string>> signature_parameters_;
+
   struct BuildObject {
     std::string unit, signature, values, origins;
-    std::vector<std::string> imports, tree_layouts;
+    std::vector<std::string> imports, tree_layouts, parameters;
     GraphKernelMetadata effects;
-    TI_IO_DEF(unit, signature, values, origins, imports, effects, tree_layouts);
+    TI_IO_DEF(unit, signature, values, origins, imports, effects, tree_layouts, parameters);
   };
   std::map<std::string, std::vector<std::string>> imports_;
   std::string last_capture_;
@@ -450,13 +472,33 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
         config_, caps_, kernel->get_compile_tier_override(),
         CompilePurpose::aot, compile_options_);
     const auto &cc = request.config();
+    // A loose kernel can still be consumed from its signature string alone.
+    // Linked libraries retain only ordered slots into a local type dictionary.
+    std::vector<std::string> parameters;
+    std::vector<int> slots;
+    if (!directory_.empty()) {
+      for (const auto &parameter : kernel->parameter_list) {
+        auto [it, inserted] = parameter_ids_.try_emplace(parameter);
+        if (inserted) {
+          auto bytes = print(serialize(parameter));
+          it->second = aot_artifact_sha256(bytes);
+          signatures_.try_emplace(it->second, std::move(bytes));
+        }
+        auto position = std::find(parameters.begin(), parameters.end(), it->second);
+        slots.push_back(static_cast<int>(position - parameters.begin()));
+        if (position == parameters.end())
+          parameters.push_back(it->second);
+      }
+    }
     JsonObject description{
-        {"arguments", serialize(kernel->parameter_list)},
+        {"arguments", directory_.empty() ? serialize(kernel->parameter_list) : serialize(slots)},
         {"nested", serialize(nested)}, {"returns", serialize(kernel->rets)},
         {"fast_math", serialize(cc.fast_math)}, {"debug", serialize(cc.debug)},
         {"advanced_optimization", serialize(cc.advanced_optimization)},
         {"llvm_opt_level", serialize(cc.llvm_opt_level)},
         {"external_optimization_level", serialize(cc.external_optimization_level)}};
+    if (!directory_.empty())
+      description.inner.emplace("parameter_types", serialize(parameters));
     // Python's implicit fast tier is an edit/run budget. Standalone prepare
     // keeps its deployment default unless the producer requested a tier.
     const bool inherit_tier =
@@ -477,6 +519,7 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     }
     auto signature = print(JsonValue(std::move(description)));
     auto signature_hash = aot_artifact_sha256(signature);
+    signature_parameters_.try_emplace(signature_hash, std::move(parameters));
     signatures_.try_emplace(signature_hash, std::move(signature));
     entry_signatures_.emplace(name, std::move(signature_hash));
     // The frontend dependency recorder includes field references inside Expr

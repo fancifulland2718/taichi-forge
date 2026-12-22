@@ -435,6 +435,77 @@ def test_mixed_edit_restores_the_library_after_history_eviction(tmp_path, monkey
     assert inventory(previous) == original
 
 
+def test_unified_signature_dictionary_resolves_only_selected_types(tmp_path, monkeypatch):
+    from copy import deepcopy
+    import hashlib
+    import zipfile
+
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "slot_order.py"
+    path.write_text(
+        "import taichi_forge as ti\n"
+        "@ti.kernel\ndef diff(a: ti.i32, b: ti.i32) -> ti.i32:\n    return a - b\n"
+        "@ti.kernel\ndef scale(a: ti.i32, b: ti.f32) -> ti.f32:\n    return a * b\n"
+    )
+    out = tmp_path / "out"
+    try:
+        ti.aot.export_package(importlib.import_module(path.stem), out, arch=["x64"], source_root=src,
+                              artifact_format="unified-bc-library", build_cache=tmp_path / "cache")
+    finally:
+        sys.modules.pop(path.stem, None)
+    with Runtime("cpu") as rt, load_package(rt, out) as package:
+        assert package.host.diff(9, 4) == 5
+        assert package.host.scale(3, 2.5) == 7.5
+        assert package.host.diff(4, 9) == -5
+    with zipfile.ZipFile(out / "code.tcm") as archive:
+        content = {key: archive.read(key) for key in archive.namelist()}
+    index = json.loads(content["unified_llvm.json"])
+    members = index["members"]
+    abi = json.loads(content[members["unified_abi.json"]])
+    by_slots = {}
+    for row in abi:
+        signature = "signatures/" + row["value"] + ".json"
+        data = json.loads(content[members[signature]])
+        by_slots[tuple(data["arguments"])] = row["key"], signature, data
+    diff, _, same = by_slots[0, 0]
+    scale, _, mixed = by_slots[0, 1]
+    assert same["parameter_types"] == mixed["parameter_types"][:1]
+    assert len([k for k in members if k.startswith("signatures/parameters/")]) == 2
+    parameter = "signatures/parameters/" + mixed["parameter_types"][1] + ".json"
+    for damage in ("missing", "changed", "redirect", "slot"):
+        damaged = tmp_path / (damage + ".tcm")
+        files = dict(content)
+        table = deepcopy(index)
+        if damage == "missing":
+            del files[members[parameter]]
+        elif damage == "changed":
+            files[members[parameter]] = b"{}"
+        elif damage == "redirect":
+            table["members"][parameter] = members["signatures/parameters/" + same["parameter_types"][0] + ".json"]
+        else:
+            raw = json.dumps(dict(mixed, arguments=[0, -1])).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            table["members"]["signatures/" + digest + ".json"] = "records/" + digest
+            files["records/" + digest] = raw
+            rows = [dict(row, value=digest) if row["key"] == scale else row for row in abi]
+            raw = json.dumps(rows).encode()
+            key = "records/" + hashlib.sha256(raw).hexdigest()
+            files[key] = raw
+            table["members"]["unified_abi.json"] = key
+        files["unified_llvm.json"] = json.dumps(table).encode()
+        with zipfile.ZipFile(damaged, "w") as archive:
+            for member, raw in files.items():
+                archive.writestr(member, raw)
+        with Runtime("cpu") as rt, rt.load_module(damaged) as module:
+            module.kernel(diff)
+            with pytest.raises(RuntimeError, match="unified|Unified"):
+                module.kernel(scale)
+
+
 def test_mixed_edit_requires_complete_post_link_coverage(tmp_path):
     from taichi_forge_build._numerical_slice import NeedsCallerBuild
     from taichi_forge_build._value_functions import ValueEdits

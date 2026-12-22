@@ -380,8 +380,13 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             unit not in live for s in removed for unit in deps["imports"][s]):
         raise ValueError("Missing native import inventory for retained roots")
     required_records = {"signatures/" + row["value"] + ".json" for row in signatures}
-    previous_records = {"signatures/" + r["value"] + ".json" for r in json.loads(old.read("unified_abi.json"))
-                        if r["key"] in removed}
+    # A parameter can outlive its first signature. Walk the small ordered
+    # slot tables without expanding any parameter or entry contract.
+    previous_records = {name for name in index["members"] if name.startswith("signatures/")}
+    for name in sorted(required_records):
+        view = old if name in previous_records else part
+        required_records.update("signatures/parameters/" + digest + ".json"
+                                for digest in json.loads(view.read(name)).get("parameter_types", ()))
     prior = entry_imports(old)
     contract_imports = {}
     for symbol in removed:

@@ -35,7 +35,8 @@ def _signature_references(module_dir):
     index = module_dir.parent.parent / "bodies" / "signatures.index"
     if not index.is_file():
         return {}
-    return {"signatures/" + digest + ".json": digest for digest in index.read_text(encoding="ascii").splitlines()}
+    return {"signatures/" + path + ".json": path.rsplit("/", 1)[-1]
+            for path in index.read_text(encoding="ascii").splitlines()}
 
 
 def _link_inputs(directory, module, manifest):
@@ -707,12 +708,12 @@ def _save_retry(directory, workspace, cache, builder):
         # No sealed entry table yet. Store individual units and signatures in
         # the ordinary link format, including references from an earlier retry.
         _write_units(archive, bodies, baseline, {}, {})
-        for signature in sorted((scratch / "signatures").glob("*.json")):
+        for signature in sorted((scratch / "signatures").rglob("*.json")):
             _write_member(archive, "records/" + signature.stem, signature.read_bytes())
         index = bodies / "signatures.index"
         if index.exists():
-            for digest in index.read_text(encoding="ascii").split():
-                if not baseline.copy_to(archive, "records/" + digest):
+            for entry in index.read_text(encoding="ascii").split():
+                if not baseline.copy_to(archive, "records/" + entry.rsplit("/", 1)[-1]):
                     return
         _write_member(archive, "captures.json", _bytes(dict(
             captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets)))

@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "taichi/common/platform_macros.h"
+#include "taichi/common/json.h"
+#include "taichi/program/callable.h"
 
 namespace taichi::lang {
 class Kernel;
@@ -16,6 +18,14 @@ class Program;
 class SNode;
 struct DeviceCapabilityConfig;
 namespace LLVM {
+// Immutable signature data belongs to one archive. Each prepared kernel
+// receives private argument slots before applying its own target layout.
+struct UnifiedSignature {
+  std::string digest;
+  liong::json::JsonValue description;
+  std::vector<std::shared_ptr<const CallableBase::Parameter>> parameters;
+};
+
 using UnifiedUnitLoader = std::function<std::string(const std::string &)>;
 enum class ExactProductMode { off, terminal, include_ordered_sums };
 
@@ -79,6 +89,24 @@ TI_DLL_EXPORT std::unique_ptr<Kernel> read_bound_unified_kernel(
 TI_DLL_EXPORT std::unique_ptr<Kernel> read_bound_unified_kernel(
     Program &program, const std::string &name, const std::string &bitcode,
     const std::string &signature,
+    const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps, const UnifiedUnitLoader &load_helper,
+    const std::vector<std::vector<SNode *>> &storage,
+    const std::vector<int> &absent_inputs, bool *needs_bound_device,
+    const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings,
+    ExactProductMode products);
+
+TI_DLL_EXPORT std::unique_ptr<Kernel> declare_unified_kernel(
+    Program &program, const std::string &name, const std::string &root_digest,
+    const UnifiedSignature &signature,
+    const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const std::vector<std::vector<SNode *>> &storage);
+
+TI_DLL_EXPORT std::unique_ptr<Kernel> read_bound_unified_kernel(
+    Program &program, const std::string &name, const std::string &bitcode,
+    const UnifiedSignature &signature,
     const std::map<std::vector<int>, int> &constant_int_args,
     const DeviceCapabilityConfig &device_caps, const UnifiedUnitLoader &load_helper,
     const std::vector<std::vector<SNode *>> &storage,
