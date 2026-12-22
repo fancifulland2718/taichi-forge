@@ -10581,7 +10581,7 @@ def cap(x):
         check(package.host.Model(5))
 
 
-@pytest.mark.parametrize("control", ["write", "record"])
+@pytest.mark.parametrize("control", ["write", "record", "typed"])
 def test_recorded_formula_preserves_writes_and_rechecks_routing(tmp_path, monkeypatch, capfd, control):
     src = tmp_path / "src"
     src.mkdir()
@@ -10594,6 +10594,8 @@ def test_recorded_formula_preserves_writes_and_rechecks_routing(tmp_path, monkey
 def cap(x):
     return ti.min(x, 1.0)
 """).replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM")
+    if control == "typed":
+        source = source.replace("self.values[i] += TERM", "self.values[i] += self.unused[i] + TERM")
     cache = tmp_path / "cache"
 
     def build(label, enabled, fresh=False, changed=False):
@@ -10619,8 +10621,9 @@ def cap(x):
             else:
                 assert stats.get("rebuilt_kernel") == name + ".Model.step", log
                 assert stats["reused_declaration_modules"] == [name]
-                assert stats["unified_root_emissions"] == int(enabled)
-                assert stats["unified_root_reuses"] == int(not enabled)
+                assert stats["unified_root_emissions"] + stats["unified_root_reuses"] == 1
+                if enabled or control != "typed":
+                    assert stats["unified_root_emissions"] == int(enabled)
                 record = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"][name]
                 assert "cap" in record["observed_formulas"] and "cap" not in record["formulas"]
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
@@ -10628,11 +10631,11 @@ def cap(x):
             backup, = model.checkpoint.copies
             assert backup.source is (model.unused if changed else model.values)
             backup.save()
-            if changed and control == "record":
+            if changed and control != "write":
                 model.unrelated()
             else:
                 model.step()
-            assert backup.source[0] == (3.0 if not enabled or changed and control == "record" else 1.0)
+            assert backup.source[0] == (3.0 if not enabled or changed and control != "write" else 1.0)
             backup.restore()
             assert backup.source[0] == 0
         return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}

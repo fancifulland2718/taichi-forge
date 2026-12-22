@@ -228,8 +228,12 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
             if name in hosts and not any(factory_calls.get(name + "." + k) for k in schemas):
                 host, version, only, requirements = hosts[name]
                 peers = _peer_methods(name, schemas, definitions, function_inputs)
-                if peers is not None and not host.uses_algorithms and not record.get("contexts"):
-                    record["host"] = [host.names, host.offsets, version, only, requirements]
+                if peers is not None and not host.uses_algorithms:
+                    families = getattr(tree, "_package_input_families", None)
+                    if not record.get("contexts") or families:
+                        record["host"] = [host.names, host.offsets, version, only, requirements]
+                        if record.get("contexts"):
+                            record["input_families"] = families
                     if peers:
                         record["peer_methods"] = peers
             records[name] = record
@@ -269,6 +273,22 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None, for
     selected = owner_sources(records, modules)
     if not selected:
         return None
+    for name in modules:
+        record = selected[name]
+        if not record.get("contexts"):
+            continue
+        # Only reuse sibling constructor variants, never an edited typed
+        # receiver. Check every source path against the published family.
+        families = record.get("input_families")
+        if not formula_calls or not families or any(
+                kernel.startswith(name + "." + base + ".") for base in families for kernel in kernels):
+            return None
+        if any(manifest.get("input_families", {}).get(name + "." + base) != variants
+               for base, variants in families.items()):
+            return None
+        if record["contexts"] != {row["owner"].rpartition(".")[2]: base
+                                   for base, variants in families.items() for row in variants}:
+            return None
     # Only unchanged, separately bound peers can be left in the baseline.
     # Match every published owner tuple, including inherited receivers.
     peers = [(module, method, row) for module in modules
@@ -365,6 +385,8 @@ def declarations(inputs, cache, replay):
         local[name] = {d["name"]: d for d in definitions}
         if "contexts" in record:
             tree._package_owner_contexts = record["contexts"]
+            if "input_families" in record:
+                tree._package_input_families = record["input_families"]
         schemas = json.loads(zlib.decompress(base64.b64decode(record["schemas"])), object_hook=_decode)
         sources.append((name, path, relative, text, tree, kind, schemas, definitions))
     checks = list(replay.get("formula_calls", ()))
