@@ -365,10 +365,10 @@ python benchmarks/graph_frontier_boundary_bench.py --mode portable
 `after`。求解失败时场保持原值，当步读者根据版本号拒绝采样旧解。
 
 在 CUDA 和 Vulkan 的普通 JIT 录制、循环和有序求解条件中，图可以分别判断前后
-两次统计的用途。对于有序求解条件，循环、检查和所有分支都不能访问这个标量。
+两次统计的用途。
 这里每次统计都须无条件完整覆写该标量，且不能引入额外副作用。若只有显示需要统计，未采样步
 可省去两次计算。若设备在覆写前保存第一份计数，则每步保留第一次计算。
-若先读取上次调用留下的计数，或任一分支可能访问它，则不能这样拆分。
+分支或下一次提交仍要读取的计数也须保留。
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch vulkan --modes direct retained pair guarded_single guarded
@@ -457,6 +457,28 @@ python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes spl
 派生的显示值保留独占。队列的 `--resume` 让符合条件的遍历在下一步沿用队列、
 深度和种子，完成、溢出或决定放弃重试后才由设备推进种子。两跳计数仍独占，
 加 `--history` 可让每步都需要它。比较工作区申请和等待次数时也要比较整步耗时。
+
+### 为下一步保留计数
+
+若首次完整覆写私有标量前有读者，它可能需要上次提交的末次写入。入口观测和
+不一定会执行的分支读取都算。首次读取前须初始化状态或加条件保护，同一段有状态的
+计算要使用同一个图实例。
+
+在满足条件的 CUDA 和 Vulkan JIT 路径上，图每步都保留末次写入并固定该标量的地址。
+上次结果的最后读取与下一次完整覆写之间，仅供显示的统计仍可按需省去。图须能证明
+每次写入完整，并能区分各版本的读者。部分更新、未知副作用或分支中可能写入时不拆分。
+联合扫描只要有一项输出仍需使用就会保留。
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --carry --stream --modes direct split retained ordered pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --trial --reader rejected --joint --active-change --entry --modes direct split ordered pair guarded_single guarded fused
+```
+
+`--carry` 用前一步的到达数、活动队列和溢出状态决定是否续算，省去逐步重试记录。
+两跳统计排在新的到达数之前。加 `--history` 要求两次统计每步都做，或加 `--stream`
+省去逐步审计记录。`--trial` 让选中的分支先记录前一步发布场的高值计数，再分别统计
+候选解和已发布场。只有候选解的扫描完全取决于显示需求。可用 `split` 单独分配计数器，
+用 `pair` 维护两个共享状态的入口，与单图比较。省去扫描不保证整步更快。
 
 ### 将阈值绑定到图
 

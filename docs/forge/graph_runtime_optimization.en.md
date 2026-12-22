@@ -408,12 +408,11 @@ checks its version before sampling.
 
 Eligible Vulkan and CUDA JIT recordings can consider each definition
 independently with straight-line kernels, loops or ordered solve conditions.
-An ordered decision must leave this scalar untouched throughout its checks,
-loops and arms. Each count must fully overwrite its private
+Each count must fully overwrite its private
 outputs unconditionally, without other side effects. Unsampled
 steps can omit both display counts. Saving the first count on device
-before overwriting it keeps that reduction live. A read of the preceding
-invocation's count or a possible use in an arm prevents this split.
+before overwriting it keeps that reduction live. A read by a branch or a
+later invocation also keeps the corresponding reduction live.
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch vulkan --modes direct retained pair guarded_single guarded
@@ -528,6 +527,34 @@ the same queue, depth and seed. The device advances the seed after
 completion, overflow or a decision not to retry. The ordered case keeps
 the two-hop count exclusive. Add `--history` to require it on every
 step. Compare whole steps as well as lane acquisitions and waits.
+
+### Keep a count for the next submission
+
+When a private scalar is read before its first complete definition, the last
+store of the preceding submission can supply that read. This includes a
+leading observation or a read by a branch that might not run. Initialize
+the state or guard the first read. Keep the sequence on one graph instance.
+
+On eligible CUDA and Vulkan JIT paths, Graph keeps that final store on
+every step and keeps the address fixed. Between the last read and the next
+complete overwrite, a separate display calculation can still be omitted.
+This requires proof of complete writes and of the uses of each value.
+Partial updates, unknown effects and possible writes in a branch prevent
+this split. A joint scan stays live if any of its outputs is needed.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --carry --stream --modes direct split retained ordered pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --trial --reader rejected --joint --active-change --entry --modes direct split ordered pair guarded_single guarded fused
+```
+
+With `--carry`, the next traversal uses the previous reached count, active
+queue and overflow status instead of reading a retry log. The two-hop scan
+precedes the new reached count. Add `--history` to require both scans or
+`--stream` to omit the per-step audit log. With `--trial`, the selected arm
+can record the previous published count before the tentative and committed
+fields are scanned. Only the tentative scan depends solely on display demand.
+Compare `split` (separate counter) and `pair` (two entries with shared state)
+against one graph. Omitting a scan need not reduce completion latency.
 
 ### Bind thresholds to the graph
 
