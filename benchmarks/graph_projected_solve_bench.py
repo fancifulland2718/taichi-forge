@@ -10,6 +10,9 @@ as a unit. The parent records each solve before the next initialization.
 The same step scalar changes between the two snapshots. Complete times
 include decoding both snapshots. Segmented disables the inline recording
 only, keeping the adaptive policy and the numerical kernels unchanged.
+--coverage also records the number of components above a fixed threshold.
+A device reader consumes that reduction after the first snapshot, before
+the parent advances the step. The hand schedules own the scratch scalar.
 """
 import argparse
 import json
@@ -25,6 +28,7 @@ S = ti.types.ndarray(ti.i32, ndim=0)
 V = ti.types.ndarray(ti.i32, ndim=1)
 X = ti.types.ndarray(ti.f32, ndim=1)
 TOL = 2.0 ** -12
+THRESHOLD = 0.0006
 
 
 @ti.func
@@ -130,7 +134,20 @@ def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, center
     step[None] += 1
 
 
-def build(mode, size, loads, steps, budget, *, observed=False, after_publish=False):
+@ti.kernel
+def measure_coverage(x: X, above: S):
+    above[None] = 0
+    for i in x:
+        if x[i] > THRESHOLD:
+            above[None] += 1
+
+
+@ti.kernel
+def record_coverage(step: S, above: S, counts: V):
+    counts[step[None]] = above[None]
+
+
+def build(mode, size, loads, steps, budget, *, observed=False, after_publish=False, coverage=False):
     args = {}
 
     def port(name, n=None, dtype=ti.i32):
@@ -164,7 +181,12 @@ def build(mode, size, loads, steps, budget, *, observed=False, after_publish=Fal
         solve.while_loop(cond, body, predicate=predicate, counter=count, control_inputs=(changed, checks),
                          carried_state=(x, changed), max_iterations=budget, masked_execution=mode == "auto")
     parent.append(solve)
-    if observed:
+    if coverage:
+        above = port("above") if mode in ("hand", "hand_block") else parent.private_ndarray("above", ti.i32, ())
+        parent.dispatch(measure_coverage, x, above)
+        parent.observe(step, count, checks, predicate, above, name="solve")
+        parent.dispatch(record_coverage, step, above, port("coverage", steps))
+    elif observed:
         parent.observe(step, count, checks, predicate, name="solve")
     parent.dispatch(publish, step, predicate, checks, count, port("history", steps * 3), x,
                     port("centers", steps, ti.f32))
@@ -200,7 +222,8 @@ def main():
                         help="Poll the first solve after consuming the other exact records in each batch")
     parser.add_argument("--rotate-display", action="store_true",
                         help="Move the displayed solve among the first three positions, retaining all other results")
-    parser.add_argument("--only", choices=("conditional", "auto", "hand", "segmented"),
+    parser.add_argument("--coverage", action="store_true", help="Save a reduction in both the snapshot and device history")
+    parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
                         help="Submit the first solve with a dictionary before reusing the binding")
@@ -209,6 +232,8 @@ def main():
         if a.rounds < 4:
             parser.error("--rotate-display requires at least four solves")
         a.mixed = True
+    if a.coverage:
+        a.snapshots = True
     if a.mixed:
         if a.rounds < 2:
             parser.error("--mixed requires at least two solves in a batch")
@@ -227,20 +252,25 @@ def main():
         raise RuntimeError("This comparison requires both CUDA control routes")
     loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
+    coverage = [np.count_nonzero(x > np.float32(THRESHOLD)) for _, x in refs]
     steps = 1 + a.rounds * a.samples
     rows, cases, times = {}, {}, {}
     modes = [a.only] if a.only else ["conditional", "auto", "hand"]
     if a.snapshots and not a.only:
         modes.append("segmented")
+    if a.coverage and not a.only and a.size in (64, 128, 256, 512):
+        modes.append("hand_block")
 
     def check(values, index):
         result = values["solve"]
         assert result["step"] == index and values["published"]["step"] == index + 1
         assert tuple(result[k] for k in ("count", "checks", "predicate")) == refs[index % 4][0]
+        if a.coverage:
+            assert result["above"] == coverage[index % 4]
 
     for mode in modes:
         start = perf_counter_ns()
-        options = dict(observed=a.snapshots, after_publish=a.snapshots)
+        options = dict(observed=a.snapshots, after_publish=a.snapshots, coverage=a.coverage)
         if mode == "segmented":
             with patch.object(_GraphExecutable, "prepare_probe_region"):
                 cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
@@ -315,7 +345,14 @@ def main():
                 latest = g.latest_observation_stats()
                 assert latest["delivered"] == a.samples and not latest["pending"] and not latest["skipped"]
                 rows[mode]["display"] = latest["delivered"]
-            assert memory.observation_host_readback_bytes == 20 * steps
+            if a.coverage:
+                np.testing.assert_array_equal(args["coverage"].to_numpy()[:steps],
+                                              [coverage[i % 4] for i in range(steps)])
+                local = sum(slot.get("probe_captures", 0) for slot in g._instance._observation_arena._slots)
+                assert memory.workspace_lane_acquisitions + local == steps
+                rows[mode].update(local=local, storage_waits=memory.internal_storage_waits,
+                                  public_bytes=4 if "above" in args else 0)
+            assert memory.observation_host_readback_bytes == (24 if a.coverage else 20) * steps
             assert memory.observation_arena_slots <= memory.observation_arena_capacity
             rows[mode].update(p50_us=float(np.median(complete)), batch_tail_us=float(np.median(tail)),
                               decode_us=float(np.median(decode)), slots=memory.observation_arena_slots,
