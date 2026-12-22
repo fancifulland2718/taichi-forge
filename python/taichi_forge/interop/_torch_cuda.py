@@ -66,6 +66,8 @@ def capabilities():
         "pipeline_readback": True,
         "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
+        "submission": True,
+        "device_query": True,
         "worker_apply": True,
         "worker_join": True,
         "worker_join_reads": True,
@@ -96,12 +98,26 @@ def capabilities():
     }
 
 
-def _streams():
-    import torch
-
+def _cuda_runtime():
     runtime = impl.get_runtime()
     if runtime.prog is None or runtime.prog.config().arch != _ti_core.Arch.cuda:
         raise RuntimeError("Torch CUDA borrowing requires ti.init(arch=ti.cuda)")
+    return runtime
+
+
+def torch_cuda_device():
+    """Return the Torch device matching this Forge CUDA runtime by UUID.
+
+    Does not select a device or initialize Forge. Query again after reset.
+    """
+    _cuda_runtime()
+    return _device(impl.runtime_generation())
+
+
+def _streams():
+    import torch
+
+    runtime = _cuda_runtime()
     if not hasattr(_ti_core.KernelLaunchContext, "_set_arg_cuda_array"):
         raise RuntimeError("The installed Forge extension lacks strict CUDA borrowing")
     if runtime.target_tape is not None or runtime.fwd_mode_manager is not None or runtime.grad_replaced:
@@ -131,6 +147,47 @@ def _handoff(source, target):
             # the enclosing access or pipeline releases its guards.
             target.synchronize()
             raise
+
+
+@contextmanager
+def torch_cuda_submission(device=None, inputs=()):
+    """Run a mixed eager batch on the Forge CUDA stream and return it once.
+
+    Enter with ready Torch-owned read-only inputs, optionally including
+    None for unused gradients. Their layouts need not be compact. This
+    scope orders streams and records allocator use without packing data.
+    Each kernel still checks its own bindings. Supply the expected Torch
+    device to reject a mismatched batch before entering the body.
+
+    Yield the original stream if it differs, otherwise None. Before exit,
+    call result.record_stream(caller) on Torch outputs escaping to a
+    different caller stream. Join other workers inside the scope. Keep
+    saved values and independent native storage protected separately.
+    """
+    import torch
+
+    _, bound, caller, default = _streams()
+    if device is not None:
+        expected = torch.device(device)
+        if expected.type != "cuda" or expected.index not in (None, bound.index):
+            raise ValueError(f"Forge CUDA is running on {bound}, received {expected}")
+    if not isinstance(inputs, (tuple, list)):
+        raise TypeError("Pass submission inputs as a tuple or list")
+    reads = tuple(value for value in inputs if value is not None)
+    for value in reads:
+        if not isinstance(value, torch.Tensor) or value.device != bound:
+            raise TypeError(f"Expected Torch tensors on {bound} or None")
+        if value.layout != torch.strided or value.is_nested or not value.untyped_storage().resizable():
+            raise ValueError("Submission inputs require dense Torch-owned storage")
+
+    switch = caller != default
+    with torch.cuda.stream(default) if switch else nullcontext():
+        if switch and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Torch CUDA submission does not support CUDA Graph capture")
+        with _torch_saved.external_access(reads, ()) if reads else nullcontext(), _handoff(caller, default):
+            for value in reads:
+                value.record_stream(default)
+            yield caller if switch else None
 
 
 def _forge_destinations(out, scope):
