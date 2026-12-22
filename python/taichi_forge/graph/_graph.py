@@ -6829,11 +6829,21 @@ class _ObservationReplay:
         if (
             not spec.observation_count
             or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
-            or not isinstance(spec.nodes[0], _CompiledCGraphNode)
             or getattr(spec, "_complete_recipe_id", None) is not None
         ):
             return None
-        if _ordered_indirect_observations(spec, capacity):
+        if isinstance(spec.nodes[0], _CompiledObservationGraphNode):
+            # Pack the entry values in place before any writes. Only the
+            # plain recording below admits this form. An observation-only
+            # graph has no payload to replay on an unsampled invocation.
+            if (not any(isinstance(node, _CompiledCGraphNode) for node in spec.nodes)
+                    or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+                    or spec.publication_guard is not None or spec.exclusive_provider_submission
+                    or getattr(spec, "_storage_plans", ())):
+                return None
+        elif not isinstance(spec.nodes[0], _CompiledCGraphNode):
+            return None
+        elif _ordered_indirect_observations(spec, capacity):
             return cls(spec, set(), False)
         frame = _snapshot_storage_bindings(spec)
         if any(not isinstance(v, GraphOwnedNdarray) for v in frame.values()):
@@ -6945,8 +6955,10 @@ class _ObservationReplay:
     def execution_definition(self, definition):
         # One physical replay. Preserve logical observations for attribution
         # without counting the packing tasks again.
+        nodes = definition["nodes"]
+        start = next(i for i, node in enumerate(nodes) if node["kind"] == "cgraph")
         payload = dict(
-            definition["nodes"][0],
+            nodes[start],
             dispatch_count=definition["dispatch_count"],
             physical_dispatch_count=self.graphs[self.capturing]._composer_stats["physical_dispatches"],
             dependency_info=definition["dependency_info"],
@@ -6954,9 +6966,9 @@ class _ObservationReplay:
         )
         observations = tuple(
             dict(node, skipped=not self.capturing)
-            for node in definition["nodes"] if node["kind"] == "observation"
+            for node in nodes if node["kind"] == "observation"
         )
-        return dict(definition, nodes=(payload, *observations))
+        return dict(definition, nodes=(*observations[:start], payload, *observations[start:]))
 
 
 class _CompiledObservationGraphNode:

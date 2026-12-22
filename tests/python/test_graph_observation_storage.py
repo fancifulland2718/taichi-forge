@@ -955,3 +955,60 @@ def test_exact_read_can_finish_during_failed_display_decode(monkeypatch):
     assert graph.poll_observations() is None
     assert arena.stats["materializations"] == 1
     graph.close()
+
+
+@pytest.mark.parametrize("slots", [2, 5])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_leading_observations_precede_aliased_writes_and_cleanup(monkeypatch, slots):
+    @ti.kernel
+    def update(x: ti.types.ndarray(ti.i32, ndim=0), y: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 2
+        y[None] += 3
+
+    @ti.kernel
+    def clear(y: ti.types.ndarray(ti.i32, ndim=0)):
+        y[None] = -1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
+    reserved = "__ti_snapshot_0_destination_0"
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, reserved, ti.i32, ndim=0)
+    y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=0)
+    b = ti.graph.GraphBuilder()
+    b.observe(x, name="begin")
+    b.observe(y, name="input")
+    b.dispatch(update, x, y)
+    b.observe(x, y, name="ready")
+    b.dispatch(clear, y)
+    g = b.compile()
+    assert (g._instance_debug_info["kind"] == "observation_replay") == (slots == 2)
+    a, other = (ti.ndarray(ti.i32, shape=()) for _ in range(2))
+    a.fill(7)
+    other.fill(11)
+    bound = g.bind({reserved: a, "y": other})
+    held = []
+    left, right = 7, 11
+    for i in range(12):
+        alias = i in (0, 1, 3, 6, 10)
+        data = {reserved: a, "y": a} if alias else bound
+        capture = i % 3 != 1
+        ticket = g.submit(data, observations=capture)
+        old = left if alias else right
+        end = left + 5 if alias else left + 2
+        if capture:
+            held.append((ticket, {"begin": {reserved: left}, "input": {"y": old},
+                                  "ready": {reserved: end, "y": end if alias else old + 3}}))
+        if alias:
+            left = -1
+        else:
+            left, right = end, -1
+        stats = g.execution_stats()
+        if slots == 2:
+            assert stats.cgraph_segment_count == 1
+            assert [n.kind for n in stats.segments] == ["observation", "observation", "cgraph", "observation"]
+            assert stats.segments[0].last_path == ("asynchronous_snapshot" if capture else "snapshot_skipped")
+            assert stats.compiled_task_count == (5 if capture else 2)
+    ticket.wait()
+    assert a[None] == left and other[None] == right
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

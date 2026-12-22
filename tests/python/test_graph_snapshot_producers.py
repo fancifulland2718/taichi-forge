@@ -891,7 +891,7 @@ def test_cuda_idle_scratch_respects_last_use_and_canonical_captures(monkeypatch,
     assert held.observations() == dict(before=dict(total=3), after=dict(total=6))
 
 
-@pytest.mark.parametrize("case", ["display", "early", "late", "delta", "validate", "previous",
+@pytest.mark.parametrize("case", ["display", "early", "late", "delta", "validate", "previous", "leading",
                                   "unobserved", "duplicate", "partial", "side"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
 def test_mixed_lifetime_joint_snapshot_tracks_delayed_readers(case, monkeypatch):
@@ -925,6 +925,8 @@ def test_mixed_lifetime_joint_snapshot_tracks_delayed_readers(case, monkeypatch)
     y = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "y", ti.i32, ndim=1)
     ext = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "ext", ti.i32, ndim=0)
     total, first, last, change = (b.private_ndarray(k, ti.i32, ()) for k in ("total", "first", "last", "change"))
+    if case == "leading":
+        b.observe(first, name="old")
     b.dispatch(_increment, x)
     if case == "previous":
         b.observe(first, name="old")
@@ -957,7 +959,7 @@ def test_mixed_lifetime_joint_snapshot_tracks_delayed_readers(case, monkeypatch)
     if case in ("early", "late", "delta", "validate", "side"):
         data["ext"] = ti.ndarray(ti.i32, shape=())
         data["ext"].fill(0)
-    if case == "previous":
+    if case in ("previous", "leading"):
         g._instance._fixed_runtime_args["first"].fill(-1)
     if case == "partial":
         g._instance._fixed_runtime_args["last"].fill(-2)
@@ -994,14 +996,14 @@ def test_mixed_lifetime_joint_snapshot_tracks_delayed_readers(case, monkeypatch)
         if capture:
             final = dict(total=end, last=latest) if case == "unobserved" else dict(total=end, change=delta)
             expected = dict(entry=dict(total=start), exit=final)
-            if case == "previous":
+            if case in ("previous", "leading"):
                 expected["old"] = dict(first=previous)
             if case == "validate":
                 expected["checked"] = dict(extra=-square)
             held.append((ticket, expected))
         else:
             skips = {"display": 3, "early": 2, "late": 2, "delta": 0, "validate": 2,
-                     "previous": 2, "unobserved": 1}.get(case, 1)
+                     "previous": 2, "leading": 2, "unobserved": 1}.get(case, 1)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skips
             if case == "validate":
                 assert g._instance._fixed_runtime_args["extra"][None] == -square
