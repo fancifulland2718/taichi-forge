@@ -1,0 +1,214 @@
+"""Compare terminal-only delivery for a projected red-black solve.
+
+Use the final predicate to accept a sample, reject an unfinished solve, and
+clear the state. Compare the same records with an application-maintained
+counter, fixed guarded sweeps, and the specialized CUDA block solver.
+The diagnostic window checks actual iterations separately from ordinary
+submissions. Run one route per process to charge each its own preparation.
+"""
+import argparse
+import json
+from time import perf_counter_ns
+from unittest.mock import patch
+
+import numpy as np
+import taichi_forge as ti
+
+from graph_frontier_boundary_bench import measure_batches
+from graph_projected_solve_bench import S, V, X, hand_block, reference, relax, sweep
+from taichi_forge.graph import _graph
+
+
+@ti.func
+def initialize(x: ti.template(), loads: ti.template(), step: ti.template(), changed: ti.template(),
+               predicate: ti.template()):
+    changed[None] = int(loads[step[None] % loads.shape[0]] > 0)
+    predicate[None] = changed[None]
+    for i in x:
+        x[i] = 0.0
+
+
+@ti.kernel
+def start(x: X, loads: X, step: S, changed: S, predicate: S):
+    initialize(x, loads, step, changed, predicate)
+
+
+@ti.kernel
+def start_counted(x: X, loads: X, step: S, changed: S, predicate: S, count: S):
+    count[None] = 0
+    initialize(x, loads, step, changed, predicate)
+
+
+@ti.kernel
+def check_change(changed: S, predicate: S):
+    predicate[None] = changed[None]
+
+
+@ti.kernel
+def update(x: X, loads: X, step: S, changed: S, predicate: S, color: ti.template(),
+           size: ti.template(), guarded: ti.template()):
+    if ti.static(color == 0):
+        if ti.static(guarded):
+            if predicate[None]:
+                changed[None] = 0
+        else:
+            changed[None] = 0
+    for j in range(size // 2):
+        if ti.static(guarded):
+            if predicate[None]:
+                relax(x, loads, step, changed, 2 * j + color, size)
+        else:
+            relax(x, loads, step, changed, 2 * j + color, size)
+    if ti.static(guarded and color == 1):
+        predicate[None] = changed[None]
+
+
+@ti.kernel
+def sample_center(x: X, predicate: S, sample: ti.types.ndarray(ti.f32, 0)):
+    sample[None] = -1.0
+    if predicate[None] == 0:
+        sample[None] = x[x.shape[0] // 2]
+
+
+@ti.kernel
+def publish(step: S, predicate: S, sample: ti.types.ndarray(ti.f32, 0), states: V, centers: X):
+    states[step[None]] = predicate[None]
+    centers[step[None]] = sample[None]
+    sample[None] = -2.0
+    predicate[None] = -1
+    step[None] += 1
+
+
+def build(mode, size, loads, steps, budget):
+    args = {}
+
+    def port(name, length=None, dtype=ti.i32):
+        args[name] = ti.ndarray(dtype, shape=() if length is None else length)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=int(length is not None))
+
+    b = ti.graph.GraphBuilder()
+    step, changed, predicate = (port(k) for k in ("step", "changed", "predicate"))
+    x, rhs = port("x", size, ti.f32), port("loads", len(loads), ti.f32)
+    args["loads"].from_numpy(loads)
+    args["step"].fill(0)
+    solve = b.create_sequential()
+    if mode == "block":
+        solve.dispatch(hand_block, x, rhs, step, changed, predicate, port("checks"), port("count"),
+                       template_args=dict(size=size, budget=budget))
+    else:
+        body = b.create_sequential()
+        count = None
+        if mode == "counted":
+            count = port("count")
+            solve.dispatch(start_counted, x, rhs, step, changed, predicate, count)
+        else:
+            solve.dispatch(start, x, rhs, step, changed, predicate)
+        for color in range(2):
+            if count is not None:
+                body.dispatch(sweep, x, rhs, step, changed, count, template_args=dict(color=color, size=size))
+            else:
+                body.dispatch(update, x, rhs, step, changed, predicate,
+                              template_args=dict(color=color, size=size, guarded=mode == "guarded"))
+        if mode == "guarded":
+            for _ in range(budget):
+                solve.append(body)
+        else:
+            condition = b.create_sequential()
+            condition.dispatch(check_change, changed, predicate)
+            solve.while_loop(condition, body, predicate=predicate, control_inputs=(changed,),
+                             carried_state=(x, changed), max_iterations=budget, counter=count,
+                             lowering_mode="portable" if mode == "portable" else "auto")
+    b.append(solve)
+    sample = port("sample", dtype=ti.f32)
+    b.dispatch(sample_center, x, predicate, sample)
+    b.observe(step, predicate, sample, name="solve")
+    b.dispatch(publish, step, predicate, sample, port("states", steps), port("centers", steps, ti.f32))
+    b.observe(step, name="published")
+    graph = b.compile()
+    return graph, graph.bind(args), args
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="vulkan")
+    parser.add_argument("--mode", choices=("predicate", "counted", "portable", "guarded", "block"), default="predicate")
+    parser.add_argument("--size", type=int, default=256)
+    parser.add_argument("--budget", type=int, default=6)
+    parser.add_argument("--rounds", type=int, default=8)
+    parser.add_argument("--samples", type=int, default=64)
+    parser.add_argument("--sync", action="store_true")
+    a = parser.parse_args()
+    if a.mode == "portable":
+        a.sync = True
+    if min(a.samples, a.rounds, a.size) < 1 or a.size % 2 or a.budget < 0:
+        parser.error("use an even positive size, positive samples and rounds, and a nonnegative budget")
+    if a.mode == "block" and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
+        parser.error("the block solver requires CUDA and a single full block")
+    ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
+    loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
+    refs = [reference(load, a.size, a.budget) for load in loads]
+    centers = [-1.0 if row[2] else float(x[a.size // 2]) for row, x in refs]
+    timed = 1 + a.samples * a.rounds
+    n = len(loads)
+    steps = timed + 2 * n
+
+    def check(values, step):
+        assert values["published"]["step"] == step + 1
+        assert values["solve"] == dict(step=step, predicate=refs[step % n][0][2], sample=centers[step % n])
+
+    start_ns = perf_counter_ns()
+    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget)
+    ready = perf_counter_ns()
+
+    def once():
+        if a.sync:
+            graph.run(bound)
+            return graph.latest_observations()
+        return graph.submit(bound).observations()
+
+    first = once()
+    warm = perf_counter_ns()
+    check(first, 0)
+    submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
+    m = graph.execution_stats().memory
+    assert m.observation_host_readback_bytes == 16 * timed
+    # Count control reads separately. Check that the complete numerical
+    # field agrees even when the following consumer rejected that solve.
+    with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
+        for step in range(timed, timed + n):
+            check(once(), step)
+            if "count" in args:
+                assert args["count"][None] == refs[step % n][0][0]
+            np.testing.assert_array_equal(args["x"].to_numpy(), refs[step % n][1])
+        if not a.sync:
+            assert reads.call_count == 0
+    counters = []
+    for step in range(timed + n, steps):
+        if a.sync:
+            check(once(), step)
+            continue
+        measure = a.mode in ("predicate", "counted")
+        ticket = graph.submit(bound, telemetry="summary" if measure else False, observations=False)
+        ticket.wait()
+        if measure:
+            region, = ticket.telemetry().regions
+            assert region.logical_iterations == refs[step % n][0][0]
+            assert region.terminal_predicate == refs[step % n][0][2]
+            counters.append((region.logical_iterations, region.encoded_iterations))
+    assert args["step"][None] == steps and args["predicate"][None] == -1 and args["sample"][None] == -2.0
+    np.testing.assert_array_equal(args["states"].to_numpy(), [refs[i % n][0][2] for i in range(steps)])
+    np.testing.assert_array_equal(args["centers"].to_numpy(), [centers[i % n] for i in range(steps)])
+    print(json.dumps(dict(config=vars(a), build_ms=(ready - start_ns) / 1e6, first_us=(warm - ready) / 1e3,
+                          submit_us=None if a.sync else float(np.median(submit)),
+                          tail_us=None if a.sync else float(np.median(tail)),
+                          decode_us=None if a.sync else float(np.median(read)),
+                          p50_us=float(np.median(whole)), p95_us=float(np.percentile(whole, 95)),
+                          inclusive_us=((warm - start_ns) / 1000 + whole.sum() * a.rounds) / timed,
+                          known=m.persistent_bytes, slot_waits=m.observation_arena_waits,
+                          storage_waits=m.internal_storage_waits, reads=reads.call_count, telemetry=counters,
+                          exact=timed, display=a.samples, host=m.observation_host_readback_bytes)))
+    graph.close()
+
+
+if __name__ == "__main__":
+    main()
