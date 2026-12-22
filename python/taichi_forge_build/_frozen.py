@@ -550,7 +550,8 @@ class FrozenBuildCache:
 
     def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False):
         """Try local unified kernel edits using the previous complete frozen result."""
-        if not self.last.get("producer_records"):
+        records = self.last.get("producer_records")
+        if not isinstance(records, list) or len(records) != len(_PRODUCER_RECORDS):
             return False
         previous = Path(self.last["output"])
         edits = self._local_edits(previous)
@@ -587,10 +588,15 @@ class FrozenBuildCache:
         output = Path(output).resolve()
         if output.exists() or self.directory.is_relative_to(output):
             raise ValueError("Selective output must be a fresh directory outside the cache")
+        inputs = self._producer_inputs()
+        if inputs is None:
+            if log:
+                log.write("no matching producer record; continuing with the package producer")
+            return False
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             if host and not (kernels or helpers):
-                return self._update_host_arguments(previous, output, work, host)
+                return self._update_host_arguments(previous, output, work, host, inputs)
             baseline = previous
             if host:
                 baseline = work / "host-update"
@@ -609,7 +615,7 @@ class FrozenBuildCache:
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds, files_only=files_only,
-                           record_files=[str(p) for p in self._producer_inputs()])
+                           record_files=[str(p) for p in inputs])
             # Never import a timestamp-valid pyc of the edited source, including
             # in the isolated compiler worker spawned by the ordinary producer.
             prefix = self._tool_bytecode(work)
@@ -621,7 +627,7 @@ class FrozenBuildCache:
             result = subprocess.run([*command, str(work)], env=env)
             if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
                 name, old, new = self._helper_source_edit
-                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)})
+                return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)}, inputs)
             if result.returncode == 5:
                 if log:
                     log.write("typed implementation or binding changed; rebuilding affected callers")
@@ -653,6 +659,19 @@ class FrozenBuildCache:
             result.check_returncode()
             if self._snapshot() != self.key:
                 return False
+            declarations = work / "cache/portable/declarations/latest.json"
+            if not declarations.is_file():
+                # A leaf-only build never decoded declarations. Check the
+                # retained file before it can become part of a new receipt.
+                declarations = inputs[1]
+                try:
+                    verified = file_digest(declarations) == records[1]
+                except OSError:
+                    verified = False
+                if not verified:
+                    if log:
+                        log.write("declaration record changed; continuing with the package producer")
+                    return False
             file_manifest = json.loads((work / "file-manifest.json").read_bytes()) if files_only else None
             (work / "complete").rename(output)
             import warnings
@@ -665,9 +684,6 @@ class FrozenBuildCache:
                 dst = self.producer_cache / "unified" / catalog
                 if src.exists() and (not dst.exists() or file_digest(dst) != state["catalog"]):
                     _install_cache_file(src, dst)
-                declarations = work / "cache/portable/declarations/latest.json"
-                if not declarations.is_file():
-                    declarations = self._producer_inputs()[1]
                 live = self.producer_cache / "portable/declarations/latest.json"
                 if not live.exists() or not live.samefile(declarations):
                     _install_cache_file(declarations, live)
@@ -694,9 +710,9 @@ class FrozenBuildCache:
         except (ValueError, SyntaxError, OSError, KeyError, TypeError):
             return False
 
-    def _update_host_arguments(self, previous, output, work, changes):
+    def _update_host_arguments(self, previous, output, work, changes, inputs):
         latest = self.producer_cache / "unified/latest.json"
-        native_record, declarations = self._producer_inputs()
+        native_record, declarations = inputs
         try:
             raw = native_record.read_bytes()
             state = json.loads(raw)
@@ -736,8 +752,21 @@ class FrozenBuildCache:
         if slot in (0, 1):
             for i in range(len(live)):
                 pinned = self.directory / f"producer-{slot}-{i}"
-                if pinned.is_file():
-                    live[i] = pinned
+                if not pinned.is_file():
+                    continue
+                # A detached copy can be damaged while the producer still
+                # holds the exact published bytes. Never follow a newer
+                # generation just because its record is readable.
+                try:
+                    if not pinned.samefile(live[i]):
+                        expected = self.last["producer_records"][i]
+                        if file_digest(pinned) != expected:
+                            if file_digest(live[i]) != expected:
+                                return None
+                            continue
+                except OSError:
+                    pass  # The pinned file may be the only remaining copy.
+                live[i] = pinned
         return live
 
     def _pin_producer_records(self, record):

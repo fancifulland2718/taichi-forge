@@ -665,6 +665,74 @@ def test_value_routes_require_complete_caller_replacement():
     assert not unreferenced_helpers(manifest, deps, {name}, replaced={"a"}, rechecked={"missing"})
 
 
+def test_leaf_update_recovers_only_exact_producer_records(tmp_path, monkeypatch, capfd):
+    import hashlib
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    model = src / "retained_leaf.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    cache = tmp_path / "cache"
+    frozen = cache / "source-export"
+
+    def receipt():
+        return json.loads((frozen / "last-build").read_bytes().split(b"\n", 1)[1])
+
+    def build(label, bound):
+        model.write_text(f"""import taichi_forge as ti
+@ti.func
+def clamp(x):
+    return ti.min(x, {bound})
+@ti.kernel
+def read(x: ti.f64) -> ti.f64:
+    return clamp(x)
+""")
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), tmp_path / label, arch=ti.cpu,
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        log = capfd.readouterr().err
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / label) as pkg:
+            assert pkg.host.read(1.25) == bound
+        if label in ("unverified", "shared"):
+            assert "continuing with the package producer" in log and "run producer worker" in log
+            if label == "unverified":
+                assert "load baseline and select affected definitions" not in log
+        elif label != "seed":
+            assert "continuing with the package producer" not in log
+            assert "compiled 1 typed implementations" in log
+
+    def detach(index, data):
+        # The retained copy may originally be a hard link. Replace just its name.
+        path = tmp_path / "detached"
+        path.write_bytes(data)
+        path.replace(frozen / f"producer-{receipt()['producer_slot']}-{index}")
+
+    build("seed", 1.0)
+    detach(0, b"{}")
+    build("recovered", 0.75)
+    live = cache / "portable/declarations/latest.json"
+    original = live.read_bytes()
+    detach(1, b"{}")
+    build("retained", 0.5)
+    assert receipt()["producer_records"][1] == hashlib.sha256(original).hexdigest()
+    # Even valid JSON cannot replace the retained record without its digest.
+    detach(1, b"{}")
+    live.write_bytes(original + b" ")
+    build("unverified", 0.375)
+    build("follow", 0.25)
+    # Both names now refer to the same altered bytes, even on a filesystem
+    # where the cache used a copy instead of a hard link.
+    altered = live.read_bytes() + b" "
+    live.write_bytes(altered)
+    (frozen / f"producer-{receipt()['producer_slot']}-1").write_bytes(altered)
+    build("shared", 0.125)
+
+
 def test_scalar_result_scheduling_keeps_uncertain_or_compatible_abis():
     import ast
     from taichi_forge_build._kernel_edits import scalar_result_changed
