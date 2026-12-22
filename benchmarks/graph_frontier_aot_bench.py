@@ -3,7 +3,8 @@
 Run produce and consume in separate processes with the same backend and path.
 Use --compare during CUDA export to allow batch-based schedule selection.
 The same module can replay different --schedule values without re-export.
-Each batch contains 16 steps. After timing, run all seven inputs once more
+Each batch defaults to 16 steps. Use --batch-size 1 --period 1 for a
+current snapshot on every step. After timing, run all seven inputs once more
 and compare their entire distance fields with the analytical reference.
 """
 
@@ -18,7 +19,7 @@ from time import perf_counter_ns
 import numpy as np
 
 
-def produce(arch, path, compare=False, side=128):
+def produce(arch, path, compare=False, side=128, artifact=None, sm=None):
     import taichi_forge as ti
     from graph_frontier_bench import build, kernels, reference
 
@@ -26,7 +27,8 @@ def produce(arch, path, compare=False, side=128):
     ti.init(arch=getattr(ti, arch), offline_cache=False, enable_fallback=False)
     begin = perf_counter_ns()
     ops = kernels(side)
-    module = ti.aot.Module()
+    caps = [ti.DeviceCapability.cuda_compute_capability(sm)] if sm else []
+    module = ti.aot.Module(artifact_format=artifact, caps=caps)
     schedule = list(range(7))
     for mode in ("probe", "reader", "masked", "control", "hand"):
         graph, _, _ = build(mode, ops, side, 16, schedule, 512, early_history=True,
@@ -43,21 +45,21 @@ def produce(arch, path, compare=False, side=128):
     np.savez(path / "expected.npz", history=history, distance=distance)
 
 
-def _inputs(schedule, batches):
+def _inputs(schedule, batches, batch_size):
     patterns = dict(mixed=range(7), short=(0, 3, 4), long=(1, 2), empty=(0,))
     names = ("long", "empty", "mixed") if schedule == "shift" else (schedule,)
     groups = np.array_split(np.arange(batches), len(names))
-    kinds = [np.resize(patterns[name], 16 * len(group)) for name, group in zip(names, groups)]
+    kinds = [np.resize(patterns[name], batch_size * len(group)) for name, group in zip(names, groups)]
     return np.concatenate([*kinds, np.arange(7)]).astype(np.int32), groups
 
 
-def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
+def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, batch_size=16):
     from taichi_forge_runtime.aot import Runtime
 
     with ExitStack() as scope:
         refs = scope.enter_context(np.load(path / "expected.npz"))
         modes = ["probe", "reader", "masked", "control", "hand"]
-        kinds, groups = _inputs(schedule, batches)
+        kinds, groups = _inputs(schedule, batches, batch_size)
         history, distance = refs["history"], refs["distance"]
         size = distance.shape[1]
         cases, reports = {}, {}
@@ -65,7 +67,7 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
         rt = scope.enter_context(Runtime(arch))
         module = scope.enter_context(rt.load_module(str(path / "module")))
         print(json.dumps(dict(load_ms=(perf_counter_ns() - begin) / 1e6, schedule=schedule,
-                              logical_levels=int(history[kinds[:-7], 0].sum()), unrolled_levels=batches * 16 * 16)))
+                              logical_levels=int(history[kinds[:-7], 0].sum()), unrolled_levels=batches * batch_size * 16)))
         shapes = dict(schedule=kinds.shape, distance=(size,), queue=(2 * size,), counts=(2,), history=(4 * len(kinds),))
         for mode in reversed(modes) if reverse else modes:
             state = {}
@@ -91,7 +93,7 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
                 observed = mode not in ("control", "hand")
                 begin = perf_counter_ns()
                 held = []
-                for j in range(i * 16, i * 16 + 16):
+                for j in range(i * batch_size, (i + 1) * batch_size):
                     if observed and period and j % period == 0:
                         ticket = run.submit(observations=True)
                         held.append((j, ticket))
@@ -108,7 +110,7 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
                     ticket.release()
                 end = perf_counter_ns()
                 # Measure the normal path before inspecting any result or diagnostics.
-                samples.append([(t - begin) / 16000 for t in (returned, waited, end)])
+                samples.append([(t - begin) / (batch_size * 1000) for t in (returned, waited, end)])
                 for j, row in values:
                     np.testing.assert_array_equal(row, [j, *history[kinds[j]]])
         for mode, (run, state, samples) in cases.items():
@@ -116,7 +118,7 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
             report["cold_us"] = samples[0]
             report["submit_complete_read_us_p50_p95"] = np.percentile(samples[1:], (50, 95), axis=0).tolist()
             report["mean_us"] = float(np.mean(samples, axis=0)[2])
-            report["prepare_and_replay_ms"] = report["prepare_ms"] + report["mean_us"] * batches * 16 / 1000
+            report["prepare_and_replay_ms"] = report["prepare_ms"] + report["mean_us"] * batches * batch_size / 1000
             report["phases_us"] = [float(np.median(np.asarray(samples)[group, 2])) for group in groups]
             report["last_us"] = float(np.median(np.asarray(samples)[-6:, 2]))
             policy = getattr(run, "_policy", None)
@@ -124,11 +126,11 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False):
                 report["control"] = dict(decisions=policy.decisions, selected=policy.selected, costs_ns=policy.costs,
                                          masked_batches=policy.masked_batches, alternate=run._alternate.info)
             if mode not in ("control", "hand"):
-                captures = batches * 16 // period if period else 0
+                captures = len(range(0, batches * batch_size, period)) if period else 0
                 payloads = run.info["payload"]["launches"]
                 if policy is not None:
                     payloads += report["control"]["alternate"]["launches"]
-                assert payloads + captures == batches * 16
+                assert payloads + captures == batches * batch_size
                 assert run.info["snapshots"]["available"] == 3
             for j in range(len(kinds) - 7, len(kinds)):
                 run.submit().wait()
@@ -152,12 +154,17 @@ if __name__ == "__main__":
     parser.add_argument("--side", type=int, default=128, help="Export grid dimension")
     parser.add_argument("--schedule", choices=("mixed", "short", "long", "empty", "shift"), default="mixed")
     parser.add_argument("--batches", type=int, default=19)
-    parser.add_argument("--period", type=int, choices=(0, 8, 16), default=8)
+    parser.add_argument("--period", type=int, choices=(0, 1, 2, 4, 8, 16), default=8)
     parser.add_argument("--reverse", action="store_true", help="Prepare the hand control first")
+    parser.add_argument("--batch-size", type=int, choices=(1, 2, 4, 8, 16), default=16)
+    parser.add_argument("--artifact", choices=("cuda-ptx", "cuda-cubin"))
+    parser.add_argument("--sm", type=int, help="CUDA compute capability for device code")
     options = parser.parse_args()
+    if options.period and options.batch_size > 3 * options.period:
+        parser.error("At most three captures can be held until a batch finishes")
     if options.side < 4 or options.batches < 3:
         parser.error("Use a side of at least four and at least three batches")
     if options.action == "produce":
-        produce(options.arch, options.path, options.compare, options.side)
+        produce(options.arch, options.path, options.compare, options.side, options.artifact, options.sm)
     else:
-        consume(options.arch, options.path, options.schedule, options.batches, options.period, options.reverse)
+        consume(options.arch, options.path, options.schedule, options.batches, options.period, options.reverse, options.batch_size)
