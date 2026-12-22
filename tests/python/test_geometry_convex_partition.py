@@ -283,6 +283,64 @@ def test_already_convex_requires_strict_support(monkeypatch):
     assert cook(v, t, 1, output_dtype=np.float32, max_error=0).status == "inconclusive"
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_packaged_cut_search_and_resident_distances(tmp_path, monkeypatch):
+    import importlib
+    from pathlib import Path
+    import sys
+
+    from taichi_forge.geometry._processing import acd_search
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    # Export the entire workload as application source against the same
+    # geometry library that provides its triangle projection.
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "packaged_cut_search"
+    (src / (name + ".py")).write_bytes(Path(acd_search.__file__).read_bytes())
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    try:
+        module = importlib.import_module(name)
+        ti.aot.export_package(module, tmp_path / "sdk", arch=ti.cpu, source_root=src,
+                              artifact_format="unified-bc-library")
+    finally:
+        sys.modules.pop(name, None)
+
+    class Reference(acd_search.CutSearch):
+        def dispatch(self, *args):
+            self.active = args
+            super().dispatch(*args)
+
+    v, t = fixture("slot")
+    search = Reference(len(t), 4, depth=6)
+    result = cook(v, t, strategy="cost", search=search, max_error=1e-10)
+    assert result.status == "accepted"
+    tri, planes = search.tri.to_numpy(), search.planes.to_numpy()
+    expected = search.winner.to_numpy()
+    points, reference = zip(*sweep("slot"))
+    probes = np.array(points, dtype=np.float32)
+    ti.reset()
+
+    with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        workspace = code.host.CutSearch(len(t), 4, depth=6)
+        workspace.upload(tri, planes)
+        workspace.dispatch(*search.active)
+        np.testing.assert_array_equal(workspace.winner.to_numpy(), expected)
+        query = code.host.OccupiedDistanceQuery(result.pieces)
+        query.submit(probes)
+        with pytest.raises(RuntimeError, match="wait"):
+            query.submit(probes)
+        distances = query.wait()
+        np.testing.assert_allclose(distances, reference, atol=2e-8, rtol=0)
+        query.submit(probes[1])
+        np.testing.assert_array_equal(query.wait(), distances[1])
+        with pytest.raises(RuntimeError, match="no submitted"):
+            query.wait()
+    with pytest.raises(RuntimeError, match="closed|destroyed|released"):
+        query.submit(probes[1])
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_resident_occupied_distance_batch():
     from taichi_forge.geometry._processing.acd_search import OccupiedDistanceQuery
@@ -298,6 +356,7 @@ def test_resident_occupied_distance_batch():
     reference = host_distance(pieces, q.reshape(-1, 3)).reshape(2, 73)
     buffer = q.copy()
     query.submit(buffer)
+    assert (query._pending[1] is not None) == ti.interop._readback_capabilities()["available"]
     buffer[:] = 1
     with pytest.raises(RuntimeError, match="wait"):
         query.submit(q)
@@ -309,3 +368,6 @@ def test_resident_occupied_distance_batch():
     np.testing.assert_array_equal(query.wait(), result[0])
     with pytest.raises(RuntimeError, match="no submitted"):
         query.wait()
+    ti.reset()
+    with pytest.raises(ti.TaichiRuntimeError, match="reset|another Taichi runtime"):
+        query.submit(q)
