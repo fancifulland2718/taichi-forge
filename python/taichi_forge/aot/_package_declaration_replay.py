@@ -197,6 +197,15 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
     return records
 
 
+def register_formulas(cache, records):
+    """Restrict optional branch proofs to owners outside the resource inventory."""
+    for module, record in records.items():
+        # Partial rediscovery can retire the exclusion without retiring the module.
+        names = frozenset(record.get("formulas", ()))
+        for method in record.get("unobserved_kernels", ()):
+            cache.capture_syntax["formulas", module, method] = names
+
+
 def owner_sources(records, modules):
     """Keep original declaration order when receivers share a kernel."""
     pending, selected = list(modules), {}
@@ -342,6 +351,7 @@ def declarations(inputs, cache, replay):
             if (definition.get("function_identity") != row["target"]
                     or list(definition.get("function_templates", ())) != row["parameters"]):
                 raise SliceUnavailable(f"Changed template binding in {name}.{method}")
-    if cache is not None and replay.get("formula_calls"):
-        cache.capture_syntax["verified_formula_calls"] = True
+    if cache is not None:
+        register_formulas(cache, replay["sources"])
+        cache.capture_syntax["verified_formula_calls"] = set(map(tuple, replay.get("formula_calls", ())))
     return sources, namespaces, discovery, modules, imported, HostContexts(imported), {}, {}, arch, roots

@@ -2467,10 +2467,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))
     if compilation.portable and cache is not None and source_root and numerical_slice is None:
-        from ._package_declaration_replay import record_sources
+        from ._package_declaration_replay import record_sources, register_formulas
 
         cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls,
                                                 imported_modules, getattr(cache, "inventory_functions", None))
+        register_formulas(cache, cache.resolved_sources)
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
     if log:

@@ -2,7 +2,7 @@
 
 import ast
 import __future__
-from types import CodeType, FunctionType, ModuleType
+from types import CodeType, ModuleType
 
 from taichi_forge_build._scalar_ops import bound_literals
 
@@ -41,6 +41,11 @@ def _thresholds(tree, modules):
             yield from bound_literals(node.value, node.value.func.value.id)
 
 
+def _formulas(definition, memo):
+    fn = definition.function
+    return memo.get(("formulas", fn.__module__, fn.__qualname__), ())
+
+
 def _suite_projection(definition, index, taken, memo):
     """Identify one excluded suite, retaining the condition and all lexical bindings."""
     actual = definition.function.__code__
@@ -58,7 +63,10 @@ def _suite_projection(definition, index, taken, memo):
             values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
             # A non-AST marker keeps this location distinct even from an empty arm.
             body[:] = [None]
-            digest = value_digest((ast.dump(tree), actual.co_names, actual.co_varnames,
+            # Local formula names have a separate, live-checked binding below.
+            candidates = _formulas(definition, memo)
+            names = tuple(name for name in actual.co_names if name not in candidates)
+            digest = value_digest((ast.dump(tree), names, actual.co_varnames,
                                    actual.co_cellvars, actual.co_freevars, actual.co_flags))
             memo[key] = digest, sorted(values)
         except (IndexError, SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
@@ -71,9 +79,10 @@ def _record_suite(definition, index, taken, memo, facts):
 
     projection = _suite_projection(definition, index, taken, memo)
     if projection:
-        syntax, _ = _syntax(definition, memo, portable=True)
+        syntax, names = _syntax(definition, memo, portable=True)
         digest = syntax[0] if isinstance(syntax, tuple) else syntax
-        facts.setdefault("inactive_suites", []).append((index, taken, projection[0], digest))
+        uses = sorted(set(names).intersection(_formulas(definition, memo)))
+        facts.setdefault("inactive_suites", []).append((index, taken, projection[0], digest, uses))
 
 
 def inactive_thresholds(code, memo, facts):
@@ -88,16 +97,12 @@ def inactive_thresholds(code, memo, facts):
         numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree, modules))}
         groups = {}
         if numbers:
-            namespace = definition.function.__globals__
-            functions = {name for name in definition.function.__code__.co_names
-                         if type(fn := namespace.get(name)) is FunctionType and vars(fn).get("_is_taichi_function") is True}
+            candidates = _formulas(definition, memo)
             for i, node in enumerate(n for n in ast.walk(tree) if isinstance(n, ast.If)):
                 for taken, body in ((True, node.orelse), (False, node.body)):
                     values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
                     if values:
-                        calls = functions and any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                                                  and n.func.id in functions for s in body for n in ast.walk(s))
-                        groups[node.lineno, node.col_offset, taken] = values, i if calls else None
+                        groups[node.lineno, node.col_offset, taken] = values, i if candidates else None
         memo[key] = groups
     result = {}
     for (line, col, taken), (values, index) in memo[key].items():
@@ -147,15 +152,27 @@ def restore_inactive(code, facts, memo):
         return None
     definition = kernel._definition
     suites = facts.pop("inactive_suites", ())
-    if memo.get("verified_formula_calls"):
+    verified = memo.get("verified_formula_calls")
+    if verified:
+        from ._package_capture_cache import PriorFormulaSyntax
+
         # Only an inventory-checked call edit may change the syntax inside a
         # skipped suite. Compare the rest of the tree before restoring either
         # a completed capture or a prefix ending at a missing resource.
-        for index, taken, expected, digest in suites:
+        for record in suites:
+            if len(record) != 5:
+                continue
+            index, taken, expected, digest, uses = record
             projection = _suite_projection(definition, index, taken, memo)
             if projection and projection[0] == expected:
-                syntax, _ = _syntax(definition, memo, portable=True)
+                syntax, names = _syntax(definition, memo, portable=True)
+                now = set(names).intersection(_formulas(definition, memo))
+                changed = now.symmetric_difference(uses)
+                if any((active[0], name) not in verified for name in changed):
+                    continue
                 previous = (digest, syntax[1]) if isinstance(syntax, tuple) else digest
+                if changed:
+                    previous = PriorFormulaSyntax(previous, now - set(uses), set(uses) - now)
                 facts["inactive_thresholds"] = projection[1]
                 facts["entry"] = code.entry_definition = active
                 _record_suite(definition, index, taken, memo, facts)
