@@ -629,8 +629,8 @@ class Module:
         """Export an observed Graph as named payload and capture plans.
 
         Use prepare_observed_graph(name, arguments, capacity=...) in the
-        standalone runtime. The capture plan adds one typed [1] array per
-        observation.value. All persistent state must use public bindings.
+        standalone runtime. The capture plan groups typed output views by
+        observation and dtype. Persistent state must use public bindings.
         """
         from taichi_forge.aot._graph_export import export_graph
         from taichi_forge.aot._observations import ObservedExport
@@ -640,6 +640,8 @@ class Module:
             raise TypeError("Expected a compiled Graph")
         if not isinstance(name, str) or not name or "\0" in name:
             raise ValueError("Execution plan name must be a nonempty string without NUL")
+        if "\n" in name or "\r" in name:
+            raise ValueError("Expected a single-line observed Graph name")
         capture = name + ".observed"
         if name in self._execution_plans or capture in self._execution_plans:
             raise ValueError("Duplicate observed execution plan export")

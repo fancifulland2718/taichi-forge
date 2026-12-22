@@ -1,6 +1,7 @@
 """Prepare a single ordered queue with bounded, independently leased snapshots."""
 
 import json
+import struct
 import threading
 
 from ._workspace import WorkspaceBusyError
@@ -9,7 +10,9 @@ from ._workspace import WorkspaceBusyError
 def _outputs(payload, capture):
     """Check the exported pair before allocating any private workspaces."""
     base, full = (json.loads(plan.to_json()) for plan in (payload, capture))
-    if (base.get("resources") != full.get("resources")
+    resources = base.get("resources", [])
+    captured = full.get("resources", [])
+    if (resources != captured[:len(resources)]
             or any(set(doc) - {"version", "operations", "resources", "constraints"} for doc in (base, full))
             or any(op["kind"] not in ("kernel", "while") for op in full["operations"])):
         raise ValueError("Expected matching observed plans")
@@ -31,25 +34,57 @@ def _outputs(payload, capture):
     extra = constraints[len(common):]
     if not extra or extra[-1]["kind"] != "disjoint_writes":
         raise ValueError("Missing observation output separation")
+    ports = {}
+    for view in captured[len(resources):]:
+        if (view["kind"] != "ndarray_view" or view["array"] not in sampled - public
+                or view["shape"] != [1]):
+            raise ValueError("Unexpected observation output view")
+        ports.setdefault(view["array"], []).append(view["name"])
+        if view["offset"] != len(ports[view["array"]]) - 1:
+            raise ValueError("Invalid observation output offset")
     arrays = {}
     for layout in extra[:-1]:
+        name = layout.get("array")
+        count = len(ports.get(name, (name,)))
         if (layout["kind"] != "array_layout" or not layout.get("dtype")
-                or layout.get("exact_shape") != [1] or layout.get("element_shape") != []):
+                or layout.get("exact_shape") != [count] or layout.get("element_shape") != []):
             raise ValueError("Expected typed scalar observation outputs")
-        arrays[layout["array"]] = dict(dtype=layout["dtype"], shape=(1,))
+        arrays[name] = dict(dtype=layout["dtype"], shape=(count,))
     if (set(arrays) != sampled - public or len(arrays) != len(extra) - 1
             or extra[-1]["writes"] != [dict(array=name) for name in arrays]):
         raise ValueError("Inconsistent observation output bindings")
-    return arrays
+    return arrays, ports
 
 
 class ObservedGraph:
     """Prepared payload and capture calls sharing persistent public bindings."""
 
     def __init__(self, module, name, arguments, capacity):
+        from ._runtime import _dtype, _name
+
+        _name(name)
+        if "\n" in name or "\r" in name:
+            raise ValueError("Expected a single-line observed Graph name")
+        # Saving another module to the same directory can leave old plan
+        # files behind. Only pair entries published by this module.
+        if module._source_path.is_dir():
+            inventory = module._source_path / "__content__"
+            try:
+                content = inventory.read_text(encoding="utf8").splitlines()
+            except UnicodeDecodeError:
+                # The ordinary directory writer uses the local text encoding.
+                content = inventory.read_text().splitlines()
+            key = "execution:" + name
+            if content.count(key) != 1 or content.count(key + ".observed") != 1:
+                raise ValueError("Observed plans are missing from the current module inventory")
         payload = module.execution_plan(name)
         capture = module.execution_plan(name + ".observed")
-        arrays = _outputs(payload, capture)
+
+        arrays, ports = _outputs(payload, capture)
+        self._groups = tuple(
+            (key, ports.get(key, (key,)), struct.Struct("=" + str(spec["shape"][0]) + _dtype(spec["dtype"])[1]))
+            for key, spec in arrays.items()
+        )
         shared = dict(arguments)
         self._lock = threading.RLock()
         self._requested = False
@@ -66,10 +101,25 @@ class ObservedGraph:
             self._payload.close()
             raise
 
+    def read(self, lease):
+        """Wait and copy a leased result by port. Host transfers may drain later work."""
+        from ._workspace import WorkspaceLease
+
+        if not isinstance(lease, WorkspaceLease) or lease._pool is not self._pool:
+            raise ValueError("Expected a snapshot lease from this observed Graph")
+        with lease._lock:
+            lease.wait()
+            arrays = lease.arrays
+            result = {}
+            for key, names, layout in self._groups:
+                result.update(zip(names, layout.unpack(arrays[key].read())))
+            return result
+
     def request_observation(self):
         """Coalesce display requests until a requested submission can capture."""
         with self._lock:
-            self._pool._admit()
+            with self._pool._lock:
+                self._pool._admit()
             self._requested = True
 
     def submit(self, *, observations=False):
@@ -82,7 +132,8 @@ class ObservedGraph:
         if type(observations) is not bool and not (type(observations) is str and observations == "requested"):
             raise ValueError("observations must be True, False or 'requested'")
         with self._lock:
-            self._pool._admit()
+            with self._pool._lock:
+                self._pool._admit()
             if observations is True or (observations == "requested" and self._requested):
                 try:
                     lease = self._pool.acquire()

@@ -266,6 +266,7 @@ def export_graph(
         if observations is not None:
             observations.preflight(spec)
             context._names.update(observations.outputs)
+            context._names.update(view["name"] for view in observations.views)
         operation_ends = lower_frozen_graph(context, graph, observations=observations)
         component_initialization_nodes = component_lifecycle.initialization_nodes if component_lifecycle else 0
         component_operation_nodes = component_lifecycle.operation_nodes if component_lifecycle else ()

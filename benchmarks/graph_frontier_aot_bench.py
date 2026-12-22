@@ -78,7 +78,8 @@ def consume(arch, path):
                 values = []
                 for j, ticket in held:
                     keys = ("generation", "depth", "active", "status", "total")
-                    values.append((j, [ticket.arrays["display." + key][0] for key in keys]))
+                    display = run.read(ticket)
+                    values.append((j, [display["display." + key] for key in keys]))
                     ticket.release()
                 end = perf_counter_ns()
                 if i:

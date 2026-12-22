@@ -13,6 +13,7 @@ from contextlib import ExitStack
 import json
 from pathlib import Path
 import random
+import struct
 import sys
 from time import perf_counter_ns
 
@@ -24,7 +25,10 @@ def us(start):
 
 
 def produce(args):
+    from unittest.mock import patch
+
     import taichi_forge as ti
+    from taichi_forge.graph import _graph
     from graph_mpm_probe_bench import _make_kernels, build
 
     args.path.mkdir(parents=True)
@@ -33,7 +37,7 @@ def produce(args):
     module = ti.aot.Module()
     steps = 2 + args.samples * args.rounds
     times = {}
-    for mode in ("hand", "private", "reader", "trace"):
+    for mode in ("hand", "private", "reader", "trace", "retained"):
         start = perf_counter_ns()
         graph, binding, inputs = build(mode, kernels, 4096, 128, mean=True, trace_steps=steps if mode == "trace" else 0)
         ti.sync()
@@ -41,6 +45,9 @@ def produce(args):
         start = perf_counter_ns()
         if mode == "hand":
             module.add_execution_plan(mode, graph)
+        elif mode == "retained":
+            with patch.object(_graph, "_snapshot_only_dispatches", return_value=set()):
+                module.add_observed_graph(mode, graph)
         else:
             module.add_observed_graph(mode, graph)
         times[mode + "_export"] = us(start)
@@ -70,7 +77,9 @@ def consume(args):
         seed = scope.enter_context(np.load(args.path / "seed.npz"))
         jit = scope.enter_context(np.load(args.path / "jit.npz"))
         cases = {}
-        modes = ["manual", "private", "reader", "trace"]
+        modes = ["manual", "private", "reader", "trace", "retained"]
+        if args.reverse:
+            modes[0], modes[1] = modes[1], modes[0]
         for mode in modes:
             state = {}
             for name in module.execution_plan("hand" if mode == "manual" else mode).argument_names:
@@ -84,8 +93,7 @@ def consume(args):
                 hand = scope.enter_context(module.prepare_execution("hand", state))
                 pool = scope.enter_context(module.prepare_workspace_pool(
                     "private.observed", 3, arguments=state,
-                    arrays={"probe." + k: dict(dtype=t, shape=(1,))
-                            for k, t in (("step", "i32"), ("total", "f32"), ("vertical", "f32"))},
+                    arrays={"probe.step": dict(dtype="i32", shape=(1,)), "probe.f32": dict(dtype="f32", shape=(2,))},
                 ))
                 hand.initialize()
                 pool.initialize()
@@ -101,14 +109,20 @@ def consume(args):
             cases[mode] = (state, submit, run, [], [])
 
         def batch(mode, first, count, period):
-            _, submit, _, results, _ = cases[mode]
+            _, submit, run, results, _ = cases[mode]
             start = perf_counter_ns()
             for step in range(first, first + count):
                 capture = bool(period and step % period == 0)
                 ticket = submit(observations=capture)
                 if capture:
-                    ticket.wait()
-                    results.append(tuple(ticket.arrays["probe." + k][0] for k in ("step", "total", "vertical")))
+                    if run is None:
+                        ticket.wait()
+                        arrays = ticket.arrays
+                        results.append((*struct.unpack("=i", arrays["probe.step"].read()),
+                                        *struct.unpack("=ff", arrays["probe.f32"].read())))
+                    else:
+                        snapshot = run.read(ticket)
+                        results.append((snapshot["probe.step"], snapshot["probe.total"], snapshot["probe.vertical"]))
                 if step != first + count - 1:
                     ticket.close()
             returned = perf_counter_ns()
@@ -166,7 +180,7 @@ def consume(args):
         report["saturated_us"] = us(start) / 168
         assert run.info["requested"] and run.info["snapshots"]["available"] == 0
         start = perf_counter_ns()
-        assert held[0].arrays["probe.step"][0] == steps + 1
+        assert run.read(held[0])["probe.step"] == steps + 1
         held[0].release()
         report["release_us"] = us(start)
         start = perf_counter_ns()
@@ -175,8 +189,9 @@ def consume(args):
         report["recovery_us"] = us(start)
         assert not run.info["requested"]
         for delta, lease in zip((2, 3, 172), (*held[1:], fresh)):
-            assert lease.arrays["probe.step"][0] == steps + delta
-            np.testing.assert_allclose(lease.arrays["probe.total"][0], expected, rtol=2e-4)
+            values = run.read(lease)
+            assert values["probe.step"] == steps + delta
+            np.testing.assert_allclose(values["probe.total"], expected, rtol=2e-4)
             lease.release()
         np.testing.assert_allclose(state["history"].to_numpy(), expected * (steps + 172), rtol=2e-4)
         assert run.info["snapshots"]["available"] == 3
@@ -192,5 +207,8 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=18)
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--period", type=int, default=8)
+    parser.add_argument("--reverse", action="store_true", help="Prepare generated plans before the manual control")
     options = parser.parse_args()
+    if options.samples < 1 or options.rounds < 1 or options.period < 0:
+        parser.error("Use positive samples and rounds, and a nonnegative period")
     (produce if options.action == "produce" else consume)(options)

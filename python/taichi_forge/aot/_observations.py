@@ -10,6 +10,7 @@ class ObservedExport:
     def __init__(self):
         self.outputs = {}
         self.optional = set()
+        self.views = []
 
     def preflight(self, spec):
         private = spec.fixed_runtime_args
@@ -26,31 +27,44 @@ class ObservedExport:
         # scratch would depend on the selected slot, even for retained work.
         pending = set(private)
         self.arrays = set()
+        reserved = set(private).union(spec.runtime_arg_names)
         for node in spec.nodes:
             if isinstance(node, graph._CompiledObservationGraphNode):
                 if pending.intersection(node.runtime_arg_names):
                     raise TaichiRuntimeError("Observation precedes the first private write")
-                for _, arg in node._pack_inputs:
-                    port = f"{node.name}.{arg.name}"
-                    if port in self.outputs or port in spec.runtime_arg_names or port in private:
-                        raise TaichiRuntimeError(f"Ambiguous observation output {port!r}")
-                    self.outputs[port] = arg.dtype()
+                for key, dtype, names in node._groups:
+                    ports = [f"{node.name}.{name}" for name in names]
+                    parent = ports[0] if len(ports) == 1 else f"{node.name}.{key}"
+                    if len(ports) > 1:
+                        if parent in ports:
+                            raise TaichiRuntimeError(f"Ambiguous observation output {parent!r}")
+                        self.views.extend(
+                            dict(kind="ndarray_view", name=port, array=parent, offset=i, shape=[1])
+                            for i, port in enumerate(ports)
+                        )
+                    for name in set(ports).union((parent,)):
+                        if name in reserved:
+                            raise TaichiRuntimeError(f"Ambiguous observation output {name!r}")
+                        reserved.add(name)
+                    self.outputs[parent] = (dtype, len(ports))
                 continue
             if isinstance(node, graph._CompiledWhileGraphNode):
                 # Preserve the entire selected region as a mandatory reader.
-                # Its private or nested state cannot rotate with result slots.
+                # A private input must be fresh before loop entry regardless
+                # of trip count. Even a zero-trip region retains its inputs.
                 if (not node.supports_native_submission or node._has_nested_control
-                        or node.fixed_runtime_args or node.snode_tree_dependency_info
-                        or node.recording_runtime_arg_names.intersection(private)):
-                    raise TaichiRuntimeError("Observed loops require a public native single-level body")
-                parts = (node._vulkan_structured,) if node._vulkan_structured is not None else (
-                    node._condition, node._chunks[1],
-                )
+                        or node.snode_tree_dependency_info
+                        or pending.intersection(node.recording_runtime_arg_names)):
+                    raise TaichiRuntimeError("Observed loops require fresh inputs and native single-level control")
+                if node._vulkan_structured is not None:
+                    parts = (node._vulkan_structured,)
+                else:
+                    parts = (node._condition, node._chunks[1]) if node.max_iterations else (node._condition,)
                 for part in parts:
                     if not graph._plain_snapshot_segment(part):
                         raise TaichiRuntimeError("Observed loops require flat scalar/ndarray dispatches")
                     self.arrays.update(arg.name for d in part.recording_dispatches
-                                       for arg in d.args if arg.tag == graph.ArgKind.NDARRAY)
+                                       for arg in d.args if arg.tag == graph.ArgKind.NDARRAY and arg.name not in private)
                 continue
             if (not graph._plain_snapshot_segment(node) or node.snode_tree_dependency_info
                     or node.publication_variant is not None):
@@ -86,8 +100,8 @@ class ObservedExport:
             )
             return
 
-        # One named array per value makes the existing layout constraints
-        # sufficient for allocation. Keep the original inline copy boundary.
+        # Each named port writes one element of a typed result array. Keep
+        # the original inline copy boundary even across multiple batches.
         inputs = [arg for _, arg in node._pack_inputs]
         for i in range(0, len(inputs), 4):
             batch = inputs[i:i + 4]
@@ -106,9 +120,10 @@ class ObservedExport:
         self.payload = ExecutionPlan(kept, resources=context.resources, constraints=constraints or None)
         if set(self.payload.argument_names) != set(public):
             raise TaichiRuntimeError("Observed payload must preserve every public argument")
-        for name, dtype in self.outputs.items():
+        context.resources.extend(self.views)
+        for name, (dtype, count) in self.outputs.items():
             size = core.data_type_size(dtype)
-            constraints.append(dict(kind="array_layout", array=name, dtype=str(dtype), exact_shape=[1],
+            constraints.append(dict(kind="array_layout", array=name, dtype=str(dtype), exact_shape=[count],
                                     element_shape=[], record_bytes=size, alignment=size))
         constraints.append(dict(kind="disjoint_writes", reads=sorted(self.arrays),
                                 writes=[dict(array=name) for name in self.outputs]))

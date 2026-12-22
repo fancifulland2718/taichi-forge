@@ -118,6 +118,46 @@ graph.run({})                       # 正确：该 Graph 没有 runtime argument
 并独立提交。simulation/render overlap 仍须使用 slot/epoch-owned snapshot Field；
 Graph 不增加 data-hazard tracking。
 
+## 部署带观测的 Graph
+
+将 `builder.observe(step, total, vertical, name="probe")` 放在值仍然可用的位置，
+例如原地清理之前。显式记录步号，便于识别迟读结果。在生产端编译一次 Graph。
+
+```python
+# 生产端
+module.add_observed_graph("step", graph)
+module.archive("solver.tcm")
+
+# 独立消费端，公共数组已在 runtime 中分配
+from taichi_forge_runtime.aot import WorkspaceLease
+
+loaded = runtime.load_module("solver.tcm")
+with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
+    step.request_observation()
+    with step.submit(observations="requested") as ticket:
+        ticket.wait()
+        if isinstance(ticket, WorkspaceLease):
+            values = step.read(ticket)
+            print(values["probe.step"], values["probe.vertical"])
+```
+
+- `step` 与 `step.observed` 是复用内核的普通执行计划。预留两个名字并部署完整模块。
+  采样计划额外绑定输出数组。跨步状态通过同一组公共参数传递。
+- `submit()` 执行一步并返回完成票据。指定 `observations=True` 时返回精确结果的租约，
+  满槽则在提交前抛出 `WorkspaceBusyError`。使用 `"requested"` 时，多次请求可以合并。
+  满槽仍执行当步计算，保留待处理请求，直到按需采样成功。
+- 等待或轮询完成后仍可持有租约。调用 `read` 按 `观测名.参数名` 取得主机副本，
+  每个观测的同类型值一次读回。主机传输可能等待之后的提交。读完调用 `release`，
+  放弃结果可用 `discard`，槽位仍须等到设备完成后才能复用。
+- CUDA 和 Vulkan 验证覆盖标量 ndarray 观测、扁平标量及数组调度，以及已选用的单层
+  原生 while 循环。私有标量每步首次使用前须完整覆盖。当前读者或循环条件依赖的
+  生产者在关闭采样时仍保留。无法证明安全的图和输出重名会在导出时被拒绝。
+  既有 `add_execution_plan` 与 `add_graph` 的行为不变。
+
+可用 [MPM 对照](../../benchmarks/graph_observed_aot_bench.py) 和
+[工作队列遍历](../../benchmarks/graph_frontier_aot_bench.py) 分开测量准备、执行和读回。
+每个槽位独立准备资源。短循环使用手工展开和掩码仍可能更快。
+
 ## Native graph 边界
 
 Native graph 支持有意保持窄边界：

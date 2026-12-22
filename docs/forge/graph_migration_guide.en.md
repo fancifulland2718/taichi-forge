@@ -147,6 +147,55 @@ writable Fields and submit independently. Simulation/render overlap still
 requires slot/epoch-owned snapshot Fields; Graph does not add data-hazard
 tracking.
 
+## Deploying a Graph with observations
+
+Keep `builder.observe(step, total, vertical, name="probe")` at the last point
+where the values are available, before destructive cleanup. Include an explicit
+step number to identify delayed results. Compile the Graph once in the producer.
+
+```python
+# Producer
+module.add_observed_graph("step", graph)
+module.archive("solver.tcm")
+
+# Independent consumer, with public arrays allocated on runtime
+from taichi_forge_runtime.aot import WorkspaceLease
+
+loaded = runtime.load_module("solver.tcm")
+with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
+    step.request_observation()
+    with step.submit(observations="requested") as ticket:
+        ticket.wait()
+        if isinstance(ticket, WorkspaceLease):
+            values = step.read(ticket)
+            print(values["probe.step"], values["probe.vertical"])
+```
+
+- The ordinary plans `step` and `step.observed` share kernel entries. Reserve
+  both names and deploy the complete module. Only the capture plan adds result
+  arrays. Keep persistent state in the same public bindings for both paths.
+- `submit()` runs one step and returns a completion ticket. With
+  `observations=True` it returns an exact lease or raises `WorkspaceBusyError`
+  before submission. With `"requested"`, multiple requests coalesce. A full
+  pool runs the payload and leaves the request armed. A request is consumed
+  only by a successful requested capture.
+- Wait or poll completion independently of consumption. Keep the lease until
+  done reading. `read` returns a host copy keyed by `observation.argument`.
+  Same-type values in each observation share a transfer. A host transfer may
+  wait for later submissions too. Release after use or discard an unwanted
+  lease. Discarded slots still require completion before reuse.
+- Tested on CUDA and Vulkan with scalar ndarray observations, flat scalar
+  and ndarray kernels and selected single-level native while regions. Private
+  scalars must be fully overwritten before any use on each replay. A current
+  reader, including a loop condition, keeps its producer even without a sample.
+  Unsupported graphs and output name collisions fail at export. Existing
+  `add_execution_plan` and `add_graph` retain their original contracts.
+
+See the [MPM comparison](../../benchmarks/graph_observed_aot_bench.py) and
+[frontier traversal](../../benchmarks/graph_frontier_aot_bench.py). Compare
+complete steps including transfers and cold preparation. Each slot prepares
+its own resources. A short masked traversal may still favor static unrolling.
+
 ## Native graph boundary
 
 Native graph support is intentionally narrow:
