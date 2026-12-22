@@ -56,6 +56,8 @@ def capabilities():
         "saved_group_protection": True,
         "saved_group_snapshot": True,
         "deferred_read": True,
+        "deferred_read_fanout": True,
+        "deferred_read_snapshot": True,
         "deferred_batch_read": True,
         "strided_deferred_read": True,
         "declared_access": True,
@@ -222,7 +224,8 @@ def _export(array, prog, device, torch):
 class _DeferredRead:
     """One future read. Storage lifetime and execution order are independent."""
 
-    def __init__(self, tensor):
+    def __init__(self, tensor, *, copied=False):
+        self._snapshot_bytes = tensor.nbytes if copied else 0
         self._thread = get_ident()
         self._generation = impl.runtime_generation()
         self._tensor = tensor
@@ -233,6 +236,11 @@ class _DeferredRead:
         # Dropping unsubmitted work cancels it. Never retain the tensor in
         # the callback, or wait for GC to release a completed read.
         self._release = finalize(self, _torch_saved._live.release, *bounds)
+
+    @property
+    def snapshot_bytes(self):
+        """Logical bytes copied for this reservation, available even after close."""
+        return self._snapshot_bytes
 
     @property
     def closed(self):
@@ -265,7 +273,7 @@ class _DeferredRead:
         return self._tensor
 
 
-def defer_torch_cuda_read(value, *, allow_strided=False):
+def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=None):
     """Reserve CUDA data for one later read stage on the submitting thread.
 
     Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...)
@@ -274,18 +282,45 @@ def defer_torch_cuda_read(value, *, allow_strided=False):
     copy policy still apply.
     The read stage orders device work and closes it, even on body exceptions.
     Use close() to cancel before submission. Do not mutate the storage via
-    Torch or other independent writers. No copy, stream wait or save hook.
+    Torch or other independent writers.
+
+    Pass a pending read to reserve an independent reader before the original
+    enters its stage. By default there is no copy, stream wait or save hook.
+    Select storage explicitly in snapshot to copy this value only on overlap.
+    A copy is a read stage: between pipeline stages pass pipeline=pipe,
+    otherwise provide ready input on the current stream. Check snapshot_bytes
+    on the returned handle. Existing reservations keep their original storage.
     """
     import torch
 
     if type(allow_strided) is not bool:
         raise TypeError("allow_strided must be a bool")
     prog, device, _, _ = _streams()
+    targets = ()
+    if not isinstance(snapshot, tuple) or snapshot:
+        targets = _snapshot_buffers(snapshot, prog, device, torch, allow_views=True)
+    if pipeline is not None:
+        if not isinstance(pipeline, _TorchCudaPipeline):
+            raise TypeError("Expected a Torch CUDA pipeline")
+        pipeline._check_submission()
     exported = isinstance(value, _ACCESS_ARRAYS)
     if exported:
         value = _export(value, prog, device, torch)
+    elif isinstance(value, _DeferredRead):
+        value = value._resolve()
     _check_deferred(value, device, torch, allow_strided)
-    return _DeferredRead(value if exported else value.detach())
+    tensor = value if exported else value.detach()
+    if targets and _torch_saved._overlaps(_torch_saved.span(tensor), map(_torch_saved.span, targets)):
+        # Read the resolved view, not the handle. The original reader can
+        # still be outstanding when this independent snapshot is consumed.
+        with torch.inference_mode(False):
+            if pipeline is None:
+                with torch_cuda_access(reads=(tensor,)):
+                    result = tensor.clone()
+            else:
+                result = pipeline.apply(torch.clone, tensor)
+        return _DeferredRead(result, copied=True)
+    return _DeferredRead(tensor)
 
 
 def _check_deferred(value, device, torch, allow_strided):
@@ -433,17 +468,17 @@ def _backward_access(tensors, writes, pipeline):
             yield writes if resolved is None else resolved[len(tensors) :]
 
 
-def _snapshot_buffers(snapshot, prog, device, torch, *, group=False):
+def _snapshot_buffers(snapshot, prog, device, torch, *, allow_views=False):
     if isinstance(snapshot, (torch.Tensor, Ndarray, ExternalDenseView, _DeferredRead)):
         raise TypeError("Pass a sequence of snapshot buffers")
     # Selecting a queued input does not enter its read stage or cancel it.
-    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch, [] if group else None)
+    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch, [] if allow_views else None)
     for tensor in buffers:
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
             raise TypeError(f"Expected snapshot buffers on {device}")
         if tensor.layout != torch.strided or tensor.is_nested:
             raise BufferError("Expected dense strided snapshot buffers")
-        if not group and not tensor.is_contiguous():
+        if not allow_views and not tensor.is_contiguous():
             raise BufferError("Expected compact snapshot buffers")
     # A caller may rebind its wrapper or finish a deferred read while the
     # policy is active. Pin the selected allocations only through forward.
@@ -487,7 +522,7 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
     prog, device, current, _ = _streams()
     targets = ()
     if not isinstance(snapshot, tuple) or snapshot:
-        buffers = _snapshot_buffers(snapshot, prog, device, torch, group=True)
+        buffers = _snapshot_buffers(snapshot, prog, device, torch, allow_views=True)
         targets = tuple(map(_torch_saved.span, buffers))
     with _torch_saved.collect(device, current.cuda_stream, targets) as group:
         if protect:
@@ -819,12 +854,15 @@ class _TorchCudaPipeline:
         self._busy = False
         self._active_access = None
 
-    @contextmanager
-    def _submission(self):
+    def _check_submission(self):
         if self._thread != get_ident() or self._generation != impl.runtime_generation():
             raise RuntimeError("Torch CUDA pipeline is closed, on another thread or from a previous runtime")
         if self._busy:
             raise RuntimeError("Cannot submit nested stages to a Torch CUDA pipeline")
+
+    @contextmanager
+    def _submission(self):
+        self._check_submission()
         self._busy = True
         try:
             yield
