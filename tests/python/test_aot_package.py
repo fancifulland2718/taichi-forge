@@ -22674,6 +22674,47 @@ class Model:
         a.update(4, p, q, 4.0)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+@pytest.mark.parametrize("constructor", [
+    "ti.Vector.ndarray(n, ti.f32, shape=n)",
+    "ti.Matrix.ndarray(2, 2, ti.f32, shape=n, m=2)",
+])
+def test_package_tensor_ndarray_rejects_unproven_elements(tmp_path, monkeypatch, constructor):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", constructor)
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="Runtime projection"):
+        ti.aot.export_package(package, tmp_path / "sdk", arch=ti.cpu)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_tensor_ndarray_constructors_preserve_element_and_shape(tmp_path, monkeypatch):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", "ti.Vector.ndarray(3, ti.f32, n)")
+    source = source.replace("ti.ndarray(Mat, shape=n)", "ti.Matrix.ndarray(2, m=2, dtype=ti.f32, shape=n)")
+    source += """
+def scratch(n):
+    seen = []
+    def extent():
+        seen.append(n)
+        return n, 2
+    values = ti.Vector.ndarray(shape=extent(), dtype=ti.i32, n=4)
+    return values, seen
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    output = tmp_path / "sdk"
+    ti.aot.export_package(package, output, arch=ti.cpu, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, output) as code:
+        for n in (3, 7):
+            model = code.host.Model(n)
+            model.step()
+            np.testing.assert_array_equal(model.vectors.to_numpy(), [[4, 6, 8]] * n)
+            np.testing.assert_array_equal(model.matrices.to_numpy(), [[[3, 6], [9, 15]]] * n)
+            values, seen = code.host.model.scratch(n)
+            assert seen == [n]
+            assert values.shape == (n, 2) and values.element_shape == (4,)
+            assert values.to_numpy().dtype == np.int32
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_preserves_host_ndarray_annotations_without_frontend(tmp_path, monkeypatch):
     source = COMPOUND_SOURCE

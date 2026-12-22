@@ -588,6 +588,10 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
         nested, target_reference = _module_syntax(module, tree, kind)
     else:
         nested, target_reference = build_cache.module_syntax(module, source, lambda: _module_syntax(module, tree, kind))
+    from ._package_types import normalize_tensor_arrays
+
+    if "ndarray" in source:
+        normalize_tensor_arrays(tree, kind, _DTYPES)
     construction = materialize_inherited_construction(tree, namespace, module, _fail, kind)
     construction.extend(discover_construction_methods(tree, namespace, module, _fail, kind))
     tree._package_portable = target is None
