@@ -3,6 +3,10 @@
 The solver records every terminal state. An optional display counts reached
 cells before the next traversal resets them. A second exact reader makes
 that reduction mandatory. The masked control unrolls the same level kernels.
+Shared retains probe elision but uses one exclusive scalar across captures.
+Use --rounds 4 --period 1 to fill the default ring before every poll.
+Inclusive cost covers build, warm-up and all timed cycles. The first case
+also pays for common kernel compilation.
 Each p50/p95 vector reports submission and completion per traversal, wait
 per batch and full cycle per traversal including the final display poll, in
 microseconds. The dedicated device window disables capture. Level slots are
@@ -213,6 +217,11 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         # Same control graph and exclusive storage, prior scheduling policy.
         with patch.object(_graph, "_optional_control_segments", return_value={}):
             graph = builder.compile()
+    elif mode == "shared":
+        # Keep idle elision, but serialize every accepted display on one scalar.
+        with patch.object(_graph._GraphExecutable, "prepare_probe_region"):
+            graph = builder.compile()
+        graph._slot_local_probes = False
     else:
         graph = builder.compile()
     return graph, graph.bind(args), args
@@ -277,7 +286,7 @@ def main():
     refs = [reference(a.side, a.budget, k) for k in schedule]
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     ops = kernels(a.side, a.device_range)
-    modes = ["hand", "control", "masked", "probe", "retained", "reader"]
+    modes = ["hand", "control", "masked", "probe", "shared", "retained", "reader"]
     cases, times, rows = {}, {}, {}
     delivered = {mode: [] for mode in modes}
     steps = 2 + a.samples * a.rounds
@@ -287,6 +296,7 @@ def main():
                             early_history=a.early_history)
         rows[mode] = dict(build_ms=(perf_counter_ns() - start) / 1e6)
         times[mode] = []
+        warm_start = perf_counter_ns()
         rows[mode]["cold_us"] = batch(cases[mode], 0, 1, -1, [])[1]
         capture = mode not in ("hand", "control") and a.period > 0
         duration = batch(cases[mode], 1, 1, 1 if capture else -1, [])[1]
@@ -294,6 +304,7 @@ def main():
             rows[mode]["first_capture_us"] = duration
             first = cases[mode][0].poll_observations()
             assert first.values["display"]["generation"] == 1
+        rows[mode]["warm_us"] = (perf_counter_ns() - warm_start) / 1000
     rng = random.Random(217)
     for n in range(a.samples):
         rng.shuffle(modes)
@@ -318,6 +329,10 @@ def main():
     for mode, (graph, bound, args) in cases.items():
         row = rows[mode]
         row["p50"], row["p95"] = np.percentile(times[mode], (50, 95), axis=0).tolist()
+        cycles = np.asarray(times[mode])[:, 3]
+        row["mean_us"] = float(cycles.mean())
+        row["inclusive_us"] = float((row["build_ms"] * 1000 + row["warm_us"] + cycles.sum() * a.rounds) / steps)
+        row["first_batch_ms"] = float(cycles[0] * a.rounds / 1000)
         stats = graph.execution_stats()
         m = stats.memory
         row.update(path=stats.execution_path, leases=m.workspace_lane_acquisitions, waits=m.internal_storage_waits,
@@ -328,9 +343,15 @@ def main():
             row["displayed_kinds"] = sorted({schedule[i % len(schedule)] for i in delivered[mode]})
             if mode in ("reader", "retained"):
                 assert m.workspace_lane_acquisitions == steps
-            elif mode in ("probe", "masked"):
+            elif mode in ("probe", "masked", "shared"):
                 assert row["pending"] == 0
-                assert m.workspace_lane_acquisitions == row["delivered"] + row["superseded"]
+                slots = graph._instance._observation_arena._slots
+                row["local_bytes"] = sum(slot.get("probe_bytes", 0) for slot in slots)
+                row["local_captures"] = sum(slot.get("probe_captures", 0) for slot in slots)
+                assert row["local_bytes"] <= 4 * len(slots)
+                if mode == "shared":
+                    assert not row["local_bytes"] and not row["local_captures"]
+                assert m.workspace_lane_acquisitions + row["local_captures"] == row["delivered"] + row["superseded"]
         assert args["generation"][None] == steps
         # Dedicated counter window. Validate the entire distance field after each shape.
         before = ti.runtime.stats()
@@ -355,11 +376,23 @@ def main():
             row.update(submit_waits=returned - start, tail_waits=ended - returned)
         for generation in range(steps + 1, steps + len(schedule) + 1):
             ref, field = refs[generation % len(refs)]
-            ticket = graph.submit(bound, observations=mode not in ("hand", "control"))
+            capture = generation == steps + 1 and mode not in ("hand", "control")
+            if capture:
+                graph.request_observation()
+                before = ti.runtime.stats().submission.graph_backend_submissions
+                ticket = graph.submit(bound, observations="requested")
+                row["capture_submissions"] = ti.runtime.stats().submission.graph_backend_submissions - before
+            else:
+                ticket = graph.submit(bound, observations=mode not in ("hand", "control"))
             ticket.wait()
             np.testing.assert_array_equal(args["distance"].to_numpy(), field)
             if mode not in ("hand", "control"):
-                display = ticket.observations()["display"]
+                if capture:
+                    sample = graph.poll_observations()
+                    assert sample.sequence == ticket.sequence
+                    display = sample.values["display"]
+                else:
+                    display = ticket.observations()["display"]
                 assert display["generation"] == generation
                 assert tuple(display[key] for key in ("depth", "active", "status", "total")) == ref
         records = args["history"].to_numpy().reshape(-1, 4)

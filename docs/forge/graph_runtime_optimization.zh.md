@@ -216,6 +216,38 @@ python benchmarks/graph_frontier_bench.py --arch cuda --schedule short --budget 
 前三项依次是每次遍历的提交返回、含完成耗时和整批的尾部等待。检查
 `displayed_kinds`、`superseded` 和 `host`，避免把读到更少结果误当成等量加速。
 
+### 连续采样与工作区占用
+
+JIT 的 `observations="latest"` 和已收到请求的 `"requested"` 在提交前先尝试取得
+观测槽。若只有显示会使用整组私有标量，且能证明每个值在本次读取前都会完整重写，
+当原工作区仍在使用时，Forge 可以把这组标量绑定到已经取得的槽。槽位复用仍须等
+原完成信号就绪。标量随槽保留，计入 `persistent_observation_bytes`，不会额外读回。
+槽满时保留原有的合并规则。需要每份结果时仍用精确票据并承担相应的背压。
+
+此选择限于默认自动单通道等待策略和 2 至 4 个观测槽。Vulkan 可用于普通回放和
+已支持的设备控制。CUDA 要求能把唯一条件循环之后的单次观测连同后续命令按原顺序
+录入同一张条件图，按槽缓存。掩码试选、遥测、显式通道、指定存储方案和外部所有者
+保留原路径。增加前值读取、当步读者或不确定写入都可能让原工作区重新成为必需。
+回退只发生在确认后端未执行时。执行异常向调用方传递。
+
+```sh
+python benchmarks/graph_frontier_bench.py --arch cuda --early-history --rounds 4 --period 1 --samples 90
+python benchmarks/graph_mpm_display_bench.py --arch vulkan --rounds 3 --samples 112 --backlog
+```
+
+在两个后端分别运行。每批采样次数不超过 `TI_GRAPH_OBSERVATION_SLOTS`，以便核验
+每批最后一次请求确实交付。前沿的 `shared` 仍跳过停读时的归约，只保留原共享工作区。
+`capture_submissions` 在计时外单测一次请求。`inclusive_us` 计入各图构造、预热、
+批尾等待和轮询，首个模式还会承担共用内核的首次编译成本。计入的已知字节不含
+驱动内部占用。比较 `local_bytes`、`local_captures`、`waits` 和整步时间，
+提交返回提前可能只是把等待移到了批尾。
+
+MPM 对照在原地清空网格前取质量和质量加权速度。`public` 由应用提供标量，
+`private` 使用自动选择，`reader` 每步累积质量。CUDA 的 `trial` 仅在基准中
+覆盖代价选择，仍须通过相同的依赖证明。直线 CUDA 图在这组负载上用独立标量
+返回更早、完成更迟，默认保留共享工作区。`--backlog` 在计时后用精确票据占满槽，
+检查停读期间的占用、恢复采样的代次以及未交付的精确结果。
+
 ### 在一份 CUDA 循环定义上比较两种执行方式
 
 对于已经允许 `masked_execution=True` 的循环，使用 `lowering_mode="auto"`，
