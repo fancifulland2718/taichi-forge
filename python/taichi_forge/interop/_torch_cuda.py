@@ -134,6 +134,7 @@ class _WorkerCall:
     def close(self):
         # A retained join error can keep its last iterated call alive.
         self.results = ()
+        self.event = None
         self.writes.close()
         self.inputs.close()
 
@@ -149,6 +150,7 @@ class _TorchCudaWorkers:
         self._events = {}
         self._calls = {}
         self._pending = {}
+        self._read_index = None
         self._submitted = 0
         self._joined = {}
         self._outputs = _torch_saved._Intervals()
@@ -220,6 +222,7 @@ class _TorchCudaWorkers:
                 raise ValueError("Consume worker results only after group exit or explicit join")
             call = _WorkerCall(sources)
             call.reads = call.inputs.enter_context(_torch_saved.external_access(inputs, ()))
+            self._read_index = None
             self._calls[call] = None
             for bounds in sources:
                 self._sources.acquire(*bounds)
@@ -296,14 +299,27 @@ class _TorchCudaWorkers:
         if not targets:
             return 0
 
-        selected = []
-        for call in self._calls:
-            # Match the actual view, not the allocation used to check
-            # freshness. Other rows of the allocation can stay in flight.
-            if any(_torch_saved._overlaps(bounds, targets) for bounds in call.reads):
-                if not call.results:
-                    raise RuntimeError("A failed worker call still reads this buffer. Exit the group first.")
-                selected.append(call)
+        # Match the actual views. A different row of the same allocation
+        # can stay in flight. Index a large queue only for range queries.
+        if len(self._calls) > 16:
+            if self._read_index is None:
+                self._read_index = _torch_saved._ReadIndex(
+                    (call, lo, hi) for call in self._calls for lo, hi in call.reads if lo < hi
+                )
+            # New submissions invalidate the index. Retired readers have
+            # empty reads and keep no tensors alive in the old entries.
+            selected = {
+                call
+                for lo, hi in targets
+                for call, start, end in self._read_index.candidates(lo, hi)
+                if call.reads and lo < end and start < hi
+            }
+        else:
+            selected = [
+                call for call in self._calls if any(_torch_saved._overlaps(bounds, targets) for bounds in call.reads)
+            ]
+        if any(not call.results for call in selected):
+            raise RuntimeError("A failed worker call still reads this buffer. Exit the group first.")
         self._wait_for_calls(selected)
         for call in selected:
             self._release_reads(call)
@@ -343,6 +359,7 @@ class _TorchCudaWorkers:
             self._events.clear()
             self._pending.clear()
             self._joined.clear()
+            self._read_index = None
             self._outputs = self._sources = None
             for call in reversed(self._calls):
                 call.close()

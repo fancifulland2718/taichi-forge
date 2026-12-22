@@ -517,3 +517,29 @@ def test_worker_join_reads_does_not_release_tickets_other_groups_or_backward():
             x.zero_()
     torch.testing.assert_close(grad, torch.full_like(grad, 2))
     torch.testing.assert_close(other, torch.full_like(other, -2))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_reads_indexes_overlapping_ranges_and_later_submissions():
+    torch = _torch()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    bank = torch.full((48, 16), 3.0, device="cuda")
+    with ti.interop.torch_cuda_workers() as workers:
+        enclosing = workers.apply(streams[0], torch.sum, bank)
+        rows = [workers.apply(streams[i % 2], torch.square, row) for i, row in enumerate(bank)]
+        assert workers.join_reads(bank[40], bank[41], bank[40]) == 3
+        assert workers.join_reads(bank[40]) == 0
+        workers.join(rows[3])
+        assert workers.join_reads(bank[3]) == 0
+        later = workers.apply(streams[1], torch.neg, bank[40])
+        assert workers.join_reads(bank[40]) == 1
+        assert workers.join_reads(bank[41]) == 0
+        with ti.interop.torch_cuda_access(writes=(bank[40:42],)):
+            bank[40:42].zero_()
+        assert workers.join_reads(bank) == 45
+        with ti.interop.torch_cuda_access(writes=(bank,)):
+            bank.zero_()
+        workers.join(enclosing, later)
+    assert enclosing.item() == 48 * 16 * 3
+    torch.testing.assert_close(later, torch.full_like(later, -3))
+    torch.testing.assert_close(torch.stack(rows), torch.full_like(bank, 9))

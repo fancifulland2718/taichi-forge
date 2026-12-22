@@ -246,13 +246,32 @@ class _Packed:
 _collectors = local()
 
 
+class _ReadIndex:
+    """Narrow an immutable batch of (reader, start, end) spans for repeated lookups."""
+
+    def __init__(self, ranges):
+        self.ranges = sorted(ranges, key=lambda entry: entry[1])
+        self.starts = [start for _, start, _ in self.ranges]
+        self.ends = []
+        last = 0
+        for _, _, end in self.ranges:
+            # A long enclosing read can end after many later starts.
+            last = max(last, end)
+            self.ends.append(last)
+
+    def candidates(self, lo, hi):
+        first = bisect_right(self.ends, lo)
+        stop = bisect_left(self.starts, hi)
+        return self.ranges[first:stop]
+
+
 class _ReadStage:
     """One nestable set of declared inputs, indexed only if a save needs it."""
 
     def __init__(self, tensors):
         self.tensors = tensors
         self.ranges = None
-        self.starts = None
+        self.index = None
 
     def candidates(self, lo, hi):
         if self.ranges is None:
@@ -260,19 +279,11 @@ class _ReadStage:
             return self.ranges
         if len(self.ranges) <= 16:
             return self.ranges
-        if self.starts is None:
+        if self.index is None:
             # Amortize sorting only when a large declaration saves again.
-            self.ranges = sorted(self.ranges, key=lambda entry: entry[1])
-            self.starts = [start for _, start, _ in self.ranges]
-            self.ends = []
-            last = 0
-            for _, _, end in self.ranges:
-                # A long enclosing read can end after many later starts.
-                last = max(last, end)
-                self.ends.append(last)
-        first = bisect_right(self.ends, lo)
-        stop = bisect_left(self.starts, hi)
-        return self.ranges[first:stop]
+            self.index = _ReadIndex(self.ranges)
+            self.ranges = self.index.ranges
+        return self.index.candidates(lo, hi)
 
     def __enter__(self):
         self.previous = getattr(_collectors, "reads", ())
@@ -280,7 +291,7 @@ class _ReadStage:
 
     def __exit__(self, *exc):
         _collectors.reads = self.previous
-        del self.previous, self.tensors, self.ranges
+        del self.previous, self.tensors, self.ranges, self.index
 
 
 def _read_versions(value, bounds):
