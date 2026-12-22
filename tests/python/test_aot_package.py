@@ -19219,6 +19219,29 @@ class Model:
             np.testing.assert_array_equal(a.out.to_numpy(), np.full(7, 159))
         np.testing.assert_array_equal(b.out.to_numpy(), np.full(7, 14))
 
+        if graph:
+            from taichi_forge_runtime.aot._package_graph import Arg, ArgKind
+
+            # One declaration selects constant positions. Repeated uses in the
+            # same plan must still specialize for each instance's shape and policy.
+            small, large = code.host.Model(5, 0), code.host.Model(9, 1)
+            builder = code.graph_builder()
+            for owner in (small, large, small):
+                builder.dispatch(owner.step, Arg(ArgKind.SCALAR, "delta", "i32"))
+            mixed = builder.compile()
+            mixed.run(dict(delta=1))
+            np.testing.assert_array_equal(small.out.to_numpy(), np.full(5, 6))
+            np.testing.assert_array_equal(large.out.to_numpy(), np.full(9, 7))
+            large.policy = 0
+            with pytest.raises(ValueError, match="Plan parameter.*changed"):
+                mixed.run(dict(delta=1))
+            large.policy = 1
+            small.live = 5
+            mixed.run(dict(delta=2))
+            np.testing.assert_array_equal(small.out.to_numpy(), np.full(5, 20))
+            np.testing.assert_array_equal(large.out.to_numpy(), np.full(9, 15))
+            mixed.close()
+
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_core_consumes_caller_jit_storage_without_allocation_sources(tmp_path, monkeypatch):
