@@ -6311,6 +6311,23 @@ def _snapshot_control_reads(node, names):
         candidates = names.difference(node._vulkan_branch.recording_runtime_arg_names)
     else:
         return set()
+    return _snapshot_packet_reads(packets, candidates)
+
+
+def _snapshot_arm_reads(node, names):
+    """Retain a pre-branch definition for any possible arm, including default."""
+    arms = getattr(node, "_native_branches", None)
+    if not names or arms is None:
+        return set()
+    # The plain arm recording precedes insertion of Vulkan gates and
+    # contains every source dispatch. Exclude the entire condition (also
+    # the selector and any ordered loop prefix) and inspect all arms,
+    # regardless of which one ran on the last invocation.
+    candidates = (names & arms.recording_runtime_arg_names) - node._condition.recording_runtime_arg_names
+    return _snapshot_packet_reads((arms,), candidates)
+
+
+def _snapshot_packet_reads(packets, candidates):
     if not candidates:
         return set()
     seen = set()
@@ -6420,7 +6437,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # scalar below, including every use inside an ordered decision.
     phases = {name: [] for name in private} if fresh is not None else {}
     selectors = set()
-    cuda_inputs = set()
+    pinned_inputs = set()
     checked = {}
     uses = {}
     records = []
@@ -6448,12 +6465,15 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                 selector = _fresh_branch_selector(node, phases.keys() - first_snapshot.keys(), prove)
                 if selector is not None:
                     selectors.add(selector)
-            reads = _snapshot_control_reads(node, names & first_use.keys() & phases.keys())
-            if not vulkan_control:
-                # Separating a later definition does not authorize changing
-                # the captured address used by a CUDA loop.
-                cuda_inputs.update(reads)
-                non_readers.update(reads)
+            inputs = names & first_use.keys() & phases.keys()
+            reads = _snapshot_control_reads(node, inputs)
+            arm_reads = _snapshot_arm_reads(node, inputs)
+            # Separating a later definition does not authorize changing
+            # the address used by a recorded branch arm or a CUDA loop.
+            pinned = arm_reads if vulkan_control else reads | arm_reads
+            pinned_inputs.update(pinned)
+            non_readers.update(pinned)
+            reads.update(arm_reads)
             for name in names:
                 if name not in reads:
                     non_readers.add(name)
@@ -6593,7 +6613,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         spec._has_optional_phase = not definitions.keys().isdisjoint(skip)
         for key in skip:
             fresh.update(candidates[key])
-        fresh.difference_update(cuda_inputs)
+        fresh.difference_update(pinned_inputs)
     return skip
 
 

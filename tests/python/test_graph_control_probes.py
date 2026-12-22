@@ -1428,3 +1428,118 @@ def test_fixed_snapshot_parameters_survive_control_and_slot_reuse(monkeypatch, r
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("kind", ["if", "switch", "ordered"])
+@pytest.mark.parametrize("use", ["read", "write", "unknown", "previous", "both"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def choose(choice: S, flag: S):
+        flag[None] = choice[None]
+
+    @ti.kernel
+    def save(total: S, result: S):
+        result[None] = total[None]
+
+    @ti.kernel
+    def other(total: S, result: S, write: ti.template()):
+        if ti.static(write):
+            total[None] += 5
+        result[None] = -total[None]
+
+    @ti.kernel
+    def bump(x: V):
+        for i in x:
+            x[i] += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, y = port("x", (3,)), port("y", (3,))
+    flag, choice, result = port("flag"), port("choice"), port("result")
+    total = b.private_ndarray("total", ti.i32, ())
+    if use == "previous":
+        b.observe(total, name="old")
+    b.dispatch(bump, x)
+    b.dispatch(measure, x, total)
+    b.observe(total, name="first")
+    cond, yes, no = (b.create_sequential() for _ in range(3))
+    if kind == "ordered":
+        counter, limit, pred = port("counter"), port("limit"), port("pred")
+        loop, body = b.create_sequential(), b.create_sequential()
+        loop.dispatch(evaluate, counter, limit, pred)
+        body.dispatch(advance, y, counter)
+        cond.while_loop(loop, body, predicate=pred, counter=counter, max_iterations=2,
+                        control_inputs=(counter, limit), carried_state=(y, counter))
+    cond.dispatch(choose, choice, flag)
+    yes.dispatch(save, total, result)
+    no.dispatch(other, total, result, template_args=dict(write=use == "write"))
+    if kind == "if":
+        b.if_then_else(cond, yes, predicate=flag, else_region=no)
+    else:
+        b.switch(cond, [yes], selector=flag, default_region=no)
+    b.dispatch(bump, y)
+    b.dispatch(measure, x, total)
+    b.observe(total, name="last")
+    if use == "both":
+        b.dispatch(save, total, port("saved"))
+
+    with monkeypatch.context() as patch:
+        if use == "unknown":
+            original = _graph._snapshot_dispatch_effects
+
+            def missing(node):
+                if "result" in node.recording_runtime_arg_names:
+                    return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
+                return original(node)
+
+            patch.setattr(_graph, "_snapshot_dispatch_effects", missing)
+        g = b.compile()
+    assert not (g._slot_local_probes or g._reuse_idle_probes or g._optional_snapshot_workspace)
+    previous = 23
+    g._instance._fixed_runtime_args["total"].fill(previous)
+    args["x"].fill(0)
+    args["y"].fill(0)
+    bound = g.bind(args)
+    held = []
+    value = 0
+    for i in range(11):
+        take = i % 3 != 2
+        alias = i in (1, 2, 4, 7, 9)
+        args["choice"].fill(int(take if kind == "if" else not take))
+        depth = 0
+        if kind == "ordered":
+            args["counter"].fill(0)
+            args["limit"].fill(i % 4)
+            depth = min(2, i % 4)
+        capture = i in (0, 3, 5, 8, 10)
+        t = g.submit(dict(args, y=args["x"]) if alias else bound, observations=capture)
+        t.wait()
+        first = value + 3
+        value = first + (3 + depth if alias else 0)
+        assert args["result"][None] == (first if take else -first - 5 * (use == "write"))
+        if kind == "ordered":
+            assert args["counter"][None] == depth
+        if use == "both":
+            assert args["saved"][None] == value
+        if capture:
+            record = dict(first=dict(total=first), last=dict(total=value))
+            if use == "previous":
+                record["old"] = dict(total=previous)
+            held.append((t, record))
+        else:
+            skips = g._instance._executable.last_skipped
+            assert sum(n.dispatch_count - (p.dispatch_count if p else 0)
+                       for n, p in dict(skips).items()) == int(use == "read")
+        previous = value
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
