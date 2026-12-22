@@ -63,6 +63,7 @@ def capabilities():
         "strided_deferred_read": True,
         "declared_access": True,
         "readback": True,
+        "pipeline_readback": True,
         "worker_handoff": True,
         "worker_apply": True,
         "worker_join": True,
@@ -834,7 +835,12 @@ def torch_cuda_readback(sources):
     CUDA first. Inspect packed_bytes and host_bytes separately. Use
     done() to poll and wait() to obtain CPU tensors, even out of order.
     Neither submission nor polling requests a device synchronization.
+    For values shared inside a CUDA pipeline, use pipeline.readback().
     """
+    return _readback(sources, None)
+
+
+def _readback(sources, pipeline):
     import torch
 
     if not isinstance(sources, (tuple, list)) or not sources:
@@ -865,13 +871,23 @@ def torch_cuda_readback(sources):
 
     shapes = tuple(value.shape for value in values)
     sizes = tuple(value.numel() for value in values)
-    with _torch_saved.external_access(values, ()):
+    with _torch_saved.external_access(values, ()) as bounds:
         host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
-        order = _handoff(default, current, drain_on_return_error=True) if native else nullcontext()
+        event = None
+        if pipeline is None:
+            order = _handoff(default, current, drain_on_return_error=True) if native else nullcontext()
+        else:
+            # The single-source transfer is also the pipeline's last read.
+            # A packed transfer has a separate, earlier last use.
+            if len(values) == 1:
+                event = torch.cuda.Event()
+            order = pipeline._stage(current, [(lo, hi, False) for lo, hi in bounds], completion=event)
         if deferred:
             bindings = {src: val for src, val in zip(sources, values) if isinstance(src, _DeferredRead)}
             order = _consume_deferred(order, bindings, bindings=bindings)
         with order:
+            if native and pipeline is not None:
+                pipeline._pin_foreign(current, values, ())
             if len(values) == 1:
                 host.copy_(values[0].view(-1), non_blocking=True)
             else:
@@ -880,7 +896,8 @@ def torch_cuda_readback(sources):
         # the copy. Return the native stream dependency at the end of packing.
         if len(values) > 1:
             host.copy_(packed, non_blocking=True)
-        event = current.record_event()
+        if event is None:
+            event = current.record_event()
     return _CudaReadback(event, host, shapes, sizes)
 
 
@@ -1495,7 +1512,7 @@ class _TorchCudaPipeline:
         self._wait(stream, waits)
 
     @contextmanager
-    def _stage(self, stream, ranges):
+    def _stage(self, stream, ranges, *, completion=None):
         order = self._order
         if order.sequence >= order.next_sweep:
             order.next_sweep = order.sequence + 32
@@ -1509,7 +1526,11 @@ class _TorchCudaPipeline:
             order.sequence += 1
             key = stream.cuda_stream
             try:
-                stamp = (order.sequence, stream.record_event())
+                if completion is None:
+                    completion = stream.record_event()
+                else:
+                    stream.record_event(completion)
+                stamp = (order.sequence, completion)
             except BaseException:
                 # There is no event for peers or a later retry to wait on.
                 # Complete this stream before dropping any native pins,
@@ -1555,6 +1576,18 @@ class _TorchCudaPipeline:
             if src != key and lo < end and start < hi and seq > seen.get(src, -1) and not event.query():
                 return "pending"
         return "ordered"
+
+    def readback(self, sources):
+        """Snapshot a read stage on the current stream, including peer writes.
+
+        Accept the same compact sources and return the same host ticket as
+        torch_cuda_readback. Subsequent pipeline writes wait for the source
+        read, not for later host consumption. For a packed batch only the
+        packing step uses the original sources. Wait for the ticket even
+        if the pipeline has already returned.
+        """
+        with self._submission():
+            return _readback(sources, self)
 
     def launch_batch(self, commands, *, pack_inputs=False):
         """Order a batch by its original ranges, with no immediate return edge.
@@ -1733,6 +1766,19 @@ class _TorchCudaPipeline:
             ranges.append((*bounds, write))
         return bounds
 
+    def _pin_foreign(self, stream, reads, writes):
+        if stream.cuda_stream != self._default.cuda_stream:
+            # record_stream protects Torch allocator blocks only. A
+            # DLPack storage owns the independent CUDA lease instead.
+            # Keep the storage, not its mutable Tensor wrapper, until
+            # completion or a return edge to the deallocation stream.
+            for tensors, write in ((reads, False), (writes, True)):
+                for tensor in tensors:
+                    storage = tensor.untyped_storage()
+                    if not storage.resizable() and tensor.nbytes:
+                        lo, hi = _torch_saved.span(tensor)
+                        self._loans[stream.cuda_stream, lo, hi, write] = storage
+
     @contextmanager
     def _access(self, reads, writes, *, backward=False):
         import torch
@@ -1762,17 +1808,7 @@ class _TorchCudaPipeline:
             if backward:
                 order = _backward_order(order, reads, writes)
             with _consume_deferred(order, deferred) if deferred else order:
-                if stream.cuda_stream != self._default.cuda_stream:
-                    # record_stream protects Torch allocator blocks only. A
-                    # DLPack storage owns the independent CUDA lease instead.
-                    # Keep the storage, not its mutable Tensor wrapper, until
-                    # completion or a return edge to the deallocation stream.
-                    for tensors, write in ((reads, False), (writes, True)):
-                        for tensor in tensors:
-                            storage = tensor.untyped_storage()
-                            if not storage.resizable() and tensor.nbytes:
-                                lo, hi = _torch_saved.span(tensor)
-                                self._loans[stream.cuda_stream, lo, hi, write] = storage
+                self._pin_foreign(stream, reads, writes)
                 self._active_access = stream, ranges, reads, writes, origins
                 try:
                     with _torch_saved._ReadStage(reads):
@@ -1942,7 +1978,7 @@ def torch_cuda_pipeline(*, allow_strided=False, share=None):
     """Order a step of strict Forge batches and declared Torch operations.
 
     Bring storage ready on the entering stream. Within the scope use only
-    launch_batch, apply and access stages for shared data. Publish fresh
+    launch_batch, apply, readback and access stages for shared data. Publish fresh
     outputs inside their producing stage for use by later stages. On exit
     both Forge and the entering stream receive the return dependency
     without a host wait.
