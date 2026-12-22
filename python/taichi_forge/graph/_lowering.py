@@ -1074,7 +1074,7 @@ def _node(context, node, *, dispatch_offsets=None, gated_body_begin=None):
         raise TaichiRuntimeError("AOT execution Graph has unreconstructed fixed bindings")
 
 
-def lower_frozen_graph(context, graph):
+def lower_frozen_graph(context, graph, *, observations=None):
     """Lower one complete selected recipe for either an artifact or a live loan.
 
     Both owners require the same control boundaries and reconstructed binding
@@ -1087,7 +1087,10 @@ def lower_frozen_graph(context, graph):
     context.declare_recipe_bindings(graph)
     operation_ends = []
     for node in spec.nodes:
-        _node(context, node)
+        if observations is None:
+            _node(context, node)
+        else:
+            observations.emit(context, node, _node)
         operation_ends.append(len(context.operations))
     context.source_arrays.validate_used(spec.runtime_arg_names)
     context.source_resources.validate_used()

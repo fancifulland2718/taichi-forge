@@ -625,6 +625,30 @@ class Module:
         self._initial_root_data.update(pending)
         self._data_payloads.update(data)
 
+    def add_observed_graph(self, name, graph):
+        """Export a flat observed Graph as named payload and capture plans.
+
+        Use prepare_observed_graph(name, arguments, capacity=...) in the
+        standalone runtime. The capture plan adds one typed [1] array per
+        observation.value. All persistent state must use public bindings.
+        """
+        from taichi_forge.aot._graph_export import export_graph
+        from taichi_forge.aot._observations import ObservedExport
+        from taichi_forge.graph._graph import Graph
+
+        if not isinstance(graph, Graph):
+            raise TypeError("Expected a compiled Graph")
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError("Execution plan name must be a nonempty string without NUL")
+        capture = name + ".observed"
+        if name in self._execution_plans or capture in self._execution_plans:
+            raise ValueError("Duplicate observed execution plan export")
+        if self._graph_export_failed:
+            raise TaichiRuntimeError("A Graph kernel export failed; create a new AOT module")
+        observations = ObservedExport()
+        plan = export_graph(self, graph, observations=observations)
+        return self.add_execution_plan(name, observations.payload), self.add_execution_plan(capture, plan)
+
     def add_execution_plan(
         self,
         name,

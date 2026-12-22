@@ -1,0 +1,97 @@
+"""Lower flat Graph observations to two ordinary plans sharing kernel entries."""
+
+from taichi_forge._lib import core
+from taichi_forge.graph import _graph as graph
+from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge_runtime.aot import ExecutionPlan
+
+
+class ObservedExport:
+    def __init__(self):
+        self.outputs = {}
+        self.optional = set()
+
+    def preflight(self, spec):
+        private = spec.fixed_runtime_args
+        if (
+            not spec.observation_count or spec.temporary_actions or spec.lifetime_leases
+            or getattr(spec, "_complete_recipe_id", None) is not None
+            or getattr(spec, "_binding_executor_factory", None) is not None
+            or len({id(value) for value in private.values()}) != len(private)
+            or any(type(value) is not graph.GraphOwnedNdarray or value.shape for value in private.values())
+        ):
+            raise TaichiRuntimeError("Observed export requires a flat Graph with independent private scalars")
+
+        # Every prepared slot owns its scratch. A first read of yesterday's
+        # scratch would depend on the selected slot, even for retained work.
+        pending = set(private)
+        self.arrays = set()
+        for node in spec.nodes:
+            if isinstance(node, graph._CompiledObservationGraphNode):
+                if pending.intersection(node.runtime_arg_names):
+                    raise TaichiRuntimeError("Observation precedes the first private write")
+                for _, arg in node._pack_inputs:
+                    port = f"{node.name}.{arg.name}"
+                    if port in self.outputs or port in spec.runtime_arg_names or port in private:
+                        raise TaichiRuntimeError(f"Ambiguous observation output {port!r}")
+                    self.outputs[port] = arg.dtype()
+                continue
+            if (not graph._plain_snapshot_segment(node) or node.snode_tree_dependency_info
+                    or node.publication_variant is not None):
+                raise TaichiRuntimeError("Observed export requires flat scalar/ndarray dispatches")
+            sources = node.compiled_graph._physical_jit_execution_sources
+            if len(sources) != node.dispatch_count:
+                raise TaichiRuntimeError("Observation requires one physical kernel per dispatch")
+            for dispatch, source in zip(node.recording_dispatches, sources):
+                names = [arg.name for arg in dispatch.args]
+                if (source[0] != "dispatch" or source[1] is not dispatch.kernel
+                        or names != [arg.name for arg in source[2]]):
+                    raise TaichiRuntimeError("Physical observation dispatch differs from its recording")
+                self.arrays.update(arg.name for arg in dispatch.args if arg.tag == graph.ArgKind.NDARRAY
+                                   and arg.name not in private)
+                indices = [i for i, name in enumerate(names) if name in pending]
+                if indices:
+                    if (len(indices) != len(pending.intersection(names))
+                            or not core._graph_overwrites_snapshot_scalars(dispatch.kernel, indices)):
+                        raise TaichiRuntimeError("Observed export requires fresh private scalars on every replay")
+                    pending.difference_update(names)
+        self.skip = graph._snapshot_only_dispatches(spec)
+
+    def emit(self, context, node, lower):
+        start = len(context.operations)
+        if not isinstance(node, graph._CompiledObservationGraphNode):
+            lower(context, node)
+            if len(context.operations) - start != node.dispatch_count:
+                raise TaichiRuntimeError("Observation dispatch boundaries changed during lowering")
+            self.optional.update(
+                start + index for index, d in enumerate(node.recording_dispatches) if id(d) in self.skip
+            )
+            return
+
+        # One named array per value makes the existing layout constraints
+        # sufficient for allocation. Keep the original inline copy boundary.
+        inputs = [arg for _, arg in node._pack_inputs]
+        for i in range(0, len(inputs), 4):
+            batch = inputs[i:i + 4]
+            outputs = [
+                graph.Arg(graph.ArgKind.NDARRAY, f"{node.name}.{arg.name}", arg.dtype(), ndim=1)
+                for arg in batch
+            ]
+            pad = 4 - len(batch)
+            args = tuple(batch + batch[-1:] * pad + outputs + outputs[-1:] * pad)
+            pack = graph._observation_pack_batch_kernel(tuple(arg.dtype() for arg in batch), (0,) * len(batch))
+            context.kernel(graph.gen_cpp_kernel(pack, args), args, f"{node.name}:snapshot:{i // 4}")
+        self.optional.update(range(start, len(context.operations)))
+
+    def finish(self, context, constraints, public):
+        kept = [op for i, op in enumerate(context.operations) if i not in self.optional]
+        self.payload = ExecutionPlan(kept, resources=context.resources, constraints=constraints or None)
+        if set(self.payload.argument_names) != set(public):
+            raise TaichiRuntimeError("Observed payload must preserve every public argument")
+        for name, dtype in self.outputs.items():
+            size = core.data_type_size(dtype)
+            constraints.append(dict(kind="array_layout", array=name, dtype=str(dtype), exact_shape=[1],
+                                    element_shape=[], record_bytes=size, alignment=size))
+        constraints.append(dict(kind="disjoint_writes", reads=sorted(self.arrays),
+                                writes=[dict(array=name) for name in self.outputs]))
+        ExecutionPlan(context.operations, resources=context.resources, constraints=constraints)

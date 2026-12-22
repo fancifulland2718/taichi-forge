@@ -1284,6 +1284,12 @@ class Module(_Resource):
         return plan.prepare(self, arguments, gradients=gradients, execution_domain=execution_domain,
                             mutable_parameters=mutable_parameters, snode_instance=snode_instance)
 
+    def prepare_observed_graph(self, name, arguments, *, capacity):
+        """Prepare the plan pair from add_observed_graph with bounded result leases."""
+        from ._observations import ObservedGraph
+
+        return ObservedGraph(self, name, arguments, capacity)
+
     def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None):
         """Share code while preparing independent resources and result leases.
 
