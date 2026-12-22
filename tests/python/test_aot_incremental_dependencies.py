@@ -367,3 +367,104 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["original"] == selected["joined"] == selected["rollback"]
     assert selected["changed"] == selected["shared"] != selected["original"]
     assert selected["edited"] == selected["clean"] == {digest}
+
+
+def test_cross_module_import_relinks_only_the_changed_caller(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    source, cache = tmp_path / "src", tmp_path / "cache"
+    source.mkdir()
+    monkeypatch.syspath_prepend(str(source))
+    header = "import taichi_forge as ti\n"
+    kernel = "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return "
+    (source / "primary.py").write_text(header + "from offsets import adjust\n" + kernel + "adjust(x)\n")
+    sibling = "@ti.kernel\ndef unchanged(x: ti.i32) -> ti.i32:\n    return x * 7\n"
+    shared = "offsets.adjust"
+
+    def export(label, offset, joined, directory=cache):
+        (source / "offsets.py").write_text(header + f"@ti.func\ndef adjust(x):\n    return x + {offset}\n")
+        use = "from offsets import adjust as delta\n" if joined else ""
+        expr = "delta(x)" if joined else "x"
+        (source / "secondary.py").write_text(header + use + sibling + kernel + expr + " * 3\n")
+        recipe = FrozenBuildCache(directory / "frozen", inputs=[source], toolchain=[], settings="calls",
+                                  unified_library=(source, directory))
+        out = tmp_path / label
+        try:
+            modules = [importlib.import_module(name) for name in ("primary", "secondary")]
+            doc = ti.aot.export_package(modules, out, arch=["x64"], source_root=source, files_only=not joined,
+                                        artifact_format="unified-bitcode-library", build_cache=recipe)
+        finally:
+            for file in source.glob("*.py"):
+                sys.modules.pop(file.stem, None)
+        assert set(doc["base"]["files"]) | {"package.json", "code.tcm"} == {
+            p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+        lib = open_indexed_library(out)
+        users = {"primary.run", "secondary.run"} if joined else {"primary.run"}
+        assert set(lib.consumers(shared)) == users
+        assert set().union(*lib.source_consumers(shared).values()) == users
+        base = lib.unified_document()["base"]
+        assert any(e["module"] == "offsets" and e["importer"] == "secondary"
+                   for e in base["dependencies"]["import_edges"]) == joined
+        with Runtime("cpu") as runtime, load_package(runtime, out) as package:
+            assert package.module("primary").run(2) == 2 + offset
+            assert package.module("secondary").run(2) == (2 + offset if joined else 2) * 3
+            assert package.module("secondary").unchanged(2) == 14
+        return lib.implementations("secondary.unchanged"), base["dependencies"]
+
+    def stats():
+        return json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    baseline, _ = export("one", 1, False)
+    export("redirect", 2, False)
+    assert stats()["value_function_emissions"] == 1
+    unit, graph = export("join", 2, True)
+    assert stats()["rebuilt_kernel"] == "secondary.run" and stats()["entry_projection_records"] == 1
+    assert unit == baseline
+    assert export("clean", 2, True, tmp_path / "fresh") == (unit, graph)
+    assert export("both", 5, True)[0] == baseline
+    assert stats()["value_function_emissions"] == 1 and not stats()["unified_root_emissions"]
+    assert export("drop", 5, False)[0] == baseline
+    assert stats()["rebuilt_kernel"] == "secondary.run" and stats()["unified_root_emissions"] == 1
+    assert export("alone", 7, False)[0] == baseline
+    assert stats()["value_function_emissions"] == 1
+    assert export("again", 5, True)[0] == baseline
+    assert export("edited", 9, True)[0] == baseline
+    assert stats()["value_function_emissions"] == 1 and not stats()["unified_root_emissions"]
+
+
+def test_call_import_proof_excludes_other_readers_and_changed_interfaces(tmp_path):
+    from taichi_forge_build._host_arguments import changed_imports, private_call_imports
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    header = "import taichi_forge as ti\n"
+    run = "@ti.kernel\ndef run(x: ti.i32) -> ti.i32:\n    return "
+    direct = header + run + "x\n"
+    joined = header + "from ops import adjust as delta\n" + run + "delta(x)\n"
+
+    def plan(left, right):
+        a, b = [], []
+        old = source_bodies(left.encode(), syntax=a)
+        new = source_bodies(right.encode(), syntax=b)
+        return changed_imports(a[1], b[1], old[1], new[1])
+
+    assert not plan(direct, joined.replace("x: ti.i32", "x: ti.f32"))
+    assert not plan(direct, joined + "flag = 1\n")
+    assert not plan(direct, joined.replace("delta(x)", "x"))
+    report = dict(missing_modules={m: dict(path=m + ".py") for m in ("caller", "reader")},
+                  import_edges=[dict(module="caller", importer="reader")], wildcard_import_sites=[])
+    calls = plan(direct, joined)
+
+    def valid(text, reader="", table=("ops.adjust",)):
+        (tmp_path / "caller.py").write_text(text)
+        (tmp_path / "reader.py").write_text(reader)
+        return private_call_imports(tmp_path, dict(dependencies=report), "caller", calls, table)
+
+    assert valid(joined)
+    assert not valid(joined, table=())
+    assert not valid(joined, "from caller import delta\n")
+    assert not valid(joined, "import caller\nvalue = caller.delta\n")
+    assert not valid(joined + run.replace("run", "other") + "delta(x)\n")
+    assert not valid(joined + "def host(): return delta\n")
+    report["wildcard_import_sites"].append({})
+    assert not valid(joined)

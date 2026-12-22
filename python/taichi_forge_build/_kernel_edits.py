@@ -308,13 +308,19 @@ def private_helpers(source, manifest, changes):
         for stmt in tree.body:
             if isinstance(stmt, ast.ImportFrom) and not stmt.level:
                 stmt.names = [a for a in stmt.names if stmt.module + "." + a.name not in changes["added"]]
-        for node in ast.walk(tree):
-            for _, value in ast.iter_fields(node):
-                if isinstance(value, str) and value in names:
-                    return False
-                if isinstance(value, list) and any(isinstance(v, str) and v in names for v in value):
-                    return False
+        if mentions_binding(tree, names):
+            return False
     return True
+
+
+def mentions_binding(tree, names):
+    for node in ast.walk(tree):
+        for _, value in ast.iter_fields(node):
+            if isinstance(value, str) and value in names:
+                return True
+            if isinstance(value, list) and any(isinstance(v, str) and v in names for v in value):
+                return True
+    return False
 
 
 def module_bodies(path, expected_digest, *, host_arguments=None, helper_scope=None, syntax=None):
@@ -338,6 +344,11 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         # Capture the original syntax before deriving the numerical outline below.
         # A coding cookie can change how the interpreter imports the same bytes.
         syntax.append(hashlib.sha256(ast.dump(ast.Module(body=functions, type_ignores=[])).encode()).hexdigest())
+        from ._host_arguments import kernel_imports
+
+        imports = kernel_imports(functions)
+        if imports:
+            syntax.append(imports)
     code = text.encode("utf8")
     if host_arguments is not None and code == raw:
         from ._host_arguments import source_arguments

@@ -199,6 +199,7 @@ def rebuild(work, request, recovery):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
     table = state.get("value_types", {})
     changes = request.get("helper_changes")
+    calls = request.get("call_imports") if not request.get("structural") else None
     bound_edit = (not changes and len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
                   and not request.get("interface_edits") and not request.get("method_guard_edits"))
     saved = state.pop("bound_function", None)
@@ -260,6 +261,8 @@ def rebuild(work, request, recovery):
         selection = {}
         structural = request.get("structural")
         family_root = family_definitions = None
+        if calls and dispatch:
+            raise SliceUnavailable("Shared imports need independent free kernels")
         if added_kernels and dispatch and not structural:
             raise SliceUnavailable("Additional standalone entries need an independent declaration scope")
         selected_templates = None
@@ -376,6 +379,14 @@ def rebuild(work, request, recovery):
             original = _independent(old, deps, set(kernels) - added_kernels, before["objects"])
             roots = modules = changed_modules
             actions = kernels
+            if calls:
+                from ._host_arguments import private_call_imports
+
+                module, = modules
+                if not private_call_imports(source, old.manifest, module, calls, table):
+                    raise SliceUnavailable("Unverified shared import binding")
+                family_root, family_definitions = modules, set(kernels)
+                ownership = _root_update.plan(old, family_root, deps, family_definitions)
             if added_kernels:
                 selection["added_entries"] = True
             if functions.keys().isdisjoint(kernels):
@@ -524,7 +535,16 @@ def rebuild(work, request, recovery):
                     if log:
                         log.write(f"relinking {len(actions)} affected method families from the selected build")
             if structural or family_root:
-                if family_root and changes:
+                if calls:
+                    updated = _independent(part, current_deps, kernels, current["objects"])
+                    for side, view, entries in (("added", part, updated), ("removed", old, original)):
+                        used = {(name, ".".join(ref[:2])) for symbol in entries.values()
+                                for name, ref in view.manifest["entries"][symbol]["dependencies"]["functions"]}
+                        if not calls[side].items() <= used:
+                            raise SliceUnavailable("Imported helper lacks a direct captured caller")
+                    if not set(calls["added"].values()) <= set(partial_state.get("value_types", ())):
+                        raise SliceUnavailable("New caller lacks complete typed imports")
+                if family_root and (changes or calls):
                     report = _root_update.discover(source, cache, old.manifest, changed_modules)
                 elif family_root:
                     # Refresh the edited methods or helpers from the producer's import audit.

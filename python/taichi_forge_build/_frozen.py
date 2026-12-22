@@ -358,6 +358,7 @@ class FrozenBuildCache:
         self._method_guard_edits = []
         self._helper_source_edit = None
         self._added_kernels = []
+        self._call_imports = None
         try:
             if previous.resolve() != Path(self.last["output"]) or not previous.is_dir():
                 return None
@@ -419,6 +420,15 @@ class FrozenBuildCache:
                 prior_scope = self.last.get("helper_scopes", {}).get(name, [])
                 isolated_helpers = scope and len(prior_scope) >= 2 and scope[0] == prior_scope[0]
                 if before[0] != after[0] and not isolated_helpers:
+                    if (len(changed) == 1 and syntax and len(syntax) > 1 and len(syntax_records[name]) > 2
+                            and Path(name).name != "__init__.py"):
+                        from ._host_arguments import changed_imports
+
+                        calls = changed_imports(syntax_records[name][2], syntax[1], before[1], after[1])
+                        if calls and self.is_recorded_output(previous):
+                            module = ".".join(Path(name).with_suffix("").parts)
+                            self._call_imports = calls
+                            return [module + "." + k for k in calls["kernels"]], [], {}, None
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
@@ -658,6 +668,7 @@ class FrozenBuildCache:
                            method_guard_edits=getattr(self, "_method_guard_edits", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
+                           call_imports=getattr(self, "_call_imports", None),
                            added_kernels=getattr(self, "_added_kernels", []),
                            host_query_builds=builds,
                            record_files=[str(p) for p in record_files])
@@ -891,14 +902,14 @@ class FrozenBuildCache:
                         scope = self.last["helper_scopes"].get(name)
                         arguments = self.last["host_arguments"].get(name)
                         if syntax is not None:
-                            syntax.append(cached[1])
+                            syntax.extend(cached[1:])
                     else:
                         arguments = []
                         scope = []
                         bodies = module_bodies(self.kernel_root / name, digest, host_arguments=arguments,
                                                helper_scope=scope, syntax=syntax)
                     if syntax:
-                        syntax_records[name] = [digest, syntax[0]]
+                        syntax_records[name] = [digest, *syntax]
                     if bodies:
                         modules[name] = [digest, bodies]
                         if scope:

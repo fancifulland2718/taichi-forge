@@ -1,12 +1,13 @@
 """Project local edits to published Host calls and ordinary kernel bindings."""
 import ast
+import copy
 from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 
-from ._kernel_edits import _SCALAR_DTYPES, _definitions, source_bodies
+from ._kernel_edits import _SCALAR_DTYPES, _definitions, _scope_digest, mentions_binding, source_bodies
 
 
 def _attribute(node, owner, name):
@@ -101,6 +102,71 @@ def _kernels(functions):
         return {}
     return {fn.name: fn for fn in functions if isinstance(fn, ast.FunctionDef) and len(fn.decorator_list) == 1
             and bound[fn.name] == 1 and _attribute(fn.decorator_list[0], "ti", "kernel")}
+
+
+def _direct_import(node):
+    if isinstance(node, ast.ImportFrom) and not node.level and len(node.names) == 1:
+        item, = node.names
+        return item.asname or item.name, node.module + "." + item.name
+
+
+def kernel_imports(functions):
+    """Fingerprint all but free kernel bodies and individually placed imports."""
+    if not any(isinstance(n, ast.FunctionDef) and n.decorator_list for n in functions):
+        return None
+    kernels = _kernels(functions)
+    if not kernels:
+        return None
+    fixed, imports = [], []
+    for node in functions:
+        binding = _direct_import(node)
+        if binding:
+            imports.append([len(fixed), *binding])
+            continue
+        if isinstance(node, ast.FunctionDef) and kernels.get(node.name) is node:
+            node = copy.copy(node)
+            node.body = []
+        fixed.append(node)
+    return [_scope_digest(fixed, {}), imports]
+
+
+def changed_imports(previous, current, before, after):
+    """Match import insertions/removals without moving retained declarations."""
+    if previous[0] != current[0]:
+        return None
+    kernels = sorted(k for k in before if before[k] != after[k])
+    if not kernels or any("." in k or after[k][0] != "kernel" for k in kernels):
+        return None
+    old, new = previous[1], current[1]
+    left, right = set(map(tuple, old)), set(map(tuple, new))
+    if len(left) != len(old) or len(right) != len(new) or left == right:
+        return None
+    if [r for r in old if tuple(r) in right] != [r for r in new if tuple(r) in left]:
+        return None
+    added = {name: target for _, name, target in right - left}
+    removed = {name: target for _, name, target in left - right}
+    if len(added.keys() | removed.keys()) != len(left ^ right):
+        return None  # Reordered or rebound a name.
+    return dict(kernels=kernels, added=added, removed=removed)
+
+
+def private_call_imports(source, manifest, module, changes, table):
+    """Exclude bindings visible to unselected declarations or direct importers."""
+    report = manifest["dependencies"]
+    bindings = {**changes["added"], **changes["removed"]}
+    if report["wildcard_import_sites"] or any(target not in table for target in bindings.values()):
+        return False
+    readers = {e["importer"] for e in report["import_edges"] if e["module"] == module and e["importer"]}
+    for caller in readers | {module}:
+        tree = ast.parse((source / report["missing_modules"][caller]["path"]).read_bytes())
+        if caller == module:
+            kernels = _kernels(tree.body)
+            for k in changes["kernels"]:
+                kernels[k].body = []
+            tree.body = [n for n in tree.body if _direct_import(n) not in changes["added"].items()]
+        if mentions_binding(tree, bindings):
+            return False
+    return True
 
 
 def source_arguments(code, functions):
