@@ -260,9 +260,10 @@ def rebuild(work, request, recovery):
     if (not changes and table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
         from ._value_functions import ValueEdits, compile_values
         sys.path.insert(0, str(source))
-        standalone = compile_values(request, table)
+        standalone, proofs = compile_values(request, table)
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
+            state.setdefault("value_proofs", {}).update(proofs)
             return _publish_functions(work, request, state, table, standalone, log)
         # The compiler compared the actual input and inferred return types.
         # The ordinary affected-entry action now checks the incompatible uses.
@@ -778,6 +779,9 @@ def rebuild(work, request, recovery):
     excluded = set(partial_state.get("value_exclusions", ()))
     state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", table).items()
                             if (name in table or name in part.first_value_uses) and name not in excluded}
+    if "value_proofs" in state:
+        state["value_proofs"] = {name: proof for name, proof in state["value_proofs"].items()
+                                 if name in state["value_types"]}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
     state["dependency_rows"] = write_dependency_rows(catalog, rows)

@@ -115,8 +115,14 @@ def method_call_key(function, args, context, state):
         return None
 
 
+def value_proof(ref, syntax, variants):
+    """Bind one independent definition to all its published typed units."""
+    return value_digest((ref, _syntax_key(syntax), sorted(variants.items())))
+
+
 class HelperRelinker:
-    def __init__(self, workspace, syntax, files):
+    def __init__(self, workspace, syntax, files, *, value_proofs=None):
+        self.value_proofs = value_proofs.copy() if isinstance(value_proofs, dict) else {}
         self.workspace = workspace
         self.syntax = syntax
         self.files = files
@@ -234,6 +240,22 @@ class HelperRelinker:
             self.offsets[digest] = {}
         return digest
 
+    def _reuse_published(self, ref, syntax):
+        name = ".".join(ref[:2])
+        proof = self.value_proofs.get(name)
+        if not proof or not (self.workspace / "baseline.tcm").is_file():
+            return
+        if "value_implementations.json" not in self.baseline.spans:
+            return
+        variants = self._published.get(name)
+        if variants and proof == value_proof(ref, syntax, variants):
+            self._remember_variants(ref, syntax, variants.items())
+            del self.value_proofs[name]
+
+    @cached_property
+    def _published(self):
+        return json.loads(self.baseline.source.read("value_implementations.json"))
+
     def changes(self, facts, code, binding=None):
         """Commit substitutions only when every edited callee has a compatible implementation."""
         if not self.compiled and binding is None:
@@ -249,6 +271,8 @@ class HelperRelinker:
             current_key = _syntax_key(current_syntax)
             if new == tuple(old) and current_key == _syntax_key(syntax):
                 continue
+            if self.value_proofs and binding is not None and row not in methods:
+                self._reuse_published(new, current_syntax)
             successors = []
             for variant in variants:
                 abi, unit = variant

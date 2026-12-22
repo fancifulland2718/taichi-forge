@@ -596,7 +596,8 @@ def test_retained_export_restores_the_incremental_baseline(tmp_path, monkeypatch
     assert selected["edited"] == selected["clean"] == {digest}
 
 
-def test_rebuild_array_method_after_standalone_edit_once(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("edit_caller", [False, True])
+def test_rebuild_array_method_after_standalone_edit_once(tmp_path, monkeypatch, capfd, edit_caller):
     import numpy as np
     from taichi_forge_build import export_indexed_library
     from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
@@ -641,32 +642,34 @@ def peer(x: ti.f32) -> ti.f32:
     prior = build("relinked", 3)
     assert json.loads((cache / "unified/latest.json").read_bytes())["produce"]["value_function_emissions"] == 1
     capfd.readouterr()
-    updated = build("edited", 3, " + 2.0")
-    # The final cache statistics omit failed attempts in a narrower scope.
-    log = capfd.readouterr().err
-    assert log.count("emitted=1") == 1 and "entry scope insufficient" not in log
-    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-    assert stats["rebuilt_kernel"] == "forecast.Batch.step"
-    assert prior.implementations("forecast.peer") == updated.implementations("forecast.peer")
-    cold = build("clean", 3, " + 2.0", tmp_path / "fresh")
-    assert updated.implementations("forecast.Batch.step") == cold.implementations("forecast.Batch.step")
-    # The new caller imports the current body directly. The peer still
-    # reaches the same physical unit via its older slot. A layout-only edit
-    # must restore both without regenerating either caller.
+    extra = " + 2.0" if edit_caller else ""
+    if edit_caller:
+        updated = build("edited", 3, extra)
+        # The final cache statistics omit failed attempts in a narrower scope.
+        log = capfd.readouterr().err
+        assert log.count("emitted=1") == 1 and "entry scope insufficient" not in log
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["rebuilt_kernel"] == "forecast.Batch.step"
+        assert prior.implementations("forecast.peer") == updated.implementations("forecast.peer")
+        cold = build("clean", 3, extra, tmp_path / "fresh")
+        assert updated.implementations("forecast.Batch.step") == cold.implementations("forecast.Batch.step")
+    # A layout-only edit must restore both callers, even if neither
+    # has been rebuilt since the independent function was published.
     capfd.readouterr()
-    build("extended", 3, " + 2.0", spare=True)
+    build("extended", 3, extra, spare=True)
     log = capfd.readouterr().err
     assert "emitted=1" not in log and "entry scope insufficient" not in log
     stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
     assert stats["unified_capture_restores"] == 2 and stats["unified_root_emissions"] == 0
-    build("reference", 3, " + 2.0", tmp_path / "independent", spare=True)
+    build("reference", 3, extra, tmp_path / "independent", spare=True)
 
     def files(name):
         root = tmp_path / name
         return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
     assert files("extended") == files("reference")
-    for name in ("edited", "clean", "extended", "reference"):
+    bonus = 2 if edit_caller else 0
+    for name in (("edited", "clean") if edit_caller else ()) + ("extended", "reference"):
         with Runtime("cpu") as rt, load_package(rt, tmp_path / name) as pkg:
             engine = pkg.module("forecast")
             first, second = engine.Batch(), engine.Batch(2)
@@ -678,7 +681,32 @@ def peer(x: ti.f32) -> ti.f32:
             rt.wait()
             if name in ("extended", "reference"):
                 assert first.spare[4] == 23
-            assert (first.values[4], second.values[1], engine.peer(2.0)) == (12, 9, 5)
+            assert (first.values[4], second.values[1], engine.peer(2.0)) == (10 + bonus, 7 + bonus, 5)
+
+
+def test_published_function_checks_source_and_all_selected_variants(tmp_path):
+    from contextlib import ExitStack
+    import zipfile
+    from taichi_forge.aot._package_helper_relink import HelperRelinker, value_proof
+
+    ref = ("ops", "gain", "revision")
+    variants = {"f32": "a" * 64, "i32": "b" * 64}
+    proof = value_proof(ref, "syntax", variants)
+    with zipfile.ZipFile(tmp_path / "baseline.tcm", "w") as archive:
+        archive.writestr("value_implementations.json", json.dumps({"ops.gain": variants}))
+
+    def lookup(saved, syntax="syntax", current=ref):
+        with ExitStack() as files:
+            linker = HelperRelinker(tmp_path, {}, files, value_proofs={"ops.gain": saved})
+            linker._reuse_published(current, syntax)
+            return linker.compiled
+
+    assert not lookup(None)
+    assert not lookup(proof, "new syntax")
+    assert not lookup(proof, current=("ops", "gain", "new revision"))
+    assert not lookup(value_proof(ref, "syntax", dict(variants, i32="c" * 64)))
+    assert not lookup(value_proof(ref, "syntax", {"f32": variants["f32"]}))
+    assert lookup(proof) == {(ref, "syntax", abi): unit for abi, unit in variants.items()}
 
 
 def test_relinked_dependency_proof_requires_the_same_typed_calls():

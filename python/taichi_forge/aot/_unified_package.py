@@ -254,7 +254,8 @@ def _worker(request, *, previous_declarations=None):
     with PackageCompilation(portable=True) as compilation, ExitStack() as files:
         if cache is not None and cache.object_context is not None:
             from ._package_helper_relink import HelperRelinker
-            cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files)
+            proofs = previous.get("value_proofs") if selection is not None and previous else None
+            cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files, value_proofs=proofs)
         # The incremental linker consumes this slice and publishes a complete
         # library. Its temporary archive never becomes a whole-library baseline.
         projection = _Projection(directory, Path(request["staging"]),

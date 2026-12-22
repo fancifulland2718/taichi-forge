@@ -122,7 +122,9 @@ def init_compiler(request):
 def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
     from taichi_forge._lib import core
-    from taichi_forge.aot._package_capture_cache import _annotation
+    from taichi_forge.aot._component import _definition
+    from taichi_forge.aot._package_capture_cache import _annotation, _syntax
+    from taichi_forge.aot._package_helper_relink import value_proof
     from taichi_forge.lang import impl
     from taichi_forge.aot._function_unit import emit_function_unit, parameter_type
     from taichi_forge.lang._function_library import outlined_function, resolves_tensor_constructor
@@ -133,7 +135,7 @@ def compile_values(request, table):
     init_compiler(request)
     rt = impl.get_runtime()
     rt.materialize()
-    result = {}
+    result, proofs = {}, {}
     for name in request["helpers"]:
         if name not in table or name in request.get("interface_edits", ()):
             continue
@@ -183,7 +185,10 @@ def compile_values(request, table):
             typed[abi] = emit_function_unit(fn, len(typed))
         else:
             result[name] = typed
-    return result
+            syntax, _ = _syntax(source._definition, {}, portable=True)
+            proofs[name] = value_proof(_definition(source.func), syntax,
+                                       {abi: hashlib.sha256(body).hexdigest() for abi, body in typed.items()})
+    return result, proofs
 
 
 def superseded_units(roots, imports, routes, implementations):
