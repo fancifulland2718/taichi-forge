@@ -21546,21 +21546,22 @@ class Graph:
         )
         # Idle elision alone is insufficient: a probe may read another
         # private value. Rotation requires a fresh definition for every one.
+        repeated_replay = isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase
         eligible_probes = (
             bounded_snapshots
-            and (self._optional_snapshot_workspace or self._contains_structured_control_value
-                 or (isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase))
+            and (self._optional_snapshot_workspace or self._contains_structured_control_value or repeated_replay)
             and self._instance._exclusive_internal_storage
             and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
         )
         if bounded_snapshots and isinstance(executable, _GraphExecutable):
             executable.prepare_probe_region()
         self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
-        # Changing CUDA replay addresses or caching extra recordings cost
-        # more than the waits on mixed workloads. Keep its capture policy.
+        # Keep the capture address stable on straight CUDA replays.
+        # An idle replay has its own cache. When one of several writes
+        # feeds a current reader, it can borrow fresh scratch independently.
         self._reuse_idle_probes = (
-            self._slot_local_probes and not self._optional_snapshot_workspace
-            and impl.current_cfg().arch == _ti_core.Arch.vulkan
+            eligible_probes and not self._optional_snapshot_workspace
+            and (impl.current_cfg().arch == _ti_core.Arch.vulkan or repeated_replay)
         )
         # A repeated count can still need one definition on idle steps
         # even when a hand schedule has no explicit control nodes.
@@ -22482,10 +22483,8 @@ class Graph:
                 # Straight replay keeps its canonical exact lease. Acquire
                 # the slot first: if the ring is full, preserve the oldest
                 # result before reusing any address. Only displays may skip.
-                rotate_capture = (
-                    automatic_lane and self._slot_local_probes
-                    and admission is None and wait_mode == "default"
-                )
+                rotate_scratch = automatic_lane and admission is None and wait_mode == "default"
+                rotate_capture = rotate_scratch and self._slot_local_probes
                 exact_probe = (
                     (observations is True or shared) and rotate_capture and self._contains_structured_control_value
                 )
@@ -22505,7 +22504,8 @@ class Graph:
                     if observation_lease.has_probe else not self._instance.exclusive_internal_storage_available
                 )
                 borrowed_probe = None
-                if (self._reuse_idle_probes and rotate_capture and observation_lease is None
+                if (self._reuse_idle_probes and rotate_scratch and observation_lease is None
+                        and (rotate_capture or idle or not observations)
                         and not self._instance.exclusive_internal_storage_available):
                     borrowed_probe = self._instance._observation_arena.available_probe(
                         allow_first_use=self._start_idle_probe

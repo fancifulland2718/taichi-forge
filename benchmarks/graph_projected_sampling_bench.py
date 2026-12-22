@@ -10,7 +10,8 @@ With --fixed-thresholds bind cutoffs as immutable Graph scalars instead
 of compiling a kernel per threshold. The fused control keeps its literals.
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
-Use one mode per fresh process when comparing setup and first use.
+The _wait controls keep identical kernels and require the canonical
+workspace on unsampled steps. Use one mode per fresh process when comparing setup and first use.
 """
 import argparse
 import json
@@ -30,7 +31,7 @@ class Case:
         self.label = label
         self.idle = None
         manual = label in ("pair", "hand", "guarded", "block", "fused")
-        mode = "guarded" if label == "fused" else label.removesuffix("_single")
+        mode = "guarded" if label == "fused" else label.removesuffix("_single").removesuffix("_wait")
         if mode not in ("hand", "guarded", "block"):
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
@@ -45,6 +46,8 @@ class Case:
             self.g, self.bound, self.data = build(*params, coverage=True, **options)
         if label == "late":
             self.g._start_idle_probe = False
+        if label.endswith("_wait"):
+            self.g._reuse_idle_probes = False
         if manual:
             # Share the application state, including caller-owned counter
             # storage if the unsampled graph also computes a count.
@@ -114,7 +117,9 @@ class Case:
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
                               inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / timed,
                               storage_waits=sum(m.internal_storage_waits for m in memory),
-                              known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events)))
+                              known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events,
+                              idle_reuses=sum(slot.get("probe_reuses", 0) for g in graphs
+                                              for slot in g._instance._observation_arena._slots))))
         for graph in graphs:
             graph.close()
 
@@ -124,7 +129,8 @@ def main():
     p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
-                            "hand_single", "guarded_single", "block_single", "fused"))
+                            "hand_single", "guarded_single", "block_single", "fused",
+                            "guarded_wait", "block_wait"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
@@ -140,7 +146,7 @@ def main():
     a.ratio = a.ratio or a.joint
     if min(a.size, a.budget, a.samples, a.rounds) <= 0 or a.size % 2:
         p.error("use an even size and positive counts")
-    if {"block", "block_single"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
+    if {"block", "block_single", "block_wait"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         p.error("block requires a single full CUDA block")
     if "fused" in a.modes and not a.ratio:
         p.error("fused requires --ratio")

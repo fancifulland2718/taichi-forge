@@ -535,7 +535,7 @@ def test_reused_snapshot_scalar_across_plain_writes(monkeypatch, reader):
             skips = {"display": 2, "first": 1, "last": 1}.get(reader, 0)
             assert g._graph_stats[0]["snapshot_producer_skips"] == skips
         if i == 2:
-            rotates = reader in ("first", "last") and ti.lang.impl.current_cfg().arch == ti.vulkan
+            rotates = reader in ("first", "last")
             assert fence.waits == int(reader != "display" and not rotates)
             slots = g._instance._observation_arena._slots
             assert sum(slot.get("probe_reuses", 0) for slot in slots) == int(rotates)
@@ -817,3 +817,75 @@ def test_fixed_snapshot_parameters_do_not_own_scratch(monkeypatch, case):
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("slots", [1, 2, 5])
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_cuda_idle_scratch_respects_last_use_and_canonical_captures(monkeypatch, slots):
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def scale(x: VECTOR, total: SCALAR, factor: ti.i32):
+        total[None] = 0
+        for i in x:
+            total[None] += x[i] * factor
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    saved = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "saved", ti.i32, ndim=0)
+    total = b.private_ndarray("total", ti.i32, ())
+    factor = b.private_scalar("factor", ti.i32, 3)
+    b.dispatch(_increment, x)
+    b.dispatch(scale, x, total, factor)
+    b.observe(total, name="before")
+    b.dispatch(_read, total, saved)
+    b.dispatch(_increment, x)
+    b.dispatch(scale, x, total, factor)
+    b.observe(total, name="after")
+    g = b.compile()
+    assert not g._slot_local_probes
+    assert g._reuse_idle_probes == (slots == 2)
+    data = dict(x=ti.ndarray(ti.i32, shape=1), saved=ti.ndarray(ti.i32, shape=()))
+    data["x"].fill(0)
+    bound = g.bind(data)
+    held = g.submit(bound)
+    held.wait()
+    instance = g._instance
+    slot = held._observation._slot
+    pending = instance._exclusive_internal_completion = _PendingCapture()
+    if slots == 2:
+        def fail(*args):
+            raise MemoryError("idle allocation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_graph, "_materialize_graph_internal_bindings", fail)
+            with pytest.raises(MemoryError, match="idle allocation"):
+                g.submit(bound, observations=False)
+        assert "probe" not in slot and not pending.waits
+        assert data["x"][0] == 2 and instance._exclusive_internal_completion is pending
+    g.submit(bound, observations="requested").wait()
+    assert data["saved"][None] == 9
+    if slots != 2:
+        assert pending.waits == 1 and "probe" not in slot
+        g.close()
+        assert held.observations() == dict(before=dict(total=3), after=dict(total=6))
+        return
+    assert not pending.waits and slot["probe_reuses"] == 1
+    assert slot["probe_bytes"] == 4 and slot["probe"]["total"][None] == 9
+    assert instance._fixed_runtime_args["total"][None] == 6
+    outstanding = slot["probe_use"] = _PendingCapture()
+    # No other scratch is available. Wait on the canonical address.
+    g.submit(data, observations=False).wait()
+    assert pending.waits == 1 and not outstanding.waits
+    assert data["saved"][None] == 15
+    # A display must still use the canonical capture, even under contention.
+    busy = instance._exclusive_internal_completion = _PendingCapture()
+    assert g.request_observation()
+    g.submit(bound, observations="requested").wait()
+    assert busy.waits == 1 and not outstanding.waits
+    assert g.poll_observations().values == dict(before=dict(total=21), after=dict(total=24))
+    assert slot["probe_reuses"] == 1
+    g.close()
+    assert outstanding.waits == 1
+    assert held.observations() == dict(before=dict(total=3), after=dict(total=6))
