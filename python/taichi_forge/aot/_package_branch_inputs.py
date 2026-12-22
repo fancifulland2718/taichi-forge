@@ -2,7 +2,9 @@
 
 import ast
 import __future__
-from types import CodeType
+from types import CodeType, ModuleType
+
+from taichi_forge_build._scalar_ops import bound_literals
 
 from taichi_forge.lang._build_cache import value_digest
 from ._component import _code_definition, _digest, _definition
@@ -14,15 +16,29 @@ def _tree(definition):
     return definition.acquire(cache=_SOURCE_TEMPLATE_CACHE and definition.cached_template is not None)[0]
 
 
-def _thresholds(tree):
+def _bound_modules(definition):
+    from ._package_capture_cache import _frontend_module
+
+    fn = definition.function
+    locals_ = set(fn.__code__.co_varnames + fn.__code__.co_cellvars + fn.__code__.co_freevars)
+    return {name for name in fn.__code__.co_names if name not in locals_
+            and type(module := fn.__globals__.get(name)) is ModuleType and _frontend_module(module)}
+
+
+def _thresholds(tree, modules):
     # Stable positions in the exact syntax tree, independent of line shifts.
-    # Exclude call arguments, bounds and declaration inputs. Only the literal
-    # operands of a direct comparison controlling an if are candidates.
+    # A bound assigned to a local value can be skipped only when the actual
+    # static decisions exclude the assignment. Never look through an outer
+    # call (a type, asset, loop bound or execution policy can use a number).
     for node in ast.walk(tree):
         if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
             for arg in (node.test.left, *node.test.comparators):
                 if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
                     yield arg
+        elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+              and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
+              and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id in modules):
+            yield from bound_literals(node.value, node.value.func.value.id)
 
 
 def inactive_thresholds(code, memo):
@@ -33,13 +49,14 @@ def inactive_thresholds(code, memo):
     key = "thresholds", definition, definition.function.__code__
     if key not in memo:
         tree = _tree(definition)
-        numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree))}
+        modules = _bound_modules(definition)
+        numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree, modules))}
         groups = {}
         if numbers:
             for node in ast.walk(tree):
                 if isinstance(node, ast.If):
                     for taken, body in ((True, node.orelse), (False, node.body)):
-                        values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt)]
+                        values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
                         if values:
                             groups[node.lineno, node.col_offset, taken] = values
         memo[key] = groups
@@ -65,7 +82,7 @@ def _reconstruct(definition, actual, previous):
     # and noncanonical wrappers can simply miss this optimization.
     if _compiled(tree, actual) != _code_definition(actual):
         return None
-    numbers = list(_thresholds(tree))
+    numbers = list(_thresholds(tree, _bound_modules(definition)))
     current = []
     for index, value in previous:
         node = numbers[index]

@@ -6,7 +6,7 @@ import io
 import tokenize
 from collections import Counter
 
-from ._scalar_ops import BOUND_OPS
+from ._scalar_ops import bound_literals
 
 
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
@@ -204,23 +204,6 @@ def _stable_modules(statements, imports):
     return stable
 
 
-def _bound_outline(call, dsl):
-    """Abstract only numeric operands of a direct bound, preserving their types."""
-    if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == dsl and call.func.attr in BOUND_OPS
-            and not call.keywords and len(call.args) == 2):
-        return call
-    result = copy.copy(call)
-    result.args = []
-    for arg in call.args:
-        if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
-            arg = ast.Constant(value=type(arg.value)(0))
-        elif isinstance(arg, ast.Call):
-            arg = _bound_outline(arg, dsl)
-        result.args.append(arg)
-    return result
-
-
 def _kernel_source_inputs(node, static_owner, guards, bound_module):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
@@ -246,7 +229,8 @@ def _kernel_source_inputs(node, static_owner, guards, bound_module):
         # type, scheduling or asset expressions. The method digest retains
         # every literal even when it leaves the enclosing source unchanged.
         if bound_module and isinstance(node, ast.Call):
-            node = _bound_outline(node, bound_module)
+            for literal in bound_literals(node, bound_module):
+                literal.value = type(literal.value)(0)
         yield ast.dump(node).encode()
     else:
         for child in ast.iter_child_nodes(node):

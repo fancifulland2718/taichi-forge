@@ -428,8 +428,9 @@ class Model:
         assert summary(clamp, extra)[0] != summary(clamp.replace("1.0", "0.75"), extra)[0]
 
 
+@pytest.mark.parametrize("bound", [False, True])
 @pytest.mark.parametrize("loop", [False, True])
-def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop):
+def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop, bound):
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
@@ -468,6 +469,14 @@ class Model:
                 if x > LIMIT:
                     result += 3
         if ti.static(self.active):""")
+
+    if bound:
+        import re
+
+        # One edit is hidden for the inactive receiver. The unrolled loop
+        # also visits the true arm, so its capture must never be restored.
+        source = re.sub(r"^( +)if x > LIMIT:", r"\1clamped = ti.min(ti.max(x, 0), LIMIT)\n\1if x > clamped:",
+                        source, flags=re.MULTILINE)
 
     def build(tag, limit, fresh=False):
         edited = source.replace("LIMIT", str(limit))
