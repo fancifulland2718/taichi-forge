@@ -67,7 +67,7 @@ def finish(step: S, level: S, more: S, history: V):
     step[None] += 1
 
 
-def build(mode, kernels, particles, size, steps):
+def build(mode, kernels, particles, size, steps, *, result_only=False):
     builder, bindings, port, grid, clear = grid_step(kernels, particles, size)
 
     def integer(name, length=None):
@@ -89,7 +89,10 @@ def build(mode, kernels, particles, size, steps):
         body.dispatch(halve, level)
         builder.while_loop(cond, body, predicate=more, counter=level, max_iterations=BUDGET,
                            control_inputs=(peak, level), carried_state=(level,), name="interval")
-    builder.observe(step, peak, level, more, name="motion")
+    if result_only:
+        builder.observe(step, level, more, name="motion")
+    else:
+        builder.observe(step, peak, level, more, name="motion")
     builder.dispatch(finish, step, level, more, history)
     graph = builder.compile()
     if mode == "shared":
@@ -132,6 +135,7 @@ def main():
     p.add_argument("--grid", type=int, default=128)
     p.add_argument("--samples", type=int, default=64)
     p.add_argument("--rounds", type=int, default=8)
+    p.add_argument("--result-only", action="store_true", help="Keep the grid peak in device history only")
     p.add_argument("--only", choices=("auto", "shared", "public", "serial"))
     a = p.parse_args()
     if a.rounds < 3 or a.samples < 1 or a.grid < 80 or a.particles < 1:
@@ -142,7 +146,7 @@ def main():
     rows = {}
     for mode in ([a.only] if a.only else ["auto", "shared", "public", "serial"]):
         start = perf_counter_ns()
-        case = build(mode, kernels, a.particles, a.grid, steps)
+        case = build(mode, kernels, a.particles, a.grid, steps, result_only=a.result_only)
         build_ms = (perf_counter_ns() - start) / 1e6
         g, _, args = case
         records, times, cold_us = run(case, a.samples, a.rounds)
@@ -152,9 +156,10 @@ def main():
         for key in ("x", "v", "C", "J"):
             assert np.isfinite(args[key].to_numpy()).all()
         history = args["history"].to_numpy().reshape(-1, 3)
+        fields = ("level", "more") if a.result_only else ("peak", "level", "more")
         for i, values in records:
-            assert values["step"] == i
-            assert tuple(values[k] for k in ("peak", "level", "more")) == tuple(history[i])
+            assert values["step"] == i and set(values) == {"step", *fields}
+            assert tuple(values[k] for k in fields) == tuple(history[i, -len(fields):])
         for peak, level, more in history.tolist():
             assert peak > 0
             want = 0
@@ -162,7 +167,7 @@ def main():
                 want += 1
             assert level == want and more == int(peak * a.grid > (30 * SCALE) * (2 ** want))
         stats = g.execution_stats().memory
-        assert stats.observation_host_readback_bytes == 16 * len(records)
+        assert stats.observation_host_readback_bytes == (12 if a.result_only else 16) * len(records)
         assert g.latest_observation_stats()["pending"] == 0
         slots = g._instance._observation_arena._slots
         local = sum(slot.get("probe_captures", 0) for slot in slots)

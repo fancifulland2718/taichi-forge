@@ -172,7 +172,7 @@ def local_probe_count(graph):
 
 
 def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False,
-          after_reached=None):
+          after_reached=None, sample_frontier=True):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -228,7 +228,8 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         total = port("total") if mode in ("public", "unrolled", "reader_public", "reader_unrolled") else builder.private_ndarray("total", ti.i32, ())
         builder.dispatch(reached, distance, total)
         extra = (incoming,) if manual else ()
-        builder.observe(generation, depth, active, status, total, *extra, name="display")
+        if sample_frontier:
+            builder.observe(generation, depth, active, status, total, *extra, name="display")
         if mode in ("reader", "split_reader", "reader_public", "reader_unrolled"):
             builder.dispatch(save, total, generation, history)
         if after_reached is not None:

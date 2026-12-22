@@ -57,7 +57,7 @@ def save_search(generation: S, lo: S, hi: S, turns: S, results: V):
     results[row + 2] = turns[None]
 
 
-def median_search(mode, steps, budget):
+def median_search(mode, steps, budget, *, result_only=False):
     def append(builder, port, generation, distance, depth, total):
         lo, hi, turns, below = (port(k) for k in ("lo", "hi", "turns", "below"))
         builder.dispatch(search_start, depth, lo, hi, turns)
@@ -77,7 +77,10 @@ def median_search(mode, steps, budget):
             builder.while_loop(condition, body, predicate=searching, counter=turns, name="median",
                                control_inputs=(lo, hi, total), carried_state=(lo, hi),
                                max_iterations=budget.bit_length())
-        builder.observe(lo, hi, turns, name="median")
+        if result_only:
+            builder.observe(generation, lo, hi, turns, name="median")
+        else:
+            builder.observe(lo, hi, turns, name="median")
         builder.dispatch(save_search, generation, lo, hi, turns, port("medians", steps * 3))
 
     return append
@@ -156,6 +159,8 @@ def main():
     p.add_argument("--cadence", choices=("steady", "pulse", "cycle", "irregular", "changes", "burst"), default="cycle")
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--median", action="store_true", help="Follow BFS with a second dynamic distance search")
+    p.add_argument("--result-only", action="store_true",
+                   help="Sample only the final search result and generation, retaining both device histories")
     p.add_argument("--late-history", action="store_true")
     p.add_argument("--residency", action="store_true")
     schedules = dict(mixed=[0, 1, 2, 3, 4, 5, 6], short=[0, 3, 4], long=[1, 2, 1])
@@ -168,6 +173,8 @@ def main():
     a = p.parse_args()
     if a.samples < 1:
         p.error("use positive samples")
+    if a.result_only and not a.median:
+        p.error("--result-only requires --median")
     if a.only == "reader_staged" and not a.median:
         p.error("reader_staged requires --median")
     if a.median:
@@ -194,9 +201,12 @@ def main():
 
     def check(step, values):
         index = step % len(schedule)
-        check_entry(values, "probe", side, schedule[index])
         if a.median:
             assert tuple(values["median"][k] for k in ("lo", "hi", "turns")) == medians[index]
+        if a.result_only:
+            assert set(values) == {"median"} and values["median"]["generation"] == step
+            return
+        check_entry(values, "probe", side, schedule[index])
         result = values["display"]
         assert result["generation"] == step
         assert tuple(result[k] for k in ("depth", "active", "status", "total")) == refs[index][0]
@@ -207,9 +217,10 @@ def main():
             "reader" if mode.startswith("reader") else "probe"
         )
         capacity = steps + len(schedule)
-        cases[mode] = build(path, ops, side, budget, schedule, capacity,
-                            after_reached=median_search(mode, capacity, budget) if a.median else None,
-                            maskable=mode != "conditional", early_history=not a.late_history, entry=True)
+        search = median_search(mode, capacity, budget, result_only=a.result_only) if a.median else None
+        cases[mode] = build(path, ops, side, budget, schedule, capacity, after_reached=search,
+                            maskable=mode != "conditional", early_history=not a.late_history,
+                            entry=not a.result_only, sample_frontier=not a.result_only)
         graph, bound, _ = cases[mode]
         if mode == "reader_shared":
             graph._slot_local_probes = False
@@ -251,7 +262,8 @@ def main():
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         if mode not in MANUAL_DISPLAY:
             assert stats["delivered"] == displays and stats["idle"] == a.samples - displays
-        assert m.observation_host_readback_bytes == (36 if a.median else 24) * (records + displays)
+        result_bytes = 16 if a.result_only else 36 if a.median else 24
+        assert m.observation_host_readback_bytes == result_bytes * (records + displays)
         assert m.observation_materializations == records + displays
         assert m.observation_arena_slots <= m.observation_arena_capacity
         local = local_probe_count(graph)
