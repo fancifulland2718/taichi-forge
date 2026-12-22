@@ -67,6 +67,7 @@ def capabilities():
         "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
         "submission": True,
+        "submission_call": True,
         "device_query": True,
         "worker_apply": True,
         "worker_join": True,
@@ -163,6 +164,7 @@ def torch_cuda_submission(device=None, inputs=()):
     call result.record_stream(caller) on Torch outputs escaping to a
     different caller stream. Join other workers inside the scope. Keep
     saved values and independent native storage protected separately.
+    Use torch_cuda_call for automatic registration of fresh results.
     """
     import torch
 
@@ -191,6 +193,48 @@ def torch_cuda_submission(device=None, inputs=()):
             # Let save hooks watch overlapping declared inputs as well.
             with _torch_saved._ReadStage(reads) if reads else nullcontext():
                 yield caller if switch else None
+
+
+def torch_cuda_call(operation, *inputs, device=None):
+    """Run one mixed eager submission and register its results on the caller.
+
+    Pass ready read-only Torch CUDA tensors or None positionally. The
+    operation receives them unchanged on the Forge default stream. Return
+    one fresh Torch tensor or a flat tuple of them, optionally with None
+    entries for missing gradients. Views of fresh storage are allowed.
+    No layout conversion, copying or detaching is performed here.
+
+    Keep all work on that stream or join it there before returning, even
+    on error. Use torch_cuda_submission for other return structures. A
+    separate handoff is needed for consumers beyond the entering stream.
+    """
+    import torch
+
+    with torch_cuda_submission(device, inputs) as caller:
+        result = operation(*inputs)
+        outputs = result if isinstance(result, tuple) else (result,)
+        values = tuple(value for value in outputs if value is not None)
+        if not values:
+            raise ValueError("Return at least one fresh CUDA tensor")
+        bound = caller.device if caller is not None else torch_cuda_device()
+        sources = tuple(_storage_bounds(t) for t in inputs if t is not None)
+        for value in values:
+            if not isinstance(value, torch.Tensor) or value.device != bound:
+                raise TypeError(f"Expected a Torch tensor on {bound} or a flat tuple of results")
+            if value.layout != torch.strided or value.is_nested or not value.untyped_storage().resizable():
+                raise ValueError("Submission results require dense Torch-owned storage")
+            bounds = _storage_bounds(value)
+            if _torch_saved._overlaps(bounds, sources) or (
+                bounds[0] == bounds[1]
+                and any(t is not None and t.untyped_storage() is value.untyped_storage() for t in inputs)
+            ):
+                raise ValueError("Submission results require fresh storage, not input aliases")
+            if _torch_saved._live:
+                _torch_saved.check(bounds, reader=True)
+        if caller is not None:
+            for value in values:
+                value.record_stream(caller)
+        return result
 
 
 def _forge_destinations(out, scope):

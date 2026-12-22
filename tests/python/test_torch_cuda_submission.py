@@ -177,3 +177,114 @@ def test_submission_tracks_declared_versions_across_dlpack_saves():
                     else:
                         with pytest.raises(RuntimeError, match="Declared CUDA input changed version"):
                             torch.autograd.grad(loss, weight)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_call_hands_back_all_results_and_keeps_optional_positions(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["submission_call"]
+    default = torch.cuda.default_stream()
+    record, wait = torch.Tensor.record_stream, torch.cuda.Stream.wait_stream
+    for caller in (torch.cuda.Stream(), default):
+        with torch.cuda.stream(caller):
+            x = torch.full((128,), 3, device="cuda")[::2]
+            records, edges = [], []
+
+            def track(value, stream):
+                records.append((id(value), stream))
+                record(value, stream)
+
+            def edge(target, source):
+                edges.append((target, source))
+                wait(target, source)
+
+            def pair(src, unused):
+                assert src is x and unused is None
+                assert torch.cuda.current_stream() == default
+                y = src + 1
+                return y[::2], None, y[1::2], y.sum()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.Tensor, "record_stream", track)
+                patch.setattr(torch.cuda.Stream, "wait_stream", edge)
+                a, missing, b, total = ti.interop.torch_cuda_call(pair, x, None, device=x.device)
+            assert missing is None and a.untyped_storage() is b.untyped_storage()
+            assert edges == ([(default, caller), (caller, default)] if caller != default else [])
+            expected = [(id(x), default)]
+            if caller != default:
+                expected.extend((id(t), caller) for t in (a, b, total))
+            assert records == expected
+            x.zero_()
+            assert a.eq(4).all() and b.eq(4).all() and total.item() == 256
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_call_rejects_unsafe_results_and_returns_even_after_registration_error(monkeypatch):
+    torch = _torch()
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(caller):
+        x = torch.full((128,), 7.0, device="cuda")
+        for bad in (lambda _: (), lambda _: (None,), lambda _: x[64:], torch.from_dlpack, lambda _: x[:0]):
+            with pytest.raises(ValueError):
+                ti.interop.torch_cuda_call(bad, x[:32])
+        with pytest.raises(ValueError, match="fresh"):
+            ti.interop.torch_cuda_call(lambda t: t, x.new_empty(0))
+        for bad in (lambda t: (t.clone(), torch.ones(1)), lambda t: [t.clone()], lambda t: (t.clone(), (t,))):
+            with pytest.raises(TypeError):
+                ti.interop.torch_cuda_call(bad, x)
+        with ti.interop.torch_cuda_access(writes=(x,)):
+            with pytest.raises(RuntimeError, match="active external write"):
+                ti.interop.torch_cuda_call(lambda: x)
+        record = torch.Tensor.record_stream
+        copies = []
+
+        def delayed(src):
+            torch.cuda._sleep(4000000)
+            copies.append(src.clone())
+            return copies[0], src + 1
+
+        def fail(value, stream):
+            if stream == caller and value is not copies[0]:
+                raise LookupError("second result")
+            record(value, stream)
+
+        with monkeypatch.context() as patch, pytest.raises(LookupError, match="second result"):
+            patch.setattr(torch.Tensor, "record_stream", fail)
+            ti.interop.torch_cuda_call(delayed, x)
+        assert torch.cuda.current_stream() == caller
+        with ti.interop.torch_cuda_access(writes=(x,)):
+            x.zero_()
+        assert copies[0].eq(7).all()
+        assert ti.interop.torch_cuda_call(torch.clone, x).eq(0).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_call_keeps_saved_outputs_and_reverse_gradients_on_their_own_callers():
+    torch = _torch()
+    work = []
+    for n in (1.0, 2.0):
+        caller = torch.cuda.Stream()
+
+        def forward(value):
+            with ti.interop.torch_cuda_saved_group(protect=True) as group:
+                result = torch.sigmoid(value)
+            work.append((caller, value, result, group))
+            return result
+
+        with torch.cuda.stream(caller):
+            x = torch.full((128,), n, device="cuda", requires_grad=True)
+            with pytest.raises(RuntimeError, match="same device and CUDA stream"):
+                with ti.interop.torch_cuda_saved_group(protect=True):
+                    ti.interop.torch_cuda_call(torch.sigmoid, x)
+            assert ti.interop.torch_cuda_call(forward, x) is work[-1][2]
+    for caller, x, y, saved in reversed(work):
+        with torch.cuda.stream(caller):
+            with pytest.raises(RuntimeError, match="saved"), ti.interop.torch_cuda_access(writes=(y,)):
+                pytest.fail("overwriting a saved result")
+
+            def backward(dy):
+                with saved.consume():
+                    return torch.autograd.grad(y, x, dy)
+
+            (grad,) = ti.interop.torch_cuda_call(backward, torch.ones_like(y))
+            torch.testing.assert_close(grad, y * (1 - y))
