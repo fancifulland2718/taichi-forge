@@ -3,8 +3,8 @@
 Every route delivers the same generations. A request, when present, is
 the first step of a window. The remaining steps are exact or disabled.
 The current reader also publishes every reduction into device history.
-Reader_shared changes only the storage decision, keeping the same
-recording and adaptive policy. Use --only for independent cold costs.
+Reader_shared disables rotation. Reader_attached keeps slot-local
+scratch exclusive to captures. Use --only for independent cold costs.
 """
 import argparse
 import json
@@ -85,7 +85,7 @@ def main():
     modes = ["conditional", "auto", "ticket", "unrolled", "reader", "reader_ticket"]
     p.add_argument("--readers", action="store_true",
                    help="Compare identical per-step history with private, public and hand-unrolled reductions")
-    readers = ["reader", "reader_shared", "reader_ticket", "reader_public", "reader_unrolled"]
+    readers = ["reader", "reader_attached", "reader_shared", "reader_ticket", "reader_public", "reader_unrolled"]
     p.add_argument("--only", choices=sorted(set(modes + readers)))
     a = p.parse_args()
     if a.samples < 1:
@@ -123,6 +123,8 @@ def main():
         graph, bound, _ = cases[mode]
         if mode == "reader_shared":
             graph._slot_local_probes = False
+        elif mode == "reader_attached":
+            graph._reuse_idle_probes = False
         ready = perf_counter_ns()
         first = graph.submit(bound).observations()
         warm = perf_counter_ns()
@@ -165,11 +167,13 @@ def main():
         local = local_probe_count(graph)
         slots = graph._instance._observation_arena._slots
         scratch = sum(slot.get("probe_reuses", 0) for slot in slots)
-        if mode in ("reader", "reader_ticket", "reader_shared"):
+        if mode in ("reader", "reader_ticket", "reader_shared", "reader_attached"):
             assert m.workspace_lane_acquisitions + local + scratch == steps
             assert local <= records + displays and scratch <= steps - records - displays
         if mode in ("reader_public", "reader_unrolled", "reader_shared"):
             assert not local
+        if mode in ("reader_shared", "reader_attached") or a.arch == "cuda":
+            assert not scratch
         row = rows[mode]
         row.update(local=local, scratch=scratch, leases=m.workspace_lane_acquisitions,
                    scratch_bytes=sum(slot.get("probe_bytes", 0) for slot in slots),

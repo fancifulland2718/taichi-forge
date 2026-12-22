@@ -155,7 +155,9 @@ def main():
         local = sum(slot.get("probe_captures", 0) for slot in slots)
         assert sum(slot.get("probe_bytes", 0) for slot in slots) <= len(slots) * 4
         if mode == "reader":
-            assert memory.workspace_lane_acquisitions + local == steps and local <= delivered
+            row["scratch"] = sum(slot.get("probe_reuses", 0) for slot in slots)
+            assert memory.workspace_lane_acquisitions + local + row["scratch"] == steps
+            assert local <= delivered and row["scratch"] <= steps - delivered
         if mode == "serial":
             assert not local
         samples = np.array(times[mode]) / 1e3

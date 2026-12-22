@@ -376,9 +376,11 @@ def test_control_probe_rotates_only_complete_private_chains(monkeypatch):
         assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
         args["limit"].fill(1)
         graph.submit(bound, observations=False).wait()
-        assert fence.waits == int(reader)
+        rotates = reader and ti.lang.impl.current_cfg().arch == ti.vulkan
+        assert fence.waits == int(reader and not rotates)
         assert args["result"][None] == 11 + (3 if reader else 0)
-        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1 + int(reader)
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1 + fence.waits
+        assert sum(s.get("probe_reuses", 0) for s in instance._observation_arena._slots) == int(rotates)
         graph.close()
 
 
@@ -691,10 +693,14 @@ def test_current_reader_keeps_its_producer_after_slot_pressure(monkeypatch):
     assert second._observation._slot["probe_bytes"] == 4
     assert not busy.waits and instance._exclusive_internal_completion is busy
     assert args["result"][None] == 53
-    # No free slot. Skip the display only, wait for canonical storage
-    # and save the new reduction even on a zero-trip loop.
+    # No free slot and the second completion is still outstanding.
+    # Skip the display only and save the new zero-trip reduction.
     args["limit"].fill(0)
-    graph.submit(bound, observations="requested").wait()
+    with monkeypatch.context() as patch:
+        delayed = Busy()
+        patch.setattr(second._observation, "_completion", delayed)
+        graph.submit(bound, observations="requested").wait()
+        assert not delayed.waits
     assert busy.waits == 1 and args["result"][None] == 1
     stats = graph.latest_observation_stats()
     assert stats["request_pending"] and stats["skipped"] == 1
@@ -757,3 +763,59 @@ def test_current_reader_requires_one_fresh_definition(monkeypatch, case):
             assert values["before"]["total"] == (10 if i == 0 else 3)
     assert data["result"][None] == {"accumulate": 16, "write": 5}.get(case, 3)
     graph.close()
+
+
+@pytest.mark.parametrize("consumer", [False, "requested", "latest"])
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_completed_scratch_is_independent_of_unread_packets(monkeypatch, consumer):
+    class Busy:
+        waits = 0
+
+        def done(self):
+            return bool(self.waits)
+
+        def wait(self):
+            self.waits += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    graph, args = build(mixed=True, current_reader=True)
+    bound = graph.bind(args)
+    args["limit"].fill(2)
+    first = graph.submit(bound)
+    first.wait()
+    instance = graph._instance
+    canonical = instance._exclusive_internal_completion = Busy()
+    args["limit"].fill(4)
+    second = graph.submit(bound)
+    second.wait()
+    state = second._observation
+    slot = state._slot
+    before = graph.execution_stats().memory
+    assert slot["probe_captures"] == 1
+    args["limit"].fill(0)
+    graph.submit(bound, observations=consumer).wait()
+    assert args["result"][None] == 1
+    assert slot["probe_reuses"] == 1 and not canonical.waits
+    assert instance._exclusive_internal_completion is canonical
+    assert slot["state"] is state and slot["probe"]["total"][None] == 1
+    after = graph.execution_stats().memory
+    assert after.observation_arena_slots == 2
+    assert after.persistent_observation_bytes == before.persistent_observation_bytes
+    assert after.observation_host_readback_bytes == before.observation_host_readback_bytes
+    if consumer == "latest":
+        assert graph.latest_observation_stats()["skipped"] == 1
+
+    # Even after the ticket releases its packet, a new capture must
+    # respect the independent unsampled use. Use the ordinary lane.
+    outstanding = slot["probe_use"] = Busy()
+    assert second.observations()["sample"] == dict(total=9, counter=4)
+    args["limit"].fill(1)
+    third = graph.submit(bound)
+    third.wait()
+    assert canonical.waits == 1 and not outstanding.waits
+    assert slot["probe_captures"] == 1 and slot["probe_use"] is outstanding
+    assert third.observations()["sample"] == dict(total=3, counter=1)
+    assert args["result"][None] == 14
+    graph.close()
+    assert outstanding.waits == 1
+    assert first.observations()["sample"] == dict(total=5, counter=2)

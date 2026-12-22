@@ -396,7 +396,9 @@ def main():
                 assert not row["skipped"] and not row["pending"] and not row["request_pending"]
             if mode in ("reader", "split_reader", "retained"):
                 row["local_captures"] = local_probe_count(graph)
-                assert m.workspace_lane_acquisitions + row["local_captures"] == steps
+                slots = graph._instance._observation_arena._slots
+                row["scratch"] = sum(slot.get("probe_reuses", 0) for slot in slots)
+                assert m.workspace_lane_acquisitions + row["local_captures"] + row["scratch"] == steps
                 assert row["local_captures"] <= row["delivered"] + row["superseded"]
             elif mode in ("probe", "masked", "shared", "manual"):
                 assert row["pending"] == 0

@@ -871,6 +871,29 @@ class _GraphObservationState:
         self._arena._release(self._slot, self)
 
 
+def _with_probe_frame(prepared, slot, *, capture):
+    # Never mutate the canonical arguments of a published BindingVersion.
+    frame = prepared.flattened_args
+    return replace(
+        prepared,
+        arguments={**prepared.arguments, **slot["probe"]},
+        flattened_args=None if frame is None else {**frame, **slot["probe_frame"]},
+        probe_slot=slot["index"] if capture else None,
+    )
+
+
+def _probe_available(slot):
+    # Submission holds the Graph lifecycle lock. Only an unsampled use
+    # can outlive the slot's observation state.
+    completion = slot.get("probe_use")
+    if completion is None:
+        return True
+    if not completion.done():
+        return False
+    del slot["probe_use"]
+    return True
+
+
 class _GraphObservationArenaLease:
     def __init__(self, state):
         self._state = state
@@ -894,6 +917,10 @@ class _GraphObservationArenaLease:
     def has_probe(self):
         return "probe" in self._state._slot
 
+    @property
+    def probe_available(self):
+        return _probe_available(self._state._slot)
+
     def with_local_probe(self, prepared, spec):
         # Reclamation of this slot already requires completion, including
         # discarded samples. Keep scratch out of the packed readback sources.
@@ -903,15 +930,7 @@ class _GraphObservationArenaLease:
             flattened = _GraphRunContext()._flatten_runtime_args(bindings)
             slot.update(probe=bindings, probe_frame=flattened, probe_bytes=spec.internal_storage_bytes, probe_captures=0)
         self._using_probe = True
-        # Overlay both frames. A published BindingVersion may already
-        # contain the canonical addresses and must remain immutable.
-        frame = prepared.flattened_args
-        return replace(
-            prepared,
-            arguments={**prepared.arguments, **slot["probe"]},
-            flattened_args=None if frame is None else {**frame, **slot["probe_frame"]},
-            probe_slot=slot["index"],
-        )
+        return _with_probe_frame(prepared, slot, capture=True)
 
     def enqueue_tail_readback(self):
         if self._state is not None:
@@ -1062,6 +1081,26 @@ class _GraphObservationArena:
                 oldest = min(states, key=lambda item: item.sequence)
                 oldest.make_reusable(preserve_display=True)
 
+    def available_probe(self):
+        # A ticket owns the packed bytes, not the inputs to the pack.
+        # Never consume display capacity or force readback just to reuse
+        # an existing scalar. The Graph lifecycle lock excludes a new
+        # submission. A concurrent ticket read may release the state but
+        # cannot change its attached completion. Do not take its read lock.
+        # Captures fill from the front, so prefer the last available frame.
+        for slot in reversed(self._slots):
+            if "probe" not in slot or not _probe_available(slot):
+                continue
+            state = slot["state"]
+            if state is not None:
+                if not state._attached:
+                    continue
+                completion = state._completion
+                if completion is not None and not completion.done():
+                    continue
+            return slot
+        return None
+
     def retire_latest(self):
         # No future acquire or poll will break these slot/state cycles. Drain
         # only Graph-owned samples, leaving exact results for their tickets.
@@ -1070,9 +1109,14 @@ class _GraphObservationArena:
                 slot["state"] for slot in self._slots
                 if slot["state"] is not None and slot["state"].latest
             )
-        if states:
+        # An unsampled use has no observation state for close to drain.
+        borrowed = [slot["probe_use"] for slot in self._slots if "probe_use" in slot]
+        if states or borrowed:
             program = impl.get_runtime().prog
             if program is not None and not program._runtime_has_fatal_fault():
+                for completion in borrowed:
+                    if not completion.done():
+                        completion.wait()
                 for state in states:
                     state.make_reusable()
 
@@ -20706,6 +20750,12 @@ class Graph:
         if bounded_snapshots and isinstance(executable, _GraphExecutable):
             executable.prepare_probe_region()
         self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
+        # Changing CUDA replay addresses or caching extra recordings cost
+        # more than the waits on mixed workloads. Keep its capture policy.
+        self._reuse_idle_probes = (
+            self._slot_local_probes and not self._optional_snapshot_workspace
+            and impl.current_cfg().arch == _ti_core.Arch.vulkan
+        )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -21614,8 +21664,7 @@ class Graph:
                 )
                 exact_probe = observations is True and rotate_capture and self._contains_structured_control_value
                 # A captured frame can own fresh scratch through the last
-                # current-step read. Without a slot, mandatory producers
-                # still execute with the ordinary exclusive reservation.
+                # current-step read. Mandatory producers also run on idle.
                 early_slot = exact_probe or (latest and not idle and (optional_workspace or rotate_capture))
                 if early_slot:
                     observation_lease = self._instance.acquire_observation_lease(latest=latest)
@@ -21626,9 +21675,14 @@ class Graph:
                 # A local address stays with its slot across consumer changes.
                 slot_capture = early_slot and observation_lease is not None and self._slot_local_probes
                 local_probe = slot_capture and (
-                    observation_lease.has_probe or not self._instance.exclusive_internal_storage_available
+                    (not self._reuse_idle_probes or observation_lease.probe_available)
+                    if observation_lease.has_probe else not self._instance.exclusive_internal_storage_available
                 )
-                skip_workspace = skip_workspace or local_probe
+                borrowed_probe = None
+                if (self._reuse_idle_probes and rotate_capture and observation_lease is None
+                        and not self._instance.exclusive_internal_storage_available):
+                    borrowed_probe = self._instance._observation_arena.available_probe()
+                skip_workspace = skip_workspace or local_probe or borrowed_probe is not None
                 if skip_workspace:
                     submission_instance = self._instance
                 elif qualified_instance is self._instance:
@@ -21685,7 +21739,9 @@ class Graph:
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
                     )
-                    if local_probe:
+                    if borrowed_probe is not None:
+                        prepared = _with_probe_frame(prepared, borrowed_probe, capture=False)
+                    elif local_probe:
                         prepared = observation_lease.with_local_probe(prepared, self._spec)
                     elif (
                         observation_lease is not None
@@ -21756,6 +21812,10 @@ class Graph:
                         if wait_mode == "blocking"
                         else transaction._finish()
                     )
+                    if borrowed_probe is not None:
+                        if completion.has_backend_work:
+                            borrowed_probe["probe_use"] = completion
+                        borrowed_probe["probe_reuses"] = borrowed_probe.get("probe_reuses", 0) + 1
                     submission_statistics = (
                         transaction._submission_statistics()
                         if telemetry_enabled
