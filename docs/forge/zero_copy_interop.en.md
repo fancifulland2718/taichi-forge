@@ -273,6 +273,17 @@ pooled result actually yields a compact vector view. Checking only the
 input channels-last flag is insufficient. With fixed layouts, compare
 explicit packing in Torch against batch packing.
 
+For a one-dimensional example, run `python benchmarks/torch_cuda_spectral_step.py`.
+Forge forms the residual of a Torch FFT blur, then consumes its gradient.
+Inspect the actual stride. If the real gradient occupies every second
+element, strict binding rejects it. Allow packing for a read-only input
+or write a kernel that takes a compact span and indexes only `i * stride`.
+Use the latter only when you control the whole span, including gaps, and
+the final index fits the kernel index type. The example also compares
+manual events with `torch_cuda_access` as the worker changes each step.
+Release completed graphs before switching workers to avoid keeping a
+leaf accumulator from an earlier stream alive.
+
 ### When can I write to a view again?
 
 Before submitting, identify the **bytes each kernel can write**, including
