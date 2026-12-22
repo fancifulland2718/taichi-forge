@@ -896,6 +896,9 @@ class Graph:
                     "model_tensor_field", "local_tensor_workspace"}
         if self.package.runtime.arch == "vulkan":
             ordinary.add("texture")
+        # Only ABI positions depend solely on the entry and owner declaration.
+        # Scope this reuse to the current preparation, never to bound values.
+        positions = {}
         while pending:
             operation = pending.pop()
             kind = operation["kind"]
@@ -913,13 +916,15 @@ class Graph:
                 contract = self.package._manifest["entries"][operation["entry"]]
                 if not all(spec["kind"] in ordinary for spec in (*contract["arguments"], *contract["captures"])):
                     continue  # Managed resources retain a qualified kernel identity.
-                schema = {}
+                identity = None
                 if contract["captures"]:
                     capture = operation["arguments"][len(contract["arguments"])]
-                    owner = self.captures[capture][0]
-                    schema = self.package._manifest["owners"].get(owner_type(owner), {})
-                operation["specialization"] = dict(
-                    constant_args=list(specialization_constant_args(contract, schema, self.package._manifest["owners"])))
+                    identity = owner_type(self.captures[capture][0])
+                key = operation["entry"], identity
+                if key not in positions:
+                    owners = self.package._manifest["owners"]
+                    positions[key] = specialization_constant_args(contract, owners.get(identity, {}), owners)
+                operation["specialization"] = dict(constant_args=list(positions[key]))
                 changed = True
         if not changed:
             return plan

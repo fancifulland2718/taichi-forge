@@ -19041,6 +19041,60 @@ def test_package_specialization_policy_uses_native_task_and_format_contract(tmp_
     assert not specialization_entries(tmp_path, "x64", entries)
 
 
+def test_package_specialization_skips_ineligible_owner_lookups():
+    from taichi_forge_runtime.aot._package_calls import specialization_constant_args
+
+    class NoLookup(dict):
+        def get(self, name, default=None):
+            raise AssertionError(name)
+
+    captures = [dict(name="field", kind="dense_field", dtype="i32"),
+                dict(name="gain", kind="value", dtype="f32"),
+                dict(name="tensor", kind="value", dtype="i32", element_shape=[2]),
+                dict(name="fixed", kind="value", dtype="f32", prepare_static=0),
+                dict(name="size", kind="dimension", dtype="i32")]
+    assert specialization_constant_args(dict(arguments=[], captures=captures), NoLookup(), {}) == (3, 4)
+
+
+def test_package_graph_specialization_shares_only_declared_positions(monkeypatch):
+    from types import SimpleNamespace
+    from taichi_forge_runtime.aot import _package_calls
+    from taichi_forge_runtime.aot._package_graph import Graph, ExecutionPlan
+
+    policy = dict(name="mode", kind="value", dtype="i32")
+    entry = dict(arguments=[dict(name="delta", kind="value", dtype="i32")], captures=[policy])
+    owners = dict(Fixed=dict(mode=dict(policy, affects_plan=True)), Live=dict(mode=policy))
+    package = SimpleNamespace(runtime=SimpleNamespace(arch="x64"), _graphs=set(), _specialization_entries={"step"},
+                              _manifest=dict(entries=dict(step=entry), owners=owners))
+    captures = {key: (SimpleNamespace(_forge_package_contract=kind), policy)
+                for key, kind in (("a", "Fixed"), ("b", "Live"), ("c", "Fixed"))}
+
+    def step(name):
+        return dict(kind="kernel", entry="step", arguments=["delta", name])
+
+    plan = ExecutionPlan([step("b"), step("c")], initialization=[step("a")])
+    graph = Graph(package, plan, {}, captures)
+    select = _package_calls.specialization_constant_args
+    calls = []
+
+    def observe(contract, schema, schemas):
+        calls.append(schema)
+        return select(contract, schema, schemas)
+
+    monkeypatch.setattr(_package_calls, "specialization_constant_args", observe)
+
+    def positions():
+        doc = json.loads(graph._specialized_plan(plan).to_json())
+        return [op["specialization"]["constant_args"] for op in doc["initialization"] + doc["operations"]]
+
+    assert positions() == [[1], [], [1]]
+    assert len(calls) == 2
+    assert "specialization" not in plan.to_json()
+    captures["a"][0]._forge_package_contract = "Live"
+    assert positions() == [[], [], [1]]
+    assert len(calls) == 4
+
+
 def test_package_fixed_policy_requires_matching_scalar_declaration():
     from taichi_forge_runtime.aot._package_calls import specialization_constant_args
 
