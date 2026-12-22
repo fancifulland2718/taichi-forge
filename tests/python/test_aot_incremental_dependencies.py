@@ -208,12 +208,33 @@ class Model:
     check_helper(build("split", "i64", 9), 2)
 
 
-def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch):
+def test_incremental_worker_requires_a_fresh_program_and_source_tree(tmp_path, monkeypatch):
+    from taichi_forge_build._kernel_update import _fresh_roots
+
+    root = tmp_path / "unloaded_model.py"
+    root.write_text("raise AssertionError('inventory must not import application code')")
+    (tmp_path / "sibling_model.py").write_text("value = 1")
+    names = ["unloaded_model"]
+    assert _fresh_roots(tmp_path, names) == [("unloaded_model", str(root.resolve()))]
+    assert _fresh_roots(tmp_path, ["absent"]) is None
+    with monkeypatch.context() as context:
+        context.setitem(sys.modules, "sibling_model", ModuleType("sibling_model"))
+        assert _fresh_roots(tmp_path, names) is None
+
+    ti.init(arch=ti.cpu, enable_fallback=False)
+    try:
+        assert _fresh_roots(tmp_path, names) is None
+    finally:
+        ti.reset()
+
+
+def test_mixed_inline_caller_supplies_only_its_observed_value_abi(tmp_path, monkeypatch, capfd):
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
     src.mkdir()
     monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     model = src / "mixed_calls.py"
     monkeypatch.delitem(sys.modules, model.stem, raising=False)
     source = """import taichi_forge as ti
@@ -243,6 +264,12 @@ def wide(x: ti.f64) -> ti.f64:
                                   artifact_format="unified-bc-library", build_cache=cache)
         finally:
             sys.modules.pop(model.stem, None)
+        log = capfd.readouterr().err
+        if label == "seed":
+            assert "run producer worker" in log
+        else:
+            assert "produce selected definitions in incremental worker" in log
+            assert "run producer worker" not in log
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             host = package.module(model.stem)
             assert host.mixed(2.0) == limit + min(0.5, limit)

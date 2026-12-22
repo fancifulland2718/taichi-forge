@@ -180,7 +180,20 @@ def _publish_bound(work, request, state, plan, routes, log):
                               routes=routes, modules=[plan["ident"][0]])
 
 
-def rebuild(work, request, recovery):
+def _fresh_roots(source, roots):
+    """Resolve an untouched source tree before the producer initializes its Program."""
+    from taichi_forge.lang import impl
+    from taichi_forge.tools._host_inventory import source_inventory
+
+    if impl.get_runtime().prog is not None:
+        return None
+    inventory = source_inventory(source)
+    if not roots or not all(name in inventory for name in roots) or inventory.keys() & sys.modules.keys():
+        return None
+    return [(name, inventory[name]["source"]) for name in dict.fromkeys(roots)]
+
+
+def rebuild(work, request, recovery, *, isolated=False):
     from taichi_forge.aot._unified_package import export_library
     from ._build_log import build_log
 
@@ -424,9 +437,30 @@ def rebuild(work, request, recovery):
         del declarations
 
         def build_selected():
-            export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
-                           old.document["target_capabilities"], source, local, options=request.get("options"),
-                           numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+            subset = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
+            targets = old.document["targets"]
+            caps = old.document["target_capabilities"]
+            options = request.get("options")
+            # Only the one-shot CLI owns a fresh process. Replayed declarations
+            # can retry in a second Program, and structural discovery may already
+            # have loaded application code. Keep their worker boundary intact.
+            if isolated and not structural and not selection.get("replay"):
+                root_files = _fresh_roots(source, roots)
+                if root_files:
+                    import gc
+                    import taichi_forge as ti
+                    from taichi_forge.aot._unified_package import _produce_library
+
+                    gc.enable()
+                    try:
+                        _produce_library(root_files, compiled, targets, caps, source, local, options or {},
+                                         subset, build_log("request"), isolated=True)
+                    finally:
+                        ti.reset()
+                        gc.disable()
+                    return
+            export_library([importlib.import_module(m) for m in roots], compiled, targets, caps, source, local,
+                           options=options, numerical_slice=subset)
 
         try:
             build_selected()
@@ -671,7 +705,7 @@ if __name__ == "__main__":
     work = Path(sys.argv[1])
     try:
         with ExitStack() as recovery:
-            if not rebuild(work, json.loads((work / "request.json").read_bytes()), recovery):
+            if not rebuild(work, json.loads((work / "request.json").read_bytes()), recovery, isolated=True):
                 raise ValueError("The selected entries do not cover the required bindings")
     except PackageExportError as error:
         (work / "export-error.txt").write_text(str(error), encoding="utf8")

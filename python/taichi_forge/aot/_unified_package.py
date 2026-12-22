@@ -756,13 +756,8 @@ def _record_leaf_cache(cache_dir, workspace, output, archive_digest):
 
 def export_library(package, output, arch, caps, source_root, build_cache, *, numerical_slice=None, options=None,
                    files_only=False):
-    from taichi_forge._lib import core
     from taichi_forge_build import FrozenBuildCache
-    from taichi_forge_build._digests import file_digest
-    from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_build._build_log import build_log
-    from taichi_forge_runtime.aot._package_manifest import encode_manifest
-    from ._package import PackageExportError, _publish_package
     from ._package_sources import package_roots
 
     log = build_log("request")
@@ -801,6 +796,18 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
             return restored
         if log and frozen.last:
             log.write("no matching receipt or isolated edit; resolving the full declaration scope")
+    return _produce_library(root_files, output, targets, capability_sets, source_root, build_cache, options,
+                            numerical_slice, log, frozen=frozen, files_only=files_only)
+
+
+def _produce_library(root_files, output, targets, capability_sets, source_root, build_cache, options,
+                     numerical_slice, log, *, frozen=None, files_only=False, isolated=False):
+    from taichi_forge._lib import core
+    from taichi_forge_build._digests import file_digest
+    from taichi_forge_build._frozen import manifest_for_files
+    from taichi_forge_runtime.aot._package_manifest import encode_manifest
+    from ._package import _publish_package
+
     with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
         workspace = Path(temporary)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,
@@ -814,33 +821,18 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
         if numerical_slice is not None:
             request["numerical_slice"] = numerical_slice
         request_path = workspace / "request.json"
-        env = os.environ.copy()
-        if frozen is not None:
-            env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
-        env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
-        # A Program owns the frontend's field trees, kernel factories and target
-        # selection. Isolate those lifetimes from the caller and from one another.
-        worker = ("import sys; from pathlib import Path; "
-                  "from taichi_forge.aot._unified_package import _run_worker; "
-                  "_run_worker(Path(sys.argv[1]))")
         staging = Path(tempfile.mkdtemp(prefix=".forge-package-", dir=output.parent))
         complete = False
         try:
             request["staging"] = str(staging)
-            request_path.write_bytes(_bytes(request))
-            if log:
-                log.stage("run producer worker")
-            result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
-            if result.returncode:
-                if numerical_slice is not None and result.returncode == 3:
-                    from taichi_forge_build._numerical_slice import SliceUnavailable
-                    reason = workspace / "slice-unavailable.txt"
-                    if reason.is_file():
-                        raise SliceUnavailable(reason.read_text(encoding="utf8"))
-                error_path = workspace / "export-error.txt"
-                if error_path.is_file():
-                    raise PackageExportError(error_path.read_text(encoding="utf8"))
-                result.check_returncode()
+            if isolated:
+                # Only the fresh, single-use incremental process owns this
+                # Program. User processes always launch a separate producer.
+                if log:
+                    log.stage("produce selected definitions in incremental worker")
+                _worker(request)
+            else:
+                _launch_worker(request, request_path, log)
             if log:
                 log.stage("publish package and cache")
             base = json.loads((workspace / "portable" / "view.json").read_bytes())
@@ -861,3 +853,31 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     if log:
         log.finish()
     return manifest_for_files(document) if files_only else document
+
+
+def _launch_worker(request, request_path, log):
+    from ._package import PackageExportError
+
+    env = os.environ.copy()
+    if "toolchain_files" in request:
+        env.update(PYTHONPYCACHEPREFIX=str(request_path.parent / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
+    env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
+    # A Program owns the frontend's field trees, kernel factories and target
+    # selection. Isolate those lifetimes from the caller and from one another.
+    worker = ("import sys; from pathlib import Path; "
+              "from taichi_forge.aot._unified_package import _run_worker; "
+              "_run_worker(Path(sys.argv[1]))")
+    request_path.write_bytes(_bytes(request))
+    if log:
+        log.stage("run producer worker")
+    result = subprocess.run([sys.executable, "-c", worker, str(request_path)], env=env)
+    if result.returncode:
+        if "numerical_slice" in request and result.returncode == 3:
+            from taichi_forge_build._numerical_slice import SliceUnavailable
+            reason = request_path.parent / "slice-unavailable.txt"
+            if reason.is_file():
+                raise SliceUnavailable(reason.read_text(encoding="utf8"))
+        error_path = request_path.parent / "export-error.txt"
+        if error_path.is_file():
+            raise PackageExportError(error_path.read_text(encoding="utf8"))
+        result.check_returncode()
