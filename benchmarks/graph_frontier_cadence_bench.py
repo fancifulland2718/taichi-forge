@@ -6,6 +6,10 @@ The current reader also publishes every reduction into device history.
 Reader_shared disables rotation. Reader_attached keeps slot-local
 scratch exclusive to captures. With --median a second device loop finds
 the lower median distance of reached cells before the next traversal.
+--median-rank also counts distances at or below that median for display,
+reusing the reached count after its final reader. Reader_split allocates
+a separate private count for comparison. --record-rank adds a device
+history that requires the new count even without sampling.
 Reader_staged explicitly copies the reduction before that loop. Use --only for independent cold costs.
 """
 import argparse
@@ -57,10 +61,24 @@ def save_search(generation: S, lo: S, hi: S, turns: S, results: V):
     results[row + 2] = turns[None]
 
 
-def median_search(mode, steps, budget, *, result_only=False):
+@ti.kernel
+def measure_rank(distance: V, median: S, rank: S):
+    rank[None] = 0
+    for i in distance:
+        if distance[i] <= median[None]:
+            rank[None] += 1
+
+
+@ti.kernel
+def save_rank(generation: S, rank: S, ranks: V):
+    ranks[generation[None]] = rank[None]
+
+
+def median_search(mode, steps, budget, *, result_only=False, rank=False, record_rank=False):
     def append(builder, port, generation, distance, depth, total):
         lo, hi, turns, below = (port(k) for k in ("lo", "hi", "turns", "below"))
         builder.dispatch(search_start, depth, lo, hi, turns)
+        reached = total
         if mode == "reader_staged":
             staged = port("staged")
             builder.dispatch(preserve, total, staged)
@@ -77,10 +95,14 @@ def median_search(mode, steps, budget, *, result_only=False):
             builder.while_loop(condition, body, predicate=searching, counter=turns, name="median",
                                control_inputs=(lo, hi, total), carried_state=(lo, hi),
                                max_iterations=budget.bit_length())
-        if result_only:
-            builder.observe(generation, lo, hi, turns, name="median")
-        else:
-            builder.observe(lo, hi, turns, name="median")
+        fields = (generation, lo, hi, turns) if result_only else (lo, hi, turns)
+        if rank or record_rank:
+            output = builder.private_ndarray("rank", ti.i32, ()) if mode == "reader_split" else reached
+            builder.dispatch(measure_rank, distance, lo, output)
+            fields += (output,)
+        builder.observe(*fields, name="median")
+        if record_rank:
+            builder.dispatch(save_rank, generation, output, port("ranks", steps))
         builder.dispatch(save_search, generation, lo, hi, turns, port("medians", steps * 3))
 
     return append
@@ -159,6 +181,10 @@ def main():
     p.add_argument("--cadence", choices=("steady", "pulse", "cycle", "irregular", "changes", "burst"), default="cycle")
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--median", action="store_true", help="Follow BFS with a second dynamic distance search")
+    p.add_argument("--record-rank", action="store_true",
+                   help="Also retain the rank of every step in a device array")
+    p.add_argument("--median-rank", action="store_true",
+                   help="Count cells within the median distance after the search consumes the reached count")
     p.add_argument("--result-only", action="store_true",
                    help="Sample only the final search result and generation, retaining both device histories")
     p.add_argument("--late-history", action="store_true")
@@ -169,10 +195,17 @@ def main():
     p.add_argument("--readers", action="store_true",
                    help="Compare identical per-step history with private, public and hand-unrolled reductions")
     readers = ["reader", "reader_attached", "reader_shared", "reader_ticket", "reader_public", "reader_unrolled"]
-    p.add_argument("--only", choices=sorted(set(modes + readers + ["reader_staged"])))
+    p.add_argument("--only", choices=sorted(set(modes + readers + ["reader_staged", "reader_split"])))
     a = p.parse_args()
     if a.samples < 1:
         p.error("use positive samples")
+    if a.record_rank:
+        a.median_rank = True
+    if a.median_rank:
+        a.median = True
+        readers.append("reader_split")
+    elif a.only == "reader_split":
+        p.error("reader_split requires --median-rank")
     if a.result_only and not a.median:
         p.error("--result-only requires --median")
     if a.only == "reader_staged" and not a.median:
@@ -181,6 +214,8 @@ def main():
         if a.only and a.only not in readers + ["reader_staged"]:
             p.error("--median requires a reader")
         modes = ["reader", "reader_shared", "reader_staged", "reader_public", "reader_unrolled"]
+        if a.median_rank:
+            modes.append("reader_split")
     elif a.readers:
         modes = readers
     if a.only:
@@ -190,6 +225,8 @@ def main():
     refs = [reference(side, budget, kind) for kind in schedule]
     if a.median:
         medians = [median_reference(ref) for ref in refs]
+        if a.median_rank:
+            ranks = [np.count_nonzero(ref[1] <= median[0]) for ref, median in zip(refs, medians)]
     plan = list(windows(a.cadence, a.samples))
     lengths = np.array([1 + len(exact) for _, _, exact in plan])
     displays = sum(display for _, display, _ in plan)
@@ -199,10 +236,13 @@ def main():
     ops = kernels(side, a.device_range)
     cases, rows, times = {}, {}, {}
 
-    def check(step, values):
+    def check(step, values, mode):
         index = step % len(schedule)
         if a.median:
             assert tuple(values["median"][k] for k in ("lo", "hi", "turns")) == medians[index]
+        if a.median_rank:
+            key = "rank" if mode == "reader_split" else "total"
+            assert values["median"][key] == ranks[index]
         if a.result_only:
             assert set(values) == {"median"} and values["median"]["generation"] == step
             return
@@ -217,7 +257,10 @@ def main():
             "reader" if mode.startswith("reader") else "probe"
         )
         capacity = steps + len(schedule)
-        search = median_search(mode, capacity, budget, result_only=a.result_only) if a.median else None
+        search = None
+        if a.median:
+            search = median_search(mode, capacity, budget, result_only=a.result_only,
+                                   rank=a.median_rank, record_rank=a.record_rank)
         cases[mode] = build(path, ops, side, budget, schedule, capacity, after_reached=search,
                             maskable=mode != "conditional", early_history=not a.late_history,
                             entry=not a.result_only, sample_frontier=not a.result_only)
@@ -229,7 +272,7 @@ def main():
         ready = perf_counter_ns()
         first = graph.submit(bound).observations()
         warm = perf_counter_ns()
-        check(0, first)
+        check(0, first, mode)
         rows[mode] = dict(build_ms=(ready - start) / 1e6, first_us=(warm - ready) / 1e3, phases=[], residency=[])
         times[mode] = []
     rng = random.Random(127)
@@ -242,7 +285,7 @@ def main():
             times[mode].append(timing)
             assert len(results) == sum(exact) + demand
             for offset, values in results:
-                check(step + offset, values)
+                check(step + offset, values, mode)
             graph = cases[mode][0]
             if phase_end:
                 policy = graph._control_policy
@@ -263,13 +306,15 @@ def main():
         if mode not in MANUAL_DISPLAY:
             assert stats["delivered"] == displays and stats["idle"] == a.samples - displays
         result_bytes = 16 if a.result_only else 36 if a.median else 24
+        if a.median_rank:
+            result_bytes += 4
         assert m.observation_host_readback_bytes == result_bytes * (records + displays)
         assert m.observation_materializations == records + displays
         assert m.observation_arena_slots <= m.observation_arena_capacity
         local = local_probe_count(graph)
         slots = graph._instance._observation_arena._slots
         scratch = sum(slot.get("probe_reuses", 0) for slot in slots)
-        if mode in ("reader", "reader_staged", "reader_ticket", "reader_shared", "reader_attached"):
+        if mode in ("reader", "reader_split", "reader_staged", "reader_ticket", "reader_shared", "reader_attached"):
             assert m.workspace_lane_acquisitions + local + scratch == steps
             assert local <= records + displays and scratch <= steps - records - displays
         if mode in ("reader_public", "reader_unrolled", "reader_shared"):
@@ -277,6 +322,10 @@ def main():
         if mode in ("reader_shared", "reader_attached") or a.arch == "cuda":
             assert not scratch
         row = rows[mode]
+        if a.median_rank and a.arch == "vulkan" and mode != "reader_unrolled":
+            skipped = graph._instance._executable.last_skipped
+            row["last_skips"] = sum(node.dispatch_count - (payload.dispatch_count if payload else 0)
+                                    for node, payload in dict(skipped).items())
         row.update(local=local, scratch=scratch, leases=m.workspace_lane_acquisitions,
                    scratch_bytes=sum(slot.get("probe_bytes", 0) for slot in slots),
                    application_scalar_bytes=4 if "total" in args or "staged" in args else 0)
@@ -289,7 +338,7 @@ def main():
                    waits=m.internal_storage_waits, slot_waits=m.observation_arena_waits, known=m.persistent_bytes,
                    host=m.observation_host_readback_bytes, masked=row["phases"][-1]["masked"])
         for i in range(steps, steps + len(schedule)):
-            check(i, graph.submit(bound).observations())
+            check(i, graph.submit(bound).observations(), mode)
             np.testing.assert_array_equal(args["distance"].to_numpy(), refs[i % len(schedule)][1])
         expected = np.array([refs[i % len(schedule)][0] for i in range(steps + len(schedule))])
         if not mode.startswith("reader"):
@@ -298,6 +347,8 @@ def main():
         if a.median:
             expected_search = [medians[i % len(schedule)] for i in range(len(expected))]
             np.testing.assert_array_equal(args["medians"].to_numpy().reshape(-1, 3), expected_search)
+        if a.record_rank:
+            np.testing.assert_array_equal(args["ranks"].to_numpy(), [ranks[i % len(schedule)] for i in range(len(expected))])
         assert args["generation"][None] == len(expected)
     print(json.dumps(dict(config=vars(a), steps=steps, displays=displays, records=records, rows=rows), indent=2))
 
