@@ -21561,12 +21561,16 @@ class Graph:
                     and workspace_lane is None
                     and not telemetry_enabled
                 )
-                # A lossless ticket can also own fresh probe scratch. Acquire
-                # its slot first: if the ring is full, preserve the oldest
+                # Lossless rotation is qualified for structured control.
+                # Straight replay keeps its canonical exact lease. Acquire
+                # the slot first: if the ring is full, preserve the oldest
                 # result before reusing any address. Only displays may skip.
                 exact_probe = (
-                    observations is True and self._slot_local_probes
-                    and admission is None and wait_mode == "default"
+                    observations is True
+                    and self._slot_local_probes
+                    and self._contains_structured_control_value
+                    and admission is None
+                    and wait_mode == "default"
                 )
                 early_slot = optional_workspace and not idle and (latest or exact_probe)
                 if early_slot:
