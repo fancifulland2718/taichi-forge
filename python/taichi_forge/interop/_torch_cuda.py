@@ -64,6 +64,7 @@ def capabilities():
         "declared_access": True,
         "readback": True,
         "pipeline_readback": True,
+        "direct_readback": True,
         "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
         "submission": True,
@@ -910,11 +911,13 @@ def _check_dense(array):
 class _CudaReadback:
     """One independent pinned host allocation and its completion event."""
 
-    def __init__(self, event, host, shapes, sizes):
+    def __init__(self, event, host, shapes, sizes, packed, copies):
         self._event = event
         self._host = host
         self._shapes = shapes
         self._sizes = sizes
+        self._packed_bytes = host.nbytes if packed else 0
+        self._copies = copies
         self._result = None
 
     @property
@@ -925,7 +928,12 @@ class _CudaReadback:
     @property
     def packed_bytes(self):
         """Bytes written to a temporary CUDA buffer before readback."""
-        return self.host_bytes if len(self._sizes) > 1 else 0
+        return self._packed_bytes
+
+    @property
+    def copy_count(self):
+        """Number of nonblocking CUDA-to-host copies submitted."""
+        return self._copies
 
     def done(self):
         """Query the copy without waiting for later work on the stream."""
@@ -940,7 +948,7 @@ class _CudaReadback:
         return self._result
 
 
-def torch_cuda_readback(sources):
+def torch_cuda_readback(sources, *, pack=True):
     """Explicitly snapshot compact CUDA values for a later host decision.
 
     Pass a nonempty tuple or list of detached Torch-owned tensors, dense
@@ -948,18 +956,46 @@ def torch_cuda_readback(sources):
     and have the same dtype (i32, i64, f32 or f64). Provide Torch values
     ready on the current stream. Join pending worker writes first.
 
-    Each ticket owns its host storage. Multiple sources are packed on
-    CUDA first. Inspect packed_bytes and host_bytes separately. Use
+    Each ticket owns its host storage. By default, multiple sources are
+    packed on CUDA first. Pass pack=False to copy directly without that
+    temporary. Consecutive adjacent slices of the same storage share one
+    copy. Check copy_count, packed_bytes and host_bytes separately. Use
     done() to poll and wait() to obtain CPU tensors, even out of order.
     Neither submission nor polling requests a device synchronization.
     For values shared inside a CUDA pipeline, use pipeline.readback().
     """
-    return _readback(sources, None)
+    return _readback(sources, None, pack)
 
 
-def _readback(sources, pipeline):
+def _direct_copies(host, values, sizes):
+    # Contiguity was checked on every source. Extend a copy only through
+    # consecutive elements in the very same storage, never across a gap
+    # or merely adjacent allocations. Offsets and sizes are in elements.
+    index = offset = copies = 0
+    while index < len(values):
+        first = values[index]
+        size = sizes[index]
+        index += 1
+        while index < len(values):
+            following = values[index]
+            if (
+                following.untyped_storage() is not first.untyped_storage()
+                or following.storage_offset() != first.storage_offset() + size
+            ):
+                break
+            size += sizes[index]
+            index += 1
+        host.narrow(0, offset, size).copy_(first.as_strided((size,), (1,)), non_blocking=True)
+        copies += 1
+        offset += size
+    return copies
+
+
+def _readback(sources, pipeline, pack):
     import torch
 
+    if type(pack) is not bool:
+        raise TypeError("pack must be a bool")
     if not isinstance(sources, (tuple, list)) or not sources:
         raise TypeError("Expected a nonempty tuple or list of CUDA readback sources")
     prog, device, current, default = _streams()
@@ -986,6 +1022,8 @@ def _readback(sources, pipeline):
         else:
             value.record_stream(current)
 
+    packed = pack and len(values) > 1
+    copies = 1
     shapes = tuple(value.shape for value in values)
     sizes = tuple(value.numel() for value in values)
     with _torch_saved.external_access(values, ()) as bounds:
@@ -994,9 +1032,9 @@ def _readback(sources, pipeline):
         if pipeline is None:
             order = _handoff(default, current) if native else nullcontext()
         else:
-            # The single-source transfer is also the pipeline's last read.
+            # Direct copies share one last-use event after the final copy.
             # A packed transfer has a separate, earlier last use.
-            if len(values) == 1:
+            if not packed:
                 event = torch.cuda.Event()
             order = pipeline._stage(current, [(lo, hi, False) for lo, hi in bounds], completion=event)
         if deferred:
@@ -1007,15 +1045,17 @@ def _readback(sources, pipeline):
                 pipeline._pin_foreign(current, values, ())
             if len(values) == 1:
                 host.copy_(values[0].view(-1), non_blocking=True)
+            elif packed:
+                staging = torch.cat([value.view(-1) for value in values])
             else:
-                packed = torch.cat([value.view(-1) for value in values])
+                copies = _direct_copies(host, values, sizes)
         # For a packed batch the original arrays are no longer needed by
         # the copy. Return the native stream dependency at the end of packing.
-        if len(values) > 1:
-            host.copy_(packed, non_blocking=True)
+        if packed:
+            host.copy_(staging, non_blocking=True)
         if event is None:
             event = current.record_event()
-    return _CudaReadback(event, host, shapes, sizes)
+    return _CudaReadback(event, host, shapes, sizes, packed, copies)
 
 
 def torch_cuda_access(*tensors, reads=(), writes=()):
@@ -1694,17 +1734,18 @@ class _TorchCudaPipeline:
                 return "pending"
         return "ordered"
 
-    def readback(self, sources):
+    def readback(self, sources, *, pack=True):
         """Snapshot a read stage on the current stream, including peer writes.
 
         Accept the same compact sources and return the same host ticket as
         torch_cuda_readback. Subsequent pipeline writes wait for the source
         read, not for later host consumption. For a packed batch only the
-        packing step uses the original sources. Wait for the ticket even
-        if the pipeline has already returned.
+        packing step uses the original sources. With pack=False writes
+        wait through the final direct copy. Wait for the ticket even if
+        the pipeline has already returned.
         """
         with self._submission():
-            return _readback(sources, self)
+            return _readback(sources, self, pack)
 
     def launch_batch(self, commands, *, pack_inputs=False):
         """Order a batch by its original ranges, with no immediate return edge.

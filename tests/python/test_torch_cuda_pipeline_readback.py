@@ -140,3 +140,111 @@ def test_pipeline_readback_validation_retries_and_partial_pack(monkeypatch):
             x.fill_(37)
         result = pipe.readback([x])
     assert result.wait()[0].eq(37).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_direct_copies_merge_only_consecutive_slices_and_keep_shapes(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["direct_readback"]
+    data = torch.arange(24, device="cuda", dtype=torch.int64)
+    other = data.clone() + 100
+    src = (data[1], data[2:6].view(2, 2), data[6:8], data[9:11], other[11:13], data[9:11], data[8])
+    expected = tuple(x.cpu() for x in src)
+    copy = torch.Tensor.copy_
+    lengths = []
+
+    def trace(dst, value, **kwargs):
+        assert dst.is_pinned() and kwargs["non_blocking"]
+        lengths.append(value.numel())
+        return copy(dst, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", trace)
+        patch.setattr(torch, "cat", lambda *_: pytest.fail("unexpected packing"))
+        ticket = ti.interop.torch_cuda_readback(src, pack=False)
+    data.zero_()
+    other.zero_()
+    assert lengths == [7, 2, 2, 2, 1]
+    assert ticket.copy_count == 5 and ticket.packed_bytes == 0 and ticket.host_bytes == 112
+    torch.testing.assert_close(ticket.wait(), expected, rtol=0, atol=0)
+    assert ticket.wait() is ticket.wait()
+    legacy = ti.interop.torch_cuda_readback(src)
+    assert legacy.copy_count == 1 and legacy.packed_bytes == legacy.host_bytes == 112
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_direct_readback_uses_final_copy_event_for_all_inputs(monkeypatch):
+    torch = _torch()
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    native = ti.ndarray(ti.i32, 64)
+    x = torch.zeros(64, device="cuda", dtype=torch.int32)
+    record, wait, copy = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event, torch.Tensor.copy_
+    markers, waits, copies = [], [], []
+
+    def emit(stream, event=None):
+        if stream == reader:
+            assert len(copies) == 3
+            markers.append(event)
+        return record(stream, event)
+
+    def observe(stream, event):
+        if event in markers:
+            waits.append(event)
+        wait(stream, event)
+
+    def transfer(dst, src, **kwargs):
+        copies.append(src.numel())
+        return copy(dst, src, **kwargs)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(writer), pipe.access(writes=(native, x)) as (a, b):
+            torch.cuda._sleep(2000000)
+            a.fill_(13)
+            b.fill_(17)
+        q = ti.interop.defer_torch_cuda_read(native)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "copy_", transfer)
+            patch.setattr(torch.cuda.Stream, "record_event", emit)
+            patch.setattr(torch.cuda.Stream, "wait_event", observe)
+            with torch.cuda.stream(reader):
+                ticket = pipe.readback([q, x, q], pack=False)
+                assert q.closed and ticket.copy_count == 3 and ticket.packed_bytes == 0
+                assert len(markers) == 1 and markers[0] is not None
+            with pipe.access(writes=(native, x)) as (a, b):
+                a.zero_()
+                b.zero_()
+            assert waits == markers
+    assert [v[0].item() for v in ticket.wait()] == [13, 17, 13]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_direct_readback_partial_failure_keeps_the_read_dependency(monkeypatch):
+    torch = _torch()
+    x = torch.ones(32, device="cuda")
+    side = torch.cuda.Stream()
+    copy = torch.Tensor.copy_
+    copied = []
+
+    def fail(dst, src, **kwargs):
+        if copied:
+            raise LookupError("second transfer")
+        torch.cuda._sleep(3000000)
+        copy(dst, src, **kwargs)
+        copied.append(dst)
+
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        pending = ti.interop.defer_torch_cuda_read(x)
+        with pytest.raises(TypeError, match="pack"):
+            pipe.readback([pending], pack=0)
+        with pytest.raises(BufferError, match="compact"):
+            pipe.readback([pending, x[::2]], pack=False)
+        assert not pending.closed
+        with torch.cuda.stream(side), monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "copy_", fail)
+            with pytest.raises(LookupError, match="second transfer"):
+                pipe.readback([pending, pending], pack=False)
+        assert pending.closed
+        with pipe.access(writes=(x,)):
+            x.fill_(9)
+    torch.cuda.default_stream().synchronize()
+    assert copied[0].eq(1).all()
