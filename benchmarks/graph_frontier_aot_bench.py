@@ -6,6 +6,7 @@ The same module can replay different --schedule values without re-export.
 Each batch defaults to 16 steps. Use --batch-size 1 --period 1 for a
 current snapshot on every step. After timing, run all seven inputs once more
 and compare their entire distance fields with the analytical reference.
+Use --baseline PATH at consumption to interleave a prior export of the same workload.
 Use --workload solve at export to reuse the projected solver's JIT definition
 and compare all four solutions against the NumPy reference instead.
 """
@@ -53,13 +54,13 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
                  bytes=sum(f.stat().st_size for f in (path / "module").rglob("*") if f.is_file()),
                  plans=len(module._execution_plans), kernels=len(module._exported_kernels))
     if artifact in ("cuda-cubin", "cuda-ptx"):
-        # Count compiled entry points once per artifact. The masked loop
-        # also launches its latch on each iteration, even after early exit.
+        # Count compiled entry points once per artifact. Gate-v1 loops
+        # additionally launch a latch. Guarded ordinary iterations do not.
         metadata = json.loads((path / "module" / "aot_metadata.json").read_bytes())
-        gated = [item["value"] for item in metadata["cuda_artifacts"]
-                 if item["key"].startswith("__forge_aot_gated_kernel_")]
-        stats["gated_code_bytes"] = sum(item["size"] for item in gated)
-        stats["gated_task_entries"] = sum(len(item["entry_names"]) for item in gated)
+        for key, prefix in (("gated", "__forge_aot_gated_kernel_"), ("guarded", "__forge_aot_guarded_iteration_")):
+            code = [item["value"] for item in metadata["cuda_artifacts"] if item["key"].startswith(prefix)]
+            stats[key + "_code_bytes"] = sum(item["size"] for item in code)
+            stats[key + "_task_entries"] = sum(len(item["entry_names"]) for item in code)
     print(json.dumps(stats))
     if workload == "solve":
         history, solutions = zip(*(reference(load, side, 8) for load in loads))
@@ -77,7 +78,8 @@ def _inputs(schedule, batches, batch_size):
     return np.concatenate([*kinds, np.arange(7)]).astype(np.int32), groups
 
 
-def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, batch_size=16, only=None):
+def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, batch_size=16, only=None,
+            baseline=None):
     from taichi_forge_runtime.aot import Runtime
 
     with ExitStack() as scope:
@@ -113,12 +115,27 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
         begin = perf_counter_ns()
         rt = scope.enter_context(Runtime(arch))
         module = scope.enter_context(rt.load_module(str(path / "module")))
+        if baseline is not None:
+            if only is not None:
+                raise ValueError("Use independent processes for isolated first-use costs")
+            target = "auto" if solve else "probe"
+            with np.load(baseline / "expected.npz") as prior:
+                if set(prior.files) != set(refs.files):
+                    raise ValueError("Expected matching workload inputs")
+                for key in refs.files:
+                    np.testing.assert_array_equal(prior[key], refs[key])
+            previous = scope.enter_context(rt.load_module(str(baseline / "module")))
+            for name in (target, target + ".observed"):
+                if previous.execution_plan(name).to_json() != module.execution_plan(name).to_json():
+                    raise ValueError("Expected identical public plans")
+            modes.append("baseline")
         print(json.dumps(dict(load_ms=(perf_counter_ns() - begin) / 1e6, schedule=schedule,
                               logical_levels=int(history[kinds[:batches * batch_size], 0].sum()),
                               unrolled_levels=batches * batch_size * budget)))
         for mode in reversed(modes) if reverse else modes:
             state = {}
-            for name in module.execution_plan(mode).argument_names:
+            owner, entry = (previous, target) if mode == "baseline" else (module, mode)
+            for name in owner.execution_plan(entry).argument_names:
                 dtype = "f32" if name in ("x", "loads", "centers") else "i32"
                 array = rt.ndarray(dtype, shapes.get(name, ()))
                 if name == "schedule":
@@ -130,9 +147,9 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
                 state[name] = array
             begin = perf_counter_ns()
             if mode in unobserved:
-                run = module.prepare_execution(mode, state)
+                run = owner.prepare_execution(entry, state)
             else:
-                run = module.prepare_observed_graph(mode, state, capacity=3)
+                run = owner.prepare_observed_graph(entry, state, capacity=3)
             cases[mode] = scope.enter_context(run), state, []
             reports[mode] = dict(prepare_ms=(perf_counter_ns() - begin) / 1e6, info=run.info)
         rng = random.Random(0)
@@ -204,6 +221,12 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
                 expected[:, 3] = -1
             np.testing.assert_array_equal(actual, expected)
             assert state["generation"].to_numpy() == len(kinds)
+        if baseline is not None:
+            # Compare like-numbered batches after first use, including
+            # route selection and changes in per-step sampling cost.
+            delta = np.asarray(cases["baseline"][2][1:]) - np.asarray(cases[target][2][1:])
+            reports[target]["paired_us_saved_p50"] = np.median(delta, axis=0).tolist()
+            reports[target]["faster_batches"] = int(np.count_nonzero(delta[:, 2] > 0))
         print(json.dumps(reports))
     assert "taichi_forge" not in sys.modules
 
@@ -218,6 +241,7 @@ if __name__ == "__main__":
     parser.add_argument("--schedule", choices=("mixed", "short", "long", "empty", "shift"), default="mixed")
     parser.add_argument("--batches", type=int, default=19)
     parser.add_argument("--period", type=int, choices=(0, 1, 2, 4, 8, 16), default=8)
+    parser.add_argument("--baseline", type=Path, help="Interleave a matching exported auto or probe plan")
     parser.add_argument("--only", help="Prepare and replay just one case to isolate first-use costs")
     parser.add_argument("--reverse", action="store_true", help="Prepare the hand control first")
     parser.add_argument("--batch-size", type=int, choices=(1, 2, 4, 8, 16), default=16)
@@ -236,4 +260,4 @@ if __name__ == "__main__":
         produce(options.arch, options.path, options.compare, options.side, options.artifact, options.sm, options.workload)
     else:
         consume(options.arch, options.path, options.schedule, options.batches,
-                options.period, options.reverse, options.batch_size, options.only)
+                options.period, options.reverse, options.batch_size, options.only, options.baseline)
