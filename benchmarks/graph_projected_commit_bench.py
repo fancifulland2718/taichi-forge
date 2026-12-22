@@ -81,6 +81,12 @@ def guarded_publish(loads: X, step: S, predicate: S, x: X, field: X, version: S,
 
 
 @ti.kernel
+def guarded_record(step: S, version: S, above: S, counts: V, accepted: ti.template()):
+    if (version[None] == step[None]) == accepted:
+        counts[step[None]] = above[None]
+
+
+@ti.kernel
 def consume(step: S, version: S, field: X, sample: ti.types.ndarray(ti.f32, 0)):
     sample[None] = -1.0
     if version[None] == step[None]:
@@ -149,7 +155,7 @@ def active_difference(initial: S, final: S, delta: S):
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
-          active_change=False, entry=False):
+          active_change=False, entry=False, split_count=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -179,9 +185,16 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         if coverage and ratio:
             low = b.private_scalar("low", ti.f32, THRESHOLD)
 
+    conditional = reader in ("accepted", "rejected")
+    if conditional:
+        counts = port("counts", steps)
+        if shared is None:
+            args["counts"].fill(-1)
+
     def sample_field(stage):
-        if not coverage and reader != stage:
+        if not coverage and reader != stage and not (conditional and stage == "before"):
             return
+        above = b.private_ndarray("published", ti.i32, ()) if split_count and stage == "after" else counter
         if coverage and ratio:
             active = initial if active_change and stage == "before" else final
         if coverage and fused:
@@ -211,7 +224,7 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
             b.dispatch(record_coverage, step, above, port("counts", steps))
 
     if coverage or reader:
-        above = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
+        counter = port("above") if public_count else b.private_ndarray("above", ti.i32, ())
     if coverage and ratio:
         if active_change:
             initial = b.private_ndarray("initial", ti.i32, ())
@@ -225,6 +238,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     if mode in ("hand", "guarded", "block"):
         b.append(solve)
         b.dispatch(guarded_publish, rhs, step, predicate, x, field, version, events)
+        if conditional:
+            b.dispatch(guarded_record, step, version, counter, counts, template_args=dict(accepted=reader == "accepted"))
     else:
         if mode == "split":
             b.append(solve)
@@ -240,6 +255,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         arms[0].dispatch(publish, x, field)
         for code, arm in enumerate(arms):
             arm.dispatch(stamp, step, version, events, template_args=dict(code=code))
+            if conditional and (code == 0) == (reader == "accepted"):
+                arm.dispatch(record_coverage, step, counter, counts)
         b.switch(solve, arms[:2], selector=selector, default_region=arms[2],
                  lowering_mode="portable" if mode == "portable" else "auto")
     sample_field("after")

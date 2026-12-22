@@ -11,6 +11,9 @@ of compiling a kernel per threshold. The fused control keeps its literals.
 With --active-change retain distinct denominators to compare activity
 across publication while reusing the high count. --entry also checks
 the prior cleanup before any command of the next step.
+The accepted/rejected readers save the pre-commit count only in matching
+arms after publication. The split mode gives the post-commit scan a new
+counter so the branch never sees its destination (requires --ratio).
 Pass multiple modes for randomly interleaved steady-state measurements.
 The _single modes keep the same hand kernels in one graph with private scratch.
 The _wait controls keep identical kernels and require the canonical
@@ -41,7 +44,7 @@ class Case:
         options = dict(reader=a.reader, public_count=manual and bool(a.reader),
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
-                       active_change=a.active_change, entry=a.entry)
+                       active_change=a.active_change, entry=a.entry, split_count=label == "split")
         start = perf_counter_ns()
         if label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -132,7 +135,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
     p.add_argument("--modes", nargs="+", default=["direct"],
-                   choices=("direct", "retained", "late", "pair", "hand", "guarded", "block",
+                   choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
                             "guarded_wait", "block_wait"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
@@ -140,7 +143,7 @@ def main():
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")
     p.add_argument("--ratio", action="store_true", help="Display the high fraction of active components")
     p.add_argument("--joint", action="store_true", help="Compute both ratio inputs in one range loop")
-    p.add_argument("--reader", choices=("before", "after"))
+    p.add_argument("--reader", choices=("before", "after", "accepted", "rejected"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--budget", type=int, default=6)
     p.add_argument("--rounds", type=int, default=8)
@@ -154,6 +157,8 @@ def main():
         p.error("use an even size and positive counts")
     if {"block", "block_single", "block_wait"}.intersection(a.modes) and (a.arch != "cuda" or a.size not in (64, 128, 256, 512)):
         p.error("block requires a single full CUDA block")
+    if "split" in a.modes and not a.ratio:
+        p.error("split requires --ratio")
     if "fused" in a.modes and not a.ratio:
         p.error("fused requires --ratio")
     if a.ratio and a.size > np.iinfo(np.int32).max // 10000:
@@ -180,7 +185,10 @@ def main():
             previous, total = x, totals[j]
             active_count = active[j]
             share = (10000 * total) // max(1, active_count)
-        counts.append(old if a.reader == "before" else total)
+        if a.reader in ("accepted", "rejected"):
+            counts.append(old if (code == 0) == (a.reader == "accepted") else -1)
+        else:
+            counts.append(old if a.reader == "before" else total)
         fields.append(previous)
         read = dict(step=i, version=-code if code else i, sample=-1.0 if code else float(x[i % a.size]))
         before = dict(step=i, share=old_share) if a.ratio else dict(step=i, above=old)
