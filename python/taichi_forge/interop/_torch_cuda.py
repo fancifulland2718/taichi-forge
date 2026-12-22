@@ -62,6 +62,7 @@ def capabilities():
         "deferred_batch_read": True,
         "strided_deferred_read": True,
         "declared_access": True,
+        "readback": True,
         "worker_handoff": True,
         "worker_apply": True,
         "worker_join": True,
@@ -667,8 +668,8 @@ def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=N
     """Reserve CUDA data for one later read stage on the submitting thread.
 
     Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...),
-    workers.apply with eligible storage, or a proven read-only array slot
-    in a batch. With allow_strided=True
+    workers.apply or torch_cuda_readback with eligible storage, or a proven
+    read-only array slot in a batch. With allow_strided=True
     reserve a strided view including gaps. The consumer's own layout and
     copy policy still apply.
     The read stage orders device work and closes it, even on body exceptions.
@@ -779,6 +780,101 @@ def _check_dense(array):
     array._check_runtime()
     if array.grad is not None or array._runtime_affine_exemplar or array._graph_runtime_affine_exemplar:
         raise TypeError("Expected a dense Forge ndarray without gradients")
+
+
+class _CudaReadback:
+    """One independent pinned host allocation and its completion event."""
+
+    def __init__(self, event, host, shapes, sizes):
+        self._event = event
+        self._host = host
+        self._shapes = shapes
+        self._sizes = sizes
+        self._result = None
+
+    @property
+    def host_bytes(self):
+        """Bytes copied from CUDA to pinned host storage."""
+        return self._host.nbytes
+
+    @property
+    def packed_bytes(self):
+        """Bytes written to a temporary CUDA buffer before readback."""
+        return self.host_bytes if len(self._sizes) > 1 else 0
+
+    def done(self):
+        """Query the copy without waiting for later work on the stream."""
+        return self._result is not None or self._event.query()
+
+    def wait(self):
+        """Wait for the copy and return CPU tensors in source order."""
+        if self._result is None:
+            self._event.synchronize()
+            chunks = self._host.split(self._sizes)
+            self._result = tuple(chunk.view(shape) for chunk, shape in zip(chunks, self._shapes))
+        return self._result
+
+
+def torch_cuda_readback(sources):
+    """Explicitly snapshot compact CUDA values for a later host decision.
+
+    Pass a nonempty tuple or list of detached Torch-owned tensors, dense
+    Forge arrays or pending reads of those sources. All must be nonempty
+    and have the same dtype (i32, i64, f32 or f64). Provide Torch values
+    ready on the current stream. Join pending worker writes first.
+
+    Each ticket owns its host storage. Multiple sources are packed on
+    CUDA first. Inspect packed_bytes and host_bytes separately. Use
+    done() to poll and wait() to obtain CPU tensors, even out of order.
+    Neither submission nor polling requests a device synchronization.
+    """
+    import torch
+
+    if not isinstance(sources, (tuple, list)) or not sources:
+        raise TypeError("Expected a nonempty tuple or list of CUDA readback sources")
+    prog, device, current, default = _streams()
+    sources = tuple(sources)
+    deferred = []
+    values = _resolve_arrays(sources, prog, device, torch, deferred)
+    native = False
+    dtype = None
+    for source, value in zip(sources, values):
+        if not isinstance(value, torch.Tensor) or value.device != device:
+            raise TypeError(f"Expected a CUDA readback source on {device}")
+        if value.layout != torch.strided or value.is_nested or not value.is_contiguous() or value.is_neg():
+            raise BufferError("CUDA readback requires compact, untransformed tensors")
+        if value.requires_grad or not value.numel():
+            raise ValueError("CUDA readback requires detached, nonempty values")
+        if dtype is None:
+            dtype = value.dtype
+        if value.dtype != dtype or dtype not in (torch.int32, torch.int64, torch.float32, torch.float64):
+            raise TypeError("CUDA readback requires one common i32, i64, f32 or f64 dtype")
+        if _native_source(source):
+            native = True
+        elif not value.untyped_storage().resizable():
+            raise ValueError("Pass Torch-owned storage or the original Forge array for readback")
+        else:
+            value.record_stream(current)
+
+    shapes = tuple(value.shape for value in values)
+    sizes = tuple(value.numel() for value in values)
+    with _torch_saved.external_access(values, ()):
+        host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
+        order = _handoff(default, current) if native else nullcontext()
+        if deferred:
+            bindings = {src: val for src, val in zip(sources, values) if isinstance(src, _DeferredRead)}
+            order = _consume_deferred(order, bindings, bindings=bindings)
+        with order:
+            if len(values) == 1:
+                host.copy_(values[0].view(-1), non_blocking=True)
+            else:
+                packed = torch.cat([value.view(-1) for value in values])
+        # For a packed batch the original arrays are no longer needed by
+        # the copy. Return the native stream dependency at the end of packing.
+        if len(values) > 1:
+            host.copy_(packed, non_blocking=True)
+        event = current.record_event()
+    return _CudaReadback(event, host, shapes, sizes)
 
 
 def torch_cuda_access(*tensors, reads=(), writes=()):
