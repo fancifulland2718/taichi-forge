@@ -931,8 +931,7 @@ struct TI_DLL_EXPORT CompiledGraph {
       int max_iterations,
       bool continue_while_nonzero,
       std::size_t prefix_dispatch_count = 0,
-      std::size_t suffix_dispatch_count = 0,
-      std::size_t shared_condition_count = 0) const;
+      std::size_t suffix_dispatch_count = 0) const;
   bool jit_run_bounded_cuda_masked_cached(
       const CompileConfig &compile_config,
       const std::unordered_map<std::string, IValue> &args,
@@ -941,8 +940,20 @@ struct TI_DLL_EXPORT CompiledGraph {
       int max_iterations,
       bool continue_while_nonzero,
       std::size_t prefix_dispatch_count = 0,
-      std::size_t suffix_dispatch_count = 0,
-      std::size_t shared_condition_count = 0) const;
+      std::size_t suffix_dispatch_count = 0) const;
+  // Both fixed and adaptive JIT routes use the same submission scope.
+  // A nonzero shared count includes the initial checks in the gated ABI.
+  bool jit_submit_bounded_cuda_region_cached(
+      const CompileConfig &compile_config,
+      const std::unordered_map<std::string, IValue> &args,
+      CompiledGraphJITCache &cache,
+      Ndarray *predicate,
+      int max_iterations,
+      bool continue_while_nonzero,
+      std::size_t prefix_dispatch_count,
+      std::size_t suffix_dispatch_count,
+      std::size_t shared_condition_count,
+      bool masked) const;
   bool jit_submit_bounded_cuda_nested_cached(
       const CompileConfig &compile_config,
       const std::unordered_map<std::string, IValue> &args,

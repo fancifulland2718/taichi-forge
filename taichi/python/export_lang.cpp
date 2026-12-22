@@ -7620,12 +7620,9 @@ void export_lang(py::module &m) {
                                   std::size_t prefix, std::size_t suffix,
                                   std::size_t condition_count, bool masked) {
              return with_graph_arguments(self, pyargs, [&](const auto &args) {
-               auto run = masked
-                              ? &aot::CompiledGraph::jit_run_bounded_cuda_masked_cached
-                              : &aot::CompiledGraph::jit_run_bounded_cuda_cached;
-               return (self->*run)(compile_config, args, cache, &predicate,
-                                   max_iterations, true, prefix, suffix,
-                                   condition_count);
+               return self->jit_submit_bounded_cuda_region_cached(
+                   compile_config, args, cache, &predicate, max_iterations,
+                   true, prefix, suffix, condition_count, masked);
              });
            })
       .def("jit_run_bounded_cuda_masked_cached",

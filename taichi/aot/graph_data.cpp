@@ -6742,85 +6742,11 @@ bool CompiledGraph::jit_run_bounded_cuda_cached(
     int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
-    std::size_t suffix_dispatch_count,
-    std::size_t shared_condition_count) const try {
-#if defined(TI_WITH_CUDA)
-  if (compile_config.arch != Arch::cuda || predicate == nullptr) {
-    return false;
-  }
-  Program *program = jit_graph_program(*this);
-  if (program == nullptr) {
-    return false;
-  }
-  program->ensure_runtime_submission_allowed(
-      "bounded CUDA Graph launch");
-  auto tree_lifecycle_guard =
-      program->acquire_snode_tree_lifecycle_read_guard();
-  auto resource_views = graph_runtime_resource_views(args, program);
-  std::optional<Program::RuntimeResourceGraphScope> resource_guard;
-  if (!resource_views.empty()) {
-    resource_guard.emplace(program->acquire_runtime_resource_graph_scope());
-    if (!resource_views.ndarrays.empty()) {
-      program->retain_ndarrays_for_external_submission(
-          resource_views.ndarrays.data(), resource_views.ndarrays.size());
-    }
-    if (!resource_views.runtime_storage.empty()) {
-      program->retain_runtime_storage_for_graph_submission(
-          resource_views.runtime_storage.data(),
-          resource_views.runtime_storage.size());
-    }
-    if (!resource_views.textures.empty()) {
-      program->retain_textures_for_external_submission(
-          resource_views.textures.data(), resource_views.textures.size());
-    }
-  }
-  auto completion_scope = program->acquire_runtime_submission_scope();
-  auto cuda_submission_lock =
-      CUDAContext::get_instance().get_submission_lock_guard();
-  std::lock_guard<std::mutex> lock(cache.run_mutex);
-  if (cache.validated_snode_tree_program != program ||
-      cache.validated_snode_tree_epoch != tree_lifecycle_guard.epoch()) {
-    try {
-      program->validate_snode_tree_dependencies(snode_tree_dependencies);
-    } catch (...) {
-      cache.cuda_graph_state.reset();
-      cache.cuda_graph_state_alternates.clear();
-      cache.kernels.clear();
-      cache.runtime_arg_plans.clear();
-      cache.validated_snode_tree_program = nullptr;
-      cache.validated_snode_tree_epoch = 0;
-      throw;
-    }
-    cache.validated_snode_tree_program = program;
-    cache.validated_snode_tree_epoch = tree_lifecycle_guard.epoch();
-  }
-  auto sparse_scope = enter_cuda_sparse_graph(*this, program, &cache);
-  if (!try_run_cuda_bounded_graph(
-          *this, compile_config, args, cache, *program, *predicate,
-          max_iterations, continue_while_nonzero, prefix_dispatch_count,
-          suffix_dispatch_count, &program->runtime_statistics(),
-          shared_condition_count)) {
-    return false;
-  }
-  program->mark_runtime_submission(
-      RuntimeSubmissionKind::kGraphBackendSubmission);
-  return true;
-#else
-  return false;
-#endif
-} catch (const BackendRuntimeError &error) {
-  Program *program = jit_graph_program(*this);
-  if (program != nullptr) {
-    program->record_runtime_submission_failure();
-    program->report_backend_runtime_error(error);
-  }
-  throw;
-} catch (...) {
-  Program *program = jit_graph_program(*this);
-  if (program != nullptr) {
-    program->record_runtime_submission_failure();
-  }
-  throw;
+    std::size_t suffix_dispatch_count) const {
+  return jit_submit_bounded_cuda_region_cached(
+      compile_config, args, cache, predicate, max_iterations,
+      continue_while_nonzero, prefix_dispatch_count, suffix_dispatch_count,
+      /*shared_condition_count=*/0, /*masked=*/false);
 }
 
 bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
@@ -6831,10 +6757,26 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
+    std::size_t suffix_dispatch_count) const {
+  return jit_submit_bounded_cuda_region_cached(
+      compile_config, args, cache, predicate, max_iterations,
+      continue_while_nonzero, prefix_dispatch_count, suffix_dispatch_count,
+      /*shared_condition_count=*/0, /*masked=*/true);
+}
+
+bool CompiledGraph::jit_submit_bounded_cuda_region_cached(
+    const CompileConfig &compile_config,
+    const std::unordered_map<std::string, IValue> &args,
+    CompiledGraphJITCache &cache,
+    Ndarray *predicate,
+    int max_iterations,
+    bool continue_while_nonzero,
+    std::size_t prefix_dispatch_count,
     std::size_t suffix_dispatch_count,
-    std::size_t shared_condition_count) const try {
+    std::size_t shared_condition_count,
+    bool masked) const try {
 #if defined(TI_WITH_CUDA)
-  if (has_device_range_dispatches()) {
+  if (masked && has_device_range_dispatches()) {
     // A selected device range can be part of a conditional WHILE. Its
     // existing launch topology cannot be repeated by a gated capture.
     if (prefix_dispatch_count || suffix_dispatch_count) {
@@ -6850,7 +6792,7 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     return false;
   }
   program->ensure_runtime_submission_allowed(
-      "masked bounded CUDA Graph launch");
+      masked ? "masked bounded CUDA Graph launch" : "bounded CUDA Graph launch");
   auto tree_lifecycle_guard =
       program->acquire_snode_tree_lifecycle_read_guard();
   auto resource_views = graph_runtime_resource_views(args, program);
@@ -6892,12 +6834,22 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     cache.validated_snode_tree_epoch = tree_lifecycle_guard.epoch();
   }
   auto sparse_scope = enter_cuda_sparse_graph(*this, program, &cache);
-  if (!try_run_cuda_masked_control_graph(
-          *this, compile_config, args, cache, *program, *predicate,
-          /*control_type=*/1, max_iterations, continue_while_nonzero,
-          /*branch_dispatch_counts=*/{}, /*default_branch=*/-1,
-          &program->runtime_statistics(), prefix_dispatch_count,
-          suffix_dispatch_count, shared_condition_count)) {
+  bool submitted;
+  if (masked) {
+    submitted = try_run_cuda_masked_control_graph(
+        *this, compile_config, args, cache, *program, *predicate,
+        /*control_type=*/1, max_iterations, continue_while_nonzero,
+        /*branch_dispatch_counts=*/{}, /*default_branch=*/-1,
+        &program->runtime_statistics(), prefix_dispatch_count,
+        suffix_dispatch_count, shared_condition_count);
+  } else {
+    submitted = try_run_cuda_bounded_graph(
+        *this, compile_config, args, cache, *program, *predicate,
+        max_iterations, continue_while_nonzero, prefix_dispatch_count,
+        suffix_dispatch_count, &program->runtime_statistics(),
+        shared_condition_count);
+  }
+  if (!submitted) {
     return false;
   }
   program->mark_runtime_submission(
