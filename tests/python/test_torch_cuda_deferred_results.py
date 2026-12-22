@@ -365,3 +365,47 @@ def test_defer_call_transfers_native_loan_and_handles_partial_failure():
         with pytest.raises(RuntimeError, match="modified"):
             pipe.defer_call(lambda value: value.transpose_(0, 0), dst)
     torch.testing.assert_close(dst, torch.full_like(dst, 8))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_foreign_result_needs_an_owner_and_survives_import_replacement():
+    torch = _torch()
+    old = torch.arange(64, device="cuda", dtype=torch.float32)
+    owner = old.detach()
+    replacement = torch.full_like(old, 9)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(ValueError, match="Torch-owned"):
+            pipe.defer_call(torch.from_dlpack, torch.from_dlpack(old), rebind_aliases=True)
+        with ti.interop.from_dlpack(owner) as imported:
+            owner.set_(replacement)
+            (read,) = pipe.defer_call(lambda x: torch.from_dlpack(x[16:]), imported, rebind_aliases=True)
+        assert read.overlaps(old) and not read.overlaps(owner)
+        with pipe.access(reads=(read,)) as (value,):
+            torch.testing.assert_close(value, old[16:])
+            assert value.untyped_storage() is old.untyped_storage()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_foreign_cotangent_keeps_saved_inputs_and_independent_last_readers():
+    torch = _torch()
+    x = torch.arange(32, device="cuda", dtype=torch.float32, requires_grad=True)
+    weights = torch.full_like(x, 2)
+    bank = torch.full((2, 32), 3.0, device="cuda")
+    stream = torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with torch.cuda.stream(stream):
+            with pipe.access(reads=(x, weights)):
+                with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+                    loss = x * weights
+            with saves.consume(pipeline=pipe, reads=(bank,)):
+                (grad,) = torch.autograd.grad(loss, x, grad_outputs=bank[1])
+                external = torch.from_dlpack(bank[1])
+                a, b, c = pipe.defer_results(external, grad, external, rebind_aliases=True)
+        del external
+        with pytest.raises(RuntimeError, match="deferred"):
+            pipe.launch_batch([(_fill, (bank[1], -1.0))])
+        c.close()
+        out = torch.empty_like(x)
+        pipe.launch_batch([(_add, (a, b, out))])
+        pipe.launch_batch([(_fill, (bank[1], -1.0))])
+    torch.testing.assert_close(out, torch.full_like(out, 9))

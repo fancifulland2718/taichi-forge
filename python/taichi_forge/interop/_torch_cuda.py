@@ -963,7 +963,7 @@ def _covers_result(source, result):
     return True
 
 
-def _rebind_result(reads, result):
+def _rebind_result(reads, origins, result):
     """Use a foreign view only as geometry on a declared read.
 
     Independent DLPack storage has its own lifetime and version counter.
@@ -973,7 +973,8 @@ def _rebind_result(reads, result):
         raise ValueError("Expected a nonempty fixed-storage alias covered by a declared read")
     start, end = _torch_saved.span(result)
     match = None
-    for source in reads:
+    managed = False
+    for source, origin in zip(reads, origins):
         if source.dtype != result.dtype or source.is_conj() or source.is_neg() or source.is_inference():
             continue
         lo, hi = _torch_saved.span(source)
@@ -990,8 +991,13 @@ def _rebind_result(reads, result):
         if match is not None and match.untyped_storage() is not view.untyped_storage():
             raise ValueError("Ambiguous storage for a returned alias")
         match = view
+        # Another DLPack wrapper could itself have lost the allocation's
+        # version counter. A direct Forge array supplies a pinned export.
+        managed |= isinstance(origin, _DENSE_ARRAYS) or source.untyped_storage().resizable()
     if match is None:
         raise ValueError("Deferred alias must be covered by a declared read")
+    if not managed:
+        raise ValueError("Rebind aliases from Torch-owned storage or declare the Forge array directly")
     return match
 
 
@@ -1233,7 +1239,7 @@ class _TorchCudaPipeline:
         if not results:
             raise ValueError("Publish at least one fresh Torch tensor")
         _, device, stream, _ = _streams()
-        active, ranges, reads, writes = self._active_access
+        active, ranges, reads, writes, origins = self._active_access
         if stream.cuda_stream != active.cuda_stream:
             raise RuntimeError("Publish on the active Torch CUDA stage stream")
         inputs = tuple(_storage_bounds(t) for t in reads + writes)
@@ -1252,7 +1258,7 @@ class _TorchCudaPipeline:
                     if not any(_covers_result(t, result) for t in reads):
                         if not rebind_aliases:
                             raise ValueError("Deferred alias must be covered by a declared read")
-                        results[index] = _rebind_result(reads, result)
+                        results[index] = _rebind_result(reads, origins, result)
                     # A borrowed view has no new producer. Preserve its
                     # original writer and this stage's independent read.
                     continue
@@ -1320,6 +1326,7 @@ class _TorchCudaPipeline:
             sources = _resolve_arrays(reads, prog, device, torch, deferred)
             targets = _resolve_arrays(writes, prog, device, torch)
             converted = sources is not reads or targets is not writes
+            origins = reads
             reads, writes = sources, targets
             ranges = []
             for tensors, write in ((reads, False), (writes, True)):
@@ -1342,7 +1349,7 @@ class _TorchCudaPipeline:
                             if not storage.resizable() and tensor.nbytes:
                                 lo, hi = _torch_saved.span(tensor)
                                 self._loans[stream.cuda_stream, lo, hi, write] = storage
-                self._active_access = stream, ranges, reads, writes
+                self._active_access = stream, ranges, reads, writes, origins
                 try:
                     yield device, ranges, reads + writes if converted else None
                 finally:
