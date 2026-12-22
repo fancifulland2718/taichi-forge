@@ -950,6 +950,7 @@ class NdArray:
         self._memory = memory
         self._dtype, self._shape, self._element_shape = dtype, shape, element_shape
         self._code = code
+        self._binding_argument = None
 
     @property
     def dtype(self):
@@ -978,12 +979,15 @@ class NdArray:
         return (id(self), id(memory), id(memory._runtime),
                 self.dtype, self.shape, self.element_shape, self.nbytes)
 
-    def _descriptor(self, runtime):
+    def _check_binding(self, runtime):
         if self._memory._runtime is not runtime:
             raise ValueError("An ndarray belongs to a different AOT runtime")
         self._memory._check()
         if isinstance(self.dtype, StructLayout):
             self.dtype._check(runtime)
+
+    def _descriptor(self, runtime):
+        self._check_binding(runtime)
         return abi.NdArray(
             self._memory._handle,
             _native_shape(self.shape),
@@ -1327,8 +1331,21 @@ def _argument(runtime, value, owners):
         owners.append(value)
         return result
     if isinstance(value, NdArray):
-        result = abi.Argument()
-        result.type, result.value.ndarray = 2, value._descriptor(runtime)
+        # Retain one descriptor per view. A sibling on the same allocation
+        # can have another extent or element type. All callers copy by value.
+        plain = (type(value) is NdArray and type(value.dtype) is str
+                 and type(value.shape) is tuple and type(value.element_shape) is tuple)
+        if plain:
+            key = (value._memory._handle, value._code, value.shape, value.element_shape)
+            cached = value._binding_argument
+        if plain and cached is not None and cached[0] == key:
+            value._check_binding(runtime)
+            result = cached[1]
+        else:
+            result = abi.Argument()
+            result.type, result.value.ndarray = 2, value._descriptor(runtime)
+            if plain:
+                value._binding_argument = (key, result)
         owners.append(value._memory)
         if isinstance(value.dtype, StructLayout):
             owners.append(value.dtype._module)
