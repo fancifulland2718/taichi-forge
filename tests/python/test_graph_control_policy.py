@@ -439,3 +439,50 @@ def test_masked_predicate_stability_depends_on_bound_writes(monkeypatch, conditi
         nonzero = 1 if condition_kind == "parallel" else -7
         assert values["predicate"][None] == (nonzero if n > 8 else 0)
     graph.close()
+
+
+@pytest.mark.parametrize("masked,conditional", [(50, 100), (100, 50)])
+def test_guarded_strong_winner_rechecks_both_and_handles_reversal(masked, conditional):
+    from taichi_forge_runtime._control_policy import _GuardedControlPolicy
+
+    p, binding = _GuardedControlPolicy(), Binding()
+    preferred = masked < conditional
+    for i in range(8):
+        window(p, binding, masked, conditional)
+        assert p.decisions == int(i == 7)
+    assert p.selected == preferred
+    assert p.costs == (conditional, masked)
+    for _ in range(48):
+        assert window(p, binding, masked, conditional) == preferred
+    assert [window(p, binding, masked, conditional) for _ in range(4)] == [False, True, True, False]
+    assert p.decisions == 2 and p.selected == preferred
+    for _ in range(48):
+        window(p, binding, masked, conditional)
+    # The old winner did not slow down. Only the challenger improved.
+    for i in range(8):
+        window(p, binding, 50 if preferred else 20, 20 if preferred else 50)
+        assert p.decisions == (2 if i < 7 else 3)
+    assert p.selected != preferred
+    for _ in range(3):
+        window(p, binding, 100, 100)
+    assert not p.costs and not p.selected
+
+
+def test_guarded_noisy_costs_keep_full_window_and_cadence_change_resets():
+    from taichi_forge_runtime._control_policy import _GuardedControlPolicy
+
+    p, binding = _GuardedControlPolicy(), Binding()
+    for i in range(12):
+        window(p, binding, 95 if i == 4 else 60, 100)
+        assert p.decisions == int(i == 11)
+    assert p.selected and p.costs == (100, 60)
+    for _ in range(48):
+        window(p, binding)
+    window(p, binding)
+    window(p, binding, capture=4)
+    assert not p.costs and not p._review
+    for _ in range(4):
+        window(p, binding, capture=4)
+    assert p.decisions == 1
+    p.interrupt()
+    assert not p.active and not p.costs

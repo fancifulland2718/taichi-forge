@@ -2,7 +2,6 @@
 
 import threading
 import weakref
-from statistics import median
 
 
 class ControlPolicy:
@@ -112,17 +111,64 @@ class ControlPolicy:
             if self._remaining:
                 self._remaining -= 1
                 self._slow = self._slow + 1 if cost > 1.35 * self.costs[int(self.selected)] else 0
-                if self._slow >= 3 or not self._remaining:
+                if self._slow >= 3:
                     self._reset()
+                elif not self._remaining:
+                    self._expire()
                 return
             self._samples.append(cost)
             if len(self._samples) < len(self._order):
+                self._early_decision()
                 return
-            # Drop both first-use costs. Require a material and repeatable
-            # improvement over the median of five conditional measurements.
-            a, b = ([v for v, flag in zip(self._samples, self._order) if flag == choice][1:]
-                    for choice in (False, True))
-            self.costs = median(a), median(b)
-            self.selected = sorted(b)[-2] < 0.90 * self.costs[0]
-            self.decisions += 1
-            self._remaining = 48
+            # Both schedules have six samples. Drop first use and require
+            # four of five masked costs to beat the conditional median.
+            a, b = self._ordered_costs()
+            self._decide(a[2], b[2], b[-2] < 0.90 * a[2])
+
+    def _ordered_costs(self, *, skip=1):
+        return tuple(sorted([v for v, flag in zip(self._samples, self._order) if flag == choice][skip:])
+                     for choice in (False, True))
+
+    def _decide(self, conditional, masked, selected):
+        self.costs = conditional, masked
+        self.selected = selected
+        self.decisions += 1
+        self._remaining = 48
+
+    def _expire(self):
+        self._reset()
+
+    def _early_decision(self):
+        pass
+
+
+class _GuardedControlPolicy(ControlPolicy):
+    """Compare two prepared schedules sharing the same iteration entry."""
+
+    # Balance the first four measurements in both cold and warm windows.
+    _order = (False, True, True, False, True, False, False, True, False, True, True, False)
+
+    def _reset(self):
+        super()._reset()
+        self._review = False
+
+    def _expire(self):
+        # The binding, cadence and both recordings are still warm. Sample
+        # both again without forgetting the shape or paying another warmup.
+        self._samples.clear()
+        self._slow = 0
+        self._review = True
+
+    def _early_decision(self):
+        if self._review and len(self._samples) == 4:
+            self._review = False
+            a, b = self._ordered_costs(skip=0)
+            # Renew a clear winner only. A reversal, noise or marginal
+            # difference needs more evidence from these same submissions.
+            if ((self.selected and b[-1] < 0.8 * a[0])
+                    or (not self.selected and a[-1] < 0.8 * b[0])):
+                self._decide(sum(a) / 2, sum(b) / 2, self.selected)
+        elif len(self._samples) == 8:
+            a, b = self._ordered_costs()
+            if b[-1] < 0.8 * a[0] or a[-1] < 0.8 * b[0]:
+                self._decide(a[1], b[1], b[-1] < a[0])

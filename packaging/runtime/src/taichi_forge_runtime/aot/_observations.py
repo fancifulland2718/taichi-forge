@@ -376,13 +376,13 @@ class ObservedGraph:
             self._payload.initialize()
             self._pool.initialize()
             if trial is not None:
-                self._prepare_trial(module, trial, capture, shared)
+                self._prepare_trial(module, trial, capture, shared, guarded=pair is not None)
         except BaseException:
             self.close()
             raise
 
-    def _prepare_trial(self, module, trial, capture, shared):
-        from .._control_policy import ControlPolicy
+    def _prepare_trial(self, module, trial, capture, shared, *, guarded):
+        from .._control_policy import ControlPolicy, _GuardedControlPolicy
         from ._c_api import AotError
 
         try:
@@ -394,7 +394,8 @@ class ObservedGraph:
         try:
             alternate.initialize()
             self._capture_trial = self._pool.prepare_alternates(capture, trial, shared)
-            self._policy = ControlPolicy(dense_snapshots=self._capture_trial)
+            policy = _GuardedControlPolicy if guarded and self._capture_trial else ControlPolicy
+            self._policy = policy(dense_snapshots=self._capture_trial)
             self._alternate = alternate
         except BaseException:
             alternate.close()
