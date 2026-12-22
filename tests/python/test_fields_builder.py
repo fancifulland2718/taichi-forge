@@ -417,8 +417,13 @@ def test_snode_tree_stays_destroyed_if_cache_cleanup_fails(monkeypatch):
         def destroy_snode_tree(prog):
             assert prog is runtime.prog
 
+    class Program:
+        @staticmethod
+        def _inside_runtime_submission():
+            return False
+
     class Runtime:
-        prog = object()
+        prog = Program()
 
         @staticmethod
         def begin_snode_tree_destroy(dependency):
