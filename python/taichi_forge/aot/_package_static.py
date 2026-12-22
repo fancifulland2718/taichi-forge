@@ -107,6 +107,69 @@ def _local_guard_fields(node, receiver, parents, kind):
     return fields or {('*', ())}
 
 
+def _dense_local_copies(function, receiver, fields, parents, kind, reads, stores):
+    """Prove ordinary local value copies within their defining DSL suite."""
+    if not receiver or receiver in stores or function.args.vararg or function.args.kwarg:
+        return set()
+    parameters = {arg.arg for arg in (*function.args.posonlyargs, *function.args.args,
+                                      *function.args.kwonlyargs)}
+    # build_assign_basic initializes a local once and uses _assign thereafter.
+    # An earlier binding, static rebind or a use outside this lexical suite
+    # could instead make a Python alias visible to a different branch.
+    copies = set()
+    initializers = {}
+    for name in stores.keys() - parameters:
+        writes = stores[name]
+        if not all(isinstance(parents[id(w)], (ast.Assign, ast.AugAssign))
+                   and not (isinstance(parents[id(w)].value, ast.Call)
+                            and kind(parents[id(w)].value.func) == "static") for w in writes):
+            continue
+        first = min(writes, key=lambda w: (w.lineno, w.col_offset))
+        initial = parents[id(first)]
+        if not isinstance(initial, ast.Assign) or initial.targets != [first]:
+            continue
+        block = parents[id(initial)]
+        if not isinstance(block, (ast.FunctionDef, ast.For, ast.If, ast.While)):
+            continue
+        suite = block.body if initial in block.body else block.orelse
+        if (any(read.lineno <= initial.end_lineno or not _in_arm(read, suite, parents)
+                for read in reads.get(name, ()))
+                or any(not _in_arm(w, suite, parents) for w in writes)):
+            continue
+        initializers[name] = first
+
+    def visit(statements, inherited):
+        numeric = inherited.copy()
+        for stmt in statements:
+            if isinstance(stmt, (ast.For, ast.If, ast.While)):
+                visit(stmt.body, numeric)
+                visit(stmt.orelse, numeric)
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id in initializers):
+                continue
+            target, value = stmt.targets[0], stmt.value
+            if target.id in numeric:
+                copies.add(id(target))
+                continue
+            if initializers[target.id] is not target:
+                continue
+            # A direct element load is a DSL value. Follow its arithmetic
+            # and copies, never the Field object, a helper or a Python tuple.
+            origin = value
+            while isinstance(origin, ast.BinOp) and isinstance(origin.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                origin = origin.left
+            if ((isinstance(origin, ast.Subscript) and isinstance(origin.value, ast.Attribute)
+                 and _receiver_path(origin.value, receiver) == (origin.value.attr,)
+                 and origin.value.attr in fields)
+                    or isinstance(origin, ast.Name) and origin.id in numeric):
+                numeric.add(target.id)
+                if isinstance(value, ast.Name):
+                    copies.add(id(target))
+
+    visit(function.body, set())
+    return copies
+
+
 class StaticPreparation:
     def __init__(self, sources, *, method_implementations=None, portable=False, imported_modules=None):
         self._portable = portable
@@ -139,6 +202,25 @@ class StaticPreparation:
         for methods in self._method_implementations.values():
             for implementation in methods.values():
                 receivers.setdefault(implementation, []).append(methods)
+        # A shared method may run on several concrete receivers. Use only
+        # unconditional dense fields present on every one of them.
+        dense = {}
+        if portable:
+            schemas = {module + "." + name: schema for module, _, _, _, _, _, owners, _ in sources
+                       for name, schema in owners.items()}
+            for owner, methods in self._method_implementations.items():
+                schema = schemas.get(owner, {})
+                # Projecting a predicate captures *both* arms of every use,
+                # including callee reads guarded by a different expression.
+                # A local value proof cannot establish optional storage is
+                # present. Keep the original policy for open layouts.
+                closed = all(not item.get("conditions") and not item.get("optional")
+                             and item["kind"] in ("dense_field", "static", "value", "dimension")
+                             for item in schema.values())
+                fields = {name for name, item in schema.items() if closed and item["kind"] == "dense_field"}
+                for identity in methods.values():
+                    dense[identity] = dense[identity] & fields if identity in dense else fields
+        self._dense_copies = set()
         self._qualified_calls = {}
         for module, _, _, _, tree, kind, _, _ in sources:
             namespace = vars(imported_modules[module]) if imported_modules and module in imported_modules else {}
@@ -243,6 +325,12 @@ class StaticPreparation:
                    for node in nodes):
                 aliases.clear()
             self._local_values[id(function)] = reads, stores, aliases
+            if (dense.get(identity) and any(kind(d) == "kernel" for d in function.decorator_list)
+                    and not any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef, ast.Global,
+                                                   ast.Nonlocal, ast.Import, ast.ImportFrom))
+                                and node is not function for node in nodes)):
+                self._dense_copies.update(_dense_local_copies(
+                    function, receiver, dense[identity], parents, kind, reads, stores))
             self._numeric_locals[id(function)] = self._numeric_assignments(
                 function, parents, kind, stores, nodes=nodes, numeric_finals=function_globals.get(id(function), ()))
         # A call name qualifies only when every definition with that name in
@@ -415,6 +503,7 @@ class StaticPreparation:
         # syntax of helpers in that conservative call closure.
         self._local_values.clear()
         self._numeric_locals.clear()
+        self._dense_copies.clear()
         self._value_uses.clear()
         function_syntax.clear()
         self._syntax = {
@@ -767,7 +856,8 @@ class StaticPreparation:
                 assignment = parents.get(id(part))
                 local_value = not isinstance(assignment, ast.Assign) or (
                     all(isinstance(target, ast.Name) for target in assignment.targets)
-                    and all(numeric.get(target.id, assignment.lineno) < assignment.lineno
+                    and all(id(target) in self._dense_copies
+                            or numeric.get(target.id, assignment.lineno) < assignment.lineno
                             or all(_in_arm(read, statements, parents) for read in reads.get(target.id, ()))
                             for target in assignment.targets))
                 if (not local_value and isinstance(assignment, ast.Assign) and isinstance(branch, ast.If)
@@ -851,7 +941,8 @@ class StaticPreparation:
                     if terminal and isinstance(part.value, ast.Name):
                         continue
                     if not (isinstance(part.value, ast.Name)
-                            and all(isinstance(t, ast.Name) and numeric.get(t.id, part.lineno) < part.lineno
+                            and all(isinstance(t, ast.Name) and (id(t) in self._dense_copies
+                                    or numeric.get(t.id, part.lineno) < part.lineno)
                                     for t in part.targets)):
                         return True
         return False

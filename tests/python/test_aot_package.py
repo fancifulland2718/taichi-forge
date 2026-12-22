@@ -5026,6 +5026,99 @@ class Model:
                 np.testing.assert_array_equal(aot.out.to_numpy(), expected)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_prepares_dense_loop_value_copies(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._package_manifest import decode_manifest, entry_headers
+
+    package = _source_package(tmp_path, monkeypatch, """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, freeze: bool, advance: bool):
+        self.n, self.freeze, self.advance = n, freeze, advance
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("freeze", choices=(False, True))
+        scope.static("advance", choices=(False, True))
+        scope.x = scope.vector_field(2, ti.f32, shape=scope.dim("n"))
+        scope.y = scope.vector_field(2, ti.f32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            base = self.x[i]
+            delta = self.x[i] * 2.0
+            if ti.static(self.freeze):
+                delta = ti.Vector.zero(ti.f32, 2)
+            result = base + delta
+            if ti.static(self.advance):
+                copy = base
+                result = copy
+                copy += 1
+            self.y[i] = result + base
+""")
+    out = tmp_path / "sdk"
+    ti.aot.export_package(package, out, arch=[ti.cfg.arch], artifact_format="unified-bc-library")
+    manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+    entries = [manifest["entries"][key] for key, h in entry_headers(manifest).items()
+               if any(name.endswith(".Model.step") for name in h["definitions"])]
+    assert len(entries) == 1
+    assert {c["name"] for c in entries[0]["captures"] if c.get("prepare_static")} == {"freeze", "advance"}
+    data = np.arange(14, dtype=np.float32).reshape(7, 2)
+    arch = ti.cfg.arch.name
+    cases = [(False, False), (True, False), (False, True), (True, True), (False, False)]
+    expected = []
+    for freeze, advance in cases:
+        jit = package.Model(7, freeze, advance)
+        jit.x.from_numpy(data)
+        jit.step()
+        expected.append(jit.y.to_numpy())
+        np.testing.assert_array_equal(expected[-1], data * (2 if freeze or advance else 4))
+    ti.reset()  # Standalone consumption creates its own Program.
+    with Runtime(arch) as runtime, load_package(runtime, out) as code:
+        owner = code.host.Model(7, False, False)
+        owner.x.from_numpy(data)
+        for (freeze, advance), reference in zip(cases, expected):
+            owner.freeze, owner.advance = freeze, advance
+            owner.step()
+            np.testing.assert_array_equal(owner.y.to_numpy(), reference)
+
+
+@pytest.mark.parametrize("obstacle", ["static", "loop", "escape", "optional", "derived", "alias", "unproven"])
+def test_package_dense_copy_needs_value_and_storage_proof(obstacle):
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    prefix = {
+        "static": "result = ti.static(self.x)",
+        "loop": "for result in ti.static(range(2)):\n                point += result",
+        "alias": "result = self.x",
+    }.get(obstacle, "result = self.x[i]")
+    source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            point = self.x[i]
+            {prefix}
+            if ti.static(self.flag):
+                result = point
+                result += self.history[i]
+            self.x[i] = result
+"""
+    if obstacle == "escape":
+        source += "        self.x[0] = result\n"
+    tree = ast.parse(source)
+    fields = {"x": {"kind": "dense_field"}, "history": {"kind": "dense_field"}}
+    if obstacle == "optional":
+        fields["history"]["conditions"] = {"present": True}
+    methods = {"step": "model.Model.step"}
+    receivers = {"model.Model": methods}
+    if obstacle == "derived":
+        receivers["model.Other"] = methods
+    schemas = {"Model": fields, "Other": {"history": fields["history"]}}
+    proof = StaticPreparation([("model", None, None, source, tree, decorator_resolver(tree), schemas, None)],
+                              method_implementations=receivers, portable=obstacle != "unproven")
+    assert proof.entry_uses("model.Model.step")["flag"] != {"prepare_condition"}
+
+
 @pytest.mark.parametrize('initial,body', [
     ('self.values', 'result = self.other'),
     ('ti.static(self.values)', 'result = point'),
