@@ -127,6 +127,35 @@ def test_saved_collective_keeps_graph_opaque_and_rejects_atomic():
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_vote_can_read_reserved_input_but_still_guards_conditional_write():
+    torch = _torch()
+
+    @ti.kernel
+    def vote(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        ti.loop_config(block_dim=64)
+        for i in range(64):
+            hits = ti.simt.warp.any_nonzero(ti.u32(0xFFFFFFFF), ti.cast(src[i] > 0, ti.i32))
+            if hits:
+                ti.atomic_add(dst[i], 2.0)
+
+    src = torch.zeros(64, device="cuda")
+    src[0] = 1
+    result = torch.zeros_like(src)
+    read = ti.interop.defer_torch_cuda_read(src)
+    try:
+        ti.interop.launch_torch_batch([(vote, (src, result))])
+        with pytest.raises(RuntimeError, match="deferred read"):
+            ti.interop.launch_torch_batch([(vote, (result, src))])
+        compiled = next(iter(vote._primal.compiled_kernels.values()))
+        assert impl.get_runtime().prog._kernel_resource_effects(compiled)["opaque"]
+        torch.testing.assert_close(result[:32], torch.full_like(result[:32], 2))
+        torch.testing.assert_close(result[32:], torch.zeros_like(result[32:]))
+        torch.testing.assert_close(src.sum(), src.new_tensor(1.0))
+    finally:
+        read.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_strided_save_explicit_snapshot_reverse_and_version():
     torch = _torch()
 

@@ -47,7 +47,15 @@ py::object collective_write_slots(Program &program, Kernel &kernel) {
                               /*stop_before_offload=*/true);
   auto calls = irpass::analysis::gather_statements(ir.get(), [](Stmt *stmt) {
     auto *call = stmt->cast<InternalFuncStmt>();
-    return call && is_cuda_local_collective(*call);
+    if (!call)
+      return false;
+    // The warp vote takes a scalar mask and predicate and cannot access
+    // arrays. This is only a write-set proof, independent of eligibility
+    // for empty-block elision or any other scheduling decision.
+    return is_cuda_local_collective(*call) ||
+           (!call->with_runtime_context &&
+            call->func_name == "cuda_any_sync_i32" &&
+            call->ret_type == PrimitiveType::i32);
   });
   if (calls.empty())
     return py::none();
