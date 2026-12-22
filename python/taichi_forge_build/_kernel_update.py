@@ -298,8 +298,26 @@ def rebuild(work, request, recovery, *, isolated=False):
         edited = set(kernels) if dispatch else set()
         formula_calls = set()
         recorded = False
-        if request.get("formula_calls") and not request.get("structural"):
-            formula_calls = {names[kernels[0]] + "." + key for key in request["formula_calls"]}
+        structural = request.get("structural")
+        call_replay = None
+        if request.get("formula_calls") and not structural:
+            # Changed direct calls require a declaration proof even if they
+            # lower to the same code. Check the edited owner before projecting
+            # dependencies: a wider build must keep the full call graph.
+            if len(kernels) == 1 and not helpers:
+                from taichi_forge.aot._package_declaration_replay import select
+
+                call_replay = select(before.get("resolved_sources"), changed_modules, kernels, source,
+                                     old.manifest, formula_calls=request["formula_calls"])
+                if not call_replay:
+                    structural = _root_update.isolated_scope(old.manifest["module_roots"],
+                                                             old.manifest["dependencies"], changed_modules)
+                    if not structural:
+                        raise SliceUnavailable("Missing declaration evidence for changed calls")
+                    if log:
+                        log.write(f"Missing declaration evidence for changed calls; rebuilding source scope {structural}")
+            if not structural:
+                formula_calls = {names[kernels[0]] + "." + key for key in request["formula_calls"]}
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited,
                                 edited_helpers=helpers, formula_calls=formula_calls)
         if (request.get("check_unused_helper") and not request.get("structural") and request.get("body_only")
@@ -311,7 +329,6 @@ def rebuild(work, request, recovery, *, isolated=False):
             (work / "unused-helper").write_text(helpers[0], encoding="utf8")
             return True
         selection = {}
-        structural = request.get("structural")
         family_root = family_definitions = None
         if added_kernels and dispatch and not structural:
             raise SliceUnavailable("Additional standalone entries need an independent declaration scope")
@@ -448,8 +465,9 @@ def rebuild(work, request, recovery, *, isolated=False):
                 and set(actions).isdisjoint(old.manifest["closure_entries"])):
             from taichi_forge.aot._package_declaration_replay import select
 
-            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest,
-                            helper=formula, formula_calls=request.get("formula_calls"))
+            replay = call_replay if call_replay and modules == changed_modules else select(
+                before.get("resolved_sources"), modules, kernels, source, old.manifest,
+                helper=formula, formula_calls=request.get("formula_calls"))
             if replay:
                 selection["replay"] = replay
         if not structural and request.get("formula_calls"):
@@ -498,10 +516,10 @@ def rebuild(work, request, recovery, *, isolated=False):
             targets = old.document["targets"]
             caps = old.document["target_capabilities"]
             options = request.get("options")
-            # The one-shot CLI can own the first Program, including replay.
-            # Structural discovery and a failed replay may already have loaded
-            # application state. Run those selections in a separate process.
-            if fresh and not structural:
+            # Static discovery of a wider scope need not load application
+            # state. Require an untouched Program and source tree for every
+            # scope, and never run a second attempt in a used interpreter.
+            if fresh:
                 root_files = _fresh_roots(source, roots)
                 if root_files:
                     import gc

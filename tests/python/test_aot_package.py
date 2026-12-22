@@ -10660,6 +10660,9 @@ def cap(x):
             assert "continuing with the package producer" not in log
             if changed:
                 assert stats.get("rebuilt_public_root") == name, log
+                assert "run producer worker" not in log
+                assert log.count("[AOT incremental] load baseline and select affected definitions") == 1
+                assert "produce selected definitions in incremental worker" in log
             else:
                 assert stats.get("rebuilt_kernel") == name + ".Model.step", log
                 assert stats["reused_declaration_modules"] == [name]
@@ -10988,6 +10991,8 @@ def cap(x):
             assert stats["unified_root_emissions"] == {"observed": 1, "reroute": 2, "restore": 3}[label]
         if label == "observed":
             assert "Missing declaration evidence for changed calls" in log
+            assert "entry scope insufficient" not in log
+            assert "run producer worker" not in log
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             model = package.host.Model(5)
             backup, = model.checkpoint.copies
