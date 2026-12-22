@@ -1,7 +1,14 @@
 """Physical records of a unified native archive, shared by the linker and delivery."""
 
+import re
+
 
 BLOCK_LIMIT = 512 * 1024
+_DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def _is_digest(value):
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
 
 
 def block_name(group):
@@ -19,8 +26,7 @@ def index_blocks(archive, index):
         if total > BLOCK_LIMIT or archive.getinfo(block_name(group)).file_size != total:
             raise ValueError("Invalid unified LLVM unit block size")
         for digest, size in group:
-            if (not isinstance(digest, str) or len(digest) != 64 or
-                    any(c not in "0123456789abcdef" for c in digest) or digest in locations):
+            if not _is_digest(digest) or digest in locations:
                 raise ValueError("Invalid unified LLVM unit block digest")
             locations[digest] = (group, size)
     return locations
@@ -48,17 +54,19 @@ class NativeIndex:
 
         index = read("unified_llvm.json")
         self.entries = index["entries"]
+        typed = index.get("version") == 5
+        if typed and (not isinstance(self.entries, dict) or not all(map(_is_digest, self.entries.values()))):
+            raise ValueError("Invalid typed root digest")
         self.catalog = load_catalog(index, archive.read)
         self.imports = read_imports(archive, self.entries)
         routes = read("value_routes.json")
         replacements = read("value_implementations.json")
-        typed = index.get("version") == 5
         if typed and (not routes or "value_implementations.json" not in archive.NameToInfo):
             raise ValueError("Missing typed call table")
         for helper, variants in replacements.items():
             if (not isinstance(variants, dict) or not isinstance(routes.get(helper), dict)
                     or not variants.keys() <= routes[helper].keys()
-                    or not all(isinstance(key, str) for key in variants.values())):
+                    or not all(_is_digest(key) if typed else isinstance(key, str) for key in variants.values())):
                 raise ValueError("Invalid typed implementation link")
         self.units, self.records, self.contracts = unit_records(archive, index, replacements)
         self.calls = {}
@@ -71,6 +79,8 @@ class NativeIndex:
                 if not isinstance(slots, dict) or not slots:
                     raise ValueError("Invalid typed slots")
                 for original, users in slots.items():
+                    if typed and not _is_digest(original):
+                        raise ValueError("Invalid typed slot digest")
                     if not isinstance(users, list) or not users:
                         raise ValueError("Invalid typed callers")
                     selected = replacements.get(helper, {}).get(signature, original)
@@ -139,8 +149,7 @@ def read_imports(archive, roots):
         raise ValueError("Invalid native import table")
     units, rows = table["units"], table["roots"]
     if (not isinstance(rows, list) or len(rows) != len(ordered) or not isinstance(units, list)
-            or any(not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key)
-                   for key in units) or units != sorted(set(units))):
+            or not all(map(_is_digest, units)) or units != sorted(set(units))):
         raise ValueError("Invalid native import inventory")
     result = {}
     for unit, row in zip(ordered, rows):

@@ -1102,12 +1102,22 @@ def test_indexed_storage_and_relink_share_record_ranges(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize("issue", ["unknown", "duplicate", "wrong_root", "conflict", "abi", "missing", "body"])
+@pytest.mark.parametrize("issue", [
+    "unknown", "duplicate", "wrong_root", "conflict", "abi", "missing", "body",
+    "malformed_root", "malformed_slot", "malformed_body",
+])
 def test_typed_routes_reject_inconsistent_links_even_with_updated_archive_digest(tmp_path, issue):
     from taichi_forge_runtime.aot._native_records import pack_imports
 
     source, doc = _library(tmp_path)
     a, b, slot, body = (digit * 64 for digit in "abcd")
+    # Matching ZIP paths alone do not make invalid native identifiers usable.
+    if issue == "malformed_root":
+        a = "a" * 63
+    if issue == "malformed_slot":
+        slot = "C" * 64
+    if issue == "malformed_body":
+        body = "g" * 64
     roots = {"a": a, "b": b}
     users = {"unknown": ["a", "absent"], "duplicate": ["a", "a"], "wrong_root": ["b"]}.get(issue, ["a"])
     routes = {"f": {"i32": {slot: users}}}
@@ -1117,7 +1127,8 @@ def test_typed_routes_reject_inconsistent_links_even_with_updated_archive_digest
     code = source / "code.tcm"
     with zipfile.ZipFile(code, "w") as z:
         z.writestr("unified_llvm.json", json.dumps(dict(version=5, entries=roots, unit_blocks=[])))
-        z.writestr("unit_imports.json", json.dumps(pack_imports(roots, {a: [slot], b: []})))
+        if issue != "malformed_slot":  # The optional import index cannot validate this slot.
+            z.writestr("unit_imports.json", json.dumps(pack_imports(roots, {a: [slot], b: []})))
         z.writestr("value_routes.json", json.dumps(routes))
         if issue != "missing":
             z.writestr("value_implementations.json", json.dumps(implementations))
