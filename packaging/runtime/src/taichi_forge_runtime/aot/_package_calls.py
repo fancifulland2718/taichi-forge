@@ -180,7 +180,16 @@ class OwnerGuard:
             from ._package_values import owner_type
 
             candidates.append(entry._selected[entry.family["owner_inputs"][owner_type(owner)]])
-        self._initialize(entry.package, owner, (selected.contract,), candidates)
+        contract = selected.contract
+        self._initialize(entry.package, owner, (contract,), candidates)
+        # Matching guards cover fixed preparation inputs and dense field
+        # identity. Other captures may need staging, workspace sizing or a
+        # storage-specific kernel when explicit bindings change.
+        self.can_rebind_arrays = not contract.get("native_storage") and all(
+            item["kind"] in ("dense_field", "dimension")
+            or (item["kind"] == "value" and "prepare_static" in item and not item.get("element_shape"))
+            for item in contract["captures"]
+        )
 
     @classmethod
     def for_graph(cls, package, owner, contracts):
@@ -532,18 +541,22 @@ class CachedCall:
             updates.append((index, arguments[index]))
 
         if rebind:
-            # An explicit device array changes the binding, not the selected
-            # free kernel or the value ABI. Host transfers, adapters and owner
-            # captures must still go through ordinary admission.
+            # Reuse only the selection already checked by the caller. A new
+            # binding must validate every explicit and captured array again.
             kernel = self.call._entry
-            if (self.guard is not None or len(self.arguments) != len(values)
+            captures = self.arguments[len(values):]
+            if ((self.guard is None and captures)
+                    or (self.guard is not None and not self.guard.can_rebind_arrays)
+                    or any(type(value) is not NdArray and not (
+                        type(value) is Scalar and reusable_scalar(value.value)
+                    ) for value in captures)
                     or getattr(kernel._module._runtime, "_package_array_adapter", None) is not None
                     or any(spec["kind"] not in ("value", "compound")
                            and (spec["kind"] != "ndarray" or type(value) is not NdArray)
                            for spec, value in zip(self.argument_specs, values))):
                 return None, False
             call = kernel._bind(arguments, snapshots=encoded)
-            updated = CachedCall(None, values, call, (), specialize=self.specialize,
+            updated = CachedCall(self.guard, values, call, (), specialize=self.specialize,
                                  constant_args=self.constant_args, specialized_launch=True,
                                  arguments=arguments, argument_specs=self.argument_specs, tokens=tokens)
             # A pair of calls per resource would immediately retire a newly

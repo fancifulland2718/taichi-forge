@@ -21531,6 +21531,70 @@ def test_package_uses_native_struct_layout_and_compound_values(tmp_path, monkeyp
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_array_rebind_preserves_guarded_dense_selection(tmp_path, monkeypatch):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import _package
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, add: bool):
+        self.n, self.add = n, add
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("add", choices=(False, True))
+        scope.state = scope.field(ti.i32, shape=scope.dim("n"), initialization="zero")
+
+    @ti.kernel
+    def apply(self, data: ti.types.ndarray(ti.i32, 1)):
+        for i in data:
+            if ti.static(self.add):
+                self.state[i] += data[i]
+            else:
+                self.state[i] -= data[i]
+""")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        first, second = code.host.Model(7, True), code.host.Model(7, False)
+        admit = _package.check_admission
+        admissions = []
+
+        def observe(owner, *args, **kwargs):
+            admissions.append(owner)
+            return admit(owner, *args, **kwargs)
+
+        monkeypatch.setattr(_package, "check_admission", observe)
+        with closing(runtime.ndarray("i32", (7,))) as a, closing(runtime.ndarray("i32", (4,))) as b:
+            x = np.arange(7, dtype=np.int32)
+            y = np.arange(4, dtype=np.int32) + 5
+            a.write(x.tobytes())
+            b.write(y.tobytes())
+            for values in (a, b, a):
+                first.apply(values)
+                second.apply(values)
+            expected = 2 * x
+            expected[:4] += y
+            np.testing.assert_array_equal(first.state.to_numpy(), expected)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            assert admissions == [first, second]
+
+            # Switching both the receiver's static selection and the explicit
+            # array must reenter admission before the next launch.
+            first.add = False
+            first.apply(b)
+            assert admissions == [first, second, first]
+            np.testing.assert_array_equal(first.state.to_numpy(), 2 * x)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            b.close()
+            first.apply(a)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                first.apply(b)
+            np.testing.assert_array_equal(first.state.to_numpy(), x)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_alternating_value_frames_share_only_the_resource_binding(tmp_path, monkeypatch):
     from contextlib import closing
 
