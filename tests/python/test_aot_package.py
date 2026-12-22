@@ -10534,7 +10534,7 @@ class Side:
 
 
 @pytest.mark.parametrize("write_input", [False, True])
-@pytest.mark.parametrize("helper", ["scalar", "vector", "captured"])
+@pytest.mark.parametrize("helper", ["scalar", "vector", "captured", "procedure"])
 def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, helper):
     src = tmp_path / "src"
     src.mkdir()
@@ -10560,7 +10560,18 @@ def cap(x):
     return length, unit""")
         body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
             self.values[i] += length + unit[0]"""
-    if helper == "captured":
+    if helper == "procedure":
+        # Two void calls forward array descriptors. Only the inner one
+        # writes, and the read-only input must stay out of the snapshot.
+        source = source.replace("    def update(self, i):\n        self.values[i] += 1", """    def publish(self, i):
+        self.values[i] += self.unused[i] + 1.0
+    @ti.func
+    def update(self, i):
+        self.publish(i)""")
+        if write_input:
+            source = source.replace("        self.publish(i)", "        self.publish(i)\n        self.unused[i] += 1")
+        body = "self.update(i)"
+    elif helper == "captured":
         # The array descriptor follows a flattened vector. A read-only
         # capture must not appear in the checkpoint even on a write path.
         source = source.replace("        scope.checkpoint = Checkpoint(self)",

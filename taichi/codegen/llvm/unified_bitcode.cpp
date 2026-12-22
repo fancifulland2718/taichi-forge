@@ -254,7 +254,7 @@ bool value_block(Block *body) {
 // cache hit. A by-value signature alone cannot rule out side effects.
 bool call_proof(Function &fn, std::unique_ptr<IRNode> &body) {
   if (fn.autodiff_mode != AutodiffMode::kNone || !fn.source_ir() ||
-      fn.source_ir_stage() > Function::IRStage::InitialIR || fn.rets.empty())
+      fn.source_ir_stage() > Function::IRStage::InitialIR)
     return false;
   for (const auto &result : fn.rets)
     if (!value_type(result.dt))
@@ -269,6 +269,10 @@ bool call_proof(Function &fn, std::unique_ptr<IRNode> &body) {
         !value_type(parameter.get_dtype()))
       return false;
   }
+  // A procedure can publish through its arrays alone. It needs the same
+  // full body inspection and per-call remapping as a returning helper.
+  if (!arrays && fn.rets.empty())
+    return false;
   auto ir = lower_body(fn, fn.source_ir(),
                        fn.source_ir_stage() == Function::IRStage::AST);
   if (!arrays)
