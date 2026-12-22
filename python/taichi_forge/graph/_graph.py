@@ -13046,10 +13046,12 @@ class _GraphSpec:
             self.structured_control_nodes
         )
         self.structured_control_count = len(self.structured_control_nodes)
-        self.structured_while_count = sum(
-            isinstance(n, _CompiledWhileGraphNode)
-            for n in self.structured_control_nodes
+        # Only loops allocate telemetry records. Keep the arena and every
+        # executable on the same dense ordering even across branches.
+        self.telemetry_loops = tuple(
+            node for node in self.structured_control_nodes if isinstance(node, _CompiledWhileGraphNode)
         )
+        self.structured_while_count = len(self.telemetry_loops)
         self.max_structured_depth = max(
             (node.control_depth for node in self.structured_control_nodes),
             default=0,
@@ -14982,8 +14984,7 @@ class _GraphExecutable:
         self._context = _GraphRunContext() if self.spec.needs_runtime_args else None
         self._telemetry_region_indices = {
             node.region_path: index
-            for index, node in enumerate(self.spec.structured_control_nodes)
-            if isinstance(node, _CompiledWhileGraphNode)
+            for index, node in enumerate(self.spec.telemetry_loops)
         }
         # Portable control remains valid for run(), including inside a parent
         # sequence. Only build the native schedule after its admission succeeds;
@@ -15295,11 +15296,7 @@ class _GraphInstance:
             if isinstance(node, _CompiledObservationGraphNode)
         )
         self._observation_arena = _GraphObservationArena(self._observation_nodes)
-        self._structured_telemetry_nodes = tuple(
-            node
-            for node in spec.structured_control_nodes
-            if isinstance(node, _CompiledWhileGraphNode)
-        )
+        self._structured_telemetry_nodes = spec.telemetry_loops
         self._structured_telemetry_arena = _GraphStructuredTelemetryArena(
             self._structured_telemetry_nodes,
             lambda: spec.pipeline_definition,

@@ -160,3 +160,39 @@ def test_predicate_only_aot_preserves_tail_once(tmp_path):
                     "observation.status": 10 + left,
                 }
                 ticket.release()
+
+
+@ti.kernel
+def classify(x: S, flag: S):
+    flag[None] = int(x[None] > 0)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_branch_before_each_loop_keeps_dense_telemetry_slots():
+    b = ti.graph.GraphBuilder()
+    x, checks, status, flag = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.i32, ndim=0)
+                              for n in ("x", "checks", "status", "flag")]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    for budget in (3, 2):
+        decide, adjust, cond, body = [b.create_sequential() for _ in range(4)]
+        decide.dispatch(classify, x, flag)
+        adjust.dispatch(advance, x)
+        b.if_then_else(decide, adjust, predicate=flag)
+        cond.dispatch(evaluate_active, x, pred, checks, status)
+        body.dispatch(advance, x)
+        b.while_loop(cond, body, predicate=pred, status=status, control_inputs=(x, checks),
+                     carried_state=(x,), max_iterations=budget)
+    graph = b.compile()
+    held = []
+    for mode, value in (("summary", 6), ("timestamps", 8)):
+        args = dict(frame(value), flag=ti.ndarray(ti.i32, shape=()))
+        held.append((graph.submit(args, telemetry=mode), args, value))
+    for ticket, args, value in reversed(held):
+        ticket.wait()
+        first, second = ticket.telemetry().regions
+        assert (first.path_id, second.path_id) == ("while", "while[1]")
+        assert (first.logical_iterations, second.logical_iterations) == (3, min(value - 5, 2))
+        assert (first.final_status, second.initial_status) == (value + 6, value + 6)
+        assert args["x"][None] == max(0, value - 7)
+        assert args["checks"][None] == 5 + min(value - 5, 2)
+    graph.close()
