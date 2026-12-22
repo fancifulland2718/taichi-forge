@@ -344,6 +344,13 @@ class ExecutionSession:
         # RECORD locations avoid walking site-packages or executing entry-point
         # factories. Wheels keep the existing package.json beside their payload.
         for distribution in metadata.distributions():
+            # A normal wheel often lists thousands of unrelated files. Only
+            # rule out plain RECORDs that cannot name a manifest. Leave CSV
+            # quoting, legacy inventories and custom finders to importlib.
+            if type(distribution) is metadata.PathDistribution:
+                record = distribution.read_text("RECORD")
+                if record and "package.json" not in record and '"' not in record:
+                    continue
             for file in distribution.files or ():
                 if file.name == "package.json":
                     candidates.add(Path(distribution.locate_file(file)).resolve())

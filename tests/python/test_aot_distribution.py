@@ -52,6 +52,45 @@ def query(x: ti.i32) -> ti.i32:
     return build
 
 
+def test_session_skips_unrelated_wheel_paths_and_rediscovers_installed_packages(application, monkeypatch, tmp_path):
+    from importlib import metadata
+
+    target = application("sdk,local", [0], {"engine.solve": "dist_solver"})
+    info = tmp_path / "sdk-1.dist-info"
+    info.mkdir()
+    record = info / "RECORD"
+    record.write_text("ordinary/file.py,,1\n", encoding="utf8")
+    wheel = metadata.PathDistribution(info)
+
+    class Provider(metadata.PathDistribution):
+        @property
+        def files(self):
+            return [metadata.PackagePath("sdk,local/package.json")]
+
+    installed = [wheel]
+    monkeypatch.setattr(metadata, "distributions", lambda: iter(installed))
+    with monkeypatch.context() as check:
+        check.setattr(metadata.PathDistribution, "files", property(lambda self: pytest.fail("expanded unrelated wheel")))
+        with pytest.raises(ModuleNotFoundError, match="No definition packages"):
+            with ExecutionSession(mode="aot", arch="cpu"):
+                pass
+
+    # A new edition can appear between sessions. Quoted names still use
+    # importlib's full CSV reader and retain normal validation on discovery.
+    record.write_text('"sdk,local/package.json",,\n', encoding="utf8")
+    with ExecutionSession(mode="aot", arch="cpu") as session:
+        assert session.module("engine.solve").step(2) == 7
+        assert session.loaded_packages == (target,)
+    record.write_text("ordinary/file.py,,1\n", encoding="utf8")
+    installed.append(Provider(info))
+    with ExecutionSession(mode="aot", arch="cpu") as session:
+        assert session.module("engine.solve").step(3) == 10
+    (target / "package.json").write_bytes(b"{")
+    with pytest.raises(ValueError, match="Cannot read package manifest"):
+        with ExecutionSession(mode="aot", arch="cpu"):
+            pass
+
+
 def test_distribution_keeps_private_host_and_public_aliases_separate(application):
     exports = {"engine.query": "dist_query", "engine.solve": "dist_solver", "short_solve": "dist_solver"}
     first = application("first", [0, 1], exports)
