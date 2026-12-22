@@ -389,10 +389,23 @@ void Runtime::free_dense_group(TiMemory handle) {
   const auto found = dense_groups_.find(handle);
   if (found == dense_groups_.end())
     return;
-  // This first group API closes at a cold boundary, including ordinary calls
-  // that are not represented by a prepared user. Deferred instance retirement
-  // must later carry an invocation lease instead of weakening this boundary.
-  wait();
+  // Member retirement removes its own prepared/native users first. Only
+  // after the last member has gone can we limit the untracked wait to the
+  // ordinary stream. The root itself may still be a prepared copy operand:
+  // retire_borrowed_memory below must drain those exact dependencies too.
+#if defined(TI_WITH_LLVM) && defined(TI_WITH_CUDA)
+  auto *llvm = dynamic_cast<capi::LlvmRuntime *>(this);
+  bool root_only = false;
+  if (llvm && arch == taichi::Arch::cuda) {
+    std::lock_guard<std::mutex> registry_lock(memory_mutex_);
+    root_only = found->second->storage->first == handle &&
+                !memories_.at(handle).next;
+  }
+  if (root_only)
+    llvm->wait_for_dense_root();
+  else
+#endif
+    wait();
   // Existing retirement drains every alias's prepared/native users before
   // revoking the family and releasing its actual allocation owner.
   retire_borrowed_memory(found->second->storage);

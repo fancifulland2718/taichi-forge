@@ -23,6 +23,8 @@ class LlvmRuntime : public Runtime {
   virtual ~LlvmRuntime();
 
   void check_runtime_error();
+  // For the final Dense handle only. Domain users still retire by dependency.
+  void wait_for_dense_root();
   void set_debug_mode(bool enabled) { debug_ = enabled; }
   taichi::lang::Device &get() override;
   void prepare_cpu_scheduler(taichi::lang::NativePreparationContext &context);
@@ -46,6 +48,7 @@ class LlvmRuntime : public Runtime {
   void flush() override;
 
   void wait() override;
+  void wait_impl(bool include_domains);
 
  private:
   std::unique_ptr<taichi::lang::CompileConfig> cfg_{nullptr};

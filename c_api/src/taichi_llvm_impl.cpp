@@ -189,6 +189,16 @@ void LlvmRuntime::flush() {
 }
 
 void LlvmRuntime::wait() {
+  wait_impl(true);
+}
+
+void LlvmRuntime::wait_for_dense_root() {
+  // A borrowed Program can have other users; debug assertion polling also
+  // requires completion across domains. Keep both on the full boundary.
+  wait_impl(arch != taichi::Arch::cuda || !owned_executor_ || debug_);
+}
+
+void LlvmRuntime::wait_impl(bool include_domains) {
   try {
 #ifdef TI_WITH_CUDA
     if (arch == taichi::Arch::cuda)
@@ -198,7 +208,8 @@ void LlvmRuntime::wait() {
     // domains. Complete it before Python may release its pending owners.
     if (arch == taichi::Arch::cuda)
       executor_->synchronize();
-    synchronize_execution_domains();
+    if (include_domains)
+      synchronize_execution_domains();
     // Device assertion polling launches a query kernel and reads a scalar back
     // even when no assertion fired. It belongs to explicit development mode,
     // not every release transfer/wait. Driver errors and ordering still apply.

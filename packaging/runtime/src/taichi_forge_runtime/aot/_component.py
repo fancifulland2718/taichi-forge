@@ -1107,7 +1107,11 @@ class ComponentInstance:
             key = self._component._aliases[name]
             if self._component._binding_contract["resources"][key].get("kind") is not None:
                 raise ValueError("External Field inputs require an owned Dense SNode member")
-            return _FieldInputBinding(self, key)
+            binding = _FieldInputBinding(self, key)
+            # A borrower can retrieve the underlying array independently of
+            # our tracked calls, including through a consumer's resource().
+            self._storage_exposed = True
+            return binding
 
     def initialize(self, data=None, *, zero=()):
         with self._component._module._runtime._lock:
@@ -1563,11 +1567,12 @@ class ComponentInstance:
             with runtime._lock:
                 if runtime._borrower is not None and runtime._borrower.closed:
                     runtime.close()
-                # Only an unexposed standalone array has no other entry
-                # point. Domain call.close() above retired its exact users.
-                # A host-only release can leave an active use in the domain.
+                # Domain call.close() above retired the tracked users. Raw
+                # access, loans and host-only release need the full boundary.
+                # Retire members before roots: native group teardown still
+                # covers ordinary work and any remaining root dependencies.
                 private = (self._domain_storage and runtime.arch == "cuda" and runtime._borrower is None
-                           and not self._storage_exposed and not self._groups and self._fixed_state is None
+                           and not self._storage_exposed and self._fixed_state is None
                            and not self._has_live_bindings())
                 if not private and any((item._kind, item._handle) in runtime._resources for item in memories):
                     runtime.wait()

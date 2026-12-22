@@ -865,6 +865,76 @@ def test_component_domain_bindings_retire_without_holding_runtime_lock(tmp_path)
                 ticket.close()
 
 
+@pytest.mark.parametrize("mode", ["private", "exposed", "borrowed", "released", "retry"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_dense_domain_replacement_retires_members_before_private_roots(tmp_path, mode, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        runtime = enter(Runtime("cuda"))
+        component = enter(runtime.load_module(path)).component("step")
+        lane = enter(runtime.execution_domain(capacity=8, instance_capacity=4))
+        peer_lane = enter(runtime.execution_domain(capacity=4, instance_capacity=2))
+        old, new, peer = [enter(_instance(component, size, 3)) for size in (7, 13, 7)]
+        a, b, other = [enter(item.prepare(values=dict(gravity=[2, 3, 4]), execution_domain=domain))
+                       for item, domain in ((old, lane), (new, lane), (peer, peer_lane))]
+        copy = enter(new.prepare_copy_from(old, ["x"], execution_domain=lane))
+        for call in (a, b, other, copy):
+            call.initialize()
+        if mode == "exposed":
+            alias = old.resource("x")
+        if mode == "borrowed":
+            alias = old.borrow("x").resource
+        tickets = [enter(closing(call.submit())) for call in (a, copy, b, a, other)]
+        if mode == "released":
+            a.release()
+        roots = {g._memory._handle for g in old._groups.values()}
+        members = {v._memory._handle for v in old._resources.values()}
+        assert roots and members
+        waits, destroyed = [], set()
+        wait, destroy = runtime.wait, runtime._destroy_resource
+
+        def observe(kind, handle):
+            if kind == "memory" and handle is not None:
+                assert handle not in destroyed
+                if handle in roots:
+                    assert members <= destroyed
+                    if mode == "retry" and not roots & destroyed and not failures:
+                        failures.append(handle)
+                        raise RuntimeError("injected root close failure")
+                destroyed.add(handle)
+            destroy(kind, handle)
+
+        failures = []
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "wait", lambda: (waits.append(True), wait())[-1])
+            patch.setattr(runtime, "_destroy_resource", observe)
+            if mode == "retry":
+                with pytest.raises(RuntimeError, match="injected root"):
+                    old.close()
+                assert members <= destroyed and not roots & destroyed
+            old.close()
+            old.close()
+        assert roots | members <= destroyed
+        assert len(waits) == int(mode in ("exposed", "borrowed", "released"))
+        assert a._handle is copy._handle is None
+        with pytest.raises(RuntimeError, match="closed"):
+            copy.submit()
+        if mode in ("exposed", "borrowed"):
+            with pytest.raises(RuntimeError, match="closed"):
+                alias.read()
+        for ticket in reversed(tickets):
+            ticket.wait()
+        assert _x(new) == (4,) * 3 + (0,) * 10
+        for call in (other, b):
+            with closing(call.submit()) as done:
+                done.wait()
+        assert _x(peer) == (4,) * 3 + (0,) * 4
+        assert _x(new) == (6,) * 3 + (0,) * 10
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_component_released_call_keeps_instance_until_domain_retirement(tmp_path):
     path = _export(tmp_path)
