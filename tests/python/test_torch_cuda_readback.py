@@ -171,3 +171,35 @@ def test_readback_survives_abandoned_copies_and_failed_event(monkeypatch):
         values.zero_()
         for i, request in reversed(kept):
             assert request.wait()[0].eq(i).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_failed_native_return_drains_only_reader_before_releasing(monkeypatch):
+    torch = _torch()
+    default, side = torch.cuda.default_stream(), torch.cuda.Stream()
+    slot = ti.ndarray(ti.f32, 64)
+    view = ti.interop.torch_cuda_view(slot)
+    view.fill_(5)
+    read = ti.interop.defer_torch_cuda_read(slot)
+    wait = torch.cuda.Stream.wait_stream
+    sync = torch.cuda.Stream.synchronize
+    drained = []
+
+    def fail(stream, other):
+        if stream == default and other == side:
+            raise LookupError("return edge")
+        wait(stream, other)
+
+    def drain(stream):
+        assert not read.closed
+        drained.append(stream)
+        sync(stream)
+
+    with torch.cuda.stream(side), monkeypatch.context() as patch:
+        patch.setattr(torch.cuda.Stream, "wait_stream", fail)
+        patch.setattr(torch.cuda.Stream, "synchronize", drain)
+        with pytest.raises(LookupError, match="return edge"):
+            ti.interop.torch_cuda_readback([read])
+    assert read.closed and drained == [side]
+    view.fill_(9)
+    assert ti.interop.torch_cuda_readback([slot]).wait()[0].eq(9).all()

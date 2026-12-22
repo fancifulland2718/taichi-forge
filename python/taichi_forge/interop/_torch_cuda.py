@@ -113,7 +113,7 @@ def _streams():
 
 
 @contextmanager
-def _handoff(source, target):
+def _handoff(source, target, *, drain_on_return_error=False):
     # Queue the return edge even if a later command fails after submission.
     if source.cuda_stream == target.cuda_stream:
         yield
@@ -122,7 +122,14 @@ def _handoff(source, target):
     try:
         yield
     finally:
-        source.wait_stream(target)
+        try:
+            source.wait_stream(target)
+        except BaseException:
+            # A native readback has no returned ticket on failure. Its
+            # allocation may retire as soon as we release the read guard.
+            if drain_on_return_error:
+                target.synchronize()
+            raise
 
 
 class _WorkerCall:
@@ -860,7 +867,7 @@ def torch_cuda_readback(sources):
     sizes = tuple(value.numel() for value in values)
     with _torch_saved.external_access(values, ()):
         host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
-        order = _handoff(default, current) if native else nullcontext()
+        order = _handoff(default, current, drain_on_return_error=True) if native else nullcontext()
         if deferred:
             bindings = {src: val for src, val in zip(sources, values) if isinstance(src, _DeferredRead)}
             order = _consume_deferred(order, bindings, bindings=bindings)
