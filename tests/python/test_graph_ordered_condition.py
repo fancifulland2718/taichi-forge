@@ -259,3 +259,124 @@ def test_rotate_only_after_first_use_proof(monkeypatch, prior):
     graph.close()
     for t, record in reversed(held):
         assert t.observations()["observation"] == record
+
+
+@ti.kernel
+def square_score(score: S, display: S):
+    display[None] = score[None] * score[None]
+
+
+@pytest.mark.parametrize("reader", ["display", "current", "next_arm"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_ordered_display_keeps_required_readers(monkeypatch, reader):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    score = b.private_ndarray("score", ti.i32, ())
+    display = b.private_ndarray("display", ti.i32, ())
+    cond, check, body, yes, no = [b.create_sequential() for _ in range(5)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    if reader == "next_arm":
+        yes.dispatch(use_old_flag, display, result)
+    no.dispatch(set_case, result, template_args=dict(delta=1))
+    b.if_then_else(cond, yes, predicate=x, else_region=no)
+    # Mandatory writes and public argument validation share the segment.
+    b.dispatch(set_case, result, template_args=dict(delta=100))
+    b.dispatch(compute_score, status, score)
+    b.dispatch(square_score, score, display)
+    b.observe(display, x, name="before")
+    if reader == "current":
+        b.dispatch(use_old_flag, score, result)
+    b.dispatch(advance, x)
+    b.observe(x, result, name="after")
+    g = b.compile()
+    assert g._optional_snapshot_workspace == (reader == "display")
+    if reader == "next_arm":
+        g._instance._fixed_runtime_args["display"].fill(0)
+    args = frame(0)
+    args["result"] = ti.ndarray(ti.i32, shape=())
+    args["result"].fill(0)
+    bound = g.bind(args)
+    held, total, previous = [], 0, 0
+    for i, value in enumerate((1, 6, 3, 0, 7, 5, 2, 3)):
+        args["x"].fill(value)
+        if i == 2:
+            assert g.request_observation()
+            with pytest.raises(RuntimeError, match="alias|distinct|different"):
+                g.submit(dict(args, x=args["status"]), observations="requested")
+            assert args["result"][None] == total and g.latest_observation_stats()["request_pending"]
+        mode = (True, True, "requested", False, "requested", False, True, False)[i]
+        ticket = g.submit(bound if i % 2 else args, observations=mode)
+        ticket.wait()
+        terminal = max(value - 2, 0)
+        total += 110 if terminal else 101
+        if reader == "current":
+            total += terminal + 1
+        if reader == "next_arm" and terminal:
+            total += previous
+        previous = (terminal + 1) ** 2
+        assert args["result"][None] == total and args["x"][None] == terminal - 1
+        expected = dict(before=dict(display=previous, x=terminal), after=dict(x=terminal - 1, result=total))
+        if mode is True:
+            held.append((ticket, expected))
+        elif i == 4:
+            assert g.poll_observations().values == expected
+        else:
+            omitted = sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict))
+            assert omitted == {"display": 2, "current": 1, "next_arm": 0}[reader]
+        if i == 2:
+            stats = g.latest_observation_stats()
+            assert stats["skipped"] == 1 and stats["request_pending"]
+            assert held[0][0].observations() == held[0][1]
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("source", ["body", "arm", "same_name"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_ordered_probe_needs_unconditional_matching_argument(source):
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result, spare = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result", "spare")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    score = b.private_ndarray("score", ti.i32, ())
+    cond, check, body, yes = [b.create_sequential() for _ in range(4)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    if source == "body":
+        body.dispatch(advance, spare)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    if source == "arm":
+        yes.dispatch(advance, spare)
+    b.if_then_else(cond, yes, predicate=x)
+    # Neither the body nor the arm runs for this input. A different Arg
+    # with the name of a checked resource is also insufficient proof.
+    if source == "same_name":
+        spare = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "status", ti.i32, ndim=0)
+    b.dispatch(compute_score, spare, score)
+    b.observe(score)
+    g = b.compile()
+    args = frame(0)
+    args["result"] = ti.ndarray(ti.i32, shape=())
+    args["result"].fill(0)
+    if source != "same_name":
+        args["spare"] = ti.ndarray(ti.i32, shape=())
+        args["spare"].fill(15)
+    g.submit(args, observations=False).wait()
+    assert not g._instance._executable.last_skipped
+    assert args["checks"][None] == 1 and args["result"][None] == 0
+    assert g.submit(args).observations()["observation"]["score"] == (1 if source == "same_name" else 6)
+    g.close()

@@ -6383,6 +6383,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     non_readers = set()
     phases = {name: [] for name in private} if vulkan_control and fresh is not None else {}
     selectors = set()
+    checked = {}
     uses = {}
     records = []
     for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
@@ -6396,6 +6397,15 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             # Every possible use keeps the producer live. Only a proved
             # read after a definition can share that invocation's frame.
             names = node.recording_runtime_arg_names
+            # The condition prefix always executes, including each initial
+            # loop check. A body or an arm may never validate its arguments.
+            # Retain the binding object identity, not just its public name.
+            for part in getattr(node, "_ordered_condition", ()):
+                source = part._condition if isinstance(part, _CompiledWhileGraphNode) else part
+                if _plain_snapshot_segment(source):
+                    for item in source.recording_dispatches:
+                        for arg in item.args:
+                            checked.setdefault(id(arg), position)
             if phases:
                 selector = _fresh_branch_selector(node, phases.keys() - first_snapshot.keys(), prove)
                 if selector is not None:
@@ -6428,11 +6438,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # this selector, apart from observations after its full definition.
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
-    # A nested condition is opaque to elision. Still check full writes to
-    # independent scalars outside it. A mandatory consumer can share the
-    # producer's frame without removing any commands on unsampled steps.
-    allow_elision = spec.max_structured_depth <= 1
-    if not allow_elision:
+    # Treat an ordered branch as one mandatory use of every argument
+    # in its checks, loops and arms. Only external single-definition
+    # chains may disappear. Never split reuse phases across this boundary.
+    if spec.max_structured_depth > 1:
         phases.clear()
 
     # A producer must be the sole remaining use of each destination. Only
@@ -6462,7 +6471,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
         ):
             sampled = outputs <= needed_by_snapshot
             sole_use = all(uses.get(name) == 1 for name in outputs)
-            optional = allow_elision and sampled and sole_use
+            optional = sampled and sole_use
             # Vulkan binds the actual arguments on each submission. A
             # current reader need not export its input just to use fresh
             # storage. Keep CUDA's existing inline recording qualification.
@@ -6490,11 +6499,14 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # commands vouch for each other merely because they share an input.
     required = set()
     skip = set()
-    for _, dispatch, _ in reversed(records):
+    for position, dispatch, _ in reversed(records):
         outputs = candidates.get(id(dispatch))
         if not outputs:
             continue
-        if outputs & required or any(arg.name not in private and id(arg) not in retained for arg in dispatch.args):
+        if outputs & required or any(
+            arg.name not in private and id(arg) not in retained and checked.get(id(arg), position) >= position
+            for arg in dispatch.args
+        ):
             required.update(arg.name for arg in dispatch.args if arg.name in private)
         else:
             skip.add(id(dispatch))
@@ -6576,11 +6588,8 @@ def _optional_control_segments(spec):
         or spec.native_count
         or spec.temporary_actions
         or spec.lifetime_leases
-        or (spec.max_structured_depth != 1 and not (
-            impl.current_cfg().arch == _ti_core.Arch.vulkan
-            and all(not node._has_nested_control or getattr(node, "_ordered_condition", ())
-                    for node in spec.structured_control_roots)
-        ))
+        or any(node._has_nested_control and not getattr(node, "_ordered_condition", ())
+               for node in spec.structured_control_roots)
         or getattr(spec, "_complete_recipe_id", None) is not None
         or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
     ):
@@ -15127,8 +15136,11 @@ class _GraphExecutable:
         self.payload_without_workspace = False
         if optional:
             retained = self._without_snapshots(flattened)
+            # The probe frame excludes only generated nonexclusive control
+            # packets and constants. Those remain on the ordered stream and
+            # cannot require the lease of a removed private reduction.
             self.payload_without_workspace = not any(
-                spec.fixed_runtime_args.keys() & node.recording_runtime_arg_names for node in retained
+                spec._probe_bindings.keys() & node.recording_runtime_arg_names for node in retained
             )
             if self._cuda_submission_regions and len(pure) != len(optional):
                 # The filtered prefix/suffix changes the native topology.
