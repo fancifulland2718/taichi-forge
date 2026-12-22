@@ -199,6 +199,44 @@ def test_indexed_trace_uses_target_and_logical_layout_overrides(tmp_path):
         reader.trace("a", "cpu", owner="missing")
 
 
+def test_trace_resolves_children_by_logical_call_path(tmp_path):
+    source, doc = _library(tmp_path)
+    base = doc["base"]
+    alternatives = [dict(owner_type=name, conditions={"second": name == "second"}) for name in ("first", "second")]
+    child = dict(kind="owner", owner_type="first", owner_alternatives=alternatives)
+    owners = {"top": {"child": child}, "arg": {}}
+    for n, name in enumerate(("first", "second"), 1):
+        owners[name] = {"data": dict(kind="dense_field", field_group=name, shape=[n])}
+    base.update(owners=owners, field_groups={"first": {}, "second": {}})
+    slot = dict(name="slot", kind="dense_field", layout_owner_path=["child"], layout_member="data")
+    nested = dict(slot, name="input", layout_owner_path=["arg", "child"])
+    arg = dict(path=["arg"], owner_type="arg", optional=True)
+    leaf = dict(path=["arg", "child"], owner_type="first", reference_path=["original"])
+    first = dict(path=["child"], owner_type="first")
+    second = dict(path=["child"], owner_type="second")
+    base["entries"]["a"].update(
+        captures=[slot, nested], admission=dict(owner_bindings={"left": first, "arg": arg, "leaf": leaf}))
+    base["entry_bindings"]["alias"].update(
+        captures=[slot, nested], admission=dict(owner_bindings={"arg": arg, "leaf": leaf, "right": second}))
+    base["entries"]["b"].update(captures=[slot, nested], admission=dict(owner_bindings={"arg": arg}))
+    (source / "package.json").write_text(json.dumps(doc))
+    out = tmp_path / "indexed"
+    publish_indexed_library(source, out)
+    reader = IndexedLibrary(out)
+    trace = reader.trace("a", "cpu", owner="top")
+    left, other = trace["layouts"]["a"]
+    right, supplied = trace["layouts"]["alias"]
+    assert (left["owner"], right["owner"]) == ("first", "second")
+    assert (left["declaration"]["shape"], right["declaration"]["shape"]) == ([1], [2])
+    assert right["providers"] == [{**child, **alternatives[1]}]
+    assert other == supplied
+    assert supplied["providers"] == [arg, leaf] and supplied["owner"] == "first"
+    assert set(trace["field_groups"]) == {"first", "second"}
+    unknown = reader.trace("b", "cpu", owner="top")
+    assert all(slot["owner"] is None and slot["declaration"] is None for slot in unknown["layouts"]["b"])
+    assert not unknown["field_groups"]
+
+
 def test_trace_checks_selected_slots_and_preserves_dispatch_context(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]

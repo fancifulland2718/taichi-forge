@@ -202,7 +202,49 @@ def _layouts(manifest, owner, contracts):
                     index[identifier] = (key, attr, item) if identifier not in index else (None, None, None)
         return members[identity].get(member, (None, None, None))
 
+    children = {}
+
+    def provider_at(identity, path, offset, bindings):
+        if identity not in children:
+            index = children[identity] = {}
+            for name, item in owners.get(identity, {}).items():
+                if item["kind"] in ("owner", "owner_input"):
+                    prefix = tuple(item.get("path", (name,)))
+                    index[prefix] = item if prefix not in index else None
+
+        depths = range(offset + 1, len(path) + 1)
+        declared = children[identity]
+        matches = [end for end in depths if path[offset:end] in declared]
+        if not matches:
+            # A method argument can supply an owner absent from the class
+            # schema. Only a binding on this exact call path can identify it.
+            for end in depths:
+                if path[:end] in bindings:
+                    return end, bindings[path[:end]]
+            return None, None
+        if len(matches) != 1:
+            return None, None
+        end, = matches
+        item = declared[path[offset:end]]
+        binding = bindings.get(path[:end], {})
+        if item is None or binding is None:
+            return None, None
+        expected = binding.get("owner_type")
+        if item.get("owner_alternatives"):
+            choices = [choice for choice in item["owner_alternatives"] if choice["owner_type"] == expected]
+            if len(choices) != 1:
+                return None, None
+            item = {**item, **choices[0]}
+        elif expected is not None and item.get("owner_type") != expected:
+            return None, None
+        return end, item
+
     for symbol, entry in contracts.items():
+        # Logical symbols sharing code can select different child contracts.
+        bindings = {}
+        for binding in (entry.get("admission") or {}).get("owner_bindings", {}).values():
+            key = tuple(binding["path"])
+            bindings[key] = binding if bindings.get(key, binding) == binding else None
         captures = slots[symbol] = []
         for spec in entry.get("captures", ()):
             identity = owner
@@ -212,17 +254,14 @@ def _layouts(manifest, owner, contracts):
             observed = spec.get("path") if source is None and "layout_member" not in spec else None
             path = tuple(observed[:-1] if observed else spec.get("layout_owner_path", ()))
             providers = []
-            while path:
-                matches = [(prefix, item) for name, item in owners.get(identity, {}).items()
-                           if item["kind"] in ("owner", "owner_input")
-                           and (prefix := tuple(item.get("path", (name,)))) and path[:len(prefix)] == prefix]
-                if len(matches) != 1:
+            offset = 0
+            while offset < len(path):
+                offset, provider = provider_at(identity, path, offset, bindings)
+                if provider is None:
                     identity = None
                     break
-                prefix, provider = matches[0]
                 providers.append(provider)
                 identity = provider.get("owner_type")
-                path = path[len(prefix):]
             member = observed[-1] if observed else spec.get("layout_member", spec["name"])
             field, attribute, declaration = layout_member(identity, member)
             captures.append(dict(owner=identity, member=member, field=field, attribute=attribute,

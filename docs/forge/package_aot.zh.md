@@ -178,7 +178,7 @@ entry = library.trace("small_engine.twice", "x64")
 print(entry["implementations"], entry["contracts"])
 ```
 
-查询方法时可以通过 `owner=` 指定具体的所有者声明，查看目标设备上的布局、提供者路径和字段组。动态绑定或外部提供的资源可能缺少对应声明。实际输入和资源是否存在仍由准备阶段检查。`source_consumers(qualified_name)` 按源码版本返回已记录的依赖者，`consumers(qualified_name)` 返回归档中记录的类型化调用关系。源码依赖可能已内联或没有单独的实现记录。替换类型化实现后，入口仍可能保留原来的源码观测。实际采用的函数体以 `implementations` 中的 `selected` 摘要为准。两种查询都不能单独证明允许复用。
+查询方法时可以通过 `owner=` 指定具体的所有者声明，查看目标设备上的布局、提供者路径和字段组。每个逻辑入口按完整捕获路径查询自己的绑定，区分不同的子对象和参数传入的所有者。路径有歧义时保留未解析状态。动态绑定或外部提供的资源可能缺少对应声明。实际输入和资源是否存在仍由准备阶段检查。`source_consumers(qualified_name)` 按源码版本返回已记录的依赖者，`consumers(qualified_name)` 返回归档中记录的类型化调用关系。源码依赖可能已内联或没有单独的实现记录。替换类型化实现后，入口仍可能保留原来的源码观测。实际采用的函数体以 `implementations` 中的 `selected` 摘要为准。两种查询都不能单独证明允许复用。
 
 在 `implementations`、`trace` 或 `storage` 中传入 `symbol=`，可以只查该定义下的一个物理变体。下面取第一个符号演示检索。实际分派仍取决于调用输入。查询会保留该变体的逻辑别名和关联的选择规则。
 
