@@ -1,0 +1,155 @@
+"""Order writes into one or more Forge destinations in a CUDA pipeline."""
+
+import gc
+import weakref
+
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_sort_and_consume_native_results_on_different_streams(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_forge_out"]
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.tensor([2.0, 1.0, 1.0, -1.0], device="cuda")
+    a, b = ti.ndarray(ti.f32, 4), ti.ndarray(ti.i64, 4)
+    aliases = tuple(map(ti.interop.torch_cuda_view, (a, b)))
+    records = []
+    original = torch.cuda.Stream.record_event
+
+    def record(stream, event=None):
+        marker = original(stream, event)
+        if stream == writer:
+            records.append(marker)
+        return marker
+
+    def sort(t, *, out):
+        torch.cuda._sleep(2000000)
+        return torch.sort(t, stable=True, out=out)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        q = ti.interop.defer_torch_cuda_read(x)
+        with torch.cuda.stream(writer), monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", record)
+            result = pipe.apply(sort, q, out=(a, b))
+        assert q.closed and len(records) == 1
+        assert result.values.is_set_to(aliases[0]) and result.indices.is_set_to(aliases[1])
+        with torch.cuda.stream(reader), ti.interop.torch_cuda_pipeline(share=pipe) as peer:
+            before = peer.readback([b])
+            squared = peer.apply(torch.square, result.values)
+            peer.return_only()
+        with pipe.access(writes=(x,)):
+            x.fill_(7)
+        neg = pipe.apply(torch.neg, x, out=a)
+        assert neg.is_set_to(result.values) and neg is not result.values
+        with pipe.access(writes=(b,)) as (target,):
+            target.zero_()
+    assert before.wait()[0].tolist() == [3, 1, 2, 0]
+    assert squared.tolist() == [1, 1, 1, 4]
+    assert neg.eq(-7).all() and aliases[1].eq(0).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_out_validation_before_consumption_and_saved_gradient():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    a, b = ti.ndarray(ti.f32, 8), ti.ndarray(ti.f32, 8)
+    left, right = map(ti.interop.torch_cuda_view, (a, b))
+    right.fill_(5)
+    x = torch.ones_like(left, requires_grad=True)
+    with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+        loss = (x * right).sum()
+    q = ti.interop.defer_torch_cuda_read(x.detach())
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("dispatched an invalid operation")
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        for invalid in ((), (a, a), (a, x), [a]):
+            with pytest.raises((TypeError, ValueError), match="Pipeline out"):
+                pipe.apply(unexpected, q, out=invalid)
+        with pytest.raises(BufferError, match="disjoint"):
+            pipe.apply(unexpected, q, torch.from_dlpack(left[2:]), out=a)
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            pipe.apply(unexpected, q, out=(a, b))
+        assert not q.closed
+        with saves.consume(pipeline=pipe):
+            (grad,) = torch.autograd.grad(loss, x)
+            pipe.publish(grad)
+        with torch.cuda.stream(side):
+            value = pipe.apply(torch.add, grad, q, out=b)
+        assert q.closed
+    assert grad.eq(5).all() and value.eq(6).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_partial_or_rebound_targets_still_order_the_next_read():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    slots = ti.ndarray(ti.i32, 8), ti.ndarray(ti.i32, 8)
+    x = torch.full((8,), 17, dtype=torch.int32, device="cuda")
+
+    def broken(t, *, out):
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(
+            reads=(slots[1],)
+        ):
+            pytest.fail("reentrant read")
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(x,)):
+            pytest.fail("reentrant write")
+        torch.cuda._sleep(2000000)
+        out[0].copy_(t)
+        if fault == "partial":
+            raise LookupError("partial")
+        out[1].fill_(23)
+        if fault == "reverse":
+            return out[::-1]
+        if fault == "rebind":
+            out[1].set_(torch.zeros_like(t))
+            return out
+        return out[:1]
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        for fault in ("partial", "reverse", "short", "rebind"):
+            with pipe.access(writes=slots) as (a, b):
+                a.zero_()
+                b.zero_()
+            q = ti.interop.defer_torch_cuda_read(x)
+            with torch.cuda.stream(worker), pytest.raises(
+                (ValueError, LookupError), match="original pipeline out|partial"
+            ):
+                pipe.apply(broken, q, out=slots)
+            assert q.closed
+            first, second = pipe.readback(slots).wait()
+            assert first.eq(17).all() and second.eq(0 if fault == "partial" else 23).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_dropped_arrays_and_external_last_use():
+    torch = _torch()
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    values = torch.arange(4096, dtype=torch.int32, device="cuda")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        x = ti.ndarray(ti.i32, 4096)
+        ref = weakref.ref(x)
+        with torch.cuda.stream(writer):
+            view = pipe.apply(torch.neg, values, out=x)
+        with torch.cuda.stream(reader):
+            torch.cuda._sleep(3000000)
+            result = pipe.apply(torch.neg, view)
+        del x, view
+        gc.collect()
+        assert ref() is None
+        for _ in range(8):
+            scratch = ti.ndarray(ti.i32, 4096)
+            pipe.apply(torch.square, values, out=scratch)
+    assert result.equal(values)

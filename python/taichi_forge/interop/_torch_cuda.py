@@ -64,6 +64,7 @@ def capabilities():
         "declared_access": True,
         "readback": True,
         "pipeline_readback": True,
+        "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
         "worker_apply": True,
         "worker_join": True,
@@ -131,6 +132,35 @@ def _handoff(source, target, *, drain_on_return_error=False):
             if drain_on_return_error:
                 target.synchronize()
             raise
+
+
+def _forge_destinations(out, scope):
+    multiple = isinstance(out, tuple)
+    destinations = tuple(out) if multiple else (out,)
+    if not destinations or not all(isinstance(array, _DENSE_ARRAYS) for array in destinations):
+        raise TypeError(f"{scope} out requires a dense Forge ndarray or a nonempty tuple of them")
+    if multiple and len(set(map(id, destinations))) != len(destinations):
+        raise ValueError(f"{scope} out requires distinct destinations")
+    return multiple, destinations
+
+
+def _check_forge_result(result, multiple, targets, destinations, scope):
+    # _export detaches a distinct handle for each call. An old
+    # result cannot select a new write to the same allocation.
+    returned = result if multiple else (result,)
+    if not isinstance(returned, tuple) or len(returned) != len(targets):
+        raise ValueError(f"Return the original {scope} out tensors in order")
+    for value, target, array in zip(returned, targets, destinations):
+        base = array._torch_cuda_export
+        if (
+            value is not target
+            or target.requires_grad
+            or target.dtype != base.dtype
+            or not target.is_set_to(base)
+            or target.is_conj()
+            or target.is_neg()
+        ):
+            raise ValueError(f"Return the original {scope} out tensor with unchanged layout and binding")
 
 
 class _WorkerCall:
@@ -264,12 +294,7 @@ class _TorchCudaWorkers:
             return _storage_bounds(tensor)
 
         if out is not None:
-            multiple = isinstance(out, tuple)
-            destinations = tuple(out) if multiple else (out,)
-            if not destinations or not all(isinstance(array, _DENSE_ARRAYS) for array in destinations):
-                raise TypeError("Worker out requires a dense Forge ndarray or a nonempty tuple of them")
-            if multiple and len(set(map(id, destinations))) != len(destinations):
-                raise ValueError("Worker out requires distinct destinations")
+            multiple, destinations = _forge_destinations(out, "Worker")
         resolve = out is not None or any(isinstance(t, _WORKER_INPUTS) for t in inputs)
         native = out is not None or (resolve and any(_native_source(t) for t in inputs))
         with self._on(stream, native):
@@ -332,22 +357,7 @@ class _TorchCudaWorkers:
                     call.close()
                 raise
             if out is not None:
-                # _export detaches a distinct handle for each call. An old
-                # result cannot select a new write to the same allocation.
-                returned = result if multiple else (result,)
-                if not isinstance(returned, tuple) or len(returned) != len(targets):
-                    raise ValueError("Return the original worker out tensors in order")
-                for value, target, array in zip(returned, targets, destinations):
-                    base = array._torch_cuda_export
-                    if (
-                        value is not target
-                        or target.requires_grad
-                        or target.dtype != base.dtype
-                        or not target.is_set_to(base)
-                        or target.is_conj()
-                        or target.is_neg()
-                    ):
-                        raise ValueError("Return the original worker out tensor with unchanged layout and binding")
+                _check_forge_result(result, multiple, targets, destinations, "worker")
                 outputs = targets
                 ranges = tuple(_storage_bounds(tensor) for tensor in targets)
             else:
@@ -945,7 +955,7 @@ def _torch_access(tensors, reads, writes, *, backward=False):
         tensor.record_stream(default)
     order = _handoff(default, current)
     if backward:
-        order = _backward_order(order, sources, targets)
+        order = _disjoint_order(order, sources, targets, "Backward")
     if deferred:
         order = _consume_deferred(order, deferred)
     if declared and not backward:
@@ -960,7 +970,7 @@ def _torch_access(tensors, reads, writes, *, backward=False):
 
 
 @contextmanager
-def _backward_order(order, reads, writes):
+def _disjoint_order(order, reads, writes, scope):
     # Check *before* activating any queued input. In particular a late
     # cotangent can alias an existing gradient even without a live save.
     occupied = [_torch_saved.span(tensor) for tensor in reads]
@@ -969,7 +979,7 @@ def _backward_order(order, reads, writes):
             _check_strided_write(tensor)
         bounds = _torch_saved.span(tensor)
         if _torch_saved._overlaps(bounds, occupied):
-            raise BufferError("Backward writes must be disjoint from reads and each other")
+            raise BufferError(f"{scope} writes must be disjoint from reads and each other")
         occupied.append(bounds)
     with _torch_saved.external_access(reads, writes), order:
         yield
@@ -981,7 +991,7 @@ def _backward_access(tensors, writes, pipeline):
         with _torch_access((), tensors, writes, backward=True) as resolved:
             yield writes if resolved is None else resolved[len(tensors) :]
     else:
-        with pipeline._access(tensors, writes, backward=True) as (_, _, resolved):
+        with pipeline._access(tensors, writes, disjoint="Backward") as (_, _, resolved):
             yield writes if resolved is None else resolved[len(tensors) :]
 
 
@@ -1605,13 +1615,30 @@ class _TorchCudaPipeline:
         with self._access(reads, writes) as (_, _, resolved):
             yield resolved
 
-    def apply(self, operation, *inputs):
-        """Call a read-only Torch operation producing one tensor in fresh storage.
+    def apply(self, operation, *inputs, out=None):
+        """Call a Torch operation on read-only inputs on the current stream.
 
-        Pass all shared inputs explicitly. For existing output buffers and
-        in-place operations use access(writes=...) before submitting work.
+        By default return one fresh tensor. To write existing Forge arrays,
+        pass out=array or a nonempty tuple of disjoint arrays. Write and
+        return the supplied views in order without rebinding or resizing.
+        A failed call can leave partial writes. Use checked stages for
+        subsequent accesses, including through the returned views.
+
+        Pass all shared inputs explicitly. Use access(writes=...) for
+        in-place operations or other output layouts.
         """
         import torch
+
+        if out is not None:
+            multiple, destinations = _forge_destinations(out, "Pipeline")
+            with self._access(inputs, destinations, disjoint="Pipeline out") as (_, _, resolved):
+                # Native targets always resolve to detached views. Check the
+                # result inside the stage so failures still publish the last
+                # use of every input and destination to linked pipelines.
+                sources, targets = resolved[: len(inputs)], resolved[len(inputs) :]
+                result = operation(*sources, out=targets if multiple else targets[0])
+                _check_forge_result(result, multiple, targets, destinations, "pipeline")
+                return result
 
         with self._access(inputs, ()) as (device, ranges, resolved):
             if resolved is not None:
@@ -1780,7 +1807,7 @@ class _TorchCudaPipeline:
                         self._loans[stream.cuda_stream, lo, hi, write] = storage
 
     @contextmanager
-    def _access(self, reads, writes, *, backward=False):
+    def _access(self, reads, writes, *, disjoint=None):
         import torch
 
         with self._submission():
@@ -1805,8 +1832,8 @@ class _TorchCudaPipeline:
                     if (write and _torch_saved._live) or _torch_saved._external_writes:
                         _torch_saved.check(bounds, reader=not write)
             order = self._stage(stream, ranges)
-            if backward:
-                order = _backward_order(order, reads, writes)
+            if disjoint:
+                order = _disjoint_order(order, reads, writes, disjoint)
             with _consume_deferred(order, deferred) if deferred else order:
                 self._pin_foreign(stream, reads, writes)
                 self._active_access = stream, ranges, reads, writes, origins
