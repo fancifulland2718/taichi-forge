@@ -64,6 +64,7 @@ def capabilities():
         "declared_access": True,
         "worker_handoff": True,
         "worker_apply": True,
+        "worker_join": True,
         "input_packing": True,
         "string_templates": True,
         "strided_torch_stages": True,
@@ -118,6 +119,22 @@ def _handoff(source, target):
         source.wait_stream(target)
 
 
+class _WorkerCall:
+    """An apply submission. Failed calls keep their loans until group exit."""
+
+    __slots__ = ("loans", "sources", "outputs", "results", "stream", "event")
+
+    def __init__(self, sources):
+        self.loans = ExitStack()
+        self.sources = sources
+        self.outputs = self.results = ()
+
+    def close(self):
+        # A retained join error can keep its last iterated call alive.
+        self.results = ()
+        self.loans.close()
+
+
 class _TorchCudaWorkers:
     """Join independent workers at their last declared uses on the caller stream."""
 
@@ -127,27 +144,31 @@ class _TorchCudaWorkers:
         self._generation = impl.runtime_generation()
         self._busy = False
         self._events = {}
-        self._loans = None
+        self._calls = []
         self._outputs = []
         self._sources = []
 
-    @contextmanager
-    def on(self, stream):
-        """Submit on this worker. Exit marks the end of its shared accesses."""
+    def _check_owner(self):
         import torch
 
         if self._thread != get_ident() or self._generation != impl.runtime_generation():
             raise RuntimeError("CUDA worker group is closed, on another thread or from a previous runtime")
         if self._busy:
             raise RuntimeError("Cannot nest submissions to a CUDA worker group")
-        owner = self._owner
-        if not isinstance(stream, torch.cuda.Stream) or stream.device != owner.device:
-            raise TypeError("Expected a Torch CUDA stream on the group's device")
-        if torch.cuda.current_stream() != owner:
+        if torch.cuda.current_stream() != self._owner:
             raise RuntimeError("Submit CUDA workers from the group's entering stream")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CUDA workers do not support CUDA Graph capture")
 
+    @contextmanager
+    def on(self, stream):
+        """Submit on this worker. Exit marks the end of its shared accesses."""
+        import torch
+
+        self._check_owner()
+        owner = self._owner
+        if not isinstance(stream, torch.cuda.Stream) or stream.device != owner.device:
+            raise TypeError("Expected a Torch CUDA stream on the group's device")
         self._busy = True
         try:
             if stream == owner:
@@ -171,7 +192,7 @@ class _TorchCudaWorkers:
 
         Provide ready read-only Torch CUDA tensors. Return one tensor or a
         nonempty tuple of tensors in fresh Torch storage. Consume results on
-        the entering stream only after group exit. This does not order hidden
+        the entering stream after join or group exit. This does not order hidden
         work, preserve values for backward or replace an enclosing pipeline.
         """
         import torch
@@ -190,10 +211,10 @@ class _TorchCudaWorkers:
             # through the join, even if a later submission fails.
             sources = tuple(storage(tensor) for tensor in inputs)
             if any(_torch_saved._overlaps(bounds, self._outputs) for bounds in sources):
-                raise ValueError("Consume worker results only after group exit")
-            if self._loans is None:
-                self._loans = ExitStack()
-            self._loans.enter_context(_torch_saved.external_access(inputs, ()))
+                raise ValueError("Consume worker results only after group exit or explicit join")
+            call = _WorkerCall(sources)
+            call.loans.enter_context(_torch_saved.external_access(inputs, ()))
+            self._calls.append(call)
             self._sources.extend(sources)
             for tensor in inputs:
                 tensor.record_stream(stream)
@@ -206,11 +227,59 @@ class _TorchCudaWorkers:
             for bounds in ranges:
                 if _torch_saved._overlaps(bounds, self._sources) or _torch_saved._overlaps(bounds, self._outputs):
                     raise ValueError("Worker operations must return fresh storage")
-            self._loans.enter_context(_torch_saved.external_access((), outputs))
+            call.loans.enter_context(_torch_saved.external_access((), outputs))
+            call.outputs = ranges
             self._outputs.extend(ranges)
             for tensor in outputs:
                 tensor.record_stream(self._owner)
-            return result
+        call.stream = stream.cuda_stream
+        call.event = self._events.get(call.stream)
+        call.results = outputs
+        return result
+
+    def join(self, *results):
+        """Order selected apply calls on the entering stream without a host wait.
+
+        Pass original pending output tensors. Any member selects the whole
+        call. Unselected calls retain their guards, even on the same stream.
+        Use the results on the entering stream or pass them to another apply.
+        """
+        self._check_owner()
+        if not results:
+            raise ValueError("Expected at least one pending worker result")
+        wanted = {id(t) for t in results}
+        selected = set()
+        events = {}
+        for call in self._calls:
+            if wanted.intersection(map(id, call.results)):
+                selected.add(call)
+                wanted.difference_update(map(id, call.results))
+                if call.event is not None:
+                    # Calls are in submission order, regardless of argument order.
+                    events[call.stream] = call.event
+        if wanted:
+            raise ValueError("Expected original pending results from this worker group")
+
+        # Validate the whole selection and queue every wait before releasing
+        # any guard. Keep the last event for unselected tails and failed calls.
+        for event in events.values():
+            self._owner.wait_event(event)
+        for key, event in events.items():
+            if self._events[key] is event:
+                del self._events[key]
+        # The owner now covers earlier calls on each selected stream.
+        # They remain protected until explicitly requested or group exit.
+        covered = set()
+        for call in reversed(self._calls):
+            if call in selected:
+                covered.add(call.stream)
+            elif call.results and call.stream in covered:
+                call.event = None
+        self._calls = [call for call in self._calls if call not in selected]
+        self._sources = [span for call in self._calls for span in call.sources]
+        self._outputs = [span for call in self._calls for span in call.outputs]
+        for call in selected:
+            call.close()
 
     def _close(self):
         self._thread = None
@@ -221,8 +290,9 @@ class _TorchCudaWorkers:
             self._events.clear()
             self._outputs.clear()
             self._sources.clear()
-            if self._loans is not None:
-                self._loans.close()
+            for call in reversed(self._calls):
+                call.close()
+            self._calls.clear()
 
 
 @contextmanager
@@ -231,7 +301,8 @@ def torch_cuda_workers():
 
     Inside the stage, submit independent work with workers.on(stream).
     The worker receives preceding caller work and returns an event even
-    on exceptions. Use results on the caller stream after group exit.
+    on exceptions. Use results on the caller stream after group exit
+    or explicitly join selected apply results earlier.
     With on(), keep shared storage alive in the enclosing stage. For
     independent read-only Torch calls with fresh results, apply() also
     records allocator use. Neither can discover undeclared work.

@@ -222,3 +222,156 @@ def test_worker_apply_keeps_read_until_join_after_error():
     ti.interop.launch_torch_batch([(overwrite, (src,))])
     torch.testing.assert_close(outputs[0], torch.full_like(outputs[0], 25))
     torch.testing.assert_close(src, torch.zeros_like(src))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_picks_submission_not_stream_tail(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["worker_join"]
+    owner = torch.cuda.current_stream()
+    worker, other = torch.cuda.Stream(), torch.cuda.Stream()
+    recorded, waits = [], []
+    record = torch.cuda.Stream.record_event
+    wait = torch.cuda.Stream.wait_event
+
+    def trace_record(stream, *args, **kwargs):
+        event = record(stream, *args, **kwargs)
+        if stream == worker:
+            recorded.append(event)
+        return event
+
+    def trace_wait(stream, event):
+        if stream == owner:
+            waits.append(event)
+        return wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "record_event", trace_record)
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace_wait)
+    data = torch.full((2, 128), 3.0, device="cuda")
+
+    def stats(row):
+        return row.square(), row.sum()
+
+    def tail(row):
+        torch.cuda._sleep(2000000)
+        return row + 1
+
+    with ti.interop.torch_cuda_workers() as workers:
+        a, total = workers.apply(worker, stats, data[0])
+        b = workers.apply(worker, torch.neg, data[1])
+        c = workers.apply(worker, tail, data[1])
+        workers.join(b, a, a)
+        assert waits == [recorded[1]]
+        with ti.interop.torch_cuda_access(writes=(data[0],)):
+            data[0].zero_()
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(data[1],)):
+            pytest.fail("unselected reader lost its reservation")
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(c,)):
+            pytest.fail("worker tail visible before join")
+        result = workers.apply(other, torch.add, a, b)
+        with pytest.raises(ValueError, match="pending"):
+            workers.join(total)
+        observed = total.clone()
+    assert len(waits) == 3 and waits[1] is recorded[2]
+    assert observed.item() == 384
+    torch.testing.assert_close(result, torch.full_like(result, 6))
+    torch.testing.assert_close(c, torch.full_like(c, 4))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_rejects_invalid_selection_before_releasing_any_guard():
+    torch = _torch()
+    owner, side = torch.cuda.current_stream(), torch.cuda.Stream()
+    x = torch.ones(32, device="cuda")
+    with ti.interop.torch_cuda_workers() as workers:
+        y = workers.apply(side, torch.square, x)
+        with pytest.raises(ValueError, match="pending"):
+            workers.join()
+        with torch.cuda.stream(side), pytest.raises(RuntimeError, match="entering stream"):
+            workers.join(y)
+        with workers.on(owner), pytest.raises(RuntimeError, match="nest"):
+            workers.join(y)
+        with ti.interop.torch_cuda_workers() as another:
+            z = another.apply(owner, torch.neg, x)
+            for invalid in (z, x, y.detach(), y[1:]):
+                with pytest.raises(ValueError, match="pending"):
+                    workers.join(y, invalid)
+            another.join(z)
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(y,)):
+            pytest.fail("partial join")
+        workers.join(y)
+        with ti.interop.torch_cuda_access(reads=(y,), writes=(x,)):
+            x.add_(y)
+    with pytest.raises(RuntimeError, match="closed"):
+        workers.join(y)
+    torch.testing.assert_close(x, torch.full_like(x, 2))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_retains_failed_reads_and_saved_values():
+    torch = _torch()
+    stream = torch.cuda.Stream()
+    x = torch.full((64,), 3.0, device="cuda")
+    w = torch.ones_like(x, requires_grad=True)
+    groups = []
+
+    def forward(row, weights):
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            groups.append(group)
+            return (weights * torch.from_dlpack(row)).sum()
+
+    def fail(row):
+        row.square()
+        raise LookupError("partial")
+
+    other = x.clone()
+    with ti.interop.torch_cuda_workers() as workers:
+        loss = workers.apply(stream, forward, x, w)
+        with pytest.raises(LookupError, match="partial"):
+            workers.apply(stream, fail, other)
+        workers.join(loss)
+        for tensor in (x, other):
+            with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(tensor,)):
+                pytest.fail("premature reuse")
+    with ti.interop.torch_cuda_access(writes=(other,)):
+        other.zero_()
+    with torch.cuda.stream(stream), groups[0].consume():
+        (grad,) = torch.autograd.grad(loss, w)
+        grad.record_stream(torch.cuda.default_stream())
+    torch.testing.assert_close(grad, torch.full_like(w, 3))
+    with ti.interop.torch_cuda_access(writes=(x,)):
+        x.zero_()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_retries_wait_and_keeps_earlier_call_guarded(monkeypatch):
+    torch = _torch()
+    owner = torch.cuda.current_stream()
+    first, second = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(32, device="cuda")
+    wait = torch.cuda.Stream.wait_event
+    waits = []
+
+    def fail_second(stream, event):
+        if stream == owner:
+            waits.append(event)
+            if len(waits) == 2:
+                raise LookupError("wait")
+        wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", fail_second)
+    with ti.interop.torch_cuda_workers() as workers:
+        earlier = workers.apply(first, torch.square, x)
+        a = workers.apply(first, torch.neg, x)
+        b = workers.apply(second, torch.neg, x)
+        with pytest.raises(LookupError, match="wait"):
+            workers.join(a, b)
+        for result in (a, b):
+            with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(result,)):
+                pytest.fail("partial release")
+        workers.join(b, a)
+        with pytest.raises(RuntimeError, match="active external write"), ti.interop.torch_cuda_access(reads=(earlier,)):
+            pytest.fail("unrequested earlier result")
+        workers.join(earlier)
+    assert len(waits) == 4 and waits[:2] == waits[2:]
+    torch.testing.assert_close(earlier + a + b, -x)
