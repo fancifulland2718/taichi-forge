@@ -153,6 +153,9 @@ def _worker(request, *, previous_declarations=None):
     producer_runtime = ti.lang.impl.get_runtime()
     roots = []
     discovery_roots = request["roots"] if request.get("distribution") else None
+    if discovery_roots is not None:
+        # Only this disposable producer needs the application on its import path.
+        sys.path.insert(0, request["source_root"])
     tail_proof = []
     if request.get("import_prefix"):
         # Replay the cold application's imports, but only resolve and produce
@@ -893,7 +896,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                    files_only=False, distribution=None):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._build_log import build_log
-    from ._package_sources import package_roots
+    from ._package_sources import application_root_files, package_roots
 
     log = build_log("request")
     if log:
@@ -907,7 +910,6 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
     if not targets or set(targets) - {"x64", "cuda", "vulkan"}:
         raise ValueError("Unified LLVM targets must be x64, cuda or vulkan")
     capability_sets = caps if isinstance(caps, dict) else {name: list(caps or ()) for name in targets}
-    roots = package_roots(package, source_root)
     if distribution is not None:
         from taichi_forge_runtime.aot._distribution import public_contract
 
@@ -919,11 +921,13 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                 raise ValueError("Expected public Host module names")
             distribution = dict(distribution, exports={name: name for name in exports})
         distribution = dict(public_contract(distribution), visibility="explicit")
-        roots = sorted(roots, key=lambda item: item.__name__)
+        root_files = application_root_files(package, source_root)
+    else:
+        roots = package_roots(package, source_root)
+        root_files = [(root.__name__, str(Path(root.__file__).resolve())) for root in roots]
     options = _init_options() if options is None else options
-    root_files = [(root.__name__, str(Path(root.__file__).resolve())) for root in roots]
     if log:
-        log.write(f"export {', '.join(root.__name__ for root in roots)} for {', '.join(targets)}")
+        log.write(f"export {', '.join(name for name, _ in root_files)} for {', '.join(targets)}")
     frozen = build_cache if isinstance(build_cache, FrozenBuildCache) else None
     # Only the complete public request owns a receipt. A relink invokes
     # export_library again with a private numerical slice and its own catalog.

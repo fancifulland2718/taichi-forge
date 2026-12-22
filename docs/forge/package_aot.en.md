@@ -133,7 +133,21 @@ See [Producing and consuming a package](#producing-and-consuming-a-package) for 
 
 ### Inspect and deliver a unified library
 
-Unified package exports now write an indexed version 4 directory. Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
+Unified package exports write an indexed directory (version 5 with an explicit distribution, version 4 otherwise). Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
+
+For a unified export with an explicit `distribution` and `source_root`, pass
+a module name or a list of module names as the first argument. For example,
+discover `["solver", "sampling.backend"]` and publish only `["solver", "sampling"]`
+if clients import the solver and the sampling package. The package must be a
+discovered Host module. Export submodules individually when clients import
+them directly. A package *discovery* root includes its descendants.
+
+The caller does not need to import the application or change its search path.
+The producer still runs the application imports when needed. Use exact names
+from the source tree. Existing calls with imported modules remain valid.
+Keep one form per call. Check the public contract in `base.distribution` of
+the `files_only=True` result. The sorted discovery inputs are available from
+`open_indexed_library(path).build_metadata()["module_roots"]`.
 
 Both spellings of the unified format use the same producer, index and incremental records. The return value of `export_package` remains a logical manifest. Its file inventory now includes the section objects. Use `files_only=True` to package files without expanding definitions. Use `taichi_forge_build.export_indexed_library` when the small descriptor itself is the desired return value.
 

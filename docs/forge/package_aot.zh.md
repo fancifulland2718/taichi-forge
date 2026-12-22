@@ -200,11 +200,10 @@ print(sum(record["size"] for record in storage["records"].values()))
 位置参数指定从哪些模块发现源码。通过 `distribution` 声明公开接口后，给定同一份闭包，调换或重复这些起点不影响默认入口。可以公开从其他起点发现的模块。以下示例假定 `src` 中有两个独立模块，`solver` 定义 `Counter.read` 数值方法，`sampling` 定义采样入口。
 
 ```python
-import sampling, solver
 import taichi_forge as ti
 
 ti.aot.export_package(
-    [sampling, solver], "dist/engine", source_root="src",
+    ["sampling", "solver"], "dist/engine", source_root="src",
     arch=["x64", "cuda"], artifact_format="unified-bitcode-library",
     distribution={
         "name": "example.engine",
@@ -217,6 +216,10 @@ ti.aot.export_package(
     },
 )
 ```
+
+显式发行可传源码树内的模块名，或继续传已导入的模块对象。两种写法不能混用。名称区分大小写，包名作为发现起点时包含子模块。按名导出不需要把源码目录放进调用方的 `sys.path`，也不在调用方执行应用初始化。需要生产时仍在独立进程中执行导入。应用依赖和构建选项应在启动生产前就绪。
+
+按使用者实际的 Python 导入路径选公开接口。已有包入口能提供构造器和操作函数时，直接公开该包。用户独立导入的子模块也要列出。不要把所有发现起点或内部实现自动公开。封装工具用 `files_only=True` 返回值中的 `base.distribution` 校验公开契约，按 `base.files` 和 `tcm_sha256` 校验交付文件。需要核对发现范围时另读 `open_indexed_library(path).build_metadata()["module_roots"]`，与去重排序后的发现起点比较。
 
 `name` 是发行身份。一个设备上的同一执行会话不能同时选择两个同名的显式发行包。不同发行包可拥有同名私有依赖。它们公开同一个完整模块名时，解析该模块会报告冲突。名称按 Python 点分标识符填写。
 

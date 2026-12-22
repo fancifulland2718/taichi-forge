@@ -76,15 +76,35 @@ def collect_sources(package, source_root, *, source_snapshots=None, build_cache=
                                packages={item.__name__ for item in packages if hasattr(item, "__path__")})
 
 
-def application_sources(roots, source_root, *, source_snapshots=None, build_cache=None, packages=None):
-    """Discover a source project before importing any explicitly published modules."""
+def _application_inventory(source_root):
     # Applications may contain a ``taichi`` compatibility shim that re-exports
     # Forge. Numerical frontend/runtime implementations remain external; their
     # source is never another application compilation unit.
     external_runtime = {"taichi", "taichi_forge", "taichi_forge_runtime"}
-    available = {
+    return {
         name: item for name, item in source_inventory(source_root).items() if name.split(".")[0] not in external_runtime
     }
+
+
+def application_root_files(package, source_root):
+    """Resolve explicit discovery names without running application initializers in the caller."""
+    names = (package,) if isinstance(package, str) else package
+    if isinstance(names, (tuple, list)) and names and all(isinstance(name, str) for name in names):
+        available = _application_inventory(source_root)
+        result = []
+        for name in sorted(set(names)):
+            if name not in available:
+                raise ValueError("Unknown application source module: " + name)
+            result.append((name, str(Path(available[name]["source"]).resolve())))
+        return result
+
+    return sorted((root.__name__, str(Path(root.__file__).resolve()))
+                  for root in package_roots(package, source_root))
+
+
+def application_sources(roots, source_root, *, source_snapshots=None, build_cache=None, packages=None):
+    """Discover a source project before importing any explicitly published modules."""
+    available = _application_inventory(source_root)
     starts = set()
     for name, filename in roots:
         selected = available.get(name)
