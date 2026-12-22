@@ -602,6 +602,33 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
 - 组不安排前向顺序，也无法发现隐藏写入。仍须声明访问，交回工作流，在收集时的流上交接每次反向。其他线程或第三方保存钩子可能绕过收集。作用域内避免使用检查点重算、图捕获和运行时重置。
 - Torch CUDA 能力字段为 `saved_group_protection` 和 `saved_group_snapshot`。运行 `python benchmarks/torch_cuda_group_reuse.py` 比较双缓冲、手工克隆、立即消费并保护反向及两种排队交接，覆盖独立当步读取和逆序反向。
 
+#### 声明反向工作区另存的输入
+
+有些自定义算子通过 Torch 保存中间量，另外在工作区保留输入的视图。中间量的钩子快照无法替换该视图。如果每个依赖工作区的反向都持有本次调用的非空 CUDA 保存值，可以在收集组中用 `group.workspace(*inputs)` 声明额外只读输入。算子和工作区中相关引用**全部使用返回的张量**。下例用两次平方表示共享输入的两次调用，一份可求导副本即可供两次使用。
+
+```python
+with torch.cuda.stream(stream):
+    x = torch.full((32,), 2.0, device="cuda", requires_grad=True)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(x[8:16],)) as group:
+        with group.workspace(x) as (operand,):
+            loss = (operand.square() + operand.square()).sum()
+    assert group.workspace_snapshot_bytes == x.nbytes
+    assert group.snapshot_bytes == 0
+    with ti.interop.torch_cuda_access(writes=(x.detach(),)):
+        x.detach().fill_(9)
+    for keep in (True, False):
+        with group.consume():
+            (dx,) = torch.autograd.grad(loss, x, retain_graph=keep)
+        torch.testing.assert_close(dx, torch.full_like(x, 8))
+```
+
+- 在收集线程和流上启用梯度记录，传入已就绪、有版本计数的稠密 strided Torch CUDA 张量。声明本身不安排流依赖。前向仍须排序，例如放在流水线的读取阶段中。保持实际使用的绑定和值稳定，直至最后读取。
+- 没有命中选择范围时原样借用。调用前只应用声明时已生效的**组级**快照选择。相交判定包含步幅间隙。同一个张量对象在一次声明中最多克隆一次。不同视图可能分别克隆，步幅也可能变化。仅在算子允许时选择复制。声明时各活动组的 `workspace_snapshot_bytes` 单独累计工作区快照逻辑字节，钩子复制仍计入 `snapshot_bytes`。不要累加嵌套组的计数。稍后的快照选择不能替换已形成的工作区别名。
+- 声明块内收集的每个存活非空 CUDA 保存值都保持这些读取的保护。每次反向用 `consume()` 把它们加入交接，保护持续到排入返回依赖。保留图或其他存活保存值可能延长保护。丢弃图会释放相应保存值。前向出错仍可能留下存活的保存值，反向出错也不保证全部释放。已提交操作不会回滚。
+- 正常退出时若没有存活的非空 CUDA 保存值会报错。这项检查不能证明每个算子的保存期都满足要求。缩小声明范围，无关分支的保存值无法代替本算子的寿命保证。工作晚于图结束或缺少合适保存值时，单独为读取保留存储到实际最后使用。独立写入、隐藏队列和工作区回收仍归外部管理。反向只用实际保存值的算子继续直接用保存钩子。
+
+能力项为 `saved_group_workspace`。运行 `python benchmarks/torch_cuda_workspace.py` 比较另存变换矩阵的自定义反向、普通 Torch 实现和固定事件。
+
 ### 比较训练缓冲区的归属
 
 若输入已经在 Torch 中，请直接用 `from_dlpack` 借用。若由 Forge 每步重新生成输入和标签，可以先分配两块 `ti.ndarray`，把原数组绑定给 Graph，再用 `torch_cuda_view` 把同一分配交给 Torch。两种做法都要安排流依赖并保护反向所需的值。

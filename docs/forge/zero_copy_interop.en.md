@@ -1175,6 +1175,64 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
   compare two buffers, a manual clone, immediate protected use and two
   queued paths with a separate current reader and reverse backward.
 
+#### Declaring inputs retained in a backward workspace
+
+Some custom operators save an intermediate via Torch and separately keep
+a view of an input. A hook snapshot of the intermediate cannot redirect
+that view. When the operator keeps a nonempty CUDA save through each
+dependent backward, declare its extra read-only inputs in the collecting
+group with `group.workspace(*inputs)`. Pass the returned tensors to **all**
+uses in the call, including the workspace. Here two squares stand in for
+two calls sharing an input. A single differentiable clone serves both.
+
+```python
+with torch.cuda.stream(stream):
+    x = torch.full((32,), 2.0, device="cuda", requires_grad=True)
+    with ti.interop.torch_cuda_saved_group(protect=True, snapshot=(x[8:16],)) as group:
+        with group.workspace(x) as (operand,):
+            loss = (operand.square() + operand.square()).sum()
+    assert group.workspace_snapshot_bytes == x.nbytes
+    assert group.snapshot_bytes == 0
+    with ti.interop.torch_cuda_access(writes=(x.detach(),)):
+        x.detach().fill_(9)
+    for keep in (True, False):
+        with group.consume():
+            (dx,) = torch.autograd.grad(loss, x, retain_graph=keep)
+        torch.testing.assert_close(dx, torch.full_like(x, 8))
+```
+
+- Provide ready, versioned, strided Torch CUDA tensors on the collecting
+  thread and stream with gradient recording enabled. The declaration adds
+  no stream edges. Order forward normally, for example inside a pipeline
+  read stage. Keep bindings and contents stable through the last read.
+- With no matching selector the operator receives the same tensor. Only
+  **group** selections active at declaration time apply before the call.
+  Overlap includes stride gaps. Each matching tensor object is cloned once
+  per declaration. Different views can be cloned separately and strides
+  can change. Select only operands whose semantics permit this. Check
+  `workspace_snapshot_bytes` on a group active at declaration. It counts
+  logical bytes separately from hook copies in `snapshot_bytes`. Do not
+  sum nested group counters. Later selections cannot redirect workspace
+  aliases that already exist.
+- Every live nonempty CUDA save collected inside the block keeps the
+  declared reads protected. Use `consume()` for each backward to include
+  them in the handoff through the return event. Retained graphs and other
+  saves can extend protection. Discarding a graph releases its saves.
+  Forward failure can leave live saves. A failed backward need not release
+  them. Ordered, completed submissions are never undone.
+- A normal exit without a live nonempty CUDA save raises. This check
+  cannot prove that each operator keeps a suitable save. Keep declarations
+  narrow. A save from an unrelated branch cannot cover another operator's
+  lifetime. For callbacks that outlive the graph or operators without a
+  suitable save, reserve reads separately through their actual last use.
+  Independent writes, hidden queues and workspace recycling remain the
+  caller's responsibility. Use ordinary save hooks alone for operators
+  that read only their actual saves.
+
+Check `saved_group_workspace` in Torch CUDA capabilities. Run
+`python benchmarks/torch_cuda_workspace.py` for a custom backward that
+retains the transform separately, a plain Torch control and fixed events.
+
 ### Comparing ownership of training buffers
 
 If the inputs already live in Torch, borrow them with `from_dlpack`. If Forge
