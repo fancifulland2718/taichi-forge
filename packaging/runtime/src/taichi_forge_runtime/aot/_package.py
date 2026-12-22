@@ -2613,14 +2613,19 @@ class LoadedPackage:
         files = manifest["files"]
         if not {"code.tcm", "host/__init__.py"} <= files.keys():
             raise ValueError("Package is missing code or Host entry")
-        for relative, digest in files.items():
-            path = (self.directory / manifest.get("host_paths", {}).get(relative, relative)).resolve(strict=True)
-            if self.directory not in path.parents or _payload_digest(path) != digest:
-                raise ValueError("Package payload changed: " + relative)
-        actual = {p.relative_to(self.directory).as_posix() for p in (self.directory / "host").rglob("*.py")}
-        expected = {p for p in files if p.startswith("host/") and p.endswith(".py")}
-        if not expected <= actual or (not unified and expected != actual):
-            raise ValueError("Host source inventory differs from package manifest")
+        if unified:
+            from ._unified_library import verified_host
+
+            sources = verified_host(self.directory, manifest, _payload_digest)
+        else:
+            for relative, digest in files.items():
+                path = (self.directory / manifest.get("host_paths", {}).get(relative, relative)).resolve(strict=True)
+                if self.directory not in path.parents or _payload_digest(path) != digest:
+                    raise ValueError("Package payload changed: " + relative)
+            actual = {p.relative_to(self.directory).as_posix() for p in (self.directory / "host").rglob("*.py")}
+            expected = {p for p in files if p.startswith("host/") and p.endswith(".py")}
+            if actual != expected:
+                raise ValueError("Host source inventory differs from package manifest")
         from ._package_calls import specialization_entries
 
         self._specialization_entries = specialization_entries(
@@ -2649,7 +2654,7 @@ class LoadedPackage:
         if unified:
             from ._unified_library import HostProjection
 
-            self._host_projection = HostProjection(self._name, self.directory, manifest)
+            self._host_projection = HostProjection(self._name, self.directory, manifest, sources=sources)
         self.host = None
 
     def _check(self):
@@ -2732,6 +2737,7 @@ class LoadedPackage:
             return
         if self._host_projection is not None and self._host_projection in sys.meta_path:
             sys.meta_path.remove(self._host_projection)
+        self._host_projection = None
         for graph in tuple(self._graphs):
             graph._clear_cached()
         self._graphs.clear()

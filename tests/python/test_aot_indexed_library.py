@@ -780,3 +780,54 @@ def test_native_imports_include_untyped_units_and_distinguish_unknown_roots(tmp_
     imports["roots"][0] = [-1]
     with pytest.raises(ValueError, match="native import"):
         publish("bad").storage("common")
+
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_unified_host_imports_use_the_verified_snapshot(tmp_path, monkeypatch, external):
+    import importlib.util
+    import os
+    from taichi_forge_runtime.aot._package import _payload_digest
+    from taichi_forge_runtime.aot._unified_library import HostProjection, verified_host
+
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "bytecode") if external else None)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    package = (tmp_path / "dist").resolve()
+    (package / "host").mkdir(parents=True)
+    path = package / "host/__init__.py"
+    path.write_bytes(b"value = 12\n")
+    first = path.stat()
+    unused = package / "host/unused.py"
+    unused.write_bytes(b"raise AssertionError()\n")
+    manifest = dict(files={"host/__init__.py": _payload_digest(path), "host/unused.py": _payload_digest(unused)})
+
+    def open_host():
+        saved = verified_host(package, manifest, _payload_digest)
+        return HostProjection("_test_snapshot", package, manifest, sources=saved)
+
+    def load(projection):
+        spec = projection.find_spec("_test_snapshot")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.value
+
+    initial = open_host()
+    assert load(initial) == 12
+    path.write_bytes(b"value = 21\n")
+    os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns))
+    assert load(initial) == 12
+    with pytest.raises(ValueError, match="__init__"):
+        open_host()
+    manifest["files"]["host/__init__.py"] = _payload_digest(path)
+    updated = open_host()
+    assert load(updated) == 21
+    assert not list(package.rglob("*.pyc"))
+    if external:
+        assert len(list((tmp_path / "bytecode").rglob("*.pyc"))) == 2
+    unused.write_bytes(b"pass\n")
+    with pytest.raises(ValueError, match="unused"):
+        open_host()
+    manifest["host_paths"] = {"host/unused.py": "../outside.py"}
+    (tmp_path / "outside.py").write_bytes(b"raise AssertionError()\n")
+    with pytest.raises(ValueError, match="unused"):
+        open_host()
