@@ -549,3 +549,113 @@ def test_joint_consume_does_not_release_or_extend_unrelated_tapes():
         torch.testing.assert_close(torch.autograd.grad(later, w)[0], storage)
     with ti.interop.torch_cuda_pipeline() as pipe, pipe.access(writes=(storage,)):
         storage.zero_()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_group_collects_optional_protected_branches_without_outer_hooks(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["saved_group"]
+
+    @ti.kernel
+    def overwrite(dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = -9
+
+    default = torch.cuda.default_stream()
+    worker = torch.cuda.Stream()
+    w = torch.ones(2048, device="cuda", requires_grad=True)
+    a, b, c, late = [torch.full_like(w, v) for v in (2, 5, 3, 4)]
+
+    def branch(buf, early=False):
+        with ti.interop.torch_cuda_saved_values(snapshot=(buf,) if early else ()):
+            return w * buf
+
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(a, b, c, w):
+        with ti.interop.torch_cuda_saved_group() as group:
+            unrelated = w.square()
+            result = branch(a, early=True) + branch(b) + branch(c)
+    assert (group.saved_count, group.snapshot_count, group.snapshot_bytes) == (3, 1, a.nbytes)
+    waits = []
+    wait = torch.cuda.Stream.wait_event
+
+    def trace(stream, event):
+        if stream.cuda_stream == default.cuda_stream:
+            waits.append(event)
+        return wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        pipe.launch_batch([(overwrite, (a,))])
+        for keep in (True, False):
+            with pytest.raises(LookupError, match="after grad"):
+                with torch.cuda.stream(worker), group.consume(pipeline=pipe, reads=(late,)):
+                    torch.cuda._sleep(2000000)
+                    (grad,) = torch.autograd.grad(result, w, grad_outputs=late, retain_graph=keep)
+                    raise LookupError("after grad")
+            if keep:
+                with pytest.raises(RuntimeError, match="saved for backward"):
+                    pipe.launch_batch([(overwrite, (c,))])
+        waits.clear()
+        pipe.launch_batch([(overwrite, (a,))])
+        assert not waits
+        pipe.launch_batch([(overwrite, (c,))])
+        assert len(waits) == 1
+    torch.testing.assert_close(grad, torch.full_like(w, 40))
+    torch.testing.assert_close(unrelated, torch.ones_like(w))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_groups_track_pack_lifetime_and_unwind_after_partial_forward():
+    torch = _torch()
+    w = torch.ones(32, device="cuda", requires_grad=True)
+    a, b, c = [torch.full_like(w, v) for v in (2, 5, 3)]
+    with ti.interop.torch_cuda_saved_values() as local:
+        before = w * a
+        with ti.interop.torch_cuda_saved_group() as outer:
+            with pytest.raises(ValueError, match="partial"):
+                with ti.interop.torch_cuda_saved_group() as inner:
+                    partial = w * b
+                    raise ValueError("partial")
+            after = w * c
+    assert (local.saved_count, outer.saved_count, inner.saved_count) == (3, 2, 1)
+    with outer.consume(also=(inner,)):
+        (grad,) = torch.autograd.grad(partial + after, w, grad_outputs=torch.ones_like(w))
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            with ti.interop.torch_cuda_pipeline() as pipe, pipe.access(writes=(b,)):
+                pytest.fail("unguarded final unpack")
+    torch.testing.assert_close(grad, torch.full_like(w, 8))
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pipe.access(writes=(b, c)):
+            b.zero_()
+            c.zero_()
+        with pytest.raises(RuntimeError, match="saved for backward"), pipe.access(writes=(a,)):
+            pytest.fail("unrelated earlier save lost")
+    with local.consume():
+        (earlier,) = torch.autograd.grad(before.sum(), w)
+    torch.testing.assert_close(earlier, a)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_saved_group_rejects_empty_wrong_stream_and_noncompact_stage():
+    torch = _torch()
+    w = torch.ones(8, device="cuda", requires_grad=True)
+    storage = torch.full((16,), 2.0, device="cuda")
+    with ti.interop.torch_cuda_saved_group() as empty:
+        unguarded = w * storage[::2]
+    with pytest.raises(RuntimeError, match="No CUDA saves"), empty.consume():
+        pytest.fail("group cannot discover unprotected values")
+    worker = torch.cuda.Stream()
+    worker.wait_stream(torch.cuda.default_stream())
+    with ti.interop.torch_cuda_saved_group() as group:
+        with ti.interop.torch_cuda_saved_values() as local:
+            with torch.cuda.stream(worker), pytest.raises(RuntimeError, match="same device and CUDA stream"):
+                w * storage[::2]
+            y = w * storage[::2]
+    assert group.saved_count == 1 and group.snapshot_bytes == 0
+    with torch.cuda.stream(worker), pytest.raises(RuntimeError, match="collecting thread"), local.consume(also=(group,)):
+        pytest.fail("cross-stream consume")
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(BufferError, match="compact"), group.consume(pipeline=pipe):
+            pytest.fail("noncompact stage")
+    with group.consume():
+        torch.testing.assert_close(torch.autograd.grad(y.sum(), w)[0], unguarded)

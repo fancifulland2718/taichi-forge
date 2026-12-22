@@ -51,6 +51,7 @@ def capabilities():
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
         "saved_values": True,
+        "saved_group": True,
         "forge_ndarray_export": _can_export(),
         "torch_dlpack_alias": hasattr(getattr(_ti_core, "_ExternalDenseStorage", None), "_cuda_dlpack_base"),
         "requires_at_export": ("shared_primary_context", "stream_ordered_allocation", "dense_ndarray"),
@@ -198,6 +199,19 @@ def torch_cuda_saved_values(*, snapshot=()):
     saves = _torch_saved.SavedValues(device, targets)
     with torch.autograd.graph.saved_tensors_hooks(saves._pack, _torch_saved._Packed.unpack):
         yield saves
+
+
+@contextmanager
+def torch_cuda_saved_group():
+    """Collect CUDA saves from protected forwards without installing another hook.
+
+    Wrap the calls to modules that use torch_cuda_saved_values. Only those
+    saves participate. Snapshot choices stay local to the modules. Use the
+    returned group's consume() for backward on the same stream and thread.
+    """
+    _, device, current, _ = _streams()
+    with _torch_saved.collect(device, current.cuda_stream) as group:
+        yield group
 
 
 class _Layout:

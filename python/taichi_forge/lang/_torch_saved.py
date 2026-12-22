@@ -2,7 +2,7 @@
 
 from bisect import bisect_left, bisect_right, insort
 from contextlib import contextmanager
-from threading import RLock
+from threading import RLock, get_ident, local
 from weakref import WeakKeyDictionary, WeakSet, finalize
 
 from taichi_forge._lib import core as _ti_core
@@ -151,6 +151,23 @@ class _Packed:
         return self.tensor.detach()
 
 
+# Mirror the thread-local lifetime of Torch save hooks. Collect actual
+# packs rather than child scopes, which may start earlier or end later.
+_collectors = local()
+
+
+@contextmanager
+def collect(device, stream):
+    group = SavedValues(device, ())
+    group._owner = (get_ident(), stream)
+    previous = getattr(_collectors, "stack", ())
+    _collectors.stack = (*previous, group)
+    try:
+        yield group
+    finally:
+        _collectors.stack = previous
+
+
 class SavedValues:
     """Cumulative logical counts for one forward scope, not allocator totals."""
 
@@ -158,9 +175,20 @@ class SavedValues:
         self._device = device
         self._targets = targets
         self._pending = WeakSet()
+        self._owner = None
         self.saved_count = 0
         self.snapshot_count = 0
         self.snapshot_bytes = 0
+
+    def _check_group(self):
+        if self._owner is None:
+            return
+        import torch
+
+        if not self.saved_count:
+            raise RuntimeError("No CUDA saves collected from torch_cuda_saved_values")
+        if self._owner != (get_ident(), torch.cuda.current_stream(self._device).cuda_stream):
+            raise RuntimeError("Consume the saved group on the collecting thread and CUDA stream")
 
     @contextmanager
     def consume(self, *, pipeline=None, reads=(), also=()):
@@ -183,16 +211,17 @@ class SavedValues:
         # can release a pack before a reentrant writer sees the return event.
         if not isinstance(also, (tuple, list)):
             raise TypeError("Pass also as a tuple or list of saved-value scopes")
+        self._check_group()
         if also:
             for scope in also:
                 if not isinstance(scope, SavedValues):
                     raise TypeError("Expected saved-value scopes in also")
                 if scope._device != self._device:
                     raise ValueError("Joint backward requires saved values on the same CUDA device")
-            # Deduplicate scopes only. Separate saves of the same bytes can
-            # have independent users and version counters.
-            scopes = dict.fromkeys((self, *also))
-            pending = tuple(pack for scope in scopes for pack in scope._pending)
+                scope._check_group()
+            # A group and its children can refer to the same pack. Deduplicate
+            # by object identity, never by address or tensor equality.
+            pending = tuple(dict.fromkeys(pack for scope in (self, *also) for pack in scope._pending))
         else:
             pending = tuple(self._pending)
         borrowed = []
@@ -227,18 +256,31 @@ class SavedValues:
         if value.layout != torch.strided or value.is_nested:
             raise TypeError("Expected dense strided Torch values saved for backward")
         tensor = value.detach()
-        bounds = (0, 0)
-        if tensor.is_cuda:
-            if tensor.device != self._device or torch.cuda.is_current_stream_capturing():
-                raise RuntimeError("Saved CUDA values require the same device and no graph capture")
+        if not tensor.is_cuda:
+            return _Packed(tensor, (0, 0))
+        if tensor.device != self._device or torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Saved CUDA values require the same device and no graph capture")
+        groups = getattr(_collectors, "stack", ())
+        if groups:
+            owner = (get_ident(), torch.cuda.current_stream(self._device).cuda_stream)
+            for group in groups:
+                if group._device != self._device or group._owner != owner:
+                    raise RuntimeError("Collect protected forwards on the same device and CUDA stream")
+        bounds = span(tensor)
+        copied = _overlaps(bounds, self._targets)
+        if copied:
+            tensor = tensor.clone()
             bounds = span(tensor)
-            if _overlaps(bounds, self._targets):
-                tensor = tensor.clone()
-                bounds = span(tensor)
-                self.snapshot_count += 1
-                self.snapshot_bytes += tensor.nbytes
-            self.saved_count += 1
         packed = _Packed(tensor, bounds)
+        self._remember(packed, bounds, copied)
+        for group in groups:
+            group._remember(packed, bounds, copied)
+        return packed
+
+    def _remember(self, packed, bounds, copied):
+        self.saved_count += 1
+        if copied:
+            self.snapshot_count += 1
+            self.snapshot_bytes += packed.tensor.nbytes
         if bounds[0] < bounds[1]:
             self._pending.add(packed)
-        return packed

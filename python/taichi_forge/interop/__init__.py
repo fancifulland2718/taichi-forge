@@ -27,6 +27,7 @@ from ._torch_cuda import (
     launch_torch_batch,
     torch_cuda_access,
     torch_cuda_pipeline,
+    torch_cuda_saved_group,
     torch_cuda_saved_values,
     torch_cuda_view,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "launch_torch_batch",
     "torch_cuda_access",
     "torch_cuda_pipeline",
+    "torch_cuda_saved_group",
     "torch_cuda_saved_values",
     "torch_cuda_view",
     "torch_access",
