@@ -7,7 +7,11 @@ Compare a separate counter, forced retention, a second graph without the
 display, predicated recording and a hand-unrolled pair on the same workload.
 With --resume the next step continues an eligible queue on device before
 advancing the seed cursor. The ordered modes keep the cursor and reached
-count on one ordered stream, leaving only the band counter exclusive.
+count on one ordered stream, leaving a separate band counter exclusive.
+With --carry the seed decision reads the previous reached count directly.
+Recompute it last, after the optional band scan on the same scalar. Split
+uses a second counter. Pair shares the state across two graph entries.
+Add --stream to omit the terminal audit log too, for fixed-size storage.
 """
 import argparse
 import json
@@ -23,7 +27,8 @@ from taichi_forge.graph import _graph
 
 @ti.kernel
 def seed_or_resume(schedule: V, generation: S, distance: V, queue: V, counts: V, depth: S,
-                   active: S, limit: S, status: S, cursor: S, retry: V, side: ti.template()):
+                   active: S, limit: S, status: S, cursor: S, retry: ti.types.ndarray(ti.i32),
+                   side: ti.template(), carry: ti.template()):
     # Resumption preserves both halves of the queue and the depth parity.
     # The display may be absent or arbitrarily far behind.
     size = ti.static(side * side)
@@ -31,7 +36,10 @@ def seed_or_resume(schedule: V, generation: S, distance: V, queue: V, counts: V,
     if generation[None] == 0:
         cursor[None] = 0
     else:
-        restart = retry[generation[None] - 1] < 0
+        if ti.static(carry):
+            restart = not qualifies(active, status, retry, (size + 7) // 8)
+        else:
+            restart = retry[generation[None] - 1] < 0
         if restart:
             cursor[None] += 1
     kind = schedule[cursor[None] % schedule.shape[0]]
@@ -90,10 +98,14 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 
     def start(b, port, *inputs):
         nonlocal log
-        log = port("retry", steps)
         # A manual pair must share its cursor across both entry points.
         cursor = port("cursor") if paired else b.private_ndarray("cursor", ti.i32, (), exclusive_submission=not ordered)
-        b.dispatch(seed_or_resume, *inputs, cursor, log, template_args=dict(side=a.side))
+        if a.carry:
+            log = port("total") if paired else b.private_ndarray("total", ti.i32, (), exclusive_submission=not ordered)
+        else:
+            log = port("retry", steps)
+        b.dispatch(seed_or_resume, *inputs, cursor, log, template_args=dict(side=a.side, carry=a.carry))
+        return log if a.carry else None
 
     def plan(b, port, generation, distance, depth, total):
         active, status = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0) for k in ("active", "status")]
@@ -106,8 +118,12 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
             cond.dispatch(decide, active, status, total, flag, template_args=dict(minimum=minimum))
             yes.dispatch(record, generation, total, retry)
             b.if_then_else(cond, yes, predicate=flag, control_inputs=(active, status, total))
+        display(b, port, generation, distance, total)
+
+    def display(b, port, generation, distance, total):
         if sampled or a.history:
-            band = b.private_ndarray("band", ti.i32, ()) if mode == "split" or ordered else total
+            separate = mode == "split" or (ordered and not a.carry)
+            band = b.private_ndarray("band", ti.i32, ()) if separate else total
             b.dispatch(near, distance, band)
             if sampled:
                 b.observe(generation, band, name="near")
@@ -115,11 +131,15 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
                 b.dispatch(record, generation, band, port("bands", steps))
 
     route = "unrolled" if mode == "unrolled" else "public" if mode in ("pair", "guarded_pair") else "probe"
+    if mode == "block":
+        route = "hand_block"
     g, bound, data = build(route, ops, a.side, a.budget, schedule, steps, early_history=True,
-                           entry=sampled, sample_frontier=sampled, after_reached=plan, storage=storage,
-                           start=start if a.resume else None, ordered_total=ordered)
+                           entry=sampled, sample_frontier=sampled, storage=storage,
+                           start=start if a.resume else None, ordered_total=ordered, terminal_history=not a.stream,
+                           before_reached=display if a.carry else None, after_reached=None if a.carry else plan)
     if sampled:
-        data["retry"].fill(-1)
+        if not a.carry:
+            data["retry"].fill(-1)
         if a.history:
             data["bands"].fill(-1)
     return g, bound, data
@@ -169,7 +189,8 @@ class Case:
                 assert values["entry"]["active"] == incoming
             assert values["display"]["generation"] == step
             assert tuple(values["display"][k] for k in ("depth", "active", "status", "total")) == refs[j][0]
-            key = "band" if self.mode in ("split", "ordered", "guarded_ordered") else "total"
+            separate = self.mode == "split" or (not a.carry and self.mode in ("ordered", "guarded_ordered"))
+            key = "band" if separate else "total"
             assert values["near"] == {"generation": step, key: bands[j]}
 
     def verify(self, a, timed, refs, bands):
@@ -180,6 +201,7 @@ class Case:
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == stats["delivered"] * 32 == (0 if a.off else a.samples + 1) * 32
         counters = []
+        state = self.data if self.idle else self.g._instance._fixed_runtime_args
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, timed + len(refs)):
                 before = ti.runtime.stats()
@@ -188,7 +210,11 @@ class Case:
                 after = ti.runtime.stats()
                 r = _graph._queue_submission_snapshot()
                 ticket.wait()
-                np.testing.assert_array_equal(self.data["distance"].to_numpy(), refs[i % len(refs)][1])
+                terminal, field = refs[i % len(refs)]
+                np.testing.assert_array_equal(self.data["distance"].to_numpy(), field)
+                if a.carry:
+                    actual = tuple(self.data[k][None] for k in ("depth", "active", "status"))
+                    assert (*actual, state["total"][None]) == terminal
                 counters.append((after.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
                                  after.synchronization.backend_waits - before.synchronization.backend_waits,
                                  None if not q else r["queue_submit_calls"] - q["queue_submit_calls"],
@@ -197,13 +223,15 @@ class Case:
         steps = timed + len(refs)
         assert self.data["generation"][None] == steps
         history = [refs[i % len(refs)][0] for i in range(steps)]
-        np.testing.assert_array_equal(self.data["history"].to_numpy().reshape(-1, 4),
-                                      [(d, n, err, -1) for d, n, err, _ in history])
+        if not a.stream:
+            np.testing.assert_array_equal(self.data["history"].to_numpy().reshape(-1, 4),
+                                          [(d, n, err, -1) for d, n, err, _ in history])
         retry = [t if n and not err and 8 * t >= a.side**2 else -1 for _, n, err, t in history]
-        np.testing.assert_array_equal(self.data["retry"].to_numpy(), retry)
+        if not a.carry:
+            np.testing.assert_array_equal(self.data["retry"].to_numpy(), retry)
         if a.resume:
-            cursor = self.data["cursor"] if self.idle else self.g._instance._fixed_runtime_args["cursor"]
-            assert cursor[None] == retry[:-1].count(-1)
+            assert state["cursor"][None] == retry[:-1].count(-1)
+        app_bytes = sum(4 * int(np.prod(value.shape)) for value in self.data.values())
         if a.history:
             np.testing.assert_array_equal(self.data["bands"].to_numpy(), [bands[i % len(refs)] for i in range(steps)])
         skips = sum(s.get("snapshot_producer_skips", 0) for s in graphs[-1]._graph_stats if isinstance(s, dict))
@@ -216,7 +244,7 @@ class Case:
                               inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / timed,
                               storage_waits=sum(m.internal_storage_waits for m in memory),
                               acquisitions=sum(m.workspace_lane_acquisitions for m in memory),
-                              known=sum(m.persistent_bytes for m in memory), omitted=skips,
+                              known=sum(m.persistent_bytes for m in memory), app_bytes=app_bytes, omitted=skips,
                               retry=retry[:len(refs)], terminal=history[:len(refs)], bands=bands)))
         for g in graphs:
             g.close()
@@ -243,15 +271,24 @@ def main():
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
-                            "guarded_pair", "unrolled"))
+                            "guarded_pair", "unrolled", "block"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--off", action="store_true")
     p.add_argument("--resume", action="store_true", help="Continue eligible queues before advancing the seed")
+    p.add_argument("--carry", action="store_true", help="Resume from one count instead of a per-step retry log")
+    p.add_argument("--stream", action="store_true", help="Omit the per-step terminal log with --carry")
     p.add_argument("--history", action="store_true", help="Also consume the near count on every step")
     a = p.parse_args()
+    if a.stream and (not a.carry or a.history):
+        p.error("--stream requires --carry without --history")
+    if a.carry and any(mode.startswith("guarded") for mode in a.modes):
+        p.error("guarded log writes are inapplicable with --carry")
+    if "block" in a.modes and not (a.carry and a.arch == "cuda" and 256 < a.side**2 <= 16384):
+        p.error("block requires --carry, CUDA and 257 to 16384 cells")
+    a.resume = a.resume or a.carry
     if a.side < 4 or min(a.budget, a.rounds, a.samples) < 1:
         p.error("expected side >= 4 and positive counts")
     ti.init(arch=getattr(ti, a.arch), offline_cache=False, enable_fallback=False)
