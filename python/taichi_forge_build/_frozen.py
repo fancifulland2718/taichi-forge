@@ -349,6 +349,7 @@ class FrozenBuildCache:
 
         self._helper_interface_edits = []
         self._method_family_edits = []
+        self._literal_calls = []
         self._helper_source_edit = None
         self._added_kernels = []
         try:
@@ -411,7 +412,15 @@ class FrozenBuildCache:
                 # distinguish it from an ordinary implementation change.
                 prior_scope = self.last.get("helper_scopes", {}).get(name, [])
                 isolated_helpers = scope and len(prior_scope) >= 2 and scope[0] == prior_scope[0]
-                if before[0] != after[0] and not isolated_helpers:
+                if before[0] != after[0] and not isolated_helpers and syntax and len(changed) == 1:
+                    left, prior = prior_scope[3] if len(prior_scope) > 3 else (before[0], {})
+                    right, current = scope[3] if len(scope) > 3 else (after[0], {})
+                    modified = [k for k, body in after[1].items() if before[1][k] != body]
+                    if left == right and len(modified) == 1:
+                        key, = modified
+                        if after[1][key][0] == "kernel" and before[1][key][2:] == after[1][key][2:]:
+                            self._literal_calls = sorted(set(prior.get(key, ())) | set(current.get(key, ())))
+                if before[0] != after[0] and not isolated_helpers and not self._literal_calls:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
@@ -595,6 +604,7 @@ class FrozenBuildCache:
                                          for _, _, proof, _ in host.values()),
                            helper_changes=changes, interface_edits=getattr(self, "_helper_interface_edits", []),
                            method_family_edits=getattr(self, "_method_family_edits", []),
+                           literal_calls=getattr(self, "_literal_calls", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
                            added_kernels=getattr(self, "_added_kernels", []),

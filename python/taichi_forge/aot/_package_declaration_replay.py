@@ -26,7 +26,8 @@ def _decode(value):
     return value
 
 
-def _bindings(node, stable):
+def _bindings(node, stable, formulas=None):
+    from taichi_forge_build._kernel_edits import literal_calls
     from taichi_forge_build._scalar_ops import bound_literals
 
     decorator = node.decorator_list[0] if len(node.decorator_list) == 1 else None
@@ -35,8 +36,11 @@ def _bindings(node, stable):
     # Local arithmetic may change. Keep the resource reads, writes, callees,
     # static tests and type annotations visible to declaration resolution.
     args = ast.dump(node.args)
+    local = literal_calls(node, formulas) if module else {}
 
     def reads(n):
+        if n in local:
+            return
         if isinstance(n, (ast.Attribute, ast.Call, ast.Import, ast.ImportFrom)):
             # Keep opaque calls whole. Only direct binary bounds can vary,
             # and their literal kinds and exact resource operands must match.
@@ -123,7 +127,7 @@ def _peer_methods(module, schemas, definitions, function_inputs):
 
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
-    from taichi_forge_build._kernel_edits import dsl_modules
+    from taichi_forge_build._kernel_edits import dsl_modules, local_formulas
 
     records = {}
     origins = {id(d["node"]): (name, d["name"]) for name, *_, definitions in sources
@@ -133,7 +137,7 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
             continue
         dependencies = set()
         inherited = []
-        stable = None
+        stable = candidates = None
         bindings = {}
         formulas = {}
         for d in definitions:
@@ -146,7 +150,8 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
             elif d["kind"] == "kernel" and not d.get("free_template") and not d.get("closure_definition"):
                 if d.get("owner") and stable is None:
                     _, stable = dsl_modules(tree.body)
-                bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else ())
+                    candidates = local_formulas(tree.body, stable)
+                bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else (), candidates)
             elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
                   and not d.get("closure_definition") and not d.get("error_interface")):
                 namespace = vars(imported[name])
@@ -200,7 +205,7 @@ def owner_sources(records, modules):
 
 def select(records, modules, kernels, source_root, manifest, *, helper=None):
     """Follow only the owners needed to build the selected implementations."""
-    from taichi_forge_build._kernel_edits import _definitions, dsl_modules
+    from taichi_forge_build._kernel_edits import _definitions, dsl_modules, local_formulas
     from taichi_forge_build._unified_relink import source_module
 
     if not records or any("host" not in records.get(m, {}) for m in modules):
@@ -233,10 +238,10 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None):
         if name not in parsed:
             tree = ast.parse((source_root / record["path"]).read_bytes())
             _, stable = dsl_modules(tree.body)
-            parsed[name] = dict(_definitions(tree.body)), stable
-        definitions, stable = parsed[name]
+            parsed[name] = dict(_definitions(tree.body)), stable, local_formulas(tree.body, stable)
+        definitions, stable, candidates = parsed[name]
         node = definitions.get(key)
-        if node is None or _bindings(node, stable if "." in key else ()) != record["bindings"].get(key):
+        if node is None or _bindings(node, stable if "." in key else (), candidates) != record["bindings"].get(key):
             return None
     missing = manifest["dependencies"]["missing_modules"]
     replay = dict(sources=selected, missing={k: missing[k] for k in modules if k in missing})
@@ -290,12 +295,24 @@ def declarations(inputs, cache, replay):
             tree._package_owner_contexts = record["contexts"]
         schemas = json.loads(zlib.decompress(base64.b64decode(record["schemas"])), object_hook=_decode)
         sources.append((name, path, relative, text, tree, kind, schemas, definitions))
+    checks = list(replay.get("literal_calls", ()))
     if "formula" in replay:
-        name, key = replay["formula"]
+        checks.append(replay["formula"])
+    for name, key in checks:
         current = local[name].get(key)
         expected = replay["sources"][name]["formulas"][key]
-        if not current or _formula_binding(current["node"], vars(imported[name])) != expected:
+        namespace = vars(imported[name])
+        if not current or _formula_binding(current["node"], namespace) != expected:
             raise SliceUnavailable(f"Changed numerical expression in {name}.{key}")
+        if replay.get("literal_calls"):
+            from taichi_forge.lang.kernel_impl import Func
+
+            wrapper = namespace.get(key)
+            function = getattr(wrapper, "func", None)
+            if (type(function) is not Func or function.func.__globals__ is not namespace
+                    or function.func.__qualname__ != key or function.func.__closure__
+                    or function.func.__code__.co_firstlineno != current["node"].decorator_list[0].lineno):
+                raise SliceUnavailable(f"Changed device call target in {name}.{key}")
     for name, *_, definitions in sources:
         for owner, module, original in replay["sources"][name]["inherited"]:
             base = local[module][original]

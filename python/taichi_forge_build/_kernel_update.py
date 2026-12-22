@@ -419,6 +419,14 @@ def rebuild(work, request, recovery, *, isolated=False):
             replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest, helper=formula)
             if replay:
                 selection["replay"] = replay
+        if not structural and request.get("literal_calls"):
+            # A matching numerical implementation cannot certify Host discovery.
+            # Require both the old inventory exclusion and a new live binding.
+            replay = selection.get("replay")
+            module = source_module(old.manifest, kernels[0])
+            if not replay or not set(request["literal_calls"]) <= replay["sources"][module].get("formulas", {}).keys():
+                raise SliceUnavailable("Missing declaration evidence for changed calls")
+            replay["literal_calls"] = [(module, key) for key in request["literal_calls"]]
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
             # caller outside the slice. Keep its known declaration; only the
@@ -475,6 +483,8 @@ def rebuild(work, request, recovery, *, isolated=False):
         try:
             build_selected(fresh=isolated)
         except SliceUnavailable as error:
+            if not structural and request.get("literal_calls"):
+                raise
             if selection.pop("replay", None):
                 # A Host slot may have moved since the original receipt.
                 # Rediscover this same selection, without widening the build.

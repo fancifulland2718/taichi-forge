@@ -412,7 +412,43 @@ def test_active_route_proof_requires_the_same_caller_abi_and_unit():
         assert not _applied_calls(original, view({}, fresh), mapping)
 
 
-def test_caller_edit_uses_the_active_bound_implementation(tmp_path, monkeypatch, capfd):
+def test_local_literal_calls_keep_an_exact_device_witness():
+    import ast
+    from taichi_forge.aot._package_declaration_replay import _bindings
+    from taichi_forge_build._kernel_edits import dsl_modules, local_formulas, source_bodies
+
+    def summary(value, *, arg="x", extra="", signature="x"):
+        text = f"""import taichi_forge as ti
+@ti.func
+def cap({signature}):
+    return ti.min(x, 1.0)
+{extra}
+class Model:
+    @ti.kernel
+    def update(self, x: ti.f32):
+        y = cap({arg})
+        return y + {value}
+"""
+        scope = []
+        strict, bodies = source_bodies(text.encode(), syntax=[], helper_scope=scope)
+        tree = ast.parse(text)
+        _, stable = dsl_modules(tree.body)
+        binding = _bindings(tree.body[-1].body[0], stable, local_formulas(tree.body, stable))
+        return (scope[3][0] if len(scope) > 3 else strict, binding), strict, bodies["Model.update"]
+
+    before, strict, body = summary("0.5")
+    after, exact, edited = summary("cap(0.5)")
+    assert before == after and strict != exact and body[1] != edited[1]
+    for expr in ("cap(self.a[None])", "cap(x)", "cap(True)", "cap(x=0.5)", "cap(0.5, 1.0)",
+                 "ti.static(cap(0.5))", "asset(cap(0.5))", "self.a[cap(0.5)]", "cap(cap(0.5))"):
+        assert all(a != b for a, b in zip(before, summary(expr)[0]))
+    for options in (dict(arg="1.0"), dict(signature="x: ti.template()"), dict(extra="cap = other"),
+                    dict(extra="from mod import *"), dict(extra="def f(cap): pass")):
+        assert summary("cap(0.5)", **options)[0] != summary("0.5", **options)[0]
+
+
+@pytest.mark.parametrize("literal", [False, True])
+def test_caller_edit_uses_the_active_bound_implementation(tmp_path, monkeypatch, capfd, literal):
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
@@ -443,7 +479,8 @@ class Model:
     cache = tmp_path / "cache"
     for label, limit, offset in (("seed", 1.0, 0.0), ("edit", 0.25, 0.0), ("caller", 0.25, 1.0),
                                  ("next", 0.75, 1.0), ("back", 0.75, 0.0), ("restore", 1.0, 0.0)):
-        path.write_text(source.replace("LIMIT", str(limit)).replace("OFFSET", str(offset)))
+        expression = "cap(0.5)" if literal and offset else str(offset)
+        path.write_text(source.replace("LIMIT", str(limit)).replace("OFFSET", expression))
         dest = tmp_path / label
         try:
             ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
@@ -454,12 +491,13 @@ class Model:
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             model = package.host.Model()
             model.x[None] = 2.0
-            assert model.changed() == limit + offset
+            assert model.changed() == limit + (min(0.5, limit) if literal and offset else offset)
             assert model.retained() == limit + min(limit, 0.5)
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
         if label in ("caller", "back"):
             assert "rebuilding public root" not in log
             assert stats["rebuilt_kernel"] == "active_bound.Model.changed"
+            assert stats["reused_declaration_modules"] == ["active_bound"]
             assert stats["unified_root_emissions"] == 1
         elif label != "seed":
             assert stats["value_function_emissions"] == 1

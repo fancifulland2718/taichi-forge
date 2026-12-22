@@ -189,7 +189,7 @@ def dsl_modules(functions):
     return dsl_names, stable
 
 
-def _stable_modules(statements, imports):
+def _stable_modules(statements, imports, definitions=()):
     """Decline the literal projection on ambiguous DSL module names."""
     stable = set(imports)
     if not stable:
@@ -202,7 +202,10 @@ def _stable_modules(statements, imports):
         elif isinstance(node, ast.arg):
             stable.discard(node.arg)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler)):
-            stable.discard(node.name)
+            if node not in definitions:
+                stable.discard(node.name)
+        elif definitions and type(node).__name__ == "Match":
+            return set()
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 if alias.name == "*":
@@ -210,6 +213,48 @@ def _stable_modules(statements, imports):
                 if isinstance(node, ast.ImportFrom) or alias.name not in ("taichi", "taichi_forge"):
                     stable.discard(alias.asname or alias.name.split(".")[0])
     return stable
+
+
+def local_formulas(functions, stable):
+    """Candidate direct calls only. Declaration replay verifies the live formula."""
+    definitions = {}
+    for fn in functions:
+        if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1:
+            continue
+        decorator, = fn.decorator_list
+        args = fn.args
+        if (isinstance(decorator, ast.Attribute) and decorator.attr == "func"
+                and isinstance(decorator.value, ast.Name) and decorator.value.id in stable
+                and not fn.name.startswith("__") and not fn.returns and args.args
+                and not (args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg)
+                and all(a.annotation is None for a in args.args)):
+            definitions[fn.name] = fn
+    names = _stable_modules(functions, definitions, set(definitions.values()))
+    return {key: len(definitions[key].args.args) for key in names}
+
+
+def literal_calls(fn, formulas):
+    """Keep a nonliteral use of the same function in this kernel's exact contract."""
+    if not formulas:
+        return {}
+    calls = {}
+    retained = set()
+    for stmt in ast.walk(fn):
+        if not isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) or stmt.value is None:
+            continue
+        try:
+            operands = list(_value_operands(stmt.value))
+        except RecursionError:
+            return {}
+        for expr in operands:
+            if (not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name)
+                    or expr.keywords or formulas.get(expr.func.id) != len(expr.args)):
+                continue
+            if all(isinstance(arg, ast.Constant) and type(arg.value) in (float, int) for arg in expr.args):
+                calls[expr] = expr.func.id
+            elif all(isinstance(arg, (ast.Name, ast.Subscript)) for arg in expr.args):
+                retained.add(expr.func.id)
+    return {expr: name for expr, name in calls.items() if name in retained}
 
 
 def _kernel_source_inputs(node, static_owner, guards, bound_module):
@@ -228,7 +273,7 @@ def _kernel_source_inputs(node, static_owner, guards, bound_module):
             # trying one-to-one replacement. Arithmetic and indices stay local.
             guards.append([ast.unparse(test.args[0]), _field_accesses(node.body, owner),
                            _field_accesses(node.orelse, owner)])
-            yield ast.dump(test.func).encode()
+            yield test.func
             for stmt in (*node.body, *node.orelse):
                 yield from _kernel_source_inputs(stmt, static_owner, guards, bound_module)
             return
@@ -239,7 +284,7 @@ def _kernel_source_inputs(node, static_owner, guards, bound_module):
         if bound_module and isinstance(node, ast.Call):
             for literal in bound_literals(node, bound_module):
                 literal.value = type(literal.value)(0)
-        yield ast.dump(node).encode()
+        yield node
     else:
         for child in ast.iter_child_nodes(node):
             yield from _kernel_source_inputs(child, static_owner, guards, bound_module)
@@ -425,6 +470,9 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     # unambiguous neighbours can still be updated independently.
     counts = Counter(name for name, _ in _definitions(functions))
     dsl_names, stable = dsl_modules(functions)
+    formulas = local_formulas(functions, stable) if helper_scope is not None and projected_utf8 else {}
+    projected_calls = {}
+    reduced = {}
     for name, fn in _definitions(functions):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
@@ -471,6 +519,8 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
+        candidates = literal_calls(fn, formulas) if bound_module and kind == "kernel" else {}
+        omitted = set()
         for stmt in fn.body:
             for node in ast.walk(stmt):
                 if (kind == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
@@ -482,17 +532,26 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                     node.value = type(node.value)(0)
             if decorator.attr == "kernel":
                 for item in _kernel_source_inputs(stmt, static_owner, guards, bound_module):
-                    contract.append(ast.Constant(value=item))
+                    if item in candidates:
+                        omitted.add(len(contract))
+                        projected_calls.setdefault(name, []).append(candidates[item])
+                    contract.append(ast.Constant(value=ast.dump(item).encode()))
             else:
                 contract.append(stmt)
         if guards or scalar_types:
             bodies[name].append(guards)
         if scalar_types:
             bodies[name].append(scalar_types)
+        if omitted:
+            reduced[fn] = copy.copy(header)
+            reduced[fn].body = [item for i, item in enumerate(contract) if i not in omitted]
         header.body = contract
         outside[fn] = header
     if helper_outline:
         projection = {**outside, **helper_outline}
         helper_scope.extend((_scope_digest(functions, projection), headers,
                              _helper_declarations(functions, projection, eligible)))
+        if reduced:
+            # Keep the strict outline for all other edits, including helper extraction.
+            helper_scope.append([_scope_digest(functions, {**outside, **reduced}), projected_calls])
     return [_scope_digest(functions, outside), bodies] if bodies else None
