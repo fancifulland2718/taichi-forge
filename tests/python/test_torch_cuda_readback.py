@@ -203,3 +203,67 @@ def test_readback_failed_native_return_drains_only_reader_before_releasing(monke
     assert read.closed and drained == [side]
     view.fill_(9)
     assert ti.interop.torch_cuda_readback([slot]).wait()[0].eq(9).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_value_tickets_release_pinned_buffers_and_survive_reverse_consumption(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["readback_values"]
+    empty = torch.empty
+    hosts = []
+
+    def track(*args, **kwargs):
+        dst = empty(*args, **kwargs)
+        if kwargs.get("pin_memory"):
+            hosts.append(weakref.ref(dst))
+        return dst
+
+    with torch.cuda.stream(torch.cuda.Stream()), monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", track)
+        counts = torch.zeros(4, device="cuda", dtype=torch.int64)
+        tickets = []
+        for i in range(16):
+            counts.fill_(2**58 + i)
+            tickets.append(ti.interop.torch_cuda_readback((counts[:1], counts[2:]), pack=bool(i % 2), as_values=True))
+        counts.zero_()
+        assert len(hosts) == 16 and all(h() is not None for h in hosts)
+        for i in reversed(range(16)):
+            ticket = tickets[i]
+            values = ticket.wait()
+            assert values == (2**58 + i,) * 3
+            assert values is ticket.wait() and ticket.done()
+            assert ticket.host_bytes == 24 and ticket.packed_bytes == (24 if i % 2 else 0)
+            assert ticket.copy_count == (1 if i % 2 else 2)
+        assert not any(h() is not None for h in hosts)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_value_ticket_can_retry_and_does_not_reuse_the_last_read_event(monkeypatch):
+    torch = _torch()
+    src = torch.arange(4, device="cuda", dtype=torch.float64)
+    pending = ti.interop.defer_torch_cuda_read(src)
+    reader = torch.cuda.Stream()
+
+    def fail(*args):
+        raise LookupError("host materialization")
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(TypeError, match="as_values"):
+            pipe.readback([pending], as_values=1)
+        assert not pending.closed
+        with torch.cuda.stream(reader):
+            first = pipe.readback([pending, src[0]], pack=False, as_values=True)
+        assert pending.closed
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "tolist", fail)
+            with pytest.raises(LookupError, match="host materialization"):
+                first.wait()
+        assert first.done() and first.wait() == (0.0, 1.0, 2.0, 3.0, 0.0)
+        with pipe.access(writes=(src,)):
+            src.fill_(8.5)
+        with torch.cuda.stream(reader):
+            second = pipe.readback([src.view(2, 2)], as_values=True)
+        with pipe.access(writes=(src,)):
+            src.zero_()
+    assert second.wait() == (8.5,) * 4
+    assert first.wait() == (0.0, 1.0, 2.0, 3.0, 0.0)

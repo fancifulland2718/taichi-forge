@@ -65,6 +65,7 @@ def capabilities():
         "readback": True,
         "pipeline_readback": True,
         "direct_readback": True,
+        "readback_values": True,
         "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
         "submission": True,
@@ -911,11 +912,13 @@ def _check_dense(array):
 class _CudaReadback:
     """One independent pinned host allocation and its completion event."""
 
-    def __init__(self, event, host, shapes, sizes, packed, copies):
+    def __init__(self, event, host, shapes, sizes, packed, copies, as_values):
         self._event = event
         self._host = host
         self._shapes = shapes
         self._sizes = sizes
+        self._host_bytes = host.nbytes
+        self._as_values = as_values
         self._packed_bytes = host.nbytes if packed else 0
         self._copies = copies
         self._result = None
@@ -923,7 +926,7 @@ class _CudaReadback:
     @property
     def host_bytes(self):
         """Bytes copied from CUDA to pinned host storage."""
-        return self._host.nbytes
+        return self._host_bytes
 
     @property
     def packed_bytes(self):
@@ -937,18 +940,26 @@ class _CudaReadback:
 
     def done(self):
         """Query the copy without waiting for later work on the stream."""
-        return self._result is not None or self._event.query()
+        event = self._event
+        return self._result is not None or event.query()
 
     def wait(self):
-        """Wait for the copy and return CPU tensors in source order."""
+        """Return CPU tensors or, with as_values=True, flat Python numbers."""
+        host, event = self._host, self._event
         if self._result is None:
-            self._event.synchronize()
-            chunks = self._host.split(self._sizes)
-            self._result = tuple(chunk.view(shape) for chunk, shape in zip(chunks, self._shapes))
+            event.synchronize()
+            if self._as_values:
+                # No pinned view escapes. Keep the slot for a retry if
+                # waiting or materializing Python values raises.
+                self._result = tuple(host.tolist())
+                self._host = self._event = None
+            else:
+                chunks = host.split(self._sizes)
+                self._result = tuple(chunk.view(shape) for chunk, shape in zip(chunks, self._shapes))
         return self._result
 
 
-def torch_cuda_readback(sources, *, pack=True):
+def torch_cuda_readback(sources, *, pack=True, as_values=False):
     """Explicitly snapshot compact CUDA values for a later host decision.
 
     Pass a nonempty tuple or list of detached Torch-owned tensors, dense
@@ -962,9 +973,12 @@ def torch_cuda_readback(sources, *, pack=True):
     copy. Check copy_count, packed_bytes and host_bytes separately. Use
     done() to poll and wait() to obtain CPU tensors, even out of order.
     Neither submission nor polling requests a device synchronization.
+    For a small host decision, as_values=True makes wait() return a flat
+    tuple of Python numbers in source order and release the ticket's
+    pinned buffer. Otherwise wait() preserves tensor shapes and storage.
     For values shared inside a CUDA pipeline, use pipeline.readback().
     """
-    return _readback(sources, None, pack)
+    return _readback(sources, None, pack, as_values)
 
 
 def _direct_copies(host, values, sizes):
@@ -991,11 +1005,13 @@ def _direct_copies(host, values, sizes):
     return copies
 
 
-def _readback(sources, pipeline, pack):
+def _readback(sources, pipeline, pack, as_values):
     import torch
 
     if type(pack) is not bool:
         raise TypeError("pack must be a bool")
+    if type(as_values) is not bool:
+        raise TypeError("as_values must be a bool")
     if not isinstance(sources, (tuple, list)) or not sources:
         raise TypeError("Expected a nonempty tuple or list of CUDA readback sources")
     prog, device, current, default = _streams()
@@ -1024,7 +1040,7 @@ def _readback(sources, pipeline, pack):
 
     packed = pack and len(values) > 1
     copies = 1
-    shapes = tuple(value.shape for value in values)
+    shapes = () if as_values else tuple(value.shape for value in values)
     sizes = tuple(value.numel() for value in values)
     with _torch_saved.external_access(values, ()) as bounds:
         host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
@@ -1055,7 +1071,7 @@ def _readback(sources, pipeline, pack):
             host.copy_(staging, non_blocking=True)
         if event is None:
             event = current.record_event()
-    return _CudaReadback(event, host, shapes, sizes, packed, copies)
+    return _CudaReadback(event, host, shapes, sizes, packed, copies, as_values)
 
 
 def torch_cuda_access(*tensors, reads=(), writes=()):
@@ -1734,7 +1750,7 @@ class _TorchCudaPipeline:
                 return "pending"
         return "ordered"
 
-    def readback(self, sources, *, pack=True):
+    def readback(self, sources, *, pack=True, as_values=False):
         """Snapshot a read stage on the current stream, including peer writes.
 
         Accept the same compact sources and return the same host ticket as
@@ -1742,10 +1758,11 @@ class _TorchCudaPipeline:
         read, not for later host consumption. For a packed batch only the
         packing step uses the original sources. With pack=False writes
         wait through the final direct copy. Wait for the ticket even if
-        the pipeline has already returned.
+        the pipeline has already returned. Set as_values=True for a flat
+        tuple of Python numbers instead of shaped host tensors.
         """
         with self._submission():
-            return _readback(sources, self, pack)
+            return _readback(sources, self, pack, as_values)
 
     def launch_batch(self, commands, *, pack_inputs=False):
         """Order a batch by its original ranges, with no immediate return edge.
