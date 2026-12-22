@@ -29,7 +29,11 @@ def windows(cadence, count):
         phase = cadence
         if phase == "changes":
             phase = ("pulse", "cycle", "irregular", "pulse")[4 * n // count]
-        if phase == "irregular":
+        if phase == "burst":
+            # Keep a display and three exact records unread across twelve
+            # more traversals. The last wait covers a step with no sample.
+            yield phase, True, (True,) * 3 + (False,) * 12
+        elif phase == "irregular":
             yield phase, bool(rng.randrange(2)), tuple(bool(rng.randrange(2)) for _ in range(rng.randint(4, 12)))
         elif phase == "steady":
             yield phase, True, full
@@ -72,7 +76,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
     p.add_argument("--samples", type=int, default=144)
-    p.add_argument("--cadence", choices=("steady", "pulse", "cycle", "irregular", "changes"), default="cycle")
+    p.add_argument("--cadence", choices=("steady", "pulse", "cycle", "irregular", "changes", "burst"), default="cycle")
     p.add_argument("--device-range", action="store_true")
     p.add_argument("--late-history", action="store_true")
     p.add_argument("--residency", action="store_true")
@@ -159,12 +163,16 @@ def main():
         assert m.observation_materializations == records + displays
         assert m.observation_arena_slots <= m.observation_arena_capacity
         local = local_probe_count(graph)
+        slots = graph._instance._observation_arena._slots
+        scratch = sum(slot.get("probe_reuses", 0) for slot in slots)
         if mode in ("reader", "reader_ticket", "reader_shared"):
-            assert m.workspace_lane_acquisitions + local == steps
+            assert m.workspace_lane_acquisitions + local + scratch == steps
+            assert local <= records + displays and scratch <= steps - records - displays
         if mode in ("reader_public", "reader_unrolled", "reader_shared"):
             assert not local
         row = rows[mode]
-        row.update(local=local, leases=m.workspace_lane_acquisitions,
+        row.update(local=local, scratch=scratch, leases=m.workspace_lane_acquisitions,
+                   scratch_bytes=sum(slot.get("probe_bytes", 0) for slot in slots),
                    application_scalar_bytes=4 if "total" in args else 0)
         submit, tail, read, complete = np.asarray(times[mode]).T / 1000
         cold = row["build_ms"] * 1000 + row["first_us"]
