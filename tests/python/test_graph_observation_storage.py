@@ -347,3 +347,55 @@ def test_requested_snapshot_survives_saturation_and_failure_then_stops(monkeypat
     graph.close()
     with pytest.raises(RuntimeError, match="closed"):
         graph.request_observation()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_exact_overflow_detaches_only_bytes_and_survives_copy_failure(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+
+    @ti.kernel
+    def bump(x: ti.types.ndarray(ti.i32, ndim=0)):
+        x[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    dtypes = (ti.i32, ti.f32, ti.u32, ti.i32)
+    ports = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, f"x{i}", dt, ndim=0) for i, dt in enumerate(dtypes)]
+    args = {p.name: ti.ndarray(dt, shape=()) for p, dt in zip(ports, dtypes)}
+    for value, initial in zip(args.values(), (-3, -0.25, 0xE0000001, 97)):
+        value[None] = initial
+    builder.dispatch(bump, ports[0])
+    builder.observe(*ports, name="middle")
+    builder.dispatch(bump, ports[0])
+    builder.observe(ports[2], ports[0], name="end")
+    graph = builder.compile()
+    bound = graph.bind(args)
+    arena = graph._instance._observation_arena
+    first = graph.submit(bound)
+    first.wait()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected packet failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(arena, "_read_slot", fail)
+        with pytest.raises(RuntimeError, match="injected packet"):
+            graph.submit(bound)
+    assert arena.stats["materializations"] == 0 and not first._observation._released
+    assert args["x0"][None] == -1
+    with monkeypatch.context() as m:
+        m.setattr(arena, "_decode", fail)
+        second = graph.submit(bound)
+        second.wait()
+    assert isinstance(first._observation._result, bytes)
+    assert len(first._observation._result) == 24
+    assert arena.stats["materializations"] == 1
+    graph.close()
+    assert second.observations()["end"] == {"x2": 0xE0000001, "x0": 1}
+    changed = first.observations()
+    changed["middle"]["x0"] = 88
+    changed.clear()
+    assert first.observations() == {
+        "middle": {"x0": -2, "x1": -0.25, "x2": 0xE0000001, "x3": 97},
+        "end": {"x2": 0xE0000001, "x0": -1},
+    }
+    assert arena.stats["host_readback_bytes"] == 48

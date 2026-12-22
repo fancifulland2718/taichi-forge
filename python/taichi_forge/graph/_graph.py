@@ -1,6 +1,7 @@
 import itertools
 import math
 import os
+import struct
 import threading
 import time
 import warnings
@@ -790,7 +791,7 @@ class _GraphObservationState:
         release = False
         with self._lock:
             if self._result is not None:
-                return _copy_observation_result(self._result)
+                return self._arena._decode(self._result)
             if self._released:
                 raise TaichiRuntimeError("Graph observation snapshot was discarded")
             self._wait_locked()
@@ -803,7 +804,7 @@ class _GraphObservationState:
             release = True
         if release:
             self._arena._release(self._slot, self)
-        return _copy_observation_result(result)
+        return self._arena._decode(result)
 
     def discard(self):
         release = False
@@ -937,6 +938,32 @@ class _GraphObservationArena:
             else os.environ.get("TI_GRAPH_OBSERVATION_SLOTS", "4")
         )
         self.capacity = _graph_slot_capacity(configured, "TI_GRAPH_OBSERVATION_SLOTS")
+        # The pinned CUDA tail is already one contiguous packet. Keep the
+        # same byte order on host-visible and diagnostic copy paths. Native
+        # endianness without alignment matches the concatenated device arrays.
+        self._decoders = []
+        self._spans = []
+        offset = 0
+        for node in self.nodes:
+            start = offset
+            fields = []
+            names = []
+            for _, dtype, group in node._groups:
+                scalar = np.dtype(to_numpy_type(dtype))
+                # NumPy may use native long for 64-bit integers on LP64.
+                code = scalar.char
+                if code in "lL" and scalar.itemsize == 8:
+                    code = "q" if code == "l" else "Q"
+                fields.append(f"{len(group)}{code}")
+                names.extend(group)
+                size = len(group) * scalar.itemsize
+                self._spans.append(slice(offset, offset + size))
+                offset += size
+            decoder = struct.Struct("=" + "".join(fields))
+            if decoder.size != offset - start:
+                raise TaichiRuntimeError("Inconsistent Graph observation scalar layout")
+            self._decoders.append((node.name, tuple(names), decoder, start))
+        self._packet_bytes = offset
         self._slots = []
         self._next_sequence = 1
         self._allocations = 0
@@ -957,9 +984,12 @@ class _GraphObservationArena:
             )
             bindings[node.name] = node_bindings
             payload_bytes += node_bytes
+        if payload_bytes != self._packet_bytes:
+            raise TaichiRuntimeError("Inconsistent Graph observation packet size")
         slot = {
             "index": len(self._slots),
             "bindings": bindings,
+            "sources": tuple(storage.arr for buffers in bindings.values() for storage in buffers.values()),
             "payload_bytes": payload_bytes,
             "state": None,
             "cuda_readback": (
@@ -1025,58 +1055,37 @@ class _GraphObservationArena:
                 for state in states:
                     state.make_reusable()
 
-    def _slot_sources(self, slot):
-        return [
-            storage.arr
-            for node in self.nodes
-            for storage in slot["bindings"][node.name].values()
-        ]
-
-    def _slot_hosts(self, slot):
-        sources = []
-        hosts = []
-        host_groups = {}
-        for node in self.nodes:
-            node_hosts = {}
-            for key, storage in slot["bindings"][node.name].items():
-                host = np.empty(
-                    shape=storage.arr.total_shape(),
-                    dtype=to_numpy_type(storage.dtype),
-                )
-                sources.append(storage.arr)
-                hosts.append(host)
-                node_hosts[key] = host
-            host_groups[node.name] = node_hosts
-        return sources, hosts, host_groups
-
     def _enqueue_slot(self, slot):
         impl.get_runtime().prog._enqueue_cuda_graph_observation_readback(
-            slot["cuda_readback"], self._slot_sources(slot)
+            slot["cuda_readback"], slot["sources"]
         )
 
     def _read_slot(self, slot, *, tail_readback_attached=False):
-        sources, hosts, host_groups = self._slot_hosts(slot)
+        # Spill only completed bytes on saturation. The ticket owns its
+        # packet independently of the slot, even after Graph.close().
+        packet = bytearray(self._packet_bytes)
         program = impl.get_runtime().prog
-        if self.readback_mode == "completion_attached_host_visible":
-            program._copy_host_readable_graph_observations_to_host(sources, hosts)
-        elif (
-            self.readback_mode == "completion_attached_pinned_copy"
-            and tail_readback_attached
-        ):
-            program._copy_cuda_graph_observation_readback_to_host(
-                slot["cuda_readback"], hosts
-            )
+        if self.readback_mode == "completion_attached_pinned_copy" and tail_readback_attached:
+            program._copy_cuda_graph_observation_readback_to_host(slot["cuda_readback"], (packet,))
         else:
-            program.copy_graph_observations_to_host(sources, hosts)
-        result = {
-            node.name: node.decode_snapshot(host_groups[node.name])
-            for node in self.nodes
-        }
-        byte_count = sum(host.nbytes for host in hosts)
+            view = memoryview(packet)
+            hosts = [view[span] for span in self._spans]
+            if self.readback_mode == "completion_attached_host_visible":
+                program._copy_host_readable_graph_observations_to_host(slot["sources"], hosts)
+            else:
+                program.copy_graph_observations_to_host(slot["sources"], hosts)
+        result = bytes(packet)
         with self._lock:
             self._materializations += 1
-            self._host_readback_bytes += byte_count
+            self._host_readback_bytes += len(result)
         return result
+
+    def _decode(self, packet):
+        # Return independent mappings even for repeated reads of one ticket.
+        return {
+            batch: dict(zip(names, decoder.unpack_from(packet, offset)))
+            for batch, names, decoder, offset in self._decoders
+        }
 
     def _record_wait(self):
         with self._lock:
@@ -6532,15 +6541,6 @@ class _CompiledObservationGraphNode:
             self._jit_cache.retire_snode_tree_runtime_state()
         else:
             self._jit_cache.clear_runtime_state()
-
-    def decode_snapshot(self, hosts):
-        result = {}
-        for key, _, names in self._groups:
-            values = hosts[key].reshape(-1)
-            result.update(
-                (name, values[index].item()) for index, name in enumerate(names)
-            )
-        return result
 
     @property
     def debug_info(self):
