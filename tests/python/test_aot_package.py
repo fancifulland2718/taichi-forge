@@ -12029,7 +12029,7 @@ class State:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-@pytest.mark.parametrize("escape", [False, True])
+@pytest.mark.parametrize("escape", ["none", "mapping", "other_read", "last", "parent"])
 def test_package_write_inventory_direct_sequence_preserves_children(tmp_path, monkeypatch, escape):
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
         """@ti.data_oriented
@@ -12039,6 +12039,7 @@ class Step:
     def __init__(self):
         scope = ti.experimental.ResourceScope(self)
         scope.state = scope.field(ti.i32, shape=())
+        scope.spare = scope.field(ti.f32, shape=())
     @ti.kernel
     def advance(self):
         self.state[None] += 2
@@ -12052,15 +12053,32 @@ class Model:
         scope.checkpoint = Checkpoint(self)""").replace("        append_step(self, builder)", """        append_step(self, builder)
         for step in self.steps:
             builder.dispatch(step.advance)""")
-    if escape:
+    if escape == "mapping":
+        source = source.replace(
+            "def append_step(solver, builder):",
+            "def forward(builder, kernel, inputs):\n    builder.dispatch(kernel, template_args=inputs)\n"
+            "def append_step(solver, builder):",
+        ).replace(
+            "    def record(self, builder):",
+            "    @ti.kernel\n    def advance_step(self, item: ti.template()):\n        item.state[None] += 2\n"
+            "    def direct(self):\n        for step in self.steps:\n            self.advance_step(step)\n"
+            "    def record(self, builder):",
+        ).replace("builder.dispatch(step.advance)", "forward(builder, self.advance_step, {'self': self, 'item': step})")
+    elif escape == "other_read":
+        source = source.replace("builder.dispatch(step.advance)", "builder.dispatch(step.advance)\n            id(step)")
+    elif escape == "last":
+        source = source.replace("builder.dispatch(step.advance)", "builder.dispatch(step.advance)\n        if self.n > 6:\n            id(step)")
+    elif escape == "parent":
         source = source.replace("        append_step(self, builder)", "        vars(self)\n        append_step(self, builder)")
     package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Step\n")
-    if escape:
+    if escape == "parent":
         with pytest.raises(ValueError, match="proven source"):
             ti.aot.check_package(package)
         return
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
     assert package.model.constructors == 0
+    expected = 3 if escape in ("other_read", "last") else 2
+    assert len(manifest["input_families"]["definition_fixture.model.Copy"]) == expected
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         for count in (0, 2):
             steps = [code.host.Step() for _ in range(count)]

@@ -512,6 +512,38 @@ class _FunctionSyntax:
             if isinstance(expression, (ast.Name, ast.Attribute))
         }
 
+    def iteration_reads(self, node):
+        """Only direct call arguments and receivers can prove element use."""
+        if not self.owner_iterations:
+            return {}
+        direct = set()
+        for call, _ in self.calls:
+            if isinstance(call.func, ast.Attribute):
+                direct.add(call.func.value)
+            for arg in (*call.args, *(k.value for k in call.keywords)):
+                direct.add(arg)
+                if isinstance(arg, ast.Dict):
+                    direct.update(arg.values)
+                elif isinstance(arg, ast.Attribute):
+                    direct.add(arg.value)
+
+        reads, escaped = {}, set()
+        # Include nested scopes and reads after the loop. A binding can
+        # outlive the body, even across another loop with zero iterations.
+        for part in ast.walk(node):
+            if not isinstance(part, ast.Name) or not isinstance(part.ctx, ast.Load):
+                continue
+            iterations = self.owner_iterations.get(part.id)
+            if not iterations:
+                continue
+            pos = (part.lineno, part.col_offset)
+            source = next((src for src, first, last in iterations if first <= pos < last), None)
+            if source is None or part not in direct:
+                escaped.update(src for src, _, _ in iterations)
+            else:
+                reads.setdefault(source, []).append(part)
+        return {src: uses for src, uses in reads.items() if src not in escaped}
+
     @staticmethod
     def names(expression):
         return frozenset(part.id for part in ast.walk(expression) if isinstance(part, ast.Name))
@@ -838,6 +870,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
     return_cache = {}
     binding_domains = {}
     guard_parents = {}
+    # Keep a strong reference per read until that exact element reaches
+    # a Kernel template. Equal owner types alone do not prove forwarding.
+    pending_elements = {}
     declaration_syntax = _declaration_syntax.get()
     syntax = declaration_syntax.functions if declaration_syntax is not None else {}
 
@@ -875,6 +910,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 failures.append(f"{module}:{call.lineno}: write inventory Kernel {callee.__qualname__} "
                                 f"has unproven template inputs: {missing}")
                 return
+            for name in kernels[callee][2]:
+                pending_elements.pop(id(inputs[name]), None)
             pending.append((callee, inputs, (*chain, callee), call_site))
             return
         origin, definition, parameters = kernels[callee]
@@ -1400,6 +1437,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 taint_set.add(dependency)
                                 pending_taints.append(dependency)
 
+                iteration_elements = {}
+
                 def value(expression, visiting=(), bindings=None):
                     if getattr(expression, '_package_unknown_iteration', False):
                         return None
@@ -1440,6 +1479,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                         if kinds and all(kind in owners for kind in kinds):
                                             origin = (function.__qualname__, source.lineno, name)
                                             alternatives = tuple(_Owner(kind) for kind in kinds)
+                                            if resource_inventory is not None:
+                                                alternatives = iteration_elements.setdefault(
+                                                    (expression, tuple(kinds)), alternatives)
                                             return alternatives[0] if len(kinds) == 1 else _Choice(origin, alternatives)
                         if name in arguments and name not in stores:
                             item = arguments[name]
@@ -2060,13 +2102,15 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 if resource_inventory is not None:
                     # This is a conservative source/type domain, not a second effects
                     # analysis. The existing compiler still selects actual writes.
-                    loops = syntax[functions[function][1]].owner_iterations
+                    node = functions[function][1]
+                    loops = syntax[node].owner_iterations
+                    reads = syntax[node].iteration_reads(node)
                     iteration_sources = {source for group in loops.values() for source, _, _ in group}
                     for part in nodes:
                         if part in iteration_sources:
                             # A direct iteration reads the sequence, not every
-                            # sibling on its parent. Keep the full domain of every
-                            # element, even if a loop binding later escapes.
+                            # sibling on its parent. Defer expansion only if all
+                            # lexical reads identify the full declared domain.
                             receiver = value(part.value)
                             if isinstance(receiver, _Owner):
                                 item = owners[receiver.identity].get(part.attr, {})
@@ -2074,6 +2118,17 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 if (kinds and all(kind in owners for kind in kinds)
                                         and not isinstance(static_member(classes[receiver.identity], part.attr, None),
                                                            property)):
+                                    uses = reads.get(part)
+                                    if uses:
+                                        for use in uses:
+                                            fact = value(use)
+                                            elements = fact.alternatives if isinstance(fact, _Choice) else (fact,)
+                                            if (not all(isinstance(e, _Owner) for e in elements)
+                                                    or {e.identity for e in elements} != kinds):
+                                                break
+                                            pending_elements.update((id(e), e) for e in elements)
+                                        else:
+                                            continue
                                     inventory.update((kind, ()) for kind in kinds)
                                     continue
                         if isinstance(part, (ast.Name, ast.Attribute)):
@@ -2267,6 +2322,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     forward_call(callee, receiver, call)
 
         if resource_inventory is not None:
+            inventory.update((element.identity, ()) for element in pending_elements.values())
             return inventory, list(dict.fromkeys(failures))
 
         if preparation_receivers is not None:
