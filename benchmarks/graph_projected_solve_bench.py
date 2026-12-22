@@ -13,6 +13,8 @@ only, keeping the adaptive policy and the numerical kernels unchanged.
 --coverage also records the number of components above a fixed threshold.
 A device reader consumes that reduction after the first snapshot, before
 the parent advances the step. The hand schedules own the scratch scalar.
+--separate-display reports a different threshold to observers. It leaves
+the history threshold and the per-step device consumer unchanged.
 --unobserved-tail adds more solves before waiting or reading any results.
 Coverage and the other device records remain mandatory in that tail.
 """
@@ -31,6 +33,7 @@ V = ti.types.ndarray(ti.i32, ndim=1)
 X = ti.types.ndarray(ti.f32, ndim=1)
 TOL = 2.0 ** -12
 THRESHOLD = 0.0006
+DISPLAY_THRESHOLD = 0.6
 
 
 @ti.func
@@ -137,10 +140,10 @@ def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, center
 
 
 @ti.kernel
-def measure_coverage(x: X, above: S):
+def measure_coverage(x: X, above: S, threshold: ti.template()):
     above[None] = 0
     for i in x:
-        if x[i] > THRESHOLD:
+        if x[i] > threshold:
             above[None] += 1
 
 
@@ -149,7 +152,8 @@ def record_coverage(step: S, above: S, counts: V):
     counts[step[None]] = above[None]
 
 
-def build(mode, size, loads, steps, budget, *, observed=False, after_publish=False, coverage=False):
+def build(mode, size, loads, steps, budget, *, observed=False, after_publish=False, coverage=False,
+          separate_display=False):
     args = {}
 
     def port(name, n=None, dtype=ti.i32):
@@ -185,8 +189,12 @@ def build(mode, size, loads, steps, budget, *, observed=False, after_publish=Fal
     parent.append(solve)
     if coverage:
         above = port("above") if mode in ("hand", "hand_block", "public") else parent.private_ndarray("above", ti.i32, ())
-        parent.dispatch(measure_coverage, x, above)
-        parent.observe(step, count, checks, predicate, above, name="solve")
+        parent.dispatch(measure_coverage, x, above, template_args={"threshold": THRESHOLD})
+        sample = above
+        if separate_display:
+            sample = parent.private_ndarray("hot", ti.i32, ())
+            parent.dispatch(measure_coverage, x, sample, template_args={"threshold": DISPLAY_THRESHOLD})
+        parent.observe(step, count, checks, predicate, sample, name="solve")
         parent.dispatch(record_coverage, step, above, port("coverage", steps))
     elif observed:
         parent.observe(step, count, checks, predicate, name="solve")
@@ -228,6 +236,8 @@ def main():
     parser.add_argument("--rotate-display", action="store_true",
                         help="Move the displayed solve among the first three positions, retaining all other results")
     parser.add_argument("--coverage", action="store_true", help="Save a reduction in both the snapshot and device history")
+    parser.add_argument("--separate-display", action="store_true",
+                        help="Keep coverage in device history and sample an independent higher threshold")
     parser.add_argument("--only", choices=("conditional", "auto", "hand", "hand_block", "segmented", "shared", "attached", "public"),
                         help="Run one route in isolation to include its own cold costs")
     parser.add_argument("--raw-first", action="store_true",
@@ -237,6 +247,8 @@ def main():
         if a.rounds < 4:
             parser.error("--rotate-display requires at least four solves")
         a.mixed = True
+    if a.separate_display:
+        a.coverage = True
     if a.coverage:
         a.snapshots = True
     if a.mixed:
@@ -262,6 +274,8 @@ def main():
     loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
     coverage = [np.count_nonzero(x > np.float32(THRESHOLD)) for _, x in refs]
+    if a.separate_display:
+        hot = [np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD)) for _, x in refs]
     width = a.rounds + a.unobserved_tail
     steps = 1 + width * a.samples
     sampled = 1 + a.rounds * a.samples
@@ -282,12 +296,15 @@ def main():
         result = values["solve"]
         assert result["step"] == index and values["published"]["step"] == index + 1
         assert tuple(result[k] for k in ("count", "checks", "predicate")) == refs[index % 4][0]
-        if a.coverage:
+        if a.separate_display:
+            assert "above" not in result and result["hot"] == hot[index % 4]
+        elif a.coverage:
             assert result["above"] == coverage[index % 4]
 
     for mode in modes:
         start = perf_counter_ns()
-        options = dict(observed=a.snapshots, after_publish=a.snapshots, coverage=a.coverage)
+        options = dict(observed=a.snapshots, after_publish=a.snapshots, coverage=a.coverage,
+                       separate_display=a.separate_display)
         if mode == "segmented":
             with patch.object(_GraphExecutable, "prepare_probe_region"):
                 cases[mode] = build("auto", a.size, loads, steps + len(loads), a.budget, **options)
@@ -375,7 +392,17 @@ def main():
                                               [coverage[i % 4] for i in range(steps)])
                 local = sum(slot.get("probe_captures", 0) for slot in g._instance._observation_arena._slots)
                 scratch = sum(slot.get("probe_reuses", 0) for slot in g._instance._observation_arena._slots)
-                assert memory.workspace_lane_acquisitions + local + scratch == steps
+                uses = sampled if g._optional_snapshot_workspace else steps
+                assert memory.workspace_lane_acquisitions + local + scratch == uses
+                if a.separate_display:
+                    if "above" not in args:
+                        assert not g._optional_snapshot_workspace
+                    # Both reductions belong to the parent. The embedded
+                    # solve reports its own nested tuple of segments.
+                    skips = sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict))
+                    if mode == "auto":
+                        assert skips == int(a.unobserved_tail > 0)
+                    rows[mode]["last_skips"] = skips
                 assert local <= sampled and scratch <= steps - sampled
                 if mode in ("attached", "shared") or a.arch == "cuda":
                     assert not scratch

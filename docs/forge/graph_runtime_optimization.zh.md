@@ -279,7 +279,12 @@ Vulkan 支持按顺序连接多个非嵌套循环。例如，在遍历结束后�
 在写入前读旧值、累加前值、写入前采样、再次写入、使用该标量作为谓词、
 计数器、状态或循环携带量，以及访问或别名信息不足时，保留原工作区。
 
-没有请求、显式关闭观测或显示因槽满而跳过时，归约和历史记录仍按顺序执行。
+在上述 Vulkan 结构化图中，快照可以只包含最终结果。比如，应用希望取回
+距离中位数和对应代次，无需为了复用存储而把已访问数量也加入 `observe`。
+私有中间量仍须通过整组首次写入和后续只读检查。若同一图还包含独立的显示统计，
+只有满足观测专用条件的计算才可以在停读时省略。
+
+没有请求、显式关闭观测或显示因槽满而跳过时，当步归约和历史记录仍按顺序执行。
 在 Vulkan 上，如果原工作区仍忙，Graph 可以复用以前采样时已经分配的私有标量。
 即使应用还没取走快照，只要写入、打包和当步读取均已完成，票据里的结果就和
 后续计算相互独立。此时不占新槽、不提前读回，也不会把未满足的显示请求清掉。
@@ -329,6 +334,18 @@ python benchmarks/graph_mpm_motion_bench.py --samples 64 --rounds 8
 MPM 基准在粒子更新后归约网格速度峰值，清空网格，再用该峰值估算位移对应的
 二分次数。每步记录，快照延后取回。估算不改变求解步长。标量计算很短时，
 把整个循环写在单个内核中的 `serial` 路径仍可能更快。
+
+```sh
+python benchmarks/graph_frontier_cadence_bench.py --arch vulkan --median --result-only --cadence burst --samples 96
+python benchmarks/graph_mpm_motion_bench.py --result-only --samples 96 --rounds 8
+python benchmarks/graph_projected_solve_bench.py --arch vulkan --separate-display --rotate-display --rounds 4 --unobserved-tail 12 --samples 72
+```
+
+`--result-only` 在前沿基准保留两段设备历史，只取回代次、搜索上下界和轮次。
+在 MPM 基准中，网格峰值保留在设备历史中，采样只取回代次、轮次和剩余谓词。
+投影求解的 `--separate-display` 每步记录超过 0.0006 的分量数，采样时另统计
+超过 0.6 的分量数。比较调度策略时须固定快照字段和请求节奏。用更小的快照
+对比完整快照只能说明消费需求发生变化后的开销。
 
 对已允许掩码试选的图，若观测切分了计算，或有多个观测，采样和停读都沿用当前选择。
 每种实际运行的控制路径分别按槽缓存含快照的录制，另可保留不采样的录制。
