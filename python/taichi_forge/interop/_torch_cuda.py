@@ -68,6 +68,7 @@ def capabilities():
         "deferred_results": True,
         "pipeline_write_status": True,
         "shared_pipeline_order": True,
+        "pipeline_return_only": True,
         "deferred_read_overlap": True,
         "backward_writes": True,
         "cached_array_shapes": hasattr(_ti_core, "_TorchCudaArrayLayout"),
@@ -899,6 +900,7 @@ class _TorchCudaPipeline:
         self._loans = order.loans
         self._tails = order.tails
         self._active_access = None
+        self._return_ranges = None
 
     def _check_submission(self):
         if self._thread != get_ident() or self._generation != impl.runtime_generation():
@@ -933,13 +935,8 @@ class _TorchCudaPipeline:
                 del self._history[span]
                 self._loans.pop(span, None)
 
-    @contextmanager
-    def _stage(self, stream, ranges):
+    def _wait_for_ranges(self, stream, ranges):
         order = self._order
-        if order.sequence >= order.next_sweep:
-            order.next_sweep = order.sequence + 32
-            if len(self._history) >= 64:
-                self._retire_completed()
         key = stream.cuda_stream
         default = self._default.cuda_stream
         # A later conflict on a source stream covers earlier ones and the
@@ -953,13 +950,23 @@ class _TorchCudaPipeline:
                     waits[src] = stamp
                     break
         self._wait(stream, waits)
+
+    @contextmanager
+    def _stage(self, stream, ranges):
+        order = self._order
+        if order.sequence >= order.next_sweep:
+            order.next_sweep = order.sequence + 32
+            if len(self._history) >= 64:
+                self._retire_completed()
+        self._wait_for_ranges(stream, ranges)
         try:
             yield
         finally:
             # A failed submission can have written part of its output.
             order.sequence += 1
             stamp = (order.sequence, stream.record_event())
-            if key != default:
+            key = stream.cuda_stream
+            if key != self._default.cuda_stream:
                 self._tails[key] = stamp
             for lo, hi, write in ranges:
                 # Keep reads and writes distinct: a subsequent read cannot
@@ -1175,8 +1182,48 @@ class _TorchCudaPipeline:
                 finally:
                     self._active_access = None
 
-    def _close(self):
+    def return_only(self, *buffers):
+        """Limit this scope's normal return to prior uses of these ranges.
+
+        Call once between stages while another linked scope remains open.
+        Include any buffers needed outside the group on the default or
+        entering stream. Pass no buffers to leave all work with the group.
+        Selection covers declared reads and writes up to exit, including
+        peer accesses. It does not cancel pending reads or saved values.
+        Exceptions and the last exit still join all submitted stages.
+        """
+        import torch
+
+        self._check_submission()
+        if self._order.users < 2:
+            raise RuntimeError("Selective return requires another linked pipeline")
+        if self._return_ranges is not None:
+            raise RuntimeError("Return ranges already selected")
+        prog, device, _, _ = _streams()
+        ranges = []
+        for value in buffers:
+            if isinstance(value, _DeferredRead):
+                value = value._resolve()
+            lo, hi = _buffer_span(value, prog, device, torch)
+            if lo < hi:
+                # Returning a range for potential reuse needs both its
+                # writers and its readers, just like the next checked write.
+                ranges.append((lo, hi, True))
+        self._return_ranges = ranges
+
+    def _close(self, *, normal=False):
         self._thread = None
+        if normal and self._return_ranges is not None and self._order.users > 1:
+            self._order.users -= 1
+            if self._return_ranges:
+                self._wait_for_ranges(self._default, self._return_ranges)
+                # Only loans with an actual return edge can be released.
+                # Leave all other events and storage with the remaining scopes.
+                seen = self._seen[self._default.cuda_stream]
+                for key in tuple(self._loans):
+                    if self._history[key][0] <= seen.get(key[0], -1):
+                        del self._loans[key]
+            return
         self._wait(self._default, self._tails)
         # This exit returns all work so far, including work from peers.
         # Other workers still need the history when the next stage enters.
@@ -1194,12 +1241,14 @@ def torch_cuda_pipeline(*, allow_strided=False, share=None):
 
     Bring storage ready on the entering stream. Within the scope use only
     launch_batch, apply and access stages for shared data. Publish fresh
-    outputs inside their producing stage for use by later stages. On exit both Forge and
-    the entering stream can reuse all results without a host wait.
+    outputs inside their producing stage for use by later stages. On exit
+    both Forge and the entering stream receive the return dependency
+    without a host wait.
 
     Pass share=another_open_pipeline on this thread before exchanging data
     with it. Both scopes order their declared accesses together. Each entry
-    imports its caller's ready work and each exit joins all stages so far.
+    imports its caller's ready work. By default each exit joins all stages
+    so far. Use return_only to narrow a linked scope's normal return.
     Keep using checked stages while sharing. Stages cannot nest across these
     scopes. Use a single pipeline when independent scopes are unnecessary.
 
@@ -1218,5 +1267,8 @@ def torch_cuda_pipeline(*, allow_strided=False, share=None):
         pipeline = _TorchCudaPipeline(owner, default, allow_strided, share)
         try:
             yield pipeline
-        finally:
+        except BaseException:
             pipeline._close()
+            raise
+        else:
+            pipeline._close(normal=True)
