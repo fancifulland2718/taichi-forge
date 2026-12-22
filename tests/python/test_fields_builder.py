@@ -455,3 +455,36 @@ def test_snode_tree_stays_destroyed_if_cache_cleanup_fails(monkeypatch):
     assert tree.destroyed
     assert tree.ptr is None
     assert tree.prog is None
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_nested_dense_mixed_width_siblings():
+    # A root sibling, padding within each cell and two different dense
+    # strides must all survive direct child and element address lowering.
+    guard = ti.field(ti.i32)
+    tag = ti.field(ti.i8)
+    weight = ti.field(ti.f64)
+    index = ti.field(ti.i32)
+    fb = ti.FieldsBuilder()
+    fb.place(guard)
+    tile = fb.dense(ti.i, 3)
+    tile.place(tag)
+    tile.dense(ti.j, 5).place(index, weight)
+    tree = fb.finalize()
+
+    @ti.kernel
+    def fill():
+        guard[None] = 1234
+        for i in range(3):
+            tag[i] = ti.cast(10 + i, ti.i8)
+            for j in range(5):
+                index[i, j] = i * 5 + j
+                weight[i, j] = ti.cast(i * 5 + j, ti.f64) + 0.25
+
+    fill()
+    assert guard[None] == 1234
+    np.testing.assert_array_equal(tag.to_numpy(), np.arange(10, 13))
+    expected = np.arange(15).reshape(3, 5)
+    np.testing.assert_array_equal(index.to_numpy(), expected)
+    np.testing.assert_array_equal(weight.to_numpy(), expected + 0.25)
+    tree.destroy()
