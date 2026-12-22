@@ -348,3 +348,28 @@ def test_workspace_preflight_version_and_reset():
     with pytest.raises(RuntimeError, match="previous runtime"), fresh.consume():
         pytest.fail("foreign generation")
     del loss, live
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_validation_traceback_does_not_own_the_graph_loan():
+    torch = _torch()
+    x = torch.ones(8, device="cuda", requires_grad=True)
+    w = torch.ones_like(x)
+    launch = ti.interop.launch_torch_batch
+    for phase in ("forward", "consume"):
+        with pytest.raises(RuntimeError, match="workspace input changed version") as diagnostic:
+            with ti.interop.torch_cuda_saved_group(protect=True) as group:
+                with group.workspace(w) as (operand,):
+                    loss = _workspace_product(torch, x, operand).sum()
+                    if phase == "forward":
+                        w.add_(1)
+            w.add_(1)
+            with group.consume():
+                pytest.fail("invalid operand")
+        with pytest.raises(RuntimeError, match="saved"):
+            launch([(_fill, (w, 5.0))])
+        del loss
+        gc.collect()
+        # The application keeps the error for diagnosis after dropping the graph.
+        assert diagnostic.value.__traceback__ is not None
+        launch([(_fill, (w, 5.0)), (_fill, (x.detach(), 1.0))])

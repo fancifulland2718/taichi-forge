@@ -182,13 +182,19 @@ class _Workspace:
             if bounds[0] < bounds[1]:
                 _live.add(self, *bounds)
 
-    def check(self):
-        from taichi_forge.lang import impl
 
-        if impl.runtime_generation() != self.generation:
-            raise RuntimeError("Saved workspace belongs to a previous runtime")
-        if any(t._version != version for t, version in zip(self.tensors, self.versions)):
-            raise RuntimeError("Torch workspace input changed version after declaration")
+def _workspace_error(workspaces):
+    # Return the reason without raising here. A retained traceback must
+    # not become another owner of the workspace's write exclusions.
+    from taichi_forge.lang import impl
+
+    generation = impl.runtime_generation()
+    for workspace in workspaces:
+        if generation != workspace.generation:
+            return "Saved workspace belongs to a previous runtime"
+        if any(t._version != version for t, version in zip(workspace.tensors, workspace.versions)):
+            return "Torch workspace input changed version after declaration"
+    return None
 
 
 class _Packed:
@@ -203,9 +209,13 @@ class _Packed:
             _live.add(self, *bounds)
 
     def unpack(self):
-        for workspace in self.workspaces:
-            workspace.check()
+        if self.workspaces:
+            error = _workspace_error(self.workspaces)
+            if error:
+                del self
+                raise RuntimeError(error)
         if self.tensor._version != self.version:
+            del self
             raise RuntimeError("Torch tensor saved for backward changed version after the forward pass")
         return self.tensor.detach()
 
@@ -233,8 +243,10 @@ def collect(device, stream, targets=()):
 def _workspace_reads(pending):
     # Multiple saves can share a workspace. Include it once per handoff.
     workspaces = dict.fromkeys(w for pack in pending for w in pack.workspaces)
-    for workspace in workspaces:
-        workspace.check()
+    error = _workspace_error(workspaces)
+    if error:
+        del workspaces, pending
+        raise RuntimeError(error)
     return tuple(tensor for workspace in workspaces for tensor in workspace.tensors)
 
 
@@ -304,7 +316,9 @@ class SavedValues:
         _collectors.workspaces = (*previous, workspace)
         try:
             yield tuple(prepared[id(value)] for value in inputs)
-            workspace.check()
+            error = _workspace_error((workspace,))
+            if error:
+                raise RuntimeError(error)
             if not workspace.anchors:
                 raise RuntimeError("Expected a live nonempty CUDA save for this workspace")
         finally:
@@ -364,9 +378,10 @@ class SavedValues:
             pending = tuple(self._pending)
         borrowed = []
         try:
-            tensors = tuple(entry.tensor for entry in pending)
+            extra = ()
             if self._has_workspace or (also and any(scope._has_workspace for scope in also)):
-                tensors += _workspace_reads(pending)
+                extra = _workspace_reads(pending)
+            tensors = tuple(entry.tensor for entry in pending) + extra
             saved_inputs = len(tensors)
             tensors += tuple(reads)
             if writes:
