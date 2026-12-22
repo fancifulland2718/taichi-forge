@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 import zipfile
 import zlib
 

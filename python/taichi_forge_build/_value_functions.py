@@ -187,7 +187,7 @@ def compile_values(request, table):
 
 
 def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
-    from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member
+    from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member, _write_table
     from ._digests import file_digest
     from ._host_arguments import _source_digest
 
@@ -211,7 +211,7 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
                     raise ValueError("Incompatible unified helper bindings")
                 first_routes = True
                 index.update(version=5, unit_blocks=index.get("unit_blocks", []))
-                _write_member(dst, "unified_llvm.json", _bytes(index))
+                _write_table(dst, "unified_llvm.json", _bytes(index))
                 changed.add("unified_llvm.json")
                 routes = {}
             routes.update(install_routes)

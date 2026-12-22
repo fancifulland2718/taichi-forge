@@ -401,6 +401,46 @@ def _write_member(archive, name, data):
     archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=_COMPRESSION_LEVEL)
 
 
+def _write_table(archive, name, data):
+    """Keep distant changes in large symbol tables independently transferable.
+
+    The sorted tables share digest keys but have different row formats. Use
+    the low bits of those keys as stable boundaries, even after insertion or
+    removal. Resetting the deflate window does not alter the logical member.
+    """
+    import re
+    import zlib
+
+    if len(data) < 32 * 1024 or len(data) >= zipfile.ZIP64_LIMIT // 2:
+        _write_member(archive, name, data)
+        return
+    codec = zlib.compressobj(_COMPRESSION_LEVEL, zlib.DEFLATED, -15)
+    start = 0
+    chunks = []
+    for match in re.finditer(rb"[0-9a-f]{64}", data):
+        end = match.end()
+        if end - start >= 4096 and data[end - 1] == ord("0"):
+            chunks.append(codec.compress(data[start:end]) + codec.flush(zlib.Z_FULL_FLUSH))
+            start = end
+    chunks.append(codec.compress(data[start:]) + codec.flush())
+
+    # As in _CompressedMembers, zipfile still owns the central directory.
+    # The record is small enough for a normal local header even in ZIP64.
+    info = zipfile.ZipInfo(name, date_time=(2000, 12, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o600 << 16
+    info.CRC = zlib.crc32(data)
+    info.file_size = len(data)
+    info.compress_size = sum(map(len, chunks))
+    info.header_offset = archive.start_dir
+    archive.fp.seek(archive.start_dir)
+    archive.fp.write(info.FileHeader())
+    archive.fp.writelines(chunks)
+    archive.start_dir = archive.fp.tell()
+    archive.filelist.append(info)
+    archive.NameToInfo[name] = info
+
+
 def _module_members(module, manifest, documents):
     from taichi_forge_runtime.aot._entry_blocks import (
         BLOCK_PREFIX, ENTRY_PREFIX, pack_entry_blocks,
@@ -520,7 +560,8 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
             if not baseline.copy_to(archive, physical):
                 if existing:
                     raise ValueError(f"Missing referenced unified LLVM record: {digest}")
-                _write_member(archive, physical, data)
+                writer = _write_table if relative in ("__content__", "unified_abi.json") else _write_member
+                writer(archive, physical, data)
             written.add(physical)
     blocks = _write_units(archive, directory, baseline, roots, manifest)
     index = dict(version=3 if blocks else 2, entries=roots, members=members)
@@ -540,8 +581,8 @@ def _write_library(archive, baseline, roots, records, directory, manifest, *, va
     if root_imports:
         from taichi_forge_runtime.aot._native_records import pack_imports
 
-        _write_member(archive, "unit_imports.json", _bytes(pack_imports(roots, root_imports)))
-    _write_member(archive, "unified_llvm.json", _bytes(index))
+        _write_table(archive, "unit_imports.json", _bytes(pack_imports(roots, root_imports)))
+    _write_table(archive, "unified_llvm.json", _bytes(index))
     if value_routes:
         from taichi_forge_build._value_functions import write_implementations
         write_implementations(archive, baseline, implementations or {}, {})

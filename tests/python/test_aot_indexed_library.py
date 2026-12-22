@@ -764,6 +764,50 @@ def test_update_verifies_retired_gaps_and_overlapping_references_once():
     assert stream.total == len(raw) + 28
 
 
+def test_indexed_update_reuses_sorted_tables_and_moved_directory(tmp_path):
+    from taichi_forge.aot._unified_package import _write_table
+
+    source, doc = _library(tmp_path)
+    keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(3000)]
+
+    def release(name, suffix, rows):
+        code = source / "code.tcm"
+        with zipfile.ZipFile(code, "w") as z:
+            z.writestr("prefix", suffix)
+            for key in keys[:500]:
+                z.writestr("code_units/" + key + ".bc", key)
+            raw = json.dumps(sorted(rows)).encode()
+            _write_table(z, "records/" + hashlib.sha256(raw).hexdigest(), raw)
+        with zipfile.ZipFile(code) as z:
+            assert z.read(z.namelist()[-1]) == raw
+        doc["tcm_sha256"] = hashlib.sha256(code.read_bytes()).hexdigest()
+        (source / "package.json").write_text(json.dumps(doc))
+        publish_indexed_library(source, tmp_path / name)
+        return IndexedLibrary(tmp_path / name)
+
+    old = release("old", b"old", keys)
+    new = release("new", b"longer", keys[1:] + ["1" * 64])
+    packet = tmp_path / "update"
+    stats = new.write_update(old.directory, packet)
+    assert stats["native_bytes"] < 60000
+    old.apply_update(packet, tmp_path / "installed")
+    assert (tmp_path / "installed/code.tcm").read_bytes() == (new.directory / "code.tcm").read_bytes()
+    with zipfile.ZipFile(packet) as z:
+        files = {name: z.read(name) for name in z.namelist()}
+    meta = json.loads(files["update.json"])
+    assert meta["version"] == 2
+    run = next(span for span in meta["code"] if len(span) == 3)
+    assert len(run[2]) >= 490
+    for bad in ([], [True], [0], [run[1]], "bad"):
+        run[2] = bad
+        with zipfile.ZipFile(tmp_path / "bad", "w") as z:
+            for name, data in files.items():
+                z.writestr(name, json.dumps(meta) if name == "update.json" else data)
+        with pytest.raises(ValueError, match="directory update run"):
+            old.apply_update(tmp_path / "bad", tmp_path / "rejected")
+        assert not (tmp_path / "rejected").exists()
+
+
 def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     source, doc = _library(tmp_path)
     old, new = tmp_path / "old", tmp_path / "new"

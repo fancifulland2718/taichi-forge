@@ -130,6 +130,72 @@ class _VerifiedBase:
             raise ValueError("Changed indexed payload: code.tcm")
 
 
+def _parts(data, *, directory=False):
+    """Yield candidate runs only. Exact wire bytes decide every match."""
+    # Restart markers in deflate tables and local-offset fields in ZIP
+    # directory entries are hints, never interpreted as trusted structure.
+    marker = b"PK\x01\x02" if directory else b"\x00\x00\xff\xff"
+    start = 0
+    for match in re.finditer(marker, data):
+        end = match.start() + 42 if directory else match.end()
+        if end <= start or end + (4 if directory else 0) > len(data):
+            continue
+        yield start, data[start:end]
+        start = end
+        if directory:
+            yield start, data[start:start + 4]
+            start += 4
+    if start < len(data):
+        yield start, data[start:]
+
+
+def _table(name, length):
+    return (4096 <= length <= 8 * _BLOCK and
+            (name.startswith("records/") or name in ("unified_llvm.json", "unit_imports.json")))
+
+
+def _table_parts(archive, previous, current):
+    # A content-addressed table acquires a new physical name on edit. Only
+    # index retired records and the two mutable tables, with bounded space.
+    budget = 8 * _BLOCK
+    parts = {}
+    for name, (item, length) in previous.items():
+        if name.startswith("records/") and name in current:
+            continue
+        if not _table(name, length) or length > budget:
+            continue
+        archive.fp.seek(item.header_offset)
+        data = archive.fp.read(length)
+        budget -= length
+        for start, chunk in _parts(data):
+            if len(chunk) >= 128:
+                parts[chunk] = item.header_offset + start
+    return parts
+
+
+def _directory_runs(plan):
+    """Batch adjacent copies separated by four-byte offset replacements.
+
+    Keep the same literal stream. A third field lists the unchanged runs
+    preceding each replacement, so installation can read the region once.
+    """
+    result = []
+    i = 0
+    while i < len(plan):
+        offset, size = plan[i]
+        widths = []
+        while offset is not None and i + 2 < len(plan) and plan[i + 1] == [None, 4]:
+            pos, length = plan[i + 2]
+            if pos != offset + size + 4 or size + 4 + length > _BLOCK:
+                break
+            widths.append(plan[i][1])
+            size += 4 + length
+            i += 2
+        result.append([offset, size, widths] if widths else plan[i])
+        i += 1
+    return result
+
+
 def _code_plan(old, new, literals, base_digest, expected):
     """Match complete local records even when their order or offsets changed."""
     plan = []
@@ -144,10 +210,19 @@ def _code_plan(old, new, literals, base_digest, expected):
         else:
             plan.append([offset, count])
 
+    def reuse(data, parts, *, directory=False):
+        check.update(data)
+        for _, chunk in _parts(data, directory=directory):
+            offset = parts.get(chunk)
+            append(offset, len(chunk))
+            if offset is None:
+                literals.write(chunk)
+
     with zipfile.ZipFile(old) as prior, zipfile.ZipFile(new) as current:
         previous = record_spans(prior)
         source = _VerifiedBase(prior.fp)
         records = record_spans(current)
+        parts = _table_parts(prior, previous, records)
         for name in reversed(records):
             item, count = records[name]
             start = item.header_offset
@@ -174,28 +249,29 @@ def _code_plan(old, new, literals, base_digest, expected):
                     append(offset, count)
                     continue
                 current.fp.seek(start)
-            append(None, count)
-            _transfer(current.fp, literals, count, check=check)
+            if parts and _table(name, count):
+                reuse(current.fp.read(count), parts)
+            else:
+                append(None, count)
+                _transfer(current.fp, literals, count, check=check)
 
-        # The directory includes physical offsets. A helper update normally
-        # leaves the entire prefix untouched. Never reconstruct ZIP metadata.
+        # Offset changes need not resend thousands of unchanged names.
+        # Keep the original bytes even for unusual headers or ZIP64.
         source.seek(prior.start_dir)
         current.fp.seek(current.start_dir)
-        while True:
-            data = current.fp.read(8192)
-            if not data:
-                break
-            check.update(data)
+        while data := current.fp.read(_BLOCK):
             offset = prior.fp.tell()
-            if data == source.read(len(data)):
+            before = source.read(len(data))
+            if data == before:
+                check.update(data)
                 append(offset, len(data))
             else:
-                append(None, len(data))
-                literals.write(data)
+                runs = {chunk: offset + pos for pos, chunk in _parts(before, directory=True) if len(chunk) >= 16}
+                reuse(data, runs, directory=True)
         source.finish(base_digest)
     if check.hexdigest() != expected:
         raise ValueError("Changed indexed payload: code.tcm")
-    return plan
+    return _directory_runs(plan)
 
 
 def _fresh(destination, *sources):
@@ -249,32 +325,55 @@ def write_update(previous, current, destination):
                     if check.hexdigest() != key:
                         raise ValueError("Payload changed during publication: " + name)
                     stored.add(key)
-            doc = dict(kind=_KIND, version=1, base=digest(base), target=digest(target), code=plan)
+            version = 2 if any(len(span) == 3 for span in plan) else 1
+            doc = dict(kind=_KIND, version=version, base=digest(base), target=digest(target), code=plan)
             z.writestr(zipfile.ZipInfo("update.json"), encode(doc), compress_type=zipfile.ZIP_DEFLATED)
         # An atomic no-clobber publication, including when two writers race.
         os.link(stage, destination)
     return dict(base=digest(base), target=digest(target), changed=sorted(changed),
                 removed=sorted(before.keys() - after.keys()), size=destination.stat().st_size,
-                native_bytes=sum(length for offset, length in plan if offset is None))
+                native_bytes=sum(span[1] if span[0] is None else 4 * len(span[2]) if len(span) == 3 else 0
+                                 for span in plan))
 
 
-def _restore_code(path, base_digest, z, plan, dst, check):
+def _patched_run(old, literals, length, widths):
+    if (length > _BLOCK or not isinstance(widths, list) or not widths or
+            any(type(n) is not int or n <= 0 for n in widths) or sum(widths) + 4 * len(widths) >= length):
+        raise ValueError("Invalid directory update run")
+    data = bytearray(old.read(length))
+    offsets = literals.read(4 * len(widths))
+    if len(data) != length or len(offsets) != 4 * len(widths):
+        raise ValueError("Incomplete directory update run")
+    pos = 0
+    for i, width in enumerate(widths):
+        pos += width
+        data[pos:pos + 4] = offsets[4 * i:4 * i + 4]
+        pos += 4
+    return data
+
+
+def _restore_code(path, base_digest, z, plan, dst, check, version):
     with path.open("rb") as handle, z.open("native") as literals:
         size = os.fstat(handle.fileno()).st_size
         old = _VerifiedBase(handle)
         for span in plan:
-            if not isinstance(span, list) or len(span) != 2:
+            if not isinstance(span, list) or not (len(span) == 2 or version == 2 and len(span) == 3):
                 raise ValueError("Invalid update span")
-            offset, length = span
+            offset, length = span[:2]
             if type(length) is not int or length <= 0:
                 raise ValueError("Invalid update span length")
-            if offset is None:
+            if offset is None and len(span) == 2:
                 _transfer(literals, dst, length, check=check)
             else:
                 if type(offset) is not int or offset < 0 or offset + length > size:
                     raise ValueError("Invalid update base offset")
                 old.seek(offset)
-                _transfer(old, dst, length, check=check)
+                if len(span) == 3:
+                    data = _patched_run(old, literals, length, span[2])
+                    check.update(data)
+                    dst.write(data)
+                else:
+                    _transfer(old, dst, length, check=check)
         old.finish(base_digest)
         if literals.read(1):
             raise ValueError("Trailing native update data")
@@ -289,7 +388,7 @@ def apply_update(previous, update, destination):
         if len(set(z.namelist())) != len(z.infolist()):
             raise ValueError("Duplicate update member")
         doc = _object(z.read("update.json"))
-        if (doc.get("kind") != _KIND or type(doc.get("version")) is not int or doc["version"] != 1
+        if (doc.get("kind") != _KIND or type(doc.get("version")) is not int or doc["version"] not in (1, 2)
                 or doc.get("base") != digest(base) or not isinstance(doc.get("code"), list)):
             raise ValueError("Incompatible update or mismatched base")
         stage = Path(tmp) / "library"
@@ -321,7 +420,7 @@ def apply_update(previous, update, destination):
                         _transfer(src, dst, check=check)
                 elif name == "code.tcm":
                     expected.add("native")
-                    _restore_code(sources[name], before[name], z, doc["code"], dst, check)
+                    _restore_code(sources[name], before[name], z, doc["code"], dst, check, doc["version"])
                 else:
                     payload = "payload/" + key
                     expected.add(payload)
