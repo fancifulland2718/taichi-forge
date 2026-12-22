@@ -951,7 +951,6 @@ class ComponentInstance:
         self._component = component
         self._groups, self._resources = {}, {}
         self._fixed_state = None
-        self._prepared = weakref.WeakSet()
         self._uses = weakref.WeakSet()
         self._domain_storage = False
         self._storage_exposed = False
@@ -1315,9 +1314,20 @@ class ComponentInstance:
         for owner in owners:
             use = _BindingUse(call, owner, read_only, by_owner.get(owner, ()))
             call._retain_binding_owner(use)
-            owner._prepared.add(call)
             owner._uses.add(use)
             owner._domain_storage = use.domain is not None
+
+    @property
+    def _prepared(self):
+        # Snapshot under the runtime lock. Tickets can outlive a closed
+        # call, and a released domain use can outlive its Python handle.
+        # Only an open handle needs close() from this owner.
+        calls = []
+        for use in self._uses:
+            call = use._call()
+            if call is not None and call._handle is not None:
+                calls.append(call)
+        return calls
 
     def _has_live_bindings(self):
         return any(use.live() for use in self._uses)
@@ -1645,7 +1655,7 @@ class ComponentInstance:
                 runtime._binding_epoch += 1
                 if invalidate_borrows:
                     self._state_generation += 1
-                calls = tuple(self._prepared)
+                calls = self._prepared
             try:
                 for call in calls:
                     call.close()
@@ -1660,7 +1670,7 @@ class ComponentInstance:
                 return
             self._closed = True
             runtime._binding_epoch += 1
-            calls = tuple(self._prepared)
+            calls = self._prepared
         # PreparedCall.close() releases the runtime submission lock while
         # retiring its accepted domain work. Do not enclose it in that lock.
         for call in calls:

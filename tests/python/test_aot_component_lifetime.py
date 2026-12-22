@@ -651,6 +651,42 @@ def _x(instance):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_retirement_skips_closed_transfers_retained_by_tickets(tmp_path, monkeypatch):
+    from contextlib import ExitStack, closing
+
+    path = _export(tmp_path)
+    with ExitStack() as scope:
+        enter = scope.enter_context
+        rt = enter(Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu"))
+        code = enter(rt.load_module(path)).component("step")
+        source, target = [enter(_instance(code, n, 3)) for n in (7, 13)]
+        tickets = []
+        for _ in range(8):
+            with target.prepare_copy_from(source, ["x"]) as transfer:
+                transfer.initialize()
+                tickets.append(enter(closing(transfer.submit())))
+        live = enter(target.prepare_copy_from(source, ["x"]))
+        live.initialize()
+        tickets.append(enter(closing(live.submit())))
+        closed = []
+        close = type(live).close
+
+        def observe(call):
+            closed.append(call)
+            close(call)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(live), "close", observe)
+            source.retire_bindings()
+            target.retire_bindings()
+            source.close()
+        assert closed == [live]
+        for ticket in reversed(tickets):
+            ticket.wait()
+        assert _x(target) == (0,) * 13
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_retained_closed_instances_release_retired_storage_wrappers(tmp_path):
     path = _export(tmp_path)
     with Runtime("cuda" if ti.cfg.arch == ti.cuda else "cpu") as rt, rt.load_module(path) as module:
