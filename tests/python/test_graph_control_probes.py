@@ -819,3 +819,103 @@ def test_completed_scratch_is_independent_of_unread_packets(monkeypatch, consume
     graph.close()
     assert outstanding.waits == 1
     assert first.observations()["sample"] == dict(total=5, counter=2)
+
+
+@pytest.mark.parametrize("derived", [False, True])
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_downstream_loop_reads_the_current_frame_under_backpressure(monkeypatch, derived):
+    class Pending:
+        def done(self):
+            return False
+
+        def wait(self):
+            pytest.fail("unexpected wait for the original frame")
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    graph, args = build(control_reader=True, mixed=True, embedded=True, derived=derived)
+    assert graph._slot_local_probes and not graph._optional_snapshot_workspace
+    bound = graph.bind(args)
+    args["limit"].fill(2)
+    first = graph.submit(bound)
+    first.wait()
+    instance = graph._instance
+    original = instance._exclusive_internal_completion
+    instance._exclusive_internal_completion = Pending()
+    try:
+        args["limit"].fill(1)
+        second = graph.submit(bound)
+        second.wait()
+        assert args["visits"][None] == 3
+        graph.request_observation()
+        for limit in (0, 4, 1, 7, 0):
+            args["limit"].fill(limit)
+            graph.submit(bound, observations="requested").wait()
+            depth = min(limit, 4)
+            assert args["visits"][None] == min(2 * depth + 1, 4)
+            assert args["consumer_predicate"][None] == int(2 * depth + 1 > 4)
+            assert args["saved"][None] == depth + 1 and args["x"][1] == -3
+        assert graph.latest_observation_stats()["request_pending"]
+        assert second._observation._slot["probe_reuses"] == 5
+        key = "score" if derived else "total"
+        assert second.observations()["sample"] == {"counter": 1, key: 9 if derived else 3}
+        graph.submit(bound, observations="requested").wait()
+        assert graph.poll_observations().values["sample"] == {"counter": 0, key: 1}
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
+    finally:
+        instance._exclusive_internal_completion = original
+    graph.close()
+    assert first.observations()["sample"] == {"counter": 2, key: 25 if derived else 5}
+
+
+@pytest.mark.parametrize("case", ["body_write", "previous", "opaque", "readonly"])
+@test_utils.test(arch=[ti.vulkan], offline_cache=False, debug=False)
+def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, case):
+    from taichi_forge.graph import _graph
+
+    @ti.kernel
+    def update(counter: S, limit: S):
+        counter[None] += 1
+        limit[None] -= 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    builder = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    counter, predicate = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0)
+                          for k in ("counter", "predicate"))
+    total = builder.private_ndarray("total", ti.i32, ())
+    builder.dispatch(initialize, x, counter)
+    if case != "previous":
+        builder.dispatch(measure, x, total)
+        builder.observe(total, name="sample")
+    condition, body = builder.create_sequential(), builder.create_sequential()
+    condition.dispatch(evaluate, counter, total, predicate)
+    if case == "body_write":
+        body.dispatch(update, counter, total)
+    else:
+        body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=4,
+                       control_inputs=(counter, total), carried_state=(counter,), name="downstream")
+    if case == "previous":
+        builder.dispatch(measure, x, total)
+        builder.observe(total, name="sample")
+    with monkeypatch.context() as patch:
+        if case == "opaque":
+            original = _graph._snapshot_dispatch_effects
+
+            def missing_effects(node):
+                if "predicate" in node.recording_runtime_arg_names:
+                    return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
+                return original(node)
+
+            patch.setattr(_graph, "_snapshot_dispatch_effects", missing_effects)
+        graph = builder.compile()
+    assert graph._slot_local_probes == (case == "readonly")
+    graph._instance._fixed_runtime_args["total"].fill(2)
+    args = dict(counter=ti.ndarray(ti.i32, shape=()), predicate=ti.ndarray(ti.i32, shape=()),
+                x=ti.ndarray(ti.i32, shape=3))
+    tickets = [graph.submit(args) for _ in range(3)]
+    assert [t.observations()["sample"]["total"] for t in reversed(tickets)] == (
+        [7, 7, 5] if case == "previous" else [3, 3, 3]
+    )
+    assert args["counter"][None] == {"body_write": 2, "previous": 4}.get(case, 3)
+    graph.close()

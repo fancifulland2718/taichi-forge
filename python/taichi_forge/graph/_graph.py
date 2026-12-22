@@ -6096,6 +6096,51 @@ def _ordered_submission_nodes(nodes):
             yield node
 
 
+def _snapshot_dispatch_effects(node):
+    effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+    if any(ir.opaque for ir in effects):
+        # Sequential action runs retain their conservative definition
+        # IR. Recover effects locally only for one-to-one recorded
+        # kernels, without changing the selected recipe or control IR.
+        sources = getattr(node.compiled_graph, "_physical_jit_execution_sources", ())
+        if len(sources) == node.dispatch_count and all(
+            source[0] == "dispatch" and source[1] is dispatch.kernel
+            and [a.name for a in source[2]] == [a.name for a in dispatch.args]
+            for source, dispatch in zip(sources, node.recording_dispatches)
+        ):
+            effects = _compiled_dispatch_ir_nodes(node.compiled_graph, effects)
+    return effects
+
+
+def _snapshot_loop_reads(node, names):
+    """Prove reads in the actual Vulkan condition/body/condition packet."""
+    if not names or not isinstance(node, _CompiledWhileGraphNode) or node._has_nested_control:
+        return set()
+    packet = node._vulkan_structured if node.max_iterations else node._condition
+    if packet is None or not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+        return set()
+    # These have additional backend uses outside the dispatch effects.
+    candidates = names.difference((node.predicate, node.counter, node.status, *node.carried_state))
+    seen = set()
+    effects = _snapshot_dispatch_effects(packet)
+    if len(effects) != packet.dispatch_count:
+        return set()
+    for dispatch, ir in zip(packet.recording_dispatches, effects):
+        for arg in dispatch.args:
+            if arg.name in candidates:
+                if not _snapshot_reads_only(ir, arg.name):
+                    return set()
+                seen.add(arg.name)
+    return seen
+
+
+def _snapshot_reads_only(ir, name):
+    accesses = [e for e in ir.effects if e.resource == name]
+    return not ir.opaque and bool(accesses) and all(
+        e.runtime_bound and e.access == GraphAccess.READ for e in accesses
+    )
+
+
 def _snapshot_only_dispatches(spec, *, fresh=None):
     """Return elidable producers and separately mark fresh snapshot storage.
 
@@ -6117,6 +6162,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # Count every occurrence, including opaque readers and repeated bindings.
     # Any observation before a write can expose the previous invocation.
     first_snapshot = {}
+    vulkan_control = spec.structured_control_count > 0 and impl.current_cfg().arch == _ti_core.Arch.vulkan
     # A mandatory reader rules out elision, but need not keep the previous
     # invocation's allocation live. Track first use separately from liveness.
     first_use = {}
@@ -6129,24 +6175,16 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                 first_snapshot.setdefault(name, position)
             continue
         if _is_structured_control_node(node):
-            # Never reason about iteration counts here. The complete region,
-            # including its condition and every arm, is a potential reader.
-            for name in node.recording_runtime_arg_names:
-                non_readers.add(name)
+            # Every possible use keeps the producer live. Only a proved
+            # read after a definition can share that invocation's frame.
+            names = node.recording_runtime_arg_names
+            reads = _snapshot_loop_reads(node, names & first_use.keys()) if vulkan_control else ()
+            for name in names:
+                if name not in reads:
+                    non_readers.add(name)
                 uses[name] = uses.get(name, 0) + 1
             continue
-        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
-        if any(ir.opaque for ir in effects):
-            # Sequential action runs retain their conservative definition
-            # IR. Recover effects locally only for one-to-one recorded
-            # kernels, without changing the selected recipe or control IR.
-            sources = getattr(node.compiled_graph, "_physical_jit_execution_sources", ())
-            if len(sources) == node.dispatch_count and all(
-                source[0] == "dispatch" and source[1] is dispatch.kernel
-                and [a.name for a in source[2]] == [a.name for a in dispatch.args]
-                for source, dispatch in zip(sources, node.recording_dispatches)
-            ):
-                effects = _compiled_dispatch_ir_nodes(node.compiled_graph, effects)
+        effects = _snapshot_dispatch_effects(node)
         for dispatch, ir in zip(node.recording_dispatches, effects):
             records.append((position, dispatch, ir))
             for arg in dispatch.args:
@@ -6154,11 +6192,8 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                 if name in private:
                     if name not in first_use:
                         first_use[name] = dispatch
-                    else:
-                        accesses = [e for e in ir.effects if e.resource == name]
-                        if (ir.opaque or not accesses or first_use[name] is dispatch
-                                or any(not e.runtime_bound or e.access != GraphAccess.READ for e in accesses)):
-                            non_readers.add(name)
+                    elif first_use[name] is dispatch or not _snapshot_reads_only(ir, name):
+                        non_readers.add(name)
                 uses[name] = uses.get(name, 0) + 1
 
     # A producer must be the sole remaining use of each destination. Only
@@ -6177,10 +6212,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             and all(first_snapshot.get(name, position + 1) > position for name in outputs)
         ):
             optional = all(uses.get(name) == 1 for name in outputs)
-            # Only ordinary downstream reads may share a slot-local frame.
             # The whole set of private scalars must qualify at admission.
             rotate = (
-                not optional and fresh is not None and spec.structured_control_count == 1
+                not optional and fresh is not None
+                and (spec.structured_control_count == 1 or vulkan_control)
                 and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
             )
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
