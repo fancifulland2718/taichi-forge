@@ -14147,7 +14147,7 @@ class _CudaWhileSubmissionRegion:
         if without_snapshot not in caches:
             caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
         self._conditional_cache = caches[without_snapshot]
-        self._last_conditional_cache = self._conditional_cache
+        self._last_cache = self._conditional_cache
         self._snapshots = []
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
@@ -14179,21 +14179,38 @@ class _CudaWhileSubmissionRegion:
         self.prefix_count = count(prefix)
         self.suffix_count = count(after)
 
-    def try_masked(self, context):
+    def _bindings_and_cache(self, context, probe_slot, *, masked):
+        args = context.flattened_args(self.runtime_arg_names)
+        if not masked and not self._snapshots:
+            return args, self._conditional_cache
+        key = self.without_snapshot
+        if self._snapshots:
+            # Both routes consume the same admitted frame. A new slot
+            # changes all destinations, never the loop's repeated span.
+            args = dict(args)
+            for snapshot, private in self._snapshots:
+                frame = snapshot._active_buffers.arguments
+                for name, source in private:
+                    args[name] = frame[source]
+            key = ("capture", probe_slot)
+        caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
+        if key not in caches:
+            caches[key] = _ti_core.CompiledGraphJITCache()
+        return args, caches[key]
+
+    def try_masked(self, context, probe_slot=None):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         if predicate is None:
             return False
-        caches = control._trial_masked_caches
-        if self.without_snapshot not in caches:
-            caches[self.without_snapshot] = _ti_core.CompiledGraphJITCache()
+        args, cache = self._bindings_and_cache(context, probe_slot, masked=True)
         if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
-            context.compile_config(), context.flattened_args(self.runtime_arg_names),
-            caches[self.without_snapshot], predicate, control.max_iterations,
+            context.compile_config(), args, cache, predicate, control.max_iterations,
             self.prefix_count, self.suffix_count, control.condition_dispatch_count, True,
         ):
             control._last_report = None
             self.policy.shared_prepared = True
+            self._last_cache = cache
             self.last_combined = self.last_masked = True
             return True
         # A declined capture launched nothing. Never catch and retry
@@ -14202,31 +14219,16 @@ class _CudaWhileSubmissionRegion:
         return False
 
     def run(self, context, temporaries=None, *, probe_slot=None):
-        if self.policy is not None and self.policy.masked and self.try_masked(context):
+        if self.policy is not None and self.policy.masked and self.try_masked(context, probe_slot):
             return
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         self.last_combined = self.last_masked = False
         if predicate is not None:
             config = context.compile_config()
-            args = context.flattened_args(self.runtime_arg_names)
+            args, cache = self._bindings_and_cache(context, probe_slot, masked=False)
             bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
             adaptive = self.policy is not None and self.policy.active
-            # Changing one suffix scalar can invalidate the entire CUDA
-            # conditional graph. Keep a separate capture only for regions
-            # actually using the bounded slot-local bindings.
-            cache = self._conditional_cache
-            if self._snapshots:
-                args = dict(args)
-                for snapshot, private in self._snapshots:
-                    frame = snapshot._active_buffers.arguments
-                    for key, source in private:
-                        args[key] = frame[source]
-                key = ("capture", probe_slot)
-                caches = control._native_region_caches
-                if key not in caches:
-                    caches[key] = _ti_core.CompiledGraphJITCache()
-                cache = caches[key]
             if adaptive:
                 submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
                     config, args, cache, *bounds,
@@ -14245,7 +14247,7 @@ class _CudaWhileSubmissionRegion:
                     # Keep the existing registration for this graph instead.
                     self.policy.interrupt(disable=True)
                 control._last_report = None
-                self._last_conditional_cache = cache
+                self._last_cache = cache
                 self.last_combined = True
                 return
         for node in self.nodes:
@@ -14257,12 +14259,7 @@ class _CudaWhileSubmissionRegion:
     def control_path(self):
         # A completed batch may already have chosen the next route. Attribute
         # the submission just executed, never that pending decision.
-        if self.last_masked:
-            cache = self.control._trial_masked_caches[self.without_snapshot]
-        elif self.last_combined:
-            cache = self._last_conditional_cache
-        else:
-            cache = self.control._native_jit_cache
+        cache = self._last_cache if self.last_combined else self.control._native_jit_cache
         return cache._debug_graph_stats(False)["last_path"]
 
 
@@ -14444,17 +14441,26 @@ class _GraphExecutable:
             return
         region = next(n for n in self._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
         nodes = tuple(_ordered_submission_nodes(spec.nodes))
-        if region.policy is not None or any(
+        if any(
             not _plain_snapshot_segment(node) or node.publication_variant is not None
             for node in nodes if node is not region.control and not isinstance(node, _CompiledObservationGraphNode)
         ):
             return
+        retained = self._without_snapshots(nodes)
+        if region.policy is not None and spec.observation_count == 1 and retained == region.nodes:
+            # An isolated edge snapshot does not split this adaptive payload.
+            return
         index = nodes.index(region.control)
         self._probe_region = _CudaWhileSubmissionRegion(nodes[:index], region.control, nodes[index + 1:])
+        self._probe_region.policy = region.policy
         # The absence of a snapshot removes only its packing commands.
         # Reuse the original liveness proof for any omitted producers.
-        if len(self._idle_regions) != 1:
-            self._idle_regions = _cuda_while_submission_regions(self._without_snapshots(nodes), without_snapshot=True)
+        if retained == region.nodes:
+            self._idle_regions = (region,)
+        elif len(self._idle_regions) != 1:
+            self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
+        self._idle_regions[0].policy = region.policy
+        self._masked_idle_region = None
 
     def _without_snapshots(self, nodes):
         return tuple(

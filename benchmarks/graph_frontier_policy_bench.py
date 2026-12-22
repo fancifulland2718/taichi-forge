@@ -163,8 +163,9 @@ def main():
             control = graph._spec.structured_while_roots[0]
             row["policy"] = dict(
                 direct_predicate={
-                    "idle" if idle else "normal": cache._debug_graph_stats(False)["masked_direct_predicate"]
-                    for idle, cache in control._trial_masked_caches.items()
+                    (f"capture_{key[1]}" if isinstance(key, tuple) else "idle" if key else "normal"):
+                        cache._debug_graph_stats(False)["masked_direct_predicate"]
+                    for key, cache in control._trial_masked_caches.items()
                 },
                 decisions=policy.decisions, masked_batches=policy.masked_batches,
                 selected=policy.selected, disabled=policy.disabled,

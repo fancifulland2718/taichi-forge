@@ -487,13 +487,14 @@ def test_superseded_private_capture_cannot_recycle_a_busy_slot(monkeypatch):
     graph.close()
 
 
-@pytest.mark.parametrize("budget", [0, 4])
+@pytest.mark.parametrize("budget,adaptive", [(0, False), (4, False), (4, True)])
 @test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
-def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget):
+def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget, adaptive):
     from taichi_forge.graph._graph import _cuda_structured_control_routes
 
-    if "cuda_conditional_graph" not in _cuda_structured_control_routes():
-        pytest.skip("CUDA conditional graphs required")
+    routes = _cuda_structured_control_routes()
+    if "cuda_conditional_graph" not in routes or (adaptive and len(routes) != 2):
+        pytest.skip("CUDA control routes unavailable")
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
 
     @ti.kernel
@@ -519,7 +520,7 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
     body = builder.create_sequential()
     body.dispatch(advance, x, counter)
     builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=budget,
-                       control_inputs=(counter, limit), carried_state=(x, counter))
+                       control_inputs=(counter, limit), carried_state=(x, counter), masked_execution=adaptive)
     builder.dispatch(consume, counter, x, result)
     builder.observe(epoch, counter, result, name="current")
     builder.dispatch(finish, epoch, copy, result)
@@ -527,6 +528,15 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
     graph = builder.compile()
     region = graph._instance._executable._probe_region
     assert region is not None
+    if adaptive:
+        begin = graph._control_policy.begin
+
+        def choose(*inputs):
+            serial = begin(*inputs)
+            graph._control_policy.masked = masked
+            return serial
+
+        monkeypatch.setattr(graph._control_policy, "begin", choose)
     args["epoch"].fill(0)
     alias = "__ti_snapshot_0_destination_0"
     other = args[alias]
@@ -540,7 +550,8 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
         depth = min(value, budget)
         result_value = 11 * depth
         final = result_value + 7 if same else result_value
-        frame = graph.bind(args) if index % 3 else args
+        masked = adaptive and index in (1, 2, 3, 6)
+        frame = graph.bind(args) if adaptive or index % 3 else args
         mode = True if index < 2 else "requested"
         if index % 2 == 0 and mode == "requested":
             graph.request_observation()
@@ -548,6 +559,8 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
         ticket = graph.submit(frame, observations=mode)
         ticket.wait()
         assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+        path = next(s.last_path for s in graph.execution_stats().segments if s.kind == "while")
+        assert path.startswith("cuda_masked_") == masked
         assert args["result"][None] == final and args["epoch"][None] == index + 1
         assert args["predicate"][None] == int(value > budget)
         expected = {
@@ -565,5 +578,9 @@ def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
     assert graph.execution_stats().memory.observation_arena_slots == 3
-    assert len([k for k in region.control._native_region_caches if isinstance(k, tuple)]) == 3
+    normal = region.control._native_region_caches
+    trials = region.control._trial_masked_caches
+    assert {k for k in normal.keys() | trials.keys() if isinstance(k, tuple)} == {("capture", i) for i in range(3)}
+    if adaptive:
+        assert trials[("capture", 2)] is not normal[("capture", 2)]
     graph.close()
