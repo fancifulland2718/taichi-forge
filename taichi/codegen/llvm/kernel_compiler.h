@@ -8,6 +8,7 @@ namespace taichi::lang {
 namespace LLVM {
 
 class FunctionCodeCache;
+class DenseJitCache;
 
 class KernelCompiler : public lang::KernelCompiler {
  public:
@@ -29,6 +30,7 @@ class KernelCompiler : public lang::KernelCompiler {
   Config config_;
   // Program-owned JIT reuse; no disk artifacts or executable resource leases.
   std::shared_ptr<FunctionCodeCache> function_code_cache_;
+  std::shared_ptr<DenseJitCache> dense_cache_;
 };
 
 }  // namespace LLVM

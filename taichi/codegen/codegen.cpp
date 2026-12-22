@@ -8,6 +8,7 @@
 
 #if defined(TI_WITH_LLVM)
 #include "taichi/codegen/cpu/codegen_cpu.h"
+#include "taichi/codegen/cpu/dense_jit_cache.h"
 #include "taichi/codegen/llvm/cuda_root_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
@@ -87,7 +88,8 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module() {
 }
 
 LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module(
-    std::vector<int> &used_tree_ids) {
+    std::vector<int> &used_tree_ids,
+    LLVM::DenseJitCache *dense_cache) {
   auto block = dynamic_cast<Block *>(ir);
   auto &worker = get_llvm_program(kernel->program)->compilation_workers;
   TI_ASSERT(block);
@@ -170,7 +172,11 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module(
   }
   {
     TI_COMPILE_PROFILER("cpp.compile.llvm.optimize_linked_module");
-    optimize_module(llvm_compiled_kernel.module.get());
+    auto optimize = [&](llvm::Module *module) { optimize_module(module); };
+    if (!dense_cache ||
+        !dense_cache->try_optimize(llvm_compiled_kernel, used_tree_ids,
+                                   compile_config_, optimize))
+      optimize(llvm_compiled_kernel.module.get());
   }
   return llvm_compiled_kernel;
 }
