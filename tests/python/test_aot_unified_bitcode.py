@@ -832,6 +832,53 @@ def test_unified_vulkan_rebinds_pitches_without_freezing_adjacent_storage(tmp_pa
             np.testing.assert_array_equal(pad.to_numpy(), np.full(17, 77))
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_ndrange_keeps_address_width_live(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    vec = ti.types.ndarray(ti.i32, 1)
+    matrix = ti.types.ndarray(ti.i32, 2)
+
+    @ti.kernel
+    def scatter(ids: vec, src: matrix, out: vec):
+        for i, j in ti.ndrange(ids.shape[0], src.shape[1]):
+            out[ids[i] * src.shape[1] + j] = src[i, j]
+
+    @ti.kernel
+    def numeric(ids: vec, src: matrix, out: vec):
+        for i, j in ti.ndrange(ids.shape[0], src.shape[1]):
+            out[ids[i] * src.shape[1] + j] = src[i, j] + src.shape[1]
+
+    source = ti.aot.Module(artifact_format="unified-bc-library")
+    source.add_kernel(scatter)
+    source.add_kernel(numeric)
+    path = tmp_path / "scatter.tcm"
+    source.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        ids = stack.enter_context(closing(runtime.ndarray("i32", 2)))
+        ids.from_numpy(np.array([1, 0], dtype=np.int32))
+        for name in ("scatter", "numeric"):
+            kernel = module.kernel(name)
+            for step, width in enumerate((3, 11, 257, 7, 3)):
+                src = stack.enter_context(closing(runtime.ndarray("i32", (2, width))))
+                out = stack.enter_context(closing(runtime.ndarray("i32", 2 * width)))
+                values = np.arange(2 * width, dtype=np.int32).reshape(2, width) + step
+                src.from_numpy(values)
+                with ti.compile_profile() as profile, kernel.bind(ids, src, out).prepare(specialize=True) as call:
+                    with closing(call.submit()) as ticket:
+                        ticket.wait()
+                expected = values[::-1].ravel() + (width if name == "numeric" else 0)
+                np.testing.assert_array_equal(out.to_numpy(), expected)
+                compiled = any(r["path"].endswith("cpp.compile.kernel")
+                               for r in profile.records(include_python=False))
+                limit = 4 if name == "numeric" else (1 if arch == "cuda" else 2)
+                assert compiled == (step < limit), (name, width)
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_unified_cuda_reuses_reverse_grid_without_reusing_gradients(tmp_path):
     from contextlib import ExitStack, closing

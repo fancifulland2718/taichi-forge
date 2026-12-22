@@ -407,21 +407,23 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   return extents;
 }
 
-// CUDA and Vulkan can launch an immutable host range directly, including checked
-// expressions of multiple extents. Prove that every use of a shape read
-// feeds such a range. A body use, even through a shared intermediate,
-// keeps that descriptor path eligible for exact specialization.
-std::set<Stmt *> gpu_dispatch_extents(Kernel &kernel,
-                                      const CompileConfig &config) {
+// Find descriptor reads feeding checked parallel bounds, including the
+// product of spans in an ndrange. Additional loads in the loop body are
+// checked separately against the same descriptor path.
+std::set<Stmt *> parallel_dispatch_extents(Kernel &kernel,
+                                           const CompileConfig &config) {
   auto *root = kernel.ir->as<Block>();
   if (config.debug || (kernel.autodiff_mode != AutodiffMode::kNone &&
                        kernel.autodiff_mode != AutodiffMode::kReverse))
     return {};
 
   // Check the source rank before resolving any host descriptor offsets.
-  // Only the leading extent is independent of dense addressing pitches.
+  // Keep the existing CPU policy for direct leading extents.
+  const bool cpu = arch_is_cpu(kernel.arch);
   bool candidate = false;
+  bool has_range = false;
   for (const auto &stmt : root->statements) {
+    has_range |= stmt->is<RangeForStmt>();
     auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
     if (!shape)
       continue;
@@ -431,9 +433,9 @@ std::set<Stmt *> gpu_dispatch_extents(Kernel &kernel,
         param->second.total_dim <= param->second.element_shape.size() ||
         unsigned(shape->axis) >= param->second.total_dim - param->second.element_shape.size())
       return {};
-    candidate |= shape->axis == 0;
+    candidate |= !cpu || shape->axis > 0;
   }
-  if (!candidate)
+  if (!candidate || !has_range)
     return {};
 
   // Cooperative code can require a particular launch configuration or
@@ -469,7 +471,7 @@ std::set<Stmt *> gpu_dispatch_extents(Kernel &kernel,
       continue;
     dispatch.insert(stmt);
     if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
-        shape && shape->axis == 0)
+        shape && (!cpu || shape->axis > 0))
       extents.insert(stmt);
   }
   return extents;
@@ -499,6 +501,46 @@ bool compares_loaded_index(Stmt *user, Stmt *extent) {
   auto *load = index ? index->cast<GlobalLoadStmt>() : nullptr;
   return load && load->src->is<ExternalPtrStmt>() &&
          load->src->ret_type.ptr_removed() == PrimitiveType::i32;
+}
+
+// An inner dimension can be read again to recover coordinates from the
+// flat iteration index and to select a destination row. Follow every use
+// through integer arithmetic. Addresses consume the index, not the value
+// subsequently loaded or stored. Never delete or simplify the arithmetic.
+bool feeds_only_indices(Stmt *extent, const StmtUseIndex &uses) {
+  std::vector<Stmt *> work{extent};
+  std::set<Stmt *> visited;
+  while (!work.empty()) {
+    auto *stmt = work.back();
+    work.pop_back();
+    if (!visited.insert(stmt).second)
+      continue;
+    const auto &users = uses.users(stmt);
+    if (users.empty())
+      return false;
+    for (auto *user : users) {
+      if (auto *ptr = user->cast<ExternalPtrStmt>()) {
+        if (std::find(ptr->indices.begin(), ptr->indices.end(), stmt) == ptr->indices.end())
+          return false;
+        continue;
+      }
+      auto *op = user->cast<BinaryOpStmt>();
+      if (!op || op->is_bit_vectorized || op->ret_type != PrimitiveType::i32)
+        return false;
+      switch (op->op_type) {
+        case BinaryOpType::add:
+        case BinaryOpType::sub:
+        case BinaryOpType::mul:
+        case BinaryOpType::max:
+        case BinaryOpType::floordiv:
+          work.push_back(op);
+          break;
+        default:
+          return false;
+      }
+    }
+  }
+  return true;
 }
 
 // Different reads of the same ABI word may have different consumers,
@@ -533,10 +575,16 @@ RuntimePaths collect_runtime_paths(Block *root,
     }
     return false;
   });
-  // Build the full index only for a possible data-dependent check.
+  // Build the full index only for a possible address or data-dependent check.
   // Container operands (e.g. a nested loop bound) must also veto reuse.
   StmtUseIndex uses;
   for (auto *extent : pending) {
+    if (extent->axis > 0 && paths.count(shape_path(*extent))) {
+      if (!uses.valid())
+        uses.rebuild(root);
+      if (feeds_only_indices(extent, uses))
+        continue;
+    }
     if (has_check && extent->axis == 0 && extent->arg_id.size() == 1) {
       if (!uses.valid())
         uses.rebuild(root);
@@ -1110,7 +1158,7 @@ class UnifiedModule final : public aot::Module {
         auto source = read_generic(needs_binding);
         if (needs_binding)
           return RuntimePaths{};
-        const auto extents = gpu_dispatch_extents(*source, cfg);
+        const auto extents = parallel_dispatch_extents(*source, cfg);
         return collect_runtime_paths(source->ir->as<Block>(), extents, true, [](Stmt *) {});
       };
     }
@@ -1282,7 +1330,7 @@ class UnifiedModule final : public aot::Module {
               TI_ERROR_IF(axis < 0 || axis >= rank, "Invalid unified array axis");
               std::vector<int> path{slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis};
               reads.insert(path);
-              if (axis == 0 && !cfg.debug && ports.prove_strides)
+              if (!cfg.debug && ports.prove_strides)
                 first_dispatch_counts_[name].try_emplace(path);
             }
             bool supported = ports.prove_strides;
@@ -1303,10 +1351,10 @@ class UnifiedModule final : public aot::Module {
       note_gradients(*kernel);
       std::set<Stmt *> dispatch_extents;
       if (!needs_bound_device && absent.empty()) {
+        if (arch_is_cpu(arch()) || arch() == Arch::cuda || arch() == Arch::vulkan)
+          dispatch_extents = parallel_dispatch_extents(*kernel, cfg);
         if (arch_is_cpu(arch()))
-          dispatch_extents = cpu_dispatch_extents(kernel->ir->as<Block>());
-        else if (arch() == Arch::cuda || arch() == Arch::vulkan)
-          dispatch_extents = gpu_dispatch_extents(*kernel, cfg);
+          dispatch_extents.merge(cpu_dispatch_extents(kernel->ir->as<Block>()));
       }
       auto observe = [&](Stmt *stmt) {
         if (auto *arg = stmt->cast<ArgLoadStmt>()) {
