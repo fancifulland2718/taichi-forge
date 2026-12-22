@@ -374,3 +374,51 @@ def test_control_probe_rotates_only_complete_private_chains(monkeypatch):
         assert held.observations()["sample"] == dict(score=25, counter=2)
         assert graph.execution_stats().memory.workspace_lane_acquisitions == (5 if reader else 1)
         graph.close()
+
+
+@test_utils.test(arch=[ti.cuda], offline_cache=False, debug=False)
+def test_conditional_display_packs_before_cleanup_and_falls_back_once(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(mixed=True, derived=True)
+    bound = graph.bind(args)
+    region = graph._instance._executable._probe_region
+    if region is None:
+        graph.close()
+        pytest.skip("Requires CUDA conditional graph support")
+    args["limit"].fill(3)
+    for _ in range(3):
+        before = ti.runtime.stats().submission.graph_backend_submissions
+        ticket = graph.submit(bound, observations="latest")
+        assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+    ticket.wait()
+    assert graph.poll_observations().values["sample"] == dict(score=49, counter=3)
+    assert args["saved"][None] == 4 and args["result"][None] == 33
+    assert args["x"].to_numpy().tolist() == [-1, -3]
+    captures = [key for key in region.control._native_region_caches if isinstance(key, tuple)]
+    assert len(captures) == 3
+
+    class Decline:
+        def jit_submit_bounded_cuda_region_cached(self, *args):
+            return False
+
+    class Failed:
+        def jit_submit_bounded_cuda_region_cached(self, *args):
+            raise RuntimeError("capture failed")
+
+    args["limit"].fill(1)
+    graph.request_observation()
+    with monkeypatch.context() as patch:
+        patch.setattr(region, "compiled_graph", Failed())
+        with pytest.raises(RuntimeError, match="capture failed"):
+            graph.submit(bound, observations="requested")
+        assert graph.latest_observation_stats()["request_pending"]
+        assert args["result"][None] == 33
+        patch.setattr(region, "compiled_graph", Decline())
+        graph.submit(bound, observations="requested").wait()
+        assert graph.poll_observations().values["sample"] == dict(score=9, counter=1)
+        assert args["result"][None] == 11 and args["saved"][None] == 2
+    args["limit"].fill(7)
+    graph.submit(bound, observations="latest").wait()
+    assert graph.poll_observations().values["sample"] == dict(score=81, counter=4)
+    assert args["producer_predicate"][None] == 1
+    graph.close()

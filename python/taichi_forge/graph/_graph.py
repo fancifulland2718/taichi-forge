@@ -870,6 +870,14 @@ class _GraphObservationArenaLease:
         self._state = None
         return state
 
+    @property
+    def probe_slot(self):
+        return self._state._slot["index"]
+
+    @property
+    def has_probe(self):
+        return "probe" in self._state._slot
+
     def with_local_probe(self, prepared, spec):
         # Reclamation of this slot already requires completion, including
         # discarded samples. Keep scratch out of the packed readback sources.
@@ -886,6 +894,7 @@ class _GraphObservationArenaLease:
             prepared,
             arguments={**prepared.arguments, **slot["probe"]},
             flattened_args=None if frame is None else {**frame, **slot["probe_frame"]},
+            probe_slot=slot["index"],
         )
 
     def enqueue_tail_readback(self):
@@ -949,6 +958,7 @@ class _GraphObservationArena:
             bindings[node.name] = node_bindings
             payload_bytes += node_bytes
         slot = {
+            "index": len(self._slots),
             "bindings": bindings,
             "payload_bytes": payload_bytes,
             "state": None,
@@ -6174,6 +6184,28 @@ def _optional_control_segments(spec):
     return variants
 
 
+def _record_snapshot(capture, node, reserved, index):
+    """Record the existing pack kernels with collision-free private names."""
+    remap = dict(node._pack_inputs)
+    private = {}
+    for kernel, args, label in node._pack_dispatches:
+        for arg in args:
+            if arg.name in remap:
+                continue
+            key = f"__ti_snapshot_{index}_{arg.name}"
+            while key in reserved:
+                key += "_"
+            reserved.add(key)
+            private[key] = arg.name
+            remap[arg.name] = (
+                Arg(ArgKind.SCALAR, key, arg.dtype())
+                if arg.tag == ArgKind.SCALAR
+                else Arg(ArgKind.NDARRAY, key, arg.dtype(), ndim=1)
+            )
+        capture.dispatch(kernel, tuple(remap[arg.name] for arg in args), label)
+    return tuple(private.items())
+
+
 class _ObservationReplay:
     """Record an ordered payload with and without its inline snapshot dispatches."""
 
@@ -6229,24 +6261,8 @@ class _ObservationReplay:
                     if id(dispatch) not in skip:
                         payload.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
                 continue
-            remap = dict(node._pack_inputs)
-            private = {}
-            for kernel, args, label in node._pack_dispatches:
-                for arg in args:
-                    if arg.name in remap:
-                        continue
-                    key = f"__ti_snapshot_{len(self.snapshots)}_{arg.name}"
-                    while key in reserved:
-                        key += "_"
-                    reserved.add(key)
-                    private[key] = arg.name
-                    remap[arg.name] = (
-                        Arg(ArgKind.SCALAR, key, arg.dtype())
-                        if arg.tag == ArgKind.SCALAR
-                        else Arg(ArgKind.NDARRAY, key, arg.dtype(), ndim=1)
-                    )
-                capture.dispatch(kernel, tuple(remap[arg.name] for arg in args), label)
-            self.snapshots.append((node, tuple(private.items())))
+            private = _record_snapshot(capture, node, reserved, len(self.snapshots))
+            self.snapshots.append((node, private))
         self.graphs = (payload.compile(), capture.compile())
         # A snapshot ring rotates its destinations even with fixed payload
         # bindings. Reusing one cache would patch the entire replay each step.
@@ -11471,6 +11487,7 @@ class _PreparedGraphInvocation:
     binding_version: object = None
     native_actions: object = None
     reuse_publications: bool = False
+    probe_slot: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -14130,18 +14147,30 @@ class _CudaWhileSubmissionRegion:
         if without_snapshot not in caches:
             caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
         self._conditional_cache = caches[without_snapshot]
+        self._last_conditional_cache = self._conditional_cache
+        self._has_private_args = any(getattr(node, "fixed_runtime_args", None) for node in (*before, *after))
+        self._snapshot = None
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
         parts = (*prefix, *body, *after)
         builder = _new_runtime_graph_builder(())
+        self.runtime_arg_names = frozenset().union(*(
+            node.runtime_arg_names if isinstance(node, _CompiledObservationGraphNode)
+            else node.recording_runtime_arg_names for node in parts
+        ))
         for node in parts:
+            if isinstance(node, _CompiledObservationGraphNode):
+                self._snapshot = node, _record_snapshot(builder, node, set(self.runtime_arg_names), 0)
+                continue
             dispatches = node.recording_dispatches
             for dispatch, ir_node in zip(dispatches, _recording_dispatch_ir_nodes(node, len(dispatches))):
                 _record_backend_dispatch(builder, "cuda", dispatch, ir_node)
         self.compiled_graph = builder.compile()
         self.prefix_count = sum(node.dispatch_count for node in prefix)
-        self.suffix_count = sum(node.dispatch_count for node in after)
-        self.runtime_arg_names = frozenset().union(*(node.recording_runtime_arg_names for node in parts))
+        self.suffix_count = sum(
+            node.physical_dispatch_count if isinstance(node, _CompiledObservationGraphNode) else node.dispatch_count
+            for node in after
+        )
 
     def try_masked(self, context):
         control = self.control
@@ -14165,7 +14194,7 @@ class _CudaWhileSubmissionRegion:
         self.policy.interrupt(disable=True)
         return False
 
-    def run(self, context, temporaries=None):
+    def run(self, context, temporaries=None, *, probe_slot=None):
         if self.policy is not None and self.policy.masked and self.try_masked(context):
             return
         control = self.control
@@ -14176,14 +14205,30 @@ class _CudaWhileSubmissionRegion:
             args = context.flattened_args(self.runtime_arg_names)
             bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
             adaptive = self.policy is not None and self.policy.active
+            # Changing one suffix scalar can invalidate the entire CUDA
+            # conditional graph. Keep a separate capture only for regions
+            # actually using the bounded slot-local bindings.
+            cache = self._conditional_cache
+            if self._snapshot is not None:
+                snapshot, private = self._snapshot
+                frame = snapshot._active_buffers.arguments
+                args = dict(args)
+                for key, source in private:
+                    args[key] = frame[source]
+            if probe_slot is not None and (self._has_private_args or self._snapshot is not None):
+                key = ("capture" if self._snapshot is not None else "probe", probe_slot)
+                caches = control._native_region_caches
+                if key not in caches:
+                    caches[key] = _ti_core.CompiledGraphJITCache()
+                cache = caches[key]
             if adaptive:
                 submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
-                    config, args, self._conditional_cache, *bounds,
+                    config, args, cache, *bounds,
                     control.condition_dispatch_count, False,
                 )
             else:
                 submitted = self.compiled_graph.jit_submit_bounded_cuda_region_cached(
-                    config, args, self._conditional_cache, *bounds
+                    config, args, cache, *bounds
                 )
             if submitted:
                 if adaptive:
@@ -14194,6 +14239,7 @@ class _CudaWhileSubmissionRegion:
                     # Keep the existing registration for this graph instead.
                     self.policy.interrupt(disable=True)
                 control._last_report = None
+                self._last_conditional_cache = cache
                 self.last_combined = True
                 return
         for node in self.nodes:
@@ -14208,7 +14254,7 @@ class _CudaWhileSubmissionRegion:
         if self.last_masked:
             cache = self.control._trial_masked_caches[self.without_snapshot]
         elif self.last_combined:
-            cache = self._conditional_cache
+            cache = self._last_conditional_cache
         else:
             cache = self.control._native_jit_cache
         return cache._debug_graph_stats(False)["last_path"]
@@ -14360,6 +14406,7 @@ class _GraphExecutable:
         self._cuda_submission_regions = _cuda_while_submission_regions(flattened, pure)
         self._idle_regions = ()
         self._masked_idle_region = None
+        self._probe_region = None
         self._idle_steps = ()
         self.payload_without_workspace = False
         if optional:
@@ -14375,6 +14422,22 @@ class _GraphExecutable:
                 self._idle_regions = self._without_snapshots(self._cuda_submission_regions)
             else:
                 self._idle_steps = self._build_submission_steps(retained)
+
+    def prepare_probe_region(self):
+        # Only a straight-line suffix after one ordinary conditional WHILE.
+        # The optional producer proof already checked every non-control
+        # segment. Keep adaptive trials on their original pair of graphs.
+        if (
+            not self._cuda_submission_regions
+            or self.spec.observation_count != 1
+            or self.spec.structured_control_count != 1
+        ):
+            return
+        nodes = tuple(_ordered_submission_nodes(self.spec.nodes))
+        region = next(n for n in self._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+        index = nodes.index(region.control)
+        if region.policy is None and nodes.index(self.spec.observation_nodes[0]) > index:
+            self._probe_region = _CudaWhileSubmissionRegion(nodes[:index], region.control, nodes[index + 1:])
 
     def _without_snapshots(self, nodes):
         return tuple(
@@ -14487,8 +14550,13 @@ class _GraphExecutable:
                     self.last_snapshot_skipped = True
                     return
                 regions = self._idle_regions if idle else self._cuda_submission_regions
+                probe_slot = prepared.probe_slot if context is not None else None
+                if probe_slot is not None and self._probe_region is not None:
+                    regions = (self._probe_region,)
                 for node in regions:
-                    if _is_structured_control_node(node):
+                    if isinstance(node, _CudaWhileSubmissionRegion) and probe_slot is not None:
+                        node.run(context, temporaries, probe_slot=probe_slot)
+                    elif _is_structured_control_node(node):
                         node.run_for_submission(context, temporaries)
                     else:
                         node.run(context, temporaries)
@@ -20552,6 +20620,12 @@ class Graph:
             and not getattr(self._spec, "_storage_plans", ())
             and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
         )
+        if (
+            self._slot_local_probes
+            and self._instance._executable is not None
+            and self._instance._observation_arena.capacity > 1
+        ):
+            self._instance._executable.prepare_probe_region()
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -21462,11 +21536,9 @@ class Graph:
                 # A second admitted display must not wait on the canonical
                 # scalar or replace its completion. Exact and explicit lane
                 # submissions retain the normal reservation protocol.
-                local_probe = (
-                    early_slot
-                    and observation_lease is not None
-                    and self._slot_local_probes
-                    and not self._instance.exclusive_internal_storage_available
+                slot_capture = early_slot and observation_lease is not None and self._slot_local_probes
+                local_probe = slot_capture and (
+                    observation_lease.has_probe or not self._instance.exclusive_internal_storage_available
                 )
                 skip_workspace = skip_workspace or local_probe
                 if skip_workspace:
@@ -21527,6 +21599,12 @@ class Graph:
                     )
                     if local_probe:
                         prepared = observation_lease.with_local_probe(prepared, self._spec)
+                    elif (
+                        slot_capture
+                        and submission_instance._executable is not None
+                        and submission_instance._executable._probe_region is not None
+                    ):
+                        prepared = replace(prepared, probe_slot=observation_lease.probe_slot)
                     if self._spec.publication_guard is not None and not telemetry_enabled:
                         prepared = replace(
                             prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)
