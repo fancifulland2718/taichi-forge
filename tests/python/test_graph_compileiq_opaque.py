@@ -783,7 +783,12 @@ def test_modified_compileiq_exhausts_complete_graph_bounded_recipes():
         return builder.compile()
 
     baseline = build()
-    plans = compileiq_recipe_search(baseline)
+    from tests.compileiq_fixtures import bounded_recipe_search
+
+    mixed = compileiq_recipe_search(baseline)
+    assert mixed.search_space.provider_namespace == "taichi_forge.graph.complete_recipe"
+    assert {"bounded_execution", "kernel_configuration"} <= set(mixed.manifest()["families"])
+    plans = bounded_recipe_search(baseline)
     manifest = plans.manifest()
     assert (
         plans.search_space.provider_namespace == "taichi_forge.graph.bounded_execution"
@@ -850,12 +855,13 @@ def test_modified_compileiq_exhausts_complete_graph_bounded_recipes():
     assert selected.bounded_recipe_manifest.strategy == "logical_exact"
 
     forced = build(physical_grid="capacity")
-    forced_search = compileiq_recipe_search(forced)
+    assert "bounded_execution" not in compileiq_recipe_search(forced).manifest()["families"]
+    forced_search = bounded_recipe_search(forced)
     assert forced_search.recipe_ids == (forced_search.baseline_recipe_id,)
     assert forced_search.manifest()["families"] == ()
 
     single = build(consumer_count=1)
-    single_plans = compileiq_recipe_search(single)
+    single_plans = bounded_recipe_search(single)
     assert {
         recipe["bounded_recipe_manifest"]["strategy"]
         for recipe in single_plans.manifest()["recipes"]
