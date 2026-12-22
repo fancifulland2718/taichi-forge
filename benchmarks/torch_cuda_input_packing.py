@@ -46,8 +46,44 @@ def pool(image):
     return functional.avg_pool2d(image, kernel_size=2, stride=2)
 
 
+def pool_as_rgb(image):
+    return pool(image).permute(1, 2, 0)
+
+
 def pool_and_pack(image):
-    return pool(image).permute(1, 2, 0).contiguous()
+    return pool_as_rgb(image).contiguous()
+
+
+@ti.kernel
+def composite(pixels: ti.types.ndarray(ti.math.vec4, 2), out: ti.types.ndarray(ti.f32, 2)):
+    for i, j in out:
+        rgba = pixels[i, j]
+        out[i, j] = (rgba[0] + 2 * rgba[1] + 3 * rgba[2]) * rgba[3]
+
+
+def run_rgba(mode, frames, image, rgba, worker, writer, default):
+    """Write RGB in place on a second stream, preserving preexisting alpha."""
+    shared = ti.interop.torch_cuda_view(rgba)
+    rgb = shared[:, :, :3]
+    direct = mode == "views"
+    operation = {"views": pool_as_rgb, "base": pool, "packed": pool_and_pack}[mode]
+    copied = 0
+    with ti.interop.torch_cuda_pipeline(allow_strided=direct) as pipe:
+        for value, out in frames:
+            pipe.launch_batch([(publish, (image, value))])
+            with torch.cuda.stream(worker):
+                pixels = pipe.apply(operation, image)
+            # The compact baseline declares both parents. The view path
+            # passes only the actual inputs and destination to the writer.
+            target = rgb if direct else shared
+            with torch.cuda.stream(writer), pipe.access(reads=(pixels,), writes=(target,)):
+                if mode == "packed":
+                    copied += pixels.nbytes
+                source = pixels.permute(1, 2, 0) if mode == "base" else pixels
+                torch.mul(source, 2.0, out=rgb)
+            pipe.launch_batch([(composite, (rgba, out))])
+    default.synchronize()
+    return copied
 
 
 def pool_rgb(image):
@@ -64,6 +100,7 @@ def main():
     parser.add_argument("--frames", type=int, default=16)
     parser.add_argument("--height", type=int, default=1080)
     parser.add_argument("--width", type=int, default=1920)
+    parser.add_argument("--rgba", action="store_true", help="write RGB into a shared RGBA destination on another stream")
     args = parser.parse_args()
     if args.frames < 1 or min(args.width, args.height) < 4 or args.width % 2 or args.height % 2:
         parser.error("use at least one frame and even dimensions of at least four")
@@ -81,7 +118,7 @@ def main():
     expected = 6 * (levels + rows + 2 * cols) + 11
     frame_bytes = 3 * outputs[0].nbytes
 
-    def run(mode):
+    def run_layout(mode):
         copied = 0
         kernel, source = (publish_rgb, rgb) if mode == "aligned" else (publish, image)
         operation = pool_and_pack if mode == "torch" else pool
@@ -104,13 +141,25 @@ def main():
         default.synchronize()
         return copied
 
-    modes = ("planar", "torch", "batch")
-    rgb.fill(0)
-    if pool_rgb(ti.interop.torch_cuda_view(rgb)).is_contiguous():
-        modes += ("aligned",)
+    if args.rgba:
+        modes = ("base", "packed", "views")
+        writer = torch.cuda.Stream()
+        rgba = ti.ndarray(ti.math.vec4, (args.height // 2, args.width // 2))
+        # The writer doubles RGB. Multiplication by alpha restores the
+        # same expected result and detects an accidental alpha overwrite.
+        rgba.fill(0.5)
+
+        def run(mode):
+            return run_rgba(mode, frames, image, rgba, worker, writer, default)
     else:
-        print("aligned skipped because Torch pooling did not preserve channels-last layout")
-    layout_bytes = {mode: frame_bytes if mode in ("torch", "batch") else 0 for mode in modes}
+        run = run_layout
+        modes = ("planar", "torch", "batch")
+        rgb.fill(0)
+        if pool_rgb(ti.interop.torch_cuda_view(rgb)).is_contiguous():
+            modes += ("aligned",)
+        else:
+            print("aligned skipped because Torch pooling did not preserve channels-last layout")
+    layout_bytes = {mode: frame_bytes if mode in ("torch", "batch", "packed") else 0 for mode in modes}
     samples = {mode: [] for mode in modes}
     for mode in modes:
         copied = run(mode)

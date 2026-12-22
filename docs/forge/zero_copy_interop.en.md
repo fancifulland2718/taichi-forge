@@ -217,6 +217,14 @@ Forge AD, printing, returned scalars and CUDA Graph capture are excluded.
 Inspect `ti.interop.capabilities()["providers"]["torch_cuda"]` for the
 backend and native binding requirements. Runtime checks still apply.
 
+The `cached_array_shapes` capability indicates native shape reuse. In
+immediate batches with only directly borrowed compact Torch arrays, each
+kernel keeps at most two layouts. Reuse requires the same compiled kernel
+object and matching logical shapes for every array. Each call still checks
+layouts and protected ranges, creates a fresh launch context and binds
+current addresses, byte counts and scalars. Mixed arrays, commands that
+need packing and pipeline batches retain individual bindings.
+
 ### Packing noncompact read-only inputs on request
 
 Calling `.contiguous()` before the batch can copy stale data if an earlier
@@ -346,7 +354,8 @@ with torch.cuda.stream(stream):
   on exceptions. Submitted writes are never rolled back. For fresh outputs,
   use `with saves.consume(pipeline=pipe, reads=(late,)):` around
   `torch.autograd.grad` when the combined set of saves and additional inputs
-  is nonempty, compact and covers all shared reads. This registers one read
+  is nonempty, satisfies the pipeline layout rules and covers all shared
+  reads. This registers one read
   stage. Existing gradient buffers and hidden writes need separate declarations.
 - Checks cover direct array arguments of ordinary CUDA kernels, strict
   batches, common mutations of exported arrays and declared
@@ -611,7 +620,7 @@ overwriting a value still saved for backward.
 
 For a staged backward, use
 `first.consume(also=(second,), reads=(late,), pipeline=pipe)` as a single
-read stage under the same compactness and fresh-output rules as above.
+read stage under the same layout and fresh-output rules as above.
 Keep late inputs in `reads`. Omitting a scope can let a subsequent writer
 run before the device finishes reading its values. Stages cannot nest.
 If one scope already covers all the saves, keep using `saves.consume()`.
@@ -658,8 +667,8 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
   `group.consume(pipeline=pipe, reads=(late,))` for a staged read with late
   inputs. This orders all surviving saves in the group, even branches the
   loss does not use. Use smaller groups or explicit `also` lists for tighter
-  control. Stages reject noncompact saves. Use immediate consumption outside
-  the pipeline when appropriate.
+  control. For noncompact saves use `allow_strided=True` or consume outside
+  the pipeline.
 - Groups do not coordinate gradient accumulation across streams. Torch may
   add synchronization when graphs on different streams share a leaf. Keep
   direct borrowing when the last reader is known and writes are ordered.
@@ -876,6 +885,48 @@ storage, legacy cached suballocations and Vulkan CiG are excluded.
 checks still apply to each allocation. Ineligible exports raise without
 copying. Account separately for operator workspace and result allocations.
 
+### Using strided views in Torch stages
+
+If the Torch operator accepts strides, opt into
+`torch_cuda_pipeline(allow_strided=True)`. Here one stream produces a
+transpose and a second writes the odd columns of the original buffer.
+Neither view requires an explicit layout copy.
+
+```python
+a = torch.arange(32, device="cuda", dtype=torch.float32).view(4, 8)
+bank = torch.full((8, 8), -1.0, device="cuda")
+dst = bank[:, 1::2]
+first, second = torch.cuda.Stream(), torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(first):
+        src = pipe.apply(lambda x: x.square().t(), a)
+    with torch.cuda.stream(second), pipe.access(reads=(src,), writes=(dst,)):
+        torch.add(src, 1, out=dst)
+torch.testing.assert_close(dst, a.square().t() + 1)
+torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
+```
+
+- `pipe.apply` can return a view on fresh storage. The pipeline checks
+  for overlap between the result storage and all supplied input storages,
+  including offset DLPack aliases. It tracks the whole new storage as
+  written. The operation must still guarantee freshness. Use
+  `pipe.access(writes=...)` for existing destinations.
+- Reads can broadcast. For writes, axes are checked in increasing stride
+  order. The pipeline rejects ambiguous overlap and broadcast destinations.
+  Dependencies and saved-value checks cover enclosing byte ranges including
+  gaps. Interleaved views may therefore serialize or conflict conservatively.
+  Declare the views used, keep bindings and sizes stable and join all workers.
+- `saves.consume(pipeline=pipe)` accepts strided saved values and late
+  gradient inputs in this mode. Use the forward stream, read shared inputs
+  only and produce fresh results. Check the operator's own layout rules and
+  internal copies. This option does not pack Forge arguments or write back
+  temporary outputs. Kernel input packing still requires `pack_inputs=True`.
+
+Run `python benchmarks/torch_cuda_input_packing.py --rgba` to compare
+declaring the parent buffers, explicitly packing the pooled result and
+passing RGB views directly. All three update RGB in existing RGBA storage
+on a second stream before Forge reads the result.
+
 ### Deferring waits until stages conflict
 
 Group related stages in a `torch_cuda_pipeline()` when the next batch can work
@@ -912,8 +963,8 @@ storage or switch streams within a stage.
   alongside other readers. Treat all others as possible writes. Forge
   batches run on the same default stream.
 - `pipe.apply(operation, *inputs)` invokes a read-only Torch operation on the
-  current stream. Pass all shared inputs explicitly. Return one fresh compact
-  tensor allocated on that stream. Forge registers the result without a staging
+  current stream. Pass all shared inputs explicitly. Return one tensor backed by fresh storage
+  allocated on that stream. By default the result must be compact. Forge registers the result without a staging
   copy. The operation still pays for its computation and allocation. Returning
   an input storage alias raises. Forge cannot detect hidden accesses in closures
   or prove that an allocation is fresh.
@@ -928,8 +979,8 @@ wait or rollback. Join any other streams explicitly. Use these same methods
 for intermediate consumption since stages do not immediately return control
 of the data to the caller stream.
 
-Use ordinary CUDA submissions with compact Torch-owned tensors or eligible
-Forge arrays on one device and one host thread. Only `pipe.launch_batch`
+Use one device and one host thread. Ordinary CUDA submissions require
+compact Torch-owned tensors or eligible Forge arrays by default. Only `pipe.launch_batch`
 can opt into packing noncompact read-only inputs. Do not nest stages, reset
 the runtime or capture a CUDA Graph. The rules for saved values still apply. Each stage records an event.
 Checking conflicts costs more as the number of tracked ranges grows. Long

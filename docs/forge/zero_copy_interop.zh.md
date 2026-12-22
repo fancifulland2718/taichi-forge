@@ -186,6 +186,8 @@ with torch.cuda.stream(stream):
 
 微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
 
+能力项 `cached_array_shapes` 表示原生扩展可以复用形状信息。即时批次中，数组参数均为直接借用的连续 Torch 张量时，每个内核最多保留最近两种形状布局。只有编译后的内核对象和所有逻辑形状都匹配时才复用。每次仍检查布局和保护范围，创建新提交上下文，并重新绑定地址、字节数和标量。换尺寸、切换特化或重置运行时都不会复用错误的布局。混合数组、需要整理的命令和流水线批次仍逐项绑定。
+
 ### 仅为允许复制的输入整理布局
 
 如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用上例，把切片直接交给批次，在第二个内核使用前再复制。
@@ -258,7 +260,7 @@ with torch.cuda.stream(stream):
 ```
 
 - `snapshot=(buffer,)` 选择当前设备上的连续张量或合格的 Forge 原生数组。每次保存的范围与它相交时复制**整个被保存的张量**。未命中的保存值仍按借用处理。步幅视图按含空隙的外包字节区间保守判定。不要在作用域中调整大小或重绑存储。`saved_count`、`snapshot_count`、`snapshot_bytes` 分别统计累计 CUDA 保存次数、快照次数和快照逻辑字节，不含算子工作区。
-- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若只产生新结果，且保存值与额外输入合起来非空、全部连续并覆盖所有共享读取，可以用 `with saves.consume(pipeline=pipe, reads=(late,)):` 包住 `torch.autograd.grad`。这只登记一个读阶段。已有梯度缓冲区和隐式写入需要单独声明。
+- 保存作用域不排序。让前向在数据就绪的流上运行。在相同流上用 `with saves.consume():` 包住反向，自动保活仍需读取的存储，退出时向 Forge 默认流排入返回依赖，包括异常前提交的工作。已发生的写入不会撤销。每次反向都要交接。若只产生新结果，且保存值与额外输入合起来非空、满足流水线的布局要求并覆盖所有共享读取，可以用 `with saves.consume(pipeline=pipe, reads=(late,)):` 包住 `torch.autograd.grad`。这只登记一个读阶段。已有梯度缓冲区和隐式写入需要单独声明。
 - 保护覆盖普通 CUDA 内核的直接数组参数、严格批次、导出数组的常用写入方法及 `pipe.access(writes=...)`。无法证明只读的重叠参数会被拒绝。无法确认地址的受管外部视图也可能被保守拒绝。Torch 原位修改仍检查版本，独立指针别名和第三方写入可能绕过保护。请在提交前声明所有可能写入的缓冲区，或显式快照。声明本身不能证明其他执行队列已经完成。
 - 限单设备、单提交线程的普通 CUDA 操作。此功能占用 Torch 的 `saved_tensors_hooks`，只支持稠密 strided 张量。不要与其他保存钩子、重算、图捕获或运行时重置混用。仅包住会保存共享数据的部分可降低开销。用 `python benchmarks/torch_cuda_saved.py` 对照手写事件、两种交接与提前覆盖的复制成本。
 
@@ -305,7 +307,7 @@ torch.testing.assert_close(dw, torch.full_like(dw, 7))
 
 `also` 接受元组或列表，重复传入同一组只计一次。各组独立决定快照并分别计数。每次反向都要列全相关组，包括 `retain_graph=True` 后的再次反向。Forge 无法从损失推断其他组。前向已经执行完，后续反向仍可能需要原值。
 
-在流水线中用 `first.consume(also=(second,), reads=(late,), pipeline=pipe)` 登记一个读取阶段。沿用上文的紧凑布局和新分配输出要求。晚到的输入仍放在 `reads` 里。漏列一组可能导致后续写入抢在设备读完之前执行。流水线阶段不能嵌套。如果一个作用域已覆盖全部保存值，沿用 `saves.consume()` 即可。
+在流水线中用 `first.consume(also=(second,), reads=(late,), pipeline=pipe)` 登记一个读取阶段。沿用上文的布局和新分配输出要求。晚到的输入仍放在 `reads` 里。漏列一组可能导致后续写入抢在设备读完之前执行。流水线阶段不能嵌套。如果一个作用域已覆盖全部保存值，沿用 `saves.consume()` 即可。
 
 运行 `python benchmarks/torch_cuda_joint_backward.py` 可比较手工排序、嵌套交接、合并交接，以及流水线里手工列出第二组输入和直接传入保存记录的代价。Forge 在流水线退出后消费新梯度，计时包含缓冲区复用。
 
@@ -331,7 +333,7 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
 
 - 组只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。没有收集过任何 CUDA 保存值时，`consume()` 会拒绝执行。已有部分记录时，组无法判断是否还有遗漏。
 - 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
-- 在同一线程、设备和流上收集及消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。流水线遇非紧凑保存值会拒绝，适合直接交接时可在流水线外用普通消费。
+- 在同一线程、设备和流上收集及消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
 - 组不安排不同流之间的梯度累积。两条流同时持有引用同一叶节点的计算图时，Torch 可能增加同步。已知最后使用者且能保证原值不被提前覆盖时，可继续直接借用。
 
 用 `python benchmarks/torch_cuda_joint_backward.py --alternate` 在隔步加入第三个分支的条件下比较手工排序、列出保存记录和按组收集。
@@ -556,6 +558,30 @@ torch.testing.assert_close(view, expected)
 
 支持同一 CUDA 主上下文中，使用流顺序分配的普通非空、无梯度稠密数组。标量类型为 `f16/f32/f64`、`i8/i16/i32/i64`、`u8`，向量和矩阵的分量维附在数组维之后。字段、结构体、Graph 专用池、主机读回存储、旧式缓存子分配和 Vulkan CiG 均不在导出范围内。`forge_ndarray_export` 表示原生扩展含导出入口，具体分配仍需运行时检查。不合格时拒绝，不会隐式复制。外部算子自己的工作区和结果分配另计。
 
+### 在 Torch 阶段直接读写步幅视图
+
+当 Torch 算子本身能处理步幅时，可以给 `torch_cuda_pipeline` 传 `allow_strided=True`。下例在一条流上产生转置结果，在另一条流上直接写入原缓冲区的奇数列。输入和输出都无需调用方整理成连续张量。
+
+```python
+a = torch.arange(32, device="cuda", dtype=torch.float32).view(4, 8)
+bank = torch.full((8, 8), -1.0, device="cuda")
+dst = bank[:, 1::2]
+first, second = torch.cuda.Stream(), torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+    with torch.cuda.stream(first):
+        src = pipe.apply(lambda x: x.square().t(), a)
+    with torch.cuda.stream(second), pipe.access(reads=(src,), writes=(dst,)):
+        torch.add(src, 1, out=dst)
+torch.testing.assert_close(dst, a.square().t() + 1)
+torch.testing.assert_close(bank[:, ::2], torch.full_like(dst, -1))
+```
+
+- `pipe.apply` 仍要求算子返回新存储上的张量，可以是新分配上的视图。流水线检查返回存储与已声明输入存储的字节重叠，包括起始地址不同的 DLPack 别名，并为整个新存储登记写入。算子负责保证存储确实是新分配的。已有输出请用 `pipe.access(writes=...)`。
+- 读取允许广播。写入时按步幅从小到大检查各轴，无法证明元素互不重叠就拒绝，包括广播目的地。跨流依赖和保存值保护覆盖含空隙的外包区间，因此不相交的交错视图也可能相互等待或被保守拒绝。只声明实际使用的视图，不要调整大小、换绑或在未交回的队列使用它们。
+- `saves.consume(pipeline=pipe)` 可在此模式下登记步幅保存值和晚到的梯度输入。仍在原前向流反向，只读共享输入并生成新结果。Torch 算子本身的布局限制和内部复制仍由调用方核实。此选项不会替 Forge 内核整理数据或写回临时输出。内核输入需要整理时仍须显式选择 `pack_inputs=True`。
+
+运行 `python benchmarks/torch_cuda_input_packing.py --rgba`，比较声明整个父缓冲区、显式整理池化结果和直接传递 RGB 步幅视图。三条路径均在第二条流上更新已有 RGBA 存储的 RGB 分量，随后 Forge 读取并验证结果。
+
 ### 只在数据冲突时等待外部阶段
 
 如果下一批内核只处理另一块数据，可以把相关步骤放在同一个 `torch_cuda_pipeline()` 作用域内。下面复用前文的 `add` 内核和 `stream`。右半区的计算可以与左半区的平方并行。最后一批只需等待平方结果，同一工作流上后来提交的取负操作由作用域退出时收齐。
@@ -582,12 +608,12 @@ with torch.cuda.stream(stream):
 进入时，请保证已有存储（包括输出缓冲区）在调用流就绪。作用域内，所有共享数据的访问都要通过下列三种方式提交。不要在生成参数时另行提交写入，也不要在阶段内更换存储、改变大小或切换流。
 
 - `pipe.launch_batch(commands)` 复用严格的批量绑定。Forge 根据实参地址和长度找出张量范围。只有证明只读的参数可以与其他读操作并行，其余数组按可能写入处理。所有 Forge 批次在同一默认流执行。
-- `pipe.apply(operation, *inputs)` 在当前 Torch 流上执行只读算子。显式传入所有共享输入。算子须在该流新分配并返回一个连续张量。Forge 登记这个结果，交接无需额外复制。算子本身仍有分配和计算成本。返回输入的存储别名会报错。Forge 无法检查闭包中隐藏的读写或证明输出来自新分配。
+- `pipe.apply(operation, *inputs)` 在当前 Torch 流上执行只读算子。显式传入所有共享输入。算子须在该流新分配存储并返回一个张量，默认要求连续。Forge 登记这个结果，交接无需额外复制。算子本身仍有分配和计算成本。返回输入的存储别名会报错。Forge 无法检查闭包中隐藏的读写或证明输出来自新分配。
 - `with pipe.access(reads=(x,), writes=(y,)):` 在当前 Torch 流上使用已有缓冲区。事先列出全部共享读写范围，原地更新只列在 `writes` 中。多流读取可以并行。写入会等待之前所有重叠的读写。不同视图按实际字节区间判断。
 
 退出时，Forge 默认流和进入作用域的流都会接收未完成阶段的依赖，包括异常前已提交的部分。退出不阻塞主机，也不撤销部分写入。其他流需要自行接入。阶段内无需立即回到调用流，需要在中途消费结果时也要通过上述接口提交。
 
-仅支持同一线程、同一设备上的普通 CUDA 提交。使用 Torch 自有连续张量和上述合格的 Forge 数组，只有 `pipe.launch_batch` 可显式整理非连续只读输入。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
+仅支持同一线程、同一设备上的普通 CUDA 提交。默认使用 Torch 自有连续张量和上述合格的 Forge 数组。只有 `pipe.launch_batch` 可显式整理非连续只读输入。不可嵌套提交阶段、重置运行时或进行 CUDA Graph 捕获。仍须保护反向保存值。每个阶段记录事件，检查代价随跟踪的范围数增长。较长的作用域会定期非阻塞查询并清理完成记录。在途工作仍占用资源，建议按一组有依赖的工作划分作用域。若结果总是立即消费，直接使用 `launch_torch_batch` 或 `torch_cuda_access` 可以省去范围跟踪。
 
 运行 `python benchmarks/torch_cuda_pipeline.py --window 8` 可对照即时交接、手工双缓冲事件和按范围排序。脚本交替写入两张图，Torch 池化后记录每帧均值。独立诊断统计下一帧写入先于上一帧消费完成的次数。计时组在最后等待默认流，包含池化临时分配和组末等待。使用 `--owner forge` 可以把图像与输出均改为 Forge 分配，默认使用 Torch。把窗口改为 2 可以观察小算子下的调度开销。
 
