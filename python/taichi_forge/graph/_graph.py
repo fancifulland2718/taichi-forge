@@ -6268,7 +6268,11 @@ def _fresh_branch_selector(node, candidates, prove):
     name = node.predicate if isinstance(node, _CompiledIfGraphNode) else node.selector
     if name not in candidates or name in node._native_branches.recording_runtime_arg_names:
         return None
-    condition = node._condition
+    # A full store by the final classifier cannot justify rotating an
+    # address already consumed by preparation, even inside a loop.
+    if any(name in part.recording_runtime_arg_names for part in node._ordered_condition[:-1]):
+        return None
+    condition = node._submission_condition
     if (not _plain_snapshot_segment(condition) or condition.publication_variant is not None
             or condition.dispatch_count != 1):
         return None
@@ -6424,6 +6428,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # this selector, apart from observations after its full definition.
     if selectors:
         fresh.update(name for name in selectors if uses[name] == 1)
+    if spec.max_structured_depth > 1:
+        # The enclosing branch remains a mandatory reader. Only the
+        # selector proof above crosses this boundary, never elision.
+        return set()
 
     # A producer must be the sole remaining use of each destination. Only
     # a proven snapshot-only reader can release its inputs. A second writer,
@@ -6566,7 +6574,11 @@ def _optional_control_segments(spec):
         or spec.native_count
         or spec.temporary_actions
         or spec.lifetime_leases
-        or spec.max_structured_depth != 1
+        or (spec.max_structured_depth != 1 and not (
+            impl.current_cfg().arch == _ti_core.Arch.vulkan
+            and all(not node._has_nested_control or getattr(node, "_ordered_condition", ())
+                    for node in spec.structured_control_roots)
+        ))
         or getattr(spec, "_complete_recipe_id", None) is not None
         or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
     ):

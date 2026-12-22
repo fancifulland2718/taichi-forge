@@ -151,3 +151,61 @@ def test_ordered_switch_standalone(tmp_path):
                 runtime.wait()
                 for name, result in expected("switch", value).items():
                     assert arrays[name].to_numpy().item() == result
+
+
+@ti.kernel
+def use_old_flag(flag: S, x: S):
+    x[None] += flag[None]
+
+
+@ti.kernel
+def set_case(result: S, delta: ti.template()):
+    result[None] += delta
+
+
+@pytest.mark.parametrize("prior", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_rotate_only_after_first_use_proof(monkeypatch, prior):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    flag = b.private_ndarray("flag", ti.i32, ())
+    cond, check, body, yes, no = [b.create_sequential() for _ in range(5)]
+    if prior:
+        cond.dispatch(use_old_flag, flag, x)
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    cond.dispatch(decide, status, flag)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    no.dispatch(set_case, result, template_args=dict(delta=1))
+    b.if_then_else(cond, yes, predicate=flag, else_region=no)
+    b.observe(result, x)
+    graph = b.compile()
+    assert graph._slot_local_probes == (not prior)
+    args = inputs(4)
+    del args["flag"]
+    if prior:
+        graph._instance._fixed_runtime_args["flag"].fill(0)
+    bound = graph.bind(args)
+    value, previous, total = 4, 0, 0
+    held = []
+    for i in range(24):
+        value = max(0, value + (previous if prior else 0) - 2)
+        previous = value
+        total += 10 if value else 1
+        mode = False if i % 4 == 2 else "exact_and_latest"
+        ticket = graph.submit(bound, observations=mode)
+        if mode:
+            held.append((ticket, dict(x=value, result=total)))
+    ticket.wait()
+    assert graph.poll_observations().values["observation"] == held[-1][1]
+    assert args["result"][None] == total
+    graph.close()
+    for t, record in reversed(held):
+        assert t.observations()["observation"] == record
