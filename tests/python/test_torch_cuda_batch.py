@@ -442,3 +442,60 @@ def test_torch_batch_protects_storage_on_a_different_allocation_stream():
         assert replacement.data_ptr() != ptr
     caller.synchronize()
     torch.testing.assert_close(out, torch.full_like(out, 73))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_string_template_dispatch_rebinds_and_keeps_strict_checks():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["string_templates"]
+
+    @ti.kernel
+    def project(x: ti.types.ndarray(ti.f32, 1), mode: ti.template(), out: ti.types.ndarray(ti.f32, 1), bias: ti.f32):
+        for i in x:
+            if ti.static(mode == "square"):
+                out[i] = x[i] * x[i] + bias
+            else:
+                out[i] = x[i] + bias
+
+    class Label(str):
+        pass
+
+    launch = ti.interop.launch_torch_batch
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for n, label in ((31, "square"), (64, "linear"), (64, "square"), (31, "linear")):
+            data = torch.arange(n * 2, device="cuda", dtype=torch.float32)
+            x = data[::2]
+            out = torch.full_like(x, -1)
+            cmd = (project, (x, label, out, 2.0))
+            with pytest.raises(BufferError, match="compact"):
+                launch([cmd])
+            assert out.eq(-1).all()
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                assert pipe.launch_batch([cmd], pack_inputs=True) == x.nbytes
+            expected = (x.square() if label == "square" else x) + 2
+            torch.testing.assert_close(out, expected)
+        compact = x.contiguous()
+        token = ti.interop.defer_torch_cuda_read(compact)
+        valid = (project, (token, "square", out, 1.0))
+        for bad in (Label("square"), ["square"], ("linear",), compact, object()):
+            with pytest.raises(TypeError, match="template"):
+                launch([valid, (project, (compact, bad, out, 0.0))])
+            assert not token.closed
+            torch.testing.assert_close(out, expected)
+        with pytest.raises(TypeError, match="scalar"):
+            launch([(project, (compact, "linear", out, "1"))])
+        w = torch.ones_like(out, requires_grad=True)
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (w * out).sum()
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            launch([valid])
+        with saves.consume():
+            (dw,) = torch.autograd.grad(loss, w)
+        torch.testing.assert_close(dw, expected)
+        launch([valid])
+        assert token.closed
+        torch.testing.assert_close(out, compact.square() + 1)
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    launch([(project, (compact, "linear", out, 5.0))])
+    torch.testing.assert_close(out, compact + 5)

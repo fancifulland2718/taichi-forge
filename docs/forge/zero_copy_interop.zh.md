@@ -182,7 +182,7 @@ with torch.cuda.stream(stream):
     result = out.sum()
 ```
 
-支持当前设备上由 Torch 分配的连续 CUDA 张量、无梯度的稠密 Forge ndarray、数值标量及标量模板。设备按 UUID 匹配。每次重新绑定地址、逻辑尺寸和标量值，替换存储后可复用特化信息。默认拒绝非连续张量，不复制并返回 `None`。独立所有者管理的外部存储请使用对应的受管互操作协议，Torch 分配器无法控制其寿命。
+支持当前设备上由 Torch 分配的连续 CUDA 张量、无梯度的稠密 Forge ndarray 和数值标量。`ti.template()` 选择器可用内置 `bool`、`int`、`float` 或 `str`。使用字符串前检查 Torch CUDA 能力字段 `string_templates`。不同选择值可能分别编译特化，建议只用有限的模式集合。运行时标量仍须是数值。设备按 UUID 匹配。每次重新绑定地址、逻辑尺寸和标量值，替换存储后可复用特化信息。默认拒绝非连续张量，不复制并返回 `None`。独立所有者管理的外部存储请使用对应的受管互操作协议，Torch 分配器无法控制其寿命。
 
 微分由调用方负责。传入已分离的张量或使用 `torch.no_grad()`，用 `ctx.save_for_backward` 保存所需值，并提供反向计算。直接写指针不会更新 Torch 版本计数，请使用独立输出，避免覆盖已保存的数据。不支持 Forge 自动微分、打印、标量返回或 CUDA Graph 捕获。可从 `ti.interop.capabilities()["providers"]["torch_cuda"]` 查询后端和原生绑定条件，提交时仍需通过运行时检查。
 

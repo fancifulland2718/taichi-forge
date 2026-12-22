@@ -201,8 +201,11 @@ with torch.cuda.stream(stream):
 ```
 
 Use compact Torch-allocated CUDA tensors on the current device (matched by
-UUID), dense Forge ndarrays without gradients, numeric scalars and scalar
-templates. Pointers, logical extents and scalar values are rebound on every
+UUID), dense Forge ndarrays without gradients and numeric scalars. A `ti.template()`
+selector can be a built-in `bool`, `int`, `float` or `str`. Check
+`string_templates` in Torch CUDA capabilities before using a string.
+Each distinct selector can compile a specialization. Use a bounded set
+of modes. Runtime scalar arguments still require numbers. Pointers, logical extents and scalar values are rebound on every
 call. Specialization metadata can be reused after a storage replacement.
 Default calls reject noncompact tensors, borrow directly and return
 `None` on success. For externally

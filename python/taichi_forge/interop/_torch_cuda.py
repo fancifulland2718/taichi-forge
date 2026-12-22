@@ -63,6 +63,7 @@ def capabilities():
         "declared_access": True,
         "worker_handoff": True,
         "input_packing": True,
+        "string_templates": True,
         "strided_torch_stages": True,
         "pipeline_publish": True,
         "deferred_results": True,
@@ -651,8 +652,10 @@ class _Layout:
         signature = []
         for index in self.templates:
             value = args[index]
-            if type(value) not in (bool, int, float):
-                raise TypeError("Torch batches support only scalar template values")
+            # Match immutable compile-time selectors without retaining
+            # arbitrary objects, storage or user-defined equality methods.
+            if type(value) not in (bool, int, float, str):
+                raise TypeError("Torch batches require bool, int, float or str template values")
             signature.append(kernel.mapper._make_cache_key(value))
         bindings = []
         noncompact = None
