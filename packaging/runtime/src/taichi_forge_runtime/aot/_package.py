@@ -23,9 +23,7 @@ import threading
 import weakref
 from types import SimpleNamespace
 
-from ._package_manifest import (
-    _EntryRecords, decode_manifest, entry_headers, materialize_manifest, validation_admissions,
-)
+from ._package_manifest import _EntryRecords, decode_manifest, entry_headers, materialize_manifest
 from ._runtime import NdArray, Scalar
 from ._package_values import StructField, capture_value, path_value, dimension_value, check_admission
 from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_model_static_ranges
@@ -2258,6 +2256,89 @@ class _BoundEntry:
         return self.entry._call(self.entry.package, self.owner, *args, **kwargs)
 
 
+class _AdmissionValidation:
+    """Read compatibility facts without retaining mutable rows for every call."""
+
+    def __init__(self, records):
+        self.records = records
+        self.members = {}
+
+    def _group(self, pieces, opening):
+        # Each member emitted by _fragments is complete JSON when wrapped
+        # in its group. Share it for this scan only, never with a live call.
+        if opening not in ("{", "["):
+            raise ValueError
+        mapping = opening == "{"
+        closing = "}" if mapping else "]"
+        group = {} if mapping else []
+        append = group.update if mapping else group.extend
+        piece = next(pieces)
+        if piece != closing:
+            while True:
+                key = (opening, piece)
+                if key not in self.members:
+                    value = json.loads(opening + piece + closing)
+                    if not value:
+                        raise ValueError
+                    self.members[key] = value
+                append(self.members[key])
+                separator = next(pieces)
+                if separator == closing:
+                    break
+                if separator != ",":
+                    raise ValueError
+                piece = next(pieces)
+        return group
+
+    def _object(self, index):
+        pieces = iter(self.records.pieces(index))
+        result = {}
+        try:
+            if next(pieces) == "{":
+                while True:
+                    name = next(pieces)
+                    if not name.endswith(":"):
+                        break
+                    key = json.loads(name[:-1])
+                    if not isinstance(key, str):
+                        break
+                    result[key] = self._group(pieces, next(pieces))
+                    separator = next(pieces)
+                    if separator == "}" and next(pieces, None) is None:
+                        return result
+                    if separator != ",":
+                        break
+        except (StopIteration, ValueError):
+            pass
+        # Noncanonical boundaries and malformed data use the exact same
+        # whole-section decoder (and errors) as a selected call.
+        return self.records.section(index)
+
+    def admissions(self):
+        records = self.records
+        if not isinstance(records, _EntryRecords):
+            for row in records.values():
+                yield row.get("admission") or {}
+            return
+        seen = set()
+        for symbol, header in records.headers.items():
+            row = records._cache.get(symbol, header)
+            for field in records._sections:
+                value = row.get(field)
+                if type(value) is int:
+                    # A dependency may refer to the same recipe as an
+                    # admission without having checked its version gates.
+                    key = (field, value)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    value = records.section(value, list) if field == "captures" else self._object(value)
+                elif value is not None and not isinstance(value, list if field == "captures" else dict):
+                    raise ValueError("Invalid package entry contract reference")
+                if field == "admission":
+                    yield value or {}
+
+
 class LoadedPackage:
     """Own code and allocations while preserving independent Host instances.
 
@@ -2420,7 +2501,7 @@ class LoadedPackage:
             physical = table == "entries"
             if physical and version >= 106:
                 continue
-            for admission in validation_admissions(manifest.get(table, {})):
+            for admission in _AdmissionValidation(manifest.get(table, {})).admissions():
                 if version < 95 and any("required_when" in resource
                                         for resource in admission.get("conditional_resources", {}).values()):
                     raise ValueError("Conditional member read admission requires definition package version 95")

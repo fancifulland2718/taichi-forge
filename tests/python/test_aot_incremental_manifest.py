@@ -162,3 +162,46 @@ def test_package_version_checks_do_not_populate_unused_entry_caches(tmp_path):
     package = load(manifest)
     assert _entry_contract(manifest, "alias")["admission"]["static_assertions"]
     package.close()
+
+
+def test_admission_validation_uses_shared_members_only_for_compatible_groups(monkeypatch):
+    import json
+    import pytest
+    from taichi_forge_runtime.aot._package import _AdmissionValidation
+    from taichi_forge_runtime.aot._package_manifest import _fragments
+
+    shared = {'key"': {'guard': [1, None, True]}}
+    left = {"inputs": shared, "uses": [shared, 0, []], "empty": {}}
+    right = {"uses": [shared], "different": shared, "empty": []}
+    groups = [list(_fragments(x)) for x in (left, right)]
+    groups.extend([[json.dumps(left)], ['{"in', 'puts":{}}'], ['{', '"a":', '[', '1', ',', ']', '}']])
+    fragments, recipes = [], []
+    for group in groups:
+        recipes.append(list(range(len(fragments), len(fragments) + len(group))))
+        fragments.extend(group)
+    manifest = decode_manifest(dict(
+        version=99, entry_contract_records=dict(version=97, fragments=fragments, recipes=recipes),
+        entries={str(i): dict(admission=i) for i in range(len(groups))},
+    ))
+    rows = manifest["entries"]
+    visited = []
+    original = rows.section
+
+    def section(index, *args):
+        visited.append(index)
+        return original(index, *args)
+
+    monkeypatch.setattr(rows, "section", section)
+    scan = _AdmissionValidation(rows)
+    assert scan._object(0) == left
+    assert scan._object(1) == right
+    assert len(scan.members) == 4
+    assert not visited and not rows._cache
+    assert scan._object(2) == left
+    assert scan._object(3) == {"inputs": {}}
+    with pytest.raises(ValueError):
+        scan._object(4)
+    assert visited == [2, 3, 4]
+    rows["0"]["admission"]["inputs"].clear()
+    assert rows["1"]["admission"] == right
+    assert scan._object(0) == left
