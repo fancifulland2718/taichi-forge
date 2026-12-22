@@ -930,3 +930,44 @@ def test_saved_execution_context_isolates_temporary_storage(artifact_format, exp
 
     with ti.aot.borrow_runtime() as borrower:
         check(borrower, directory)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_repeated_launch_shares_only_immutable_cuda_arguments(tmp_path):
+    from taichi_forge_runtime.aot import ExecutionPlan, Runtime
+
+    @ti.kernel
+    def append_digit(out: ti.types.ndarray(ti.i32, 0), digit: ti.i32):
+        out[None] = out[None] * 10 + digit
+
+    artifact = ti.aot.Module()
+    artifact.add_kernel(append_digit)
+    artifact.save(str(tmp_path))
+
+    def plan(*digits):
+        return ExecutionPlan([dict(kind="kernel", entry="append_digit", arguments=["out", d]) for d in digits])
+
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        out = runtime.ndarray("i32", ())
+        args = dict(out=out, a=Scalar("i32", 2))
+        with plan("a").prepare(loaded, args) as call:
+            size = call.info["argument_bytes"]
+            assert size > 0
+        with plan("a", "a", "a").prepare(loaded, args) as call:
+            assert call.info["argument_bytes"] == size
+            out.fill(0)
+            call.submit().wait()
+            assert out.to_numpy().item() == 222
+        with plan("a", "b").prepare(loaded, dict(args, b=Scalar("i32", 3))) as call:
+            assert call.info["argument_bytes"] >= 2 * size
+            out.fill(0)
+            call.submit().wait()
+            assert out.to_numpy().item() == 23
+        # Identical initial bytes, only the second can change on submit.
+        with plan("a", "b").prepare(loaded, dict(args, b=args["a"]), mutable_parameters=("b",)) as call:
+            assert call.info["argument_bytes"] >= 2 * size
+            out.fill(0)
+            for value in (4, 7):
+                call.submit(values=dict(b=value)).wait()
+            assert out.to_numpy().item() == 2427

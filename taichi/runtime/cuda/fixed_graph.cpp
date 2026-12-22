@@ -847,6 +847,14 @@ void FixedGraph::initialize(const std::vector<Operation> &operations,
   std::uint32_t grid_limit = 0;
   std::vector<std::size_t> offsets;
   auto &image = state.host_arguments;
+  // A flat unroll often repeats the exact same immutable arguments.
+  // Reuse only the preceding byte image, never its launch or context.
+  // Frames, mutable parameter slots and selected controls stay separate.
+  const bool flat_fixed =
+      !state.binding_frame && !state.independent && !range_selected &&
+      controls.empty() && branch_controls.empty() && selected_regions.empty() &&
+      masked_branches.empty() && parallel_regions.empty();
+  const Dispatch *previous_fixed = nullptr;
   constexpr std::size_t alignment = 16;  // RuntimeContext argument ABI.
   if (state.independent && std::any_of(dispatches.begin(), dispatches.end(),
                                        [](const auto *dispatch) {
@@ -865,6 +873,7 @@ void FixedGraph::initialize(const std::vector<Operation> &operations,
   for (std::size_t i = 0; i < dispatches.size(); ++i) {
     const auto &dispatch = *dispatches[i];
     if (dispatch.external) {
+      previous_fixed = nullptr;
       offsets.push_back(0);
       continue;
     }
@@ -946,6 +955,23 @@ void FixedGraph::initialize(const std::vector<Operation> &operations,
                         packet.offloaded_tasks.end(),
                         [](const auto &task) { return task.one_to_one; }),
         "CUDA exact kernel requires its bounded launch recipe");
+    if (flat_fixed && dispatch.parameters.empty() && !dispatch.bounded_extent &&
+        !dispatch.adaptive_block_dim && !dispatch.runtime_view &&
+        !packet.sparse_replay_lease && !packet.arg_buffer_prefix_size &&
+        packet.arg_buffer_size &&
+        packet.arg_buffer_size == packet.device_arg_buffer_size) {
+      if (previous_fixed && previous_fixed->launcher == dispatch.launcher &&
+          previous_fixed->handle.get_launch_id() == dispatch.handle.get_launch_id() &&
+          packets[i - 1].arg_buffer_size == packet.arg_buffer_size &&
+          std::memcmp(image.data() + offsets.back(), packet.context.arg_buffer,
+                      packet.arg_buffer_size) == 0) {
+        offsets.push_back(offsets.back());
+        continue;
+      }
+      previous_fixed = &dispatch;
+    } else {
+      previous_fixed = nullptr;
+    }
     TI_ERROR_IF(
         image.size() > std::numeric_limits<std::size_t>::max() - alignment,
         "Fixed CUDA argument image overflows address space");
