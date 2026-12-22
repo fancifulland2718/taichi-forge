@@ -485,3 +485,85 @@ def test_superseded_private_capture_cannot_recycle_a_busy_slot(monkeypatch):
     assert memory.observation_arena_slots == 3 and memory.observation_arena_waits == 0
     assert memory.workspace_lane_acquisitions == 1
     graph.close()
+
+
+@pytest.mark.parametrize("budget", [0, 4])
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_ordered_captures_straddle_one_loop_and_a_late_alias(monkeypatch, budget):
+    from taichi_forge.graph._graph import _cuda_structured_control_routes
+
+    if "cuda_conditional_graph" not in _cuda_structured_control_routes():
+        pytest.skip("CUDA conditional graphs required")
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+
+    @ti.kernel
+    def finish(epoch: S, copy: S, result: S):
+        copy[None] = result[None] + 7
+        epoch[None] += 1
+
+    builder = ti.graph.GraphBuilder()
+    args = {}
+
+    def port(name, shape=()):
+        args[name] = ti.ndarray(ti.i32, shape=shape)
+        return ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=len(shape))
+
+    x, counter, limit, predicate = port("x", (2,)), port("counter"), port("limit"), port("predicate")
+    epoch, result, copy = port("epoch"), port("result"), port("__ti_snapshot_0_destination_0")
+    builder.dispatch(initialize, x, counter)
+    # Five scalars occupy two physical pack dispatches. Force a collision
+    # with the first generated name and reuse sources in later snapshots.
+    builder.observe(epoch, counter, limit, result, copy, name="before")
+    condition = builder.create_sequential()
+    condition.dispatch(evaluate, counter, limit, predicate)
+    body = builder.create_sequential()
+    body.dispatch(advance, x, counter)
+    builder.while_loop(condition, body, predicate=predicate, counter=counter, max_iterations=budget,
+                       control_inputs=(counter, limit), carried_state=(x, counter))
+    builder.dispatch(consume, counter, x, result)
+    builder.observe(epoch, counter, result, name="current")
+    builder.dispatch(finish, epoch, copy, result)
+    builder.observe(epoch, result, copy, name="after")
+    graph = builder.compile()
+    region = graph._instance._executable._probe_region
+    assert region is not None
+    args["epoch"].fill(0)
+    alias = "__ti_snapshot_0_destination_0"
+    other = args[alias]
+    held = []
+    for index, value in enumerate((0, 9, 2, 0, 1, 8, 4)):
+        same = bool(index % 2)
+        args[alias] = args["result"] if same else other
+        args[alias].fill(-5)
+        args["result"].fill(-2)
+        args["limit"].fill(value)
+        depth = min(value, budget)
+        result_value = 11 * depth
+        final = result_value + 7 if same else result_value
+        frame = graph.bind(args) if index % 3 else args
+        mode = True if index < 2 else "requested"
+        if index % 2 == 0 and mode == "requested":
+            graph.request_observation()
+        before = ti.runtime.stats().submission.graph_backend_submissions
+        ticket = graph.submit(frame, observations=mode)
+        ticket.wait()
+        assert ti.runtime.stats().submission.graph_backend_submissions == before + 1
+        assert args["result"][None] == final and args["epoch"][None] == index + 1
+        assert args["predicate"][None] == int(value > budget)
+        expected = {
+            "before": {"epoch": index, "counter": 0, "limit": value, "result": -2, alias: -2 if same else -5},
+            "current": {"epoch": index, "counter": depth, "result": result_value},
+            "after": {"epoch": index + 1, "result": final, alias: result_value + 7},
+        }
+        if mode is True:
+            held.append((ticket, expected))
+        elif index % 2 == 0:
+            sample = graph.poll_observations()
+            assert sample.sequence == ticket.sequence and sample.values == expected
+        else:
+            assert graph.poll_observations() is None
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
+    assert graph.execution_stats().memory.observation_arena_slots == 3
+    assert len([k for k in region.control._native_region_caches if isinstance(k, tuple)]) == 3
+    graph.close()

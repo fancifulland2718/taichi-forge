@@ -14148,7 +14148,7 @@ class _CudaWhileSubmissionRegion:
             caches[without_snapshot] = _ti_core.CompiledGraphJITCache()
         self._conditional_cache = caches[without_snapshot]
         self._last_conditional_cache = self._conditional_cache
-        self._snapshot = None
+        self._snapshots = []
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
         parts = (*prefix, *body, *after)
@@ -14157,19 +14157,27 @@ class _CudaWhileSubmissionRegion:
             node.runtime_arg_names if isinstance(node, _CompiledObservationGraphNode)
             else node.recording_runtime_arg_names for node in parts
         ))
+        reserved = set(self.runtime_arg_names)
         for node in parts:
             if isinstance(node, _CompiledObservationGraphNode):
-                self._snapshot = node, _record_snapshot(builder, node, set(self.runtime_arg_names), 0)
+                bindings = _record_snapshot(builder, node, reserved, len(self._snapshots))
+                self._snapshots.append((node, bindings))
                 continue
             dispatches = node.recording_dispatches
             for dispatch, ir_node in zip(dispatches, _recording_dispatch_ir_nodes(node, len(dispatches))):
                 _record_backend_dispatch(builder, "cuda", dispatch, ir_node)
         self.compiled_graph = builder.compile()
-        self.prefix_count = sum(node.dispatch_count for node in prefix)
-        self.suffix_count = sum(
-            node.physical_dispatch_count if isinstance(node, _CompiledObservationGraphNode) else node.dispatch_count
-            for node in after
-        )
+
+        # The conditional backend splits physical dispatches. A four-value
+        # pack still occupies exactly one command, on either side of WHILE.
+        def count(nodes):
+            return sum(
+                node.physical_dispatch_count if isinstance(node, _CompiledObservationGraphNode)
+                else node.dispatch_count for node in nodes
+            )
+
+        self.prefix_count = count(prefix)
+        self.suffix_count = count(after)
 
     def try_masked(self, context):
         control = self.control
@@ -14208,12 +14216,12 @@ class _CudaWhileSubmissionRegion:
             # conditional graph. Keep a separate capture only for regions
             # actually using the bounded slot-local bindings.
             cache = self._conditional_cache
-            if self._snapshot is not None:
-                snapshot, private = self._snapshot
-                frame = snapshot._active_buffers.arguments
+            if self._snapshots:
                 args = dict(args)
-                for key, source in private:
-                    args[key] = frame[source]
+                for snapshot, private in self._snapshots:
+                    frame = snapshot._active_buffers.arguments
+                    for key, source in private:
+                        args[key] = frame[source]
                 key = ("capture", probe_slot)
                 caches = control._native_region_caches
                 if key not in caches:
@@ -14422,20 +14430,31 @@ class _GraphExecutable:
                 self._idle_steps = self._build_submission_steps(retained)
 
     def prepare_probe_region(self):
-        # Only a straight-line suffix after one ordinary conditional WHILE.
-        # The optional producer proof already checked every non-control
-        # segment. Keep adaptive trials on their original pair of graphs.
+        # Joining commands does not authorize elision or rotating storage.
+        # Live readers keep their original arguments and reservations.
+        spec = self.spec
         if (
             not self._cuda_submission_regions
-            or self.spec.observation_count != 1
-            or self.spec.structured_control_count != 1
+            or not spec.observation_count
+            or spec.structured_control_count != 1
+            or spec.native_count or spec.temporary_actions
+            or getattr(spec, "_complete_recipe_id", None) is not None
+            or any(not isinstance(v, GraphOwnedNdarray) for v in spec.fixed_runtime_args.values())
         ):
             return
-        nodes = tuple(_ordered_submission_nodes(self.spec.nodes))
         region = next(n for n in self._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+        nodes = tuple(_ordered_submission_nodes(spec.nodes))
+        if region.policy is not None or any(
+            not _plain_snapshot_segment(node) or node.publication_variant is not None
+            for node in nodes if node is not region.control and not isinstance(node, _CompiledObservationGraphNode)
+        ):
+            return
         index = nodes.index(region.control)
-        if region.policy is None and nodes.index(self.spec.observation_nodes[0]) > index:
-            self._probe_region = _CudaWhileSubmissionRegion(nodes[:index], region.control, nodes[index + 1:])
+        self._probe_region = _CudaWhileSubmissionRegion(nodes[:index], region.control, nodes[index + 1:])
+        # The absence of a snapshot removes only its packing commands.
+        # Reuse the original liveness proof for any omitted producers.
+        if len(self._idle_regions) != 1:
+            self._idle_regions = _cuda_while_submission_regions(self._without_snapshots(nodes), without_snapshot=True)
 
     def _without_snapshots(self, nodes):
         return tuple(
@@ -14547,7 +14566,8 @@ class _GraphExecutable:
                     self.last_regions = (joined,)
                     self.last_snapshot_skipped = True
                     return
-                regions = self._idle_regions if idle else self._cuda_submission_regions
+                joined_idle = skip_capture and self._probe_region is not None
+                regions = self._idle_regions if idle or joined_idle else self._cuda_submission_regions
                 probe_slot = prepared.probe_slot if context is not None else None
                 if probe_slot is not None and self._probe_region is not None:
                     regions = (self._probe_region,)
@@ -20606,29 +20626,33 @@ class Graph:
             if self._workspace_lane_capacity == 1 and self._qualified_fusion_selector is None
             else None
         )
-        self._optional_snapshot_workspace = (
-            (
-                (isinstance(replay, _ObservationReplay) and replay.payload_without_workspace)
-                or (isinstance(self._instance._executable, _GraphExecutable)
-                    and self._instance._executable.payload_without_workspace)
-            )
-            and self._workspace_lane_capacity == 1
+        automatic_snapshots = (
+            self._workspace_lane_capacity == 1
             and self._workspace_saturation == "wait"
             and self._qualified_fusion_selector is None
             and not self._spec.exclusive_provider_submission
             and not self._spec.lifetime_leases
         )
+        executable = self._instance._executable
+        self._optional_snapshot_workspace = automatic_snapshots and (
+            (isinstance(replay, _ObservationReplay) and replay.payload_without_workspace)
+            or (isinstance(executable, _GraphExecutable) and executable.payload_without_workspace)
+        )
+        bounded_snapshots = (
+            automatic_snapshots
+            and 1 < self._instance._observation_arena.capacity <= 4
+            and not getattr(self._spec, "_storage_plans", ())
+        )
         # Idle elision alone is insufficient: a probe may read another
         # private value. Rotation requires a fresh definition for every one.
         eligible_probes = (
-            self._optional_snapshot_workspace
+            bounded_snapshots
+            and self._optional_snapshot_workspace
             and self._instance._exclusive_internal_storage
-            and 1 < self._instance._observation_arena.capacity <= 4
-            and not getattr(self._spec, "_storage_plans", ())
             and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
         )
-        if eligible_probes and isinstance(self._instance._executable, _GraphExecutable):
-            self._instance._executable.prepare_probe_region()
+        if bounded_snapshots and isinstance(executable, _GraphExecutable):
+            executable.prepare_probe_region()
         self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
@@ -21604,8 +21628,10 @@ class Graph:
                     if local_probe:
                         prepared = observation_lease.with_local_probe(prepared, self._spec)
                     elif (
-                        slot_capture
-                        and submission_instance._executable is not None
+                        observation_lease is not None
+                        and workspace_lane is None
+                        and not telemetry_enabled
+                        and isinstance(submission_instance._executable, _GraphExecutable)
                         and submission_instance._executable._probe_region is not None
                     ):
                         prepared = replace(prepared, probe_slot=observation_lease.probe_slot)
