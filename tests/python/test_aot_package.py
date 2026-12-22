@@ -10291,6 +10291,68 @@ class Model:
 '''
 
 
+@pytest.mark.parametrize("write_input", [False, True])
+@pytest.mark.parametrize("vector", [False, True])
+def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "recorded_values"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("ti.i32", "ti.f32")
+    body = "self.values[i] += self.unused[i] + cap(3.0)"
+    if vector:
+        source = source.replace("def cap(x):\n    return ti.min(x, 1.0)", """def project(v) -> (ti.f32, ti.types.vector(2, ti.f32)):
+    length = v.norm()
+    unit = ti.Vector.zero(ti.f32, 2)
+    if length > 0:
+        if ti.static(ti.lang.misc.is_extension_supported(ti.lang.impl.current_cfg().arch, ti.extension.data64)):
+            wide = v.cast(ti.f64)
+            unit = (wide / wide.norm()).cast(ti.f32)
+        else:
+            unit = v / length
+    return length, unit""")
+        body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
+            self.values[i] += length + unit[0]"""
+    if write_input:
+        body += "\n            self.mutate(i)"
+        source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
+            "self.values[i] += 1", "self.unused[i] += 1")
+    (src / (name + ".py")).write_text(source.replace("self.update(i)", body))
+    dest = tmp_path / "out"
+
+    def check(model):
+        copies = model.checkpoint.copies
+        expected = [model.values, model.unused] if write_input else [model.values]
+        assert len(copies) == len(expected)
+        assert {id(c.source) for c in copies} == set(map(id, expected))
+        model.unused[0] = 0.5
+        for copy in copies:
+            copy.save()
+        model.step()
+        assert model.values[0] == 1.5
+        assert model.unused[0] == 0.5 + write_input
+        for copy in copies:
+            copy.restore()
+        assert model.values[0] == 0 and model.unused[0] == 0.5
+
+    ti.init(arch=ti.cpu, offline_cache=False)
+    try:
+        module = importlib.import_module(name)
+        ti.aot.export_package(module, dest, arch=[ti.cpu], source_root=src, artifact_format="unified-bc-library",
+                              build_cache=tmp_path / "cache")
+        check(module.Model(5))
+    finally:
+        ti.reset()
+        sys.modules.pop(name, None)
+    with Runtime("cpu") as rt, load_package(rt, dest) as package:
+        check(package.host.Model(5))
+
+
 def test_replacing_recording_recomputes_package_version(tmp_path):
     from taichi_forge_build import export_indexed_library
     from taichi_forge_runtime.aot import open_indexed_library

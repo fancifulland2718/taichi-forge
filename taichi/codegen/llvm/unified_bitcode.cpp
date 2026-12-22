@@ -12,7 +12,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 
 #include "taichi/ir/analysis.h"
-#include "taichi/analysis/graph_kernel_metadata.h"
+#include "taichi/analysis/graph_kernel_calls.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/ir/statements.h"
@@ -184,6 +184,89 @@ std::unique_ptr<IRNode> lower_body(Callable &callable, IRNode *source, bool ast)
   irpass::scalarize_matrix_ptr_accesses(root.get());
   irpass::type_check(root.get(), config);
   return root;
+}
+
+bool device_query(const InternalFuncStmt *call) {
+  return !call->with_runtime_context && call->args.size() == 1 &&
+         (call->func_name == "unified_target_matches" ||
+          call->func_name == "unified_has_device_capability" ||
+          call->func_name == "unified_has_extension");
+}
+
+bool value_type(DataType type) {
+  if (auto *tensor = type->cast<TensorType>())
+    return tensor->get_element_type()->is<PrimitiveType>();
+  if (auto *record = type->cast<StructType>()) {
+    for (const auto &member : record->elements())
+      if (!member.type->is<PrimitiveType>())
+        return false;
+    return true;
+  }
+  return type->is<PrimitiveType>();
+}
+
+bool private_storage(Stmt *pointer) {
+  while (auto *element = pointer->cast<MatrixPtrStmt>())
+    pointer = element->origin;
+  auto *allocation = pointer->cast<AllocaStmt>();
+  return allocation && !allocation->is_shared;
+}
+
+bool value_block(Block *body) {
+  for (const auto &stmt : body->statements) {
+    if (auto *branch = stmt->cast<IfStmt>()) {
+      if ((branch->true_statements &&
+           !value_block(branch->true_statements.get())) ||
+          (branch->false_statements &&
+           !value_block(branch->false_statements.get())))
+        return false;
+      continue;
+    }
+    // Struct arguments are passed by address. Only by-value extraction
+    // may use those addresses. Every memory operation must be local.
+    if (auto *arg = stmt->cast<ArgLoadStmt>(); arg && !arg->arg_depth)
+      continue;
+    if (auto *get = stmt->cast<GetElementStmt>();
+        get && get->src->is<ArgLoadStmt>())
+      continue;
+    if (auto *query = stmt->cast<InternalFuncStmt>();
+        query && device_query(query))
+      continue;
+    if (auto *load = stmt->cast<LocalLoadStmt>();
+        load && private_storage(load->src))
+      continue;
+    if (auto *store = stmt->cast<LocalStoreStmt>();
+        store && private_storage(store->dest))
+      continue;
+    if ((stmt->is<AllocaStmt>() || stmt->is<MatrixPtrStmt>()) &&
+        private_storage(stmt.get()))
+      continue;
+    if (stmt->is<ConstStmt>() || stmt->is<UnaryOpStmt>() ||
+        stmt->is<BinaryOpStmt>() || stmt->is<TernaryOpStmt>() ||
+        stmt->is<MatrixInitStmt>() || stmt->is<ReturnStmt>())
+      continue;
+    return false;
+  }
+  return true;
+}
+
+// Inspect the same pre-device body used by UnitWriter even on a unit
+// cache hit. A by-value signature alone cannot rule out side effects.
+bool value_call(Function &fn) {
+  if (fn.autodiff_mode != AutodiffMode::kNone || !fn.source_ir() ||
+      fn.source_ir_stage() > Function::IRStage::InitialIR || fn.rets.empty())
+    return false;
+  for (const auto &result : fn.rets)
+    if (!value_type(result.dt))
+      return false;
+  for (const auto &parameter : fn.parameter_list) {
+    if (parameter.is_array || parameter.is_argpack ||
+        !value_type(parameter.get_dtype()))
+      return false;
+  }
+  auto ir = lower_body(fn, fn.source_ir(),
+                       fn.source_ir_stage() == Function::IRStage::AST);
+  return value_block(ir->as<Block>());
 }
 
 // Operate before offload scheduling, SNode lowering and target data layout.
@@ -522,10 +605,7 @@ class UnitWriter final : public IRVisitor {
       args.push_back(entry_->getArg(0));
     for (const auto *arg : s->args)
       args.push_back(value(arg));
-    if (simplify_ && args.size() == 1 &&
-        (s->func_name == "unified_target_matches" ||
-         s->func_name == "unified_has_device_capability" ||
-         s->func_name == "unified_has_extension")) {
+    if (simplify_ && device_query(s)) {
       if (auto *id = llvm::dyn_cast<llvm::ConstantInt>(args.front())) {
         auto &predicate = device_queries_[{s->func_name, id->getZExtValue()}];
         if (!predicate) {
@@ -1151,8 +1231,8 @@ std::string emit_indexed_unified_bitcode(
               "Unified LLVM requires live frontend IR");
   auto root = lower_body(kernel, kernel.ir.get(), true);
   // This IR has not been differentiated, even on a CPU producer.
-  effects = analyze_graph_kernel_metadata(root.get(), kernel.autodiff_mode,
-                                          !kernel.rets.empty());
+  effects = analyze_graph_kernel_calls(root.get(), kernel.autodiff_mode,
+                                       !kernel.rets.empty(), false, value_call);
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;

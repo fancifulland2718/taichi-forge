@@ -1,4 +1,4 @@
-#include "taichi/analysis/graph_kernel_metadata.h"
+#include "taichi/analysis/graph_kernel_calls.h"
 
 #include <algorithm>
 #include <limits>
@@ -295,9 +295,11 @@ class MetadataVisitor final : public BasicStmtVisitor {
                   const GraphKernelIterationDomain &domain,
                   FunctionEffectsMap &functions,
                   Function *cpu_function = nullptr,
-                  bool cpu_autodiff = false)
+                  bool cpu_autodiff = false,
+                  ValueCallProof value_call = nullptr)
       : loop_(loop), domain_(domain), functions_(functions),
-        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff) {
+        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff),
+        value_call_(value_call) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
   }
@@ -367,6 +369,20 @@ class MetadataVisitor final : public BasicStmtVisitor {
 
   void visit(FuncCallStmt *call) override {
     auto *function = call->func;
+    if (value_call_ && function) {
+      // An outlined value has an invocation-local result. Its operands
+      // remain ordinary caller statements, including every resource load.
+      if (functions_.try_emplace(function).second)
+        functions_.at(function).complete = value_call_(*function);
+      if (!functions_.at(function).complete) {
+        block("unknown_function_effects", "opaque");
+        return;
+      }
+      block_fusion("callable_boundary");
+      note_side_effect("call");
+      note_side_effect("return");
+      return;
+    }
     if (!function || !arch_is_cpu(function->arch)) {
       visit(static_cast<Stmt *>(call));
       return;
@@ -474,7 +490,10 @@ class MetadataVisitor final : public BasicStmtVisitor {
       return;
     }
     if (auto *call = source->cast<FuncCallStmt>();
-        call && call->func && arch_is_cpu(call->func->arch)) {
+        call && call->func &&
+        (arch_is_cpu(call->func->arch) ||
+         (value_call_ && functions_.count(call->func) &&
+          functions_.at(call->func).complete))) {
       // Function result extraction reads invocation-local values. The call
       // visitor separately accounts for the callee's resource effects.
       return;
@@ -910,6 +929,7 @@ class MetadataVisitor final : public BasicStmtVisitor {
   FunctionEffectsMap &functions_;
   Function *cpu_function_{nullptr};
   bool cpu_autodiff_{false};
+  ValueCallProof value_call_;
   std::map<ResourceKey, EffectSummary> effects_;
   std::set<std::vector<int>> acceleration_structure_reads_;
   std::vector<std::int64_t> logical_origin_;
@@ -933,6 +953,15 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   AutodiffMode autodiff_mode,
                                                   bool has_returns,
                                                   bool analyze_cpu_autodiff) {
+  return analyze_graph_kernel_calls(root, autodiff_mode, has_returns,
+                                    analyze_cpu_autodiff, nullptr);
+}
+
+GraphKernelMetadata analyze_graph_kernel_calls(IRNode *root,
+                                               AutodiffMode autodiff_mode,
+                                               bool has_returns,
+                                               bool analyze_cpu_autodiff,
+                                               ValueCallProof value_call) {
   GraphKernelMetadata result;
   result.available = true;
   result.blocker.clear();
@@ -989,7 +1018,7 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
 
   FunctionEffectsMap functions;
   MetadataVisitor visitor(loop, result.iteration_domain, functions, nullptr,
-                          autodiff);
+                          autodiff, value_call);
   root->accept(&visitor);
   visitor.finalize(&result.iteration_domain);
   result.effects = visitor.effects();
