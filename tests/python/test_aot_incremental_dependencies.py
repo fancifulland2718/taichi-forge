@@ -228,6 +228,63 @@ def test_incremental_worker_requires_a_fresh_program_and_source_tree(tmp_path, m
         ti.reset()
 
 
+def test_host_reroute_moves_a_later_slot_and_retries_only_the_selected_kernel(tmp_path, monkeypatch, capfd):
+    from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    model = src / "reroute.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    source = """import taichi_forge as ti
+@ti.kernel
+def forward(x: ti.i32) -> ti.i32:
+    return x + 1
+@ti.kernel
+def backward_selected(x: ti.i32) -> ti.i32:
+    return x - 4
+def step(x):
+    return TARGET(x)
+@ti.kernel
+def size(x: ti.i32) -> ti.i32:
+    return x * FACTOR
+"""
+    for label, target, factor in (("seed", "forward", 2), ("switch", "backward_selected", 2),
+                                  ("edit", "backward_selected", 3), ("clean", "backward_selected", 3)):
+        model.write_text(source.replace("TARGET", target).replace("FACTOR", str(factor)))
+        index = tmp_path / ("fresh" if label == "clean" else "cache")
+        cache = FrozenBuildCache(index / "frozen", inputs=[src], toolchain=[], settings="routing",
+                                 unified_library=(src, index))
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        log = capfd.readouterr().err
+        if label == "switch":
+            assert (dest / "code.tcm").read_bytes() == (tmp_path / "seed/code.tcm").read_bytes()
+        elif label == "edit":
+            # The longer Host call shifted the symbol of size. The first
+            # Program has imported the model, so retry in a fresh producer.
+            assert "produce selected definitions in incremental worker" in log
+            assert "refreshing selected declarations" in log and "run producer worker" in log
+            counts = json.loads((index / "unified/latest.json").read_bytes())["produce"]
+            assert counts["rebuilt_kernel"] == "reroute.size"
+            assert counts["unified_root_emissions"] == 1
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            host = package.module(model.stem)
+            assert host.step(10) == (11 if target == "forward" else 6)
+            assert host.size(10) == 10 * factor
+
+    def files(path):
+        return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    assert files(tmp_path / "edit") == files(tmp_path / "clean")
+
+
 def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
     import ast
     from taichi_forge.aot._package_declaration_replay import _formula_binding
