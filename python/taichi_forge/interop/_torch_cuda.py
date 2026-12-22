@@ -4,7 +4,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from threading import get_ident
 from uuid import UUID
-from weakref import finalize
+from weakref import finalize, ref
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import _torch_saved, impl
@@ -64,6 +64,7 @@ def capabilities():
         "declared_access": True,
         "readback": True,
         "pipeline_readback": True,
+        "pipeline_retire_completed": True,
         "direct_readback": True,
         "readback_values": True,
         "pipeline_forge_out": _can_export(),
@@ -912,7 +913,7 @@ def _check_dense(array):
 class _CudaReadback:
     """One independent pinned host allocation and its completion event."""
 
-    def __init__(self, event, host, shapes, sizes, packed, copies, as_values):
+    def __init__(self, event, host, shapes, sizes, packed, copies, as_values, pipeline, stream):
         self._event = event
         self._host = host
         self._shapes = shapes
@@ -921,6 +922,15 @@ class _CudaReadback:
         self._as_values = as_values
         self._packed_bytes = host.nbytes if packed else 0
         self._copies = copies
+        self._prefix = None
+        if pipeline is not None and pipeline._loans:
+            # The copy follows this stage and the events its stream has
+            # actually waited for. Never use later observations of that
+            # stream, or keep a pipeline alive through a retained ticket.
+            order = pipeline._order
+            seen = dict(order.seen.get(stream, ()))
+            seen[stream] = order.sequence
+            self._prefix = ref(order), pipeline._thread, pipeline._generation, seen
         self._result = None
 
     @property
@@ -956,6 +966,20 @@ class _CudaReadback:
             else:
                 chunks = host.split(self._sizes)
                 self._result = tuple(chunk.view(shape) for chunk, shape in zip(chunks, self._shapes))
+        if self._prefix is not None:
+            owner, thread, generation, seen = self._prefix
+            order = owner()
+            if order is None or not order.users:
+                self._prefix = None
+            elif thread == get_ident() and generation == impl.runtime_generation() and not order.busy:
+                # An active stage may already have pinned the same range
+                # again without recording its newer event yet.
+                self._prefix = None
+                order.busy = True
+                try:
+                    order.release_through(seen)
+                finally:
+                    order.busy = False
         return self._result
 
 
@@ -1071,7 +1095,7 @@ def _readback(sources, pipeline, pack, as_values):
             host.copy_(staging, non_blocking=True)
         if event is None:
             event = current.record_event()
-    return _CudaReadback(event, host, shapes, sizes, packed, copies, as_values)
+    return _CudaReadback(event, host, shapes, sizes, packed, copies, as_values, pipeline, current.cuda_stream)
 
 
 def torch_cuda_access(*tensors, reads=(), writes=()):
@@ -1608,6 +1632,13 @@ class _PipelineOrder:
         self.loans = {}
         self.tails = {}
 
+    def release_through(self, seen):
+        # A later use of the same span supersedes the old stamp. Retain
+        # every other stream's loan, even when the storage is identical.
+        for key in tuple(self.loans):
+            if self.history[key][0] <= seen.get(key[0], -1):
+                del self.loans[key]
+
     def enter(self, default):
         # The new owner's preceding work joins the default stream before
         # this call. Even a worker used by an older scope needs this fence.
@@ -1656,6 +1687,21 @@ class _TorchCudaPipeline:
             if seq > seen.get(src, -1):
                 stream.wait_event(event)
                 seen[src] = seq
+
+    def retire_completed(self):
+        """Poll recorded stages between submissions in a long-lived group.
+
+        Drop completed range records and their storage loans, including
+        those of linked peers. Return the number of loans dropped, not
+        distinct allocations or completed frees. Other owners, saved
+        tensors and pending reads keep their own references. No host
+        wait or new stream dependency is requested.
+        """
+        with self._submission():
+            _streams()
+            before = len(self._loans)
+            self._retire_completed()
+            return before - len(self._loans)
 
     def _retire_completed(self):
         # A long pipeline can visit a different slice every frame. Query
@@ -1760,6 +1806,8 @@ class _TorchCudaPipeline:
         wait through the final direct copy. Wait for the ticket even if
         the pipeline has already returned. Set as_values=True for a flat
         tuple of Python numbers instead of shaped host tensors.
+        Between stages on the submitting thread, wait() also drops storage
+        loans covered by the completed copy and its direct dependencies.
         """
         with self._submission():
             return _readback(sources, self, pack, as_values)
@@ -2178,9 +2226,7 @@ class _TorchCudaPipeline:
             # dependency. Keep later or unordered storage with the group.
             if self._loans:
                 seen = self._seen.get(self._default.cuda_stream, {})
-                for key in tuple(self._loans):
-                    if self._history[key][0] <= seen.get(key[0], -1):
-                        del self._loans[key]
+                self._order.release_through(seen)
             return
         self._wait(self._default, self._tails)
         # This exit returns all work so far, including work from peers.

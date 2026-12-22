@@ -6,6 +6,7 @@ import weakref
 import pytest
 
 import taichi_forge as ti
+from taichi_forge._lib import core
 from tests import test_utils
 
 
@@ -248,3 +249,139 @@ def test_direct_readback_partial_failure_keeps_the_read_dependency(monkeypatch):
             x.fill_(9)
     torch.cuda.default_stream().synchronize()
     assert copied[0].eq(1).all()
+
+
+@pytest.mark.parametrize("pack", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_wait_releases_only_observed_prefix_across_peer_exit(pack, monkeypatch):
+    torch = _torch()
+    producer, reader, unrelated = (torch.cuda.Stream() for _ in range(3))
+    old, later, other = (ti.ndarray(ti.i32, 32) for _ in range(3))
+    with ti.interop.torch_cuda_pipeline() as root:
+        with ti.interop.torch_cuda_pipeline(share=root) as peer:
+            with torch.cuda.stream(producer), root.access(writes=(old,)) as (dst,):
+                dst.fill_(7)
+            with torch.cuda.stream(unrelated), root.access(writes=(other,)) as (dst,):
+                dst.fill_(11)
+            with torch.cuda.stream(reader):
+                first = peer.readback([old, old], pack=pack)
+            peer.return_only()
+        with torch.cuda.stream(producer), root.access(writes=(later,)) as (dst,):
+            dst.fill_(13)
+        with torch.cuda.stream(reader):
+            second = root.readback([later], as_values=True)
+        assert len(root._loans) == 5
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "query", lambda *_: pytest.fail("unrelated query"))
+            assert all(t.eq(7).all() for t in first.wait())
+            assert len(root._loans) == 3
+            assert second.wait() == (13,) * 32
+            assert len(root._loans) == 1
+            assert next(iter(root._loans))[0] == unrelated.cuda_stream
+        assert root.readback([other], as_values=True).wait() == (11,) * 32
+        assert not root._loans
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_wait_inside_another_stage_cannot_release_a_new_use():
+    torch = _torch()
+    side = torch.cuda.Stream()
+    src = ti.ndarray(ti.i32, 32)
+    ti.interop.torch_cuda_view(src).fill_(19)
+    with ti.interop.torch_cuda_pipeline() as pipe, torch.cuda.stream(side):
+        ticket = pipe.readback([src], as_values=True)
+        with pipe.access(reads=(src,)) as (a,):
+            assert ticket.wait() == (19,) * 32
+            assert len(pipe._loans) == 1
+            with pytest.raises(RuntimeError, match="nested"):
+                pipe.retire_completed()
+            result = a.clone()
+        assert ticket.wait() == (19,) * 32
+        assert len(pipe._loans) == 1
+    assert result.eq(19).all()
+    with pytest.raises(RuntimeError, match="closed"):
+        pipe.retire_completed()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_manual_retirement_preserves_unfinished_peer_and_live_reservation(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["pipeline_retire_completed"]
+    a, b = torch.cuda.Stream(), torch.cuda.Stream()
+    src = ti.ndarray(ti.i32, 64)
+    ti.interop.torch_cuda_view(src).fill_(41)
+    pending = ti.interop.defer_torch_cuda_read(src)
+    with ti.interop.torch_cuda_pipeline() as outer, ti.interop.torch_cuda_pipeline(share=outer) as peer:
+        with torch.cuda.stream(a):
+            first = outer.readback([src])
+        with torch.cuda.stream(b):
+            second = peer.readback([src])
+        a.synchronize()
+        active = outer._tails[b.cuda_stream][1]
+        query = torch.cuda.Event.query
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "query", lambda e: e is not active and query(e))
+            patch.setattr(torch.cuda.Event, "synchronize", lambda *_: pytest.fail("unexpected host wait"))
+            patch.setattr(torch.cuda.Stream, "wait_event", lambda *_: pytest.fail("unexpected dependency"))
+            assert peer.retire_completed() == 1
+            assert outer.retire_completed() == 0
+            assert next(iter(outer._loans))[0] == b.cuda_stream
+            assert outer.write_status(src) == "protected"
+        assert first.wait()[0].eq(41).all()
+        assert len(outer._loans) == 1
+        assert second.wait()[0].eq(41).all()
+        assert not outer._loans and not pending.closed
+        pending.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_ticket_wait_releases_last_native_pin_even_before_pipeline_exit(monkeypatch):
+    torch = _torch()
+    side = torch.cuda.Stream()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        a = ti.ndarray(ti.i32, 8192)
+        ti.interop.torch_cuda_view(a).fill_(5)
+        ti.sync()
+        before = core.query_int64("cuda_async_free_calls")
+        with torch.cuda.stream(side):
+            request = pipe.readback([a])
+        del a
+        gc.collect()
+
+        def fail(*args):
+            raise LookupError("missing completion")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "synchronize", fail)
+            with pytest.raises(LookupError, match="missing completion"):
+                request.wait()
+        assert core.query_int64("cuda_async_free_calls") == before
+        assert request.wait()[0].eq(5).all()
+        assert core.query_int64("cuda_async_free_calls") == before + 1
+        assert request.wait() is request.wait()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_retirement_failure_preserves_loans_and_ticket_does_not_hold_pipeline(monkeypatch):
+    torch = _torch()
+    side = torch.cuda.Stream()
+    src = ti.ndarray(ti.i32, 32)
+    ti.interop.torch_cuda_view(src).fill_(17)
+    with ti.interop.torch_cuda_pipeline() as pipe, torch.cuda.stream(side):
+        ref = weakref.ref(pipe._order)
+        request = pipe.readback([src])
+
+        def fail(*args):
+            raise LookupError("query failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "query", fail)
+            with pytest.raises(LookupError, match="query failed"):
+                pipe.retire_completed()
+        assert len(pipe._loans) == 1
+        with pipe.access(writes=(src,)) as (dst,):
+            dst.zero_()
+    del pipe
+    gc.collect()
+    assert ref() is None
+    assert request.wait()[0].eq(17).all()
