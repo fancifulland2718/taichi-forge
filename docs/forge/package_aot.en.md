@@ -197,6 +197,8 @@ The descriptor addresses eight sections by digest. Definitions use ordered refer
 
 To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
 
+On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source. External bytecode under `sys.pycache_prefix` is scoped by source digest.
+
 #### Delivering an update between indexed releases
 
 On the producer, keep the exact previous version 4 directory and finish the new version 4 export first. Write the packet to a new path outside both directories on a filesystem supporting hard links.
@@ -221,6 +223,8 @@ installed.apply_update("inbox/step.update", "releases/current")
 Open `releases/current` normally. Installation verifies the previous files and the reconstructed target before publishing a complete independent directory. Keep space for both releases until consumers switch. The packet contains changed Host and index objects, plus instructions for copying matching native records and the remaining literal bytes. `size` measures the whole packet on disk. `native_bytes` counts literal archive bytes before packet compression.
 
 Digests check integrity and do not authenticate a publisher. Keep both inputs immutable during publication and installation. A mismatched or damaged base requires the correct base or a full distribution. The procedure reduces transfer when records survive a rebuild. It still reads complete releases, writes a complete installation and preserves normal opening checks.
+
+When the native archive changes, both the writer and the installer verify the entire previous archive while reading reusable ranges. Verification includes skipped and retired bytes. Reordered records can require additional range reads. A frozen update limited to Host files or provenance also verifies replaced and retired files while staging only the final contents. A later cache hit still checks the retained directory.
 
 ### One LLVM library for x64, CUDA and Vulkan
 
