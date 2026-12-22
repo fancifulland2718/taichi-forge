@@ -2077,3 +2077,124 @@ def test_latest_observations_never_replace_current_worklist_inputs(monkeypatch):
     assert status["delivered"] == 2
     assert status["skipped"] + status["superseded"] == len(requests) - 4
     np.testing.assert_array_equal(exact.to_numpy(), np.minimum(requests, capacity))
+
+
+@pytest.mark.parametrize("policy,slots", [("auto", 2), ("auto", 6), ("reuse_consecutive", 2), ("per_consumer", 2)])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_worklist_publication_across_ordered_observations(monkeypatch, policy, slots):
+    monkeypatch.setenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", policy)
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
+    capacity = 65
+
+    @ti.kernel
+    def visit(state: ti.types.ndarray(ti.i32, ndim=1), hits: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=32)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                hits[i] += 1
+
+    @ti.kernel
+    def clear(value: ti.types.ndarray(ti.i32, ndim=0)):
+        value[None] = -1
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("observed")
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
+    hits = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "hits", ti.i32, ndim=1)
+    builder = ti.graph.GraphBuilder()
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    ports.observe(builder, name="publication")
+    builder.observe(ports.accepted, name="before")
+    handle = builder.dispatch_bounded(visit, ports.next_extent, hits, extent=ports.next_extent,
+                                      capacity=capacity, block_dim=32)
+    builder.dispatch(clear, ports.accepted)
+    builder.observe(ports.accepted, name="after")
+    graph = builder.compile()
+    assert handle.capabilities.preparation_dispatches == int(policy != "auto")
+    assert graph._spec.execution_definition["internal_storage_bytes"] == (16 if policy == "auto" else 12)
+    assert (graph._instance._kind == "observation_replay") == (policy == "auto" and slots <= 4)
+    args = work.runtime_arguments("observed", include_capacity=True)
+    args["hits"] = ti.ndarray(ti.i32, shape=capacity)
+    args["hits"].fill(0)
+    records = []
+    expected = np.zeros(capacity, dtype=np.int32)
+    for i, n in enumerate((0, 1, 65, 73, 2, 0, 33, 17)):
+        args["count"] = n
+        ticket = graph.submit(graph.bind(args) if i % 2 else args, telemetry="summary" if i == 3 else False,
+                              observations=i != 5)
+        expected[:min(n, capacity)] += 1
+        if i == 3:
+            assert ticket.pipeline_report().bounded_dispatch_count == 1
+        if i != 5:
+            records.append((ticket, i + 1, n))
+    ticket.wait()
+    np.testing.assert_array_equal(args["hits"].to_numpy(), expected)
+    graph.close()
+    for ticket, generation, n in reversed(records):
+        result = ticket.observations()
+        stats = ports.decode_observation(result["publication"])
+        assert (stats.generation, stats.generated, stats.accepted) == (generation, n, min(n, capacity))
+        assert stats.overflow == (n > capacity)
+        assert result["before"][ports.accepted.name] == min(n, capacity)
+        assert result["after"][ports.accepted.name] == -1
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_observed_publication_respects_intervening_alias_and_block_change(monkeypatch):
+    monkeypatch.delenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", raising=False)
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    capacity = 97
+
+    @ti.kernel
+    def write(side: ti.types.ndarray(ti.i32, ndim=1), replacement: ti.i32):
+        side[0] = replacement
+
+    @ti.kernel
+    def visit(state: ti.types.ndarray(ti.i32, ndim=1), output: ti.types.ndarray(ti.i32, ndim=1),
+              block: ti.template()):
+        ti.loop_config(block_dim=block)
+        for i in range(capacity):
+            ti.atomic_add(output[0], 1)
+            if i < ti.device_extent_count(state):
+                ti.atomic_add(output[1], 1)
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("ordered")
+    builder = ti.graph.GraphBuilder()
+    count, update = (ti.graph.Arg(ti.graph.ArgKind.SCALAR, name, ti.i32) for name in ("count", "update"))
+    side, a, b = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1) for name in ("side", "a", "b"))
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    ports.observe(builder, name="pub")
+    builder.dispatch(write, side, update)
+    handles = []
+    for block, dest in ((32, a), (16, b)):
+        handles.append(builder.dispatch_bounded(visit, ports.next_extent, dest, extent=ports.next_extent,
+                                                capacity=capacity, block_dim=block, template_args={"block": block}))
+        builder.observe(ports.generation, name=dest.name)
+    graph = builder.compile()
+    assert all(h.capabilities.preparation_dispatches == 1 for h in handles)
+    independent = ti.ndarray(ti.i32, shape=2)
+    args = work.runtime_arguments("ordered", include_capacity=True)
+    args.update(a=ti.ndarray(ti.i32, shape=2), b=ti.ndarray(ti.i32, shape=2))
+    for i, (n, new, alias) in enumerate(((0, 33, False), (1, 69, True), (98, 1, True), (17, 90, False))):
+        args.update(count=n, update=new, side=independent if not alias else
+                    (work.next_extent.state if i == 1 else ti.experimental.ndarray_view(work.next_extent.state)))
+        args["a"].fill(0)
+        args["b"].fill(0)
+        if i == 3:
+            graph.run(args)
+        else:
+            assert graph.request_observation()
+            graph.submit(graph.bind(args) if i % 2 else args, observations="requested").wait()
+            result = graph.poll_observations().values
+            assert ports.decode_observation(result["pub"]).accepted == min(n, capacity)
+            assert result["a"] == result["b"] == {ports.generation.name: i + 1}
+        expected = new if alias else n
+        for block, key in ((32, "a"), (16, "b")):
+            lanes = min(capacity, ((expected + block - 1) // block) * block)
+            np.testing.assert_array_equal(args[key].to_numpy(), [lanes, expected])
+    graph.close()

@@ -6456,6 +6456,48 @@ def _record_snapshot(capture, node, reserved, index):
     return tuple(private.items())
 
 
+def _ordered_indirect_observations(spec, capacity):
+    """Admit recorded Vulkan dispatches without dropping any payload commands."""
+    if (
+        impl.current_cfg().arch != _ti_core.Arch.vulkan or capacity > 4 or not spec.fixed_runtime_args
+        # The spec retains and validates binding owners before either
+        # executor runs. Do not bypass provider workspaces or alias guards.
+        or spec.temporary_actions or spec.exclusive_provider_submission or spec.publication_guard is not None
+        or getattr(spec, "_storage_plans", ())
+    ):
+        return False
+    packets = set()
+    for node in spec.nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        if (
+            not isinstance(node, _CompiledCGraphNode)
+            or node.parallel_dispatch_groups or node.composer_applied_groups
+            or not node.recording_dispatches or len(node.recording_dispatches) != node.dispatch_count
+            or node.recording_operations or node.derived_runtime_arg_names
+            or len(node.native_action_manifests) != node.source_native_count
+        ):
+            return False
+        for action in node.native_action_manifests:
+            if (
+                action.execution_kind != "kernel_dispatch" or action.opaque or action.synchronization
+                or action.synchronization_domain != "runtime_ordered" or action.update_policy != "immutable"
+            ):
+                return False
+        for command in node.recording_dispatches:
+            if any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in command.args):
+                return False
+            if command.dispatch_packet is not None:
+                packets.add(command.dispatch_packet.name)
+    if not packets or _vulkan_bounded_packet_policy()[0] != "auto":
+        return False
+    return all(
+        type(value) is _GraphInternalNdarraySpec and value.dtype == u32 and value.shape in ((3,), (4,))
+        and not value.exclusive_submission and not value.shape_bindings
+        for value in (spec.fixed_runtime_args.get(key) for key in packets)
+    ) and all(key in packets or type(value) is int for key, value in spec.fixed_runtime_args.items())
+
+
 class _ObservationReplay:
     """Record an ordered payload with and without its inline snapshot dispatches."""
 
@@ -6466,11 +6508,11 @@ class _ObservationReplay:
             or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
             or not isinstance(spec.nodes[0], _CompiledCGraphNode)
             or getattr(spec, "_complete_recipe_id", None) is not None
-            or any(
-                not isinstance(value, GraphOwnedNdarray)
-                for value in spec.fixed_runtime_args.values()
-            )
         ):
+            return None
+        if _ordered_indirect_observations(spec, capacity):
+            return cls(spec, set(), False)
+        if any(not isinstance(value, GraphOwnedNdarray) for value in spec.fixed_runtime_args.values()):
             return None
         if any(
             not isinstance(node, _CompiledObservationGraphNode) and not _plain_snapshot_segment(node)
@@ -6507,9 +6549,9 @@ class _ObservationReplay:
             if isinstance(node, _CompiledCGraphNode):
                 effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
                 for dispatch, ir in zip(node.recording_dispatches, effects):
-                    capture.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+                    _record_backend_dispatch(capture, node.parallel_backend, dispatch, ir)
                     if id(dispatch) not in skip:
-                        payload.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+                        _record_backend_dispatch(payload, node.parallel_backend, dispatch, ir)
                 continue
             private = _record_snapshot(capture, node, reserved, len(self.snapshots))
             self.snapshots.append((node, private))
@@ -19114,7 +19156,14 @@ class GraphBuilder:
 
         self._active_bounded_publication = None
         gap = self._dispatch_count
-        if not self._nodes or not isinstance(self._nodes[-1], _CompiledNativeGraphNode):
+        producer_index = len(self._nodes) - 1
+        # Packing reads the declared scalars and writes private buffers.
+        # Do not cross a user command here. The guarded gap optimization
+        # needs its ordinary dispatches in the producer's recorded region.
+        if not gap and _vulkan_bounded_packet_policy()[0] == "auto":
+            while producer_index >= 0 and isinstance(self._nodes[producer_index], _CompiledObservationGraphNode):
+                producer_index -= 1
+        if producer_index < 0 or not isinstance(self._nodes[producer_index], _CompiledNativeGraphNode):
             return None
         if gap and (
             _vulkan_bounded_packet_policy()[0] != "auto"
@@ -19135,7 +19184,7 @@ class GraphBuilder:
             )
         ):
             return None
-        producer = self._nodes[-1]
+        producer = self._nodes[producer_index]
         unique = next(_bounded_dispatch_ids)
         packet = _GraphInternalNdarraySpec(u32, (4,), 4)
         packet_arg = Arg(
@@ -19151,7 +19200,7 @@ class GraphBuilder:
             block_dim=block_dim,
             packet_binding=packet_arg,
             packet_storage=packet,
-            intervening_dispatches=bool(gap),
+            intervening_dispatches=bool(gap) or producer_index != len(self._nodes) - 1,
         )
         action = producer.executable.recordable_bounded_publication(target)
         if action is None:
@@ -19160,7 +19209,7 @@ class GraphBuilder:
             raise TaichiRuntimeError(
                 "Bounded publication specialization does not support Vulkan"
             )
-        self._nodes[-1] = _CompiledNativeGraphNode(
+        self._nodes[producer_index] = _CompiledNativeGraphNode(
             producer.executable,
             recordable_action=action,
         )
