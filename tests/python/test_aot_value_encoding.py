@@ -82,3 +82,25 @@ def test_value_encoding_keeps_numpy_scalar_conversion_rules():
         encode(buffer, np.array([0, 128], dtype=np.int64))
     with pytest.raises(TypeError):
         encode(buffer, np.array([0.0, 1.0], dtype=np.float32))
+
+
+@pytest.mark.parametrize("source_dtype", ["f2", ">f4", "f8"])
+@pytest.mark.parametrize("target_dtype,slot", [("f32", 4), ("f64", 8)])
+def test_float_tensor_snapshot_follows_logical_order_and_abi_conversion(source_dtype, target_dtype, slot):
+    import numpy as np
+
+    source = np.array([[-0.0, 1.5, -2], [np.inf, -np.inf, np.nan]], dtype=source_dtype)
+    if source.itemsize == 8:
+        source[0, 1] += 2 ** -33
+    value = source.T[::-1]
+    node = dict(kind="tensor", dtype=target_dtype, scalar_size=slot, shape=value.shape, offset=slot)
+    encode = _encoder(node, slot * 8)
+    expected = bytearray([77] * (slot * 8))
+    actual = expected.copy()
+    encode(expected, value.tolist())
+    encode(actual, value)
+    assert actual == expected
+    with pytest.raises(ValueError, match="shape"):
+        encode(actual, source)
+    with pytest.raises(TypeError, match="real numbers"):
+        encode(actual, np.full(value.shape, "x", dtype=object))

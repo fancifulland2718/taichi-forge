@@ -141,6 +141,13 @@ def _encoder(node, buffer_size):
                 raise TypeError("Tensor arguments require nested sequences matching their shape")
             if value.shape != dimensions:
                 raise ValueError("Tensor argument shape does not match the exported type")
+            # Built-in NumPy floating arrays already prove every element is
+            # real. Convert to Python floats in logical order in one pass.
+            # Keep the ABI packer for narrowing, offsets and padding. Subclass
+            # iteration, integer ranges and object elements need normal checks.
+            if (type(value) is numpy.ndarray and dtype.startswith("f")
+                    and value.dtype.char in ("e", "f", "d")):
+                return value.ravel().tolist()
         if len(value) != dimensions[0]:
             raise ValueError("Tensor argument shape does not match the exported type")
         return tuple(item for child in value for item in values(child, dimensions[1:]))
