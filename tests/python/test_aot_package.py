@@ -20502,6 +20502,43 @@ def test_package_requires_inputs_only_on_distinct_reachable_paths():
         assert required(paths) == required(reduced)
 
 
+def test_package_graph_admission_tracks_instance_and_contract_per_snapshot():
+    from types import SimpleNamespace
+    from taichi_forge_runtime.aot._package_graph import GraphBuilder
+
+    primary = dict(admission=dict(constraints={}, dimensions={},
+                                  input_presence=dict(x=dict(path=["x"], present=False))))
+    secondary = dict(admission=dict(constraints={}, dimensions={},
+                                    input_presence=dict(y=dict(path=["y"], present=False))))
+    first, second = (SimpleNamespace(x=None, y=None) for _ in range(2))
+    entries = dict(step=dict(arguments=[], captures=[]))
+    package = SimpleNamespace(_graph_ids=iter([0]), _graphs=set(), runtime=SimpleNamespace(arch="x64"),
+                              _check=lambda: None, _module=None, _manifest=dict(entries=entries))
+    builder = GraphBuilder(package)
+    builder._admissions = [(first, primary), (second, primary), (first, primary), (first, secondary)]
+    builder.operations = [dict(kind="kernel", entry="step", arguments=[]) for _ in builder._admissions]
+    graph = builder.compile()
+    assert len(json.loads(graph.plan.to_json())["operations"]) == 4
+    assert len(graph.admissions) == 3
+    assert graph.admissions[0][0] is first and graph.admissions[1][0] is second
+    assert graph.written_resources() == ()
+    second.x = object()
+    with pytest.raises(ValueError, match="presence changed"):
+        graph.prepare({})
+    second.x = None
+    first.y = object()
+    with pytest.raises(ValueError, match="presence changed"):
+        graph.written_resources()
+    first.y = None
+    assert graph.written_resources() == ()
+    graph.close()
+
+    builder._admissions.insert(1, (first, dict(native_storage=[dict(slot="slot")])))
+    native_graph = builder.compile()
+    assert native_graph.admissions == builder._admissions
+    native_graph.close()
+
+
 def test_package_admission_reads_record_guards_only_on_reached_branches():
     from types import SimpleNamespace
 

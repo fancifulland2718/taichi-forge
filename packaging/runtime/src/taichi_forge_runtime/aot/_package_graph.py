@@ -615,6 +615,18 @@ class GraphBuilder:
         from ._package_native import NativeGraphDefinition
         return NativeGraphDefinition(self.compile())
 
+    def _binding_admissions(self):
+        # Each binding snapshot reads one set of owner facts per contract,
+        # independent of how often the plan dispatches that entry. Keep every
+        # live check on subsequent prepares and write inspections. Native
+        # storage binds modules between checks, so preserve its entire order.
+        if any(contract.get("native_storage") for _, contract in self._admissions):
+            return list(self._admissions)
+        unique = {}
+        for owner, contract in self._admissions:
+            unique.setdefault((id(owner), id(contract)), (owner, contract))
+        return list(unique.values())
+
     def compile(self, *, workspace_lanes=1, workspace_saturation="wait"):
         if type(workspace_lanes) is not int or workspace_lanes < 1:
             raise ValueError("Graph workspace_lanes must be a positive integer")
@@ -627,7 +639,7 @@ class GraphBuilder:
             ExecutionPlan(self.operations, resources=self._constants.values()),
             dict(self.arguments),
             dict(self._captures),
-            list(self._admissions),
+            self._binding_admissions(),
             list(self._range_checks),
             dict(self._plan_values),
             native_effects=copy.deepcopy(self._native_effects),
