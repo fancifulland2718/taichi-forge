@@ -192,7 +192,7 @@ with torch.cuda.stream(stream):
 
 初始化 CUDA 后，用 `ti.interop.torch_cuda_device()` 按 UUID 找到匹配的 Torch 设备。查询不会切换设备，重置后应重新查询。即使只有一张卡，无法匹配也会报错。能力位为 `ti.interop.capabilities()["providers"]["torch_cuda"]` 下的 `device_query` 和 `submission`。
 
-如果一批 Torch 操作和 Forge 内核都可在 Forge 默认流上执行，可用 `torch_cuda_submission`。进入时应已在匹配的设备上，并已在调用流上准备好输入。可选的设备参数用于核对预期设备。整批只在进入和退出时各交接一次。已在默认流上的嵌套调用不增加交接。
+若整批 Torch 操作和 Forge 内核返回新分配的 Torch 结果，使用 `torch_cuda_call(operation, *inputs, device=None)`，对应能力位为 `submission_call`。调用前在匹配的设备和当前流上准备好输入。可选的设备参数用于核对预期设备。函数在 Forge 默认流执行，整批只在进入和退出时各交接一次。已在默认流上的嵌套调用不增加交接。Forge 会在交回前为所有返回张量登记调用流。
 
 ```python
 @ti.kernel
@@ -202,25 +202,25 @@ def add_one(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
 
 
 def mixed_step(x):
-    with ti.interop.torch_cuda_submission(x.device, inputs=(x,)) as caller:
-        tmp = torch.empty_like(x)
-        ti.interop.launch_torch_batch([(add_one, (x, tmp))])
-        squared = tmp.square()
-        result = torch.empty_like(squared)
-        ti.interop.launch_torch_batch([(add_one, (squared, result))])
-        if caller is not None:
-            result.record_stream(caller)
-    return result
+    tmp = torch.empty_like(x)
+    ti.interop.launch_torch_batch([(add_one, (x, tmp))])
+    squared = tmp.square()
+    result = torch.empty_like(squared)
+    ti.interop.launch_torch_batch([(add_one, (squared, result))])
+    return result, None, tmp[::2]
 
 
 device = ti.interop.torch_cuda_device()
 with torch.cuda.stream(torch.cuda.Stream(device=device)):
     x = torch.full((64,), 3.0, device=device, dtype=torch.float32)
-    assert mixed_step(x).eq(17).all()
+    result, unused, diagnostic = ti.interop.torch_cuda_call(mixed_step, x, device=device)
+    assert result.eq(17).all() and unused is None
+    assert diagnostic.eq(4).all()
 ```
 
-- 用元组或列表传入 Torch 自有的只读输入，未使用的梯度可填 `None`。作用域在默认流登记分配器使用，并阻止受检查的写入覆盖这些范围，直到交回依赖为止。这里可以传步长视图，各内核仍单独检查绑定。不会自动整理布局、跨设备传输或录制 Graph。
-- 若调用流不同，作用域返回原调用流，否则返回 `None`。退出前为每个要交回的 Torch 结果登记原调用流。这项登记管理分配器寿命，无法阻止主动覆盖。对于只读输入并返回新 Torch 张量的算子，也可用 `workers.apply` 自动登记结果。反向所需值仍需单独保护。其他流应在作用域内汇合。在流水线中使用时，仍需在外层阶段声明共享数据的读写。
+- 以位置参数传入 Torch 自有的只读 CUDA 张量，函数收到原始参数。返回单张量或至少包含一个张量的扁平元组。未使用的梯度可在输入和返回元组中填 `None`。允许带步长的稠密张量。新结果的多个视图可以共用一块分配。拒绝输入别名、外部存储和嵌套返回值。Forge 能核对声明的输入，无法识别所有隐藏别名。私有缓冲区应留在内部，只返回新结果。内核仍单独检查绑定，不会自动整理布局、跨设备传输或录制 Graph。
+- 若需要自定义返回结构，使用 `with ti.interop.torch_cuda_submission(device, inputs=(x,)) as caller:`。当 `caller` 非空时，退出前对每个要交回的 Torch 结果执行 `result.record_stream(caller)`。这个底层作用域不检查输出。两种形式都会阻止受检查的写入覆盖已声明的输入，直到交回依赖。Forge 保存钩子也会检查与保存值重叠的已声明输入版本，包括通过 DLPack 别名保存的值。需要提前覆盖时使用显式快照。
+- 自动登记只保护结果在原调用流上的分配器寿命。若再交给另一条流，可用 `workers.apply`，也可自行排序并登记新流。函数内部发出的其他流工作应在函数退出前汇合，异常时也一样。保存值及共享工作区仍需单独保护。受保护的保存组须在同一条流上收集和消费。对于函数内部的保存，在函数内建立组，再在后续调用的默认流上消费。流水线中仍需在外层阶段声明共享数据的读写。
 - 部分提交后抛错也会交回依赖。若交回失败，先同步发出工作的流再抛出异常。工作组未能记录事件时同步相应工作流，最终汇合失败时等待覆盖原生存储及调用方工作的已记录事件。这些异常恢复等待需要 CUDA 上下文仍能完成工作，已写入的内容不会回滚。
 
 运行 `python benchmarks/torch_cuda_submission.py`，分别加 `--depth 1` 和 `--depth 6`，再用 `--reverse` 反向复测。用 `--default` 测量调用流已是默认流时的代价。

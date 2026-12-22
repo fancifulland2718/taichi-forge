@@ -238,11 +238,14 @@ Torch device by UUID. It does not select a device. Query again after
 reset. A missing match raises even on a single GPU. Check `device_query`
 and `submission` under `ti.interop.capabilities()["providers"]["torch_cuda"]`.
 
-Use `torch_cuda_submission` when Torch operations and Forge kernels can
-run together on the Forge default stream. Enter on the matching device
-with ready inputs. The optional device argument checks the expected
-device. The caller and default streams exchange dependencies once around
-the body. Nested submissions already on the default stream add no edges.
+For a mixed Torch and Forge operation that returns fresh Torch results,
+use `torch_cuda_call(operation, *inputs, device=None)` (capability
+`submission_call`). Start on the matching device with inputs ready on
+the current stream. The optional device argument checks that match.
+The operation runs on the Forge default stream. The two streams exchange
+dependencies once around the whole call. Nesting on the default stream
+adds no edges. Forge registers every returned tensor with the caller
+before handing the results back.
 
 ```python
 @ti.kernel
@@ -252,35 +255,46 @@ def add_one(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
 
 
 def mixed_step(x):
-    with ti.interop.torch_cuda_submission(x.device, inputs=(x,)) as caller:
-        tmp = torch.empty_like(x)
-        ti.interop.launch_torch_batch([(add_one, (x, tmp))])
-        squared = tmp.square()
-        result = torch.empty_like(squared)
-        ti.interop.launch_torch_batch([(add_one, (squared, result))])
-        if caller is not None:
-            result.record_stream(caller)
-    return result
+    tmp = torch.empty_like(x)
+    ti.interop.launch_torch_batch([(add_one, (x, tmp))])
+    squared = tmp.square()
+    result = torch.empty_like(squared)
+    ti.interop.launch_torch_batch([(add_one, (squared, result))])
+    return result, None, tmp[::2]
 
 
 device = ti.interop.torch_cuda_device()
 with torch.cuda.stream(torch.cuda.Stream(device=device)):
     x = torch.full((64,), 3.0, device=device, dtype=torch.float32)
-    assert mixed_step(x).eq(17).all()
+    result, unused, diagnostic = ti.interop.torch_cuda_call(mixed_step, x, device=device)
+    assert result.eq(17).all() and unused is None
+    assert diagnostic.eq(4).all()
 ```
 
-- List Torch-owned, read-only inputs in a tuple or list. Unused gradients
-  can be `None`. The scope registers allocator use on the default stream
-  and guards these ranges against checked writes through the return edge.
-  Strided inputs are allowed here. Each kernel still checks its bindings.
-  There is no implicit layout conversion, device transfer or graph capture.
-- The context yields the original stream when it differs, otherwise
-  `None`. Register every escaping Torch result on that stream before
-  leaving. This covers allocator lifetime. It does not protect the result
-  from writes. For a read-only callable returning fresh Torch tensors,
-  `workers.apply` can register the outputs for you. Keep values needed
-  for backward protected separately.
-  Join any other streams inside the scope. In a pipeline, declare shared
+- Pass ready read-only Torch CUDA tensors positionally. The operation
+  receives them unchanged. Return a tensor or a flat tuple containing at
+  least one tensor. Inputs and tuple entries may include `None` for unused
+  gradients. Use dense strided Torch-owned storage. Views of new results
+  can share an allocation. Input aliases, foreign storage and nested
+  results are rejected. Forge can check declared inputs but cannot detect
+  every hidden alias. Keep private buffers private and return only fresh
+  results. Kernel layout checks still apply. No implicit packing, device
+  transfer or graph capture occurs.
+- For an open-ended body, use
+  `with ti.interop.torch_cuda_submission(device, inputs=(x,)) as caller:`.
+  When `caller` is not `None`, call `result.record_stream(caller)` for
+  every escaping Torch output before exit. This lower-level form does
+  not inspect outputs. Both forms reserve declared inputs against checked
+  writes until the return edge. Forge save hooks also check the versions
+  of overlapping declared inputs, including saves through DLPack aliases.
+  Use explicit snapshots for values that must survive overwrites.
+- Registration covers allocator lifetime on the entering stream only.
+  To hand a result to another stream, use `workers.apply` or order the
+  work and register that stream too. Join side work inside the operation
+  on all exits. Protect saved values and shared workspaces separately.
+  Collect and consume a protected group on the same stream. For saves
+  made inside the operation, create the group there and consume it inside
+  a subsequent call on that default stream. In a pipeline, declare shared
   accesses on the enclosing stage as usual.
 - Exceptions after partial work still return a dependency. If a return
   fails, the handoff synchronizes the issuing stream before propagating

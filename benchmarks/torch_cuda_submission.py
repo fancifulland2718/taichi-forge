@@ -65,7 +65,7 @@ def main():
     device = ti.interop.torch_cuda_device()
     default = torch.cuda.default_stream(device)
     caller = default if args.default else torch.cuda.Stream(device=device)
-    modes = ["repeated", "fixed", "worker", "apply", "submission"]
+    modes = ["repeated", "fixed", "worker", "apply", "submission", "call"]
     if args.reverse:
         modes.reverse()
 
@@ -75,6 +75,8 @@ def main():
         if mode == "apply":
             with ti.interop.torch_cuda_workers() as group:
                 return group.apply(default, lambda src: chain(src, args.depth), x)
+        if mode == "call":
+            return ti.interop.torch_cuda_call(lambda src: chain(src, args.depth), x, device=device)
         if mode == "submission":
             scope = ti.interop.torch_cuda_submission(device, (x,))
         else:
