@@ -163,11 +163,14 @@ class SavedValues:
         self.snapshot_bytes = 0
 
     @contextmanager
-    def consume(self, *, pipeline=None, reads=()):
+    def consume(self, *, pipeline=None, reads=(), also=()):
         """Order a backward pass on the current stream with Forge.
 
         Pin surviving storage through the return edge, even if backward
         drops the final graph reference before device reads finish.
+        For a joint backward on the same stream, pass other forward
+        scopes in also. Their live saves join the same read stage without
+        merging their lifetimes or changing their snapshot policies.
         Include late inputs such as cotangents in reads for one handoff.
         These are read only during this stage and never snapshotted.
         """
@@ -178,7 +181,20 @@ class SavedValues:
 
         # Hold the interval registrations as well as the storage. Autograd
         # can release a pack before a reentrant writer sees the return event.
-        pending = tuple(self._pending)
+        if not isinstance(also, (tuple, list)):
+            raise TypeError("Pass also as a tuple or list of saved-value scopes")
+        if also:
+            for scope in also:
+                if not isinstance(scope, SavedValues):
+                    raise TypeError("Expected saved-value scopes in also")
+                if scope._device != self._device:
+                    raise ValueError("Joint backward requires saved values on the same CUDA device")
+            # Deduplicate scopes only. Separate saves of the same bytes can
+            # have independent users and version counters.
+            scopes = dict.fromkeys((self, *also))
+            pending = tuple(pack for scope in scopes for pack in scope._pending)
+        else:
+            pending = tuple(self._pending)
         borrowed = []
         try:
             tensors = tuple(entry.tensor for entry in pending) + tuple(reads)
