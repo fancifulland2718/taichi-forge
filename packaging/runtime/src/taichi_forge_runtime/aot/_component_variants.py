@@ -1,10 +1,9 @@
 """Cold selection of already exported component configurations."""
 
-import json
 from urllib.parse import quote
 
 from .._static_values import read_static_key, static_key
-from ._component_info import _read_document, inspect_component
+from ._component_info import _ContractSections, _read_document, inspect_component
 
 
 def _configuration_key(configuration):
@@ -98,7 +97,7 @@ class _FamilySelection:
             or report["requested_configurations"] != report["completed_configurations"]
         ):
             raise ValueError("Component family coverage does not match its compiled closure")
-        self._contract = json.dumps(contract, sort_keys=True)
+        self._sections = _ContractSections(contract, sort_keys=True)
         self._target = target
 
     def _check(self):
@@ -115,7 +114,12 @@ class _FamilySelection:
     @property
     def contract(self):
         self._check()
-        return json.loads(self._contract)
+        return self._sections.read()
+
+    def contract_view(self):
+        """Read detached family sections on demand without selecting a case."""
+        self._check()
+        return self._sections.view()
 
     def select(self, configuration):
         self._check()

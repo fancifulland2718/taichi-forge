@@ -664,9 +664,6 @@ class Component:
             self._sections = _ContractSections(contract)
             # Share validated allocation and binding facts, never an instance's
             # resolved extents or memory. Public queries still return copies.
-            compilation = contract.get("compilation", {})
-            self._configuration_sources_json = json.dumps(compilation.get("configuration_sources"))
-            self._input_sources_json = json.dumps(compilation.get("input_sources"))
             self._binding_contract = {
                 key: contract[key] for key in
                 ("name", "dimensions", "bindings", "values", "explicit", "groups", "resources")
@@ -702,6 +699,15 @@ class Component:
     def contract(self):
         self._module._check()
         return self._sections.read()
+
+    def contract_view(self):
+        """Read a detached mapping, decoding sections on first access.
+
+        Top-level keys and compilation keys are fixed. Their decoded values
+        are local to this view. Use contract for a complete mutable dict.
+        """
+        self._module._check()
+        return self._sections.view()
 
     def contract_sections(self, *names):
         """Copy only the requested top-level keys present in the artifact."""
@@ -761,7 +767,7 @@ class Component:
         Older artifacts remain loadable but must be rebuilt for this query.
         """
         self._module._check()
-        sources = json.loads(self._configuration_sources_json)
+        sources = self._sections.view().get("compilation", {}).get("configuration_sources")
         if sources is None:
             raise ValueError("Artifact has no configuration source paths; rebuild it to query model provenance")
         return sources
@@ -775,7 +781,7 @@ class Component:
         in ``contract``. This returns a copy and never evaluates Python objects.
         """
         self._module._check()
-        sources = json.loads(self._input_sources_json)
+        sources = self._sections.view().get("compilation", {}).get("input_sources")
         if sources is None:
             raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
         return sources

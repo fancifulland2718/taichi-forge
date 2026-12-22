@@ -11,6 +11,48 @@ from tests import test_utils
 from tests.python.test_aot_component_configuration import _ConfiguredModel, _configured
 
 
+def test_contract_view_decodes_only_selected_sections(monkeypatch):
+    from taichi_forge_runtime.aot._component_info import _ContractSections
+
+    document = dict(target="cuda", resources={"x": [1]}, compilation=dict(
+        input_sources={"x": "src"}, entries=[{"body": "unused"}], extra=None))
+    for sort_keys in (False, True):
+        sections = _ContractSections(document, sort_keys=sort_keys)
+        before = sections.read()
+        loaded = []
+        loads = json.loads
+
+        def trace(text):
+            loaded.append(text)
+            return loads(text)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "loads", trace)
+            view = sections.view()
+            assert list(view) == list(before) and len(view) == len(before)
+            assert "resources" in view and view.get("missing") is None
+            with pytest.raises(KeyError):
+                view["missing"]
+            compilation = view["compilation"]
+            assert list(compilation) == list(before["compilation"])
+            assert "entries" in compilation and not loaded
+            sources = compilation["input_sources"]
+            assert sources == {"x": "src"}
+            assert view["compilation"]["input_sources"] is sources
+            assert len(loaded) == 1
+            with pytest.raises(TypeError):
+                compilation["entries"] = []
+            assert compilation["extra"] is None
+            assert len(loaded) == 2
+
+        assert view == before == document
+        sources.clear()
+        view["resources"]["x"].append(2)
+        assert sections.view() == sections.read() == document
+        assert sections.read(["compilation"]) == {"compilation": document["compilation"]}
+        assert type(sections.read()["compilation"]) is dict
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_component_inspection_without_native_load(tmp_path):
     model = _ConfiguredModel(7)
@@ -39,7 +81,14 @@ def test_component_inspection_without_native_load(tmp_path):
     with Runtime("cpu") as runtime, runtime.load_module(artifact) as loaded:
         component = loaded.component("step")
         assert component.contract == info.contract
+        detached = component.contract_view()
         for item in (info, component):
+            view = item.contract_view()
+            assert view == item.contract
+            view["compilation"]["input_sources"].clear()
+            view["configuration"].clear()
+            assert item.contract_view() == item.contract == info.contract
+            assert item.input_sources() == info.contract["compilation"]["input_sources"]
             subset = item.contract_sections("target", "configuration", "absent")
             assert subset == dict(target=info.target, configuration=info.contract["configuration"])
             subset["configuration"].clear()
@@ -59,6 +108,9 @@ def test_component_inspection_without_native_load(tmp_path):
                 info.check_configuration(supplied)
             with pytest.raises(ValueError, match=message):
                 component.instantiate(dict(capacity=13, active=11), configuration=supplied)
+    assert detached == info.contract
+    with pytest.raises(RuntimeError):
+        component.contract_view()
     # Import and query in a fresh process. Native loading and the numerical
     # frontend are forbidden; this does not borrow the producer's module state.
     probe = r'''
@@ -75,6 +127,7 @@ if hasattr(ctypes, 'WinDLL'):
     ctypes.WinDLL = no_native
 from taichi_forge_runtime.aot import inspect_component
 info = inspect_component(sys.argv[1], 'step')
+assert info.contract_view()['compilation']['input_sources'] == info.input_sources()
 info.check_configuration(dict(scale=True, extra_stage=False, unused_mode='a'))
 assert info.configuration_sources()['scale']['path'] == ['scale']
 '''

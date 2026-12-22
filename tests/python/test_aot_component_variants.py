@@ -472,6 +472,13 @@ def test_variant_family_collects_distinct_declared_domains_without_cartesian_cov
     info = inspect_component_variants(artifact, "collected")
     with Runtime("cpu") as runtime, runtime.load_module(artifact) as loaded:
         family = loaded.component_variants("collected")
+        detached = family.contract_view()
+        for selector in (info, family):
+            view = selector.contract_view()
+            assert view == manifest and list(view) == list(selector.contract)
+            view["cases"].clear()
+            view["domain"].clear()
+            assert selector.contract == selector.contract_view() == manifest
         for mode in ("a", "b"):
             configuration = dict(scale=True, extra_stage=False, unused_mode=mode)
             code = family.select(configuration)
@@ -487,6 +494,9 @@ def test_variant_family_collects_distinct_declared_domains_without_cartesian_cov
                 selector.select(dict(scale=True, extra_stage=True, unused_mode="a"))
             with pytest.raises(ValueError, match="outside its declared domain"):
                 selector.select(dict(scale=1, extra_stage=False, unused_mode="a"))
+    assert detached == info.contract
+    with pytest.raises(RuntimeError):
+        family.contract_view()
     # A family cannot broaden its domain independently of its compiled roots.
     invalid = tmp_path / "invented_domain.tcm"
     with ZipFile(artifact) as source, ZipFile(invalid, "w") as target:

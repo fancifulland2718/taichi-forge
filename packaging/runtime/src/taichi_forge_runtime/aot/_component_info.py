@@ -4,6 +4,7 @@ Inspection shares header/static validation with Component. It does not admit
 device execution, allocate resources, or interpret layouts or execution plans.
 """
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
@@ -222,19 +223,56 @@ def _check_configuration(expected, configuration):
             raise ValueError(f"Component configuration {name!r} requires a different compiled variant")
 
 
+class _ContractView(Mapping):
+    """One reader's section copies, independent of module and device lifetime."""
+
+    def __init__(self, parts):
+        self._parts = parts
+        self._copies = {}
+
+    def __len__(self):
+        return len(self._parts)
+
+    def __iter__(self):
+        return iter(self._parts)
+
+    def __contains__(self, key):
+        return key in self._parts
+
+    def __getitem__(self, key):
+        if key in self._copies:
+            return self._copies[key]
+        part = self._parts[key]
+        value = part.view() if isinstance(part, _ContractSections) else json.loads(part)
+        return self._copies.setdefault(key, value)
+
+
 class _ContractSections:
     """Keep a single serialized snapshot, split at compiler document boundaries."""
 
-    def __init__(self, contract, *, sort_keys=False):
-        names = sorted(contract) if sort_keys else contract
-        self._parts = {
-            name: json.dumps(contract[name], sort_keys=sort_keys)
-            for name in names
-        }
+    def __init__(self, contract, *, sort_keys=False, split_compilation=True):
+        self._parts = {}
+        for name in sorted(contract) if sort_keys else contract:
+            value = contract[name]
+            # Provenance and compiler entry records have different consumers.
+            # Keep the original order at both boundaries, including inspection.
+            if split_compilation and name == "compilation" and isinstance(value, dict):
+                part = _ContractSections(value, sort_keys=sort_keys, split_compilation=False)
+            else:
+                part = json.dumps(value, sort_keys=sort_keys)
+            self._parts[name] = part
+
+    def view(self):
+        return _ContractView(self._parts)
 
     def read(self, names=None):
         selected = self._parts if names is None else dict.fromkeys(names)
-        return {key: json.loads(self._parts[key]) for key in selected if key in self._parts}
+        result = {}
+        for key in selected:
+            if key in self._parts:
+                part = self._parts[key]
+                result[key] = part.read() if isinstance(part, _ContractSections) else json.loads(part)
+        return result
 
 
 class ComponentInfo:
@@ -266,6 +304,14 @@ class ComponentInfo:
     @property
     def contract(self):
         return self._sections.read()
+
+    def contract_view(self):
+        """Read a detached mapping, decoding sections on first access.
+
+        Top-level keys and compilation keys are fixed. Their decoded values
+        are local to this view. Use contract for a complete mutable dict.
+        """
+        return self._sections.view()
 
     def contract_sections(self, *names):
         """Copy only the requested top-level keys present in the artifact."""
