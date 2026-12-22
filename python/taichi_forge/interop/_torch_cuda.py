@@ -58,6 +58,7 @@ def capabilities():
         "saved_group_snapshot": True,
         "saved_group_workspace": True,
         "saved_workspace": True,
+        "retirements": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1331,6 +1332,135 @@ def _snapshot_buffers(snapshot, prog, device, torch, *, allow_views=False):
     # A caller may rebind its wrapper or finish a deferred read while the
     # policy is active. Pin the selected allocations only through forward.
     return tuple(tensor.detach() for tensor in buffers)
+
+
+class _CudaRetirements:
+    """Host cleanup for independent owners after their last CUDA reads."""
+
+    def __init__(self, limit):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Retirement limit must be a positive integer")
+        _, self._device, _, self._default = _streams()
+        self._generation = impl.runtime_generation()
+        self._thread = get_ident()
+        self._limit = limit
+        self._pending = {}
+        self._busy = False
+        self._closed = False
+
+    @property
+    def pending(self):
+        """Number of accepted callbacks still awaiting completion."""
+        return len(self._pending)
+
+    @contextmanager
+    def _operation(self):
+        import torch
+
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("CUDA retirements require the original thread and Forge runtime")
+        if self._busy:
+            raise RuntimeError("Cannot reenter a CUDA retirement queue")
+        _, _, current, default = _streams()
+        self._busy = True
+        try:
+            with torch.cuda.stream(default) if current != default else nullcontext():
+                if current != default and torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("CUDA retirements do not support graph capture")
+                yield current
+        finally:
+            self._busy = False
+
+    def _release(self, key, wait):
+        events, cleanup = self._pending[key]
+        for event in events:
+            if not event.query():
+                if not wait:
+                    return
+                event.synchronize()
+        # A failed event leaves the owner pending. A cleanup may already
+        # have destroyed part of its state, so never invoke it twice.
+        del self._pending[key]
+        cleanup()
+
+    def _collect(self):
+        before = self.pending
+        for key in tuple(self._pending):
+            self._release(key, False)
+        return before - self.pending
+
+    def collect(self):
+        """Run ready cleanups out of order without waiting on CUDA events."""
+        with self._operation():
+            return self._collect()
+
+    def drain(self):
+        """Wait for recorded prefixes and run all cleanups, also on scope exit."""
+        with self._operation():
+            failures = []
+            for key in tuple(self._pending):
+                try:
+                    self._release(key, True)
+                except BaseException as exc:
+                    failures.append(exc)
+            if failures:
+                for other in failures[1:]:
+                    if hasattr(failures[0], "add_note"):
+                        failures[0].add_note(f"Additional CUDA retirement failure: {other!r}")
+                raise failures[0]
+
+    def defer(self, cleanup, *, streams=()):
+        """Accept a no-argument cleanup after all uses have been submitted.
+
+        Covers the current stream, the Forge default stream and the listed
+        additional streams. Keep ownership until this returns successfully.
+        If full, poll first, then wait for the oldest entry only if needed.
+        """
+        import torch
+
+        if not callable(cleanup):
+            raise TypeError("Expected a callable CUDA cleanup")
+        if not isinstance(streams, (tuple, list)):
+            raise TypeError("Pass extra CUDA streams as a tuple or list")
+        if self._closed:
+            raise RuntimeError("CUDA retirement queue is closed")
+        with self._operation() as current:
+            unique = {}
+            for stream in (self._default, current, *streams):
+                if not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
+                    raise TypeError("Expected CUDA streams on the Forge device")
+                unique[stream.cuda_stream] = stream
+            events = []
+            for stream in unique.values():
+                with torch.cuda.stream(stream) if stream != self._default else nullcontext():
+                    if stream != self._default and torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("CUDA retirements do not support graph capture")
+                    events.append(stream.record_event())
+            if self.pending >= self._limit and not self._collect():
+                self._release(next(iter(self._pending)), True)
+        self._pending[object()] = events, cleanup
+
+
+@contextmanager
+def torch_cuda_retirements(*, limit=8):
+    """Bound deferred host cleanup of independent CUDA workspaces.
+
+    Submit every last use before calling defer(). Pass a bound method or
+    closure that owns the retired state. Callbacks run on the submitting
+    thread with the Forge default stream current, possibly out of order.
+    Never use this as a substitute for releasing graph references, holding
+    saved values for backward, or declaring dependencies before reuse.
+
+    Exit drains accepted callbacks even on error. Failed event checks keep
+    the owner pending for a drain retry. Cleanup failures propagate once.
+    """
+    queue = _CudaRetirements(limit)
+    try:
+        yield queue
+    finally:
+        queue._closed = True
+        if queue.pending:
+            queue.drain()
 
 
 class _WorkspaceAnchor(bytearray):
