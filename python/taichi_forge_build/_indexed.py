@@ -90,7 +90,16 @@ def build_metadata(directory, document=None):
 def _provenance(base, starts=None):
     part = {key: base[key] for key in PARTS["provenance"] if key in base}
     if "dependencies" in part:
-        part["dependencies"] = {k: v for k, v in part["dependencies"].items() if k != "local_roots"}
+        details = {k: v for k, v in part["dependencies"].items() if k != "local_roots"}
+        # Keep the audit walk after the file digests. Changing a discovery
+        # start should not invalidate compressed ranges of unchanged inputs.
+        # Preserve traversal order within each list, including duplicate edges.
+        if starts is not None:
+            del part["dependencies"]
+            for field in ("missing_modules", "roots", "import_edges"):
+                if field in details:
+                    details[field] = details.pop(field)
+        part["dependencies"] = details
         # A package seed expands to every source below it. Retain the
         # original request only if the import audit cannot supply it.
         if starts is not None and starts != part["dependencies"].get("roots"):
