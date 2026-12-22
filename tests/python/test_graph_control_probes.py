@@ -335,3 +335,42 @@ def test_embedded_loop_uses_ordered_children_for_probe_dependencies(reader, monk
     graph._spec.invalidate_runtime()
     assert graph.submit(bound).observations()["sample"] == dict(score=9, counter=1)
     graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_control_probe_rotates_only_complete_private_chains(monkeypatch):
+    class Busy:
+        waits = 0
+
+        def done(self):
+            return bool(self.waits)
+
+        def wait(self):
+            self.waits += 1
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    for reader in (False, True):
+        graph, args = build(embedded=True, mixed=True, derived=True, current_reader=reader)
+        bound = graph.bind(args)
+        instance = graph._instance
+        args["limit"].fill(2)
+        held = graph.submit(bound)
+        held.wait()
+        fence = instance._exclusive_internal_completion = Busy()
+        for limit in (0, 7, 1, 4):
+            args["limit"].fill(limit)
+            graph.request_observation()
+            ticket = graph.submit(bound, observations="requested")
+            ticket.wait()
+            depth = min(limit, 4)
+            total = 2 * depth + 1
+            assert graph.poll_observations().values["sample"] == dict(score=total**2, counter=depth)
+            assert args["result"][None] == 11 * depth + (total if reader else 0)
+            assert args["saved"][None] == depth + 1
+            assert fence.waits == int(reader)
+            if not reader:
+                assert instance._exclusive_internal_completion is fence
+                assert sorted(value[None] for value in instance._fixed_runtime_args.values()) == [5, 25]
+        assert held.observations()["sample"] == dict(score=25, counter=2)
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == (5 if reader else 1)
+        graph.close()

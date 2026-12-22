@@ -859,13 +859,34 @@ class _GraphObservationArenaLease:
     def __init__(self, state):
         self._state = state
         self.bindings = state.bindings
+        self._using_probe = False
 
     def attach(self, completion):
         if self._state is None:
             return None
         state = self._state.attach(completion)
+        if self._using_probe:
+            state._slot["probe_captures"] += 1
         self._state = None
         return state
+
+    def with_local_probe(self, prepared, spec):
+        # Reclamation of this slot already requires completion, including
+        # discarded samples. Keep scratch out of the packed readback sources.
+        slot = self._state._slot
+        if "probe" not in slot:
+            bindings, _ = _materialize_graph_internal_bindings(spec.fixed_runtime_args)
+            flattened = _GraphRunContext()._flatten_runtime_args(bindings)
+            slot.update(probe=bindings, probe_frame=flattened, probe_bytes=spec.internal_storage_bytes, probe_captures=0)
+        self._using_probe = True
+        # Overlay both frames. A published BindingVersion may already
+        # contain the canonical addresses and must remain immutable.
+        frame = prepared.flattened_args
+        return replace(
+            prepared,
+            arguments={**prepared.arguments, **slot["probe"]},
+            flattened_args=None if frame is None else {**frame, **slot["probe_frame"]},
+        )
 
     def enqueue_tail_readback(self):
         if self._state is not None:
@@ -1063,7 +1084,9 @@ class _GraphObservationArena:
                 "materialized": bool(self._slots),
                 "capacity": self.capacity if self.nodes else 0,
                 "slots": len(self._slots),
-                "reserved_bytes": sum(slot["payload_bytes"] for slot in self._slots),
+                "reserved_bytes": sum(
+                    slot["payload_bytes"] + slot.get("probe_bytes", 0) for slot in self._slots
+                ),
                 "allocations": self._allocations,
                 "reuses": self._reuses,
                 "waits": self._waits,
@@ -5989,7 +6012,7 @@ def _ordered_submission_nodes(nodes):
             yield node
 
 
-def _snapshot_only_dispatches(spec):
+def _snapshot_only_dispatches(spec, *, fresh=None):
     """Find private scalar producers whose only consumers are later snapshots."""
     prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
     if prove is None or not spec.fixed_runtime_args:
@@ -6078,7 +6101,12 @@ def _snapshot_only_dispatches(spec):
             required.update(arg.name for arg in dispatch.args if arg.name in private)
         else:
             skip.add(id(dispatch))
-    return skip if len(skip) < len(records) else set()
+    if len(skip) == len(records):
+        return set()
+    if fresh is not None:
+        for key in skip:
+            fresh.update(candidates[key])
+    return skip
 
 
 def _plain_snapshot_segment(node):
@@ -6123,7 +6151,7 @@ def _optional_control_segments(spec):
         if not _plain_snapshot_segment(node) or node.publication_variant is not None:
             return {}
         segments.append(node)
-    skip = _snapshot_only_dispatches(spec)
+    skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
     variants = {}
     for node in segments:
         effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
@@ -6173,7 +6201,7 @@ class _ObservationReplay:
         shared_capture = capacity > 4
         if shared_capture and not any(v.exclusive_submission for v in spec.fixed_runtime_args.values()):
             return None
-        skip = _snapshot_only_dispatches(spec)
+        skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
         if shared_capture and not skip:
             return None
         return cls(spec, skip, shared_capture)
@@ -12428,6 +12456,7 @@ class _GraphSpec:
         self.temporary_actions = _merge_temporary_actions(self.nodes)
         self._temporary_binding_cache = {}
         self._snapshot_payloads = None
+        self._fresh_snapshot_outputs = set()
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
         # after collision-free descriptor equality. Fast-qualified
@@ -20514,6 +20543,15 @@ class Graph:
             and not self._spec.exclusive_provider_submission
             and not self._spec.lifetime_leases
         )
+        # Idle elision alone is insufficient: a probe may read another
+        # private value. Rotation requires a fresh definition for every one.
+        self._slot_local_probes = (
+            self._optional_snapshot_workspace
+            and self._instance._exclusive_internal_storage
+            and self._instance._observation_arena.capacity <= 4
+            and not getattr(self._spec, "_storage_plans", ())
+            and self._spec._fresh_snapshot_outputs == self._spec.fixed_runtime_args.keys()
+        )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -21421,6 +21459,16 @@ class Graph:
                 skip_workspace = optional_workspace and (
                     not observations or idle or (early_slot and observation_lease is None)
                 )
+                # A second admitted display must not wait on the canonical
+                # scalar or replace its completion. Exact and explicit lane
+                # submissions retain the normal reservation protocol.
+                local_probe = (
+                    early_slot
+                    and observation_lease is not None
+                    and self._slot_local_probes
+                    and not self._instance.exclusive_internal_storage_available
+                )
+                skip_workspace = skip_workspace or local_probe
                 if skip_workspace:
                     submission_instance = self._instance
                 elif qualified_instance is self._instance:
@@ -21477,6 +21525,8 @@ class Graph:
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
                     )
+                    if local_probe:
+                        prepared = observation_lease.with_local_probe(prepared, self._spec)
                     if self._spec.publication_guard is not None and not telemetry_enabled:
                         prepared = replace(
                             prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)

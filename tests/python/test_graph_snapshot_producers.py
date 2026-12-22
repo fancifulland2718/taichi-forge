@@ -395,3 +395,74 @@ def test_unshared_public_input_restores_its_private_producer():
     assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
     assert graph.submit(args).observations()["observation"]["total"] == 17
     graph.close()
+
+
+class _PendingCapture:
+    def __init__(self):
+        self.waits = 0
+
+    def done(self):
+        return bool(self.waits)
+
+    def wait(self):
+        self.waits += 1
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_busy_display_uses_its_own_slot_and_recovers_demand(monkeypatch):
+    from taichi_forge.graph import _graph
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    graph, args = _build(_reset_sum, capacity=65)
+    bound = graph.bind(args)
+    args["x"].fill(1)
+    held = graph.submit(bound)
+    held.wait()
+    instance = graph._instance
+    canonical = next(iter(instance._fixed_runtime_args.values()))
+    assert canonical[None] == 65
+    fence = instance._exclusive_internal_completion = _PendingCapture()
+    graph.request_observation()
+
+    def fail_allocation(*args):
+        raise MemoryError("probe allocation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_graph, "_materialize_graph_internal_bindings", fail_allocation)
+        with pytest.raises(MemoryError, match="probe allocation"):
+            graph.submit(bound, observations="requested")
+    assert graph.latest_observation_stats()["request_pending"]
+    assert instance._exclusive_internal_completion is fence and not fence.waits
+    assert args["x"][0] == 2
+    before = graph.execution_stats().memory
+    for index in range(2, 14):
+        ticket = graph.submit(bound if index % 2 == 0 else args, observations="requested" if index == 2 else "latest")
+        ticket.wait()
+        sample = graph.poll_observations()
+        assert sample.sequence == ticket.sequence
+        assert sample.values["current"]["total"] == index * 65
+        assert canonical[None] == 65
+        assert instance._exclusive_internal_completion is fence and not fence.waits
+    memory = graph.execution_stats().memory
+    assert memory.workspace_lane_acquisitions == 1
+    assert memory.observation_arena_slots == 2
+    assert memory.persistent_observation_bytes == before.persistent_observation_bytes + 4
+    assert memory.observation_host_readback_bytes == before.observation_host_readback_bytes + 12 * 4
+    assert held.observations()["current"]["total"] == 65
+    assert graph.submit(bound).observations()["current"]["total"] == 14 * 65
+    assert fence.waits == 1 and canonical[None] == 14 * 65
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_busy_display_retains_nonoptional_storage_and_explicit_lanes():
+    for options in ({"previous": True}, {"reader": True}, {}):
+        graph, args = _build(_reset_sum, **options)
+        args["x"].fill(7)
+        fence = graph._instance._exclusive_internal_completion = _PendingCapture()
+        ticket = graph.submit(args, observations="latest", workspace_lane=None if options else 0)
+        ticket.wait()
+        assert graph.poll_observations().values["current"]["total"] == (8 if "previous" in options else 7)
+        assert fence.waits == 1
+        assert graph.execution_stats().memory.workspace_lane_acquisitions == 1
+        graph.close()
