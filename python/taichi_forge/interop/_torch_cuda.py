@@ -270,18 +270,19 @@ class _Layout:
             if shape is None:
                 _torch_saved.check_array(value, compiled, slot)
                 context.set_arg_ndarray(slot, value.arr)
-                if ranges is not None and hasattr(_ti_core, "_cuda_ndarray_span"):
-                    ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
-                    if size:
-                        ranges.append((ptr, ptr + size, True))
+                if ranges is None:
+                    continue
+                ptr, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
             else:
                 ptr, size = value.data_ptr(), value.nbytes
                 if _torch_saved._live:
                     _torch_saved.check((ptr, ptr + size), impl.get_runtime().prog, compiled, slot)
                 context._set_arg_cuda_array(slot, ptr, size, shape)
-                if ranges is not None and size:
-                    # CUDA kernels do not expose proven read-only arguments.
-                    ranges.append((ptr, ptr + size, True))
+            if ranges is not None and size:
+                # A pending backward and a proven reader may run together.
+                # Opaque arguments still conflict with every prior use.
+                write = not _torch_saved.read_only(impl.get_runtime().prog, compiled, slot)
+                ranges.append((ptr, ptr + size, write))
         for index, slot, kind in self.scalars:
             value = args[index]
             if kind == "real" and isinstance(value, (int, float)):

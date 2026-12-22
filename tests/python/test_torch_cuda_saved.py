@@ -213,3 +213,49 @@ def test_saved_interval_index_matches_open_ranges_during_out_of_order_release():
                 obj is not None and max(lo, start) < min(hi, end)
                 for obj, (lo, hi) in zip(owners, ranges)
             )
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_staged_backward_waits_only_for_overwrite_even_on_late_error(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def shift(x: ti.types.ndarray(ti.f32, 1), out: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            out[i] = x[i] + 1
+
+    worker = torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    a = ti.ndarray(ti.f32, 1024)
+    t = _view(a)
+    t.fill_(2)
+    out = torch.empty_like(t)
+    x = torch.ones_like(t, requires_grad=True)
+    with torch.cuda.stream(worker), ti.interop.torch_cuda_access(a):
+        with ti.interop.torch_cuda_saved_values() as saves:
+            loss = (x * t).sum()
+    waits = []
+    wait = torch.cuda.Stream.wait_event
+
+    def trace(stream, event):
+        if stream.cuda_stream == default.cuda_stream:
+            waits.append(event)
+        return wait(stream, event)
+
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", trace)
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            pipe.launch_batch([(shift, (out, a))])
+        with pytest.raises(ValueError, match="after backward"):
+            with torch.cuda.stream(worker), saves.consume(pipeline=pipe):
+                torch.cuda._sleep(2000000)
+                (grad,) = torch.autograd.grad(loss, x)
+                raise ValueError("after backward")
+        waits.clear()
+        pipe.launch_batch([(shift, (a, out))])
+        assert not waits
+        pipe.launch_batch([(shift, (out, a))])
+        assert len(waits) == 1
+    torch.testing.assert_close(grad, torch.full_like(t, 2))
+    torch.testing.assert_close(out, torch.full_like(t, 3))
+    torch.testing.assert_close(t, torch.full_like(t, 4))

@@ -1,6 +1,7 @@
 """Borrowed CUDA values retained by Torch autograd. No eager Torch import."""
 
 from bisect import bisect_left, bisect_right, insort
+from contextlib import contextmanager
 from threading import RLock
 from weakref import WeakKeyDictionary, WeakSet, finalize
 
@@ -82,7 +83,7 @@ def _write_slots(prog, kernel):
     return None
 
 
-def _read_only(prog, kernel, slot):
+def read_only(prog, kernel, slot):
     if kernel not in _writes:
         _writes[kernel] = _write_slots(prog, kernel)
     slots = _writes[kernel]
@@ -91,7 +92,7 @@ def _read_only(prog, kernel, slot):
 
 def check(bounds, prog=None, kernel=None, slot=None):
     if _live.overlaps(*bounds):
-        if kernel is not None and _read_only(prog, kernel, slot):
+        if kernel is not None and read_only(prog, kernel, slot):
             return
         raise RuntimeError(
             "Possible write to a CUDA value saved for backward. Use a disjoint output, "
@@ -114,7 +115,7 @@ def check_view(view, prog, kernel, slot):
     while getattr(source, "_is_dense_ndarray_view", False):
         source = source._source
     if isinstance(source, _ti_core._ExternalDenseStorage):
-        if prog.config().arch == _ti_core.Arch.cuda and not _read_only(prog, kernel, slot):
+        if prog.config().arch == _ti_core.Arch.cuda and not read_only(prog, kernel, slot):
             raise RuntimeError("Cannot exclude aliasing with CUDA values saved for backward")
     else:
         check_array(source, kernel, slot)
@@ -146,7 +147,8 @@ class SavedValues:
         self.snapshot_count = 0
         self.snapshot_bytes = 0
 
-    def consume(self):
+    @contextmanager
+    def consume(self, *, pipeline=None):
         """Order a backward pass on the current stream with Forge.
 
         Pin surviving storage through the return edge, even if backward
@@ -154,7 +156,15 @@ class SavedValues:
         """
         from taichi_forge.interop._torch_cuda import torch_cuda_access
 
-        return torch_cuda_access(*(entry.tensor for entry in self._pending))
+        tensors = tuple(entry.tensor for entry in self._pending)
+        if pipeline is None:
+            handoff = torch_cuda_access(*tensors)
+        else:
+            # A staged backward must only read the saved inputs and
+            # produce fresh results. Grad accumulation is not implicit.
+            handoff = pipeline.access(reads=tensors)
+        with handoff:
+            yield
 
     def _pack(self, value):
         import torch
