@@ -949,11 +949,7 @@ class ComponentInstance:
                     raise ValueError("Component inputs must cover its external Field ports exactly")
                 if contract.get("fixed_groups"):
                     self._fixed_state = component._module.snode_instance(plan=component._instance_plan)
-                for name, schema in contract["groups"].items():
-                    required = component._group_parameters[name]
-                    self._groups[name] = runtime.dense_snode_group(
-                        schema, {key: self._dimensions[key] for key in required}
-                    )
+                groups = self._allocate_groups(component, contract, runtime)
                 for name, resource in contract["resources"].items():
                     if name in self._borrowed:
                         self._resources[name] = self._borrowed[name].resource
@@ -972,7 +968,7 @@ class ComponentInstance:
                         view = runtime.ndarray(component._array_layouts.get(name, resource["dtype"]), shape,
                                                element_shape=resource["element_shape"])
                     else:
-                        group = self._groups[resource["group"]]
+                        group = groups[resource["group"]]
                         if "schema_nodes" in resource:
                             element_shape = tuple(self._dimensions[item] if isinstance(item, str) else item
                                                   for item in resource.get("model_element_shape", resource["element_shape"]))
@@ -1000,6 +996,14 @@ class ComponentInstance:
         except BaseException:
             self.close()
             raise
+
+    def _allocate_groups(self, component, contract, runtime):
+        for name, schema in contract["groups"].items():
+            required = component._group_parameters[name]
+            self._groups[name] = runtime.dense_snode_group(
+                schema, {key: self._dimensions[key] for key in required}
+            )
+        return self._groups
 
     def _zero_private_arrays(self, names):
         """Finish fresh zero defaults without a synchronous host transfer."""
