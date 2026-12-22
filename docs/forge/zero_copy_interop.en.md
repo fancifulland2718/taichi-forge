@@ -573,8 +573,8 @@ with torch.cuda.stream(torch.cuda.default_stream()):
   through the join and reserves input reads and pending output writes
   against checked accesses. If the operation raises, preceding work still
   joins and the input reservation lasts until group exit.
-- Keep storage bindings stable. Do not consume a result inside the group,
-  including from another worker. Use the entering stream after exit.
+- Keep storage bindings stable. Use the result on the entering stream
+  after group exit or after explicitly joining its call as shown below.
   Other streams, hidden accesses, later reads and saved values for a
   separate backward still require their own handoffs and protection.
   The helper cannot intercept raw Torch writes.
@@ -582,6 +582,53 @@ with torch.cuda.stream(torch.cuda.default_stream()):
 Run `python benchmarks/torch_cuda_worker_results.py` and repeat with
 `--reverse` to compare single-stream execution, fixed events, `on` and
 `apply` for two gradients feeding a Forge update.
+
+### Using a gradient before the worker finishes a diagnostic
+
+With `worker_join`, request the output needed by the next stage on the
+entering stream. Here the operation that computes the gradient also
+returns a loss. The later diagnostic runs on that same worker.
+
+```python
+worker = torch.cuda.Stream()
+image = torch.full((32, 2), 3.0, device="cuda")[:, 0]
+target = torch.ones_like(image)
+
+
+def evaluate(x, ref):
+    residual = x - ref
+    return residual.square().mean(), 2 * residual / x.numel()
+
+
+with ti.interop.torch_cuda_workers() as workers:
+    loss, grad = workers.apply(worker, evaluate, image, target)
+    metric = workers.apply(worker, torch.sum, image)
+    workers.join(grad)
+    correction = grad * loss
+    # The diagnostic still reads image.
+torch.testing.assert_close(correction, torch.full_like(image, 0.5))
+assert metric.item() == 96
+```
+
+- Pass one or more original pending tensors from this group to
+  `workers.join(*results)`. Any member selects its entire `apply` call.
+  Views, detached wrappers, results from another group and already
+  returned results are rejected. The whole request is checked before
+  waiting. A repeated argument within one request counts once.
+- The entering stream waits on the latest selected submission per
+  worker, skipping dependencies it already received. This queues GPU
+  work without blocking the host. A subsequent `apply` can now read
+  those results. Keep using checked writes. Other calls keep their
+  reservations even if they ran earlier, and saves needed for backward
+  keep their own protection. Use group exit for the remaining calls,
+  failed submissions and `on` blocks.
+- Prefer the ordinary group exit when everything is needed together.
+  Compare manual events, a whole group, two groups and a selective
+  join with `python benchmarks/torch_cuda_worker_results.py --tail-cycles 0`.
+  Use a positive cycle count to inject a delay before the diagnostic.
+  Add `--trace-ready` for a separate pass with CUDA events at the update
+  and at completion of both tasks. Earlier availability need not reduce
+  the time to finish both.
 
 ### Reserving data before a queued reader runs
 

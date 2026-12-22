@@ -920,9 +920,48 @@ with torch.cuda.stream(torch.cuda.default_stream()):
 
 - 使用同一设备上由 Torch 分配器管理的步幅型 CUDA 张量。只读传入的输入，在工作流上返回新分配的单个张量或非空张量元组。交接不额外整理或克隆数据。接口拒绝不可调整大小的存储及已知输入的别名。能调整大小本身无法证明所有权和新分配。外部存储、预分配输出或别名可用 `on` 加外层访问声明，并保留所有者。
 - 等待事件只能约束执行顺序，分配器仍需知道另一条流何时读完。`apply` 为输入登记工作流，为结果登记调用流，均使用 `record_stream`。在交接前持续保留张量，对经过检查的访问保留输入读和待完成的输出写。算子抛错时也会接回已提交的工作，输入保护持续到退出组。
-- 保持存储绑定不变。组内不得消费结果，包括交给另一个工作流。退出组后在进入组的流上使用。其他流、隐藏访问、后续晚读及单独反向所需的保存值仍须另行交接与保护。无法拦截直接的 Torch 写入。
+- 保持存储绑定不变。退出组或如下文所示显式接回后，才可在进入组的流上使用结果。其他流、隐藏访问、后续晚读及单独反向所需的保存值仍须另行交接与保护。无法拦截直接的 Torch 写入。
 
 运行 `python benchmarks/torch_cuda_worker_results.py`，再加 `--reverse` 重跑，比较两份梯度反馈给 Forge 时的单流、固定事件、`on` 和 `apply`。
+
+### 在工作流完成诊断前使用梯度
+
+查询 `worker_join` 后，可以在进入组的流上按下一阶段所需的张量接回结果。
+下例中同一次调用返回损失和梯度，稍后的诊断也在这条工作流上执行。
+
+```python
+worker = torch.cuda.Stream()
+image = torch.full((32, 2), 3.0, device="cuda")[:, 0]
+target = torch.ones_like(image)
+
+
+def evaluate(x, ref):
+    residual = x - ref
+    return residual.square().mean(), 2 * residual / x.numel()
+
+
+with ti.interop.torch_cuda_workers() as workers:
+    loss, grad = workers.apply(worker, evaluate, image, target)
+    metric = workers.apply(worker, torch.sum, image)
+    workers.join(grad)
+    correction = grad * loss
+    # 诊断仍在读取 image。
+torch.testing.assert_close(correction, torch.full_like(image, 0.5))
+assert metric.item() == 96
+```
+
+- 向 `workers.join(*results)` 传入本组尚未接回的一个或多个原始结果张量。
+  选择任一成员就会接回对应 `apply` 的全部结果。同次请求内可重复传入。
+  视图、分离后的新包装、其他组的结果和已经接回的结果都会被拒绝。整批校验通过后才排入等待。
+- 进入组的流只需等待各工作流中所选调用的最后一次提交，已经接回的依赖会跳过。
+  等待在 GPU 流上排队，不阻塞主机。此后可以将结果交给新的 `apply`。
+  继续使用受检写入。未选中的调用即使更早提交也保留保护，反向保存值也有独立的保护。
+  剩余调用、失败提交及 `on` 区段由退出组时统一接回。
+- 如果同时需要所有结果，直接退出组即可。运行
+  `python benchmarks/torch_cuda_worker_results.py --tail-cycles 0`
+  比较手写事件、整组、拆成两组和按需接回。正数表示在诊断前注入的延迟周期。
+  加上 `--trace-ready` 可额外运行一次，分别用 CUDA 事件测量到更新完成和两项任务都完成的时间。
+  每步都计入更新与诊断，提前得到梯度不保证整步提速。
 
 ### 从发布到外部读取之间也要保护原值
 
