@@ -432,6 +432,79 @@ bool local_address(Stmt *address) {
   return address->is<AllocaStmt>();
 }
 
+// A unified helper receives a private record. Inlining can leave separate
+// addresses for the store and the read of a field. Propagate only integer
+// literals with a dominating initialization and no possible alternate write.
+void fold_frame_constants(llvm::Function &entry) {
+  struct Slot {
+    llvm::StoreInst *store{};
+    bool unknown{};
+    std::vector<llvm::LoadInst *> loads;
+  };
+  std::unique_ptr<llvm::DominatorTree> dom;
+  std::vector<std::pair<llvm::WeakVH, llvm::ConstantInt *>> values;
+  for (auto &inst : entry.getEntryBlock()) {
+    auto *frame = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (!frame || frame->use_empty() || frame->isArrayAllocation())
+      continue;
+    auto *record = llvm::dyn_cast<llvm::StructType>(frame->getAllocatedType());
+    if (!record || record->getNumElements() == 0)
+      continue;
+    std::vector<Slot> slots(record->getNumElements());
+    auto access = [&](llvm::User *user, llvm::Value *pointer, unsigned index) {
+      auto &slot = slots[index];
+      auto *type = record->getElementType(index);
+      if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
+        if (!load->isSimple() || load->getType() != type)
+          return false;
+        slot.loads.push_back(load);
+      } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (!store->isSimple() || store->getPointerOperand() != pointer ||
+            store->getValueOperand() == pointer || store->getValueOperand()->getType() != type)
+          return false;
+        if (slot.store || !llvm::isa<llvm::ConstantInt>(store->getValueOperand()))
+          slot.unknown = true;
+        slot.store = store;
+      } else {
+        return false;
+      }
+      return true;
+    };
+    bool valid = llvm::all_of(frame->users(), [&](llvm::User *user) {
+      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+        if (gep->getSourceElementType() != record)
+          return false;
+        auto [root, index] = frame_slot(gep);
+        return root == frame && unsigned(index) < slots.size() &&
+               llvm::all_of(gep->users(), [&](llvm::User *u) { return access(u, gep, index); });
+      }
+      // LLVM can fold the address of field zero to the record pointer.
+      return access(user, frame, 0);
+    });
+    if (!valid)
+      continue;
+    for (auto &slot : slots) {
+      if (!slot.store || slot.unknown || slot.loads.empty())
+        continue;
+      if (!dom)
+        dom = std::make_unique<llvm::DominatorTree>(entry);
+      auto *literal = llvm::cast<llvm::ConstantInt>(slot.store->getValueOperand());
+      for (auto *load : slot.loads)
+        if (dom->dominates(slot.store, load))
+          values.emplace_back(load, literal);
+    }
+  }
+  for (auto &[handle, value] : values) {
+    if (auto *load = llvm::dyn_cast_or_null<llvm::LoadInst>(handle)) {
+      llvm::replaceAndRecursivelySimplify(load, value);
+      if (handle)
+        load->eraseFromParent();
+    }
+  }
+  if (!values.empty())
+    fold_empty_ranges(entry);
+}
+
 // After helper inlining, many private slots are only used within one
 // basic block. Forward their initialized values before generating target
 // IR. Loop-carried state, escaping slots and observable memory stay intact.
@@ -1752,6 +1825,8 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
       if (llvm::isInstructionTriviallyDead(&inst))
         dead.emplace_back(&inst);
   llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
+  if (arch_is_cpu(arch) && !constant_int_args.empty() && !reverse)
+    fold_frame_constants(*entry);
   promote_block_locals(*entry);
   fold_empty_ranges(*entry);
   restore_parallel_locals(*entry);

@@ -652,6 +652,45 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_cpu_folds_only_proven_helper_arguments(tmp_path):
+    from array import array
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Scalar
+
+    @ti.real_func
+    def choose(value: ti.i32, policy: ti.i32) -> ti.i32:
+        result = value + 2
+        if policy & 1:
+            result = ti.simt.warp.active_mask()
+        return result
+
+    @ti.kernel
+    def route(data: ti.types.ndarray(ti.i32, 1), policy: ti.i32, live: ti.i32):
+        for i in range(data.shape[0]):
+            data[i] = choose(live + i, policy) + choose(i, 0)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(route)
+    path = tmp_path / "helper_args.tcm"
+    producer.archive(str(path))
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
+        kernel = module.kernel("route")
+        with closing(runtime.ndarray("i32", (9,))) as data:
+            for policy, live in ((0, 11), (3, 4), (2, -3), (0, 7)):
+                bound = kernel.bind(data, Scalar("i32", policy), Scalar("i32", live))
+                if policy & 1:
+                    with pytest.raises(RuntimeError, match="requires CUDA"):
+                        bound.prepare(specialize=True, constant_args=(1,))
+                else:
+                    with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                        call.submit().wait()
+                    assert array("i", data.read()).tolist() == [live + 2 * i + 4 for i in range(9)]
+            # A live value that happens to be zero does not prove the branch dead.
+            with pytest.raises(RuntimeError, match="requires CUDA"):
+                kernel.bind(data, Scalar("i32", 0), Scalar("i32", 1)).prepare(specialize=True)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_extent_decisions_keep_exact_capacity(tmp_path):
     from array import array
     from contextlib import closing
