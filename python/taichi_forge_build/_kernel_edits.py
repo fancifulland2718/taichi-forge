@@ -171,6 +171,14 @@ def _owner_flag(expr, owner):
             and expr.value.id == owner)
 
 
+def _field_accesses(statements, owner):
+    """Direct receiver element accesses, used only to schedule recapture."""
+    return sorted({(type(part.ctx).__name__ + "." + part.value.attr)
+                   for statement in statements for part in ast.walk(statement)
+                   if isinstance(part, ast.Subscript) and isinstance(part.value, ast.Attribute)
+                   and isinstance(part.value.value, ast.Name) and part.value.value.id == owner})
+
+
 def _kernel_source_inputs(node, static_owner, guards):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
@@ -181,9 +189,12 @@ def _kernel_source_inputs(node, static_owner, guards):
         if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "static"
                 and isinstance(test.func.value, ast.Name) and test.func.value.id == dsl
                 and len(test.args) == 1 and not test.keywords and _owner_flag(test.args[0], owner)):
-            # The bound method is rebuilt for every receiver. Its boolean
-            # predicate affects its capture, while both arms can name assets.
-            guards.append(ast.unparse(test.args[0]))
+            # A prepared guard can leave one implementation without a
+            # dispatch table. Changing a field in either arm can then change
+            # its binding. Ask for the existing receiver-family check before
+            # trying one-to-one replacement. Arithmetic and indices stay local.
+            guards.append([ast.unparse(test.args[0]), _field_accesses(node.body, owner),
+                           _field_accesses(node.orelse, owner)])
             yield ast.dump(test.func).encode()
             for stmt in (*node.body, *node.orelse):
                 yield from _kernel_source_inputs(stmt, static_owner, guards)

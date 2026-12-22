@@ -38040,6 +38040,94 @@ class Meter:
     assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
 
 
+def test_frozen_guarded_fields_distinguish_arm_and_access_from_arithmetic(tmp_path):
+    from hashlib import sha256
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    def signature(first, second):
+        source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        if ti.static(self.enabled):
+            {first}
+        else:
+            {second}
+"""
+        path = tmp_path / "model.py"
+        data = source.encode()
+        path.write_bytes(data)
+        outline, bodies = module_bodies(path, sha256(data).hexdigest())
+        return outline, bodies["Model.step"][2:]
+
+    first, second = "self.y[0] = self.x[1]", "self.y[0] = self.z[1]"
+    base = signature(first, second)
+    assert signature("self.y[1] = self.x[0] + 3", second) == base
+    assert signature("self.x[1] = self.y[0]", second) != base
+    assert signature(second, first) != base
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_frozen_guarded_field_edit_rebuilds_only_observer(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, watch: bool):
+        self.n, self.watch = n, watch
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("watch", choices=(False, True))
+        scope.x = scope.field(ti.i32, shape=scope.dim("n"))
+        scope.y = scope.field(ti.i32, shape=scope.dim("n"))
+        if self.watch:
+            scope.output = scope.field(ti.i32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            self.x[i] = i
+            self.y[i] = i + 7
+    @ti.kernel
+    def observe(self):
+        for i in range(self.n):
+            if ti.static(self.watch):
+                self.output[i] = self.x[i]
+"""
+    src = tmp_path / "src"
+    src.mkdir()
+    module = _source_package(src, monkeypatch, source)
+    ti.reset()
+
+    def export(label, text, cache):
+        (src / "definition_fixture/model.py").write_text(text, encoding="utf8")
+        build = FrozenBuildCache(cache / "receipt", inputs=[src], toolchain=[], settings="observer",
+                                 unified_library=(src, cache))
+        out = tmp_path / label
+        ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
+                              source_root=src, build_cache=build)
+        if label in ("edit", "restore"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernel"] == "definition_fixture.model.Model.observe"
+        return {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    cache = tmp_path / "cache"
+    initial = export("original", source, cache)
+    updated = source.replace("= self.x[i]", "= self.y[i]")
+    assert export("edit", updated, cache) == export("clean", updated, tmp_path / "fresh")
+    assert export("restore", source, cache) == initial
+    ti.reset()
+    for label, offset in (("edit", 7), ("restore", 0)):
+        with Runtime("cpu") as runtime, load_package(runtime, tmp_path / label) as package:
+            for flag in (False, True):
+                model = package.host.Model(5, flag)
+                model.step()
+                model.observe()
+                if flag:
+                    np.testing.assert_array_equal(model.output.to_numpy(), np.arange(5) + offset)
+                else:
+                    assert getattr(model, "output", None) is None
+
+
 def test_frozen_field_rebinding_requires_the_same_declared_layout():
     from taichi_forge_build._helper_relink import _same_field_slots
 
