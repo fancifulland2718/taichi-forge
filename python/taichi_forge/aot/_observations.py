@@ -7,7 +7,9 @@ from taichi_forge_runtime.aot import ExecutionPlan
 
 
 class ObservedExport:
-    def __init__(self, *, compare=False):
+    def __init__(self, *, compare=False, tails=None):
+        self._tails = tails
+        self.joined = False
         self.compare = compare
         self.masked_body = None
         self.alternative = None
@@ -100,6 +102,60 @@ class ObservedExport:
             self.compare = False
         self.skip = graph._snapshot_only_dispatches(spec)
 
+    def _tail(self, node):
+        from taichi_forge.lang import impl
+
+        compose = getattr(core, "_compose_cuda_while_tail", None)
+        if self._tails is None or compose is None or node.condition_dispatch_count != 1:
+            return None
+        chunk = node._chunks[1]
+        sources = chunk.compiled_graph._physical_jit_execution_sources
+        if len(sources) < 2 or len(sources) != chunk.dispatch_count:
+            return None
+        # Restrict the new code to ordinary public arrays. The consumer
+        # rechecks storage separation at binding time.
+        tail = sources[-2:]
+        if any(kind != "dispatch" or label or launch is not None
+               or any(arg.tag != graph.ArgKind.NDARRAY or arg.name not in self.arrays for arg in args)
+               for kind, _, args, label, launch in tail):
+            return None
+        condition = node._condition.compiled_graph._physical_jit_execution_sources
+        if (len(condition) != 1 or condition[0][0] != "dispatch"
+                or condition[0][3] or condition[0][4] is not None
+                or condition[0][1] is not tail[1][1]
+                or [a.name for a in condition[0][2]] != [a.name for a in tail[1][2]]):
+            return None
+        key = tuple((kernel, tuple(a.name for a in args)) for _, kernel, args, _, _ in tail)
+        if key not in self._tails:
+            shapes = [tuple(t.task_type for t in graph._kernel_task_manifests(kernel)) for kernel, _ in key]
+            if shapes[0] not in (("serial",), ("range_for", "serial")) or shapes[1] != ("serial",):
+                return None
+            result = compose(impl.get_runtime().prog, chunk.compiled_graph)
+            if result is None:
+                return None
+            kernel, args = result._owned_jit_dispatch_sources[0]
+            if tuple(t.task_type for t in graph._kernel_task_manifests(kernel)) != shapes[0]:
+                return None
+            self._tails[key] = kernel, args
+        return sources[:-2], self._tails[key]
+
+    def _masked_chunk(self, context, node, lower):
+        tail = self._tail(node)
+        if tail is None:
+            return context.region(lower, node._chunks[1], gated_body_begin=0)
+        prefix, (kernel, args) = tail
+
+        # Ordinary lowering already reconstructed bindings and checked
+        # region barriers. Change only the private candidate.
+        def emit(target, chunk):
+            for index, dispatch in enumerate(prefix):
+                target.kernel(*dispatch[1:], jit_source=(chunk.compiled_graph, index),
+                              launch_abi="cuda_graph_gate_v1")
+            target.kernel(kernel, args, launch_abi="cuda_graph_gate_v1")
+
+        self.joined = True
+        return context.region(emit, node._chunks[1])
+
     def emit(self, context, node, lower):
         if isinstance(node, graph._CompiledSequentialRegionNode):
             # Keep the enclosing operation boundary in lower_frozen_graph,
@@ -114,7 +170,7 @@ class ObservedExport:
                 if self.compare:
                     # The same frozen chunk includes the tail condition.
                     # Gate every task, including any condition side effects.
-                    self.masked_body = context.region(lower, node._chunks[1], gated_body_begin=0)
+                    self.masked_body = self._masked_chunk(context, node, lower)
                 return
             if len(context.operations) - start != node.dispatch_count:
                 raise TaichiRuntimeError("Observation dispatch boundaries changed during lowering")
@@ -148,7 +204,12 @@ class ObservedExport:
                 dict(op, body=self.masked_body, lowering=dict(kind="cuda_masked", version=1))
                 if op["kind"] == "while" else op for op in kept
             ]
-            self.alternative = ExecutionPlan(alternate, resources=context.resources, constraints=constraints or None)
+            required = list(constraints)
+            if self.joined:
+                from taichi_forge_runtime.aot._observations import _tail_separation
+
+                required.append(_tail_separation(self.masked_body[-1]["arguments"]))
+            self.alternative = ExecutionPlan(alternate, resources=context.resources, constraints=required or None)
         context.resources.extend(self.views)
         for name, (dtype, count) in self.outputs.items():
             size = core.data_type_size(dtype)

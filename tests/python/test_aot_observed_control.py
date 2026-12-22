@@ -230,3 +230,85 @@ def test_capture_recording_budget_and_partial_failure(tmp_path, monkeypatch):
                 with run.submit(observations=True) as lease:
                     assert run.read(lease)["observation.counter"] == 1
             assert not runtime._observation_pins
+
+
+@pytest.mark.parametrize("archive", (False, True))
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_ordered_tail_preserves_check_effects_and_requires_separation(tmp_path, monkeypatch, archive):
+    require_routes()
+    graph, args = build()
+    module = ti.aot.Module()
+    base, _ = module.add_observed_graph("step", graph)
+    entries = len(module._exported_kernels)
+    module.add_observed_graph("again", graph)
+    assert len(module._exported_kernels) == entries
+    original = next(op for op in json.loads(base.to_json())["operations"] if op["kind"] == "while")
+    assert len(original["body"]) == 2
+    prefix = _observations._trial_name("step", base, joined=True)
+    (key,) = [name for name in module._execution_plans if name.startswith(prefix)]
+    candidate = module._execution_plans[key]
+    doc = json.loads(candidate.to_json())
+    loop = next(op for op in doc["operations"] if op["kind"] == "while")
+    assert len(loop["body"]) == 1
+    assert loop["body"][0]["arguments"] == ["predicate", "counter", "limit", "checks"]
+    path = tmp_path / "ordered.tcm" if archive else tmp_path
+    if archive:
+        module.archive(str(path), shared_execution_plans=True)
+    else:
+        module.save(str(path))
+
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(path)
+        arrays = _state(runtime, args)
+        with loaded.prepare_observed_graph("step", arrays, capacity=2) as run:
+            assert run._capture_trial
+            monkeypatch.setattr(run._policy, "_order", (True,) * 12)
+            total = 0
+            for step, limit in enumerate((0, 1, 5, 8, 12, 0), 1):
+                arrays["limit"].fill(limit)
+                depth = min(limit, 8)
+                total += depth
+                with run.submit(observations=True) as lease:
+                    assert run.read(lease) == {"observation.counter": depth, "observation.total": total}
+                assert arrays["checks"].to_numpy().item() == total + step
+                assert arrays["predicate"].to_numpy().item() == int(limit > 8)
+            assert sum(slot.alternate.info["launches"] for slot in run._pool._slots) == 6
+
+        # Aliasing checks with limit changes the next decision. The ordinary
+        # two-dispatch program is legal and must keep reading the updated limit.
+        aliases = dict(arrays, limit=arrays["checks"])
+        aliases["checks"].fill(1)
+        with loaded.prepare_observed_graph("step", aliases, capacity=1) as run:
+            assert run._policy is None
+            run.submit().wait()
+            assert aliases["checks"].to_numpy().item() == 10
+            assert aliases["counter"].to_numpy().item() == 8
+        with pytest.raises((AotError, ValueError, RuntimeError), match="overlap"):
+            loaded.prepare_execution(candidate, aliases)
+
+        # Re-hashing a structurally different plan cannot relax its contract.
+        for alter in ("order", "separation"):
+            changed = json.loads(candidate.to_json())
+            if alter == "order":
+                body = next(op for op in changed["operations"] if op["kind"] == "while")["body"]
+                body[-1]["arguments"].reverse()
+            else:
+                changed["constraints"].pop()
+            plan = ExecutionPlan.from_json(json.dumps(changed))
+            monkeypatch.setattr(loaded, "execution_plan", lambda _: plan)
+            name = _observations._trial_name("step", base, plan, joined=True)
+            with pytest.raises(ValueError, match="ordered control tail"):
+                _observations._trial_plan(loaded, "step", base, ["execution:" + name], arrays)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, debug=False)
+def test_ordered_tail_preserves_deployment_overrides_and_public_plans():
+    require_routes()
+    graph, _ = build()
+    ordinary = ti.aot.Module(compile_options={"fast_math": False})
+    expected = ordinary.add_observed_graph("step", graph)
+    assert any(name.startswith("__forge_aot_masked_") for name in ordinary._execution_plans)
+    joined = ti.aot.Module()
+    actual = joined.add_observed_graph("step", graph)
+    assert any(name.startswith("__forge_aot_tail_") for name in joined._execution_plans)
+    assert [plan.to_json() for plan in actual] == [plan.to_json() for plan in expected]

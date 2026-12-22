@@ -20,7 +20,11 @@ class _ObservationPool(WorkspacePool):
         if len(self._slots) > 4:
             return False
         full = json.loads(capture.to_json())
-        loop = next(op for op in json.loads(trial.to_json())["operations"] if op["kind"] == "while")
+        candidate = json.loads(trial.to_json())
+        loop = next(op for op in candidate["operations"] if op["kind"] == "while")
+        original = next(op for op in full["operations"] if op["kind"] == "while")
+        if len(loop["body"]) != len(original["body"]):
+            full["constraints"].append(candidate["constraints"][-1])
         plan = ExecutionPlan(
             [loop if op["kind"] == "while" else op for op in full["operations"]],
             resources=full.get("resources"), constraints=full["constraints"],
@@ -146,7 +150,13 @@ def _outputs(payload, capture):
     return arrays, ports
 
 
-def _trial_name(name, payload, alternate=None):
+def _tail_separation(names):
+    # A single access group validates every pair even for direct users
+    # of the private plan, without a quadratic list of constraints.
+    return dict(kind="disjoint_writes", reads=[], writes=[dict(array=name) for name in names])
+
+
+def _trial_name(name, payload, alternate=None, *, joined=False):
     # Keep private plan names short and independent of JSON key order.
     # The inventory binds both plans, including the gated kernel entries.
     import hashlib
@@ -155,10 +165,45 @@ def _trial_name(name, payload, alternate=None):
         data = json.dumps([name, json.loads(plan.to_json())], sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(data.encode()).hexdigest()[:32]
 
-    return "__forge_aot_masked_" + key(payload) + "_" + (key(alternate) if alternate else "")
+    prefix = "__forge_aot_tail_" if joined else "__forge_aot_masked_"
+    return prefix + key(payload) + "_" + (key(alternate) if alternate else "")
 
 
-def _trial_plan(module, name, payload, inventory):
+def _validate_tail(original, loop, alternate, replacement, public):
+    body = loop["body"]
+    index = original["operations"].index(loop)
+    if (len(body) < 2 or loop["condition"] or not index
+            or original["operations"][index - 1] != body[-1]
+            or any(set(op) != {"kind", "entry", "arguments"} or op["kind"] != "kernel" for op in body[-2:])
+            or len(replacement["body"]) != len(body) - 1):
+        raise ValueError("Expected one ordered body and condition tail")
+    arguments = body[-2]["arguments"] + body[-1]["arguments"]
+    if not arguments or not all(isinstance(arg, str) for arg in arguments):
+        raise ValueError("Expected named array bindings in the ordered control tail")
+    names = list(dict.fromkeys(arguments))
+    last = replacement["body"][-1]
+    if (not set(names) <= set(public) or last.get("kind") != "kernel"
+            or set(last) != {"kind", "entry", "arguments"} or last["arguments"] != names
+            or not alternate.get("constraints") or alternate["constraints"].pop() != _tail_separation(names)):
+        raise ValueError("Invalid ordered control tail bindings")
+    # Normalize only the verified pair before comparing the complete plans.
+    replacement["body"][-1:] = body[-2:]
+    return names
+
+
+def _distinct_arrays(names, arguments):
+    from ._runtime import NdArray, _Memory
+
+    owned = set()
+    for name in names:
+        array = arguments.get(name)
+        if type(array) is not NdArray or type(array._memory) is not _Memory or not array._memory.owns_allocation:
+            return False
+        owned.add(id(array._memory))
+    return len(owned) == len(names)
+
+
+def _trial_plan(module, name, payload, inventory, arguments=None):
     if module._runtime.arch != "cuda" or module._runtime._borrower is not None:
         return None
     original = json.loads(payload.to_json())
@@ -173,25 +218,30 @@ def _trial_plan(module, name, payload, inventory):
                 inventory = read("__content__").decode("utf8", errors="replace").splitlines()
             except (KeyError, FileNotFoundError):
                 return None
-    prefix = "execution:" + _trial_name(name, payload)
-    matches = [line[len("execution:"):] for line in inventory if line.startswith(prefix)]
+    prefixes = tuple("execution:" + _trial_name(name, payload, joined=j) for j in (False, True))
+    matches = [line[len("execution:"):] for line in inventory if line.startswith(prefixes)]
     if not matches:
         return None
     if len(matches) != 1:
         raise ValueError("Ambiguous observed control alternate")
     candidate = module.execution_plan(matches[0])
-    if matches[0] != _trial_name(name, payload, candidate):
+    joined = matches[0].startswith("__forge_aot_tail_")
+    if matches[0] != _trial_name(name, payload, candidate, joined=joined):
         raise ValueError("Changed observed control alternate")
-    # Only the gated entry names and the loop encoding may differ.
+    # Joined candidates also need exact ordered arguments and storage separation.
     alternate = json.loads(candidate.to_json())
     replacements = [op for op in alternate["operations"] if op["kind"] == "while"]
     if len(replacements) != 1 or replacements[0].pop("lowering", None) != dict(kind="cuda_masked", version=1):
         raise ValueError("Expected a masked control alternate")
+    if joined:
+        names = _validate_tail(original, loops[0], alternate, replacements[0], payload.argument_names)
     for before, after in zip(loops[0]["body"], replacements[0]["body"]):
         after["entry"] = before["entry"]
     alternate["version"] = original["version"]
     if alternate != original:
         raise ValueError("Observed control alternate changed the payload")
+    if joined and not _distinct_arrays(names, arguments or {}):
+        return None
     return candidate
 
 
@@ -225,9 +275,9 @@ class ObservedGraph:
             (key, ports.get(key, (key,)), struct.Struct("=" + str(spec["shape"][0]) + _dtype(spec["dtype"])[1]))
             for key, spec in arrays.items()
         )
-        trial = _trial_plan(module, name, payload, content)
-        self._alternate = self._policy = None
         shared = dict(arguments)
+        trial = _trial_plan(module, name, payload, content, shared)
+        self._alternate = self._policy = None
         self._lock = threading.RLock()
         self._requested = False
         self._payload = module.prepare_execution(payload, shared)

@@ -384,6 +384,9 @@ class Module:
         self._component_fixed_sources = {}
         self._component_families = {}
         self._kernel_launch_abis = {}
+        # Ordered tails use frontend lowering with the current program
+        # configuration. Never bypass a separate deployment compile policy.
+        self._observed_tails = {} if not compile_options and arch == taichi_forge.cuda else None
         self._execution_plans = {}
         self._data_payloads = {}
         self._initial_root_data = {}
@@ -650,12 +653,13 @@ class Module:
         # Only the existing JIT admission may offer an alternative. Leave
         # fixed and selected recipes, including forced masking, untouched.
         policy = graph._control_policy
-        observations = ObservedExport(compare=policy is not None and not policy.disabled)
+        observations = ObservedExport(compare=policy is not None and not policy.disabled,
+                                      tails=self._observed_tails)
         plan = export_graph(self, graph, observations=observations)
         if observations.alternative is not None:
             from taichi_forge_runtime.aot._observations import _trial_name
 
-            trial = _trial_name(name, observations.payload, observations.alternative)
+            trial = _trial_name(name, observations.payload, observations.alternative, joined=observations.joined)
             self.add_execution_plan(trial, observations.alternative)
         return self.add_execution_plan(name, observations.payload), self.add_execution_plan(capture, plan)
 
