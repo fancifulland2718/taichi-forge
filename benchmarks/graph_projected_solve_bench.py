@@ -83,6 +83,38 @@ def guarded_sweep(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, 
 
 
 @ti.kernel
+def hand_block(x: X, loads: X, step: S, changed: S, predicate: S, checks: S, count: S,
+               size: ti.template(), budget: ti.template()):
+    # A specialized competitor. Fold even initialization and the first
+    # condition into the one block, keeping every rendezvous uniform.
+    ti.loop_config(block_dim=size // 2)
+    for j in range(size // 2):
+        x[2 * j] = 0.0
+        x[2 * j + 1] = 0.0
+        if j == 0:
+            count[None] = 0
+            checks[None] = 0
+            changed[None] = int(loads[step[None] % 4] > 0.0)
+            check(changed, predicate, checks)
+        ti.simt.block.sync()
+        turn = 0
+        while turn < budget:
+            if not ti.simt.block.sync_all_nonzero(predicate[None]):
+                break
+            if j == 0:
+                changed[None] = 0
+            ti.simt.block.sync()
+            for color in ti.static(range(2)):
+                relax(x, loads, step, changed, 2 * j + color, size)
+                ti.simt.block.sync()
+            if j == 0:
+                count[None] += 1
+                check(changed, predicate, checks)
+            ti.simt.block.sync()
+            turn += 1
+
+
+@ti.kernel
 def publish(step: S, predicate: S, checks: S, count: S, history: V, x: X, centers: X):
     i = step[None]
     history[3 * i] = count[None]
@@ -107,12 +139,17 @@ def build(mode, size, loads, steps, budget, *, observed=False):
     solve = parent.create_sequential()
     hand = mode == "hand"
     ports = (x, rhs, step, changed, predicate, checks, count)
-    solve.dispatch(initialize, *ports, template_args={"hand": hand})
-    if hand:
+    if mode == "hand_block":
+        if size not in (64, 128, 256, 512) or ti.lang.impl.current_cfg().arch != ti.cuda:
+            raise ValueError("The hand block solve requires one full CUDA block")
+        solve.dispatch(hand_block, *ports, template_args={"size": size, "budget": budget})
+    elif hand:
+        solve.dispatch(initialize, *ports, template_args={"hand": True})
         for _ in range(budget):
             for color in range(2):
                 solve.dispatch(guarded_sweep, *ports, template_args={"color": color, "size": size})
     else:
+        solve.dispatch(initialize, *ports, template_args={"hand": False})
         body = parent.create_sequential()
         for color in range(2):
             body.dispatch(sweep, x, rhs, step, changed, count, template_args={"color": color, "size": size})

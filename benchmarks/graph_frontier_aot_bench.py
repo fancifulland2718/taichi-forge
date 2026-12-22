@@ -22,7 +22,7 @@ from time import perf_counter_ns
 import numpy as np
 
 
-def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workload="frontier"):
+def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workload="frontier", block_hand=False):
     import taichi_forge as ti
 
     path.mkdir(parents=True)
@@ -34,7 +34,10 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
         from graph_projected_solve_bench import build, reference
 
         loads = np.array([-1, 1, 4096, 2.0 ** -10], np.float32)
-        for mode in ("conditional", "auto", "hand"):
+        modes = ["conditional", "auto", "hand"]
+        if block_hand:
+            modes.append("hand_block")
+        for mode in modes:
             graph, _, _ = build(mode, side, loads, 512, 8, observed=True)
             module.add_observed_graph(mode, graph)
     else:
@@ -57,7 +60,9 @@ def produce(arch, path, compare=False, side=128, artifact=None, sm=None, workloa
         # Count compiled entry points once per artifact. Gate-v1 loops
         # additionally launch a latch. Guarded ordinary iterations do not.
         metadata = json.loads((path / "module" / "aot_metadata.json").read_bytes())
-        for key, prefix in (("gated", "__forge_aot_gated_kernel_"), ("guarded", "__forge_aot_guarded_iteration_")):
+        for key, prefix in (("gated", "__forge_aot_gated_kernel_"),
+                            ("guarded", "__forge_aot_guarded_iteration_"),
+                            ("block_while", "__forge_aot_block_while_")):
             code = [item["value"] for item in metadata["cuda_artifacts"] if item["key"].startswith(prefix)]
             stats[key + "_code_bytes"] = sum(item["size"] for item in code)
             stats[key + "_task_entries"] = sum(len(item["entry_names"]) for item in code)
@@ -90,6 +95,8 @@ def consume(arch, path, schedule="mixed", batches=19, period=8, reverse=False, b
             if schedule != "mixed":
                 raise ValueError("The projected solver uses a fixed four-load cycle")
             modes = ["conditional", "auto", "hand"]
+            if b"execution:hand_block" in (path / "module" / "__content__").read_bytes().splitlines():
+                modes.append("hand_block")
             kinds = np.arange(batches * batch_size + 4) % 4
             groups = [np.arange(batches)]
             solutions = refs["solutions"]
@@ -237,6 +244,8 @@ if __name__ == "__main__":
     parser.add_argument("arch", choices=("cuda", "vulkan"))
     parser.add_argument("path", type=Path)
     parser.add_argument("--compare", action="store_true", help="Allow masked trials on eligible observed loops at export")
+    parser.add_argument("--block-hand", action="store_true",
+                        help="Also export a specialized single-block CUDA solver including initialization")
     parser.add_argument("--side", type=int, default=128, help="Export grid dimension")
     parser.add_argument("--schedule", choices=("mixed", "short", "long", "empty", "shift"), default="mixed")
     parser.add_argument("--batches", type=int, default=19)
@@ -254,10 +263,14 @@ if __name__ == "__main__":
         parser.error("At most three captures can be held until a batch finishes")
     if options.side < 4 or options.batches < 3:
         parser.error("Use a side of at least four and at least three batches")
+    if options.block_hand and (options.action != "produce" or options.arch != "cuda"
+                               or options.workload != "solve" or options.side not in (64, 128, 256, 512)):
+        parser.error("--block-hand requires CUDA solve export with side 64, 128, 256 or 512")
     if options.action == "produce":
         if options.workload == "solve" and options.side % 2:
             parser.error("Use an even size for the projected solve")
-        produce(options.arch, options.path, options.compare, options.side, options.artifact, options.sm, options.workload)
+        produce(options.arch, options.path, options.compare, options.side, options.artifact, options.sm,
+                options.workload, options.block_hand)
     else:
         consume(options.arch, options.path, options.schedule, options.batches,
                 options.period, options.reverse, options.batch_size, options.only, options.baseline)
