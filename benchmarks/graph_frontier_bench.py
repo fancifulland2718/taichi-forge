@@ -123,6 +123,14 @@ def hand_block(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, 
             turn += 1
 
 
+@ti.func
+def is_seed(kind: ti.i32, i: ti.i32, side: ti.template()):
+    return (kind == 3 or (kind == 2 and i % side == side // 2)
+            or (kind == 5 and i % side % 8 == 0)
+            or (kind == 6 and i % side % 8 == 0 and i // side % 8 == 0)
+            or ((kind == 1 or kind == 4) and i == (side // 2) * (side + 1)))
+
+
 def kernels(side, dynamic_range=False):
     size = side * side
 
@@ -139,10 +147,7 @@ def kernels(side, dynamic_range=False):
         counts[1] = 0
         for i in range(size):
             distance[i] = size
-            if (kind == 3 or (kind == 2 and i % side == side // 2)
-                    or (kind == 5 and i % side % 8 == 0)
-                    or (kind == 6 and i % side % 8 == 0 and i // side % 8 == 0)
-                    or ((kind == 1 or kind == 4) and i == (side // 2) * (side + 1))):
+            if is_seed(kind, i, side):
                 distance[i] = 0
                 slot = ti.atomic_add(counts[0], 1)
                 queue[slot] = i
@@ -172,7 +177,8 @@ def local_probe_count(graph):
 
 
 def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_history=False, entry=False,
-          after_reached=None, sample_frontier=True, wrap_traversal=None, storage=None):
+          after_reached=None, sample_frontier=True, wrap_traversal=None, storage=None,
+          start=None, ordered_total=False):
     init, test, expand, advance = ops
     builder = ti.graph.GraphBuilder()
     args = {}
@@ -191,7 +197,10 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         args["schedule"].from_numpy(np.array(schedule, np.int32))
         args["generation"].fill(0)
         args["history"].fill(-1)
-    builder.dispatch(init, plan, generation, distance, queue, counts, depth, active, limit, status)
+    if start is None:
+        builder.dispatch(init, plan, generation, distance, queue, counts, depth, active, limit, status)
+    else:
+        start(builder, port, plan, generation, distance, queue, counts, depth, active, limit, status)
 
     manual = mode == "manual"
     if manual:
@@ -231,7 +240,10 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
         builder.dispatch(publish, generation, depth, active, status, history)
     total = None
     if mode not in ("hand", "control"):
-        total = port("total") if mode in ("public", "unrolled", "reader_public", "reader_unrolled") else builder.private_ndarray("total", ti.i32, ())
+        if mode in ("public", "unrolled", "reader_public", "reader_unrolled"):
+            total = port("total")
+        else:
+            total = builder.private_ndarray("total", ti.i32, (), exclusive_submission=not ordered_total)
         builder.dispatch(reached, distance, total)
         extra = (incoming,) if manual else ()
         if sample_frontier:
