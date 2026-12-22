@@ -1280,6 +1280,69 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
   compare two buffers, a manual clone, immediate protected use and two
   queued paths with a separate current reader and reverse backward.
 
+#### When a module saves an independent wrapper
+
+A module may reimport a read-only input through DLPack and save just
+one slice for backward. Torch's version counter on that wrapper can be
+independent of the input's counter. Declare the input and enable the
+existing save hooks. The caller below can recycle a row without knowing
+which row the module chose.
+
+```python
+@ti.kernel
+def clear_gain(row: ti.types.ndarray(ti.f32, 1)):
+    for i in row:
+        row[i] = 0.0
+
+
+def module(x, gains):
+    gain = torch.from_dlpack(gains[1])
+    return (gain * x).sum()
+
+
+x = torch.ones(32, device="cuda", requires_grad=True)
+gains = torch.full((2, 32), 3.0, device="cuda")
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(worker), pipe.access(reads=(x, gains)):
+        with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            loss = module(x, gains)
+    for row in gains.unbind():
+        if pipe.write_status(row) != "protected":
+            pipe.launch_batch([(clear_gain, (row,))])
+    with torch.cuda.stream(worker), saves.consume(pipeline=pipe):
+        (grad,) = torch.autograd.grad(loss, x)
+        pipe.publish(grad)
+torch.testing.assert_close(grad, torch.full_like(x, 3))
+assert gains[0].eq(0).all() and gains[1].eq(3).all()
+```
+
+- Use `torch_cuda_access(reads=...)`, `pipe.access(reads=...)` or
+  `workers.apply` around the forward operation. Collect actual saves
+  with `torch_cuda_saved_values` or a protecting group. This includes
+  deferred reads consumed in an access stage. A deferred read can close
+  while the saved subview remains protected. A worker must collect and
+  consume on its own forward stream.
+- For a borrowed CUDA save, the hook also watches the versions of
+  overlapping declared inputs on this thread. Each unpack checks for
+  changes, including repeated backward. The additional references are
+  detached and follow that save's lifetime. An explicit hook snapshot
+  removes this dependency. A nonversioned overlapping input requires
+  a snapshot or a versioned source.
+- Checked writes are excluded over the saved byte span, including
+  stride gaps. Torch in-place operations can increment a counter shared
+  with a disjoint view. Use checked Forge writes for disjoint storage
+  ranges. `write_status` is a hint. The checked submission still applies
+  stream ordering and conflict checks.
+- Keep input bindings stable. Version checks cannot see writes through
+  another independent pointer. They do not protect unreported uses, work
+  on other threads or separate workspace references. Keep the explicit
+  workspace declaration for those additional backward reads.
+
+Run `python benchmarks/torch_cuda_saved_aliases.py` with `--stride 1`
+or `--stride 2` and repeat with `--reverse`. The benchmark checks the
+gradient, state and number of rows still protected before backward.
+
 #### Declaring inputs retained in a backward workspace
 
 Some custom operators save an intermediate via Torch and separately keep

@@ -630,6 +630,46 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
 - 组不安排前向顺序，也无法发现隐藏写入。仍须声明访问，交回工作流，在收集时的流上交接每次反向。其他线程或第三方保存钩子可能绕过收集。作用域内避免使用检查点重算、图捕获和运行时重置。
 - Torch CUDA 能力字段为 `saved_group_protection` 和 `saved_group_snapshot`。运行 `python benchmarks/torch_cuda_group_reuse.py` 比较双缓冲、手工克隆、立即消费并保护反向及两种排队交接，覆盖独立当步读取和逆序反向。
 
+#### 模块在反向中使用独立包装的保存值
+
+模块可能经 DLPack 重新导入只读输入，再保存其中一段供反向使用。新包装和原始输入的 Torch 版本计数可能相互独立。声明原输入并启用保存钩子后，下例中的调用方无需知道模块的选行规则，就能提前复用空闲行。
+
+```python
+@ti.kernel
+def clear_gain(row: ti.types.ndarray(ti.f32, 1)):
+    for i in row:
+        row[i] = 0.0
+
+
+def module(x, gains):
+    gain = torch.from_dlpack(gains[1])
+    return (gain * x).sum()
+
+
+x = torch.ones(32, device="cuda", requires_grad=True)
+gains = torch.full((2, 32), 3.0, device="cuda")
+worker = torch.cuda.Stream()
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(worker), pipe.access(reads=(x, gains)):
+        with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            loss = module(x, gains)
+    for row in gains.unbind():
+        if pipe.write_status(row) != "protected":
+            pipe.launch_batch([(clear_gain, (row,))])
+    with torch.cuda.stream(worker), saves.consume(pipeline=pipe):
+        (grad,) = torch.autograd.grad(loss, x)
+        pipe.publish(grad)
+torch.testing.assert_close(grad, torch.full_like(x, 3))
+assert gains[0].eq(0).all() and gains[1].eq(3).all()
+```
+
+- 前向使用 `torch_cuda_access(reads=...)`、`pipe.access(reads=...)` 或 `workers.apply`，并通过 `torch_cuda_saved_values` 或启用保护的保存组收集实际保存值。访问阶段也可消费待执行读取。读取结束后，保存的子视图仍受保护。工作流内部的保存组须在对应前向流上收集和消费。
+- 钩子借用 CUDA 保存值时，会一并跟踪当前线程访问作用域内与之重叠的已声明输入。每次解包都检查版本，包括保留图的多次反向。额外引用已分离梯度，随该保存值释放。显式钩子快照解除这项依赖。相交输入若没有版本计数，须选择快照或使用带版本的来源。
+- 经过检查的写入按实际保存范围排除冲突，步幅空隙也计入。Torch 原位操作可能递增与不相交视图共享的版本计数。复用不相交的行时使用经过检查的 Forge 写入。`write_status` 只用于选择候选，提交时仍须检查冲突并处理流依赖。
+- 保持输入绑定稳定。版本检查不能发现另一独立指针的写入，也不会保护未声明的访问、其他线程的工作和工作区另存的引用。反向另有工作区读取时仍须显式声明。
+
+运行 `python benchmarks/torch_cuda_saved_aliases.py`，分别选择 `--stride 1` 和 `--stride 2`，再加 `--reverse` 交换起始顺序。基准核对梯度、状态和反向前仍受保护的行数。
+
 #### 声明反向工作区另存的输入
 
 有些自定义算子通过 Torch 保存中间量，另外在工作区保留输入的视图。中间量的钩子快照无法替换该视图。如果每个依赖工作区的反向都持有本次调用的非空 CUDA 保存值，可以在收集组中用 `group.workspace(*inputs)` 声明额外只读输入。算子和工作区中相关引用**全部使用返回的张量**。下例用两次平方表示共享输入的两次调用，一份可求导副本即可供两次使用。
