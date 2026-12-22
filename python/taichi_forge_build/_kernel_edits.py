@@ -233,6 +233,44 @@ def local_formulas(functions, stable):
     return {key: len(definitions[key].args.args) for key in names}
 
 
+def scalar_result_changed(statements, name, signatures):
+    """Schedule caller compilation only. Never use this hint to admit a result."""
+    from ._scalar_ops import BOUND_OPS, parameter_expression
+
+    _, stable = dsl_modules(statements)
+    arity = local_formulas(statements, stable).get(name)
+    if not arity:
+        return False
+    fn = next(node for node in statements if isinstance(node, ast.FunctionDef) and node.name == name)
+    if not isinstance(fn.body[-1], ast.Return) or any(not isinstance(s, ast.Assign) for s in fn.body[:-1]):
+        return False
+    module = fn.decorator_list[0].value.id
+    value = fn.body[-1].value
+
+    def intrinsic(node, names):
+        return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == module and node.attr in names)
+
+    # A final scalar conversion fixes the result type. In the opposite
+    # direction, straight-line arithmetic on floating arguments cannot
+    # preserve an integral result without a conversion.
+    cast = (isinstance(value, ast.Call) and intrinsic(value.func, ("cast",))
+            and len(value.args) == 2 and not value.keywords and intrinsic(value.args[1], _SCALAR_DTYPES))
+    if not cast and not parameter_expression(
+            value, {a.arg for a in fn.args.args}, fn.body[:-1], lambda f: intrinsic(f, BOUND_OPS)):
+        return False
+    for option, inputs, output in signatures:
+        if (option is not None or len(inputs) != arity or not isinstance(output, str)
+                or output not in _SCALAR_DTYPES):
+            continue
+        if cast:
+            if output != value.args[1].attr:
+                return True
+        elif not output.startswith("f") and all(t in ("f16", "f32", "f64") for t in inputs):
+            return True
+    return False
+
+
 def scalar_kernel_module(fn, stable):
     """Only standalone kernels with a closed scalar interface can use this projection."""
     if not stable or len(fn.decorator_list) != 1:

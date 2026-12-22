@@ -113,6 +113,23 @@ def init_compiler(request):
     ti.init(arch=ti.cpu, enable_fallback=False, **options)
 
 
+def _needs_callers(request, table):
+    """A single incompatible ABI defeats a standalone replacement of this helper."""
+    import ast
+    from ._kernel_edits import scalar_result_changed
+
+    name, = request["helpers"]
+    if name in request.get("interface_edits", ()):
+        return True
+    module, _, attr = name.rpartition(".")
+    path = Path(request["source"]) / Path(*module.split(".")).with_suffix(".py")
+    try:
+        statements = ast.parse(path.read_bytes()).body
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+    return scalar_result_changed(statements, attr, map(json.loads, table[name]))
+
+
 def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
     from taichi_forge._lib import core
@@ -123,6 +140,11 @@ def compile_values(request, table):
     from taichi_forge.lang.exception import _UnsupportedValueReturn
     from taichi_forge.lang.kernel_impl import KernelArgument
     from ._kernel_edits import formula_return, independent_value_body
+
+    # Avoid importing user code and consuming the fresh Program just to
+    # discard the result. The caller build still lowers the actual function.
+    if len(request["helpers"]) == 1 and _needs_callers(request, table):
+        return {}
 
     init_compiler(request)
     rt = impl.get_runtime()

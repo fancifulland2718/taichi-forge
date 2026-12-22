@@ -257,8 +257,8 @@ def rebuild(work, request, recovery, *, isolated=False):
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
             return _publish_functions(work, request, state, table, standalone, log)
-        # The compiler compared the actual input and inferred return types.
-        # The ordinary affected-entry action now checks the incompatible uses.
+        # The remaining helpers require an ordinary caller build, including
+        # those whose standalone ABI was ruled out before initialization.
         request["body_only"] = False
     declarations = declarations_file.read_bytes()
     if hashlib.sha256(declarations).hexdigest() != declarations_digest:

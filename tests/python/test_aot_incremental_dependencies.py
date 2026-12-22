@@ -665,7 +665,34 @@ def test_value_routes_require_complete_caller_replacement():
     assert not unreferenced_helpers(manifest, deps, {name}, replaced={"a"}, rechecked={"missing"})
 
 
-def test_inferred_bound_recovers_after_mixed_return_edit(tmp_path, monkeypatch):
+def test_scalar_result_scheduling_keeps_uncertain_or_compatible_abis():
+    import ast
+    from taichi_forge_build._kernel_edits import scalar_result_changed
+
+    def changed(expr, result, *, arg="f64", prefix="", init=""):
+        tree = ast.parse(f"""import taichi_forge as d
+{prefix}
+@d.func
+def adjust(x):
+    {init}
+    return {expr}
+""")
+        return scalar_result_changed(tree.body, "adjust", [(None, [arg], result)])
+
+    assert changed("d.cast(x, d.i32)", "f64")
+    assert changed("d.max(tmp, 0.0)", "u32", init="tmp = 2 * x")
+    assert not changed("d.cast(x, d.i32)", "i32")
+    assert not changed("d.max(x, 0.0)", "f64")
+    assert not changed("d.cast(x, d.i32)", "f64", prefix="d = foreign")
+    assert not changed("d.cast(x, d.i32, d.i32)", "f64")
+    assert not changed("opaque(x)", "i32")
+    assert not changed("x + 1", "i32", arg="i32")
+    assert not changed("x + 1", "i32", arg=["tensor", "f32"])
+    assert not changed("x + 1", "i32", init="x = d.cast(x, d.i32)")
+
+
+def test_inferred_bound_recovers_after_mixed_return_edit(tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     from taichi_forge_runtime.aot import Runtime, load_package
 
     src = tmp_path / "src"
@@ -703,7 +730,11 @@ def independent(x: ti.f32) -> ti.f32:
             assert package.host.other(0.125) == (0.0 if label == "integer" else 0.125)
             assert package.host.independent(2.0) == 3.0
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        log = capfd.readouterr().err
         if label in ("integer", "restore"):
+            assert "run producer worker" not in log
+            assert "produce selected definitions in incremental worker" in log
+            assert "continuing with the package producer" not in log
             assert stats["unified_root_emissions"] == 2
         if label == "restore":
             assert (dest / "code.tcm").read_bytes() == (tmp_path / "seed/code.tcm").read_bytes()
