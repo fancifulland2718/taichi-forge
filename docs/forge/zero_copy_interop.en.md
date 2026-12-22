@@ -687,6 +687,59 @@ torch.testing.assert_close(out, torch.full_like(w, 6))
   Run `python benchmarks/torch_cuda_backward_outputs.py --delay 2000000`
   to compare handoffs in a periodic spring chain with a delayed diagnostic.
 
+### Queuing results that may borrow inputs
+
+Torch may return the incoming gradient for one argument and a fresh tensor
+for another. When later readers need protection, use `pipe.defer_results`
+inside the producing `pipe.access` or staged backward. This example uses
+the earlier `stream` and `add` kernel. The outgoing reservations start
+before the incoming one closes.
+
+```python
+a = torch.ones(32, device="cuda", requires_grad=True)
+b = torch.ones_like(a, requires_grad=True)
+scale, late = torch.full_like(a, 3), torch.full_like(a, 2)
+left, right = torch.empty_like(a), torch.empty_like(b)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(a, b, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            y = a + b * scale
+        source = ti.interop.defer_torch_cuda_read(late)
+        with saves.consume(pipeline=pipe, reads=(source,)):
+            gradients = torch.autograd.grad(y, (a, b), grad_outputs=source.tensor)
+            da, db = pipe.defer_results(*gradients)
+    assert source.closed
+    pipe.launch_batch([(add, (da, left, 1.0)), (add, (db, right, 1.0))])
+    assert da.closed and db.closed
+torch.testing.assert_close(left, torch.full_like(left, 3))
+torch.testing.assert_close(right, torch.full_like(right, 7))
+```
+
+- The operation must return only fresh Torch allocations or read-only views
+  of declared inputs. Declare all shared arguments, keep bindings and sizes
+  fixed, and join any workers on the stage stream. Use `writes` for existing
+  destinations. Never report an in-place update as a borrowed result.
+- Each tensor gets one independent read. Repeat a result for multiple
+  readers. Missing gradients (`None`) retain their positions without a
+  reservation. Cancel unused reads with `close()`. A later body exception
+  still orders published work. Discard invalid values after partial failure.
+- Only fresh storage acquires a new writer event. A borrowed result must
+  share Torch storage and dtype with a declared read and fit inside that
+  compact read. For noncompact reads, the starting address and axes must
+  match up to permutation, singleton and broadcast axes. A matching address
+  alone cannot establish ownership. Reimported aliases, holes, storage shared
+  with a declared destination and unsupported layouts can be rejected.
+- No copies or automatic gradient removal. Use detached, versioned inputs
+  to the reservation call. Enable `allow_strided=True` for strided results.
+  A Forge batch still needs explicit `pack_inputs=True` to pack eligible
+  noncompact inputs. A rejected tuple creates no outgoing reservations.
+  Finish the pipeline before using unregistered results outside it.
+- Check `deferred_results` in Torch CUDA capabilities. Keep `pipe.publish`
+  for known fresh results without a reuse gap. Run
+  `python benchmarks/torch_cuda_deferred_results.py --delay 2000000` to
+  compare manual selection, queued results, explicit diagnostic copies and
+  rotating two buffers for a slow reader.
+
 ### Combining losses from separate forwards
 
 When one backward uses several protected forwards, pass their scopes together.

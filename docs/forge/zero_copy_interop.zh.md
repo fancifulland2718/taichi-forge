@@ -325,6 +325,36 @@ torch.testing.assert_close(out, torch.full_like(w, 6))
 - 已发布结果和已声明写入在异常退出时仍会交回依赖。部分写入的结果可能无效，应丢弃或重算。离开生产阶段前须交回其他队列。若还有延迟读者，在复用前登记读取，再交给实际消费者。梯度就绪时仍可能有未完成的读取。
 - Torch CUDA 能力字段为 `pipeline_publish` 和 `backward_writes`。运行 `python benchmarks/torch_cuda_backward_outputs.py --delay 2000000`，可比较周期弹簧链上带延迟诊断的交接方式。
 
+### 排队交接可能借用输入的结果
+
+同一次 Torch 反向可能为一个参数直接返回传入的上游梯度，为另一个参数返回新张量。如果后续读者需要保护，请在生产结果的 `pipe.access` 或流水线反向阶段内使用 `pipe.defer_results`。下例复用前面的 `stream` 和 `add` 内核。在传入的读取登记关闭前，返回结果已获得各自的保护。
+
+```python
+a = torch.ones(32, device="cuda", requires_grad=True)
+b = torch.ones_like(a, requires_grad=True)
+scale, late = torch.full_like(a, 3), torch.full_like(a, 2)
+left, right = torch.empty_like(a), torch.empty_like(b)
+with ti.interop.torch_cuda_pipeline() as pipe:
+    with torch.cuda.stream(stream):
+        with pipe.access(reads=(a, b, scale)), ti.interop.torch_cuda_saved_values() as saves:
+            y = a + b * scale
+        source = ti.interop.defer_torch_cuda_read(late)
+        with saves.consume(pipeline=pipe, reads=(source,)):
+            gradients = torch.autograd.grad(y, (a, b), grad_outputs=source.tensor)
+            da, db = pipe.defer_results(*gradients)
+    assert source.closed
+    pipe.launch_batch([(add, (da, left, 1.0)), (add, (db, right, 1.0))])
+    assert da.closed and db.closed
+torch.testing.assert_close(left, torch.full_like(left, 3))
+torch.testing.assert_close(right, torch.full_like(right, 7))
+```
+
+- 算子须保证每个结果都是 Torch 新分配的存储或已声明输入的只读视图。声明全部共享参数，保持绑定和尺寸固定，其他队列须交回阶段流。已有目标必须提前声明 `writes`，不能把原地更新当作借用结果。
+- 每个张量对应一次独立读取。多个读者可重复传同一个结果。缺失梯度 `None` 保留位置，不登记读取。用 `close()` 取消不用的读取。成功登记后即使作用域抛错也会交回已提交的依赖。部分失败时丢弃无效结果。
+- 只有新存储获得新的写入事件。借用结果须与一个已声明读取共享 Torch 存储且类型相同，范围须落在该连续读取内。若读取本身不连续，则起点和轴要匹配，允许轴置换、单元素轴和广播轴变化。仅地址相同无法证明所有权。重新导入的别名、步幅空隙、与已声明目标共用存储或不合格的布局可能被拒绝。
+- 不复制，不隐式分离梯度。待登记张量须无需梯度且具有版本计数。步幅结果须启用 `allow_strided=True`。Forge 批次整理非连续只读输入仍须显式选择 `pack_inputs=True`。整组校验失败时不会留下部分结果登记，先退出流水线再在外部使用未发布的结果。
+- Torch CUDA 能力字段为 `deferred_results`。已知是新分配且无需防止提前复用时保留 `pipe.publish`。运行 `python benchmarks/torch_cuda_deferred_results.py --delay 2000000`，可比较手工判断、整批登记、显式复制诊断输入和双缓冲轮换。
+
 ### 合并多次前向的损失
 
 一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。所有这些前向和反向都要在同一 CUDA 设备、同一条流上执行。
