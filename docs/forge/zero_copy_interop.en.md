@@ -231,6 +231,68 @@ byte counts, Forge allocation references and element counts, and scalars
 are bound again. Without the corresponding native binder, the batch falls
 back to binding each argument individually.
 
+### One stream handoff for a mixed batch
+
+Use `ti.interop.torch_cuda_device()` after CUDA initialization to find the
+Torch device by UUID. It does not select a device. Query again after
+reset. A missing match raises even on a single GPU. Check `device_query`
+and `submission` under `ti.interop.capabilities()["providers"]["torch_cuda"]`.
+
+Use `torch_cuda_submission` when Torch operations and Forge kernels can
+run together on the Forge default stream. Enter on the matching device
+with ready inputs. The optional device argument checks the expected
+device. The caller and default streams exchange dependencies once around
+the body. Nested submissions already on the default stream add no edges.
+
+```python
+@ti.kernel
+def add_one(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+    for i in x:
+        y[i] = x[i] + 1.0
+
+
+def mixed_step(x):
+    with ti.interop.torch_cuda_submission(x.device, inputs=(x,)) as caller:
+        tmp = torch.empty_like(x)
+        ti.interop.launch_torch_batch([(add_one, (x, tmp))])
+        squared = tmp.square()
+        result = torch.empty_like(squared)
+        ti.interop.launch_torch_batch([(add_one, (squared, result))])
+        if caller is not None:
+            result.record_stream(caller)
+    return result
+
+
+device = ti.interop.torch_cuda_device()
+with torch.cuda.stream(torch.cuda.Stream(device=device)):
+    x = torch.full((64,), 3.0, device=device, dtype=torch.float32)
+    assert mixed_step(x).eq(17).all()
+```
+
+- List Torch-owned, read-only inputs in a tuple or list. Unused gradients
+  can be `None`. The scope registers allocator use on the default stream
+  and guards these ranges against checked writes through the return edge.
+  Strided inputs are allowed here. Each kernel still checks its bindings.
+  There is no implicit layout conversion, device transfer or graph capture.
+- The context yields the original stream when it differs, otherwise
+  `None`. Register every escaping Torch result on that stream before
+  leaving. This covers allocator lifetime. It does not protect the result
+  from writes. For a read-only callable returning fresh Torch tensors,
+  `workers.apply` can register the outputs for you. Keep values needed
+  for backward protected separately.
+  Join any other streams inside the scope. In a pipeline, declare shared
+  accesses on the enclosing stage as usual.
+- Exceptions after partial work still return a dependency. If a return
+  fails, the handoff synchronizes the issuing stream before propagating
+  the error. A worker group that cannot record an event drains that worker.
+  If the final join fails, it waits for recorded prefixes for both native
+  storage and caller work. These recovery waits require a working CUDA
+  context and do not undo writes.
+
+Run `python benchmarks/torch_cuda_submission.py` with `--depth 1` and
+`--depth 6`, then repeat with `--reverse`. Use `--default` to measure the
+case where both streams already coincide.
+
 ### Packing noncompact read-only inputs on request
 
 Calling `.contiguous()` before the batch can copy stale data if an earlier

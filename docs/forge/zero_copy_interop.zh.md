@@ -188,6 +188,43 @@ with torch.cuda.stream(stream):
 
 能力项 `cached_array_shapes` 支持每个内核保留最近两种纯 Torch 形状布局。`cached_mixed_shapes` 为带 Forge 数组的调用独立保留最多八种布局，包括混用 Torch 张量的情况。流水线和显式整理后的输入也能复用连续布局。只有编译后的内核对象和所有逻辑形状都匹配时才复用。每次仍检查布局和保护范围，创建新提交上下文，并重新绑定 Torch 指针和字节数、Forge 分配引用和元素数以及标量。缺少相应的原生绑定支持时仍逐项绑定。
 
+### 混合批次只交接一次流
+
+初始化 CUDA 后，用 `ti.interop.torch_cuda_device()` 按 UUID 找到匹配的 Torch 设备。查询不会切换设备，重置后应重新查询。即使只有一张卡，无法匹配也会报错。能力位为 `ti.interop.capabilities()["providers"]["torch_cuda"]` 下的 `device_query` 和 `submission`。
+
+如果一批 Torch 操作和 Forge 内核都可在 Forge 默认流上执行，可用 `torch_cuda_submission`。进入时应已在匹配的设备上，并已在调用流上准备好输入。可选的设备参数用于核对预期设备。整批只在进入和退出时各交接一次。已在默认流上的嵌套调用不增加交接。
+
+```python
+@ti.kernel
+def add_one(x: ti.types.ndarray(ti.f32, 1), y: ti.types.ndarray(ti.f32, 1)):
+    for i in x:
+        y[i] = x[i] + 1.0
+
+
+def mixed_step(x):
+    with ti.interop.torch_cuda_submission(x.device, inputs=(x,)) as caller:
+        tmp = torch.empty_like(x)
+        ti.interop.launch_torch_batch([(add_one, (x, tmp))])
+        squared = tmp.square()
+        result = torch.empty_like(squared)
+        ti.interop.launch_torch_batch([(add_one, (squared, result))])
+        if caller is not None:
+            result.record_stream(caller)
+    return result
+
+
+device = ti.interop.torch_cuda_device()
+with torch.cuda.stream(torch.cuda.Stream(device=device)):
+    x = torch.full((64,), 3.0, device=device, dtype=torch.float32)
+    assert mixed_step(x).eq(17).all()
+```
+
+- 用元组或列表传入 Torch 自有的只读输入，未使用的梯度可填 `None`。作用域在默认流登记分配器使用，并阻止受检查的写入覆盖这些范围，直到交回依赖为止。这里可以传步长视图，各内核仍单独检查绑定。不会自动整理布局、跨设备传输或录制 Graph。
+- 若调用流不同，作用域返回原调用流，否则返回 `None`。退出前为每个要交回的 Torch 结果登记原调用流。这项登记管理分配器寿命，无法阻止主动覆盖。对于只读输入并返回新 Torch 张量的算子，也可用 `workers.apply` 自动登记结果。反向所需值仍需单独保护。其他流应在作用域内汇合。在流水线中使用时，仍需在外层阶段声明共享数据的读写。
+- 部分提交后抛错也会交回依赖。若交回失败，先同步发出工作的流再抛出异常。工作组未能记录事件时同步相应工作流，最终汇合失败时等待覆盖原生存储及调用方工作的已记录事件。这些异常恢复等待需要 CUDA 上下文仍能完成工作，已写入的内容不会回滚。
+
+运行 `python benchmarks/torch_cuda_submission.py`，分别加 `--depth 1` 和 `--depth 6`，再用 `--reverse` 反向复测。用 `--default` 测量调用流已是默认流时的代价。
+
 ### 仅为允许复制的输入整理布局
 
 如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用上例，把切片直接交给批次，在第二个内核使用前再复制。
