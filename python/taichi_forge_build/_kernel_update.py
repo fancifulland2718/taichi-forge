@@ -451,10 +451,12 @@ def rebuild(work, request, recovery, *, isolated=False):
                     import taichi_forge as ti
                     from taichi_forge.aot._unified_package import _produce_library
 
+                    workspace = work / "producer"
+                    workspace.mkdir()
                     gc.enable()
                     try:
                         _produce_library(root_files, compiled, targets, caps, source, local, options or {},
-                                         subset, build_log("request"), isolated=True)
+                                         subset, build_log("request"), worker_workspace=workspace)
                     finally:
                         ti.reset()
                         gc.disable()

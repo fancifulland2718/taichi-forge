@@ -801,15 +801,20 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
 
 
 def _produce_library(root_files, output, targets, capability_sets, source_root, build_cache, options,
-                     numerical_slice, log, *, frozen=None, files_only=False, isolated=False):
+                     numerical_slice, log, *, frozen=None, files_only=False, worker_workspace=None):
     from taichi_forge._lib import core
     from taichi_forge_build._digests import file_digest
     from taichi_forge_build._frozen import manifest_for_files
     from taichi_forge_runtime.aot._package_manifest import encode_manifest
     from ._package import _publish_package
 
-    with tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent) as temporary:
-        workspace = Path(temporary)
+    # On failure a Python traceback can still own the native writer for
+    # units.bin. The parent of a one-shot worker removes its entire staging
+    # tree after process exit, when Windows can release those file handles.
+    temporary = (nullcontext(worker_workspace) if worker_workspace is not None else
+                 tempfile.TemporaryDirectory(prefix=".forge-unified-build-", dir=output.parent))
+    with temporary as directory:
+        workspace = Path(directory)
         request = dict(directory=str(workspace), compiler=core.__file__, options=options,
                        roots=root_files,
                        source_root=str(Path(source_root).resolve()) if source_root else None,
@@ -825,7 +830,7 @@ def _produce_library(root_files, output, targets, capability_sets, source_root, 
         complete = False
         try:
             request["staging"] = str(staging)
-            if isolated:
+            if worker_workspace is not None:
                 # Only the fresh, single-use incremental process owns this
                 # Program. User processes always launch a separate producer.
                 if log:
@@ -848,7 +853,7 @@ def _produce_library(root_files, output, targets, capability_sets, source_root, 
             if frozen is not None:
                 frozen._record(output, inputs_verified=False, tcm_digest=digest)
         finally:
-            if not complete:
+            if not complete and worker_workspace is None:
                 shutil.rmtree(staging)
     if log:
         log.finish()

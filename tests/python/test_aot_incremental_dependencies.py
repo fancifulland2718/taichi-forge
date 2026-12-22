@@ -283,6 +283,24 @@ def wide(x: ti.f64) -> ti.f64:
             assert stats["compiled_definitions"] == ["mixed_calls.mixed", "mixed_calls.wide"]
             assert stats["sealed_caller_relinks"] == 1
             assert stats["unified_root_emissions"] == 2
+        if label == "lower":
+            # A failed lowering can retain the builder through its traceback.
+            # Keep the diagnostic and the last usable build for the next edit.
+            from taichi_forge.aot._package import PackageExportError
+
+            bad = source.replace("ti.min(ti.max(x, 0.0), LIMIT)", "ti.cast(x, ti.i32, ti.i32)")
+            model.write_text(bad)
+            failed = tmp_path / "invalid"
+            try:
+                with pytest.raises(PackageExportError, match="cast"):
+                    ti.aot.export_package(importlib.import_module(model.stem), failed, arch=[ti.cpu], source_root=src,
+                                          artifact_format="unified-bc-library", build_cache=cache)
+            finally:
+                sys.modules.pop(model.stem, None)
+            assert not failed.exists()
+            log = capfd.readouterr().err
+            assert "produce selected definitions in incremental worker" in log
+            assert "run producer worker" not in log
 
 
 def test_method_scalar_projection_keeps_calling_convention_and_other_inputs():
