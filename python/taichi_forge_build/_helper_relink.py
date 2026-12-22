@@ -33,17 +33,21 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: entries[s]["definition"] for s in sorted(symbols)}
 
 
-def unreferenced_helpers(manifest, deps, candidates):
-    """Names without device users in the published baseline, including rejected choices."""
+def unreferenced_helpers(manifest, deps, candidates, *, removed=()):
+    """Names without surviving device users, including rejected choices."""
     if not candidates or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None:
         return set()
-    remaining = set(candidates).difference(deps["users"], deps["rejected"], deps["unreplayable_callables"],
+    remaining = set(candidates).difference(deps["rejected"], deps["unreplayable_callables"],
                                            manifest.get("function_entries", {}), manifest["closure_entries"])
-    for entry in entry_headers(manifest).values():
+    remaining = {name for name in remaining if name not in deps["users"]
+                 or (deps["users"][name] and set(deps["users"][name]).issubset(removed))}
+    for symbol, entry in entry_headers(manifest).items():
+        if symbol in removed:
+            continue
         if not remaining or "dependencies" not in entry:
             return set()
         remaining.difference_update(entry["definitions"])
-    for dependencies in entry_dependencies(manifest):
+    for dependencies in entry_dependencies(manifest, exclude=removed):
         remaining.difference_update(".".join(ref[:2]) for refs in dependencies.values() for _, ref in refs)
         if not remaining:
             break

@@ -10396,6 +10396,48 @@ def test_indexed_recording_invalidates_value_call_proof(tmp_path):
     assert original == build("restored", pure, cache)
 
 
+def test_rebuilt_recording_recovers_shared_value_routes(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "shared_recording"
+    cache = tmp_path / "cache"
+    helper = name + ".gain"
+    callers = {name + ".Model.step", name + ".Model.unrelated"}
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("ti.i32", "ti.f32").replace(
+        "self.update(i)", "self.values[i] += gain(self.unused[i])").replace(
+        "self.unused[i] += 3", "self.unused[i] += gain(self.unused[i])")
+
+    def build(label, delta, *, opaque=False, index=cache):
+        body = "    if x < 0.0:\n        x += ti.random(ti.f32)\n" if opaque else ""
+        function = f"@ti.func\ndef gain(x):\n{body}    return x + {delta}.0\n"
+        (src / (name + ".py")).write_text(source.replace("constructors = 0", "constructors = 0\n" + function))
+        out = tmp_path / label
+        export_indexed_library([name], out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name=name, default=name, exports=[name]))
+        library = open_indexed_library(out)
+        assert set(library.consumers(helper)) == (set() if opaque else callers)
+        assert set().union(*library.source_consumers(helper).values()) == callers
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            m = package.host.Model(4)
+            assert len(m.checkpoint.copies) == (2 if opaque else 1)
+            m.unused[0] = 0.5
+            m.step()
+            m.unrelated()
+            assert m.values[0] == delta + 0.5 and m.unused[0] == delta + 1.0
+        return library
+
+    build("opaque", 1, opaque=True)
+    restored = build("pure", 2)
+    assert restored.document == build("cold", 2, index=tmp_path / "fresh").document
+    edited = build("edited", 3)
+    assert edited.consumers(helper) == restored.consumers(helper)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+
+
 def test_replacing_recording_recomputes_package_version(tmp_path):
     from taichi_forge_build import export_indexed_library
     from taichi_forge_runtime.aot import open_indexed_library

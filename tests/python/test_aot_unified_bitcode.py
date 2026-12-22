@@ -1589,6 +1589,14 @@ def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
     # A previously inlined call can survive in an old entry without a typed route.
     entry = dict(definitions=["consumer.run"], dependencies={"functions": [["scale", ["mathlib", "scale"]]]})
     assert unreferenced_helpers(dict(manifest, entries={"run": entry}), deps, {name, "mathlib.other"}) == {"mathlib.other"}
+    observed = dict(deps, users={name: ["run"]})
+    previous = dict(manifest, entries={"run": entry})
+    assert unreferenced_helpers(previous, observed, {name}, removed={"run"}) == {name}
+    for blocked in (dict(users={name: ["run", "other"]}), dict(rejected={name: ["failed"]}),
+                    dict(unreplayable_callables=[name]), dict(uncaptured_imports=["opaque"])):
+        assert not unreferenced_helpers(previous, {**observed, **blocked}, {name}, removed={"run"})
+    assert not unreferenced_helpers(dict(manifest, entries={"run": entry, "inlined": entry}),
+                                    observed, {name}, removed={"run"})
     (src / "consumer.py").write_text("from mathlib import scale as graph_callback")
     assert not unused()
     (src / "consumer.py").write_text("import mathlib as lib")

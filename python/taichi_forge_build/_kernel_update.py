@@ -606,12 +606,16 @@ def rebuild(work, request, recovery):
             current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
-            # A first use can publish the same typed calls as a cold build.
-            # Existing uncovered callers would still need rebuilding after an edit.
-            new_names = set(partial_state.get("value_types", ())).difference(
-                table, partial_state.get("value_exclusions", ()))
-            part.first_value_uses = (unreferenced_helpers(old.manifest, deps, new_names)
-                                     if old.index["version"] != 4 else set())
+
+            def new_routes(removed):
+                # The selected build proves its own typed uses. A helper previously
+                # inlined or opaque can regain its route only when no old use survives.
+                if old.index["version"] == 4:
+                    return set()
+                candidates = set(partial_state.get("value_types", ())).difference(
+                    table, partial_state.get("value_exclusions", ()))
+                return unreferenced_helpers(old.manifest, deps, candidates, removed=removed)
+
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
             if standalone:
@@ -699,6 +703,7 @@ def rebuild(work, request, recovery):
                     for module in changed_modules:
                         sources[module] = part.manifest["dependencies"]["missing_modules"][module]
                     report["missing_modules"] = sources
+                part.first_value_uses = new_routes(ownership[0])
                 try:
                     file_manifest, removed_symbols = _root_update.link(
                         old, part, structural or family_root, report, ownership, deps, current_deps, stage, family_definitions)
@@ -736,6 +741,7 @@ def rebuild(work, request, recovery):
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
             if not (structural or family_root):
+                part.first_value_uses = new_routes(mapping)
                 file_manifest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
                                                   sealed=sealed.symbols if sealed else (),
                                                   additions=additions if added_kernels else ())
