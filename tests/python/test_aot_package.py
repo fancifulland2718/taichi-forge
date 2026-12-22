@@ -10749,7 +10749,10 @@ def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live:
 
 
 @pytest.mark.parametrize("local", [False, True])
-def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch, local):
+def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch, capfd, local):
+    from taichi_forge_build._frozen import _output_files
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     src = tmp_path / "src"
     src.mkdir()
     name = "observed_coefficients"
@@ -10769,8 +10772,10 @@ def cap(x):
         # The retained caller was built at 1.0. Reintroduce the recorded
         # caller at a different coefficient, then restore the original value.
         # Both must follow further edits even when only one needs redirection.
-        stages += [("rejoin", True, 0.25), ("restore", True, 1.0), ("again", True, 0.75),
-                   ("integer", True, 0.75)]
+        stages += [("rejoin", True, 0.25), ("restore", True, 1.0), ("copy", True, 1.0),
+                   ("again", True, 0.75), ("integer", True, 0.75), ("float", True, 0.5),
+                   ("post", True, 0.375)]
+    published = {}
     for label, use, limit in stages:
         text = source.replace("TERM", "cap(3.0)" if use else "3.0")
         if label == "integer":
@@ -10783,17 +10788,31 @@ def cap(x):
                                   artifact_format="unified-bc-library", build_cache=cache)
         finally:
             sys.modules.pop(name, None)
-        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
-        if label == "integer":
-            assert set(stats["rebuilt_kernels"]) == {name + ".Model.step", name + ".Model.unrelated"}
-            # Both calls must be recaptured. Their loops differ only in
-            # field binding, so a single new native root can serve both.
-            assert stats["unified_root_emissions"] == stats["unified_root_reuses"] == 1
-        elif label in ("edit", "restore", "again"):
-            assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
-        elif label != "seed":
-            assert stats["rebuilt_kernel"] == name + ".Model.step"
-            assert stats["reused_declaration_modules"] == [name]
+        log = capfd.readouterr().err
+        assert "continuing with the package producer" not in log
+        hit = "up to date (whole package reused)" in log
+        if label == "copy":
+            assert hit, log
+        if hit:
+            # A verified copy has no new emissions. The last producer
+            # record may belong to a different request altogether.
+            assert "run producer worker" not in log and "emitted=" not in log
+            assert _output_files(dest) == published[text]
+        else:
+            state = json.loads((cache / "unified/latest.json").read_bytes())
+            assert Path(state["output"]).samefile(dest)
+            stats = state["produce"]
+            if label in ("integer", "float"):
+                assert set(stats["rebuilt_kernels"]) == {name + ".Model.step", name + ".Model.unrelated"}
+                # The loops differ only in field binding. Recapture both
+                # callers, sharing the emitted root in either direction.
+                assert stats["unified_root_emissions"] == stats["unified_root_reuses"] == 1
+            elif label in ("edit", "restore", "again", "post"):
+                assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+            elif label != "seed":
+                assert stats["rebuilt_kernel"] == name + ".Model.step"
+                assert stats["reused_declaration_modules"] == [name]
+        published[text] = _output_files(dest)
         with Runtime("cpu") as rt, load_package(rt, dest) as package:
             model = package.host.Model(4)
             copy, = model.checkpoint.copies
