@@ -254,6 +254,16 @@ Digests check integrity and do not authenticate a publisher. Keep both inputs im
 
 When the native archive changes, both the writer and the installer verify the entire previous archive while reading reusable ranges. Verification includes skipped and retired bytes. Reordered records can require additional range reads. A frozen update limited to Host files or provenance also verifies replaced and retired files while staging only the final contents. A later cache hit still checks the retained directory.
 
+For a release with a separate Host wheel, check client imports against one explicit indexed distribution before starting a device. Run the existing inventory tool in the Forge checkout with the matching Runtime available.
+
+```sh
+python python/taichi_forge/tools/_host_inventory.py --spec host.json --library dist/indexed --consumer example.py --fail-on-missing
+```
+
+Repeat `--consumer` for other scripts. In a pure AOT session an exported top-level name reserves its subtree. A wheel file or a private dependency alone cannot provide a public path there. A namespace such as `engine` with only `engine.solve` published supplies children, so `from engine import Solver` needs a real parent providing that attribute. Publish the parent when that is the intended API. An ordinary module attribute can itself point to another module. Use direct module imports to test path revocation.
+
+The audit checks static absolute imports without executing the clients. Only blocked paths set the strict exit status. Optional branches can appear in the results. Review dynamic imports, relative paths, wildcard imports and module attributes in an independent consumer. Paths outside the reserved roots use normal Python lookup and can still fail. This check does not validate the whole wheel or authorize additional exports.
+
 ### One LLVM library for x64, CUDA and Vulkan
 
 For the experimental unified format, pass the imported application roots and

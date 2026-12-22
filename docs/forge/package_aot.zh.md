@@ -261,6 +261,16 @@ with ExecutionSession(mode="aot", arch="cpu", package_paths=["dist/engine"]):
 
 `taichi_forge_build.export_indexed_library` 也接受上述参数。省略 `distribution` 时保留原调用方式，包括首个模块作为默认 Host、原有应用模块的导入范围和多包归属规则。使用显式契约的应用需将现有用户要导入的模块列入 `exports`。不需要列出各个 kernel。
 
+若另有普通 Host wheel，可在启动设备前对照一份显式索引发行包检查消费脚本。在 Forge 源码目录使用匹配的 Runtime 运行现有清单工具。
+
+```sh
+python python/taichi_forge/tools/_host_inventory.py --spec host.json --library dist/indexed --consumer example.py --fail-on-missing
+```
+
+多个脚本可重复传入 `--consumer`。纯 AOT 会话接管公开路径所属的顶层包。单独把文件放进 wheel，或仅将它保留为内部依赖，均不能在该包下建立公开导入路径。若只公开 `engine.solve`，自动生成的父命名空间只能提供子模块。需要 `from engine import Solver` 时，应公开实际提供此属性的父模块。普通 Python 属性本身也可指向模块。检查路径撤销时应直接按模块名导入。
+
+工具静态检查绝对导入，不执行消费脚本。严格模式仅对受阻路径返回检查失败。可选分支也可能出现。动态导入、相对路径、星号导入和模块属性需在独立消费进程复核。会话未接管的路径走常规 Python 查找，仍可能缺文件。本检查不能代替完整 wheel 验收，也不会自动扩大公开范围。
+
 ### 从源码名称定位统一库记录
 
 外部 `catalog.json` 用于浏览声明，输入族在这里归入声明它的类。`code.tcm` 内的 `entry_catalog.json` 记录具体模块、接收者和入口位置。只查数值实现、调用者或物理位置时，Runtime 校验归档和外部定义对象的摘要，按需检查输入族，无需展开全部外部定义与接口。查看准入契约和绑定时仍会读取相关分区。

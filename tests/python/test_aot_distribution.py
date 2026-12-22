@@ -478,6 +478,40 @@ def test_publication_needs_complete_input_and_output_proofs(application, tmp_pat
     assert not (tmp_path / "next").exists()
 
 
+def test_consumer_audit_checks_published_routes_without_host_or_native_loading(application, tmp_path, capsys):
+    from taichi_forge.tools import _host_inventory
+    from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
+
+    library = application("delivery", [0], {"engine.solve": "dist_solver"})
+    spec = tmp_path / "host.json"
+    spec.write_text(json.dumps(dict(version=1, source_root="src", modules={"dist_solver": "dist_solver.py"},
+                                    toolchain={})))
+    script = tmp_path / "consumer.py"
+    script.write_text("from engine import solve\nimport engine.other\n")
+    args = ["--spec", str(spec), "--library", str(library), "--consumer", str(script)]
+    capsys.readouterr()
+    with pytest.MonkeyPatch.context() as patch:
+        def fail(*args):
+            pytest.fail("unexpected execution or loading of unrelated records")
+
+        patch.setattr(IndexedLibrary, "_entries", fail)
+        patch.setattr(IndexedLibrary, "_native", property(fail))
+        assert _host_inventory.main(args) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert [x["requested"] for x in result["blocked"]] == ["engine.other"]
+        assert result["imports"][-1]["source"] == "dist_solver"
+        assert _host_inventory.main([*args, "--fail-on-missing"]) == 1
+        script.write_text("from engine.solve import step\n")
+        assert _host_inventory.main([*args, "--fail-on-missing"]) == 0
+
+    path = library / "package.json"
+    doc = json.loads(path.read_bytes())
+    doc["distribution"]["exports"]["engine.other"] = "dist_solver"
+    path.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="Changed distribution contract"):
+        _host_inventory.main(args)
+
+
 def test_child_import_uses_the_export_under_its_public_parent(tmp_path):
     from taichi_forge_build import export_indexed_library
 
