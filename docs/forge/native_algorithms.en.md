@@ -910,6 +910,38 @@ The sampled command buffer count fell from six to one. Known persistent
 storage for the segmented and automatic runs was 1,308 and 12,300 bytes
 respectively, excluding driver and host metadata.
 
+A display can derive a private scalar from the published work count,
+for example a utilization reading. With one automatic workspace lane
+and the default wait policy, a proven full overwrite used only for
+observation can disappear on unsampled steps. Adding a current reader
+keeps the calculation live on every step. A bounded consumer can use
+the same fresh value if its access is proven read-only and the command
+does not require synchronization. A zero-sized dispatch cannot prove
+a full overwrite.
+
+With two to four slots, a capture can use its own fresh scalar while
+the original workspace is busy. A required calculation can also borrow
+completed scratch without consuming the packed result. This requires
+freshness for the entire private frame. Indirect packets stay at their
+original addresses. Reading the prior value, accumulating across steps
+or writing the scalar through an indirect dispatch keeps the original
+lease. Explicit workspace lanes still wait for their own storage.
+A full ring preserves exact results and can skip a display request.
+
+In a separate three-slot RTX 5090 run, the second bounded consumer
+added a step-tagged utilization value to every active item. Over 96
+eight-step batches, time through completion and retrieval averaged
+294 µs per step (P95 of batch averages 346 µs), versus 437.5 µs segmented,
+332 µs with a single fixed private workspace and 254 µs with an array
+managed by the caller. Known persistent storage grew from 1,452 to
+8,692 bytes relative to segmented execution. Reversing case order
+produced one internal storage wait instead of zero. Under repeated
+rebinding over 8,192 steps, the three-slot observation arena remained
+at 168 bytes in a diagnostic run. Known argument bytes still grew from
+19,008 to 23,072 as the two unsampled caches used more backend slots.
+Bounding the observation ring does not freeze total residency or
+guarantee wait-free execution.
+
 Passing `worklist.next_extent.dispatch_state(block_dim)` to
 both sides remains a compatibility route for explicit packet publication.
 CPU and CUDA keep the same source-level composition but do not consume that
