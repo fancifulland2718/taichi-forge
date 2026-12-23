@@ -25,6 +25,7 @@ The ordered modes opt only raw counts out of exclusive submission on this
 single ordered stream. With ordered_high only the high count opts out,
 so a joint scan still writes an exclusive active count.
 Pass multiple modes for randomly interleaved steady-state measurements.
+Canonical uses the direct graph with the same caches but no scratch borrowing.
 The _single modes keep the same hand kernels in one graph with private scratch.
 The _wait controls keep identical kernels and require the canonical
 workspace on unsampled steps. Use one mode per fresh process when comparing setup and first use.
@@ -40,7 +41,7 @@ import taichi_forge as ti
 from graph_projected_commit_bench import build
 from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 from taichi_forge.graph import _graph
-from graph_loop_choice_controls import LOOP_MODES, loop_comparison, loop_recording
+from graph_loop_choice_controls import LOOP_MODES, loop_comparison, loop_recording, scratch_stats, use_canonical_workspace
 
 
 class Case:
@@ -92,6 +93,8 @@ class Case:
             self.g, self.bound, self.data = build(*params, coverage=True, **options)
         if self.label.startswith("looponly_") and self.g._control_policy is not None:
             self.g._instance._executable._trial_decision = None
+        if label == "canonical":
+            use_canonical_workspace(self.g)
         if label == "late":
             self.g._start_idle_probe = False
         if label.endswith("_wait"):
@@ -126,6 +129,7 @@ class Case:
     def verify(self, a, timed, refs, fields, expected, events, counts):
         graphs = [self.g] if self.idle is None else [self.g, self.idle]
         memory = [g.execution_stats().memory for g in graphs]
+        scratch = scratch_stats(graphs, memory)
         stats = self.g.latest_observation_stats()
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         assert stats["delivered"] == (0 if a.off else a.samples + 1)
@@ -179,8 +183,7 @@ class Case:
                               known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events,
                               joined=len(probe._spec._idle_tail[0]),
                               capture_runs=sum(len(c.members) for c in captures),
-                              idle_reuses=sum(slot.get("probe_reuses", 0) for g in graphs
-                                              for slot in g._instance._observation_arena._slots))))
+                              **scratch)))
         for graph in graphs:
             graph.close()
 
@@ -189,7 +192,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("vulkan", "cuda"), default="vulkan")
     p.add_argument("--modes", nargs="+", default=["direct"],
-                   choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
+                   choices=("direct", "canonical", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
                             "branch_ordered", "branch_single", "branch_public",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",

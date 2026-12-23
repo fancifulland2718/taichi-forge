@@ -1,4 +1,4 @@
-"""Construction-only controls and post-wait checks for both CUDA loop benchmarks."""
+"""Construction controls and post-wait checks for the loop and choice benchmarks."""
 
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
@@ -55,6 +55,25 @@ def loop_recording(label):
             if label.startswith("fullcycle_"):
                 stack.enter_context(patch.object(_graph, "_RotatingChoicePolicy", _graph._ObservedControlPolicy))
         yield
+
+
+def use_canonical_workspace(graph):
+    """Keep the schedule and caches, disable capture and idle borrowing before first use."""
+    graph._choice_probes = None
+    graph._slot_local_probes = False
+    graph._reuse_idle_probes = False
+
+
+def scratch_stats(graphs, memory):
+    slots = []
+    for graph in graphs:
+        arena = graph._instance._observation_arena
+        slots.extend(arena._slots)
+        slots.append(arena._next_probe)
+    return dict(argument_bytes=sum(m.persistent_argument_bytes for m in memory),
+                observation_bytes=sum(m.persistent_observation_bytes for m in memory),
+                scratch_captures=sum(s.get("probe_captures", 0) for s in slots),
+                idle_reuses=sum(s.get("probe_reuses", 0) for s in slots))
 
 
 def loop_comparison(graph, bound):

@@ -34,6 +34,7 @@ from types import SimpleNamespace
 import numpy as np
 import taichi_forge as ti
 from graph_loop_choice_controls import loop_comparison
+from graph_loop_choice_controls import use_canonical_workspace
 from graph_projected_sampling_bench import Case
 from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 
@@ -246,12 +247,8 @@ def main():
                                   device_feedback=config.writer == "device", metric=a.metric, decision_history=compact)
         case = Case(options, canonical.get(mode, mode), initial, steps)
         if mode in canonical:
-            # Keep the same schedule and recording caches. Disable both
-            # capture and idle borrowing before the first invocation.
             case.label = mode
-            case.g._choice_probes = None
-            case.g._slot_local_probes = False
-            case.g._reuse_idle_probes = False
+            use_canonical_workspace(case.g)
         if config.writer not in ("device", "batch"):
             case.loads = initial.tolist()
         advance(case, 0, 1, steps, config, reference_steps)

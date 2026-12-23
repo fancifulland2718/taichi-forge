@@ -23,6 +23,10 @@ ordinary record kernel instead of a specialized guarded retry write.
 The loop variants keep Graph IF and put unguarded level kernels inside
 Graph WHILE. They never opt in to speculative masked execution.
 
+Canonical keeps the direct graph and caches but disables scratch borrowing.
+With --ordered-cursor only the cursor needs an ordered stream guarantee
+in direct and canonical. The reached count remains exclusive.
+
 With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
 uses a second counter. Pair shares the state across two graph entries.
@@ -38,7 +42,7 @@ import numpy as np
 import taichi_forge as ti
 from graph_frontier_bench import S, V, build, check_entry, is_seed, kernels, publish_level, reference, visit_neighbors
 from taichi_forge.graph import _graph
-from graph_loop_choice_controls import LOOP_MODES, loop_comparison, loop_recording
+from graph_loop_choice_controls import LOOP_MODES, loop_comparison, loop_recording, scratch_stats, use_canonical_workspace
 
 
 @ti.kernel
@@ -140,7 +144,10 @@ def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
     def start(b, port, *inputs):
         nonlocal log
         # A manual pair must share its cursor across both entry points.
-        cursor = port("cursor") if public else b.private_ndarray("cursor", ti.i32, (), exclusive_submission=not ordered)
+        ordered_cursor = ordered or a.ordered_cursor
+        cursor = port("cursor") if public else b.private_ndarray(
+            "cursor", ti.i32, (), exclusive_submission=not ordered_cursor
+        )
         if a.carry:
             log = port("total") if public else b.private_ndarray("total", ti.i32, (), exclusive_submission=not ordered)
         else:
@@ -199,6 +206,8 @@ class Case:
         segmented = mode.startswith("segmented")
         if segmented:
             mode = "direct" if mode == "segmented" else mode[len("segmented_"):]
+        if mode == "canonical":
+            mode = "direct"
         self.mode = mode
         self.idle = None
         self.costs = []
@@ -219,6 +228,8 @@ class Case:
                 self.g, self.bound, self.data = make_case(*params)
         else:
             self.g, self.bound, self.data = make_case(*params)
+        if self.label == "canonical":
+            use_canonical_workspace(self.g)
         if self.label.startswith("looponly_") and self.g._control_policy is not None:
             self.g._instance._executable._trial_decision = None
         if mode in ("pair", "guarded_pair", "unrolled"):
@@ -259,6 +270,7 @@ class Case:
     def verify(self, a, timed, refs, bands):
         graphs = (self.g, self.idle) if self.idle else (self.g,)
         memory = [g.execution_stats().memory for g in graphs]
+        scratch = scratch_stats(graphs, memory)
         stats = self.g.latest_observation_stats()
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         host = sum(m.observation_host_readback_bytes for m in memory)
@@ -320,7 +332,7 @@ class Case:
                               storage_waits=sum(m.internal_storage_waits for m in memory),
                               acquisitions=sum(m.workspace_lane_acquisitions for m in memory),
                               known=sum(m.persistent_bytes for m in memory), app_bytes=app_bytes, omitted=skips,
-                              retry=retry[:len(refs)], terminal=history[:len(refs)], bands=bands)))
+                              retry=retry[:len(refs)], terminal=history[:len(refs)], bands=bands, **scratch)))
         for g in graphs:
             g.close()
 
@@ -345,7 +357,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--modes", nargs="+", default=["direct"],
-                   choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
+                   choices=("direct", "canonical", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "unrolled_single", "unrolled_ordered", "unrolled_public",
                             "loop_single", "loop_ordered", "loop_public",
                             "block", "segmented", "segmented_ordered", "branch_single", "branch_ordered", "branch_public",
@@ -369,6 +381,8 @@ def main():
     cadence.add_argument("--off", action="store_true")
     cadence.add_argument("--fixed", action="store_true", help="Request on the first step of each batch")
     p.add_argument("--resume", action="store_true", help="Continue eligible queues before advancing the seed")
+    p.add_argument("--ordered-cursor", action="store_true",
+                   help="Allow the private resume cursor to stay on the ordered queue")
     p.add_argument("--carry", action="store_true", help="Resume from one count instead of a per-step retry log")
     p.add_argument("--stream", action="store_true", help="Omit the per-step terminal log with --carry")
     p.add_argument("--history", action="store_true", help="Also consume the near count on every step")
@@ -383,7 +397,7 @@ def main():
         p.error("guarded log writes are inapplicable with --carry")
     if "block" in a.modes and not (a.carry and a.arch == "cuda" and 256 < a.side**2 <= 16384):
         p.error("block requires --carry, CUDA and 257 to 16384 cells")
-    a.resume = a.resume or a.carry
+    a.resume = a.resume or a.carry or a.ordered_cursor
     if a.side < 4 or min(a.budget, a.rounds, a.samples) < 1:
         p.error("expected side >= 4 and positive counts")
     ti.init(arch=getattr(ti, a.arch), offline_cache=False, enable_fallback=False)
