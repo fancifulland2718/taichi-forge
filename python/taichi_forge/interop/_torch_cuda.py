@@ -1547,6 +1547,16 @@ class _BorrowedResult:
         return self.tails.values()
 
 
+class _PreparedCommand:
+    """Private state has a shorter lifetime than a shared input publication."""
+
+    def __init__(self, invoke, stream):
+        self.invoke = invoke
+        # If recording preparation fails, no token will be issued. Keep
+        # the whole stream as the conservative last-use marker in that case.
+        self.tail = stream
+
+
 class _BorrowedReaders:
     """Independent reads of one batch, discovered during dispatch."""
 
@@ -1597,18 +1607,20 @@ class _BorrowedReaders:
         """
         if not callable(operation):
             raise TypeError("Expected a callable reader preparation")
+        import torch
+
         queue = self._queue
         with self._on(stream, publish=True) as (results, ready):
-            command = operation(*results)
-            if not callable(command):
+            invoke = operation(*results)
+            if not callable(invoke):
                 raise TypeError("Reader preparation must return a callable")
-            # This publication waits for the same preparation and execution
-            # as the rest of the batch. Pin the callable before even trying
-            # to record the preparation event, including on marker failure.
-            owner = next(iter(self._groups))
-            queue._commands.setdefault(owner, []).append(command)
+            # The first publication shares both fences with every input
+            # in this batch. It provides a safe upper bound on ownership.
+            command = _PreparedCommand(invoke, torch.cuda.current_stream())
+            queue._commands.setdefault(next(iter(self._groups)), set()).add(command)
         token = object()
         queue._prepared[token] = self._groups, ready, command
+        command.tail = None  # outstanding, even if preparation is complete
         for key, group in self._groups.items():
             group.remaining += 1
             queue._borrowed[key] = group
@@ -1718,10 +1730,21 @@ class _CudaRetirements:
         before = self.pending
         for key in tuple(self._pending):
             self._release(key)
+        # A sibling can keep a publication alive indefinitely. Its reads
+        # do not use another command's private state. Query only surviving
+        # owners, and never count scratch release as a freed queue slot.
+        for commands in self._commands.values():
+            for command in tuple(commands):
+                if command.tail is not None and command.tail.query():
+                    commands.remove(command)
         return before - self.pending
 
     def collect(self):
-        """Run ready cleanups out of order without waiting on CUDA events."""
+        """Release completed commands and return the number of owners retired.
+
+        This never waits. A command may release private buffers even if a
+        sibling still holds the input and the return value is zero.
+        """
         with self._operation():
             return self._collect()
 
@@ -1869,10 +1892,12 @@ class _CudaRetirements:
                 self._tickets[copy] = key
             return copies
 
-    def _spend(self, tickets):
+    def _spend(self, tickets, *, submitting=False):
         for ticket in tickets:
             if ticket in self._prepared:
-                groups, _, _ = self._prepared.pop(ticket)
+                groups, ready, command = self._prepared.pop(ticket)
+                if not submitting:
+                    command.tail = ready._event
                 keys = groups.keys()
             else:
                 keys = (self._tickets.pop(ticket),)
@@ -1913,9 +1938,9 @@ class _CudaRetirements:
                 for group in groups.values():
                     group.prepare(stream, ordered=True)
                 ticket = _FinalResult(stream, self._thread, self._generation)
-                with self._reader_scope(groups, stream, ticket):
-                    self._spend((token,))
-                    result = command()
+                with self._reader_scope(groups, stream, ticket, command):
+                    self._spend((token,), submitting=True)
+                    result = command.invoke()
                     sources = tuple(loan._resolve() for group in groups.values() for loan in group.loans)
                     ticket._set_result(result, sources, self._device, torch)
                 return ticket
@@ -1945,8 +1970,10 @@ class _CudaRetirements:
                     yield results
 
     @contextmanager
-    def _reader_scope(self, groups, current, ticket=None):
+    def _reader_scope(self, groups, current, ticket=None, command=None):
         def fence(marker):
+            if command is not None:
+                command.tail = marker
             for key, group in groups.items():
                 self._pending[key] = group.fence(current, marker), self._pending[key][1]
 
