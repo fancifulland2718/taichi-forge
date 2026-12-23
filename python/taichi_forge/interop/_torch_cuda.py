@@ -1497,7 +1497,13 @@ def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=Fa
     elif saved_inputs is None:
         guard = _torch_saved.external_access(sources, targets)
     else:
-        guard = _disjoint_access(sources, targets, "Backward", saved_inputs)
+        # Forward packs already guard the saved prefix. Include it
+        # when checking for an active writer or overlapping output.
+        if not targets and not _torch_saved._external_writes:
+            sources = sources[saved_inputs:]
+        guard = _stage_guard(
+            tuple(map(_torch_saved.span, sources)), tuple(map(_torch_saved.span, targets)), targets, "Backward"
+        )
     with guard as spans:
         for tensor in resolved:
             tensor.record_stream(current)
@@ -1514,25 +1520,18 @@ def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=Fa
                 yield resolved if converted else None
 
 
-def _disjoint_access(reads, writes, scope, saved_inputs=0):
-    # Check before registering or activating any queued input. A late
-    # cotangent can alias an existing gradient even without a live save.
-    if not writes:
-        # Forward packs already own these guards. Still reject an
-        # active external writer even when the pack itself is live.
-        if saved_inputs and _torch_saved._external_writes:
-            for tensor in reads[:saved_inputs]:
-                _torch_saved.check(_torch_saved.span(tensor), reader=True)
-        return _torch_saved.external_access(reads[saved_inputs:], ())
-    occupied = [_torch_saved.span(tensor) for tensor in reads]
-    for tensor in writes:
-        if not tensor.is_contiguous() and tensor.numel():
-            _check_strided_write(tensor)
-        bounds = _torch_saved.span(tensor)
-        if _torch_saved._overlaps(bounds, occupied):
-            raise BufferError(f"{scope} writes must be disjoint from reads and each other")
-        occupied.append(bounds)
-    return _torch_saved.external_access(reads, writes)
+def _stage_guard(sources, targets, writes, disjoint):
+    if disjoint and targets:
+        # A late cotangent can alias an existing gradient even without
+        # a live save. Validate before activating any queued input.
+        occupied = list(sources)
+        for tensor, bounds in zip(writes, targets):
+            if not tensor.is_contiguous() and tensor.numel():
+                _check_strided_write(tensor)
+            if _torch_saved._overlaps(bounds, occupied):
+                raise BufferError(f"{disjoint} writes must be disjoint from reads and each other")
+            occupied.append(bounds)
+    return _torch_saved.reserve_ranges(sources, targets)
 
 
 @contextmanager
@@ -3388,8 +3387,10 @@ class _TorchCudaPipeline:
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
-        """Declare in-place uses as writes. With a Forge ndarray, Torch import
-        or deferred read, yield resolved tensors in reads-then-writes order.
+        """Declare in-place uses as writes. Checked reentrant operations
+        must respect these ranges from registration through the stage event.
+        With a Forge ndarray, Torch import or deferred read, yield
+        resolved tensors in reads-then-writes order.
         """
         with self._access(reads, writes) as (_, _, resolved):
             yield resolved
@@ -3449,7 +3450,8 @@ class _TorchCudaPipeline:
     def _track_fresh(self, result, device, sources, produced, torch, *, allow_saved):
         # Track whole allocations in a temporary list. A rejected alias
         # must not turn a read into a writer in the shared history.
-        bounds = self._track(result, device, self._owner, True, produced, torch, fresh=True)
+        bounds = self._track_range(result, device, True, produced, torch, fresh=True)
+        result.record_stream(self._owner)
         if bounds[0] == bounds[1]:
             # Empty allocations can share the null pointer. Reject an
             # actual input alias without rejecting independent empties.
@@ -3488,9 +3490,8 @@ class _TorchCudaPipeline:
         """
         if type(rebind_aliases) is not bool:
             raise TypeError("rebind_aliases must be a bool")
-        with ExitStack() as guards, self.access(reads=inputs) as resolved:
+        with self.access(reads=inputs) as resolved:
             sources = inputs if resolved is None else resolved
-            guards.enter_context(_torch_saved.external_access(sources, ()))
             if any(t.is_inference() for t in sources):
                 raise ValueError("Read-only inputs need Torch version counters")
             versions = tuple(t._version for t in sources)
@@ -3581,7 +3582,7 @@ class _TorchCudaPipeline:
                     item.close()
             raise
 
-    def _track(self, tensor, device, stream, write, ranges, torch, *, fresh=False):
+    def _track_range(self, tensor, device, write, ranges, torch, *, fresh=False):
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
             raise TypeError(f"Expected Torch tensors on {device}")
         if tensor.layout != torch.strided or tensor.is_nested:
@@ -3591,8 +3592,6 @@ class _TorchCudaPipeline:
                 raise BufferError("Torch CUDA pipeline requires compact tensors")
             if write and tensor.numel():
                 _check_strided_write(tensor)
-        if stream is not None:
-            tensor.record_stream(stream)
         # A fresh producer can initialize the whole allocation and return
         # just a slice. Order future consumers of any sibling view too.
         bounds = _storage_bounds(tensor) if fresh else _torch_saved.span(tensor)
@@ -3633,16 +3632,19 @@ class _TorchCudaPipeline:
             origins = reads
             reads, writes = sources, targets
             ranges = []
-            for tensors, write in ((reads, False), (writes, True)):
-                for tensor in tensors:
-                    bounds = self._track(tensor, device, None if disjoint else stream, write, ranges, torch)
-                    if (write and _torch_saved._live) or _torch_saved._external_writes:
-                        _torch_saved.check(bounds, reader=not write)
-            guard = _disjoint_access(reads, writes, disjoint, saved_inputs) if disjoint else nullcontext()
-            with guard:
-                if disjoint:
-                    for tensor in reads + writes:
-                        tensor.record_stream(stream)
+            # Compute each span once for ordering and reservation. A
+            # deferred result can take over a read during this stage.
+            sources = tuple(self._track_range(t, device, False, ranges, torch) for t in reads)
+            targets = tuple(self._track_range(t, device, True, ranges, torch) for t in writes)
+            if disjoint and targets and _torch_saved._live:
+                # Preserve reservation errors before the alias check.
+                for bounds in targets:
+                    _torch_saved.check(bounds)
+            if saved_inputs and not targets and not _torch_saved._external_writes:
+                sources = sources[saved_inputs:]
+            with _stage_guard(sources, targets, writes, disjoint):
+                for tensor in reads + writes:
+                    tensor.record_stream(stream)
                 order = self._stage(stream, ranges)
                 with _consume_deferred(order, deferred) if deferred else order:
                     self._pin_foreign(stream, reads, writes)

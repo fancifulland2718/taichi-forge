@@ -58,11 +58,16 @@ _live = _Intervals()
 _external_writes = _Intervals()
 
 
-@contextmanager
 def external_access(reads, writes):
     """Reserve declared ranges through the return edge, including on error."""
     sources = tuple(span(value) for value in reads)
     targets = tuple(span(value) for value in writes)
+    return reserve_ranges(sources, targets)
+
+
+@contextmanager
+def reserve_ranges(sources, targets):
+    """Hold resolved byte ranges for one stage, including its return edge."""
     if _live:
         for bounds in sources:
             check(bounds, reader=True)

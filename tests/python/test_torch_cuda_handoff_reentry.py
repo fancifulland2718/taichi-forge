@@ -154,3 +154,41 @@ def test_late_native_input_guard_spans_both_stream_edges(monkeypatch):
     assert edges == [worker.cuda_stream, torch.cuda.default_stream().cuda_stream]
     late.fill(0)
     assert grad.eq(15).all()
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_guards_borrowed_result_until_next_reader(monkeypatch, defer):
+    torch = _torch()
+    x = torch.full((32,), 4.0, device="cuda")
+    y = torch.full_like(x, 9)
+    result = torch.empty_like(x)
+
+    def visit():
+        with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+            ti.interop.torch_cuda_zero(y)
+
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        with monkeypatch.context() as patch:
+            first = _observe_registration(torch, patch, visit)
+            if defer:
+                (pending,) = pipe.defer_call(lambda a, b: b[1:], x, y)
+            else:
+                with pipe.access(reads=(x, y), writes=(result,)):
+                    visit()
+                    with pytest.raises(RuntimeError, match="external write"):
+                        with ti.interop.torch_cuda_access(reads=(result,)):
+                            pytest.fail("exposed an unfinished output")
+                    result.copy_(x + y)
+                    (pending,) = pipe.defer_results(y[1:])
+            assert first == [x.data_ptr()]
+        with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+            ti.interop.torch_cuda_zero(y)
+        with pipe.access(reads=(pending,)) as (view,):
+            observed = view.clone()
+        assert pending.closed
+        with pipe.access(writes=(y,)):
+            y.zero_()
+    assert observed.eq(9).all() and not y.count_nonzero()
+    if not defer:
+        assert result.eq(13).all()

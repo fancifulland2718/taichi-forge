@@ -1268,6 +1268,10 @@ torch.testing.assert_close(dw, torch.full_like(dw, 7))
 
 在流水线中用 `first.consume(also=(second,), reads=(late,), pipeline=pipe)` 登记一个读取阶段。沿用上文的布局和新分配输出要求。晚到的输入仍放在 `reads` 里。漏列一组可能导致后续写入抢在设备读完之前执行。流水线阶段不能嵌套。如果一个作用域已覆盖全部保存值，沿用 `saves.consume()` 即可。
 
+上游梯度在反向入口就绪时，直接列入 `reads` 即可。支持 `guarded_handoff_registration` 时，即使登记前一个参数的分配器使用情况触发回调，受检写入也无法覆盖这个梯度。`torch_cuda_access`、`pipe.access`、`pipe.apply` 和 `pipe.defer_call` 声明的输入同样受到保护。`writes` 或 `out` 指定的已有目标还会拒绝受检读取。保护从登记前持续到提交返回依赖或流水线阶段事件。此时设备可能仍在执行，后续使用仍需通过流水线排序。
+
+若生产更早或需跨越阶段间隙，在生产时用 `defer_torch_cuda_read` 或 `pipe.defer_results` 预约，再把句柄列入 `reads`。登记失败时待用句柄仍可用。阶段开始后发生错误，句柄可能已消费，也可能留下部分写入。参数解析和提交期间保持绑定稳定，独立工作须自行汇合，并排除未声明的写入。
+
 运行 `python benchmarks/torch_cuda_joint_backward.py` 可比较手工排序、嵌套交接、合并交接，以及流水线里手工列出第二组输入和直接传入保存记录的代价。Forge 在流水线退出后消费新梯度，计时包含缓冲区复用。
 
 ### 由调用方收集模块内的保存值

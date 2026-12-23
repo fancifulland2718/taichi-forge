@@ -2766,6 +2766,23 @@ Keep late inputs in `reads`. Omitting a scope can let a subsequent writer
 run before the device finishes reading its values. Stages cannot nest.
 If one scope already covers all the saves, keep using `saves.consume()`.
 
+When a cotangent is ready at backward entry, pass it directly in
+`reads`. With the `guarded_handoff_registration` capability, checked
+writes cannot overwrite it during allocator registration, even during
+registration of an earlier operand. The same protection applies to
+declared inputs of `torch_cuda_access`, `pipe.access`, `pipe.apply`
+and `pipe.defer_call`. Existing destinations declared in `writes` or
+`out` also exclude checked readers. Protection covers registration
+through the return dependency or pipeline stage event. Continue to order
+later users through the pipeline. A stage event can still be pending.
+
+For an earlier producer or a gap between stages, reserve the value at
+production with `defer_torch_cuda_read` or `pipe.defer_results` and pass
+the handle in `reads`. A registration failure leaves pending handles
+available. Once the stage starts, an error can consume the handles and
+leave partial writes. Keep bindings stable during argument resolution
+and submission. Join independent work and exclude undeclared writers.
+
 Run `python benchmarks/torch_cuda_joint_backward.py` to compare manual
 ordering, nested and joint handoffs, and staged reads with a hand-written
 or automatically collected second read set. Forge consumes the fresh
