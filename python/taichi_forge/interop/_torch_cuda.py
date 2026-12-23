@@ -61,6 +61,7 @@ def capabilities():
         "saved_group_snapshot": True,
         "saved_group_workspace": True,
         "saved_workspace": True,
+        "saved_workspace_call": True,
         "retirements": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
@@ -1550,12 +1551,39 @@ class _SavedWorkspace:
             raise RuntimeError("Saved workspace requires the original context and storage-preserving CPU save hooks")
         return anchor.workspace, saved[:-1]
 
+    def call(self, ctx, operation, *gradients, on_error=None):
+        """Submit operation(workspace, saved, *gradients) in a custom backward.
+
+        Use only the supplied saved tuple for values subject to replacement.
+        Never retain a second reference to those inputs in the workspace.
+        Each call unpacks again, reserves the saves and incoming gradients as
+        torch_cuda_call reads, and requires fresh Torch results. None entries
+        are preserved. This does not create snapshots or protect hidden reads.
+
+        After successful unpack, any submission failure invokes on_error
+        with the workspace if supplied. Mark it unfit for reuse, do not
+        release it here: the graph may still retain it for a retry.
+        """
+        if not callable(operation) or (on_error is not None and not callable(on_error)):
+            raise TypeError("Expected a callable workspace operation and optional error handler")
+        workspace, saved = self.unpack(ctx)
+        try:
+            return torch_cuda_call(lambda: operation(workspace, saved, *gradients), reads=saved + gradients)
+        except BaseException as error:
+            if on_error is not None:
+                try:
+                    on_error(workspace)
+                except BaseException as cleanup:
+                    raise error from cleanup
+            raise
+
 
 def torch_cuda_save_workspace(ctx, workspace, *tensors):
     """Save an opaque workspace lease alongside a custom Function's tensors.
 
     In eager forward assign the returned handle to ctx instead of calling
-    save_for_backward separately. In backward use handle.unpack(ctx). The
+    save_for_backward separately. In backward use handle.call(ctx, op,
+    *gradients) for a mixed submission or handle.unpack(ctx) directly. The
     handle is weak: a retained graph keeps the lease, while releasing the
     saves can return it even if the output tensor is still alive.
 
