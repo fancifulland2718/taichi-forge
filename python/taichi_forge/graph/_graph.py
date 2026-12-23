@@ -1048,12 +1048,73 @@ class _GraphObservationArenaLease:
             self._state = None
 
 
+class _GroupedObservationLayout:
+    """Disjoint pack destinations within one private array per scalar type."""
+
+    @classmethod
+    def create(cls, nodes, packet_bytes):
+        sizes = {}
+        ranges = {}
+        for node in nodes:
+            for key, dtype, names in node._groups:
+                start = sizes.get(key, (dtype, 0))[1]
+                stop = start + len(names)
+                ranges[node.name, key] = slice(start, stop)
+                sizes[key] = dtype, stop
+        if len(sizes) == len(ranges):
+            return None
+        return cls(sizes, ranges, packet_bytes)
+
+    def __init__(self, sizes, ranges, packet_bytes):
+        self.sizes = sizes
+        self.ranges = ranges
+        self.spans = []
+        offsets = {}
+        offset = 0
+        for key, (dtype, count) in sizes.items():
+            width = np.dtype(to_numpy_type(dtype)).itemsize
+            offsets[key] = offset, width
+            self.spans.append(slice(offset, offset + count * width))
+            offset += count * width
+        if offset != packet_bytes:
+            raise TaichiRuntimeError("Inconsistent grouped Graph observation size")
+        # The pinned copy follows allocation order. Freeze ticket bytes in
+        # the original node/group order, coalescing adjacent ranges.
+        order = []
+        for (_, key), span in ranges.items():
+            base, width = offsets[key]
+            start, stop = base + span.start * width, base + span.stop * width
+            if order and order[-1].stop == start:
+                start = order.pop().start
+            order.append(slice(start, stop))
+        self.order = tuple(order) if len(order) > 1 else ()
+
+    def allocate(self, nodes):
+        arrays = {key: ScalarNdarray(dtype, (count,)) for key, (dtype, count) in self.sizes.items()}
+        bindings = {}
+        try:
+            for node in nodes:
+                buffers = {}
+                for key, _, names in node._groups:
+                    storage = arrays[key]
+                    if len(names) != self.sizes[key][1]:
+                        storage = ndarray_view(storage, slices=(self.ranges[node.name, key],))
+                    buffers[key] = storage
+                bindings[node.name] = node.snapshot_bindings(buffers)
+        except ValueError:
+            # A view can be declined by the storage or replay consumer.
+            # No bindings have escaped and no work has been submitted.
+            return None
+        return bindings, tuple(storage.arr for storage in arrays.values())
+
+
 class _GraphObservationArena:
     """Bounded device snapshot slots with deferred packed host readback."""
 
     def __init__(self, nodes, capacity=None):
         self.nodes = tuple(nodes)
         self.readback_mode = _observation_readback_mode()
+        self._grouped = None
         self._reader_progress = None
         if not self.nodes:
             self.capacity = 0
@@ -1108,22 +1169,31 @@ class _GraphObservationArena:
         self._lock = threading.Lock()
 
     def _new_slot(self):
-        bindings = {}
-        payload_bytes = 0
-        for node in self.nodes:
-            node_bindings, node_bytes = node.allocate_snapshot_buffers(
-                completion_attached=(
-                    self.readback_mode == "completion_attached_host_visible"
+        layout = self._grouped
+        grouped = layout.allocate(self.nodes) if layout is not None else None
+        if grouped is None:
+            layout = None
+            bindings = {}
+            payload_bytes = 0
+            for node in self.nodes:
+                node_bindings, node_bytes = node.allocate_snapshot_buffers(
+                    completion_attached=(
+                        self.readback_mode == "completion_attached_host_visible"
+                    )
                 )
-            )
-            bindings[node.name] = node_bindings
-            payload_bytes += node_bytes
-        if payload_bytes != self._packet_bytes:
-            raise TaichiRuntimeError("Inconsistent Graph observation packet size")
+                bindings[node.name] = node_bindings
+                payload_bytes += node_bytes
+            if payload_bytes != self._packet_bytes:
+                raise TaichiRuntimeError("Inconsistent Graph observation packet size")
+            sources = tuple(storage.arr for buffers in bindings.values() for storage in buffers.values())
+        else:
+            bindings, sources = grouped
+            payload_bytes = self._packet_bytes
         slot = {
             "index": len(self._slots),
             "bindings": bindings,
-            "sources": tuple(storage.arr for buffers in bindings.values() for storage in buffers.values()),
+            "sources": sources,
+            "layout": layout,
             "payload_bytes": payload_bytes,
             "state": None,
             "cuda_readback": (
@@ -1277,17 +1347,22 @@ class _GraphObservationArena:
         # Spill only completed bytes on saturation. The ticket owns its
         # packet independently of the slot, even after Graph.close().
         packet = bytearray(self._packet_bytes)
+        layout = slot["layout"]
         program = impl.get_runtime().prog
         if self.readback_mode == "completion_attached_pinned_copy" and tail_readback_attached:
             program._copy_cuda_graph_observation_readback_to_host(slot["cuda_readback"], (packet,))
         else:
             view = memoryview(packet)
-            hosts = [view[span] for span in self._spans]
+            hosts = [view[span] for span in (layout.spans if layout is not None else self._spans)]
             if self.readback_mode == "completion_attached_host_visible":
                 program._copy_host_readable_graph_observations_to_host(slot["sources"], hosts)
             else:
                 program.copy_graph_observations_to_host(slot["sources"], hosts)
-        result = bytes(packet)
+        if layout is not None and layout.order:
+            view = memoryview(packet)
+            result = b"".join(view[span] for span in layout.order)
+        else:
+            result = bytes(packet)
         with self._lock:
             self._materializations += 1
             self._host_readback_bytes += len(result)
@@ -7438,6 +7513,9 @@ class _CompiledObservationGraphNode:
             else:
                 buffers[key] = ScalarNdarray(dtype, (len(names),))
             byte_count += np.dtype(to_numpy_type(dtype)).itemsize * len(names)
+        return self.snapshot_bindings(buffers), byte_count
+
+    def snapshot_bindings(self, buffers):
         private_args = dict(self._pack_indices)
         private_args.update(
             (self._pack_destinations[key], storage) for key, storage in buffers.items()
@@ -7448,7 +7526,7 @@ class _CompiledObservationGraphNode:
             flattened = dict(context.flattened_args())
         finally:
             context.end()
-        return _GraphObservationBuffers(buffers, flattened), byte_count
+        return _GraphObservationBuffers(buffers, flattened)
 
     def bind_snapshot_buffers(self, buffers):
         self._active_buffers = buffers
@@ -22292,6 +22370,13 @@ class Graph:
             and not self._spec.lifetime_leases
         )
         executable = self._instance._executable
+        arena = self._instance._observation_arena
+        if (automatic_snapshots and isinstance(executable, _GraphExecutable)
+                and executable._sampled_choice_region is not None
+                and arena.readback_mode == "completion_attached_pinned_copy"):
+            # Only the admitted joined CUDA choice changes its private slot
+            # layout. All routes keep their original pack dispatches.
+            arena._grouped = _GroupedObservationLayout.create(arena.nodes, arena._packet_bytes)
         # None means no proven payload. An empty set also qualifies for
         # the existing capture rotation policy. A nonempty set can waive
         # the exclusive lease only for explicitly nonexclusive storage.

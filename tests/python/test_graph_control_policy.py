@@ -134,7 +134,7 @@ def display_total(total: S, score: S):
     score[None] = 2 * total[None]
 
 
-def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None, **options):
+def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None, markers=False, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -143,6 +143,12 @@ def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None,
     count, starts, limit, predicate, checks, total = (
         ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0) for name in names
     )
+    if markers:
+        args["scale"] = ti.ndarray(ti.f32, shape=())
+        args["stamp"] = ti.ndarray(ti.i64, shape=())
+        scale = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "scale", ti.f32, ndim=0)
+        stamp = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "stamp", ti.i64, ndim=0)
+        builder.observe(scale, total, stamp, starts, checks, name="entry")
     builder.dispatch(start, count, starts)
     condition = builder.create_sequential()
     condition.dispatch(check, count, limit, predicate, checks)
@@ -182,6 +188,8 @@ def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None,
         score = builder.private_ndarray("score", ti.i32, ())
         builder.dispatch(display_total, total, score)
         builder.observe(score, seen, name="display")
+    if markers:
+        builder.observe(starts, stamp, scale, name="exit")
     builder.observe(count, total)
     return builder.compile(), args
 
@@ -573,6 +581,73 @@ class BusyWorkspace:
 
     def wait(self):
         self.waits += 1
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_joined_capture_groups_types_without_moving_reads(monkeypatch, choice):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice, markers=True)
+    arena = graph._instance._observation_arena
+    assert arena._grouped is not None
+    args["scale"][None] = -2.5
+    args["stamp"][None] = 2**45 + 13
+    bound = graph.bind(args)
+    calls = []
+    copy = arena._enqueue_slot
+
+    def enqueue(slot):
+        calls.append(len(slot["sources"]))
+        copy(slot)
+
+    def decline(*args, **kwargs):
+        raise ValueError("unsupported view")
+
+    monkeypatch.setattr(arena, "_enqueue_slot", enqueue)
+    original = sum(len(n._groups) for n in arena.nodes)
+    held = []
+    total = checks = 0
+    for i in range(12):
+        if i == 6:
+            scale = ti.ndarray(ti.f32, shape=())
+            scale[None] = 1.25
+            bound.update(scale=scale)
+        if i == 11:
+            graph.request_observation()
+        with monkeypatch.context() as patch:
+            if i == 1:
+                patch.setattr(_graph, "ndarray_view", decline)
+            ticket = graph.submit(bound, observations="exact_and_requested" if i == 11 else True)
+        value = -2.5 if i < 6 else 1.25
+        marker = dict(scale=value, stamp=2**45 + 13)
+        expected = {"entry": dict(marker, starts=i, total=total, checks=checks)}
+        checks += 3
+        total += 10
+        if choice == "if":
+            expected["before"] = dict(counter=0, checks=checks - 2)
+        expected["exit"] = dict(marker, starts=i + 1)
+        expected["observation"] = dict(counter=-1, total=total)
+        held.append((ticket, expected))
+    ticket.wait()
+    assert calls == [3, original, 3] * 4
+    assert arena.stats["slots"] == 3
+    assert graph.poll_observations().values == expected
+    for ticket, expected in reversed(held):
+        packet = ticket.observations()
+        assert packet == expected
+        assert list(packet) == list(expected)
+        assert list(packet["entry"]) == ["scale", "total", "starts", "checks", "stamp"]
+        packet["entry"].clear()
+        assert ticket.observations() == expected
+    assert arena.stats["host_readback_bytes"] == 12 * (56 if choice == "if" else 48)
+    # The synchronous path uses the same slot but no attached tail copy.
+    graph.run(bound)
+    assert graph.latest_observations()["entry"] == dict(marker, starts=12, total=120, checks=36)
+    graph.close()
+    assert held[0][0].observations() == held[0][1]
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
