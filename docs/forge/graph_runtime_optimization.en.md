@@ -843,8 +843,10 @@ with a budget of 1 to 16 and at most 64 condition and body dispatches
 across that budget. Explicit recipes, dictionaries, telemetry, blocking
 wait mode, pinned lanes, paced submissions and other backends retain
 their normal routes. A new binding version resets the comparison.
-Eligible batches have 4 to 128 consecutive submissions with matching
-capture positions and prompt waits. Dropped tickets require no extra polls.
+Most comparisons require 4 to 128 consecutive submissions with matching
+capture positions and prompt waits. Joined loops with a terminal choice
+can also compare shorter batches as described below. Dropped tickets
+require no extra polls.
 
 An observed JIT graph may also have one automatic IF or SWITCH after
 the loop. Every submission route, including skipped and active snapshots,
@@ -903,8 +905,8 @@ use a permanently open arm gate. Each recording still costs a separate
 capture and device storage. The ordinary, conditional trial and masked
 trial caches are independent. Dictionary calls use the ordinary cache.
 
-For observed JIT graphs, a comparison unit is one repeated batch or a
-cycle of 2 to 8 batches. Forge checks lengths, consumer modes and actual
+For observed JIT graphs, the recurring pattern is one repeated batch
+or a cycle of 2 to 8 batches. Forge checks lengths, consumer modes and actual
 capture positions. It keeps eight recent descriptions and counts exact
 matches at each distance. A varying pattern must repeat twice before
 measurement starts. Each cycle sums submission through completion time
@@ -912,13 +914,21 @@ and divides by the total step count, excluding gaps between batches.
 A missed capture invalidates a mismatched sample. A gap over 1 ms within
 a batch or before entering the wait interrupts the comparison.
 
-For a joined CUDA loop and terminal choice with **rotating** observations,
-a unit is one complete cycle. After one warmup cycle per route, compare
-masked, conditional, conditional, masked. Both routes see early and late
-cycles and odd and even cycles. Choose early only if the slower cycle on one
-route beats the faster one on the other by more than 20%. A warm review
-uses the reverse assignment and can only renew the same clear winner.
-A reversal at review or an inconclusive comparison needs all 12 cycles.
+For a joined CUDA loop and terminal choice, a pattern containing a batch
+of **one to three steps** is repeated in full until a measurement covers
+at least four waits. A one-batch pattern takes four repeats. Rotations of
+two and three batches take two repeats each. Other patterns take one.
+Each ticket still completes at the application's own wait. Forge stores
+only the descriptions and times, and divides total elapsed time across
+the waits by total steps. The same route runs for the whole measurement.
+A different binding or incomplete match discards partial evidence.
+
+For measurements spanning several waits, warm up each route for one unit,
+then compare masked, conditional, conditional, masked. Both routes see
+early and late units and both parities. Choose early only if the slower
+unit on one route beats the faster one on the other by more than 20%.
+A warm review uses the reverse assignment and can only renew the same
+clear winner. A reversal or unclear comparison needs all 12 units.
 
 Other trials start with four conditional units. A full comparison drops
 the first unit on each route. Normally at least four of five masked timings
@@ -941,7 +951,8 @@ Use `splitchoice_*` to join only the masked loop and keep the conditional
 choice separate. `fullcycle_*` uses that recording with the original
 12-cycle comparison. Use `idleonly_*` for both joined idle schedules with
 per-call conversion, and `boundidle_*` to add prepared idle arguments.
-Both keep sampled steps segmented. `adaptive_*` enables both improvements.
+Both keep sampled steps segmented. `batchonly_*` adds sampled recording
+but ignores short waits. `adaptive_*` also compares short waits.
 The projection modes use the same counted sweep.
 Use `--load-profile short` or `--load-profile long` to change early exits
 with a fixed budget. `reference_sweeps` reports useful iterations for each
@@ -956,6 +967,8 @@ caches also count toward `comparison.arm_trial`. The
 `prepared_arguments` flag records successful binding preparation.
 `sampled_conditional_slots` and `sampled_masked_slots` count successful
 slot recordings for each route. These fields do not identify the winner.
+`period` counts batches in the matched pattern and `measurement_batches`
+counts batches in a complete timing unit.
 The guarded, unrolled and fused controls change the implementation.
 The default request rotates across eight positions in a batch. This
 takes 16 batches to recognize, then 48 to choose a clear winner or 96
@@ -1078,8 +1091,9 @@ Including setup over 1,537 steps, the means changed from 379 to 376 µs
 and from 378 to 346 µs. Faster submission can leave more of the batch
 for the final wait.
 
-With `--rounds 1` every step samples and waits. Neither route learned a
-preference. Means fell from 311 to 231 µs and from 242 to 206 µs, but
+With `--rounds 1` and short-wait comparisons disabled (use `batchonly_*`
+in place of `adaptive_*`), every step samples and waits.
+Means fell from 311 to 231 µs and from 242 to 206 µs, but
 the worst projection step rose from 369 to 1,874 µs. With eight steps
 and `--size 1048576 --load-profile reversed --samples 144`, the projection
 mean rose from 177 to 180 µs. Recording sampled steps adds overhead,
@@ -1094,6 +1108,50 @@ useful sweeps across seven inputs, projection averaged 691 / 582 / 620 /
 622 µs over 112 batches. The slowest automatic batch averaged 1,113 µs
 per step. These measurements isolate the cost of switching routes on this
 machine. They do not establish a universal cutoff for early exit.
+
+**Short waits with a real reader.** On the same RTX 5090, interleave
+240 batches after the first step. Compare the same joined recordings
+with short waits excluded (`batchonly_*`) and included (`adaptive_*`).
+The table reports mean / P95 µs per step through the last wait and poll.
+The hand-written column gives the mean with explicit unrolling or guards.
+
+| Work | Steps per wait | Excluded | Included | Hand-written |
+| --- | --- | --- | --- | --- |
+| Retry | 1 | 232 / 277 | 204 / 261 | 167 |
+| Retry | 2 | 186 / 223 | 147 / 217 | 125 |
+| Retry | 3 | 179 / 214 | 133 / 203 | 106 |
+| Projection | 1 | 200 / 248 | 200 / 241 | 171 |
+| Projection | 2 | 148 / 173 | 148 / 172 | 118 |
+| Projection | 3 | 133 / 151 | 120 / 142 | 97 |
+
+Both routes submitted once per step with two steps per wait. The first
+masked recordings added waits. In fresh processes, known persistent
+storage grew from 2,352 to 4,584 bytes for retry and from 3,036 to
+5,932 bytes for projection, excluding driver and host argument storage.
+With one step per wait, the worst retry step rose from 330 to 1,163 µs.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --side 65 --budget 7 --rounds 2 --samples 240 --modes conditional_reuse_ordered batchonly_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --size 256 --load-profile short --rounds 2 --samples 240 --modes conditional_ordered batchonly_ordered adaptive_ordered guarded_ordered
+python benchmarks/graph_projected_feedback_bench.py --samples 240
+python benchmarks/graph_projected_feedback_bench.py --samples 240 --writer index
+```
+
+The feedback benchmark waits for the **current exact ticket** before
+doubling the next load up to 4,096 on acceptance or quartering it on
+rejection. Display polling shares that packet. The host writes a single
+f32 element, so `fill` updates the whole input. Never use it for a
+partial update. The indexed writer also allocates staging storage and
+synchronizes.
+
+On 4,096 items, all three modes delivered the same 163 acceptances
+and 78 rejections, reading 48 bytes per step. With `fill`, excluding the
+first step, mean times were 296 / 262 / 207 µs for the previous policy,
+short-wait comparison and guarded graph. Exact readback medians were
+143 / 97 / 81 µs. P95 changed little between the policies (305 µs each).
+Using indexed assignment in a separate process took 13.2 ms at the
+median for the update alone with short-wait comparison. This overhead
+can dominate the entire graph. It depends on the device and runtime.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
