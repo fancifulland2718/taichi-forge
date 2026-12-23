@@ -647,6 +647,48 @@ Run `python benchmarks/torch_cuda_retirements.py` with `--limit 1` or
 `--limit 4`, with and without `--cycles 0`. The comparison includes the
 final drain and checks the readers' sums after the old buffers are cleared.
 
+#### Using a fresh result before cleanup
+
+With `retirement_final_call`, use `final_call` under the same last-reader
+and admission rules. The queue and the result share one worker event.
+
+```python
+reader, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+with ti.interop.torch_cuda_retirements(limit=4) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    ticket = queue.final_call(reader, lambda x: (x.sum(), None, x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    with torch.cuda.stream(consumer):
+        total, _, peak = ticket.join()
+        score = total + peak
+    assert queue.pending == 1
+    torch.cuda.current_stream().wait_stream(consumer)
+assert score.item() == 7175
+```
+
+- Submit all reads on the selected worker. Return a detached, dense Torch
+  CUDA tensor allocated there, or a flat tuple with at least one such
+  tensor and optional `None` entries. Do not retain inputs or results.
+  Input aliases, external allocations and gradients are rejected. The
+  checks cannot prove where an unrelated tensor was allocated. Use
+  `final_read` for a side effect without a fresh result.
+- Call `join()` once on the consuming stream, on the submitting thread
+  and runtime. It orders that stream after the worker prefix and registers
+  the results with the Torch allocator. A failed wait or registration
+  can be retried without rerunning the operation. The example explicitly
+  orders a second consumer before reading the score.
+- Joining does not wait on the host or release the input. Only collection
+  or drain (including capacity handling) can run cleanup. The ticket
+  remains usable after cleanup. Bound the number of outstanding results
+  separately. Dropping a ticket discards its result and leaves cleanup
+  with the queue.
+
+Run `python benchmarks/torch_cuda_final_call.py` to compare with an extra
+manual event and allocator registration under the same input protection.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom

@@ -397,6 +397,33 @@ assert total.item() == 7168
 
 运行 `python benchmarks/torch_cuda_retirements.py`，分别用 `--limit 1` 和 `--limit 4`，对照默认延迟与 `--cycles 0`。计时包含最后排空，清零旧缓冲区后核对读者算出的和。
 
+#### 在清理前使用新结果
+
+有 `retirement_final_call` 能力时，可用 `final_call` 让结果和退役队列共用一个工作流事件。最后读取、容量准入和异常排空的条件与 `final_read` 相同。
+
+```python
+reader, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+with ti.interop.torch_cuda_retirements(limit=4) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    ticket = queue.final_call(reader, lambda x: (x.sum(), None, x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    with torch.cuda.stream(consumer):
+        total, _, peak = ticket.join()
+        score = total + peak
+    assert queue.pending == 1
+    torch.cuda.current_stream().wait_stream(consumer)
+assert score.item() == 7175
+```
+
+- 在指定工作流上提交全部读取。返回在该流新分配、已脱离梯度图的稠密 Torch CUDA 张量，或含至少一个此类张量、允许有 `None` 的扁平元组。不要在算子中保留输入或结果。输入别名、外部分配和需要梯度的结果会被拒绝。检查无法证明无关张量的实际分配来源。只做副作用时仍用 `final_read`。
+- 在原提交线程和同一运行时代次中，切到消费流调用一次 `join()`。它让该流等待工作流已记录的那段操作，并向 Torch 分配器登记结果的消费流。等待或登记失败可重试，无需重算。示例中还有第二个消费者，所以读取分数之前显式等待消费流。
+- `join()` 不阻塞主机，也不解除输入保护。只有收集或排空（含容量处理）才能运行清理。清理后仍可领取结果。队列容量不限制未领取结果的数量，调用者需另行控制。丢弃票据只丢弃结果，队列仍负责清理。
+
+运行 `python benchmarks/torch_cuda_final_call.py`，可在同等输入保护下对照手工补事件并登记消费流的做法。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。
