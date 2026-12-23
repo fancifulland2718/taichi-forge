@@ -635,8 +635,30 @@ assert src.count_nonzero().item() == 0
 - `readers.prepare(stream, build)` 和 `readers.call` 传入相同的参数。构造函数返回无参可调用对象，由它独占命令与临时缓冲。借用视图只读，只能在该对象和读者作用域内使用。若构造过程在返回前失败，构造方负责其私有状态的清理。
 - 离开 `readers` 后，在原线程、原队列上提交一次。两个阶段各自默认使用进入时的当前流。换流提交时，执行流等待准备完成。其他读者和记录结束后准备流上的后续工作不会自动成为依赖。可调用对象须在选定流上提交**全部**访问，返回独立、脱离梯度图的 Torch 结果。在实际消费流上调用一次 `join()`。
 - 保持私有命令参数不变。若下一批改写了共享命令的参数，即使两批输入都还活着，旧命令也可能访问新地址。使用可变缓存时，将绑定参数和启动一起放进返回的可调用对象。遵守计划原有的流限制，保活外部流的所有者。不支持图捕获、隐藏的后续重放或跨设备调用。
-- 进入可调用对象前失败可重试或用 `queue.discard(token)` 取消。一旦进入，即使出错也不能再次使用令牌。队列退出时自动取消未提交的命令。取消无法撤销已提交的工作，清理仍会等待准备阶段等已记录的访问。排空前必须先提交或取消。令牌沿用原输入的队列名额，可能让后续申请因容量不足而失败。命令可保留到相关输入退役，需另行限制私有缓冲总量。
-- 可立即执行时优先用 `readers.call`。若构造也能推迟，在开始读取前用 `fork` 分出第二张票。若要提前释放原输入，可在读者流上显式克隆并交接副本。运行 `python benchmarks/torch_cuda_prepared_call.py` 对照分票、复制和提前记录。用 `--native` 选择 Forge 输入，`--reverse` 反转初始顺序。
+- 进入可调用对象前失败可重试或用 `queue.discard(token)` 取消。一旦进入，即使出错也不能再次使用令牌。队列退出时自动取消未提交的命令。取消无法撤销已提交的工作，清理仍会等待准备阶段等已记录的访问。排空前必须先提交或取消。令牌沿用原输入的队列名额，可能让后续申请因容量不足而失败。
+- 用 `queue.collect()` 回收已经完成最后一次访问的命令私有状态，即使还有其他读者持有同一输入也可回收。返回值只统计退役的输入所有者。返回零时也可能已经释放了临时缓冲。收集只查询完成状态，不等待。仍需另行限制在途工作量，一个队列名额无法限制命令数量或显存总量。
+
+### 查看布局后再决定未来的读取
+
+若调用在提交前无需准备 GPU 数据，可使用 `readers.defer_call(operation)`。能力位为 `retirement_deferred_call`。当前读者可查看布局后再决定，无需事先分票。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, primary, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, dtype=torch.float32, device=device)
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers, readers.on(primary) as (view,):
+        reduce = torch.amax if view.stride(0) > 1 else torch.sum
+        token = readers.defer_call(reduce)
+    result = queue.submit(token, stream=late)
+assert result.join().item() == 15
+assert src.count_nonzero().item() == 0
+```
+
+提交时，操作按票序接收原发布结果。将可变命令的参数绑定和启动放在这次调用内。登记操作不记录事件，执行流按需等待各原始生产者。它不会继承首个读者的工作。不要让闭包捕获借用视图或依赖首个读者的中间结果。需要流上准备时使用 `prepare`。两种方式遵循相同的提交、取消、失败处理和结果交接规则。
+
+立即执行可用 `readers.call`，读取前需要独立票时用 `fork`。若要尽早释放原输入，在作用域内显式克隆并交接副本。运行 `python benchmarks/torch_cuda_prepared_call.py` 对照分票、复制和提前记录。加 `--shared` 对照长寿命输入下保留命令、轮询回收和延迟构造。用 `--native` 选择 Forge 输入，`--reverse` 反转初始顺序。
 
 ### 让自定义算子的工作区随反向保存值释放
 

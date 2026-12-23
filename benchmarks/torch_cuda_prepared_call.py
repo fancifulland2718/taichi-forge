@@ -34,8 +34,66 @@ def record(x):
     return execute
 
 
+def run_shared(owner, source, streams, n, reverse):
+    """Keep one reader pending while other readers finish in groups of four."""
+    worker, prep, late = streams
+    caller = torch.cuda.current_stream(source.device)
+
+    def plan(x):
+        execute = record(x)
+        return lambda: execute().sum()
+
+    def measure(mode):
+        source.fill_(2)
+        caller.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        outputs = []
+        start = perf_counter_ns()
+        with ti.interop.torch_cuda_retirements(limit=1) as queue:
+            last = queue.final_borrow(worker, lambda x: x[1::2], owner, cleanup=source.zero_)
+            for _ in range(16):
+                tokens = []
+                for _ in range(4):
+                    (t,) = queue.fork(last)
+                    with queue.readers(t) as readers:
+                        if mode == "deferred":
+                            tokens.append(readers.defer_call(lambda x: plan(x)()))
+                        else:
+                            tokens.append(readers.prepare(prep, plan))
+                for token in reversed(tokens):
+                    outputs.append(queue.submit(token, stream=late).join())
+                if mode != "retain":
+                    retired = queue.collect()
+                    assert retired == 0 and queue.pending == 1
+            peak = torch.cuda.max_memory_allocated() - base
+            with queue.readers(last) as readers:
+                tail = readers.call(late, torch.sum)
+        caller.synchronize()
+        elapsed = (perf_counter_ns() - start) / 1e6
+        assert tail.join().item() == 2 * n
+        assert torch.stack(outputs).eq(4 * n).all()
+        assert source.count_nonzero().item() == 0
+        return elapsed, peak
+
+    modes = ["retain", "collect", "deferred"]
+    if reverse:
+        modes.reverse()
+    samples = {mode: [] for mode in modes}
+    for mode in modes:
+        measure(mode)
+    for i in range(9):
+        offset = i % len(modes)
+        for mode in modes[offset:] + modes[:offset]:
+            samples[mode].append(measure(mode))
+    for mode, rows in samples.items():
+        elapsed, peak = map(median, zip(*rows))
+        print(mode, f"{elapsed:.4f} ms/64 reads and tail, {peak} peak extra Torch bytes before tail")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shared", action="store_true", help="measure 64 reads sharing a long-lived input")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--native", action="store_true", help="borrow Forge storage")
     parser.add_argument("--size", type=int, default=65536, help="number of elements per read")
@@ -49,12 +107,16 @@ def main():
         raise RuntimeError(f"Run on the Forge CUDA device {device}")
     worker, prep, late = [torch.cuda.Stream(device=device) for _ in range(3)]
     caller = torch.cuda.current_stream(device)
-    n, batch = args.size, 8
+    n, batch = args.size, 1 if args.shared else 8
     if args.native:
         owners = [ti.ndarray(ti.f32, 2 * n) for _ in range(batch)]
         sources = [ti.interop.torch_cuda_view(x) for x in owners]
     else:
         sources = owners = [torch.empty(2 * n, device=device, dtype=torch.float32) for _ in range(batch)]
+
+    if args.shared:
+        run_shared(owners[0], sources[0], (worker, prep, late), n, args.reverse)
+        return
 
     def run(mode):
         for i, x in enumerate(sources):

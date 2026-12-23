@@ -1041,14 +1041,48 @@ assert src.count_nonzero().item() == 0
   unsubmitted tokens. Discard cannot undo work already enqueued. Cleanup
   still waits for recorded uses, including preparation. Finish or discard
   outstanding tokens before draining. Tokens share the original input
-  slots and can block capacity. Limit private buffers separately because
-  the queue can retain commands until their publication is retired.
-- Prefer `readers.call` for immediate work. Fork a ticket before reading
-  if the entire operation can be built later. To release inputs early,
-  explicitly clone on the reader stream and hand off the copy instead.
-  Compare these last two options with a prepared command using
-  `python benchmarks/torch_cuda_prepared_call.py`. Use `--native` for
-  Forge inputs and `--reverse` to reverse the starting order.
+  slots and can block capacity.
+- Call `queue.collect()` to drop private command state once its own last
+  use finishes, even while another reader holds the same input. The
+  return count only includes retired owners. Zero can still mean that
+  scratch buffers were released. Collection polls without waiting. Limit
+  outstanding work separately. A queue slot bounds neither the number of
+  these commands nor the memory they may allocate.
+
+### Choose a future reader after inspecting the layout
+
+Use `readers.defer_call(operation)` when the operation needs no GPU work
+until submission. This requires `retirement_deferred_call`. You can decide
+inside the first reader without reserving a second ticket in advance.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, primary, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, dtype=torch.float32, device=device)
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers, readers.on(primary) as (view,):
+        reduce = torch.amax if view.stride(0) > 1 else torch.sum
+        token = readers.defer_call(reduce)
+    result = queue.submit(token, stream=late)
+assert result.join().item() == 15
+assert src.count_nonzero().item() == 0
+```
+
+The operation gets the original publications in ticket order at submit
+time. Bind mutable parameters and launch together there. Deferral itself
+records no event. The selected stream follows each original producer
+as needed. It does not inherit the first reader's work. Never close over
+a borrowed view or a result that still depends on the first reader.
+Use `prepare` for stream-ordered setup. Both paths use the same submit,
+discard, error handling and output join rules.
+
+Use `readers.call` for immediate work and `fork` for an independent ticket
+before reading. Explicitly clone a view within its scope to release the
+source early. Run `python benchmarks/torch_cuda_prepared_call.py` to
+compare fork, copy and preparation. Add `--shared` to compare retaining
+private commands with polling or deferring work on a long-lived input.
+Use `--native` for Forge inputs and `--reverse` for reverse starting order.
 
 ### Keeping an opaque workspace until the last backward
 
