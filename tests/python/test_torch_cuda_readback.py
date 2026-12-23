@@ -267,3 +267,104 @@ def test_pipeline_value_ticket_can_retry_and_does_not_reuse_the_last_read_event(
             src.zero_()
     assert second.wait() == (8.5,) * 4
     assert first.wait() == (0.0, 1.0, 2.0, 3.0, 0.0)
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_captures_native_prefix_tail_before_scan_reuse(defer):
+    torch = _torch()
+    data = ti.ndarray(ti.i64, 337)
+    prefix = ti.interop.torch_cuda_view(data)
+    side = torch.cuda.Stream()
+    requests = []
+    for i in range(8):
+        prefix.fill_(i + 41)
+        tail = prefix[-1:]
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(500000)
+            src = ti.interop.defer_torch_cuda_read(tail) if defer else tail
+            req = ti.interop.torch_cuda_readback((src,), pack=False, as_values=True)
+            assert (req.host_bytes, req.copy_count, req.packed_bytes) == (8, 1, 0)
+            if defer:
+                assert src.closed
+            requests.append(req)
+    prefix.zero_()
+    del src, tail, data, prefix
+    gc.collect()
+    assert [r.wait() for r in reversed(requests)] == [(i + 41,) for i in reversed(range(8))]
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["readback_native_views"]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_rejects_rewrapped_native_views_and_noncompact_tails():
+    torch = _torch()
+    data = ti.ndarray(ti.i32, 16)
+    view = ti.interop.torch_cuda_view(data)
+    view.fill_(8)
+    x = torch.full((1,), 3, device="cuda", dtype=torch.int32)
+    first = ti.interop.defer_torch_cuda_read(x)
+    with pytest.raises(BufferError, match="compact"):
+        ti.interop.torch_cuda_readback([first, view[1::2]])
+    other = torch.from_dlpack(view)
+    assert other.data_ptr() == view.data_ptr()
+    for src in (other, ti.interop.defer_torch_cuda_read(other)):
+        with pytest.raises(ValueError, match="Torch-owned"):
+            ti.interop.torch_cuda_readback([first, src])
+    src.close()
+    assert not first.closed
+    req = ti.interop.torch_cuda_readback([first, view[-3:-1], view[-1:]], pack=False, as_values=True)
+    assert first.closed and req.copy_count == 2 and req.host_bytes == 16 and req.packed_bytes == 0
+    assert req.wait() == (3, 8, 8, 8)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_protects_later_counts_during_first_registration(monkeypatch, native):
+    torch = _torch()
+    x = torch.ones(1, device="cuda", dtype=torch.int64)
+    if native:
+        slot = ti.ndarray(ti.i64, 8)
+        y = ti.interop.torch_cuda_view(slot)[-1:]
+    else:
+        y = torch.empty_like(x)
+    y.fill_(777)
+    record = torch.Tensor.record_stream
+    calls = []
+
+    def observe(value, stream):
+        if not calls:
+            calls.append(1)
+            with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+                ti.interop.torch_cuda_zero(y)
+        return record(value, stream)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "record_stream", observe)
+        req = ti.interop.torch_cuda_readback((x, y), pack=False, as_values=True)
+    assert calls == [1] and req.wait() == (1, 777)
+    ti.interop.torch_cuda_zero(y)
+    assert not y.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_releases_reservations_on_failed_registration(monkeypatch):
+    torch = _torch()
+    x = torch.ones(2, device="cuda")
+    y = torch.ones_like(x)
+    read = ti.interop.defer_torch_cuda_read(x)
+
+    record = torch.Tensor.record_stream
+
+    def fail(value, stream):
+        if value.data_ptr() != x.data_ptr():
+            return record(value, stream)
+        with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+            ti.interop.torch_cuda_zero(y)
+        raise LookupError("registration")
+
+    with monkeypatch.context() as patch, pytest.raises(LookupError, match="registration"):
+        patch.setattr(torch.Tensor, "record_stream", fail)
+        ti.interop.torch_cuda_readback((read, y))
+    assert not read.closed
+    ti.interop.torch_cuda_zero(y)
+    assert ti.interop.torch_cuda_readback((read, y), as_values=True).wait() == (1, 1, 0, 0)

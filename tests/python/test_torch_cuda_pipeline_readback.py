@@ -458,3 +458,44 @@ def test_failed_indirect_wait_does_not_claim_a_producer(monkeypatch):
         with torch.cuda.stream(c):
             assert pipe.readback([loss], as_values=True).wait() == (40.0,)
         assert not pipe._loans
+
+
+@pytest.mark.parametrize("pack", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_readback_native_views_track_only_selected_bytes(monkeypatch, pack):
+    torch = _torch()
+    data = ti.ndarray(ti.i64, 32)
+    values = ti.interop.torch_cuda_view(data)
+    values.fill_(13)
+    side, default = torch.cuda.Stream(), torch.cuda.default_stream()
+    record, wait = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event
+    marks, waits = [], []
+
+    def track(stream, event=None):
+        marker = record(stream, event)
+        if stream == side:
+            marks.append(marker)
+        return marker
+
+    def follow(stream, event):
+        if stream == default:
+            waits.append(event)
+        wait(stream, event)
+
+    with ti.interop.torch_cuda_pipeline() as pipe, monkeypatch.context() as patch:
+        patch.setattr(torch.cuda.Stream, "record_event", track)
+        patch.setattr(torch.cuda.Stream, "wait_event", follow)
+        tail = ti.interop.defer_torch_cuda_read(values[-1:])
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(800000)
+            req = pipe.readback([values[-2:-1], tail], pack=pack, as_values=True)
+        assert tail.closed and req.copy_count == 1
+        assert req.host_bytes == 16 and req.packed_bytes == (16 if pack else 0)
+        with pipe.access(writes=(values[:-2],)):
+            values[:-2].zero_()
+        assert not waits
+        with pipe.access(writes=(values[-2:],)):
+            values[-2:].fill_(21)
+        assert waits == [marks[0]]
+    assert req.wait() == (13, 13)
+    assert values[-2:].eq(21).all()

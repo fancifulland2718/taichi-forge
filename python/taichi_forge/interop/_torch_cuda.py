@@ -98,6 +98,7 @@ def capabilities():
         "pipeline_readback": True,
         "pipeline_retire_completed": True,
         "direct_readback": True,
+        "readback_native_views": _can_export(),
         "readback_values": True,
         "pipeline_forge_out": _can_export(),
         "worker_handoff": True,
@@ -1329,9 +1330,11 @@ def torch_cuda_readback(sources, *, pack=True, as_values=False):
     """Explicitly snapshot compact CUDA values for a later host decision.
 
     Pass a nonempty tuple or list of detached Torch-owned tensors, dense
-    Forge arrays or pending reads of those sources. All must be nonempty
-    and have the same dtype (i32, i64, f32 or f64). Provide Torch values
-    ready on the current stream. Join pending worker writes first.
+    Forge arrays, compact views of current torch_cuda_view exports or
+    pending reads of those sources. All must be nonempty and have the
+    same dtype (i32, i64, f32 or f64). Provide Torch values ready on the
+    current stream. Join pending worker writes first. Native views use
+    the same default-stream handoff as their original arrays.
 
     Each ticket owns its host storage. By default, multiple sources are
     packed on CUDA first. Pass pack=False to copy directly without that
@@ -1384,6 +1387,7 @@ def _readback(sources, pipeline, pack, as_values):
     sources = tuple(sources)
     deferred = {}
     values = _resolve_arrays(sources, prog, device, torch, deferred)
+    register = []
     native = False
     dtype = None
     for source, value in zip(sources, values):
@@ -1399,16 +1403,25 @@ def _readback(sources, pipeline, pack, as_values):
             raise TypeError("CUDA readback requires one common i32, i64, f32 or f64 dtype")
         if _native_source(source):
             native = True
-        elif not value.untyped_storage().resizable():
-            raise ValueError("Pass Torch-owned storage or the original Forge array for readback")
+            continue
+        storage = value.untyped_storage()
+        if storage.resizable():
+            register.append(value)
+        elif _native_exports.get(storage) == impl.runtime_generation():
+            # A slice of the canonical export shares its allocation lease.
+            # An independently imported alias has no such ordering proof.
+            native = True
         else:
-            value.record_stream(current)
+            raise ValueError("Pass Torch-owned storage, a Forge array or a current Forge CUDA export for readback")
 
     packed = pack and len(values) > 1
     copies = 1
     shapes = () if as_values else tuple(value.shape for value in values)
     sizes = tuple(value.numel() for value in values)
     with _torch_saved.external_access(values, ()) as bounds:
+        # Registration can reenter checked writes to later counters.
+        for value in register:
+            value.record_stream(current)
         host = torch.empty(sum(sizes), device="cpu", dtype=dtype, pin_memory=True)
         event = None
         if pipeline is None:
