@@ -4753,7 +4753,14 @@ class TaskCodegen : public IRVisitor {
 
     BINARY_OP_TO_SPIRV_ARTHIMATIC(add, add)
     BINARY_OP_TO_SPIRV_ARTHIMATIC(sub, sub)
-    BINARY_OP_TO_SPIRV_ARTHIMATIC(mul, mul)
+    else if (op_type == BinaryOpType::mul) {
+      bin_value = ir_->mul(lhs_value, rhs_value);
+      // A subsequent add/sub must observe the rounded product in strict
+      // Vulkan mode, including cancellation in geometric predicates.
+      if (preserve_float_roundtrips_ && is_real(bin_value.stype.dt))
+        ir_->decorate(spv::OpDecorate, bin_value, spv::DecorationNoContraction);
+      bin_value = ir_->cast(dst_type, bin_value);
+    }
     BINARY_OP_TO_SPIRV_ARTHIMATIC(div, div)
     BINARY_OP_TO_SPIRV_ARTHIMATIC(mod, mod)
 #undef BINARY_OP_TO_SPIRV_ARTHIMATIC

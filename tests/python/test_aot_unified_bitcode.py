@@ -488,6 +488,42 @@ def test_standalone_unified_compiler_uses_existing_cuda_runtime(tmp_path):
             assert array("i", data.read()).tolist() == [4, 5, 6, 7]
 
 
+@test_utils.test(arch=[ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_unified_strict_projected_edges_round_products_before_subtraction(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def turns(points: ti.types.ndarray(ti.f32, 2), out: ti.types.ndarray(ti.f32, 1)):
+        for i in out:
+            out[i] = points[i, 0] * points[i, 3] - points[i, 1] * points[i, 2]
+
+    # Equal projected endpoints have zero orientation. An FMA with only
+    # one rounded product can change a strict inside/outside predicate.
+    x, y = 1 + 2**-23, 1 - 2**-23
+    points = np.array([[x, y, x, y], [x, y, 0, 1], [x, y, 1, 0]], dtype=np.float32)
+    expected = np.array([0, x, -y], dtype=np.float32)
+    result = np.empty_like(expected)
+    turns(points, result)
+    np.testing.assert_array_equal(result, expected)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(turns)
+    path = tmp_path / "turns.tcm"
+    producer.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(path) as module:
+        for n in (3, 9, 6):
+            with closing(runtime.ndarray("f32", (n, 4))) as src, closing(runtime.ndarray("f32", (n,))) as out:
+                src.from_numpy(np.tile(points, (n // 3, 1)))
+                with module.kernel("turns").bind(src, out).prepare(specialize=True) as ready:
+                    with closing(ready.submit()) as ticket:
+                        ticket.wait()
+                np.testing.assert_array_equal(out.to_numpy(), np.tile(expected, n // 3))
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False, fast_math=False, print_kernel_asm=True)
 def test_unified_cuda_exact_products_without_bound_constants(tmp_path, monkeypatch):
     import re
