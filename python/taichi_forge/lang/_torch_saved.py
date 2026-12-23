@@ -3,7 +3,7 @@
 from bisect import bisect_left, bisect_right, insort
 from contextlib import contextmanager, nullcontext
 from threading import RLock, get_ident, local
-from weakref import WeakKeyDictionary, WeakSet, finalize
+from weakref import WeakKeyDictionary, WeakSet, finalize, ref
 
 from taichi_forge._lib import core as _ti_core
 
@@ -45,11 +45,13 @@ class _Intervals:
             self._starts.pop(bisect_left(self._starts, lo))
             self._ends.pop(bisect_left(self._ends, hi))
 
-    def overlaps(self, lo, hi):
+    def count_overlaps(self, lo, hi):
         # Subtract saves already ended at lo from those started before hi.
-        # Neither a long tape nor nested views require scanning every save.
         with self._lock:
-            return lo < hi and bisect_left(self._starts, hi) > bisect_right(self._ends, lo)
+            return bisect_left(self._starts, hi) - bisect_right(self._ends, lo) if lo < hi else 0
+
+    def overlaps(self, lo, hi):
+        return self.count_overlaps(lo, hi) > 0
 
 
 _live = _Intervals()
@@ -66,13 +68,20 @@ def external_access(reads, writes):
 
 
 @contextmanager
-def reserve_ranges(sources, targets):
+def reserve_ranges(sources, targets, *, publication=None):
     """Hold resolved byte ranges for one stage, including its return edge."""
     if _live:
         for bounds in sources:
             check(bounds, reader=True)
-        for bounds in targets:
-            check(bounds)
+        if publication is None:
+            for bounds in targets:
+                check(bounds)
+        else:
+            # Only an already submitted worker result may coincide with
+            # its own saves. Independent reservations still block publication.
+            for bounds, matches in zip(targets, publication, strict=True):
+                if _live.count_overlaps(*bounds) != sum(release.alive for release in matches):
+                    check(bounds)
     # Validate the whole submission before exposing any reservation.
     for bounds in sources + targets:
         _live.acquire(*bounds)
@@ -86,6 +95,39 @@ def reserve_ranges(sources, targets):
             _external_writes.release(*bounds)
         for bounds in sources + targets:
             _live.release(*bounds)
+
+
+def _save_range(owner, tensor, bounds):
+    release = _live.add(owner, *bounds)
+    # A worker may return an activation saved by a nested module. Keep
+    # only weak provenance. Neither the graph nor its loans belong to us.
+    for stage in getattr(_collectors, "reads", ()):
+        if stage.output_saves is not None:
+            stage.output_saves.append((bounds, ref(tensor), release))
+    return release
+
+
+def worker_publication(outputs, saves):
+    """Fence fresh results already saved by the operation that produced them."""
+    if not saves:
+        return external_access((), outputs)
+    targets = tuple(span(t) for t in outputs)
+    # Resolve all storage identities before validating any target. A later
+    # tensor callback can reenter and reserve an earlier output. Keep the
+    # actual finalizers so an expired save cannot stand in for another loan.
+    publication = []
+    for output, bounds in zip(outputs, targets):
+        matches = []
+        publication.append(matches)
+        if not _live.overlaps(*bounds):
+            continue
+        storage = output.untyped_storage()
+        for (lo, hi), value, release in saves:
+            if lo < bounds[1] and bounds[0] < hi:
+                saved = value()
+                if saved is not None and saved.untyped_storage() is storage:
+                    matches.append(release)
+    return reserve_ranges((), targets, publication=publication)
 
 
 def span(tensor):
@@ -203,7 +245,7 @@ class _Workspace:
         for tensor in self.tensors:
             bounds = span(tensor)
             if bounds[0] < bounds[1]:
-                _live.add(self, *bounds)
+                _save_range(self, tensor, bounds)
 
 
 def fixed_workspace(inputs, generation, device, stream):
@@ -255,7 +297,7 @@ class _Packed:
         # even for saves we did not copy (including CPU intermediates).
         self.version = tensor._version
         if bounds[0] < bounds[1]:
-            self.release = _live.add(self, *bounds)
+            self.release = _save_range(self, tensor, bounds)
 
     def snapshot_error(self):
         # Replacing a worker save on the caller would need another
@@ -313,7 +355,8 @@ class _ReadIndex:
 class _ReadStage:
     """One nestable set of declared inputs, indexed only if a save needs it."""
 
-    def __init__(self, tensors, *, shared=None):
+    def __init__(self, tensors, *, shared=None, output_saves=None):
+        self.output_saves = output_saves
         self.tensors = tensors
         self.shared = shared
         self.ranges = None

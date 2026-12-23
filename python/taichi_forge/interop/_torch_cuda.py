@@ -109,6 +109,7 @@ def capabilities():
         "submission_native_views": _can_export(),
         "device_query": True,
         "worker_apply": True,
+        "worker_saved_outputs": True,
         "worker_readback": True,
         "worker_retire_readbacks": True,
         "worker_join": True,
@@ -574,6 +575,8 @@ class _TorchCudaWorkers:
         of arrays. Write and return the supplied tensors in order with
         unchanged layouts and bindings. Join any one returned tensor to
         publish the entire call. join_reads alone publishes no writes.
+        Fresh outputs may already be saved for backward in this call.
+        Joining them permits reads and leaves the original saves intact.
         A failed operation may have modified any of the destinations.
 
         Native accesses also return to the Forge default stream. Consume
@@ -664,7 +667,8 @@ class _TorchCudaWorkers:
                 for tensor in inputs:
                     if not native or tensor.untyped_storage().resizable():
                         tensor.record_stream(stream)
-                stage = _torch_saved._ReadStage(inputs)
+                saves = [] if out is None and transfer is None else None
+                stage = _torch_saved._ReadStage(inputs, output_saves=saves)
                 if deferred:
                     stage = _consume_deferred(stage, deferred)
                 with stage:
@@ -697,7 +701,7 @@ class _TorchCudaWorkers:
                     if id(tensor) in self._pending or self._sources.overlaps(*bounds) or self._outputs.overlaps(*bounds):
                         raise ValueError("Worker operations must return fresh storage")
                 if transfer is None:
-                    call.writes.enter_context(_torch_saved.external_access((), outputs))
+                    call.writes.enter_context(_torch_saved.worker_publication(outputs, saves))
                     for tensor in outputs:
                         tensor.record_stream(self._owner)
             if transfer is None:
