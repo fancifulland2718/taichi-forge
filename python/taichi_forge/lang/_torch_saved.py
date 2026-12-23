@@ -197,9 +197,15 @@ class _Workspace:
                 _live.add(self, *bounds)
 
 
-def fixed_workspace(inputs, generation):
+def fixed_workspace(inputs, generation, device, stream):
     """Reserve aliases held by the CPU marker independently of CUDA saves."""
     groups = getattr(_collectors, "stack", ())
+    # A custom backward can retain only a CPU marker. No CUDA pack
+    # will check the stream of its independently held aliases.
+    if groups:
+        owner = (get_ident(), stream)
+        for group in groups:
+            group._check_forward(device, owner)
     for value in inputs:
         bounds = span(value)
         if _external_writes:
@@ -464,6 +470,10 @@ class SavedValues:
         self._has_workspace = False
         self._fixed_reads = None
 
+    def _check_forward(self, device, owner):
+        if self._device != device or (self._worker_owner or self._owner) != owner:
+            raise RuntimeError("Collect protected forwards on the same device and CUDA stream")
+
     def _check_workers(self, device, stream):
         from taichi_forge.lang import impl
 
@@ -674,8 +684,7 @@ class SavedValues:
             owner = (get_ident(), torch.cuda.current_stream(self._device).cuda_stream)
             for group in groups:
                 worker_save |= group._worker_owner is not None
-                if group._device != self._device or (group._worker_owner or group._owner) != owner:
-                    raise RuntimeError("Collect protected forwards on the same device and CUDA stream")
+                group._check_forward(self._device, owner)
                 # Torch invokes only the innermost hook. Combine the active
                 # selectors on the original range before making any copy.
                 if not copied and group is not self and group._targets:

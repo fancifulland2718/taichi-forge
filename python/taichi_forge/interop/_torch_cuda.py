@@ -2519,7 +2519,7 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False, 
     """
     import torch
 
-    _, device, _, _ = _streams()
+    _, device, current, _ = _streams()
     if not isinstance(ctx, torch.autograd.function.FunctionCtx):
         raise TypeError("Expected a Torch autograd Function context")
     if workspace is None or isinstance(workspace, torch.Tensor):
@@ -2550,7 +2550,11 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False, 
     # keep the marker or owner on ctx: ctx can outlive the final backward.
     anchor = _WorkspaceAnchor(1)
     anchor.workspace = workspace
-    anchor.fixed = _torch_saved.fixed_workspace(fixed_reads, impl.runtime_generation()) if fixed_reads else None
+    anchor.fixed = (
+        _torch_saved.fixed_workspace(fixed_reads, impl.runtime_generation(), device, current.cuda_stream)
+        if fixed_reads
+        else None
+    )
     marker = torch.frombuffer(anchor, dtype=torch.uint8)
     ctx.save_for_backward(*tensors, marker)
     return _SavedWorkspace(anchor, marker)

@@ -183,3 +183,29 @@ def test_fixed_input_validation_is_atomic():
         save(ctx, object(), fixed_reads=(w[:8], w[8:]))
     with ti.interop.torch_cuda_access(writes=(w,)):
         w.fill_(3)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_marker_only_worker_forward_checks_the_declared_stream():
+    torch = _torch()
+    op = _scale(torch)
+    left, right = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(16, device="cuda", requires_grad=True)
+    weight = torch.full_like(x, 5)
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        shared = x.view_as(x)
+        right.wait_stream(torch.cuda.current_stream())
+        with ti.interop.torch_cuda_workers(saves=group) as workers:
+            with workers.on(left), torch.cuda.stream(right), pytest.raises(RuntimeError, match="same device"):
+                op(shared, weight)
+            y = workers.apply(left, op, shared, weight)
+            z = workers.apply(right, op, shared, weight)
+        loss = (y + z).sum()
+    assert group.saved_count == 0
+    for retain in (True, False):
+        _blocked(weight)
+        with group.consume():
+            (dx,) = torch.autograd.grad(loss, x, retain_graph=retain)
+            _blocked(weight)
+        assert dx.eq(10).all()
+    ti.interop.torch_cuda_zero(weight)
