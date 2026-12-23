@@ -734,7 +734,8 @@ assert score.item() == 7175
   and runtime. It orders that stream after the worker prefix and registers
   the results with the Torch allocator. A failed wait or registration
   can be retried without rerunning the operation. The example explicitly
-  orders a second consumer before reading the score.
+  orders a second consumer before reading the score. For independent
+  read-only consumers of the same output, see `queue.adopt_result` below.
 - Joining does not wait on the host or release the input. Only collection
   or drain (including capacity handling) can run cleanup. The ticket
   remains usable after cleanup. Bound the number of outstanding results
@@ -1146,7 +1147,7 @@ and with `--cycles 0`. The synthetic delay models a slow reader.
 When the tickets, operation and execution stream are already known, use
 `queue.submit_read(stream, operation, *tickets)`. The Torch CUDA provider
 advertises `retirement_submit_read`. The call takes the original tickets
-from `final_borrow` or `fork`. It handles command admission and publishes
+from `final_borrow`, `adopt_result` or `fork`. It handles command admission and publishes
 a fresh result with the same event used for the actual last read.
 
 ```python
@@ -1185,6 +1186,52 @@ assert src.count_nonzero().item() == 0 and bias.count_nonzero().item() == 0
   `bounded-deferred` and `direct` with the same four-command limit.
   Only the former reserves the command slots before dispatch. Both keep
   the input tickets alive while waiting to submit.
+
+### Share a fresh result with independent consumers
+
+For one consumer, `result.join()` hands it the output directly. When several
+consumers need read-only access, use `queue.adopt_result(result)` instead.
+Check `retirement_adopt_result` in the Torch CUDA provider. Each reader
+follows the original producer event. There is no copy, intermediate stream
+handoff or need for the caller to register each reader with the allocator.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, left, right = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.full((32,), 3.0, device=device)
+with ti.interop.torch_cuda_retirements(limit=2) as queue:
+    result = queue.final_call(worker, torch.square, src, cleanup=src.zero_)
+    ticket = queue.adopt_result(result)
+    with queue.readers(ticket) as readers:
+        total = readers.call(left, torch.sum)
+        peak = readers.call(right, torch.amax)
+
+assert total.join().item() == 288 and peak.join().item() == 9
+assert src.count_nonzero().item() == 0
+```
+
+- Choose once between joining and adopting the fresh result of
+  `final_call`, `readers.call`, `submit` or `submit_read`. Use the original
+  thread and runtime, outside capture. Leave the reader scope before
+  calling the same queue again. The receiving queue can be different.
+- A tensor or flat tuple, including any `None` entries, becomes one read
+  ticket. Use `readers` for immediate dispatch or `fork` before giving
+  independent modules tickets to consume, submit or discard later.
+  Keep all access read-only. Never retain aliases or save them for backward.
+  Checked writes are blocked through collection. A version check cannot
+  prevent arbitrary writes by external code.
+- Adoption takes one owner slot until collection, independently of the
+  original inputs. At capacity it can run cleanup or wait on the host.
+  A full set of open tickets prevents admission. If adoption fails, the
+  result stays available. Inference tensors and views with conjugate or
+  negative flags are rejected. You can still use `join()`.
+  Discarding the last unused ticket still protects outstanding device work.
+- Run `python benchmarks/torch_cuda_adopt_result.py --native --cycles 6000000`
+  and repeat without the delay. `hold` retains a fixed batch and signals both
+  streams from the worker. `chain` also orders the second stream after
+  unrelated work on the first. `copy` clones the second input. `repost` joins
+  and publishes again via `final_borrow`. Only `repost` and `adopt` use queue
+  protection for the intermediate results.
 
 ### Keeping an opaque workspace until the last backward
 

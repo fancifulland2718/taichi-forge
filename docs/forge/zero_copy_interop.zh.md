@@ -453,7 +453,7 @@ assert score.item() == 7175
 ```
 
 - 在指定工作流上提交全部读取。返回在该流新分配、已脱离梯度图的稠密 Torch CUDA 张量，或含至少一个此类张量、允许有 `None` 的扁平元组。不要在算子中保留输入或结果。输入别名、外部分配和需要梯度的结果会被拒绝。检查无法证明无关张量的实际分配来源。只做副作用时仍用 `final_read`。
-- 在原提交线程和同一运行时代次中，切到消费流调用一次 `join()`。它让该流等待工作流已记录的那段操作，并向 Torch 分配器登记结果的消费流。等待或登记失败可重试，无需重算。示例中还有第二个消费者，所以读取分数之前显式等待消费流。
+- 在原提交线程和同一运行时代次中，切到消费流调用一次 `join()`。它让该流等待工作流已记录的那段操作，并向 Torch 分配器登记结果的消费流。等待或登记失败可重试，无需重算。示例中还有第二个消费者，所以读取分数之前显式等待消费流。若多个消费者需要独立读取同一个输出，可用下文的 `queue.adopt_result`。
 - `join()` 不阻塞主机，也不解除输入保护。只有收集或排空（含容量处理）才能运行清理。清理后仍可领取结果。队列容量不限制未领取结果的数量，调用者需另行控制。丢弃票据只丢弃结果，队列仍负责清理。
 
 运行 `python benchmarks/torch_cuda_final_call.py`，可在同等输入保护下对照手工补事件并登记消费流的做法。
@@ -700,7 +700,7 @@ assert src.count_nonzero().item() == 0
 
 ### 直接用已有读票提交
 
-已有读票、操作和执行流时，可用 `queue.submit_read(stream, operation, *tickets)`。Torch CUDA 提供方的能力位为 `retirement_submit_read`。传入 `final_borrow` 或 `fork` 返回的原票。队列检查命令名额，用实际末读的完成事件交接新结果。
+已有读票、操作和执行流时，可用 `queue.submit_read(stream, operation, *tickets)`。Torch CUDA 提供方的能力位为 `retirement_submit_read`。传入 `final_borrow`、`adopt_result` 或 `fork` 返回的原票。队列检查命令名额，用实际末读的完成事件交接新结果。
 
 ```python
 device = ti.interop.torch_cuda_device()
@@ -722,6 +722,30 @@ assert src.count_nonzero().item() == 0 and bias.count_nonzero().item() == 0
 - 名额全被未提交的命令占用、流无效或等待生产者失败时，原票仍可重试或取消。进入回调后即使部分失败也会用掉这些票，其他读票仍然独立。多张票合成一次调用时共用一个命令名额、完成事件和失败边界。需独立取消或完成时分别提交。
 - 已在读者作用域内且要立即执行时用 `readers.call`。要在作用域内选择操作、稍后提交时用 `readers.defer_call`。需要在流上提前准备数据时用 `readers.prepare`。后两者的令牌交给 `queue.submit`。操作使用的私有状态须保持有效，可变命令参数在执行时绑定。
 - 运行 `python benchmarks/torch_cuda_prepared_call.py --shared` 在相同的四个名额下对照 `bounded-deferred` 和 `direct`。前者在分派前预留命令名额，后者在提交时申请。两者都在等待提交时保留输入。
+
+### 让多个消费者独立读取新结果
+
+单个消费者可以通过 `result.join()` 直接接收输出。多方只读时，可改用 `queue.adopt_result(result)`。Torch CUDA 提供方的能力位为 `retirement_adopt_result`。每个读者都依赖原生产事件，无需复制、中间流交接或由调用方给每个读者登记分配器使用。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, left, right = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.full((32,), 3.0, device=device)
+with ti.interop.torch_cuda_retirements(limit=2) as queue:
+    result = queue.final_call(worker, torch.square, src, cleanup=src.zero_)
+    ticket = queue.adopt_result(result)
+    with queue.readers(ticket) as readers:
+        total = readers.call(left, torch.sum)
+        peak = readers.call(right, torch.amax)
+
+assert total.join().item() == 288 and peak.join().item() == 9
+assert src.count_nonzero().item() == 0
+```
+
+- `final_call`、`readers.call`、`submit` 或 `submit_read` 的新结果只能交接一次，在 `join` 和 `adopt_result` 中二选一。使用原线程和运行时，在图捕获外调用。再次操作同一队列前须退出读者作用域。接收方也可以是另一个队列。
+- 单个张量或含可选 `None` 的扁平元组对应一张读票。立即分派可用 `readers`。多个模块稍后分别消费、提交或丢弃时，先用 `fork` 分票。只读访问，不得保留别名或保存供反向使用。回收前会拒绝受检写入。版本检查无法阻止外部代码任意改写。
+- 移交后占用一个独立的所有者名额直至回收，原输入可独立清理。容量不足时可能执行清理或在主机等待。若名额全被未消费的票占用，则拒绝接收。移交失败时原结果仍可用。推理张量、带共轭或负号标记的视图不符合借用要求，可另选 `join()`。丢弃最后一张未用票仍会保护已提交的设备工作。
+- 运行 `python benchmarks/torch_cuda_adopt_result.py --native --cycles 6000000`，再去掉延迟对照。`hold` 手工保留整批结果，由生产流通知两条流。`chain` 还让第二条流等待第一条流上的无关工作。`copy` 为第二个读者复制输入。`repost` 先接收再用 `final_borrow` 重新发布。只有 `repost` 和 `adopt` 对中间结果使用队列保护。
 
 ### 让自定义算子的工作区随反向保存值释放
 
