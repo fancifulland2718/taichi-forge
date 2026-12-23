@@ -17,6 +17,8 @@ counter so the branch never sees its destination (requires --ratio).
 With --trial compare the tentative solution with the committed field after
 the decision. The selected arm reads the previous publication's high count
 before the trial scan reuses it. The last scan supplies the next decision.
+The segmented modes keep the same optional dispatches but submit the
+retained runs after the branch separately on unsampled steps.
 The ordered modes opt only raw counts out of exclusive submission on this
 single ordered stream. With ordered_high only the high count opts out,
 so a joint scan still writes an exclusive active count.
@@ -44,7 +46,8 @@ class Case:
         self.idle = None
         manual = label in ("pair", "hand", "guarded", "block", "fused")
         mode = "guarded" if label == "fused" else label.removesuffix("_single").removesuffix("_wait")
-        ordered = {"ordered": "raw", "ordered_high": "high", "guarded_ordered": "raw", "hand_ordered": "raw"}
+        ordered = {"ordered": "raw", "ordered_high": "high", "segmented_ordered": "raw",
+                   "guarded_ordered": "raw", "hand_ordered": "raw"}
         mode = mode.removesuffix("_ordered")
         if mode not in ("hand", "guarded", "block"):
             mode = "direct"
@@ -55,7 +58,10 @@ class Case:
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
                        ordered_counts=ordered.get(label), trial=a.trial)
         start = perf_counter_ns()
-        if label == "retained":
+        if label in ("segmented", "segmented_ordered"):
+            with patch.object(_graph, "_ordered_idle_tail", return_value=((), None)):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        elif label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         else:
@@ -135,6 +141,7 @@ class Case:
                               storage_waits=sum(m.internal_storage_waits for m in memory),
                               acquisitions=sum(m.workspace_lane_acquisitions for m in memory),
                               known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events,
+                              joined=len(probe._spec._idle_tail[0]),
                               idle_reuses=sum(slot.get("probe_reuses", 0) for g in graphs
                                               for slot in g._instance._observation_arena._slots))))
         for graph in graphs:
@@ -148,7 +155,7 @@ def main():
                    choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
-                            "guarded_wait", "block_wait"))
+                            "guarded_wait", "block_wait", "segmented", "segmented_ordered"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")

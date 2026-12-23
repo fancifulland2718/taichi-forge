@@ -6767,10 +6767,10 @@ def _optional_control_segments(spec):
     return variants
 
 
-def _vulkan_idle_tail(spec, variants):
+def _ordered_idle_tail(spec, variants):
     # Only the final top-level run after an ordered decision. Re-record
     # existing dispatches in place without fusion or crossing control.
-    if not variants or impl.current_cfg().arch != _ti_core.Arch.vulkan:
+    if not variants:
         return (), None
     members = []
     for node in reversed(spec.nodes):
@@ -6782,12 +6782,16 @@ def _vulkan_idle_tail(spec, variants):
             break
         payload = variants.get(node, node)
         if payload is not None:
-            if payload.fixed_runtime_args or not _plain_snapshot_segment(payload):
+            if not _plain_snapshot_segment(payload) or payload.publication_variant is not None:
+                return (), None
+            # Use the instance's prepared frame, never materialize another
+            # copy of a private count shared with an earlier decision.
+            if any(spec.fixed_runtime_args.get(key) is not value for key, value in payload.fixed_runtime_args.items()):
                 return (), None
             members.append(node)
     else:
         return (), None
-    if len(members) < 2 or not any(node in variants for node in members):
+    if len(members) < 2:
         return (), None
     members.reverse()
     arguments = {}
@@ -6809,6 +6813,7 @@ def _vulkan_idle_tail(spec, variants):
         builder.compile(), len(commands), arguments.keys(),
         SequentialRegion(tuple(ir for _, ir in commands), name="idle_tail"),
         recording_dispatches=tuple(d for d, _ in commands),
+        fixed_runtime_args={key: spec.fixed_runtime_args[key] for key in arguments if key in spec.fixed_runtime_args},
     )
     return tuple(members), combined
 
@@ -15326,7 +15331,7 @@ class _GraphExecutable:
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
             variants = _optional_control_segments(spec)
-            spec._idle_tail = _vulkan_idle_tail(spec, variants)
+            spec._idle_tail = _ordered_idle_tail(spec, variants)
             spec._snapshot_payloads = variants
         optional = self._optional_segments = spec._snapshot_payloads
         self.last_skipped = ()
@@ -15349,16 +15354,18 @@ class _GraphExecutable:
             self.payload_private_names = set(spec._probe_bindings).intersection(
                 name for node in retained for name in node.recording_runtime_arg_names
             )
-            if self._cuda_submission_regions and len(pure) != len(optional):
-                # The filtered prefix/suffix changes the native topology.
-                # Record it separately and only populate its cache on use.
-                self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
-            elif self._cuda_submission_regions:
-                self._idle_regions = self._without_snapshots(self._cuda_submission_regions)
+            members, tail = spec._idle_tail
+            if tail is not None:
+                # The intervening branch arms end any CUDA WHILE region.
+                # Only the following commands share the new cache.
+                retained = (*retained[:-len(members)], tail)
+            if self._cuda_submission_regions:
+                if len(pure) != len(optional):
+                    self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
+                else:
+                    regions = self._without_snapshots(self._cuda_submission_regions)
+                    self._idle_regions = (*regions[:-len(members)], tail) if tail is not None else regions
             else:
-                members, tail = spec._idle_tail
-                if tail is not None:
-                    retained = (*retained[:-len(members)], tail)
                 self._idle_steps = self._build_submission_steps(retained)
 
     def prepare_probe_region(self):

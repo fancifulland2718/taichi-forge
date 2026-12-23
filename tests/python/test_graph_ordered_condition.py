@@ -441,7 +441,7 @@ def test_ordered_probe_needs_unconditional_matching_argument(source):
 
 
 @pytest.mark.parametrize("redeclare", [False, True])
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
     b = ti.graph.GraphBuilder()
     x, checks, status, result = [
@@ -628,3 +628,86 @@ def test_only_external_dispatches_are_snapshots():
     assert g._instance._executable.last_skipped
     assert g.submit(a).observations()["observation"]["score"] == 1
     g.close()
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("capacity", [1, 3, 5])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
+    @ti.kernel
+    def remember(value: S, offset: ti.i32, prior: S):
+        prior[None] = value[None] + offset
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(capacity))
+    b = ti.graph.GraphBuilder()
+    x, checks, status, result, other = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "result", "other")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    prior = b.private_ndarray("prior", ti.i32, (), exclusive_submission=not ordered)
+    display = b.private_ndarray("display", ti.i32, ())
+    offset = b.private_scalar("offset", ti.i32, 9)
+    cond, check, body, yes = [b.create_sequential() for _ in range(4)]
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                    carried_state=(x,), max_iterations=2)
+    yes.dispatch(use_old_flag, prior, result)
+    b.if_then_else(cond, yes, predicate=x)
+    b.dispatch(square_score, result, display)
+    b.dispatch(remember, result, offset, prior)
+    b.observe(display, prior, name="saved")
+    b.dispatch(use_old_flag, prior, result)
+    b.observe(result, name="sum")
+    b.dispatch(advance, other)
+    b.observe(result, other, name="end")
+    g = b.compile()
+    members, tail = g._spec._idle_tail
+    assert len(members) == 3 and tail.dispatch_count == 3
+    assert tail.fixed_runtime_args["prior"] is g._spec.fixed_runtime_args["prior"]
+    assert tail.fixed_runtime_args["offset"] == 9
+    assert g._optional_snapshot_workspace == ordered
+    previous = 4
+    live = g._instance._fixed_runtime_args["prior"]
+    live.fill(previous)
+    held = []
+    for i, value in enumerate((5, 0, 1, 4, 3, 0, 5, 2, 6, 1, 7)):
+        data = frame(value)
+        data["result"] = ti.ndarray(ti.i32, shape=())
+        data["result"].fill(i)
+        if i % 2:
+            data["other"] = data["result"]
+        else:
+            data["other"] = ti.ndarray(ti.i32, shape=())
+            data["other"].fill(0)
+        if i == 3:
+            assert g.request_observation()
+            with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+                g.submit({}, observations="requested")
+            assert g.latest_observation_stats()["request_pending"] and live[None] == previous
+        if i == 5:
+            assert held[0][0].observations() == held[0][1]
+        mode = True if i in (0, 6, 7, 10) else "requested" if i in (3, 5) else False
+        t = g.submit(g.bind(data) if i % 3 else data, observations=mode, telemetry="summary" if i == 8 else False)
+        t.wait()
+        first = i + (previous if value > 2 else 0)
+        previous = first + 9
+        combined = first + previous
+        final = combined - i % 2
+        other_value = final if i % 2 else -1
+        assert live[None] == previous and data["result"][None] == final and data["other"][None] == other_value
+        expected = dict(saved=dict(display=first ** 2, prior=previous), sum=dict(result=combined),
+                        end=dict(result=final, other=other_value))
+        if mode is True:
+            held.append((t, expected))
+        elif i == (5 if capacity == 1 else 3):
+            assert g.poll_observations().values == expected
+        elif i == 8:
+            assert t.telemetry().regions[0].logical_iterations == 2
+            assert not g._instance._executable.last_skipped
+        else:
+            assert sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict)) == 1
+    g.close()
+    for t, expected in reversed(held):
+        assert t.observations() == expected
