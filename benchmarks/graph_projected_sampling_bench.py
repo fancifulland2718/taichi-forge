@@ -196,6 +196,7 @@ def main():
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
                             "batchonly_ordered", "batchonly_direct", "percall_ordered", "percall_direct",
+                            "ungrouped_ordered", "ungrouped_direct",
                             "idleonly_ordered", "boundidle_ordered", "idleonly_direct", "boundidle_direct",
                             "splitchoice_ordered", "splitchoice_direct",
                             "fullcycle_ordered", "fullcycle_direct",

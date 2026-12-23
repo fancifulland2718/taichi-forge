@@ -354,6 +354,7 @@ def main():
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
                             "batchonly_reuse_ordered", "batchonly_direct", "batchonly_public",
                             "percall_reuse_ordered", "percall_direct", "percall_public",
+                            "ungrouped_reuse_ordered", "ungrouped_direct", "ungrouped_public",
                             "adaptive_reuse_ordered", "looponly_reuse_ordered", "separate_reuse_ordered",
                             "idleonly_reuse_ordered", "boundidle_reuse_ordered", "idleonly_direct", "boundidle_direct",
                             "idleonly_public", "boundidle_public",
