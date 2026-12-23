@@ -75,6 +75,7 @@ def capabilities():
         "retirement_reader_call": True,
         "retirement_prepared_call": True,
         "retirement_deferred_call": True,
+        "retirement_command_limit": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1551,11 +1552,9 @@ class _BorrowedResult:
 class _PreparedCommand:
     """Private state has a shorter lifetime than a shared input publication."""
 
-    def __init__(self, invoke, stream):
+    def __init__(self, invoke=None):
         self.invoke = invoke
-        # If recording preparation fails, no token will be issued. Keep
-        # the whole stream as the conservative last-use marker in that case.
-        self.tail = stream
+        self.tail = None
 
 
 class _BorrowedReaders:
@@ -1610,15 +1609,21 @@ class _BorrowedReaders:
             raise TypeError("Expected a callable reader preparation")
         import torch
 
-        queue = self._queue
-        with self._on(stream, publish=True) as (results, ready):
-            invoke = operation(*results)
-            if not callable(invoke):
-                raise TypeError("Reader preparation must return a callable")
-            # The first publication shares both fences with every input
-            # in this batch. It provides a safe upper bound on ownership.
-            command = _PreparedCommand(invoke, torch.cuda.current_stream())
-            queue._commands.setdefault(next(iter(self._groups)), set()).add(command)
+        with self._on(stream, publish=True, preparing=True) as (results, ready):
+            # Count a builder before it can enter another reader. If a
+            # command is returned, pin it even on marker recording failure.
+            current = torch.cuda.current_stream()
+            command = _PreparedCommand()
+            commands = self._queue._commands.setdefault(next(iter(self._groups)), {})
+            commands[command] = None
+            try:
+                command.invoke = operation(*results)
+                if not callable(command.invoke):
+                    raise TypeError("Reader preparation must return a callable")
+            except BaseException:
+                del commands[command]
+                raise
+            command.tail = current
         return self._reserve(ready, command)
 
     def defer_call(self, operation):
@@ -1629,10 +1634,13 @@ class _BorrowedReaders:
         Bind any mutable parameters and enqueue all reads in the callback.
         As for call(), return fresh detached outputs on the executing stream.
         """
-        self._check_open()
+        queue = self._check_open()
         if not callable(operation):
             raise TypeError("Expected a callable deferred reader")
-        return self._reserve(None, _PreparedCommand(partial(operation, *self._results), None))
+        queue._make_command_room()
+        command = _PreparedCommand(partial(operation, *self._results))
+        queue._commands.setdefault(next(iter(self._groups)), {})[command] = None
+        return self._reserve(None, command)
 
     def _reserve(self, ready, command):
         queue = self._queue
@@ -1651,7 +1659,7 @@ class _BorrowedReaders:
         return queue
 
     @contextmanager
-    def _on(self, stream, *, publish=False):
+    def _on(self, stream, *, publish=False, preparing=False):
         import torch
 
         queue = self._check_open()
@@ -1663,6 +1671,8 @@ class _BorrowedReaders:
         with torch.cuda.stream(stream) if current != stream else nullcontext():
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("CUDA retirements do not support graph capture")
+            if preparing:
+                queue._make_command_room()
             # The publication set cannot change during dispatch. Version
             # checks still apply on every visit, even on a returning stream.
             known = stream.cuda_stream in self._ready
@@ -1677,9 +1687,13 @@ class _BorrowedReaders:
 class _CudaRetirements:
     """Host cleanup for independent owners after their last CUDA reads."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, command_limit=None):
         if type(limit) is not int or limit < 1:
             raise ValueError("Retirement limit must be a positive integer")
+        if command_limit is not None and (type(command_limit) is not int or command_limit < 1):
+            raise ValueError("Command limit must be a positive integer or None")
+        self._command_limit = command_limit
+        self._command_waits = 0
         _, self._device, _, self._default = _streams()
         self._generation = impl.runtime_generation()
         self._thread = get_ident()
@@ -1693,6 +1707,16 @@ class _CudaRetirements:
         self._closed = False
         self._capacity_waits = 0
         self._drain_waits = 0
+
+    @property
+    def pending_commands(self):
+        """Private calls still being built, reserved or awaiting collection."""
+        return sum(map(len, self._commands.values()))
+
+    @property
+    def command_waits(self):
+        """Host wait attempts made to admit a prepared or deferred call."""
+        return self._command_waits
 
     @property
     def capacity_waits(self):
@@ -1752,14 +1776,37 @@ class _CudaRetirements:
         before = self.pending
         for key in tuple(self._pending):
             self._release(key)
-        # A sibling can keep a publication alive indefinitely. Its reads
-        # do not use another command's private state. Query only surviving
-        # owners, and never count scratch release as a freed queue slot.
+        self._collect_commands()
+        return before - self.pending
+
+    def _collect_commands(self):
+        # Never run input cleanups during reader dispatch. A sibling may
+        # hold an input indefinitely even when this command is finished.
+        candidate = None
         for commands in self._commands.values():
             for command in tuple(commands):
-                if command.tail is not None and command.tail.query():
-                    commands.remove(command)
-        return before - self.pending
+                if command.tail is None:
+                    continue
+                if command.tail.query():
+                    del commands[command]
+                elif candidate is None:
+                    candidate = commands, command
+        return candidate
+
+    def _make_command_room(self):
+        limit = self._command_limit
+        if limit is None or self.pending_commands < limit:
+            return
+        _streams()  # defer_call can also enter here without a stream scope
+        candidate = self._collect_commands()
+        if self.pending_commands < limit:
+            return
+        if candidate is None:
+            raise RuntimeError("Command limit full. Submit or discard outstanding calls before reserving more")
+        commands, command = candidate
+        self._command_waits += 1
+        command.tail.synchronize()
+        del commands[command]
 
     def collect(self):
         """Release completed commands and return the number of owners retired.
@@ -1918,8 +1965,11 @@ class _CudaRetirements:
         for ticket in tickets:
             if ticket in self._prepared:
                 groups, ready, command = self._prepared.pop(ticket)
-                if not submitting and ready is not None:
-                    command.tail = ready._event
+                if not submitting:
+                    if ready is None:
+                        del self._commands[next(iter(groups))][command]
+                    else:
+                        command.tail = ready._event
                 keys = groups.keys()
             else:
                 keys = (self._tickets.pop(ticket),)
@@ -1959,9 +2009,6 @@ class _CudaRetirements:
                     stream.wait_event(ready._event)
                 for group in groups.values():
                     group.prepare(stream, ordered=ready is not None)
-                if ready is None:
-                    # No preparation or command storage to retire on discard.
-                    self._commands.setdefault(next(iter(groups)), set()).add(command)
                 ticket = _FinalResult(stream, self._thread, self._generation)
                 with self._reader_scope(groups, stream, ticket, command):
                     self._spend((token,), submitting=True)
@@ -2161,7 +2208,7 @@ class _CudaRetirements:
 
 
 @contextmanager
-def torch_cuda_retirements(*, limit=8):
+def torch_cuda_retirements(*, limit=8, command_limit=None):
     """Bound deferred host cleanup of independent CUDA workspaces.
 
     Use final_read() to order and protect a last worker read, or
@@ -2171,20 +2218,26 @@ def torch_cuda_retirements(*, limit=8):
     Never use this as a substitute for releasing graph references, holding
     saved values for backward, or declaring dependencies before reuse.
 
-    Open final_borrow tickets and outstanding calls count against capacity.
+    limit bounds input owners. Independently, command_limit can bound
+    prepared and deferred calls, including builders and unsubmitted calls.
+    At capacity, poll private completions and if needed wait for one spent
+    command. If all are unsubmitted, refuse before invoking a new builder.
+    The default imposes no command limit. This is not a byte limit.
+
+    Open final_borrow tickets and outstanding calls hold owner slots.
     Consume, submit or discard them before drain. Exit discards unused
     tickets and unsubmitted commands and drains accepted callbacks even
     on error. Failed event checks keep the owner pending
     for a drain retry. Cleanup failures propagate once.
     """
-    queue = _CudaRetirements(limit)
+    queue = _CudaRetirements(limit, command_limit)
     try:
         yield queue
     finally:
         queue._closed = True
         # Discard unused tickets, retaining all submitted reader fences.
         queue._tickets.clear()
-        queue._prepared.clear()
+        queue._spend(tuple(queue._prepared))
         queue._borrowed.clear()
         if queue.pending:
             queue.drain()
