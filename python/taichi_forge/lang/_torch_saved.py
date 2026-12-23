@@ -230,6 +230,7 @@ def _workspace_error(workspaces):
 
 class _Packed:
     unpacked = False
+    worker_save = False
     workspaces = ()
     read_versions = ()
 
@@ -242,6 +243,10 @@ class _Packed:
             self.release = _live.add(self, *bounds)
 
     def snapshot_error(self):
+        # Replacing a worker save on the caller would need another
+        # dependency before the backward running on its original stream.
+        if self.worker_save:
+            return "Cannot redirect a worker save after forward. Select an explicit forward snapshot instead"
         if self.unpacked:
             return "Cannot snapshot a saved value after unpack"
         if self.tensor._version != self.version:
@@ -338,12 +343,13 @@ def _read_versions(value, bounds):
 
 
 @contextmanager
-def collect(device, stream, targets=()):
+def collect(device, stream, targets=(), *, protect=False):
     from taichi_forge.lang import impl
 
     group = SavedValues(device, targets)
     group._generation = impl.runtime_generation()
     group._owner = (get_ident(), stream)
+    group._protect = protect
     previous = getattr(_collectors, "stack", ())
     _collectors.stack = (*previous, group)
     try:
@@ -448,12 +454,48 @@ class SavedValues:
         self._targets = targets
         self._pending = WeakSet()
         self._owner = None
+        self._protect = False
+        self._workers_open = False
+        self._worker_owner = None
         self.saved_count = 0
         self.snapshot_count = 0
         self.snapshot_bytes = 0
         self.workspace_snapshot_bytes = 0
         self._has_workspace = False
         self._fixed_reads = None
+
+    def _check_workers(self, device, stream):
+        from taichi_forge.lang import impl
+
+        if (
+            not self._protect
+            or getattr(_collectors, "stack", ()) != (self,)
+            or self._generation != impl.runtime_generation()
+            or self._device != device
+            or self._owner != (get_ident(), stream)
+        ):
+            raise RuntimeError("Use the sole active protected saved group on its collecting thread and stream")
+
+    @contextmanager
+    def _workers(self, device, stream):
+        self._check_workers(device, stream)
+        if self._workers_open:
+            raise RuntimeError("Finish the previous workers before collecting more")
+        self._workers_open = True
+        try:
+            yield
+        finally:
+            self._workers_open = False
+
+    @contextmanager
+    def _worker(self, stream):
+        # Only change which forward stream the hooks accept. Backward and
+        # snapshot selection still belong to the original collecting stream.
+        self._worker_owner = (get_ident(), stream)
+        try:
+            yield
+        finally:
+            self._worker_owner = None
 
     @contextmanager
     def workspace(self, *inputs):
@@ -479,7 +521,7 @@ class SavedValues:
             raise RuntimeError("Declare workspace inputs inside their collecting group")
         _, device, stream, _ = _streams()
         owner = (get_ident(), stream.cuda_stream)
-        if any(g._owner != owner or g._device != device for g in groups):
+        if any((g._worker_owner or g._owner) != owner or g._device != device for g in groups):
             raise RuntimeError("Declare workspace inputs on the collecting thread and CUDA stream")
         if not inputs or not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
             raise ValueError("Expected workspace inputs with gradient recording enabled")
@@ -522,6 +564,8 @@ class SavedValues:
             return
         import torch
 
+        if self._workers_open:
+            raise RuntimeError("Finish the workers before consuming their saved group")
         if not self.saved_count and not self._fixed_reads:
             raise RuntimeError("No CUDA saves collected from torch_cuda_saved_values")
         if self._owner != (get_ident(), torch.cuda.current_stream(self._device).cuda_stream):
@@ -625,10 +669,12 @@ class SavedValues:
         bounds = span(tensor)
         copied = _overlaps(bounds, self._targets)
         groups = getattr(_collectors, "stack", ())
+        worker_save = False
         if groups:
             owner = (get_ident(), torch.cuda.current_stream(self._device).cuda_stream)
             for group in groups:
-                if group._device != self._device or group._owner != owner:
+                worker_save |= group._worker_owner is not None
+                if group._device != self._device or (group._worker_owner or group._owner) != owner:
                     raise RuntimeError("Collect protected forwards on the same device and CUDA stream")
                 # Torch invokes only the innermost hook. Combine the active
                 # selectors on the original range before making any copy.
@@ -641,6 +687,8 @@ class SavedValues:
         if not copied and bounds[0] < bounds[1] and getattr(_collectors, "reads", ()):
             versions = _read_versions(value, bounds)
         packed = _Packed(tensor, bounds)
+        if worker_save:
+            packed.worker_save = True
         if versions:
             packed.read_versions = versions
         if groups and bounds[0] < bounds[1]:

@@ -64,6 +64,7 @@ def capabilities():
         "saved_group_protection": True,
         "saved_group_snapshot": True,
         "saved_group_workspace": True,
+        "saved_group_workers": True,
         "saved_workspace": True,
         "saved_workspace_call": True,
         "saved_workspace_fixed_reads": True,
@@ -468,9 +469,10 @@ class _WorkerCall:
 class _TorchCudaWorkers:
     """Join independent workers at their last declared uses on the caller stream."""
 
-    def __init__(self, owner, default):
+    def __init__(self, owner, default, saves=None):
         self._owner = owner
         self._default = default
+        self._saves = saves
         self._native_events = {}
         self._native_joined = {}
         self._thread = get_ident()
@@ -508,6 +510,8 @@ class _TorchCudaWorkers:
 
         self._check_owner()
         owner = self._owner
+        if self._saves is not None:
+            self._saves._check_workers(owner.device, owner.cuda_stream)
         if not isinstance(stream, torch.cuda.Stream) or stream.device != owner.device:
             raise TypeError("Expected a Torch CUDA stream on the group's device")
         self._busy = True
@@ -527,7 +531,11 @@ class _TorchCudaWorkers:
                 if native_edge:
                     stream.wait_stream(self._default)
                 try:
-                    yield
+                    if self._saves is not None and caller_edge:
+                        with self._saves._worker(stream.cuda_stream):
+                            yield
+                    else:
+                        yield
                 finally:
                     # Use the same prefix for both recipients, including on
                     # partial failure. Later Torch-only work must not extend it.
@@ -927,7 +935,7 @@ class _TorchCudaWorkers:
 
 
 @contextmanager
-def torch_cuda_workers():
+def torch_cuda_workers(*, saves=None):
     """Join declared CUDA work before leaving an enclosing access or read stage.
 
     Inside the stage, submit independent work with workers.on(stream).
@@ -937,13 +945,22 @@ def torch_cuda_workers():
     With on(), keep shared storage alive in the enclosing stage. For
     independent read-only Torch calls with fresh results, apply() also
     records allocator use. Neither can discover undeclared work.
+
+    Pass the sole enclosing torch_cuda_saved_group(protect=True) as
+    saves to include worker forwards and nested Forge save hooks. Finish
+    the workers before calling consume() on the original stream. Select
+    worker snapshots at forward time. Keep separate workspace aliases
+    fixed and use only autograd operations that return to the caller.
     """
-    _, _, owner, default = _streams()
-    workers = _TorchCudaWorkers(owner, default)
-    try:
-        yield workers
-    finally:
-        workers._close()
+    _, device, owner, default = _streams()
+    if saves is not None and not isinstance(saves, _torch_saved.SavedValues):
+        raise TypeError("Expected a protected Torch CUDA saved group")
+    with saves._workers(device, owner.cuda_stream) if saves is not None else nullcontext():
+        workers = _TorchCudaWorkers(owner, default, saves)
+        try:
+            yield workers
+        finally:
+            workers._close()
 
 
 def torch_cuda_view(array):
@@ -2569,6 +2586,8 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
     once, even when several scopes request it. Strided ranges include gaps.
     Selecting a deferred read leaves the actual handoff to its consumer.
 
+    With protect=True, torch_cuda_workers(saves=group) can also collect
+    joined worker forwards. Other stream switches remain unsupported.
     Use the group's consume() for backward on the collecting stream.
     Keep separate workspace aliases stable through their last use, even
     when a hook takes a snapshot of the same bytes. A fixed_reads declaration
@@ -2584,7 +2603,7 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
     if not isinstance(snapshot, tuple) or snapshot:
         buffers = _snapshot_buffers(snapshot, prog, device, torch, allow_views=True)
         targets = tuple(map(_torch_saved.span, buffers))
-    with _torch_saved.collect(device, current.cuda_stream, targets) as group:
+    with _torch_saved.collect(device, current.cuda_stream, targets, protect=protect) as group:
         if protect:
             with torch.autograd.graph.saved_tensors_hooks(group._pack, _torch_saved._Packed.unpack):
                 yield group
