@@ -109,6 +109,29 @@ def _input_requirement_paths(paths):
     return sorted(kept, key=repr)
 
 
+def _project_reads(reads, shared):
+    """Project each shared guard sequence once, keeping its member bindings."""
+    from taichi_forge_runtime._dimensions import extent_dependencies
+
+    requirements, keys = {}, set()
+    for name, paths in reads.items():
+        # Only interned tuples have build-long immutable ownership. The
+        # identity lookup cannot merge numerically equal, differently typed
+        # tests. Retain the original in the cache to pin that identity.
+        cached = shared.get(id(paths)) if isinstance(paths, tuple) else None
+        if cached is None:
+            projected = _input_requirement_paths(paths)
+            dependencies = {key for path in projected for expression, _ in path
+                            for key in extent_dependencies(expression)}
+            if isinstance(paths, tuple):
+                shared[id(paths)] = paths, projected, dependencies
+        else:
+            _, projected, dependencies = cached
+        requirements[name] = projected
+        keys.update(dependencies)
+    return requirements, keys
+
+
 class _EntryResources:
     """Index the parts of one resolved owner schema used by entry projection."""
 
@@ -2501,6 +2524,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     if log:
         log.stage("build numerical entries and resource contracts")
     shared_entries, pyfunc_kernels, closure_kernels = {}, {}, {}
+    projected_reads = {}
     # Only completed storage records enter the optional indexed slot pool.
     # Code identity, binding checks and layout selection remain independent.
     capture_slots = getattr(projection, "capture_slots", None)
@@ -3194,7 +3218,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if dynamic_presence:
                     manifest["version"] = max(63, manifest["version"])
                 reads = contract.get("input_requirements", {})
-                requirements = {key: _input_requirement_paths(paths) for key, paths in reads.items()}
+                requirements, guard_keys = _project_reads(reads, projected_reads)
                 assertions = contract.get("static_assertions", {})
                 if assertions:
                     manifest["version"] = max(106, manifest["version"])
@@ -3227,13 +3251,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     manifest["version"] = max(64, manifest["version"])
                 from taichi_forge_runtime._dimensions import extent_dependencies
 
-                guard_keys = {
-                    key
-                    for paths in (*requirements.values(), *assertions.values())
-                    for branch in paths
-                    for expression, _ in branch
-                    for key in extent_dependencies(expression)
-                }
+                guard_keys.update(key for paths in assertions.values() for branch in paths
+                                  for expression, _ in branch for key in extent_dependencies(expression))
                 guard_values = {
                     key: dict(path=list(environment._paths[key]),
                               **nullable_capture(compilation_schema[key]))
@@ -3680,6 +3699,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         if any(hashlib.sha256(path.read_text(encoding="utf8").encode("utf8")).hexdigest() != manifest["sources"][name]
                for name, path, *_ in sources):
             raise PackageExportError("Source changed during unified export")
+        # All entry and binding projections are complete. The archive uses
+        # their sealed contracts, never another candidate search or witness.
+        projected_reads.clear()
+        compilation.release_candidates()
+        owner_graph = owner = environment = expanded = compilation_schema = None
+        contexts = compiled_definitions = None
         return projection.finish(module, manifest, payloads)
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".forge-package-", dir=output.parent))

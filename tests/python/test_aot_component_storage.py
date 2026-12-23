@@ -183,6 +183,35 @@ def test_input_path_storage_preserves_order_multiplicity_and_private_inspection(
     reject(bad)
 
 
+def test_portable_sealing_reuses_row_storage_without_aliasing_binding_maps():
+    from taichi_forge.aot._package import _project_reads
+    from taichi_forge.aot._package_compilation import PackageCompilation
+
+    compilation = PackageCompilation(portable=True)
+    a, b = [["dim", "a"], True], [["dim", "b"], False]
+    first = dict(captures=[["x", ["value", "i32", []]]], access_paths={"x": ["child", "field"]},
+                 input_requirements={"x": [[a, b], [a]], "y": [[a, b]]})
+    other = deepcopy(first)
+    before = json.dumps(first)
+    compilation.retain_contract(first)
+    compilation.retain_contract(other)
+    assert first["captures"] is not other["captures"]
+    assert first["captures"][0] is other["captures"][0]
+    assert first["access_paths"] is not other["access_paths"]
+    assert first["access_paths"]["x"] is other["access_paths"]["x"]
+    reads = first["input_requirements"]
+    assert reads["x"][0] is reads["y"][0]
+    memo = {}
+    left, dependencies = _project_reads(reads, memo)
+    right, _ = _project_reads(other["input_requirements"], memo)
+    assert len(memo) == 2 and left["x"] is right["x"]
+    assert dependencies == {"a", "b"} and _project_reads({"x": reads["x"]}, memo)[1] == {"a"}
+    other["access_paths"].clear()
+    compilation.release_candidates()
+    assert not compilation._contract_rows and not compilation._input_paths
+    assert json.dumps(first) == before
+
+
 def test_sealed_package_paths_share_storage_before_projection():
     from taichi_forge.aot._component import _ComponentCode
     from taichi_forge.aot._package import _input_requirement_paths, _same_entry_contract

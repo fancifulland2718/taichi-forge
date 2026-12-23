@@ -52,6 +52,7 @@ class PackageCompilation(FunctionLibrary):
         self.capture_scope = None
         self.entry_scopes = {}
         self._input_paths = {}
+        self._contract_rows = {}
 
     def __enter__(self):
         from ._component import _definition_digests
@@ -189,26 +190,51 @@ class PackageCompilation(FunctionLibrary):
                 # Function already owns its body and needs no callback lease.
                 function.compiled = {}
 
+    def _frozen_row(self, row):
+        """Intern only plain immutable JSON arrays after sealing a contract."""
+        if not isinstance(row, list):
+            return row
+        from ._package_capture_cache import _tuples
+
+        key = json.dumps(row, separators=(",", ":")).encode("ascii")
+        stored = self._contract_rows.get(key)
+        if stored is None:
+            stored = _tuples(row)
+            try:
+                hash(stored)
+            except TypeError:
+                return row  # A nested mapping still needs private ownership.
+            self._contract_rows[key] = stored
+        return stored
+
+    def retain_contract(self, contract):
+        if not self.portable:
+            return
+        # Individual array rows are read-only on the sealed side. Keep each
+        # entry's mutable maps and ordered columns. Rebinding and public
+        # inspection go through code.contract and get fresh JSON values.
+        for column in ("captures", "methods", "functions", "dense_access", "resource_conditions"):
+            rows = contract.get(column)
+            if rows:
+                contract[column] = [self._frozen_row(row) for row in rows]
+        for column in ("access_paths", "members", "dimensions"):
+            items = contract.get(column)
+            if items:
+                contract[column] = {key: self._frozen_row(row) for key, row in items.items()}
+        self.retain_input_paths(contract)
+
     def retain_input_paths(self, contract):
-        """Share only immutable read conditions in sealed, build-owned entries."""
         reads = contract.get("input_requirements")
         if not reads or not self.portable:
             return
-        from ._package_capture_cache import _tuples
-
         for name, paths in reads.items():
-            # An outlined call can repeat a long chain of parent guards for
-            # hundreds of members. Preserve order, multiplicity and scalar
-            # types (e.g. False and 0 compare equal as Python tuple keys).
-            # These are plain JSON arrays after both capture and recovery.
+            # Match complete alternatives first. Different alternatives can
+            # still reuse their long ordered branches across render variants.
             key = json.dumps(paths, separators=(",", ":")).encode("ascii")
             stored = self._input_paths.get(key)
             if stored is None:
-                stored = _tuples(paths)
-                try:
-                    hash(stored)
-                except TypeError:
-                    # Leave unexpected mutable values to ordinary validation.
+                stored = tuple(self._frozen_row(path) for path in paths)
+                if any(not isinstance(path, tuple) for path in stored):
                     continue
                 self._input_paths[key] = stored
             reads[name] = stored
@@ -222,7 +248,7 @@ class PackageCompilation(FunctionLibrary):
             raise RuntimeError("Package compilation cannot retire a caller-owned kernel")
         symbol = definition_symbol(code)
         code.export(self.module, symbol)
-        self.retain_input_paths(self.module._component_entries[symbol]["contract"])
+        self.retain_contract(self.module._component_entries[symbol]["contract"])
         if self.capture_scope is not None:
             self.capture_cache.remember_capture(self.capture_scope, code, self.module, symbol)
         if self.object_kernel is code.kernel:
@@ -249,9 +275,11 @@ class PackageCompilation(FunctionLibrary):
         return self.exported[(code.kernel, code.key)]
 
     def effects(self, identity):
-        if identity not in self.resource_effects:
-            self.resource_effects[identity] = self.module._aot_builder._kernel_resource_effects(self.exported[identity])
-        return self.resource_effects[identity]
+        # package_effects projects the full compiler metadata once per
+        # physical entry. All bindings then use the manifest's access facts.
+        if identity in self.resource_effects:
+            return self.resource_effects.pop(identity)
+        return self.module._aot_builder._kernel_resource_effects(self.exported[identity])
 
     def discard_capture(self, kernel):
         """Retire build-owned IR after an inadmissible resource selection.
@@ -282,26 +310,34 @@ class PackageCompilation(FunctionLibrary):
                 else:
                     gc.disable()
 
-    def _release(self):
-        from taichi_forge.lang import impl
-
-        if self._released:
-            return
+    def release_candidates(self):
+        """Finish exploration before allocating the archive and link tables."""
+        for kernel in self.kernels.values():
+            kernel._component_candidates.clear()
         self.candidate_indices.clear()
+        self.entry_scopes.clear()
+        self._contract_rows.clear()
+        self.resource_effects.clear()
+        self.static_preparation = None
         self._input_paths.clear()
         self.dense_projections.clear()
         self.dense_placements.clear()
         if self.dense_member_access is not None:
             self.dense_member_access.clear()
         self.dense_recipe_versions.clear()
+
+    def _release(self):
+        from taichi_forge.lang import impl
+
+        if self._released:
+            return
+        self.release_candidates()
         # Also release incomplete definitions after a failed build. This never
         # clears user caches or touches submitted executable handles.
         for kernel in self.kernels.values():
             kernel.compiled_kernels.clear()
             kernel.kernel_cpp = None
-            kernel._component_candidates.clear()
         self.exported.clear()
-        self.resource_effects.clear()
         self._retained_functions.clear()
         self._release_functions()
         self.functions.clear()
@@ -309,7 +345,6 @@ class PackageCompilation(FunctionLibrary):
         self._function_templates.clear()
         self._bodies.clear()
         self.kernels.clear()
-        self.static_preparation = None
         if self.module is not None:
             # Failed builds may have exported a native asset before its Python
             # contract validation failed. Drop the build-owned builder as well.
