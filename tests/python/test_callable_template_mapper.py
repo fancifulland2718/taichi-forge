@@ -337,3 +337,42 @@ def test_scalar_projection_preserves_other_reads_and_unknown_guards():
     for x in (2, 3):
         assert signed(0, x) == 1.0
     assert len(signed._primal.mapper.mapping) == 5
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_nested_static_arms_keep_every_reachable_read():
+    @ti.kernel
+    def choose(outer: ti.template(), inner: ti.template(), x: ti.template()) -> ti.i32:
+        result = 1
+        if ti.static(outer):
+            if ti.static(inner):
+                result = x
+        else:
+            result = x + 1
+        return result
+
+    for x in (2, 3):
+        assert choose(True, False, x) == 1
+        assert choose(True, True, x) == x
+        assert choose(False, False, x) == x + 1
+        assert choose(False, True, x) == x + 1
+    # A read in the outer else must survive even if inner is false.
+    assert choose._primal.mapper.lookup((False, False, 2))[0] != choose._primal.mapper.lookup((False, False, 3))[0]
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_guarded_field_templates_keep_resource_identity():
+    @ti.kernel
+    def read(enabled: ti.template(), field: ti.template()) -> ti.i32:
+        if ti.static(enabled):
+            return field[None]
+        else:
+            return 0
+
+    a = ti.field(ti.i32, shape=())
+    b = ti.field(ti.i32, shape=())
+    a[None], b[None] = 2, 3
+    assert read(False, a) == read(False, b) == 0
+    assert read(True, a) == 2
+    assert read(True, b) == 3
+    assert len(read._primal.mapper.mapping) == 4

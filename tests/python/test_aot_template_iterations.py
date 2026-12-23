@@ -40,8 +40,8 @@ def produce(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(src))
     monkeypatch.delitem(sys.modules, path.stem, raising=False)
 
-    def build(label, rows, call, *, helper="", fresh=False):
-        path.write_text(MODEL.replace("ROWS", rows).replace("CALL", call) + helper, encoding="utf8")
+    def build(label, rows, call, *, helper="", fresh=False, source=MODEL):
+        path.write_text(source.replace("ROWS", rows).replace("CALL", call) + helper, encoding="utf8")
         cache = tmp_path / ("other" if fresh else "cache")
         dest = tmp_path / label
         try:
@@ -52,6 +52,41 @@ def produce(tmp_path, monkeypatch):
         return dest, data["base"], json.loads((cache / "unified/latest.json").read_bytes())["produce"]
 
     return build
+
+
+def test_legal_rows_and_live_scalar_implementations_are_independent(produce):
+    source = MODEL.replace("(x + self.bias[None]) * scale", "x + self.bias[None]").replace("y = -y", "y = -y * scale")
+    initial = ((2, False), (3, False), (2, True))
+    extra = (*initial, (4, False))
+    active = (*extra, (4, True))
+    for label, rows, restores, emissions in (
+        ("initial", initial, 0, 2),
+        ("extra", extra, 2, 0),
+        ("active", active, 2, 1),
+        ("back", initial, 2, 0),
+        ("clean", active, 0, 3),
+    ):
+        dest, base, stats = produce(label, repr(rows), "result.append(self.evaluate(x, row[0], row[1]))",
+                                    fresh=label == "clean", source=source)
+        cases = base["function_entries"]["scheduled.Model.evaluate"]["owners"]["scheduled.Model"]
+        assert len(cases) == len(rows)
+        assert len(base["entries"]) == restores + emissions
+        assert stats["unified_capture_restores"] == restores
+        assert stats["unified_root_emissions"] == emissions
+        if label not in ("initial", "clean"):
+            assert stats["rebuilt_public_root"] == "scheduled"
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            assert model.collect(7) == [-7 * scale if negate else 7 for scale, negate in rows]
+            for scale, negate in set((*active, (5, False), (3, True))) - set(rows):
+                with pytest.raises(ValueError, match="definition-proven domain"):
+                    model.evaluate(7, scale, negate)
+    root = dest.parent
+    assert (root / "initial/code.tcm").read_bytes() == (root / "extra/code.tcm").read_bytes()
+    assert (root / "initial/package.json").read_bytes() != (root / "extra/package.json").read_bytes()
+    for member in ("code.tcm", "package.json"):
+        for left, right in (("active", "clean"), ("initial", "back")):
+            assert (root / left / member).read_bytes() == (root / right / member).read_bytes()
 
 
 def test_iteration_rows_preserve_correlations_and_order(produce):
