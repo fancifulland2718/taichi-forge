@@ -194,7 +194,8 @@ class Case:
         conditional = mode.startswith("conditional_")
         loop_only = mode.startswith("looponly_")
         separate = mode.startswith("separate_")
-        adaptive = loop_only or separate or mode.startswith("adaptive_")
+        full_cycle = mode.startswith("fullcycle_")
+        adaptive = loop_only or separate or full_cycle or mode.startswith("adaptive_")
         if conditional or adaptive:
             mode = mode.split("_", 1)[1]
         tail_only = mode.startswith("tail_")
@@ -210,6 +211,10 @@ class Case:
         start = perf_counter_ns()
         if conditional:
             with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = make_case(*params, maskable=True)
+        elif full_cycle:
+            # Retain the same joined recording but always measure twelve cycles.
+            with patch.object(_graph, "_RotatingChoicePolicy", _graph._ObservedControlPolicy):
                 self.g, self.bound, self.data = make_case(*params, maskable=True)
         elif loop_only or separate:
             # Same policy, bindings and arms. Disable only the combined idle graph.
@@ -375,6 +380,7 @@ def main():
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
                             "adaptive_reuse_ordered", "looponly_reuse_ordered", "separate_reuse_ordered",
+                            "fullcycle_reuse_ordered", "fullcycle_direct", "fullcycle_public",
                             "separate_direct", "separate_public", "conditional_public", "adaptive_public"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)

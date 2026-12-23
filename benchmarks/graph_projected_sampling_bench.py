@@ -48,7 +48,8 @@ class Case:
         conditional = label.startswith("conditional_")
         loop_only = label.startswith("looponly_")
         separate = label.startswith("separate_")
-        adaptive = loop_only or separate or label.startswith("adaptive_")
+        full_cycle = label.startswith("fullcycle_")
+        adaptive = loop_only or separate or full_cycle or label.startswith("adaptive_")
         if conditional or adaptive:
             label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
@@ -74,6 +75,10 @@ class Case:
         start = perf_counter_ns()
         if conditional:
             with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        elif full_cycle:
+            # Retain the same joined recording but always measure twelve cycles.
+            with patch.object(_graph, "_RotatingChoicePolicy", _graph._ObservedControlPolicy):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif loop_only or separate:
             # Same policy, bindings and arms. Disable only the combined idle graph.
@@ -167,7 +172,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 count, _, pending = refs[i % len(refs)][0]
                 assert self.data["predicate"][None] == pending
-                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_")):
+                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_")):
                     assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
@@ -185,6 +190,7 @@ class Case:
         submit, tail, poll, whole = np.asarray(self.costs[1:]).T / 1000
         print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
                               comparison=comparison, mean_us=float(whole.mean()), worst_us=float(whole.max()),
+                              reference_sweeps=[int(row[0]) for row, _ in refs],
                               submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
                               poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
@@ -211,7 +217,10 @@ def main():
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
+                            "fullcycle_ordered", "fullcycle_direct",
                             "looponly_ordered", "separate_ordered", "separate_direct"))
+    p.add_argument("--load-profile", choices=("mixed", "short", "long"), default="mixed",
+                   help="Change early-exit frequency without changing the sweep budget or display cadence")
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")
@@ -241,7 +250,12 @@ def main():
     if a.ratio and a.size > np.iinfo(np.int32).max // 10000:
         p.error("basis-point conversion must fit in int32")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
-    loads = np.array([-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5], np.float32)
+    profiles = {
+        "mixed": [-1, 1, 4096, 2.0 ** -10, 0, 2048, 0.5],
+        "short": [-1, 0, 2.0 ** -10, 0, 0, 0, 0],
+        "long": [4096, 2048, 4096, 2048, 4096, 2048, 4096],
+    }
+    loads = np.array(profiles[a.load_profile], np.float32)
     refs = [reference(load, a.size, a.budget) for load in loads]
     totals = [int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD))) for _, x in refs]
     timed = 1 + a.samples * a.rounds
