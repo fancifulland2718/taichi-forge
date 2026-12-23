@@ -18636,6 +18636,27 @@ def test_package_specialization_policy_uses_native_task_and_format_contract(tmp_
     assert not specialization_entries(tmp_path, "x64", entries)
 
 
+def test_package_prepare_consults_declarations_only_for_integer_scalars():
+    from taichi_forge_runtime.aot._package_calls import specialization_constant_args
+
+    class Schema(dict):
+        def items(self):
+            raise AssertionError("unexpected nested declaration search")
+
+    schema = Schema(flag=dict(kind="value", dtype="u8", input_presence=True))
+    contract = dict(arguments=[dict(name="n", kind="value", dtype="i32")], captures=[
+        dict(name="rows", kind="dimension", dtype="i32"),
+        dict(name="field", kind="dense_field", path=["child", "field"]),
+        dict(name="gain", kind="value", dtype="f32", path=["child", "gain"]),
+        dict(name="vector", kind="value", dtype="i32", element_shape=[2]),
+        dict(name="fixed", kind="value", dtype="i32", prepare_static=[["int", 1]]),
+        dict(name="flag", kind="value", dtype="u8"),
+    ])
+    assert specialization_constant_args(contract, schema, {}) == (1, 5, 6)
+    schema["flag"]["input_presence"] = False
+    assert specialization_constant_args(contract, schema, {}) == (1, 5)
+
+
 def test_package_fixed_policy_requires_matching_scalar_declaration():
     from taichi_forge_runtime.aot._package_calls import specialization_constant_args
 

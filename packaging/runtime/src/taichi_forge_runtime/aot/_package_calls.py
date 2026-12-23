@@ -65,6 +65,11 @@ def specialization_constant_args(contract, owner_schema, owners=None):
         if capture["kind"] == "dimension" or "prepare_static" in capture:
             result.append(index)
             continue
+        # Declaration paths can only qualify scalar integers. Resource
+        # captures still go through admission, layout and binding checks.
+        if (capture["kind"] != "value" or capture.get("element_shape")
+                or capture.get("dtype") not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")):
+            continue
         name = capture["name"]
         declaration = owner_schema.get(name, {})
         capture_path = tuple(capture.get("path", (name,)))
@@ -90,19 +95,16 @@ def specialization_constant_args(contract, owner_schema, owners=None):
                 # qualify only this local view, never mutate the shared schema.
                 declaration = {**declaration, "path": capture_path}
         declared_path = tuple(declaration.get("path", (name,)))
-        if (capture["kind"] == "value" and capture.get("dtype") == "i32"
-                and not capture.get("element_shape") and capture_path == declared_path
+        if (capture["dtype"] == "i32" and capture_path == declared_path
                 and declaration.get("kind") == "static"
                 and declaration.get("dynamic_storage_condition") is True):
             # Optional storage shares producer code across layouts. Its declared
             # presence is fixed for this binding just like its resource handles.
             result.append(index)
-        elif (capture["kind"] == declaration.get("kind") == "value"
+        elif (declaration.get("kind") == "value"
                 and (declaration.get("affects_plan") is True
                      or declaration.get("input_presence") is True)
-                and capture.get("dtype") in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
                 and capture["dtype"] == declaration.get("dtype")
-                and not capture.get("element_shape")
                 and not declaration.get("element", {}).get("element_shape")
                 and capture_path == declared_path):
             result.append(index)
