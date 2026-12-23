@@ -193,6 +193,24 @@ class OwnerGuard:
             if isinstance(value, (tuple, list)) and all(isinstance(x, str) for x in value):
                 paths.add(tuple(value))
 
+        def visit_sequence(value, dimensions, symbols):
+            # Branch alternatives can repeat the same extent thousands of
+            # times. Resolve its ABI name once in this sequence. A nested
+            # record goes through visit() with its own predicates and scope.
+            if len(value) == 2 and value[0] == "dim" and isinstance(value[1], str):
+                name = value[1]
+                if name not in symbols:
+                    symbols.add(name)
+                    declaration = (dimensions or {}).get(name)
+                    path(declaration["path"] if declaration else
+                         getattr(owner, "_forge_package_dimension_paths", {}).get(name, (name,)))
+                return
+            for child in value:
+                if isinstance(child, (list, tuple)):
+                    visit_sequence(child, dimensions, symbols)
+                elif isinstance(child, dict):
+                    visit(child, dimensions)
+
         def visit(value, dimensions=None):
             if isinstance(value, dict):
                 # Match capture/admission's declared short circuit. An inactive
@@ -229,15 +247,7 @@ class OwnerGuard:
                     else:
                         visit(child, dimensions)
             elif isinstance(value, (tuple, list)):
-                if len(value) == 2 and value[0] == "dim" and isinstance(value[1], str):
-                    # Relation symbols are ABI names, not necessarily owner
-                    # attributes. Observe the same path capture_value reads;
-                    # recursive relation declarations are visited separately.
-                    declaration = (dimensions or {}).get(value[1])
-                    path(declaration["path"] if declaration else
-                         getattr(owner, "_forge_package_dimension_paths", {}).get(value[1], (value[1],)))
-                for child in value:
-                    visit(child, dimensions)
+                visit_sequence(value, dimensions, set())
             return True
 
         sequence_owners = {}

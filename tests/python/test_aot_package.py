@@ -20064,6 +20064,45 @@ def test_package_requires_inputs_only_on_distinct_reachable_paths():
         assert required(paths) == required(reduced)
 
 
+def test_package_owner_guard_resolves_dimension_once_per_expression_tree():
+    from types import SimpleNamespace
+
+    from taichi_forge_runtime.aot._package_calls import OwnerGuard
+
+    class Paths(dict):
+        def get(self, name, default):
+            lookups.append(name)
+            return super().get(name, default)
+
+    def record(name):
+        return dict(dimensions={"n": {"path": [name]}}, required_when=conditions)
+
+    lookups = []
+    expr = ["add", ["dim", "n"], ["dim", "n"]]
+    conditions = [[[expr, True]], [[expr, False]]]
+    # A relation is local to its own declaration. The unqualified expression
+    # must still observe the current owner's path, even after a qualified one.
+    admission = dict(input_records=dict(left=record("a"), right=record("b"),
+                                        plain=dict(required_when=conditions)),
+                     optional=dict(presence_conditions=[dict(path=["active"])],
+                                   required_when=[[[["dim", "unused"], True]]]))
+    contract = dict(admission=admission, captures=[])
+    package = SimpleNamespace(_manifest={})
+    for fallback in ("c", "d"):
+        owner = SimpleNamespace(a=1, b=2, c=3, d=4, active=False,
+                                _forge_package_dimension_paths=Paths(n=(fallback,)))
+        lookups.clear()
+        guard = OwnerGuard.for_graph(package, owner, [contract])
+        assert lookups == ["n"]
+        assert guard.matches(owner)
+        for name in ("a", "b", fallback, "active"):
+            original = getattr(owner, name)
+            setattr(owner, name, True if name == "active" else original + 1)
+            assert not guard.matches(owner)
+            setattr(owner, name, original)
+            assert guard.matches(owner)
+
+
 def test_package_admission_reads_record_guards_only_on_reached_branches():
     from types import SimpleNamespace
 
