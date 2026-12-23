@@ -526,7 +526,7 @@ class _TorchCudaWorkers:
                         tensor.record_stream(stream)
                 stage = _torch_saved._ReadStage(inputs)
                 if deferred:
-                    stage = _consume_deferred(stage, deferred, bindings=deferred)
+                    stage = _consume_deferred(stage, deferred)
                 with stage:
                     # Register only once dispatch can start. The original
                     # tickets close on exit, but the group retains the read
@@ -1044,7 +1044,7 @@ def _check_deferred(value, device, torch, allow_strided):
 
 
 @contextmanager
-def _consume_deferred(order, deferred, *, bindings=None):
+def _consume_deferred(order, deferred):
     # Keep the write exclusion through the return event. Validation or
     # ordering failures before entry leave every reservation available.
     entered = False
@@ -1052,9 +1052,10 @@ def _consume_deferred(order, deferred, *, bindings=None):
         with order:
             # Compilation and ordering may run Python after initial validation.
             # Recheck the whole set before activating even one reservation.
-            for item in deferred:
-                value = item._resolve()
-                if bindings is not None and value is not bindings[item]:
+            # A reentrant snapshot can move a still-valid reader, leaving
+            # an already prepared operation bound to the old address.
+            for item, original in deferred.items():
+                if item._resolve() is not original:
                     raise RuntimeError("Deferred read changed during submission")
             for item in deferred:
                 item._active = True
@@ -1078,7 +1079,7 @@ def _resolve_arrays(values, prog, device, torch, deferred=None):
             if deferred is None:
                 raise TypeError("Pass a deferred read only as a read input")
             resolved = value._resolve()
-            deferred.append(value)
+            deferred.setdefault(value, resolved)
         else:
             continue
         if converted is None:
@@ -1232,7 +1233,7 @@ def _readback(sources, pipeline, pack, as_values):
         raise TypeError("Expected a nonempty tuple or list of CUDA readback sources")
     prog, device, current, default = _streams()
     sources = tuple(sources)
-    deferred = []
+    deferred = {}
     values = _resolve_arrays(sources, prog, device, torch, deferred)
     native = False
     dtype = None
@@ -1270,8 +1271,7 @@ def _readback(sources, pipeline, pack, as_values):
                 event = torch.cuda.Event()
             order = pipeline._stage(current, [(lo, hi, False) for lo, hi in bounds], completion=event)
         if deferred:
-            bindings = {src: val for src, val in zip(sources, values) if isinstance(src, _DeferredRead)}
-            order = _consume_deferred(order, bindings, bindings=bindings)
+            order = _consume_deferred(order, deferred)
         with order:
             if native and pipeline is not None:
                 pipeline._pin_foreign(current, values, ())
@@ -1318,7 +1318,7 @@ def _torch_access(tensors, reads, writes, *, backward=False, across_stages=False
     import torch
 
     prog, device, current, default = _streams()
-    deferred = []
+    deferred = {}
     if not isinstance(reads, (tuple, list)) or not isinstance(writes, (tuple, list)):
         raise TypeError("Pass reads and writes as tuples or lists")
     if across_stages:
@@ -1348,10 +1348,7 @@ def _torch_access(tensors, reads, writes, *, backward=False, across_stages=False
     if backward:
         order = _disjoint_order(order, sources, targets, "Backward")
     if deferred:
-        # A nested snapshot during registration can rebind a reservation
-        # before the return dependency has been installed.
-        bindings = dict(zip(deferred, sources)) if across_stages else None
-        order = _consume_deferred(order, deferred, bindings=bindings)
+        order = _consume_deferred(order, deferred)
     if declared and not backward:
         with _torch_saved.external_access(sources, targets) as spans, order:
             with _torch_saved._ReadStage(sources, shared=spans if across_stages else None):
@@ -1394,7 +1391,7 @@ def _snapshot_buffers(snapshot, prog, device, torch, *, allow_views=False):
     if isinstance(snapshot, (torch.Tensor, Ndarray, ExternalDenseView, _DeferredRead)):
         raise TypeError("Pass a sequence of snapshot buffers")
     # Selecting a queued input does not enter its read stage or cancel it.
-    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch, [] if allow_views else None)
+    buffers = _resolve_arrays(tuple(snapshot), prog, device, torch, {} if allow_views else None)
     for tensor in buffers:
         if not isinstance(tensor, torch.Tensor) or tensor.device != device:
             raise TypeError(f"Expected snapshot buffers on {device}")
@@ -1849,8 +1846,9 @@ class _Layout:
                 if reserved is None:
                     reserved = []
                 reserved.append(slot)
-                deferred.append(value)
-                value = value._resolve()
+                resolved = value._resolve()
+                deferred.setdefault(value, resolved)
+                value = resolved
             if isinstance(value, torch.Tensor):
                 if value.device != device:
                     raise ValueError(f"Argument {index} must be on {device}")
@@ -1991,7 +1989,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
         return 0 if pack_inputs else None
     prog, device, caller, default = _streams()
     pending = []
-    deferred = []
+    deferred = {}
     scratch = {} if pack_inputs else None
     ranges = [] if pipeline is not None else None
     for function, args in commands:
@@ -2570,7 +2568,7 @@ class _TorchCudaPipeline:
             if not reads and not writes:
                 raise ValueError("Declare the tensors read or written by this stage")
             prog, device, stream, _ = _streams()
-            deferred = []
+            deferred = {}
             sources = _resolve_arrays(reads, prog, device, torch, deferred)
             targets = _resolve_arrays(writes, prog, device, torch)
             converted = sources is not reads or targets is not writes

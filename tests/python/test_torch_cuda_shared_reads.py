@@ -103,11 +103,19 @@ def test_shared_read_preflight_failure_and_partial_submission():
     assert copied.eq(1).all()
 
 
+@ti.kernel
+def _copy(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+    for i in dst:
+        dst[i] = src[i]
+
+
+@pytest.mark.parametrize("mode", ["shared", "access", "pipeline", "batch", "readback"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_shared_read_rechecks_replacement_during_stream_registration(monkeypatch):
+def test_read_rechecks_replacement_during_stream_registration(monkeypatch, mode):
     torch = _torch()
     x = torch.ones(16, device="cuda")
     read = ti.interop.defer_torch_cuda_read(x)
+    out = torch.zeros_like(x)
     record = torch.Tensor.record_stream
     changed = []
 
@@ -120,9 +128,17 @@ def test_shared_read_rechecks_replacement_during_stream_registration(monkeypatch
 
     with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="changed during"):
         patch.setattr(torch.Tensor, "record_stream", rebind)
-        with ti.interop.torch_cuda_access(reads=(read,), across_stages=True):
-            pytest.fail("stale source")
-    assert not read.closed
+        if mode == "batch":
+            ti.interop.launch_torch_batch([(_copy, (read, out))])
+        elif mode == "pipeline":
+            with ti.interop.torch_cuda_pipeline() as pipe:
+                pipe.apply(torch.clone, read)
+        elif mode == "readback":
+            ti.interop.torch_cuda_readback([read])
+        else:
+            with ti.interop.torch_cuda_access(reads=(read,), across_stages=mode == "shared"):
+                pytest.fail("stale source")
+    assert not read.closed and not out.count_nonzero()
     x.zero_()
     with ti.interop.torch_cuda_access(reads=(read,), across_stages=True) as (result,):
         assert result.eq(1).all()
