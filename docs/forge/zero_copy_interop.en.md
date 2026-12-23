@@ -639,6 +639,10 @@ assert total.item() == 7168
   the guards and owner but never invokes the rejected cleanup. In this
   recovery case the queue may wait for the entire worker stream.
 
+At limit one, `final_read` waits for capacity before starting the next
+reader. A manual `defer` can already have submitted another reader by
+then. Use the benchmark’s `admitted` control for the same ordering.
+
 Run `python benchmarks/torch_cuda_retirements.py` with `--limit 1` or
 `--limit 4`, with and without `--cycles 0`. The comparison includes the
 final drain and checks the readers' sums after the old buffers are cleared.

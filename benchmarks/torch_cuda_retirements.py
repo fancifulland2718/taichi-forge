@@ -3,6 +3,8 @@
 Compare an immediate wait, a cleanup queue and two protected paths.
 Guarded manually holds a reservation until cleanup. Final orders the last
 read and manages the reservation as part of the same operation.
+At limit one, admitted drains before launching the next manual reader.
+Compare capacity and drain waits together for this control.
 The reported time includes the final drain. Wait counts measure event
 synchronization calls, not the time stalled or device-wide barriers.
 """
@@ -68,7 +70,7 @@ def main():
                         observe(value)
                     del value
                 else:
-                    loan = ti.interop.defer_torch_cuda_read(buf.array) if mode == "guarded" else None
+                    loan = ti.interop.defer_torch_cuda_read(buf.array) if mode in ("guarded", "admitted") else None
 
                     def release(owner=buf, reservation=loan):
                         if reservation is not None:
@@ -76,6 +78,10 @@ def main():
                         owner.close()
 
                     try:
+                        # At limit one the queue can release only its sole
+                        # entry. Match final_read admission before dispatch.
+                        if mode == "admitted" and queue.pending:
+                            queue.drain()
                         reader.wait_stream(default)
                         with torch.cuda.stream(reader):
                             observe(buf.view)
@@ -99,10 +105,12 @@ def main():
 
     with torch.cuda.stream(default):
         modes = ["immediate", "deferred", "guarded", "final"]
+        if args.limit == 1:
+            modes.append("admitted")
         for mode in modes:
             run(mode)
         samples = {mode: [] for mode in modes}
-        for i in range(8):
+        for i in range(2 * len(modes)):
             offset = i % len(modes)
             for mode in modes[offset:] + modes[:offset]:
                 samples[mode].append(run(mode))
