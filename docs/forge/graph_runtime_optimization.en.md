@@ -711,7 +711,13 @@ Exclusive storage protects a single shared recording. Otherwise the
 first four distinct destinations get one recording each. Later destinations
 use the original segments without evicting a recording or reducing ticket
 capacity. CUDA keeps its existing sampling path. Exact tickets can still
-cause backpressure. A display request with no free slot remains pending.
+cause backpressure. A display request with no available slot remains pending.
+
+For JIT `"latest"` and `"requested"` submissions, a completed display-only
+packet retains its slot during preparation. A missing argument or invalid
+shape leaves that packet readable and the request armed. Replacing it
+requires no extra readback. Once execution may write the slot, a launch
+error cannot safely restore the old bytes.
 
 Set `TI_GRAPH_OBSERVATION_SLOTS=8` before starting each process.
 
@@ -886,9 +892,17 @@ and divides by the total step count, excluding gaps between batches.
 A missed capture invalidates a mismatched sample. A gap over 1 ms within
 a batch or before entering the wait interrupts the comparison.
 
-Four baseline units precede the comparison. The first unit on each
-route is excluded from the decision. At least four of five masked timings
-must improve on the conditional median by more than 10%. Reuse lasts at
+For a joined CUDA loop and terminal choice with **rotating** observations,
+a unit is one complete cycle. After one warmup cycle per route, compare
+masked, conditional, conditional, masked. Both routes see early and late
+cycles and odd and even cycles. Choose early only if the slower cycle on one
+route beats the faster one on the other by more than 20%. A warm review
+uses the reverse assignment and can only renew the same clear winner.
+A reversal at review or an inconclusive comparison needs all 12 cycles.
+
+Other trials start with four conditional units. A full comparison drops
+the first unit on each route and requires at least four of five masked
+timings to beat the conditional median by more than 10%. Reuse lasts at
 most 48 batches in whole units, less after repeated slowdowns.
 Timing includes host submission and completion waits, so unrelated host
 delays may affect selection. Trials cost capture time and cache storage.
@@ -897,13 +911,19 @@ Keep a fixed route if an occasional long batch would be unacceptable.
 Compare the same maskable loop with selection disabled (`conditional_*`)
 and enabled (`adaptive_*`). Use `looponly_*` to vary only the loop and
 `separate_*` to include the terminal choice with separate recordings.
-All four use the same counted sweep for projection. The benchmark reports
+Use `fullcycle_*` for the joined recording with the original 12-cycle
+comparison. These modes use the same counted projection sweep.
+Use `--load-profile short` or `--load-profile long` to change early exits
+with a fixed budget. `reference_sweeps` reports useful iterations for each
+input, excluding inactive work issued by masked or unrolled schedules.
+The benchmark reports
 `comparison.idle_choice` after a successful joined masked launch.
 `comparison.arm_trial` also covers a separate masked arm cache.
 Neither flag identifies the winning schedule.
 The guarded, unrolled and fused controls change the implementation.
 The default request rotates across eight positions in a batch. This
-takes 16 batches to recognize and another 96 to decide. Add `--fixed`
+takes 16 batches to recognize, then 48 to choose a clear winner or 96
+for the full comparison. A warm review can finish in 32. Add `--fixed`
 for the first position or `--off` for no requests. Run one mode per
 process to compare construction, first use and `inclusive_us`.
 
@@ -937,12 +957,36 @@ baseline and segmented checks still take five for retry and three for
 projection. Counts from the extra verification steps depend on which
 schedule executes after the change in wait cadence.
 
-With rotating requests and interleaved modes, joining reduced mean step
+With the original 12-cycle comparison, rotating requests and interleaved
+modes, joining reduced mean step
 time from 251 to 243 µs for retry and 147 to 142 µs for projection, but
 the medians rose from 257 to 269 and 183 to 193 µs. In an earlier run,
 comparing separate arm trials with loop-only trials reduced mean step
 time from 281 to 244 µs and 170 to 145 µs. Measure the full distribution
 before replacing specialized paths.
+
+To isolate trial duration, keep the joined recording and rotate one request
+per eight-step batch. The following runs interleaved the three modes in
+each row for 192 batches on the same RTX 5090 with three slots. Values
+are mean / P95 microseconds per step including trials, final wait and poll,
+excluding construction and first use.
+
+| Workload | Original 12 cycles | Balanced cycles | Hand-written graph |
+| --- | ---: | ---: | ---: |
+| Retry | 243 / 347 | 217 / 342 | 140 / 145 |
+| Projection | 147 / 232 | 119 / 225 | 60 / 69 |
+
+```bash
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes unrolled_ordered adaptive_reuse_ordered fullcycle_reuse_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes guarded_ordered adaptive_ordered fullcycle_ordered
+```
+
+Both workloads ran 136 masked batches instead of 96. This reduces time
+spent sampling the costlier route. Fixed positions keep the old policy.
+Timings vary with host and device load. In a projection run with
+`--load-profile short --size 1048576 --samples 144`, mean step time rose
+from 322 to 363 µs. Reversing mode order gave 263 to 243 µs. Tail latency
+and speedups at larger sizes remain workload dependent.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
