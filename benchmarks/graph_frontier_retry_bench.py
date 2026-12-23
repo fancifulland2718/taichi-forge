@@ -20,6 +20,8 @@ unrolled_ordered (private state on one ordered stream), or unrolled_public
 (caller-owned state, including every visible write to the count).
 The branch variants keep the expanded traversal but use Graph IF and the
 ordinary record kernel instead of a specialized guarded retry write.
+The loop variants keep Graph IF and put unguarded level kernels inside
+Graph WHILE. They never opt in to speculative masked execution.
 
 With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
@@ -34,7 +36,7 @@ from unittest.mock import patch
 
 import numpy as np
 import taichi_forge as ti
-from graph_frontier_bench import S, V, build, check_entry, is_seed, kernels, reference
+from graph_frontier_bench import S, V, build, check_entry, is_seed, kernels, publish_level, reference, visit_neighbors
 from taichi_forge.graph import _graph
 
 
@@ -101,12 +103,32 @@ def near(distance: V, total: S):
             total[None] += 1
 
 
+def loop_body(side):
+    # These kernels are only valid in the active arm of a device WHILE.
+    # Publication unconditionally advances depth and swaps queue halves.
+    @ti.kernel
+    def expand(distance: V, queue: V, counts: V, depth: S, active: S, limit: S, status: S):
+        for i in range(active[None]):
+            visit_neighbors(distance, queue, counts, depth, limit, i, side)
+
+    @ti.kernel
+    def advance(counts: V, depth: S, active: S, limit: S, status: S):
+        publish_level(counts, depth, active, limit, status)
+
+    return expand, advance
+
+
 def separate_band(mode, carry):
     return mode == "split" or (not carry and mode in ("ordered", "guarded_ordered"))
 
 
 def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
     sampled = storage is None
+    if mode.startswith("loop_"):
+        if maskable:
+            raise ValueError("unguarded levels require an active WHILE iteration")
+        ops = (*ops[:2], *loop_body(a.side))
+        mode = {"loop_single": "direct", "loop_ordered": "reuse_ordered", "loop_public": "public"}[mode]
     minimum = (a.side**2 + 7) // 8
 
     ordered = mode in ("ordered", "guarded_ordered", "reuse_ordered", "guarded_reuse_ordered",
@@ -248,7 +270,7 @@ class Case:
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
         counters = []
-        state = self.data if self.idle or self.mode in ("public", "unrolled_public", "branch_public") else self.g._instance._fixed_runtime_args
+        state = self.data if self.idle or self.mode in ("public", "unrolled_public", "branch_public", "loop_public") else self.g._instance._fixed_runtime_args
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, timed + len(refs)):
                 before = ti.runtime.stats()
@@ -259,10 +281,16 @@ class Case:
                 ticket.wait()
                 terminal, field = refs[i % len(refs)]
                 np.testing.assert_array_equal(self.data["distance"].to_numpy(), field)
+                _, n, err, reached = terminal
+                active = n > 0 and err == 0
+                if "predicate" in self.data:
+                    assert self.data["predicate"][None] == int(active)
+                if "eligible" in self.data:
+                    assert self.data["eligible"][None] == int(active and 8 * reached >= a.side**2)
                 if a.carry:
                     actual = tuple(self.data[k][None] for k in ("depth", "active", "status"))
                     assert (*actual, state["total"][None]) == terminal
-                elif self.mode in ("public", "unrolled_public", "branch_public"):
+                elif self.mode in ("public", "unrolled_public", "branch_public", "loop_public"):
                     assert state["total"][None] == bands[i % len(refs)]
                 counters.append((after.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
                                  after.synchronization.backend_waits - before.synchronization.backend_waits,
@@ -324,6 +352,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "unrolled_single", "unrolled_ordered", "unrolled_public",
+                            "loop_single", "loop_ordered", "loop_public",
                             "block", "segmented", "segmented_ordered", "branch_single", "branch_ordered", "branch_public",
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",

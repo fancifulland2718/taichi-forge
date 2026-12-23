@@ -148,8 +148,10 @@ class Case:
                                  None if not q else r["submitted_command_buffers"] - q["submitted_command_buffers"]))
                 np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[i])
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
+                count, _, pending = refs[i % len(refs)][0]
+                assert self.data["predicate"][None] == pending
                 if self.label.startswith(("conditional_", "adaptive_")):
-                    assert self.data["count"][None] == refs[i % len(refs)][0][0]
+                    assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
             assert not reads.call_count
