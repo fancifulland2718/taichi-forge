@@ -178,11 +178,19 @@ def _method_value_ports(source, host, base, module, owner, method):
     """Prove scalar positions using both source parameters and published value ports."""
     identity = f"{module}.{owner}"
     target = f"{identity}.{method}"
-    # An inherited Host body may call a different override on a second
-    # receiver. Without that dispatch proof use normal declaration discovery.
-    if (set(base["owners"]) != {identity} or module in base.get("host_contexts", {})
+    if (identity not in base["owners"] or module in base.get("host_contexts", {})
             or any(row["definition"].rpartition(".")[0] == module for row in base.get("declaration_factories", ()))):
         return set()
+    if len(base["owners"]) > 1:
+        # An inherited Host body may call a different override. Accept a
+        # separate leaf model only when no other module imports it and no
+        # other receiver in the module can inherit or supply the method.
+        deps = base["dependencies"]
+        if (deps["dynamic_import_sites"] or deps["wildcard_import_sites"] or deps["unresolved_local_imports"]
+                or any(e["module"] == module and e["importer"] for e in deps["import_edges"])
+                or any(name != identity and name.rpartition(".")[0] == module for name in base["owners"])
+                or any(isinstance(n, ast.ClassDef) and (n.bases or n.keywords) for n in ast.walk(source))):
+            return set()
     classes = [n for n in host.body if isinstance(n, ast.ClassDef) and n.name == owner]
     declarations = [n for name, n in _definitions(source.body) if name == f"{owner}.{method}"]
     if len(classes) != 1 or len(declarations) != 1:
@@ -195,21 +203,25 @@ def _method_value_ports(source, host, base, module, owner, method):
     parameters = [*args.posonlyargs, *args.args]
     names = [p.arg for p in parameters]
     body = classes[0].body
+    templates = ()
     symbol = kernel_bindings(body).get(method)
     if symbol:
         symbols = {symbol}
     elif kernel_bindings(body, "method_entry").get(method) == target:
         family = base["function_entries"][target]
-        if (family["parameters"] != names or family["receiver"] != names[0]
+        if (not names or family["parameters"] != names or family["receiver"] != names[0]
                 or set(family["owners"]) != {identity}):
             return set()
+        templates = family["templates"]
         symbols = {case["symbol"] for case in family["owners"][identity]}
+        if not symbols:
+            return set()
     else:
         return set()
     # Template slots can disappear and shift positional ABI indices. Match
     # every distinct implementation by parameter name before projecting.
     ports = {p.arg: p.annotation.attr for p in parameters[1:]
-             if isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
+             if p.arg not in templates and isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
              and _attribute(p.annotation, "ti", p.annotation.attr)}
     for symbol in symbols:
         entry = base["entries"][symbol]
@@ -218,7 +230,7 @@ def _method_value_ports(source, host, base, module, owner, method):
         actual = {a["name"]: a.get("dtype") for a in entry["arguments"]
                   if a["kind"] == "value" and not a.get("element_shape")}
         ports = {name: dtype for name, dtype in ports.items() if actual.get(name) == dtype}
-    return {key for i, name in enumerate(names[1:]) if symbols and name in ports for key in (i, name)}
+    return set(ports) | {i for i, name in enumerate(names[1:]) if name in ports}
 
 
 def _changed_scalars(old, new):

@@ -128,6 +128,97 @@ def test_method_value_edits_skip_declaration_discovery(produce, monkeypatch, key
             assert (dest.parent / left / member).read_bytes() == (dest.parent / right / member).read_bytes()
 
 
+def test_value_edits_in_independent_model_modules(tmp_path, monkeypatch):
+    import subprocess
+
+    src = tmp_path / "src"
+    package = src / "independent_values"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    monkeypatch.syspath_prepend(str(src))
+    ordinary = MODEL.split("    @ti.kernel")[0] + """    @ti.kernel
+    def add(self, x: ti.i32) -> ti.i32:
+        return self.bias[None] + x
+
+    def read(self):
+        return self.add(VALUE)
+"""
+    group = MODEL.replace("ROWS", "((2, True), (3, False))").replace(
+        "CALL", "result.append(self.evaluate(VALUE, row[0], row[1]))")
+    for label, x, y in (("base", 2, 3), ("one", 7, 3), ("both", 2, 8), ("clean", 2, 8)):
+        (package / "plain.py").write_text(ordinary.replace("VALUE", str(x)), encoding="utf8")
+        (package / "group.py").write_text(group.replace("VALUE", str(y)), encoding="utf8")
+        try:
+            with monkeypatch.context() as scoped:
+                if label in ("one", "both"):
+                    def no_worker(*args, **kwargs):
+                        raise AssertionError("an unrelated model forced declaration discovery")
+
+                    scoped.setattr(subprocess, "Popen", no_worker)
+                ti.aot.export_package(importlib.import_module(package.name), tmp_path / label, arch=[ti.cpu],
+                                      artifact_format="unified-bc-library", source_root=src,
+                                      build_cache=tmp_path / ("other" if label == "clean" else "cache"))
+        finally:
+            for name in (package.name, package.name + ".plain", package.name + ".group"):
+                sys.modules.pop(name, None)
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / label) as loaded:
+            assert loaded.module("independent_values.plain").Model().read() == x
+            assert loaded.module("independent_values.group").Model().collect(0) == [-2 * y, 3 * y]
+    for member in ("code.tcm", "package.json"):
+        assert (tmp_path / "both" / member).read_bytes() == (tmp_path / "clean" / member).read_bytes()
+
+
+def test_method_value_projection_requires_an_unambiguous_abi(tmp_path):
+    import ast
+    import hashlib
+    from taichi_forge_build._host_arguments import projected_kernel_calls
+
+    host = tmp_path / "host"
+    host.mkdir()
+    method = """
+    def run(self):
+        return self.apply(True, 3)
+"""
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    @ti.kernel
+    def apply(self, sign: ti.template(), x: ti.i32) -> ti.i32:
+        return x
+""" + method
+    (host / "m.py").write_text(
+        "class Model:\n    apply = _forge_package_runtime.method_entry('m.Model.apply')\n" + method, encoding="utf8")
+    family = dict(receiver="self", parameters=["self", "sign", "x"], templates=["self", "sign"],
+                  owners={"m.Model": [{"symbol": "a"}, {"symbol": "b"}]})
+    deps = dict(dynamic_import_sites=[], wildcard_import_sites=[], unresolved_local_imports=[], import_edges=[])
+    entries = {key: dict(definition="m.Model.apply", arguments=[dict(name="x", kind="value", dtype="i32")])
+               for key in ("a", "b")}
+    base = dict(owners={"m.Model": {}, "other.Unrelated": {}}, dependencies=deps, entries=entries,
+                function_entries={"m.Model.apply": family})
+    digest = hashlib.sha256(ast.dump(ast.parse(source)).encode()).hexdigest()
+
+    def project(args="True, 7"):
+        (tmp_path / "package.json").write_text(json.dumps({"base": base}), encoding="utf8")
+        updated = source.replace("True, 3", args).encode()
+        return projected_kernel_calls(updated, tmp_path, "m.py", digest)
+
+    assert b"self.apply(True, 7)" in project()
+    for args in ("False, 7", "True, 7.0", "True, 1 + 6", "True, 7, 1", "True, *args"):
+        assert project(args) is None
+    entries["b"]["arguments"][0]["dtype"] = "f32"
+    assert project() is None
+    entries["b"]["arguments"][0]["dtype"] = "i32"
+    family["templates"].append("x")
+    assert project() is None
+    family["templates"].pop()
+    for key in ("dynamic_import_sites", "wildcard_import_sites", "unresolved_local_imports", "import_edges"):
+        deps[key].append({"module": "m", "importer": "other"})
+        assert project() is None
+        deps[key].clear()
+    base["owners"]["m.Derived"] = {}
+    assert project() is None
+
+
 def test_iteration_rows_preserve_correlations_and_order(produce):
     call = """scale, negate = row
             gain = scale
