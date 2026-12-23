@@ -475,7 +475,7 @@ bool inside_cpu_range(llvm::CallInst &call, llvm::LoopInfo &loops) {
   return false;
 }
 
-void clean_body(llvm::Function *entry);
+void clean_body(llvm::Function *entry, bool inline_frames);
 
 void select_cpu_calls(llvm::Function &entry,
                       const std::unordered_set<llvm::Function *> &candidates) {
@@ -507,7 +507,7 @@ void select_cpu_calls(llvm::Function &entry,
              inside_cpu_range(*call, loops);
     };
     if (calls.size() > 1 && llvm::all_of(calls, eligible))
-      clean_body(fn);
+      clean_body(fn, /*inline_frames=*/true);
     else
       expand.insert(expand.end(), calls.begin(), calls.end());
   }
@@ -664,7 +664,7 @@ void restore_parallel_locals(llvm::Function &fn) {
   }
 }
 
-void clean_body(llvm::Function *entry) {
+void clean_body(llvm::Function *entry, bool inline_frames) {
   // A helper can contain a folded break or continue. Remove impossible
   // edges before computing loop exits and branch convergence.
   for (auto &bb : *entry)
@@ -678,9 +678,9 @@ void clean_body(llvm::Function *entry) {
       if (llvm::isInstructionTriviallyDead(&inst))
         dead.emplace_back(&inst);
   llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
-  // Forward newly exposed frame transfers with the same rule used by
-  // Produce. Keep any loop-carried values in the structured representation.
-  forward_private_values(*entry);
+  // Resolve newly exposed frame transfers before rebuilding the target IR.
+  // Keep loop-carried values in the structured representation.
+  forward_private_values(*entry, inline_frames);
   fold_empty_ranges(*entry);
 }
 
@@ -2095,7 +2095,7 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
       int(options["llvm_opt_level"]) > 0;
   import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
                  nullptr, share_cpu);
-  clean_body(entry);
+  clean_body(entry, share_cpu);
   restore_parallel_locals(*entry);
   if (!absent_inputs.empty()) {
     for (int slot : absent_inputs) {
