@@ -1,4 +1,5 @@
 #include "taichi/codegen/cpu/codegen_cpu.h"
+#include "taichi/codegen/llvm/forward_private_values.h"
 #include "taichi/runtime/llvm/aot_cpu_range.h"
 
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
@@ -496,7 +497,17 @@ LLVMCompiledTask KernelCodeGenCPU::compile_task(
     IRNode *block) {
   TaskCodeGenCPU gen(task_codegen_id, config, get_taichi_llvm_context(), kernel,
                      block);
-  return gen.run_compilation();
+  auto task = gen.run_compilation();
+  // Lowering a reconstructed body introduces private slots for frames
+  // and scalarized locals. Resolve them in their own task before transferring
+  // bitcode to the linking context. Keep normal LLVM optimization intact.
+  if (!kernel->ir_is_ast() && !config.debug && config.llvm_opt_level > 0) {
+    TI_COMPILE_PROFILER("cpp.compile.llvm.forward_private_values");
+    for (auto &fn : *task.module)
+      if (!fn.isDeclaration())
+        LLVM::forward_private_values(fn);
+  }
+  return task;
 }
 
 void KernelCodeGenCPU::optimize_module(llvm::Module *module) {

@@ -3902,6 +3902,58 @@ def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
                     np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def accumulate(x: ti.i32, n: ti.i32) -> ti.i32:
+        total = x
+        for j in range(n):
+            v = x + j
+            if (j + x) % 2 == 0:
+                v = v * 3
+            else:
+                v = v + 5
+            total = total * 2 + v
+        return total
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(ti.i32, 1), n: ti.i32):
+        for i in values:
+            x = values[i]
+            values[i] = accumulate(x, n) + accumulate(x + 1, n)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "locals.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(x, n):
+        total = x
+        for j in range(n):
+            v = x + j
+            total = total * 2 + (3 * v if v % 2 == 0 else v + 5)
+        return total
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (19,))) as values:
+            for batch, n in enumerate((4, 0, 1, 4)):
+                inputs = np.arange(19, dtype=np.int32) + batch
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, Scalar("i32", n))
+                with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                expected = [reference(x, n) + reference(x + 1, n) for x in inputs]
+                np.testing.assert_array_equal(values.to_numpy(), expected)
+
+
 @pytest.mark.parametrize("writes", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):

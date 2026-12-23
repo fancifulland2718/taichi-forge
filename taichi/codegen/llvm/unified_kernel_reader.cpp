@@ -1,5 +1,6 @@
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/codegen/llvm/unified_bitcode.h"
+#include "taichi/codegen/llvm/forward_private_values.h"
 #include "taichi/transforms/cpu_workgroup.h"
 
 #include <cmath>
@@ -615,35 +616,6 @@ bool local_address(Stmt *address) {
   return address->is<AllocaStmt>();
 }
 
-// After helper inlining, many private slots are only used within one
-// basic block. Forward their initialized values before generating target
-// IR. Loop-carried state, escaping slots and observable memory stay intact.
-void promote_block_locals(llvm::Function &entry) {
-  std::vector<llvm::AllocaInst *> locals;
-  for (auto &inst : entry.getEntryBlock()) {
-    auto *slot = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-    if (!slot || slot->use_empty() || !llvm::isAllocaPromotable(slot))
-      continue;
-    llvm::Instruction *first = nullptr;
-    for (auto *user : slot->users()) {
-      auto *access = llvm::cast<llvm::Instruction>(user);
-      if ((!llvm::isa<llvm::StoreInst>(access) && !llvm::isa<llvm::LoadInst>(access)) ||
-          access->isAtomic() || (first && first->getParent() != access->getParent())) {
-        first = nullptr;
-        break;
-      }
-      if (!first || access->comesBefore(first))
-        first = access;
-    }
-    if (first && llvm::isa<llvm::StoreInst>(first))
-      locals.push_back(slot);
-  }
-  if (!locals.empty()) {
-    llvm::DominatorTree dom(entry);
-    llvm::PromoteMemToReg(locals, dom);
-  }
-}
-
 // LLVM hoists fixed-size allocas, including inlined call frames, to function
 // entry. A Forge range can become a parallel task. Restore lane-local storage
 // before offload when all its accesses, including the producer's explicit
@@ -706,7 +678,9 @@ void clean_body(llvm::Function *entry) {
       if (llvm::isInstructionTriviallyDead(&inst))
         dead.emplace_back(&inst);
   llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
-  promote_block_locals(*entry);
+  // Forward newly exposed frame transfers with the same rule used by
+  // Produce. Keep any loop-carried values in the structured representation.
+  forward_private_values(*entry);
   fold_empty_ranges(*entry);
 }
 

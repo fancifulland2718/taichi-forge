@@ -1,4 +1,5 @@
 #include "taichi/codegen/llvm/unified_bitcode.h"
+#include "taichi/codegen/llvm/forward_private_values.h"
 
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -137,6 +138,9 @@ void simplify_private_computations(llvm::Module &module) {
   pipeline.addPass(llvm::EarlyCSEPass());
   pipeline.addPass(llvm::DCEPass());
   pipeline.run(entry, functions);
+  // Publish the same private value once, before any caller imports this
+  // function. Keep floating point operations opaque until forwarding ends.
+  forward_private_values(entry);
   for (auto [call, inst] : math) {
     for (unsigned i = 0; i < inst->getNumOperands(); ++i)
       inst->setOperand(i, call->getArgOperand(i + 1));
