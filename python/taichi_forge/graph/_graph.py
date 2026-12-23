@@ -6568,6 +6568,10 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     # Any observation before a write can expose the previous invocation.
     first_snapshot = {}
     vulkan_control = spec.structured_control_count > 0 and impl.current_cfg().arch == _ti_core.Arch.vulkan
+    sampled_control = spec.structured_control_count == 1 or (
+        spec.structured_control_count == 2 and spec.structured_while_count == 1
+        and spec.telemetry_loops[0].masked_execution
+    )
     # A mandatory reader rules out elision, but need not keep the previous
     # invocation's allocation live. Track first use separately from liveness.
     first_use = {}
@@ -6703,12 +6707,13 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
             sampled = outputs <= needed_by_snapshot
             sole_use = all(uses.get(name) == 1 for name in outputs)
             optional = sampled and sole_use
-            # Vulkan binds the actual arguments on each submission. A
-            # current reader need not export its input just to use fresh
-            # storage. Keep CUDA's existing inline recording qualification.
+            # A current reader can keep a sampled definition live without
+            # carrying its old value. CUDA can use this proof for one loop
+            # or a loop with a terminal choice. Rotation still requires an
+            # admitted recording. Vulkan also supports unsampled inputs.
             rotate = (
                 not sole_use and fresh is not None
-                and (vulkan_control or (sampled and spec.structured_control_count == 1))
+                and (vulkan_control or (sampled and sampled_control))
                 and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
             )
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
@@ -22412,10 +22417,12 @@ class Graph:
         # Joined CUDA choices already record each capture slot separately.
         # Keep ordered state (including any previous-step reader) at its
         # original address. Only the exclusive snapshot outputs can move,
-        # and every one needs its own full-overwrite proof. The idle plan
-        # must already qualify to run without that workspace.
+        # and every one needs its own full-overwrite proof. A required
+        # reader uses that same frame, even on unsampled steps borrowing
+        # an available slot without acquiring its readback.
         self._choice_probes = None
-        if (bounded_snapshots and self._optional_snapshot_workspace and names
+        if (bounded_snapshots and not empty_payload_frame and self._spec._fresh_snapshot_outputs
+                and self._instance._exclusive_internal_storage
                 and isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None
                 and not self._slot_local_probes):
             exclusive = {name: value for name, value in self._spec._probe_bindings.items()
@@ -23368,16 +23375,18 @@ class Graph:
                 slot_capture = early_slot and observation_lease is not None and (
                     self._slot_local_probes or choice_capture
                 )
+                borrow_choice = choice_capture and not self._optional_snapshot_workspace
+                reuse_idle = self._reuse_idle_probes or borrow_choice
                 local_probe = slot_capture and (
-                    (not self._reuse_idle_probes or observation_lease.probe_available)
+                    (not reuse_idle or observation_lease.probe_available)
                     if observation_lease.has_probe else not self._instance.exclusive_internal_storage_available
                 )
                 borrowed_probe = None
-                if (self._reuse_idle_probes and rotate_scratch and observation_lease is None
+                if (reuse_idle and rotate_scratch and observation_lease is None
                         and (rotate_capture or idle or not observations)
                         and not self._instance.exclusive_internal_storage_available):
                     borrowed_probe = self._instance._observation_arena.available_probe(
-                        allow_first_use=self._start_idle_probe
+                        allow_first_use=self._start_idle_probe or borrow_choice
                     )
                 skip_workspace = skip_workspace or local_probe or borrowed_probe is not None
                 if skip_workspace:
@@ -23436,11 +23445,12 @@ class Graph:
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
                     )
-                    if borrowed_probe is not None:
-                        prepared = _with_probe_frame(prepared, borrowed_probe, self._spec._probe_bindings, capture=False)
-                    elif local_probe:
+                    if borrowed_probe is not None or local_probe:
                         declarations = self._choice_probes if choice_capture else self._spec._probe_bindings
-                        prepared = observation_lease.with_local_probe(prepared, declarations)
+                        if borrowed_probe is not None:
+                            prepared = _with_probe_frame(prepared, borrowed_probe, declarations, capture=False)
+                        else:
+                            prepared = observation_lease.with_local_probe(prepared, declarations)
                     elif (
                         observation_lease is not None
                         and workspace_lane is None

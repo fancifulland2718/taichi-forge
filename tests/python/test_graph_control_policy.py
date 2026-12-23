@@ -134,7 +134,7 @@ def display_total(total: S, score: S):
     score[None] = 2 * total[None]
 
 
-def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None, markers=False, **options):
+def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None, markers=False, current=False, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -190,6 +190,10 @@ def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None,
         score = builder.private_ndarray("score", ti.i32, ())
         builder.dispatch(display_total, total, score)
         builder.observe(score, seen, name="display")
+        if current:
+            args["metric"] = ti.ndarray(ti.i32, shape=())
+            metric = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "metric", ti.i32, ndim=0)
+            builder.dispatch(display_total, score, metric)
     if markers:
         builder.observe(starts, stamp, scale, name="exit")
     builder.observe(count, total)
@@ -796,6 +800,63 @@ def test_choice_moves_only_fresh_exclusive_display_output(monkeypatch, choice):
         assert ticket.observations()["display"] == dict(score=2 * value, seen=previous)
 
 
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_choice_current_reader_borrows_only_completed_scratch(monkeypatch, choice):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice, mixed="ordered", current=True)
+    assert set(graph._choice_probes) == {"score"}
+    assert not graph._optional_snapshot_workspace
+    bound = graph.bind(args)
+    instance = graph._instance
+    # No display yet. A mandatory dispatch cannot waive the fence
+    # or allocate an observation slot to avoid it.
+    busy = instance._exclusive_internal_completion = BusyWorkspace()
+    graph.submit(bound, observations=False).wait()
+    assert busy.waits == 1 and args["metric"][None] == 40
+    assert not instance._observation_arena._slots
+    held = []
+    total = 10
+    for limit in (0, 8, 1, 10, 3):
+        args["limit"].fill(limit)
+        prior = total
+        total += min(limit, 8) + (20 if limit >= 8 else 10)
+        busy = instance._exclusive_internal_completion = BusyWorkspace()
+        graph.request_observation()
+        ticket = graph.submit(bound, observations="exact_and_requested")
+        ticket.wait()
+        assert instance._exclusive_internal_completion is busy and not busy.waits
+        assert set(ticket._observation._slot["probe"]) == {"score"}
+        assert args["metric"][None] == 4 * total
+        values = dict(score=2 * total, seen=prior)
+        assert graph.poll_observations().values["display"] == values
+        held.append((ticket, values))
+
+        args["limit"].fill(0)
+        graph.submit(bound, observations="requested").wait()
+        assert not busy.waits and args["seen"][None] == total
+        assert sum(s.get("probe_reuses", 0) for s in instance._observation_arena._slots) == len(held)
+        total += 10
+        assert args["metric"][None] == 4 * total
+    busy = instance._exclusive_internal_completion = BusyWorkspace()
+    # A free pack destination may still have a live unsampled reader.
+    for slot in instance._observation_arena._slots:
+        slot["probe_use"] = BusyWorkspace()
+    ticket = graph.submit(bound)
+    assert ticket.observations()["display"] == dict(score=2 * (total + 10), seen=total)
+    assert busy.waits == 1 and args["metric"][None] == 4 * (total + 10)
+    total += 10
+    for slot in instance._observation_arena._slots:
+        slot["probe_use"].wait()
+    busy = instance._exclusive_internal_completion = BusyWorkspace()
+    graph.submit(args).wait()
+    assert busy.waits == 1 and args["metric"][None] == 4 * (total + 10)
+    graph.close()
+    for ticket, values in reversed(held):
+        assert ticket.observations()["display"] == values
+
+
 @pytest.mark.parametrize("slots,mixed", [(1, "ordered"), (5, "ordered"), (3, "exclusive")])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_choice_keeps_canonical_fence_for_carried_exclusive_or_unsupported_ring(monkeypatch, slots, mixed):
@@ -824,7 +885,7 @@ def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launche
 
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
-    graph, args = build(choice=choice, mixed="ordered" if local else None, markers=markers)
+    graph, args = build(choice=choice, mixed="ordered" if local else None, markers=markers, current=local and markers)
     assert (graph._instance._observation_arena._grouped is not None) == markers
     bound = graph.bind(args)
     if local:
@@ -876,6 +937,8 @@ def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launche
     assert args["starts"][None] == 1 and args["checks"][None] == 6
     assert args["total"][None] == 13 and args["flag"][None] == -2
     if local:
+        if markers:
+            assert args["metric"][None] == 52
         assert not busy.waits and graph._instance._observation_arena._slots[0]["probe_bytes"] == 4
     args["limit"].fill(11)
     recovered = graph.submit(bound).observations()
