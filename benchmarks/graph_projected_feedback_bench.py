@@ -4,6 +4,8 @@ Each step consumes one load and shares the previously published field.
 Only that load can change before its next use. Acceptances double it up
 to 4096, rejections quarter it. No write follows the last use of a load.
 The host can defer feedback through at most one traversal of the inputs.
+The batch writer sends the host's choices back in one launch. It changes
+only loads with a subsequent use, including a partial final update.
 Compare writers in separate runs. Device feedback updates the same
 element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
@@ -35,6 +37,19 @@ from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 @ti.kernel
 def write_load(loads: ti.types.ndarray(ti.f32, ndim=1), index: ti.i32, value: ti.f32):
     loads[index] = value
+
+
+@ti.kernel
+def update_batch(loads: ti.types.ndarray(ti.f32, ndim=1), first: ti.i32, count: ti.i32, accepted: ti.i32):
+    # At most one update per lane. The host sends the oldest decision
+    # in bit zero, excluding lanes whose final use has already passed.
+    for offset in range(count):
+        lane = (first + offset) % loads.shape[0]
+        value = loads[lane]
+        if (accepted >> offset) & 1:
+            loads[lane] = ti.min(4096.0, value * 2)
+        else:
+            loads[lane] = value * 0.25
 
 
 def trajectory(size, steps, initial, *, decisions=False):
@@ -88,6 +103,12 @@ def completed_choices(done, first, count, lanes):
 def update_inputs(case, first, choices, steps, writer):
     # All graph uses of this array in the batch have completed. A kernel
     # write is ordered before the next solve on this same device stream.
+    if writer == "batch":
+        active = min(len(choices), steps - first - len(case.loads))
+        if active > 0:
+            mask = sum(1 << i for i in range(active) if choices[i])
+            update_batch(case.data["loads"], first, active, mask)
+        return
     for i, accepted in enumerate(choices, first):
         if i + len(case.loads) >= steps:
             break
@@ -108,6 +129,10 @@ def advance(case, first, count, steps, args, expected):
     exact = args.readback == "exact"
     decisions = args.readback == "decisions"
     show = args.readback != "off" and args.display_every and len(case.costs) % args.display_every == 0
+    if count < 1 or (args.writer != "device" and count > args.lanes):
+        raise ValueError("each load needs feedback before reuse")
+    if (decisions or args.writer == "batch") and count > 31:
+        raise ValueError("feedback window exceeds 31 decisions")
     start = perf_counter_ns()
     tickets = []
     packets = []
@@ -154,7 +179,7 @@ def advance(case, first, count, steps, args, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
-    p.add_argument("--writer", choices=("fill", "index", "kernel", "device"), default="fill")
+    p.add_argument("--writer", choices=("fill", "index", "kernel", "batch", "device"), default="fill")
     p.add_argument("--readback", choices=("exact", "decisions", "display", "off"), default="exact")
     p.add_argument("--display-every", type=int, default=1, help="Request every Nth batch starting at setup, 0 disables")
     p.add_argument("--metric", choices=("share", "delta"))
@@ -178,6 +203,8 @@ def main():
     decisions = a.readback == "decisions"
     if decisions and (a.writer == "device" or a.rounds > 31):
         p.error("decision history requires a host writer and at most 31 steps per batch")
+    if a.writer == "batch" and a.rounds > 31:
+        p.error("batch writer supports at most 31 decisions per launch")
     if a.writer != "device" and a.rounds > a.lanes:
         p.error("host feedback must arrive before the next use of each load")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
