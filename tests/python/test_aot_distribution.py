@@ -400,6 +400,125 @@ def test_discovery_extension_requires_an_independent_import_suffix(application, 
         assert pkg.module("lookup").query(2) == (7 if change == "simultaneous" else 6)
 
 
+def test_host_dimensions_compose_with_shared_computation(tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    helper = src / "value.py"
+    helper.write_text("""import taichi_forge as ti
+@ti.func
+def scale(x):
+    return x * 2
+""")
+    template = """import taichi_forge as ti
+from value import scale
+
+@ti.data_oriented
+class State:
+    def __init__(self, n):
+        self.size = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.out = scope.field(ti.i32, shape=scope.dim("size"), initialization="zero")
+
+    @ti.kernel
+    def step(self, x: ti.i32):
+        for i in range(self.size):
+            self.out[i] = scale(i+x)
+
+    @ti.kernel
+    def read(self, i: ti.i32) -> ti.i32:
+        return self.out[i]
+
+def make():
+    return State(n=4)
+"""
+    cache = tmp_path / "cache"
+
+    def export(label, source, cache=cache):
+        (src / "state.py").write_text(source)
+        out = tmp_path / label
+        ti.aot.export_package(["state"], out, source_root=src, arch=["x64"], files_only=True,
+                              artifact_format="unified-bc-library", build_cache=cache,
+                              distribution=dict(name="solver", exports={"flow": "state"}, default="flow"))
+        return out, json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    initial, _ = export("initial", template)
+    with monkeypatch.context() as guard:
+        guard.setattr(_unified_package, "_spawn_worker", lambda *_: pytest.fail("unexpected full production"))
+        resized, stats = export("resized", template.replace("n=4", "n=7"))
+        assert (initial / "code.tcm").read_bytes() == (resized / "code.tcm").read_bytes()
+        assert stats["compiled_definitions"] == [] and stats["value_function_emissions"] == 0
+        helper.write_text(helper.read_text().replace("x * 2", "x * 3"))
+        both = template.replace("n=4", "n=9")
+        edited, stats = export("both", both)
+        assert stats["standalone_value_functions"] == ["value.scale"]
+        assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+        assert stats["helper_caller_relinks"] == 0
+        # Changing the declaration itself must run the structural producer.
+        rebound, stats = export("rebound", both.replace("self.size = n", "self.size = n + 1"))
+        assert stats["rebuilt_public_root"] == "state"
+
+    clean, _ = export("clean", both, tmp_path / "empty")
+    for path, size, factor in [(resized, 7, 2), (edited, 9, 3), (clean, 9, 3), (rebound, 10, 3)]:
+        with Runtime("cpu") as rt, load_package(rt, path) as pkg:
+            first, second = pkg.host.make(), pkg.host.make()
+            assert first.size == size
+            first.step(2)
+            assert first.read(size - 1) == (size + 1) * factor
+            assert second.read(0) == 0
+
+
+def test_dimension_projection_needs_a_local_declared_dimension(tmp_path, monkeypatch):
+    import ast
+    import hashlib
+    from taichi_forge_build import _indexed
+    from taichi_forge_build._host_arguments import projected_kernel_calls
+
+    host = tmp_path / "host"
+    host.mkdir()
+    edges = []
+    slot = {"kind": "dimension"}
+
+    class Reader:
+        def build_metadata(self):
+            return {"dependencies": {"import_edges": edges}}
+
+        def section(self, name):
+            assert name == "resources"
+            return {"owners": {"flow.State": {"size": slot}}}
+
+    monkeypatch.setattr(_indexed, "IndexedLibrary", lambda path: Reader())
+
+    def project(value="7", params="", extra="", assign="n"):
+        source = f"""@_forge_package_runtime.managed_class
+class State:
+    def __init__(self, n):
+        self.size = {assign}
+def make({params}):
+    return State(4)
+{extra}
+"""
+        (host / "flow.py").write_text(source)
+        digest = hashlib.sha256(ast.dump(ast.parse(source)).encode()).hexdigest()
+        revised = source.replace("State(4)", f"State({value})")
+        return projected_kernel_calls(revised.encode(), tmp_path, "flow.py", digest)
+
+    assert b"return State(7)" in project()
+    for value in ("True", "-1", "0", "1.0", "2147483648", "other()", "*sizes", "other=3"):
+        assert project(value) is None
+    assert project(params="State") is None
+    assert project(extra="alias = make") is None
+    assert project(extra="State = other") is None
+    assert project(assign="n + 1") is None
+    assert project(assign="n\n        self.other = n") is None
+    edges.append({"module": "flow", "importer": "another"})
+    assert project() is None
+    edges.clear()
+    slot["kind"] = "static"
+    assert project() is None
+
+
 def test_publication_composes_with_proven_local_changes(application, tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package
 

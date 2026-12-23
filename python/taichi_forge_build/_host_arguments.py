@@ -240,6 +240,79 @@ def _ordinary_annotation(node):
                     for k in node.keywords))
 
 
+def _project_dimensions(source, host, fn, prior, filename, previous):
+    """Prove a leaf Host factory changes only arguments of published dynamic dimensions."""
+    def constructor(body):
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            call = body[0].value
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                return call
+        return None
+
+    new, old = constructor(fn.body), constructor(prior.body)
+    if (not new or not old or fn not in source.body or new.func.id != old.func.id
+            or len(new.args) != len(old.args) or [k.arg for k in new.keywords] != [k.arg for k in old.keywords]):
+        return False
+    name = new.func.id
+    # Keep the decision local. Do not follow aliases, inherited constructors,
+    # shadowed names or calls from other declarations.
+    if (mentions_binding(fn.args, {name}) or any(mentions_binding(n, {fn.name}) for n in source.body if n is not fn)
+            or any(mentions_binding(n, {name}) for n in source.body if n is not fn and not (
+                isinstance(n, ast.ClassDef) and n.name == name))):
+        return False
+    owners = [n for n in host.body if isinstance(n, ast.ClassDef) and n.name == name]
+    if len(owners) != 1:
+        return False
+    owner, = owners
+    if (owner.bases or owner.keywords or len(owner.decorator_list) != 1
+            or not _attribute(owner.decorator_list[0], "_forge_package_runtime", "managed_class")):
+        return False
+    initializers = [n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+    if len(initializers) != 1:
+        return False
+    init, = initializers
+    args = init.args
+    if init.decorator_list or args.posonlyargs or args.vararg or args.kwarg or not args.args:
+        return False
+    params = [p.arg for p in args.args[1:]]
+    keys = params[:len(new.args)] + [k.arg for k in new.keywords]
+    if (len(new.args) > len(params) or len(set(keys)) != len(keys)
+            or not set(keys) <= set(params + [p.arg for p in args.kwonlyargs])):
+        return False
+    changed = set()
+    for key, a, b in zip(keys, old.args + [k.value for k in old.keywords], new.args + [k.value for k in new.keywords]):
+        if not all(isinstance(v, ast.Constant) and type(v.value) is int and 0 < v.value < 2**31 for v in (a, b)):
+            return False
+        if a.value != b.value:
+            changed.add(key)
+    if not changed:
+        return False
+    members = {}
+    for stmt in init.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Attribute)
+                and isinstance(stmt.targets[0].value, ast.Name) and stmt.targets[0].value.id == args.args[0].arg
+                and isinstance(stmt.value, ast.Name) and stmt.value.id in changed and stmt.value.id not in members):
+            members[stmt.value.id] = stmt.targets[0].attr
+        elif any(isinstance(n, ast.Name) and n.id in changed for n in ast.walk(stmt)):
+            return False
+    if members.keys() != changed:
+        return False
+    from ._indexed import IndexedLibrary
+
+    module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
+    reader = IndexedLibrary(previous)
+    edges = reader.build_metadata()["dependencies"]["import_edges"]
+    if any(edge["module"] == module and edge["importer"] for edge in edges):
+        return False
+    resources = reader.section("resources").get("owners", {}).get(module + "." + name, {})
+    if any(resources.get(member, {}).get("kind") != "dimension" for member in members.values()):
+        return False
+    # The caller verifies the complete source digest with the old literals
+    # restored. Only the corresponding published Host site receives the edit.
+    fn.body[0].value, prior.body[0].value = old, new
+    return True
+
+
 def projected_kernel_calls(raw, previous, filename, old_syntax):
     """Change only ordinary Host dispatch to entries already present in the published library."""
     source = ast.parse(raw)
@@ -320,6 +393,9 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
     for name, fn in _definitions(source.body):
         prior = published.get(name)
         if names[name] != 1 or not prior or fn.decorator_list or prior.decorator_list or ast.dump(prior) == ast.dump(fn):
+            continue
+        if _project_dimensions(source, host, fn, prior, filename, previous):
+            changed = True
             continue
         # Match lexical sites only. A local named like a kernel, a nested
         # function or an overridden template method can have another binding.
