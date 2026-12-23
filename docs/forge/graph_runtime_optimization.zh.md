@@ -304,10 +304,10 @@ MPM 对照在原地清空网格前取质量和质量加权速度。`public` 由�
 `if_then_else` 分支，另一个分支放入清空内核。后续统计、观测和历史记录仍按声明
 的顺序读取边界。无需回读访问数，也无需复制条件或在每个内核里手写保护。
 
-在下述 Vulkan JIT 私有标量轮换条件下，若本步完整重写的标量仅由分支条件只读
-使用，且未传给分支任务，Forge 可以在观测槽中保留当步标量。分支固有的调度参数
-仍沿用原绑定。条件写入、分支任务使用该标量、先读旧值或无法确认访问方式时保留
-原工作区保护。轮换不会删除条件所需的归约，关闭观测后仍执行当步计算。
+在下述 Vulkan JIT 私有标量轮换条件下，分支条件可以只读本步完整重写的标量。
+分支任务也使用该值时，还要检查联合录制和所有可能的读者，详见下文的计数复用。
+分支固有的调度参数仍沿用原绑定。条件或分支写入、先读旧值或访问不明时保留
+原工作区保护。关闭观测后仍执行条件所需的归约。
 
 ```sh
 python benchmarks/graph_frontier_boundary_bench.py --mode auto
@@ -425,8 +425,13 @@ MPM 基准的 `single` 复用质量标量，`split` 手动拆成两个，`pair` 
 
 CUDA 和 Vulkan JIT 检查所有分支，包括默认分支。若条件也使用该值，
 有序前缀中每次访问都必须只读，包括可能执行零次的循环体。可能写入、
-访问不明或用作选择器时不采用这项证明。分支读取保留原存储地址，不因此轮换槽位。
-即使本步没有选中读者所在的分支，第一次扫描也要保留。
+访问不明或用作选择器时不采用这项证明。即使本步没有选中读者所在的分支，
+第一次扫描也要保留。
+
+Vulkan JIT 能把分支与周围命令一起录制时，选中分支可使用本步的独占计数副本。
+采样和未采样两种录制都必须从同一提交中取得绑定。每个要移动的独占量都要在
+本步读取前完整写入，控制绑定不参与这项替换。沿用单自动工作区、默认等待和
+二至四槽的限制。跨步读取、分段执行和 CUDA 分支沿用原有约束。
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch cuda --reader rejected --joint --active-change --entry --modes direct split pair guarded_single guarded fused
@@ -437,6 +442,29 @@ python benchmarks/graph_frontier_retry_bench.py --arch vulkan --modes direct spl
 加上 `--history`，第二次统计也成为每步必需。可对照拆分计数器的 `split` 和
 拆分图的 `pair`。少一次扫描不一定减少提交或共享存储等待，选用前还应比较
 手写条件保护和展开方案的整步时间。
+
+**续算时只保证游标有序。** `--ordered-cursor` 启用网格续算。直接路径的游标
+在同一队列按序使用，计数仍独占。`canonical` 与 `direct` 使用相同的图和录制缓存，
+前者关闭采样和未采样步的临时存储借用。使用三个观测槽复核下列命令。
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --ordered-cursor --history --samples 128 --modes canonical direct split guarded ordered reuse_ordered unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --joint --active-change --fixed-thresholds --reader rejected --samples 144 --modes direct canonical split ordered pair guarded_single fused
+```
+
+非独占 RTX 5090，八步一批，轮换每批的显示位置。计入整批完成和轮询后，
+网格续算的整步均值从 495 降至 327 微秒，批均值 P95 从 686 降至 424 微秒。
+已知常驻从 3292 增至 4724 字节。若游标也独占，两个版本都要等待。
+投影求解的整步均值从 436 降到 340 微秒。手工分图为 279 微秒，手写保护并
+合并扫描为 188 微秒。手写路径仍有优势。已知常驻不含驱动、主机元数据和
+应用数组。改变结果数组的长度或别名关系可能增加后端参数存储，即使观测槽数不变。
+
+**检查录制常驻。** 轮换输出目标时，除了观测槽数，记录数组长度和别名关系。
+例如在四槽投影图中，每两步更换一次结果数组并精确取回一份观测。4096 步内，
+将轮换的目标数从 1 增到 17。所有目标长度相同时，末次检查的
+`persistent_argument_bytes` 为 20496。目标长度每次相差 32 个元素时为 97312。
+两组的 `persistent_observation_bytes` 都是 272。这些值对应本次录制和完成次序，
+不能当作进程显存上限。
 
 ### 区分有序更新和显示专用的独占存储
 
@@ -819,6 +847,10 @@ python benchmarks/graph_projected_solve_bench.py --snapshots --rounds 4 --sample
 2 至 4 槽及后端资格。精确轮换要求默认等待方式，未指定节流器、遥测或工作区通道。
 直线图的精确提交继续预留原工作区。若又有一个当步命令依赖统计值，停读时也执行
 该归约，且按实际使用的存储等待。入口和终态的打包顺序始终不变。
+
+带观测的 JIT 图在提交节流准入后复制传入的原始参数映射，先检查键名，再申请工作区和观测槽。
+缺少参数或传入多余参数不会挤走旧包，也不会消费显示请求。值、形状和别名仍需在
+最终绑定上检查。这些检查失败前可能已经为精确票据保存旧包。
 
 槽满时，新的精确提交可能等待最早一份工作完成。回收前将仍须保留的精确结果
 复制为该票据独有的字节串。读取票据时才展开字典。CUDA 从已完成的页锁定缓冲区

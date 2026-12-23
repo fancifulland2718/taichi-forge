@@ -479,9 +479,17 @@ the second scan when it feeds only the display.
 CUDA and Vulkan JIT inspect every recorded arm, including the default.
 If the condition also reads the value, each use in the ordered prefix must
 be read-only, including loop bodies that might not run. A possible write,
-unknown access or selector use blocks this proof. Arm reads keep the original
-storage address. They do not authorize slot rotation. The first scan stays
+unknown access or selector use blocks this proof. The first scan stays
 live even on steps where the reader's arm is not selected.
+
+In Vulkan JIT, a selected arm can read an exclusive counter from this
+step's scratch when the branch is recorded with the surrounding commands.
+Both sampled and unsampled recordings must bind the arm from the same
+submission as its producer. Every exclusive value that moves needs a
+complete definition before its first read on this step. Control bindings
+stay in place. The existing single automatic lane, default wait policy and
+two to four slots still apply. Carried inputs, segmented execution and
+CUDA branches retain their existing constraints.
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch cuda --reader rejected --joint --active-change --entry --modes direct split pair guarded_single guarded fused
@@ -494,6 +502,38 @@ the retry record, then reuses it to count cells within two hops. Add
 (separate counters) with `pair` (separate graphs). Fewer scans need not
 reduce submissions or waits on shared storage. Measure the guarded and
 unrolled alternatives before choosing a schedule.
+
+**Ordering just the cursor on a resumed traversal.** `--ordered-cursor`
+enables resumption. In the direct graph only the cursor has a single
+ordered queue guarantee. The count remains exclusive. The `canonical`
+control uses the same graph and caches as `direct` and disables scratch
+borrowing on both sampled and unsampled steps. Use three observation slots.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --ordered-cursor --history --samples 128 --modes canonical direct split guarded ordered reuse_ordered unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --joint --active-change --fixed-thresholds --reader rejected --samples 144 --modes direct canonical split ordered pair guarded_single fused
+```
+
+On a shared RTX 5090, batches of eight steps rotated the display position.
+Including completion and polling, mean time per resumed step fell from
+495 to 327 microseconds. The 95th percentile of batch means fell from 686 to 424 microseconds.
+Known resident storage grew from 3292 to 4724 bytes. Making the cursor
+exclusive still required waits on both paths. In the projected solve,
+mean step time fell from 436 to 340 microseconds. A manual graph pair
+took 279 microseconds and a guarded pair with fused scans took 188.
+Known storage excludes the driver, host metadata and application arrays.
+Changing output lengths or alias relationships can increase backend
+argument storage even with a fixed observation capacity.
+
+**Check recording storage.** When rotating outputs, track array lengths
+and alias relationships alongside the observation capacity. For example,
+a four-slot projection graph switched result arrays every two steps and
+returned one exact packet per pair. Over 4096 steps the number of rotating
+targets grew from 1 to 17. The last `persistent_argument_bytes` reading
+was 20496 with equal lengths and 97312 with lengths spaced 32 elements
+apart. Both runs reported 272 `persistent_observation_bytes`. These
+figures depend on recording and completion order and give no bound on
+process GPU memory.
 
 ### Separate an ordered update from exclusive display storage
 
@@ -712,6 +752,12 @@ first four distinct destinations get one recording each. Later destinations
 use the original segments without evicting a recording or reducing ticket
 capacity. CUDA keeps its existing sampling path. Exact tickets can still
 cause backpressure. A display request with no available slot remains pending.
+
+JIT graphs with observations check raw argument names on the snapshot
+taken after pacer admission, before reserving a workspace or packet.
+Missing or extra names leave older packets and display demand intact.
+Value, shape and alias checks still require the final bindings. Exact
+admission can preserve an older packet before those checks fail.
 
 For JIT `"latest"` and `"requested"` submissions, a completed display-only
 packet retains its slot during preparation. A missing argument or invalid
