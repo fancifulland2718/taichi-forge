@@ -375,7 +375,7 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
     extra = {"value_parameters.json", "unified_absent_inputs.json"} & part.index["members"].keys() if additions else ()
     _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols | set(additions), signatures,
                    lambda name: _native_metadata(name, old, part, mapping, sealed, additions), deps, current_deps, out,
-                   extra_tables=extra)
+                   extra_tables=extra, replacements=mapping)
 
 
 def _signature_records(old, part, signatures):
@@ -399,8 +399,11 @@ def _signature_records(old, part, signatures):
 
 
 def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out,
-                   *, extra_tables=()):
+                   *, extra_tables=(), replacements=None):
     """Seal a complete library from retained and freshly produced entry records."""
+    from taichi_forge_runtime.aot._component_storage import reuse_entry_rows
+    from taichi_forge_runtime.aot._entry_catalog import entry_name
+
     index = old.index
     old_units = {index["entries"][s] for s in removed}
     old_units.update(unit for s in removed for unit in deps["imports"][s])
@@ -421,12 +424,16 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
         previous_records.update(prior[name])
 
     def records():
-        retained, indexes = {}, {}
+        retained, indexes, row_cache = {}, {}, {}
+        predecessors = {entry_name(new): entry_name(original) for original, new in (replacements or {}).items()}
 
         def read_entry_document(name):
             if name in retained:
                 return old.entry_document(name)
             raw = part.entry_document(name)
+            previous = predecessors.get(name, name)
+            if len(raw) >= 1024 and previous in prior and not prior[previous].isdisjoint(required_records):
+                raw = reuse_entry_rows(raw, old.entry_document(previous), old.read, required_records, row_cache)
             contract_imports[name] = _entry_records(raw)
             required_records.update(contract_imports[name])
             return raw

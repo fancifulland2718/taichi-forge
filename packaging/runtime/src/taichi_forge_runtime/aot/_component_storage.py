@@ -323,6 +323,38 @@ def encode_entry_documents(entries, *, imports=None):
     return documents
 
 
+def reuse_entry_rows(raw, previous, read_bytes, retained, cache):
+    """Keep an already live dictionary when a one-entry rebuild loses its neighbours.
+
+    The current compiler supplies the entire new document and digest. Only
+    the encoding of byte-identical ordered columns can come from the old one.
+    """
+    document = json.loads(raw, object_pairs_hook=_unique_record_fields)
+    if document.get("storage_format") not in (None, _ENTRY_SECTIONS_FORMAT):
+        return raw
+    prior = json.loads(previous, object_pairs_hook=_unique_record_fields)
+    if prior.get("storage_format") != _ENTRY_ROWS_FORMAT:
+        return raw
+    reference = prior["references"][0]
+    if _record_file(reference[1]) not in retained:
+        return raw
+    expanded = _expand_entry_rows(prior, read_bytes, cache)["entry_contract"]["contract"]
+    entry = document.get("entry_contract", document)
+    contract = entry["contract"]
+    slots = prior["entry_contract"]["contract"]
+    replacement = dict(contract)
+    for key in _ROW_FIELDS:
+        if contract.get(key) or expanded.get(key):
+            if key not in contract or key not in expanded or _json_bytes(contract[key]) != _json_bytes(expanded[key]):
+                return raw
+            replacement[key] = slots[key]
+    digest = document["sha256"] if "storage_format" in document else sha256(_json_bytes(entry)).hexdigest()
+    packed = _json_bytes(dict(storage_format=_ENTRY_ROWS_FORMAT, sha256=digest,
+                              entry_contract=dict(entry, contract=replacement),
+                              references=[reference, *document.get("references", ())]))
+    return packed if len(packed) < len(raw) else raw
+
+
 def _entry_record_type(path):
     if len(path) == 3 and path[:2] == ["contract", "groups"] and isinstance(path[2], str):
         return str

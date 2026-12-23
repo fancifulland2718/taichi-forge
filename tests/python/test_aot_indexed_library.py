@@ -1056,6 +1056,63 @@ def test_indexed_update_rejects_damage_and_unsafe_inventories(tmp_path):
     assert not (tmp_path / "partial").exists()
 
 
+def test_single_formula_edit_keeps_the_live_binding_page(tmp_path, monkeypatch):
+    import taichi_forge as ti
+    from taichi_forge.aot import _unified_package
+    from taichi_forge_runtime.aot import Runtime, load_package
+    from taichi_forge_runtime.aot._native_records import read_entry_imports
+
+    src = tmp_path / "app"
+    src.mkdir()
+    fields = range(22)
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class State:
+    def __init__(self, n):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+"""
+    for i in fields:
+        source += f"        scope.channel_{i} = scope.field(ti.i32, shape=scope.dim('n'), initialization='zero')\n"
+    for k in range(6):
+        source += f"""
+    @ti.kernel
+    def step{k}(self, x: ti.i32):
+        for j in range(self.n):
+"""
+        for i in fields:
+            source += f"            self.channel_{i}[j] = j * {i} + x + {k}\n"
+
+    def export(label, code, cache):
+        (src / "bank.py").write_text(code)
+        out = tmp_path / label
+        ti.aot.export_package(["bank"], out, source_root=src, arch=["x64"], files_only=True,
+                              artifact_format="unified-bc-library", build_cache=cache,
+                              distribution=dict(name="set", exports={"banks": "bank"}, default="banks"))
+        with zipfile.ZipFile(out / "code.tcm") as archive:
+            index = json.loads(archive.read("unified_llvm.json"))
+            refs = read_entry_imports(archive, index)
+            assert len(refs) == 6 and len(set.intersection(*refs.values())) == 2
+        return out
+
+    cache = tmp_path / "cache"
+    export("initial", source, cache)
+    changed = source.replace(" + x + 3\n", " + x + 33\n")
+    with monkeypatch.context() as patch:
+        patch.setattr(_unified_package, "_spawn_worker", lambda *args: pytest.fail("unexpected full producer"))
+        updated = export("edit", changed, cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["unified_root_emissions"] == 1 and stats["rebuilt_kernel"] == "bank.State.step3"
+    clean = export("clean", changed, tmp_path / "fresh")
+    assert (updated / "code.tcm").read_bytes() == (clean / "code.tcm").read_bytes()
+    with Runtime("cpu") as rt, load_package(rt, updated) as package:
+        model = package.host.State(4)
+        model.step3(2)
+        assert model.channel_21[2] == 77
+        model.step2(2)
+        assert model.channel_21[2] == 46
+
+
 def test_relink_reuses_only_whole_entry_blocks_in_original_order():
     from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, entry_location, pack_entry_blocks
 

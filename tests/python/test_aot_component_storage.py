@@ -340,6 +340,34 @@ def test_entry_rows_share_only_exact_facts_and_keep_slot_order():
         decode_entry_document(doc, {}.__getitem__, row_cache=cache)
 
 
+def test_incremental_dictionary_requires_live_exact_rows():
+    from taichi_forge_runtime.aot._component_storage import reuse_entry_rows
+
+    common = [["field", [str(i) * 60, 1, True]] for i in range(100)]
+    entries = {name: dict(entry=name, contract=dict(captures=common, dense_access=[["field", "read"]]))
+               for name in ("a", "b", "c")}
+    imports = {}
+    docs = encode_entry_documents(entries, imports=imports)
+    live = imports["b"]
+    assert len(live) == 1
+    fresh = dict(entries["a"], entry="new", semantic_key="changed")
+
+    def project(entry, pages):
+        raw = encode_entry_documents({"new": entry}, imports={})["new"]
+        packed = reuse_entry_rows(raw, docs["a"], docs.__getitem__, pages, {})
+        assert decode_entry_document(json.loads(packed), docs.__getitem__) == entry
+        return packed != raw
+
+    assert project(fresh, live)
+    assert not project(fresh, set())
+    for field, value in (("captures", list(reversed(common))), ("dense_access", [["field", "write"]]),
+                         ("resource_conditions", [["field", [["enabled", True]]]])):
+        assert not project(dict(fresh, contract={**fresh["contract"], field: value}), live)
+    typed = deepcopy(fresh)
+    typed["contract"]["captures"][0][1][1] = True
+    assert not project(typed, live)
+
+
 def test_wide_entries_share_bounded_rows_without_growing_small_lookups():
     from hashlib import sha256
     from taichi_forge_runtime.aot import _component_storage as storage
