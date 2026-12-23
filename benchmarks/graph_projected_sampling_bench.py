@@ -45,6 +45,10 @@ from taichi_forge.graph import _graph
 class Case:
     def __init__(self, a, label, loads, steps):
         self.label = label
+        conditional = label.startswith("conditional_")
+        adaptive = label.startswith("adaptive_")
+        if conditional or adaptive:
+            label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
         if tail_only:
             label = label[len("tail_"):]
@@ -62,9 +66,12 @@ class Case:
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
-                       ordered_counts=ordered.get(label), trial=a.trial)
+                       ordered_counts=ordered.get(label), trial=a.trial, maskable=conditional or adaptive)
         start = perf_counter_ns()
-        if label in ("segmented", "segmented_ordered", "segmented_public"):
+        if conditional:
+            with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        elif label in ("segmented", "segmented_ordered", "segmented_public"):
             with patch.object(_graph, "_decision_runs", return_value=()):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif tail_only:
@@ -120,6 +127,10 @@ class Case:
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == (32 + 4 * a.active_change + 12 * a.entry) * stats["delivered"]
         np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
+        policy = self.g._control_policy
+        comparison = dict(eligible=policy is not None, masked_batches=policy.masked_batches if policy else 0,
+                          decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
+                          period=len(policy._pattern) if policy else 0)
         counters = []
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, len(fields)):
@@ -135,6 +146,8 @@ class Case:
                                  None if not q else r["submitted_command_buffers"] - q["submitted_command_buffers"]))
                 np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[i])
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
+                if self.label.startswith(("conditional_", "adaptive_")):
+                    assert self.data["count"][None] == refs[i % len(refs)][0][0]
                 if self.label in ("public", "segmented_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
             assert not reads.call_count
@@ -150,6 +163,7 @@ class Case:
         first = self.costs[0][-1] / 1000
         submit, tail, poll, whole = np.asarray(self.costs[1:]).T / 1000
         print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
+                              comparison=comparison, mean_us=float(whole.mean()), worst_us=float(whole.max()),
                               submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
                               poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
@@ -173,7 +187,8 @@ def main():
                             "hand_single", "guarded_single", "block_single", "fused",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
-                            "tail_direct", "tail_ordered", "public", "segmented_public"))
+                            "tail_direct", "tail_ordered", "public", "segmented_public",
+                            "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")

@@ -79,7 +79,7 @@ def publish(step: S, predicate: S, sample: ti.types.ndarray(ti.f32, 0), states: 
     step[None] += 1
 
 
-def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, *, entry=start, check=check_change):
+def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, *, entry=start, check=check_change, maskable=False):
     solve = b.create_sequential()
     if mode == "block":
         solve.dispatch(hand_block, x, rhs, step, changed, predicate, port("checks"), port("count"),
@@ -87,9 +87,9 @@ def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, 
     else:
         body = b.create_sequential()
         count = None
-        if mode == "counted":
+        if mode == "counted" or maskable:
             count = port("count")
-            solve.dispatch(start_counted, x, rhs, step, changed, predicate, count)
+            solve.dispatch(entry if maskable else start_counted, x, rhs, step, changed, predicate, count)
         else:
             solve.dispatch(entry, x, rhs, step, changed, predicate)
         for color in range(2):
@@ -105,7 +105,7 @@ def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, 
             condition = b.create_sequential()
             condition.dispatch(check, changed, predicate)
             solve.while_loop(condition, body, predicate=predicate, control_inputs=(changed,),
-                             carried_state=(x, changed), max_iterations=budget, counter=count,
+                             carried_state=(x, changed), max_iterations=budget, counter=count, masked_execution=maskable,
                              lowering_mode="portable" if mode == "portable" else "auto")
     return solve
 

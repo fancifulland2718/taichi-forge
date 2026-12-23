@@ -27,14 +27,26 @@ def reason(loads: ti.template(), step: ti.template(), predicate: ti.template()):
     return ti.select(loads[step[None] % loads.shape[0]] < 0, -1, predicate[None])
 
 
-@ti.kernel
-def start_checked(x: X, loads: X, step: S, changed: S, predicate: S):
+@ti.func
+def initialize_checked(x: ti.template(), loads: ti.template(), step: ti.template(),
+                       changed: ti.template(), predicate: ti.template()):
     # Keep an invalid load distinct from a converged zero-load solve.
     load = loads[step[None] % loads.shape[0]]
     changed[None] = int(load > 0) - int(load < 0)
     predicate[None] = int(changed[None] > 0)
     for i in x:
         x[i] = 0.0
+
+
+@ti.kernel
+def start_checked(x: X, loads: X, step: S, changed: S, predicate: S):
+    initialize_checked(x, loads, step, changed, predicate)
+
+
+@ti.kernel
+def start_checked_counted(x: X, loads: X, step: S, changed: S, predicate: S, count: S):
+    count[None] = 0
+    initialize_checked(x, loads, step, changed, predicate)
 
 
 @ti.kernel
@@ -173,7 +185,7 @@ def active_difference(initial: S, final: S, delta: S):
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
-          active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False):
+          active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False, maskable=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -262,8 +274,9 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
         sample_field("before", field)
 
     checked = mode in ("direct", "ordered", "split", "portable")
-    options = dict(entry=start_checked, check=pending) if checked else {}
-    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, **options)
+    entry = start_checked_counted if maskable else start_checked
+    options = dict(entry=entry, check=pending) if checked else {}
+    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, maskable=maskable, **options)
     if mode in ("hand", "guarded", "block"):
         b.append(solve)
         b.dispatch(guarded_publish, rhs, step, predicate, x, field, version, events)

@@ -99,7 +99,7 @@ def separate_band(mode, carry):
     return mode == "split" or (not carry and mode in ("ordered", "guarded_ordered"))
 
 
-def make_case(a, ops, mode, schedule, steps, storage=None):
+def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
     sampled = storage is None
     minimum = (a.side**2 + 7) // 8
 
@@ -144,7 +144,7 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
     if mode == "block":
         route = "hand_block"
     g, bound, data = build(route, ops, a.side, a.budget, schedule, steps, early_history=True,
-                           entry=sampled, sample_frontier=sampled, storage=storage,
+                           entry=sampled, sample_frontier=sampled, storage=storage, maskable=maskable,
                            start=start if a.resume else None, ordered_total=ordered, terminal_history=not a.stream,
                            before_reached=display if a.carry else None, after_reached=None if a.carry else plan)
     if sampled:
@@ -158,6 +158,12 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 class Case:
     def __init__(self, a, mode, ops, schedule, steps):
         self.label = mode
+        # Both controls use the same mask-safe loop. Only adaptive allows
+        # the normal runtime to compare schedules at existing batch waits.
+        conditional = mode.startswith("conditional_")
+        adaptive = mode.startswith("adaptive_")
+        if conditional or adaptive:
+            mode = mode.split("_", 1)[1]
         tail_only = mode.startswith("tail_")
         if tail_only:
             mode = mode[len("tail_"):]
@@ -169,7 +175,12 @@ class Case:
         self.costs = []
         params = (a, ops, mode, schedule, steps)
         start = perf_counter_ns()
-        if segmented:
+        if conditional:
+            with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = make_case(*params, maskable=True)
+        elif adaptive:
+            self.g, self.bound, self.data = make_case(*params, maskable=True)
+        elif segmented:
             with patch.object(_graph, "_decision_runs", return_value=()):
                 self.g, self.bound, self.data = make_case(*params)
         elif tail_only:
@@ -223,6 +234,10 @@ class Case:
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == stats["delivered"] * 32 == (0 if a.off else a.samples + 1) * 32
+        policy = self.g._control_policy
+        comparison = dict(eligible=policy is not None, masked_batches=policy.masked_batches if policy else 0,
+                          decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
+                          period=len(policy._pattern) if policy else 0)
         counters = []
         state = self.data if self.idle or self.mode == "public" else self.g._instance._fixed_runtime_args
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
@@ -264,6 +279,7 @@ class Case:
         first = self.costs[0][-1] / 1000
         captures = getattr(self.g._instance._executable, "captures", ())
         print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
+                              comparison=comparison, mean_us=float(whole.mean()), worst_us=float(whole.max()),
                               joined=len(graphs[-1]._spec._idle_tail[0]), capture_runs=sum(len(c.members) for c in captures),
                               submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
                               poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
@@ -300,12 +316,16 @@ def main():
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered",
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
-                            "tail_direct", "tail_reuse_ordered", "public", "segmented_public"))
+                            "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
+                            "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
+                            "adaptive_reuse_ordered", "conditional_public", "adaptive_public"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)
     p.add_argument("--rounds", type=int, default=8)
-    p.add_argument("--off", action="store_true")
+    cadence = p.add_mutually_exclusive_group()
+    cadence.add_argument("--off", action="store_true")
+    cadence.add_argument("--fixed", action="store_true", help="Request on the first step of each batch")
     p.add_argument("--resume", action="store_true", help="Continue eligible queues before advancing the seed")
     p.add_argument("--carry", action="store_true", help="Resume from one count instead of a per-step retry log")
     p.add_argument("--stream", action="store_true", help="Omit the per-step terminal log with --carry")
@@ -335,7 +355,7 @@ def main():
         cases.append(case)
     rng = random.Random(430)
     for i in range(a.samples):
-        pos = -1 if a.off else i % a.rounds
+        pos = -1 if a.off else 0 if a.fixed else i % a.rounds
         for case in rng.sample(cases, len(cases)):
             case.batch(a, 1 + i * a.rounds, a.rounds, pos, starts, refs, bands)
     for case in cases:
