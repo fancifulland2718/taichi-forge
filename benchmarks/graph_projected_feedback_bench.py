@@ -7,6 +7,8 @@ The host can defer feedback through at most one traversal of the inputs.
 Compare writers in separate runs. Device feedback updates the same
 element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
+With --metric the device also records a derived value after every
+publication decision, including steps with no host observation.
 Use one mode per process for setup and first use. The canonical_ordered
 control keeps the same trials but uses the original exclusive workspace.
 Use percall_ordered to disable only prepared capture arguments.
@@ -124,6 +126,7 @@ def main():
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
     p.add_argument("--writer", choices=("fill", "index", "kernel", "device"), default="fill")
     p.add_argument("--readback", choices=("exact", "display", "off"), default="exact")
+    p.add_argument("--metric", choices=("share", "delta"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--samples", type=int, default=240)
     p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
@@ -147,7 +150,7 @@ def main():
     expected, counts, events, field, final = trajectory(a.size, steps, initial)
     options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
                               fixed_thresholds=True, joint=True, ratio=True, active_change=True,
-                              device_feedback=a.writer == "device")
+                              device_feedback=a.writer == "device", metric=a.metric)
     cases = []
     for mode in a.modes:
         # Disable only slot-local choice scratch before first use. Keep
@@ -173,6 +176,8 @@ def main():
         np.testing.assert_array_equal(d["field"].to_numpy(), field)
         np.testing.assert_array_equal(d["events"].to_numpy(), events)
         np.testing.assert_array_equal(d["history"].to_numpy(), [item["read"]["version"] for item in expected])
+        if a.metric:
+            np.testing.assert_array_equal(d["metrics"].to_numpy(), [item["after"][a.metric] for item in expected])
         np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
         assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
         stats = case.g.latest_observation_stats()
@@ -188,6 +193,7 @@ def main():
             host=memory.observation_host_readback_bytes, build_ms=case.build_ms, first_us=first,
             known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
             slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
+            local_outputs=sorted(case.g._choice_probes or ()),
             scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
             median_submit_us=float(np.median(submit)),
             median_exact_us=float(np.median(exact)) if a.readback == "exact" else None,

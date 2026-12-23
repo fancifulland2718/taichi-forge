@@ -69,7 +69,7 @@ class Case:
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
                        ordered_counts=ordered.get(label), trial=a.trial, maskable=maskable,
-                       device_feedback=getattr(a, "device_feedback", False))
+                       device_feedback=getattr(a, "device_feedback", False), metric=getattr(a, "metric", None))
         start = perf_counter_ns()
         if maskable:
             with loop_recording(self.label):

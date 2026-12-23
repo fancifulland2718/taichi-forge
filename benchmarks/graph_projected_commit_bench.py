@@ -203,7 +203,7 @@ def active_difference(initial: S, final: S, delta: S):
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
           active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False, maskable=False,
-          device_feedback=False):
+          device_feedback=False, metric=None):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -269,6 +269,9 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
             delta = b.private_ndarray("delta", ti.i32, ())
             b.dispatch(active_difference, initial, final, delta)
             b.observe(step, share, delta, name=stage)
+            if metric:
+                # This reader must see the published value even without a display.
+                b.dispatch(record_coverage, step, share if metric == "share" else delta, port("metrics", steps))
         elif coverage:
             b.observe(step, share if ratio else above, name=stage)
         if reader == stage:
