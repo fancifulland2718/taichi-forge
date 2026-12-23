@@ -457,6 +457,37 @@ assert score.item() == 3591
 
 运行 `python benchmarks/torch_cuda_final_borrow.py`，对比借用切片与显式克隆，并计入延迟 Forge 批次所需的输入保活成本。
 
+#### 多个独立读者共享借用结果
+
+有 `retirement_fork` 能力时，在消费前调用 `queue.fork(*tickets)`。它按传入顺序返回额外的一次性票据元组。原票据继续有效。所有读者共享同一份结果存储，包括工作流新分配的输出。算子只执行一次。首次分出额外票据时，队列也保护这些新输出，收集前拒绝受检查的写入。直接写入和未声明的别名仍不在检查范围内。建立保护失败时不发出额外票据。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, training, display = [torch.cuda.Stream(device=device) for _ in range(3)]
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    first = queue.final_borrow(worker, lambda x: (x[::2], x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    (second,) = queue.fork(first)
+    with torch.cuda.stream(training), queue.consume(first) as ((part, peak),):
+        loss = part.sum() + peak
+        del part, peak
+    assert queue.collect() == 0
+    with torch.cuda.stream(display), queue.consume(second) as ((part, peak),):
+        intensity = part.float().mean() / peak
+        del part, peak
+assert loss.item() == 3591 and intensity.item() == 1
+```
+
+各读者进入 `consume` 时自行选择流，按需等待工作流，无须等待其他读者。若取消显示，直接调用 `queue.discard(second)` 代替第二次消费。进入失败仍可重试。进入后发生异常只消耗该批票据。重试前需处理部分提交已有的副作用。
+
+一次发布只占一个容量名额。收集要求所有票据均已消费或丢弃，并确认全部已提交的读取都完成。队列为每条消费流保留最近的完成标记，丢弃其他票据不会撤销已提交的读取。没有任何读者提交时仍须等工作流。慢读者可能让整块输入继续存活，票据数量也须另行控制。若某读者要写入或需要独立寿命，可在它的读取作用域内显式复制所需切片。
+
+运行 `python benchmarks/torch_cuda_retirement_fork.py`，再加 `--cycles 0` 复测。基准对照独立的 Torch 与 Forge 读者，以及手工通过第一条流归并第二个读者的单作用域做法。另设 hub 对照，使用额外的流手工归并两个读者，避免第二个读者绕经第一条流。默认负载包含第一条流已有的排队工作。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。

@@ -751,6 +751,59 @@ Run `python benchmarks/torch_cuda_final_borrow.py` to compare a borrowed
 slice with an explicit clone, including the cost of keeping the source
 live for a late Forge batch.
 
+#### Sharing a borrowed result across independent readers
+
+With `retirement_fork`, call `queue.fork(*tickets)` before consuming those
+tickets. It returns a tuple of additional single-use tickets in order.
+The originals remain valid. All readers share the same result storage,
+including any fresh worker outputs. The operation runs once. Forking
+also reserves the fresh output spans against checked writes until
+collection. Direct writes and undeclared aliases remain outside these
+checks. A failed reservation publishes no additional tickets.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, training, display = [torch.cuda.Stream(device=device) for _ in range(3)]
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    first = queue.final_borrow(worker, lambda x: (x[::2], x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    (second,) = queue.fork(first)
+    with torch.cuda.stream(training), queue.consume(first) as ((part, peak),):
+        loss = part.sum() + peak
+        del part, peak
+    assert queue.collect() == 0
+    with torch.cuda.stream(display), queue.consume(second) as ((part, peak),):
+        intensity = part.float().mean() / peak
+        del part, peak
+assert loss.item() == 3591 and intensity.item() == 1
+```
+
+Each reader chooses its stream when entering `consume` and waits for the
+worker as needed. It need not wait for its siblings. To skip the display,
+call `queue.discard(second)` instead of entering its scope. A failed
+entry leaves its tickets available. A failure inside a consumer spends
+only that batch. Do not use another ticket to retry a partially submitted
+operation without accounting for its side effects.
+
+One publication takes one capacity slot. Collection needs every ticket
+consumed or discarded and every submitted reader finished. The queue
+keeps the latest completion marker per consumer stream, even if another
+reader is later discarded. With no submitted reader it waits for the
+worker. A slow reader can therefore retain the entire input. Limit the
+number of tickets separately. If a reader needs writable storage or an
+independent lifetime, explicitly copy its slice inside its read scope.
+
+Run `python benchmarks/torch_cuda_retirement_fork.py` with and without
+`--cycles 0`. Compare independent Torch and Forge readers with a single
+scope that manually orders the second reader through the first stream.
+The hub control uses extra streams to manually join both readers without
+routing the second through the first. The default workload includes an
+existing backlog on the first stream.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom
