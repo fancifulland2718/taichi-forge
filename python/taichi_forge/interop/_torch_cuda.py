@@ -2,7 +2,7 @@
 
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import lru_cache
+from functools import lru_cache, partial
 from threading import RLock, get_ident
 from uuid import UUID
 from weakref import WeakKeyDictionary, finalize, ref
@@ -74,6 +74,7 @@ def capabilities():
         "retirement_readers": True,
         "retirement_reader_call": True,
         "retirement_prepared_call": True,
+        "retirement_deferred_call": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1618,6 +1619,23 @@ class _BorrowedReaders:
             # in this batch. It provides a safe upper bound on ownership.
             command = _PreparedCommand(invoke, torch.cuda.current_stream())
             queue._commands.setdefault(next(iter(self._groups)), set()).add(command)
+        return self._reserve(ready, command)
+
+    def defer_call(self, operation):
+        """Decide on a later read without binding data or submitting work now.
+
+        The callback receives one result per ticket only on queue.submit().
+        It follows the original workers, independently of other readers.
+        Bind any mutable parameters and enqueue all reads in the callback.
+        As for call(), return fresh detached outputs on the executing stream.
+        """
+        self._check_open()
+        if not callable(operation):
+            raise TypeError("Expected a callable deferred reader")
+        return self._reserve(None, _PreparedCommand(partial(operation, *self._results), None))
+
+    def _reserve(self, ready, command):
+        queue = self._queue
         token = object()
         queue._prepared[token] = self._groups, ready, command
         command.tail = None  # outstanding, even if preparation is complete
@@ -1626,13 +1644,17 @@ class _BorrowedReaders:
             queue._borrowed[key] = group
         return token
 
+    def _check_open(self):
+        queue = self._queue
+        if queue is None or queue._thread != get_ident() or queue._generation != impl.runtime_generation():
+            raise RuntimeError("Use readers inside their original scope, thread and runtime")
+        return queue
+
     @contextmanager
     def _on(self, stream, *, publish=False):
         import torch
 
-        queue = self._queue
-        if queue is None or queue._thread != get_ident() or queue._generation != impl.runtime_generation():
-            raise RuntimeError("Use readers inside their original scope, thread and runtime")
+        queue = self._check_open()
         _, device, current, _ = _streams()
         if stream is None:
             stream = current
@@ -1896,7 +1918,7 @@ class _CudaRetirements:
         for ticket in tickets:
             if ticket in self._prepared:
                 groups, ready, command = self._prepared.pop(ticket)
-                if not submitting:
+                if not submitting and ready is not None:
                     command.tail = ready._event
                 keys = groups.keys()
             else:
@@ -1914,10 +1936,10 @@ class _CudaRetirements:
             self._spend(tickets)
 
     def submit(self, token, *, stream=None):
-        """Submit one prepared call and return a fresh-result ticket.
+        """Submit one prepared or deferred call and return a fresh-result ticket.
 
-        The selected stream waits for preparation. Validation and ordering
-        failures before command entry allow retry or discard. Entry spends
+        Wait for preparation if present, otherwise just the original workers.
+        Validation and ordering failures before command entry allow retry or discard. Entry spends
         the token even on partial submission. Join the result once.
         """
         import torch
@@ -1933,10 +1955,13 @@ class _CudaRetirements:
             with torch.cuda.stream(stream):
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("CUDA retirements do not support graph capture")
-                if stream.cuda_stream != ready._stream:
+                if ready is not None and stream.cuda_stream != ready._stream:
                     stream.wait_event(ready._event)
                 for group in groups.values():
-                    group.prepare(stream, ordered=True)
+                    group.prepare(stream, ordered=ready is not None)
+                if ready is None:
+                    # No preparation or command storage to retire on discard.
+                    self._commands.setdefault(next(iter(groups)), set()).add(command)
                 ticket = _FinalResult(stream, self._thread, self._generation)
                 with self._reader_scope(groups, stream, ticket, command):
                     self._spend((token,), submitting=True)
@@ -2146,7 +2171,7 @@ def torch_cuda_retirements(*, limit=8):
     Never use this as a substitute for releasing graph references, holding
     saved values for backward, or declaring dependencies before reuse.
 
-    Open final_borrow tickets and prepared calls count against capacity.
+    Open final_borrow tickets and outstanding calls count against capacity.
     Consume, submit or discard them before drain. Exit discards unused
     tickets and unsubmitted commands and drains accepted callbacks even
     on error. Failed event checks keep the owner pending
