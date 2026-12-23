@@ -2141,10 +2141,11 @@ def test_vulkan_worklist_publication_across_ordered_observations(monkeypatch, po
         assert result["after"][ports.accepted.name] == -1
 
 
+@pytest.mark.parametrize("early,slots", [(True, 2), (False, 2), (False, 6)])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_vulkan_observed_publication_respects_intervening_alias_and_block_change(monkeypatch):
+def test_vulkan_observed_publication_respects_intervening_alias_and_block_change(monkeypatch, early, slots):
     monkeypatch.delenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", raising=False)
-    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
     capacity = 97
 
     @ti.kernel
@@ -2168,33 +2169,53 @@ def test_vulkan_observed_publication_respects_intervening_alias_and_block_change
     builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
     builder.dispatch(_append_range, *ports.append_arguments(), count)
     builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
-    ports.observe(builder, name="pub")
+    if early:
+        ports.observe(builder, name="pub")
     builder.dispatch(write, side, update)
     handles = []
     for block, dest in ((32, a), (16, b)):
         handles.append(builder.dispatch_bounded(visit, ports.next_extent, dest, extent=ports.next_extent,
                                                 capacity=capacity, block_dim=block, template_args={"block": block}))
         builder.observe(ports.generation, name=dest.name)
+    if not early:
+        ports.observe(builder, name="pub")
     graph = builder.compile()
+    assert (graph._instance._kind == "observation_replay") == (slots <= 4)
     assert all(h.capabilities.preparation_dispatches == 1 for h in handles)
     independent = ti.ndarray(ti.i32, shape=2)
     args = work.runtime_arguments("ordered", include_capacity=True)
     args.update(a=ti.ndarray(ti.i32, shape=2), b=ti.ndarray(ti.i32, shape=2))
-    for i, (n, new, alias) in enumerate(((0, 33, False), (1, 69, True), (98, 1, True), (17, 90, False))):
+    held = []
+    cases = ((0, 33, False), (1, 69, True), (98, 1, True), (17, 90, False),
+             (34, 1, False), (97, 3, False), (1, 65, True), (64, 3, False))
+    for i, (n, new, alias) in enumerate(cases):
         args.update(count=n, update=new, side=independent if not alias else
                     (work.next_extent.state if i == 1 else ti.experimental.ndarray_view(work.next_extent.state)))
         args["a"].fill(0)
         args["b"].fill(0)
         if i == 3:
             graph.run(args)
+        elif i in (5, 6):
+            graph.submit(args, observations=False).wait()
         else:
             assert graph.request_observation()
-            graph.submit(graph.bind(args) if i % 2 else args, observations="requested").wait()
+            ticket = graph.submit(graph.bind(args) if i % 2 else args, observations="exact_and_requested",
+                                  telemetry="summary" if i == 4 else False)
+            ticket.wait()
+            if i == 4:
+                assert ticket.pipeline_report().bounded_dispatch_count == 2
             result = graph.poll_observations().values
             assert ports.decode_observation(result["pub"]).accepted == min(n, capacity)
             assert result["a"] == result["b"] == {ports.generation.name: i + 1}
+            held.append((ticket, result))
+        skipped = sum(s.get("publication_prepare_skips", 0) for s in graph._graph_stats)
+        assert skipped == int(not early and not alias and i != 4)
+        if not alias:
+            assert independent[0] == new
         expected = new if alias else n
         for block, key in ((32, "a"), (16, "b")):
             lanes = min(capacity, ((expected + block - 1) // block) * block)
             np.testing.assert_array_equal(args[key].to_numpy(), [lanes, expected])
     graph.close()
+    for ticket, result in reversed(held):
+        assert ticket.observations() == result

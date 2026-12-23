@@ -5534,7 +5534,11 @@ class _NativeReplayExecutable:
 class _PublicationVariant:
     compiled_graph: object
     disjoint_pairs: tuple
-    skipped: int
+    skipped_indices: frozenset
+
+    @property
+    def skipped(self):
+        return len(self.skipped_indices)
 
 
 class _PublicationGuard:
@@ -7216,9 +7220,9 @@ def _ordered_indirect_observations(spec, capacity):
     """Admit recorded Vulkan dispatches without dropping any payload commands."""
     if (
         impl.current_cfg().arch != _ti_core.Arch.vulkan or capacity > 4 or not spec.fixed_runtime_args
-        # The spec retains and validates binding owners before either
-        # executor runs. Do not bypass provider workspaces or alias guards.
-        or spec.temporary_actions or spec.exclusive_provider_submission or spec.publication_guard is not None
+        # The spec validates binding owners and publication guards before
+        # replay. Provider workspaces still require the original executor.
+        or spec.temporary_actions or spec.exclusive_provider_submission
         or getattr(spec, "_storage_plans", ())
     ):
         return False
@@ -7277,7 +7281,19 @@ class _ObservationReplay:
         elif not isinstance(spec.nodes[0], _CompiledCGraphNode):
             return None
         elif _ordered_indirect_observations(spec, capacity):
-            return cls(spec, set(), False)
+            replay = cls(spec, set(), False)
+            if spec.publication_guard is not None:
+                # A successful frame-wide guard certifies precisely the
+                # prepares omitted by the original mixed regions. Preserve
+                # every intervening reader and pack at its recorded position.
+                omit = {
+                    id(node.recording_dispatches[index])
+                    for node in spec.nodes
+                    if isinstance(node, _CompiledCGraphNode) and node.publication_variant is not None
+                    for index in node.publication_variant.skipped_indices
+                }
+                replay._published = cls(spec, set(), False, omit=omit)
+            return replay
         frame = _snapshot_storage_bindings(spec)
         if any(not isinstance(v, GraphOwnedNdarray) for v in frame.values()):
             return None
@@ -7298,7 +7314,11 @@ class _ObservationReplay:
             return None
         return cls(spec, skip, shared_capture)
 
-    def __init__(self, spec, skip, shared_capture):
+    def __init__(self, spec, skip, shared_capture, *, omit=()):
+        self._published = None
+        self._publication_skips = len(omit)
+        self._reused_publication = False
+        self.capturing = False
         # Keep source order, including snapshots between two writes. Never
         # introduce new map fusion or use the public name of a slot binding.
         capture = _new_runtime_graph_builder(())
@@ -7319,6 +7339,8 @@ class _ObservationReplay:
             if isinstance(node, _CompiledCGraphNode):
                 effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
                 for dispatch, ir in zip(node.recording_dispatches, effects):
+                    if omit and id(dispatch) in omit:
+                        continue
                     _record_backend_dispatch(capture, node.parallel_backend, dispatch, ir)
                     if id(dispatch) not in skip:
                         _record_backend_dispatch(payload, node.parallel_backend, dispatch, ir)
@@ -7334,22 +7356,23 @@ class _ObservationReplay:
 
     def run(self, context, temporaries=None):
         frame = context.flattened_args()
-        capture = self.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
+        reuse = self._published is not None and context.reuse_publications
+        plan = self._published if reuse else self
+        capture = plan.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
         if capture:
-            frame = _snapshot_arguments(frame, self.snapshots)
-            cache = _snapshot_cache(self.capture_caches, self.snapshots, shared=self.shared_capture)
+            frame = _snapshot_arguments(frame, plan.snapshots)
+            cache = _snapshot_cache(plan.capture_caches, plan.snapshots, shared=plan.shared_capture)
         else:
-            cache = self.payload_cache
-        self.graphs[capture].jit_run_cached(context.compile_config(), frame, cache)
+            cache = plan.payload_cache
+        plan.graphs[capture].jit_run_cached(context.compile_config(), frame, cache)
         self.selected = cache
-
-    @property
-    def capturing(self):
-        return self.selected is not self.payload_cache
+        self.capturing = capture
+        self._reused_publication = reuse
 
     @property
     def caches(self):
-        return (self.payload_cache, *self.capture_caches.values())
+        other = self._published.caches if self._published is not None else ()
+        return (self.payload_cache, *self.capture_caches.values(), *other)
 
     def invalidate_runtime(self, preserve_executables=False):
         _invalidate_snapshot_caches(self.caches, preserve_executables)
@@ -7357,6 +7380,8 @@ class _ObservationReplay:
     def _stats(self, diagnostic):
         selected = self.selected._debug_graph_stats(diagnostic)
         selected["snapshot_producer_skips"] = 0 if self.capturing else self.skipped_producers
+        if self._reused_publication:
+            selected["publication_prepare_skips"] = self._published._publication_skips
         for cache in self.caches:
             if cache is self.selected:
                 continue
@@ -7380,10 +7405,11 @@ class _ObservationReplay:
         # without counting the packing tasks again.
         nodes = definition["nodes"]
         start = next(i for i, node in enumerate(nodes) if node["kind"] == "cgraph")
+        plan = self._published if self._reused_publication else self
         payload = dict(
             nodes[start],
             dispatch_count=definition["dispatch_count"],
-            physical_dispatch_count=self.graphs[self.capturing]._composer_stats["physical_dispatches"],
+            physical_dispatch_count=plan.graphs[self.capturing]._composer_stats["physical_dispatches"],
             dependency_info=definition["dependency_info"],
             runtime_arg_count=definition["runtime_arg_count"],
         )
@@ -11825,7 +11851,7 @@ def _publication_variant(region, backend):
     for index, (dispatch, ir) in enumerate(commands):
         if index not in skip:
             _record_backend_dispatch(builder, backend, dispatch, ir)
-    return _PublicationVariant(builder.compile(), tuple(sorted(pairs)), len(skip))
+    return _PublicationVariant(builder.compile(), tuple(sorted(pairs)), frozenset(skip))
 
 
 def _lower_mixed_backend_regions(nodes):
