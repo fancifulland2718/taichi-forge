@@ -1137,7 +1137,7 @@ python benchmarks/graph_projected_feedback_bench.py --samples 240
 python benchmarks/graph_projected_feedback_bench.py --samples 240 --writer index
 ```
 
-The feedback benchmark waits for the **current exact ticket** before
+With the default settings the feedback benchmark waits for the **current exact ticket** before
 doubling the next load up to 4,096 on acceptance or quartering it on
 rejection. Display polling shares that packet. The host writes a single
 f32 element, so `fill` updates the whole input. Never use it for a
@@ -1152,6 +1152,53 @@ short-wait comparison and guarded graph. Exact readback medians were
 Using indexed assignment in a separate process took 13.2 ms at the
 median for the update alone with short-wait comparison. This overhead
 can dominate the entire graph. It depends on the device and runtime.
+
+**Rotating loads.** `--lanes` counts input elements. They share one
+published field and one Graph workspace lane. Each step updates only
+the element it consumed, and only if another step needs it. With
+`--writer kernel`, the host waits for the last ticket, reads each exact
+result and queues individual writes on the same stream before the next
+batch. This assumes no concurrent external access. A batch can visit
+each element at most once. Use `--writer index` to include synchronous
+indexed assignment. Only a single input permits `fill`.
+
+When the device owns the decision, `--writer device` updates the element
+after its last reader in the existing cleanup kernel. This permits
+revisits within a batch. Exact mode still checks every ticket and shares
+the last one with display. Only device feedback permits `--readback display`
+(one capture per batch) or `off`. Both retain the current device reader.
+The benchmark checks history, the published field, cleanup and the
+entire final input array against an independent host trajectory.
+
+```sh
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --lanes 4 --rounds 4 --samples 192 --writer device --readback exact --modes canonical_ordered adaptive_ordered guarded_ordered
+```
+
+For an already joined CUDA loop and final choice, a busy workspace can
+hold up the next capture. Bound adaptive submissions on the automatic
+lane with two to four slots can use slot storage for fresh exclusive
+snapshot outputs when the unsampled path needs only explicitly
+nonexclusive private state. Every exclusive output needs proof of full
+overwrite. The previous count keeps its address and the original fence
+still protects the workspace. Slot completion protects the two local
+scalars (`share` and `delta`, eight bytes here). The benchmark control
+`canonical_ordered` disables just this substitution.
+
+On an RTX 5090 with 4,096 items, the three modes above agreed on all
+769 steps (516 accepted, 253 rejected, 36,912 bytes read per mode).
+Excluding the first step, the mean / P95 / maximum batch times divided
+by four were 200 / 240 / 1,096 µs with original storage and
+191 / 226 / 1,369 µs with local outputs. The guarded graph averaged
+161 µs. Median submission fell from 155 to 95 µs per step while the
+remaining wait and decode rose from 29 to 79 µs. Internal storage waits
+fell from 576 to zero. Known persistent bytes including caches grew
+from 12,764 to 16,860, excluding driver and host argument storage.
+
+With 384 batches and the first two modes reversed, means in the
+original order were 193 / 184 / 157 µs. Two steps per batch gave mixed
+results (204 to 208 µs, then 223 to 205 µs). With eight steps and
+192 batches, 1,344 internal waits disappeared but slot waits rose from
+zero to 507. Exact tickets still require bounded storage and backpressure.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
