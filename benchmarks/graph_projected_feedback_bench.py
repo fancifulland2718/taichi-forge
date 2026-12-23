@@ -7,7 +7,8 @@ The host can defer feedback through at most one traversal of the inputs.
 Compare writers in separate runs. Device feedback updates the same
 element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
-Use one mode per process for setup and first use.
+Use one mode per process for setup and first use. The canonical_ordered
+control keeps the same trials but uses the original exclusive workspace.
 """
 
 import argparse
@@ -126,7 +127,7 @@ def main():
     p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
     p.add_argument("--rounds", type=int, default=1, help="Steps per measured batch")
     modes = ("batchonly_ordered", "adaptive_ordered", "guarded_ordered")
-    p.add_argument("--modes", nargs="+", choices=modes, default=modes)
+    p.add_argument("--modes", nargs="+", choices=("canonical_ordered", *modes), default=modes)
     a = p.parse_args()
     if a.samples < 2 or a.size < 2 or a.size % 2 or a.size > np.iinfo(np.int32).max // 10000:
         p.error("use at least two samples and a positive even size with i32 basis points")
@@ -147,7 +148,13 @@ def main():
                               device_feedback=a.writer == "device")
     cases = []
     for mode in a.modes:
-        case = Case(options, mode, initial, steps)
+        # Disable only slot-local choice scratch before first use. Keep
+        # recording, adaptive scheduling and every timed call identical.
+        canonical = mode == "canonical_ordered"
+        case = Case(options, "adaptive_ordered" if canonical else mode, initial, steps)
+        if canonical:
+            case.label = mode
+            case.g._choice_probes = None
         if a.writer != "device":
             case.loads = initial.tolist()
         advance(case, 0, 1, steps, a, expected)
@@ -179,6 +186,7 @@ def main():
             host=memory.observation_host_readback_bytes, build_ms=case.build_ms, first_us=first,
             known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
             slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
+            scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
             median_submit_us=float(np.median(submit)),
             median_exact_us=float(np.median(exact)) if a.readback == "exact" else None,
             median_completion_us=float(np.median(exact)),
