@@ -62,6 +62,7 @@ def capabilities():
         "saved_group_workspace": True,
         "saved_workspace": True,
         "saved_workspace_call": True,
+        "saved_workspace_prepare_backward": True,
         "retirements": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
@@ -1578,7 +1579,7 @@ class _SavedWorkspace:
             raise
 
 
-def torch_cuda_save_workspace(ctx, workspace, *tensors):
+def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False):
     """Save an opaque workspace lease alongside a custom Function's tensors.
 
     In eager forward assign the returned handle to ctx instead of calling
@@ -1586,6 +1587,12 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors):
     *gradients) for a mixed submission or handle.unpack(ctx) directly. The
     handle is weak: a retained graph keeps the lease, while releasing the
     saves can return it even if the output tensor is still alive.
+
+    If the first Forge kernel might run on an autograd worker, opt into
+    prepare_backward on the thread that initialized Forge. This finalizes
+    pending field layouts as a first launch would, without compiling or
+    launching the adjoint. Finish field declarations first and keep them
+    unchanged until backward.
 
     The lease must not reference this graph or its outputs. Save tensors
     explicitly for version checks. Use ordinary saves or hooks preserving
@@ -1603,6 +1610,12 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors):
     for tensor in tensors:
         if tensor is not None and (not isinstance(tensor, torch.Tensor) or tensor.device != device):
             raise TypeError(f"Expected saved tensors on {device} or None")
+    if type(prepare_backward) is not bool:
+        raise TypeError("prepare_backward must be a bool")
+    if prepare_backward:
+        # The LLVM root module must be built on the runtime owner thread.
+        # A pure Torch forward may have never launched a Forge kernel.
+        impl.get_runtime().materialize()
     # frombuffer keeps its Python buffer owner alive through detach and
     # repacking. Tensor attributes would be lost on such wrappers. Do not
     # keep the marker or owner on ctx: ctx can outlive the final backward.

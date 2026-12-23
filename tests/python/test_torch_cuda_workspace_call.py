@@ -142,3 +142,45 @@ def test_workspace_call_rejects_bad_submissions_and_retries(failure):
         (grad,) = torch.autograd.grad(y, x, dy)
         assert all(w is failed[0] for w in attempts)
         torch.testing.assert_close(grad, torch.full_like(x, 8))
+
+
+@ti.kernel
+def _first_adjoint(x: ti.types.ndarray(ti.f32, 1), dy: ti.types.ndarray(ti.f32, 1), dx: ti.types.ndarray(ti.f32, 1)):
+    for i in x:
+        dx[i] = 2 * x[i] * dy[i]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_workspace_prepares_first_forge_kernel_in_backward():
+    torch = _torch()
+    from taichi_forge.lang import impl
+
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["saved_workspace_prepare_backward"]
+
+    def adjoint(plan, saved, dy):
+        (value,) = saved
+        dx = torch.empty_like(value)
+        ti.interop.launch_torch_batch([(_first_adjoint, (value.detach(), dy, dx))])
+        return dx
+
+    class Square(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, prepare):
+            ctx.state = ti.interop.torch_cuda_save_workspace(ctx, object(), x, prepare_backward=prepare)
+            return x.square()
+
+        @staticmethod
+        def backward(ctx, dy):
+            return ctx.state.call(ctx, adjoint, dy), None
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.arange(16, dtype=torch.float32, device="cuda", requires_grad=True)
+        with pytest.raises(TypeError, match="prepare_backward"):
+            Square.apply(x, 1)
+        Square.apply(x, False)
+        assert not impl.get_runtime().materialized
+        for _ in range(2):
+            y = Square.apply(x, True)
+            assert impl.get_runtime().materialized
+            (grad,) = torch.autograd.grad(y, x, torch.full_like(x, 3))
+            torch.testing.assert_close(grad, x * 6)
