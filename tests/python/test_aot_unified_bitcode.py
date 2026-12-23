@@ -2841,6 +2841,10 @@ def scale(x, mode: ti.template()):
         value = x * 3
     return value
 
+@ti.real_func
+def wrapped(x: ti.i32) -> ti.i32:
+    return scale(x, "wide")
+
 @ti.kernel
 def ordinary(x: ti.i32) -> ti.i32:
     return scale(x, "other")
@@ -2850,7 +2854,15 @@ def wide(x: ti.i32) -> ti.i32:
     return scale(x, "wide")
 
 @ti.kernel
+def indirect(x: ti.i32) -> ti.i32:
+    return wrapped(x)
+
+@ti.kernel
 def both(x: ti.i32) -> ti.i32:
+    return wrapped(x) + scale(x, "other")
+
+@ti.kernel
+def direct(x: ti.i32) -> ti.i32:
     return scale(x, "wide") + scale(x, "other")
 """
     first = original.replace("x * 2", "x * 11")
@@ -2882,7 +2894,11 @@ def both(x: ti.i32) -> ti.i32:
         with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
             assert pkg.host.ordinary(5) == 5 * expected[0]
             assert pkg.host.wide(5) == 5 * expected[1]
+            assert pkg.host.indirect(5) == 5 * expected[1]
+            # indirect materializes wrapped first. Its cached call in both
+            # must contribute the opposite arm from the direct invocation.
             assert pkg.host.both(5) == 5 * sum(expected)
+            assert pkg.host.direct(5) == 5 * sum(expected)
     for member in ("code.tcm", "package.json"):
         assert (tmp_path / "second" / member).read_bytes() == (tmp_path / "clean" / member).read_bytes()
 

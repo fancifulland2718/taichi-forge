@@ -148,7 +148,13 @@ class HelperRelinker:
             # An outlined use can be shared with other callers and has
             # separate dependency records. Keep mixed calls conservative.
             standalone = {fn.func for fn, _, _ in outlined}
-            for wrapper, arms in inline_arms.items():
+            # A cached real function can contribute a second expansion
+            # without revisiting its AST. Include its transitive decisions.
+            visits = defaultdict(lambda: defaultdict(set))
+            for wrapper, line, column, outcome in inline_arms:
+                visits[wrapper][line, column].add(outcome)
+            inactive = []
+            for wrapper, arms in visits.items():
                 fn = wrapper.func
                 ident = fn.__module__, fn.__qualname__
                 if (fn not in inlined or fn in standalone or ident not in referenced
@@ -156,7 +162,9 @@ class HelperRelinker:
                     continue
                 values = inactive_coefficients(wrapper._definition, arms, self.syntax)
                 if values:
-                    facts.setdefault("inactive_inline", []).append([_definition(fn), values])
+                    inactive.append([_definition(fn), values])
+            if inactive:
+                facts["inactive_inline_operands"] = sorted(inactive)
         for function, instance, result in outlined:
             src = function.func
             ident = (src.__module__, src.__qualname__)
@@ -292,10 +300,10 @@ class HelperRelinker:
                 successors.append([abi, current if unit else unit])
             edits.append((row, old, new, (current_syntax, successors)))
             prior[ident] = syntax
-        if facts.get("inactive_inline"):
+        if facts.get("inactive_inline_operands"):
             from ._package_branch_inputs import prior_inline_syntax
 
-            for row in facts["inactive_inline"]:
+            for row in facts["inactive_inline_operands"]:
                 old, values = row
                 ident = tuple(old[:2])
                 wrapper = _callable(*ident)
@@ -366,7 +374,7 @@ class HelperRelinker:
                     return False
                 kernel["key"] = new_symbol
                 native[field] = json.dumps(artifact, separators=(",", ":"))
-        if not replacements and facts.get("inactive_inline"):
+        if not replacements and facts.get("inactive_inline_operands"):
             # An inactive inline edit changes only the exported symbol.
             return True
         updated = dict(replacements)

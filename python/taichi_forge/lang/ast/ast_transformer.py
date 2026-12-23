@@ -2283,9 +2283,9 @@ class ASTTransformer(Builder):
         if (is_static_if and ctx.deployment is not None and hasattr(ctx.deployment, "_inline_arms")
                 and ctx.func.func in ctx.deployment.inline_functions and hasattr(node, "lineno")
                 and len(node.test.args) == 1 and isinstance(node.test.args[0], (ast.Name, ast.Compare))):
-            arms = ctx.deployment._inline_arms.setdefault(ctx.func, {})
             value = node.test.ptr
-            arms.setdefault((node.lineno, node.col_offset), set()).add(value if type(value) is bool else None)
+            outcome = value if type(value) is bool else None
+            ctx.deployment._inline_arms.add((ctx.func, node.lineno, node.col_offset, outcome))
 
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)
         if getattr(node.test.ptr, "_portable_prepare_condition", False):
