@@ -976,6 +976,61 @@ Run `python benchmarks/torch_cuda_warp_workspace.py` to compare keeping a
 plan on the context, detaching history, and using a saved workspace.
 Pass `--reverse` to reverse the starting order. Bytes count slope buffers only.
 
+#### Look up a plan inside the active Warp scope
+
+When a helper deeper in the call stack selects a stream-bound plan,
+`current_torch_cuda_warp_stream(device)` returns the live Warp stream.
+Check the Torch CUDA capability `warp_stream_query`. If you already have
+the stream from scope entry, you can also pass it directly. The example
+uses the `twice` kernel above.
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker = torch.cuda.Stream(device=device)
+
+
+def plan_stream(x):
+    return ti.interop.current_torch_cuda_warp_stream(x.device)
+
+
+def evaluate(x):
+    with ti.interop.torch_cuda_warp_stream(x.device):
+        stream = plan_stream(x)
+        assert (stream.cuda_stream or 0) == torch.cuda.current_stream().cuda_stream
+        y = torch.empty_like(x)
+        wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)])
+        return y
+
+
+x = torch.arange(16, device=device, dtype=torch.float32)
+with ti.interop.torch_cuda_workers() as workers:
+    y = workers.apply(worker, evaluate, x)
+assert y.sum().item() == 240
+```
+
+- Both scope entry and lookup accept an optional Torch device for
+  validation. The lookup checks the innermost scope on this host thread,
+  the current runtime and both frameworks' active bindings. It raises
+  outside the scope or if the device or stream changed. It never repairs
+  a changed binding or inserts a wait. Use a nested scope to deliberately
+  change streams and query again at the point of use.
+- Keep the physical owner alive. A stream handle can be reused. When a plan
+  outlives a call, keep its Warp stream and enter the next scope with
+  `expected=plan.stream`. The application still owns cache keys, eviction,
+  workspace lifetimes and serialization of shared launch parameters.
+- For independent differentiable forwards, keep single-stream saved groups
+  on their collecting stream. Collect worker saves separately with
+  `torch_cuda_saved_values()` around the worker group. After joining the
+  workers, use `group_saves.consume(also=(worker_saves,))` on the collecting
+  stream for each joint backward. The save hook alone does not order work.
+  Run `python benchmarks/torch_cuda_warp_workspace.py --workers` to compare
+  passing a stream and looking it up with two worker pools and two reverse
+  passes. The benchmark uses a caller-stream view to join gradients before
+  they reach a common leaf.
+
 ### Record now and submit after the readers exit
 
 Warp's `record_cmd=True` builds a command. Its input still has to be

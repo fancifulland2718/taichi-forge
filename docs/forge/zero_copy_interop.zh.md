@@ -590,6 +590,41 @@ assert pending.join().sum().item() == 128
 
 运行 `python benchmarks/torch_cuda_warp_workspace.py`，比较保存在上下文、仅保留脱离梯度图的历史及按反向保存值管理计划，使用 `--reverse` 反转起始顺序。统计的是斜率缓冲区的逻辑字节数。
 
+#### 在 Warp 作用域内为训练计划查询流
+
+内层函数选择绑定到特定流的计划时，可用 `current_torch_cuda_warp_stream(device)` 读取当前作用域的 Warp 流。Torch CUDA 能力位为 `warp_stream_query`。若已有进入作用域时得到的流，也可直接传递。下面沿用上文的 `twice` 核。
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker = torch.cuda.Stream(device=device)
+
+
+def plan_stream(x):
+    return ti.interop.current_torch_cuda_warp_stream(x.device)
+
+
+def evaluate(x):
+    with ti.interop.torch_cuda_warp_stream(x.device):
+        stream = plan_stream(x)
+        assert (stream.cuda_stream or 0) == torch.cuda.current_stream().cuda_stream
+        y = torch.empty_like(x)
+        wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)])
+        return y
+
+
+x = torch.arange(16, device=device, dtype=torch.float32)
+with ti.interop.torch_cuda_workers() as workers:
+    y = workers.apply(worker, evaluate, x)
+assert y.sum().item() == 240
+```
+
+- 进入作用域和查询时都可传入预期的 Torch 设备。查询检查本线程最内层作用域、当前运行时代次和两个框架的实际绑定。作用域外、换设备或换流后查询会报错。查询不会修复绑定或插入等待。有意换流时，用嵌套作用域重新绑定，在实际使用处查询。
+- 保持物理流的所有者存活。裸句柄可能复用。若计划跨调用使用，保留其 Warp 流，下次用 `expected=plan.stream` 进入。缓存键、淘汰、工作区寿命和共享启动参数的串行修改仍由应用负责。
+- 独立可微前向应把单流保存组留在收集流上。工作流组外另用 `torch_cuda_saved_values()` 收集工作流保存值。工作流返回后，每次联合反向都在收集流上用 `group_saves.consume(also=(worker_saves,))`。保存钩子自身不负责排序。运行 `python benchmarks/torch_cuda_warp_workspace.py --workers`，在两个流各有工作区池、两次反向的条件下比较直接传流和现场查询。基准用调用流上的共享视图让梯度先合并再到达共同叶子。
+
 ### 先记录命令，离开读者作用域后再提交
 
 Warp 的 `record_cmd=True` 只记录命令。调用 `launch()` 时仍需读取原输入。Torch CUDA 提供方的 `retirement_prepared_call` 表示队列可以接管一次未来的读取。这里在记录作用域结束后才选择执行流。

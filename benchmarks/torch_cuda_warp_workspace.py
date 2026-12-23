@@ -2,7 +2,9 @@
 
 Warp supplies a custom forward and two reverse passes. Forge consumes
 both gradients. Run with an initialized CUDA installation of NVIDIA Warp
-and PyTorch. This pool is restricted to one size and one live stream.
+and PyTorch. Each pool is restricted to one size and one live stream.
+With --workers, compare passing the live stream through the call stack
+with looking it up at the point of use. Keep both worker streams alive.
 """
 
 import argparse
@@ -47,11 +49,17 @@ class Lease:
         finalize(self, pool.append, self.slope)
 
 
+def acquire(pools, x, stream):
+    if stream is None:
+        stream = ti.interop.current_torch_cuda_warp_stream(x.device)
+    return Lease(pools[stream.cuda_stream or 0], x, stream)
+
+
 class Loss(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, pool, managed):
-        with ti.interop.torch_cuda_warp_stream() as stream:
-            lease = Lease(pool, x, stream)
+    def forward(ctx, x, pools, managed, query):
+        with ti.interop.torch_cuda_warp_stream(x.device) as stream:
+            lease = acquire(pools, x, None if query else stream)
             y = torch.empty_like(x)
             wp.launch(square, dim=x.numel(), inputs=[array(x), array(y), array(lease.slope)])
             ctx.managed = managed
@@ -72,13 +80,14 @@ class Loss(torch.autograd.Function):
         with ti.interop.torch_cuda_warp_stream(expected=lease.stream):
             dx = torch.empty_like(x)
             wp.launch(reverse, dim=x.numel(), inputs=[array(lease.slope), array(scale.reshape(1)), array(dx)])
-        return dx, None, None
+        return dx, None, None, None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--workers", action="store_true", help="use two stream-specific pools and joint backward")
     args = parser.parse_args()
     if not 2 <= args.steps <= 128:
         parser.error("use 2 to 128 steps")
@@ -92,36 +101,58 @@ def main():
     n = 65536
     output = ti.ndarray(ti.f32, n)
 
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)] if args.workers else [caller]
+
     def run(mode):
-        pool, losses = [], []
+        pools = {s.cuda_stream: [] for s in streams}
+        losses = []
+
+        def evaluate(x):
+            return Loss.apply(x, pools, mode in ("saved", "lookup"), mode == "lookup")
+
         caller.synchronize()
         start = perf_counter_ns()
         for i in range(args.steps):
             x = torch.full((n,), float(i % 8 + 1), device=device, dtype=torch.float32, requires_grad=True)
-            loss = Loss.apply(x, pool, mode == "saved")
-            (a,) = torch.autograd.grad(loss, x, retain_graph=True)
-            assert not pool
-            (b,) = torch.autograd.grad(loss, x)
+            if args.workers:
+                # Join both gradient paths at a caller-stream view before
+                # they reach the leaf. The view shares the input storage.
+                shared = x.view_as(x)
+                with ti.interop.torch_cuda_saved_values() as saves:
+                    with ti.interop.torch_cuda_workers() as workers:
+                        terms = [workers.apply(s, evaluate, shared) for s in streams]
+                    loss = terms[0] + terms[1]
+                    del terms
+                with saves.consume():
+                    (a,) = torch.autograd.grad(loss, x, retain_graph=True)
+                assert not any(pools.values())
+                with saves.consume():
+                    (b,) = torch.autograd.grad(loss, x)
+            else:
+                loss = evaluate(x)
+                (a,) = torch.autograd.grad(loss, x, retain_graph=True)
+                assert not any(pools.values())
+                (b,) = torch.autograd.grad(loss, x)
             losses.append(loss.detach() if mode == "detached" else loss)
             del loss
             ti.interop.launch_torch_batch([(combine, (a, b, output))])
         caller.synchronize()
         elapsed = (perf_counter_ns() - start) / 1e6 / args.steps
         assert wp.get_stream(device=str(device)) is ambient
-        assert torch.stack(losses).tolist() == [n * (i % 8 + 1) ** 2 for i in range(args.steps)]
-        assert ti.interop.torch_cuda_view(output).eq(4 * ((args.steps - 1) % 8 + 1)).all()
+        assert torch.stack(losses).tolist() == [len(streams) * n * (i % 8 + 1) ** 2 for i in range(args.steps)]
+        assert ti.interop.torch_cuda_view(output).eq(4 * len(streams) * ((args.steps - 1) % 8 + 1)).all()
         losses.clear()
-        assert len(pool) == (args.steps if mode == "context" else 1)
-        return elapsed, len(pool) * n * 4
+        assert all(len(pool) == (args.steps if mode == "context" else 1) for pool in pools.values())
+        return elapsed, sum(map(len, pools.values())) * n * 4
 
-    modes = ["context", "detached", "saved"]
+    modes = ["saved", "lookup"] if args.workers else ["context", "detached", "saved"]
     if args.reverse:
         modes.reverse()
     with torch.cuda.stream(caller), wp.ScopedStream(ambient, sync_enter=False):
         samples = {mode: [] for mode in modes}
         for mode in modes:
             run(mode)
-        for i in range(9):
+        for i in range(12 if args.workers else 9):
             offset = i % len(modes)
             for mode in modes[offset:] + modes[:offset]:
                 samples[mode].append(run(mode))

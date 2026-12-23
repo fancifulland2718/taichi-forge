@@ -270,3 +270,50 @@ def test_warp_lookup_in_delayed_reader_and_partial_failure():
             queue.discard(token)
         total = queue.submit_read(worker, torch.sum, extra)
     assert events[0].query() and total.join().item() == 64 and not x.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_plan_lookup_across_independent_saved_forwards():
+    torch, wp, device = _providers()
+    streams = [torch.cuda.Stream() for _ in range(2)]
+    ambient = wp.Stream(device=device)
+    calls = []
+
+    def select_plan(x):
+        stream = ti.interop.current_torch_cuda_warp_stream(x.device)
+        calls.append(stream.cuda_stream)
+        return stream
+
+    class Square(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            with ti.interop.torch_cuda_warp_stream(x.device):
+                plan = select_plan(x)
+                ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, x)
+                return x.square().sum()
+
+        @staticmethod
+        def backward(ctx, grad):
+            plan, (x,) = ctx.state.unpack(ctx)
+            with ti.interop.torch_cuda_warp_stream(x.device, expected=plan):
+                assert select_plan(x).cuda_stream == plan.cuda_stream
+                return 2 * x * grad
+
+    with wp.ScopedStream(ambient, sync_enter=False, sync_exit=False), torch.cuda.stream(torch.cuda.Stream()):
+        src = torch.full((64,), 3.0, device="cuda", requires_grad=True)
+        with ti.interop.torch_cuda_saved_group(protect=True) as render:
+            shared = src.square()
+        with ti.interop.torch_cuda_saved_values() as scores:
+            with ti.interop.torch_cuda_workers() as workers:
+                left, right = (workers.apply(s, Square.apply, shared) for s in streams)
+        assert scores.saved_count == 2 and scores.snapshot_bytes == 0
+        loss = left + 2 * right
+        for retain in (True, False):
+            with pytest.raises(RuntimeError, match="reserved"):
+                ti.interop.torch_cuda_zero(shared.detach())
+            with render.consume(also=(scores,)):
+                (gradient,) = torch.autograd.grad(loss, src, retain_graph=retain)
+            assert gradient.eq(324).all() and wp.get_stream(device) is ambient
+        assert all(calls.count(s.cuda_stream) == 3 for s in streams)
+        ti.interop.torch_cuda_zero(shared.detach())
+        assert not shared.count_nonzero()
