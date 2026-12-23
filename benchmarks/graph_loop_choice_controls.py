@@ -6,13 +6,21 @@ from unittest.mock import patch
 from taichi_forge.graph import _graph
 
 LOOP_MODES = ("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_",
-              "splitchoice_", "idleonly_", "boundidle_")
+              "splitchoice_", "idleonly_", "boundidle_", "batchonly_")
+
+
+class _BatchOnlyChoicePolicy(_graph._RotatingChoicePolicy):
+    """Keep both joined routes but ignore waits after fewer than four steps."""
+
+    _min_batch = 4
 
 
 @contextmanager
 def loop_recording(label):
     """Change only preparation. Restore all hooks before the first submission."""
     with ExitStack() as stack:
+        if label.startswith(("batchonly_", "idleonly_", "boundidle_", "splitchoice_")):
+            stack.enter_context(patch.object(_graph, "_RotatingChoicePolicy", _BatchOnlyChoicePolicy))
         if label.startswith("conditional_"):
             stack.enter_context(patch.object(_graph, "_control_policy_for_submission", return_value=None))
         elif label.startswith(("looponly_", "separate_")):
@@ -69,4 +77,5 @@ def loop_comparison(graph, bound):
                 sampled_conditional_slots=sampled[0], sampled_masked_slots=sampled[1],
                 masked_batches=policy.masked_batches if policy else 0,
                 decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
-                period=len(policy._pattern) if policy else 0)
+                period=len(policy._pattern) if policy else 0,
+                measurement_batches=len(policy._sample) if policy else 0)
