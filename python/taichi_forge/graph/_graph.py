@@ -6811,19 +6811,26 @@ def _decision_suffix(nodes, runs):
 def _vulkan_choice_recording(spec):
     """Expand an already lowered choice for recording only, never for liveness."""
     if (impl.current_cfg().arch != _ti_core.Arch.vulkan or impl.current_cfg().debug
-            or spec.structured_control_count != 1
-            or len(spec._decision_runs) != 2 or spec.publication_guard is not None
-            or spec.exclusive_provider_submission or getattr(spec, "_storage_plans", ())):
+            or spec.structured_control_count != 1 or not spec._decision_runs
+            or spec.publication_guard is not None or spec.exclusive_provider_submission
+            or getattr(spec, "_storage_plans", ())):
         return ()
-    before, after = spec._decision_runs
     choice, = spec.structured_control_roots
     if (not isinstance(choice, (_CompiledIfGraphNode, _CompiledSwitchGraphNode))
             or choice.lowering_mode != "auto" or choice._has_nested_control
             or choice._vulkan_branch is None or not _plain_snapshot_segment(choice._condition)
             or choice._condition.publication_variant is not None or choice._vulkan_branch.publication_variant is not None
             or not _plain_snapshot_segment(choice._vulkan_branch, allow_packets=True)
-            or tuple(spec.nodes) != (*before, choice, *after)):
+            or choice not in spec.nodes):
         return ()
+    # An observation on just one side is sufficient. Never step into
+    # a semantic container or remove its responsibility for execution.
+    index = spec.nodes.index(choice)
+    before, after = spec.nodes[:index], spec.nodes[index + 1:]
+    for side in (before, after):
+        if (not any(isinstance(n, _CompiledCGraphNode) for n in side)
+                or not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode)) for n in side)):
+            return ()
     # The packet generators latch the decision before any arm can
     # overwrite the selector. Keep every indirect dispatch in order.
     return (*before, choice._condition, choice._vulkan_branch, *after)
@@ -14292,6 +14299,28 @@ class _GraphSpec:
             control_binding_certificate = self._validate_structured_control_bindings(
                 validation_args, build_certificate=True
             )
+        elif (
+            self._choice_recording and fixed_binding_fast_path and not blockers
+            and len(self.control_binding_plan.names) == 1
+            and self.control_binding_plan.names[0] in self._probe_bindings
+            and self._fresh_snapshot_outputs != self._probe_bindings.keys()
+            and all(isinstance(v, (Ndarray, int, float)) for v in validation_args.values())
+        ):
+            # This instance owns the selector on one stable lane. Validate
+            # the complete frame, including observations of private scalars,
+            # before freezing it. No slot can replace this carried frame.
+            try:
+                if not self.observation_publish_frame_stable:
+                    for node in self.observation_nodes:
+                        node.validate_bindings(validation_args)
+                control_binding_certificate = self._validate_structured_control_bindings(
+                    validation_args, build_certificate=True
+                )
+            except TaichiRuntimeError:
+                # Preserve deferred errors on the original replay path.
+                pass
+            else:
+                self._binding_statistics["control_publish_validations"] += 1
         memory_recipe_certificate = self._validate_bound_runtime_args(
             validation_args,
             validate_memory_recipe=self.memory_recipe_publish_frame_stable,

@@ -997,3 +997,44 @@ def test_observed_choice_keeps_original_selector_and_slot(monkeypatch, kind, cap
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("exclusive", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, debug=False)
+def test_observed_private_choice_certifies_only_complete_bindings(exclusive):
+    b = ti.graph.GraphBuilder()
+    x, result = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0) for k in ("x", "result")]
+    flag = b.private_ndarray("flag", ti.i32, (), exclusive_submission=exclusive)
+    b.dispatch(advance, x)
+    cond, yes = b.create_sequential(), b.create_sequential()
+    cond.dispatch(use_old_flag, x, flag)
+    yes.dispatch(set_case, result, template_args=dict(delta=10))
+    b.if_then_else(cond, yes, predicate=flag)
+    b.dispatch(advance, result)
+    b.observe(result, flag, name="after")
+    g = b.compile()
+    g._instance._fixed_runtime_args["flag"].fill(-10)
+    assert g._spec._choice_recording
+    data = {k: ti.ndarray(ti.i32, shape=()) for k in ("x", "result")}
+    data["x"].fill(11)
+    data["result"].fill(1)
+    bound = g.bind(dict(data, result=ti.ndarray(ti.i32, shape=1)))
+    assert not bound.fast_path_qualified
+    with pytest.raises(RuntimeError, match="Graph observation"):
+        g.submit(bound, observations=False)
+    assert data["x"][None] == 11
+    bound.update(result=data["result"])
+    assert bound.fast_path_qualified and bound.statistics()["control_publish_validated"]
+    first = g.submit(bound)
+    assert g._instance._executable.last_capture
+    g.submit(bound, observations=False).wait()
+    assert g._instance._executable.last_idle_tail
+    assert data["result"][None] == 9
+    x2 = ti.ndarray(ti.i32, shape=())
+    x2.fill(12)
+    bound.update(x=x2)
+    assert g.submit(bound).observations() == {"after": {"result": 18, "flag": 20}}
+    assert first.observations() == {"after": {"result": 0, "flag": 0}}
+    assert g.binding_statistics()["version_fast_replays"] == 3
+    assert g.binding_statistics()["control_publish_validations"] == 2
+    g.close()
