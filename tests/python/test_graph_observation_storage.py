@@ -871,6 +871,47 @@ def test_rejected_display_preserves_full_slot_until_launch(monkeypatch, mode):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_invalid_runtime_names_leave_shared_packets_in_place(monkeypatch):
+    from types import MappingProxyType
+
+    graph, bound, value = shared_counter(monkeypatch, 2)
+    older = graph.submit(bound, observations="exact_and_latest")
+    newer = graph.submit(bound, observations="exact_and_latest")
+    newer.wait()
+    assert graph.request_observation()
+    before = graph.latest_observation_stats()
+    assert before["pending"] == 2
+    arena = graph._instance._observation_arena
+    validations = graph.binding_statistics()["raw_replay_validations"]
+
+    def unexpected_copy(*args, **kwargs):
+        raise AssertionError("invalid arguments displaced an unread exact result")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(arena, "_read_slot", unexpected_copy)
+        with pytest.raises(RuntimeError, match="Missing graph runtime arguments: y"):
+            graph.submit(MappingProxyType({"x": value}), observations="exact_and_requested")
+        with pytest.raises(RuntimeError, match="Unexpected graph runtime arguments: z"):
+            graph.submit({"x": value, "y": value, "z": value})
+        with pytest.raises(RuntimeError, match="expects a dict"):
+            graph.submit(None, observations="exact_and_latest")
+    assert graph.latest_observation_stats() == before
+    assert graph.binding_statistics()["raw_replay_validations"] == validations + 3
+    assert arena.stats["materializations"] == 0 and value[None] == 4
+
+    # A valid retry must still preserve the older ticket and expose the
+    # complete new sample. A failed attempt cannot consume the request.
+    retry = graph.submit({"x": value, "y": value}, observations="exact_and_requested")
+    retry.wait()
+    assert graph.binding_statistics()["raw_replay_validations"] == validations + 4
+    assert not graph.latest_observation_stats()["request_pending"]
+    assert graph.poll_observations().values == shared_values(3)
+    graph.close()
+    for i, ticket in ((3, retry), (2, newer), (1, older)):
+        assert ticket.observations() == shared_values(i)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_share_exact_packet_across_requested_display_and_alias_writes(monkeypatch):
     graph, bound, value = shared_counter(monkeypatch, 1)
     mode = "exact_and_requested"

@@ -14698,6 +14698,10 @@ class _GraphSpec:
             ),
         )
 
+    def validate_raw_replay_names(self, args, entrypoint):
+        self._binding_statistics["raw_replay_validations"] += 1
+        self._validate_runtime_arg_names(args, entrypoint)
+
     def prepare_invocation(
         self,
         args,
@@ -14706,6 +14710,7 @@ class _GraphSpec:
         *,
         entrypoint,
         binding_version=None,
+        raw_names_checked=False,
     ):
         if binding_version is not None and binding_version.fast_path_qualified:
             for guard in binding_version.submission_guards:
@@ -14726,11 +14731,12 @@ class _GraphSpec:
             )
 
         if binding_version is None:
-            self._binding_statistics["raw_replay_validations"] += 1
+            if not raw_names_checked:
+                self.validate_raw_replay_names(args, entrypoint)
         else:
             self._binding_statistics["version_volatile_replays"] += 1
             args = binding_version.arguments
-        self._validate_runtime_arg_names(args, entrypoint)
+            self._validate_runtime_arg_names(args, entrypoint)
         prepared = self.prepare_runtime_args(
             args, temporaries, fixed_runtime_args,
             native_actions=(
@@ -23475,6 +23481,12 @@ class Graph:
                 # must leave an earlier capture's lease and fence untouched.
                 if shared:
                     self._instance._observation_arena.require_attached_readback()
+                # A full exact ring may wait for and copy an older result.
+                # Check keys on the private post-admission snapshot first.
+                # Values and aliases still require the final workspace frame.
+                check_names = binding_version is None and self._contains_observations_value
+                if check_names:
+                    self._spec.validate_raw_replay_names(runtime_args, "Graph.submit")
                 display_idle = (
                     observations in ("requested", "exact_and_requested")
                     and not self._latest_samples.request_pending
@@ -23576,6 +23588,7 @@ class Graph:
                         submission_instance._fixed_runtime_args,
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
+                        raw_names_checked=check_names,
                     )
                     if borrowed_probe is not None or local_probe:
                         declarations = self._choice_probes if choice_capture else self._rotating_probes
