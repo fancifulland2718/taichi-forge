@@ -2896,7 +2896,8 @@ def test_unified_inline_coefficients_follow_all_static_calls(tmp_path, monkeypat
 def scale(x, mode: ti.template()):
     value = x
     if ti.static(mode == "wide"):
-        value = x * 2
+        if x > 0:
+            value = x * 2
     else:
         value = x * 3
     return value
@@ -2938,6 +2939,7 @@ def direct(x: ti.i32) -> ti.i32:
         ("bare", bare, (17, 1), 1),
         ("scaled", scaled, (17, 20), 1),
         ("restored", second, (17, 11), 1),
+        ("nested_guard", second.replace("if x > 0:", "if x < 0:"), (17, 1), 0),
         ("guard", guard, (11, 17), 0),
         ("clean", second, (17, 11), 0),
     ):

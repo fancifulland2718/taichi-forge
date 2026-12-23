@@ -122,7 +122,12 @@ class _SkippedArithmetic(ast.NodeTransformer):
 
     def apply(self, body):
         for stmt in body:
-            if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) and stmt.value is not None:
+            if isinstance(stmt, ast.If):
+                # The outer suite never ran. Its nested conditions have no
+                # observations of their own. Keep the predicates exact.
+                self.apply(stmt.body)
+                self.apply(stmt.orelse)
+            elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) and stmt.value is not None:
                 value = self.visit(stmt.value)
                 if self.previous is not None:
                     stmt.value = value
