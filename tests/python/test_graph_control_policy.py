@@ -347,6 +347,7 @@ def test_terminal_choice_rebinds_selector_and_reads_held_versions(monkeypatch, c
         ticket = graph.submit(bound)
         assert ti.runtime.stats().submission.graph_backend_submissions - before == 1
         assert executable.last_regions == (sampled,) and sampled.last_masked == masked
+        assert list(sampled._capture_frames) == [bound._version]
         assert not executable.last_snapshot_skipped
         checks += count + 3
         totals[index] += count + (20 if count == 8 else 10)
@@ -576,6 +577,71 @@ class BusyWorkspace:
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_sampled_arguments_follow_binding_slot_and_first_local_write(monkeypatch, choice):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice, mixed="ordered")
+    bound = graph.bind(args)
+    instance = graph._instance
+    region = instance._executable._sampled_choice_region
+    compiled = region.compiled_graph
+    policy = graph._control_policy
+    begin = policy.begin
+    used = []
+
+    class Entry:
+        def __getattr__(self, name):
+            return getattr(compiled, name)
+
+        def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            assert isinstance(values, _graph._ti_core._CudaLoopArguments)
+            used.append(values)
+            return compiled.jit_submit_adaptive_cuda_region_cached(config, values, cache, *rest)
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = len(used) % 2 == 1
+        return serial
+
+    monkeypatch.setattr(region, "compiled_graph", Entry())
+    monkeypatch.setattr(policy, "begin", trial)
+
+    def step(total, previous):
+        ticket = graph.submit(bound)
+        assert ticket.observations()["display"] == dict(score=2 * total, seen=previous)
+        return ticket
+
+    first = step(10, 0)
+    step(20, 10)
+    assert used[1] is used[0]
+    busy = instance._exclusive_internal_completion = BusyWorkspace()
+    step(30, 20)
+    step(40, 30)
+    assert used[2] is not used[0] and used[3] is used[2]
+    assert len(region._capture_frames[bound._version]) == 1
+    new_total = ti.ndarray(ti.i32, shape=())
+    new_total.fill(3)
+    old = weakref.ref(bound._version)
+    bound.update(total=new_total)
+    gc.collect()
+    assert old() is None and not region._capture_frames
+    step(13, 40)
+    assert used[-1] is not used[3] and not busy.waits
+    assert args["total"][None] == 40
+    held = [graph.submit(bound) for _ in range(9)]
+    assert len(region._capture_frames[bound._version]) == 3
+    assert all(used[i] is used[i - 3] for i in range(8, 14))
+    graph.close()
+    assert not region._capture_frames
+    for i in reversed(range(9)):
+        assert held[i].observations()["display"] == dict(score=46 + 20 * i, seen=13 + 10 * i)
+    assert first.observations()["display"] == dict(score=20, seen=0)
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_choice_moves_only_fresh_exclusive_display_output(monkeypatch, choice):
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
@@ -666,7 +732,12 @@ def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launche
         return serial
 
     class Entry:
+        def __getattr__(self, name):
+            return getattr(original, name)
+
         def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            if capture:
+                assert isinstance(values, _graph._ti_core._CudaLoopArguments)
             assert rest[-1] is masked
             if not launched:
                 invalid = _graph._ti_core.CompiledGraphJITCache._for_masked_loop_choice(

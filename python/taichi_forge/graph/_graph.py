@@ -15448,21 +15448,57 @@ class _CudaWhileSubmissionRegion:
         self.prefix_count = count(prefix)
         self.suffix_count = count(after)
 
-    def _bindings_and_cache(self, context, probe_slot, *, masked):
+    def _choice_arguments(self, args, prepared, destination):
+        # All packs in a joined recording use the same arena slot. Its
+        # destination is stable but its first busy replay may switch from
+        # canonical scratch to the slot's own fresh outputs.
+        version = prepared.binding_version
+        if self._capture_frames is None or version is None or version.execution_frame is None:
+            return _snapshot_arguments(args, self._snapshots)
+        overlay = prepared.probe_slot
+        if overlay is None and (
+            version.flattened_args is not args or version.execution_arguments is not prepared.arguments
+        ):
+            return _snapshot_arguments(args, self._snapshots)
+
+        # The submission lock serializes changes. Retain at most one
+        # version's frames, shared by both schedules. A retired binding
+        # must also release its argument owners without another submit.
+        frames = self._capture_frames.get(version)
+        if frames is not None:
+            previous = frames.get(destination)
+            if previous is not None and previous[0] == overlay:
+                return previous[1]
+        values = _snapshot_arguments(args, self._snapshots)
+        prepare = getattr(self.compiled_graph, "_prepare_cuda_loop_arguments", None)
+        frame = prepare(values) if prepare is not None else None
+        if frame is None:
+            return values
+        if frames is None:
+            self._capture_frames.clear()
+            frames = self._capture_frames[version] = {}
+        frames[destination] = (overlay, frame)
+        return frame
+
+    def _bindings_and_cache(self, context, probe_slot, *, masked, prepared=None):
         args = context.flattened_args(self.runtime_arg_names)
         if not masked and not self._snapshots and self.terminal is None:
             return args, self._conditional_cache
         key = self.without_snapshot
         if self._snapshots:
-            # Both routes consume the same admitted frame. A new slot
-            # changes all destinations, never the loop's repeated span.
-            args = _snapshot_arguments(args, self._snapshots)
-            key = ("capture", probe_slot)
+            if self.terminal is not None:
+                destination = id(self._snapshots[0][0]._active_buffers)
+                key = ("choice", destination)
+                args = self._choice_arguments(args, prepared, destination)
+            else:
+                args = _snapshot_arguments(args, self._snapshots)
+                key = ("capture", probe_slot)
         caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
         if self.terminal is not None:
             # Keep the captured latch and the pack destinations local to
             # this schedule and slot. All observations share one arena slot.
-            key = ("choice", id(self._snapshots[0][0]._active_buffers)) if self._snapshots else "terminal"
+            if not self._snapshots:
+                key = "terminal"
             if key not in caches:
                 cache = _ti_core.CompiledGraphJITCache._for_masked_loop_choice(*self.choice_layout)
                 if self.control._submission_diagnostics:
@@ -15477,10 +15513,10 @@ class _CudaWhileSubmissionRegion:
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         if predicate is None:
             return False
-        args, cache = self._bindings_and_cache(context, probe_slot, masked=masked)
+        args, cache = self._bindings_and_cache(context, probe_slot, masked=masked, prepared=prepared)
         if self.terminal is not None:
-            # A borrowed probe or slot overlay replaces the canonical frame.
-            # Always convert its actual values, even on the same binding.
+            # Idle replays may also borrow a probe. Only an unchanged
+            # canonical frame can use the binding's idle arguments.
             version = prepared.binding_version
             if (not self._snapshots and version is not None and version.execution_frame is not None
                     and version.flattened_args is args and version.execution_arguments is prepared.arguments):
@@ -15644,6 +15680,7 @@ def _cuda_loop_choice(spec, executable, decision, branch, *, capture=False):
     )
     joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=not capture)
     joined.terminal = branch
+    joined._capture_frames = weakref.WeakKeyDictionary() if capture else None
     # Older native libraries ignore terminal metadata on a conditional
     # WHILE and would execute every arm as unconditional suffix work.
     joined.join_conditional = getattr(
@@ -16465,6 +16502,9 @@ class _GraphInstance:
             if not preserve_executables and self._observation_arena is not None:
                 self._observation_arena.retire_latest()
             if self._executable is not None:
+                sampled = self._executable._sampled_choice_region
+                if sampled is not None and sampled._capture_frames is not None:
+                    sampled._capture_frames.clear()
                 for capture in self._executable.captures:
                     capture.invalidate_runtime(preserve_executables=preserve_executables)
             if self._backend_executable is not None:
