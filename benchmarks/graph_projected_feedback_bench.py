@@ -18,7 +18,8 @@ the complete requested step. Use exact for every intermediate packet.
 With --metric the device also records a derived value after every
 publication decision, including steps with no host observation.
 Use one mode per process for setup and first use. The canonical_ordered
-control keeps the same trials but uses the original exclusive workspace.
+and canonical_guarded_ordered controls use the original exclusive workspace
+with the same recordings as adaptive_ordered and guarded_ordered, respectively.
 Use percall_ordered to disable only prepared capture arguments.
 Use ungrouped_ordered to keep one readback source per node and type.
 """
@@ -201,7 +202,9 @@ def main():
     p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
     p.add_argument("--rounds", type=int, default=1, help="Steps per measured batch")
     modes = ("batchonly_ordered", "adaptive_ordered", "guarded_ordered")
-    p.add_argument("--modes", nargs="+", choices=("canonical_ordered", "percall_ordered", "ungrouped_ordered", *modes), default=modes)
+    canonical = {"canonical_ordered": "adaptive_ordered", "canonical_guarded_ordered": "guarded_ordered"}
+    p.add_argument("--modes", nargs="+", choices=(*canonical, "percall_ordered", "ungrouped_ordered", *modes),
+                   default=modes)
     a = p.parse_args()
     if a.compare_host and (a.writer or a.readback):
         p.error("--compare-host selects the writers and readbacks")
@@ -241,13 +244,14 @@ def main():
         options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
                                   fixed_thresholds=True, joint=True, ratio=True, active_change=True,
                                   device_feedback=config.writer == "device", metric=a.metric, decision_history=compact)
-        # Disable only slot-local choice scratch before first use. Keep
-        # recording, adaptive scheduling and every timed call identical.
-        canonical = mode == "canonical_ordered"
-        case = Case(options, "adaptive_ordered" if canonical else mode, initial, steps)
-        if canonical:
+        case = Case(options, canonical.get(mode, mode), initial, steps)
+        if mode in canonical:
+            # Keep the same schedule and recording caches. Disable both
+            # capture and idle borrowing before the first invocation.
             case.label = mode
             case.g._choice_probes = None
+            case.g._slot_local_probes = False
+            case.g._reuse_idle_probes = False
         if config.writer not in ("device", "batch"):
             case.loads = initial.tolist()
         advance(case, 0, 1, steps, config, reference_steps)
@@ -288,7 +292,9 @@ def report(case, a, expected, counts, events, field, final):
         host=memory.observation_host_readback_bytes, delivered=deliveries, build_ms=case.build_ms, first_us=first,
         known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
         slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
-        local_outputs=sorted(case.g._choice_probes or ()),
+        local_outputs=sorted(case.g._rotating_probes if case.g._slot_local_probes else case.g._choice_probes or ()),
+        scratch_reuses=sum(s.get("probe_reuses", 0) for s in case.g._instance._observation_arena._slots),
+        argument_bytes=memory.persistent_argument_bytes, observation_bytes=memory.persistent_observation_bytes,
         scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
         median_submit_us=float(np.median(submit)),
         median_exact_us=float(np.median(exact)) if a.readback == "exact" or decisions else None,
