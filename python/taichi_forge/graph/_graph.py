@@ -6746,7 +6746,7 @@ def _optional_control_segments(spec):
     spec._probe_bindings = frame
     # Recording across an observation does not require eliding any
     # producer. Keep this independent of the liveness proof below.
-    spec._decision_tail = _decision_tail_nodes(spec.nodes)
+    spec._decision_runs = _decision_runs(spec.nodes)
     skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
     variants = {}
     for node in segments:
@@ -6770,22 +6770,41 @@ def _optional_control_segments(spec):
     return variants
 
 
-def _decision_tail_nodes(nodes):
-    """Only the final top-level run after a device decision."""
-    start = len(nodes)
-    while start and isinstance(nodes[start - 1], (_CompiledCGraphNode, _CompiledObservationGraphNode)):
-        start -= 1
-    if not start or not isinstance(nodes[start - 1], (_CompiledIfGraphNode, _CompiledSwitchGraphNode)):
+def _decision_runs(nodes):
+    """Maximal ordinary runs in a submission containing a device choice."""
+    if not any(isinstance(n, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)) for n in nodes):
         return ()
-    tail = nodes[start:]
-    if not any(isinstance(node, _CompiledObservationGraphNode) for node in tail):
+    runs = []
+    start = 0
+    for end in range(len(nodes) + 1):
+        if end < len(nodes) and isinstance(nodes[end], (_CompiledCGraphNode, _CompiledObservationGraphNode)):
+            continue
+        run = tuple(nodes[start:end])
+        if (any(isinstance(n, _CompiledObservationGraphNode) for n in run)
+                and any(isinstance(n, _CompiledCGraphNode) for n in run)):
+            runs.append(run)
+        start = end + 1
+    if impl.current_cfg().arch == _ti_core.Arch.cuda:
+        # A separate capture before the decision delayed completion on
+        # CUDA despite cheaper host submission. Keep the existing suffix.
+        return _decision_suffix(nodes, runs)
+    return tuple(runs)
+
+
+def _decision_suffix(nodes, runs):
+    if not runs or runs[-1][-1] is not nodes[-1]:
         return ()
-    return tail if any(isinstance(node, _CompiledCGraphNode) for node in tail) else ()
+    preceding = nodes[len(nodes) - len(runs[-1]) - 1]
+    return (runs[-1],) if isinstance(preceding, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)) else ()
 
 
 def _ordered_idle_tail(spec, variants):
+    suffix = _decision_suffix(spec.nodes, spec._decision_runs)
+    if not suffix:
+        return (), None
+    tail, = suffix
     members = []
-    for node in spec._decision_tail:
+    for node in tail:
         if isinstance(node, _CompiledObservationGraphNode):
             continue
         payload = variants.get(node, node)
@@ -6845,14 +6864,11 @@ def _record_snapshot(capture, node, reserved, index):
     return tuple(private.items())
 
 
-class _OrderedCaptureTail(_CGraphJITExecutable):
+class _OrderedCapture(_CGraphJITExecutable):
     """Pack in source order with a cache protected by the workspace or snapshot slot."""
 
     @classmethod
-    def try_create(cls, spec, capacity):
-        nodes = spec._decision_tail
-        if not nodes:
-            return None
+    def try_create(cls, spec, nodes, capacity):
         exclusive = any(value.exclusive_submission for value in spec._probe_bindings.values())
         # A canonical exclusive frame protects one patchable recording.
         # Otherwise let each admitted snapshot slot protect its own replay.
@@ -13464,7 +13480,7 @@ class _GraphSpec:
         self.temporary_actions = _merge_temporary_actions(self.nodes)
         self._temporary_binding_cache = {}
         self._snapshot_payloads = None
-        self._decision_tail = ()
+        self._decision_runs = ()
         self._idle_tail = (), None
         self._fresh_snapshot_outputs = set()
         self._has_optional_phase = False
@@ -15450,14 +15466,32 @@ class _GraphExecutable:
             else:
                 self._idle_steps = self._build_submission_steps(retained)
 
-        self.last_capture_tail = False
-        self._capture_tail = tail = _OrderedCaptureTail.try_create(spec, observation_capacity)
-        if tail is not None:
-            size = len(tail.members) + len(tail.snapshots)
-            if self._cuda_submission_regions:
-                self._capture_steps = (*self._cuda_submission_regions[:-size], tail)
-            else:
-                self._capture_steps = (*self._submission_steps[:-size], (tail.run, (), ()))
+        self.last_capture = False
+        self.captures = []
+        self.capture_by_node = {}
+        if spec._decision_runs:
+            # Plan after lowering. Never take a prefix or suffix away from
+            # an existing CUDA loop recording, or cross a control boundary.
+            runs = {run[0]: run for run in spec._decision_runs}
+            steps = self._cuda_submission_regions or flattened
+            result = []
+            i = 0
+            while i < len(steps):
+                run = runs.get(steps[i])
+                if run and steps[i:i + len(run)] == run:
+                    capture = _OrderedCapture.try_create(spec, run, observation_capacity)
+                    if capture is not None:
+                        self.captures.append(capture)
+                        self.capture_by_node.update(dict.fromkeys(capture.members, capture))
+                        result.append(capture)
+                        i += len(run)
+                        continue
+                result.append(steps[i])
+                i += 1
+            if self.captures:
+                self._capture_steps = (
+                    tuple(result) if self._cuda_submission_regions else self._build_submission_steps(result)
+                )
 
     def prepare_probe_region(self):
         # Joining commands does not authorize elision or rotating storage.
@@ -15575,7 +15609,7 @@ class _GraphExecutable:
             for node in self.spec.nodes:
                 node.run(context, temporaries)
             self.last_skipped = self.last_regions = ()
-            self.last_snapshot_skipped = self.last_capture_tail = self.last_idle_tail = False
+            self.last_snapshot_skipped = self.last_capture = self.last_idle_tail = False
         finally:
             if context is not None:
                 context.end()
@@ -15599,7 +15633,7 @@ class _GraphExecutable:
             )
             idle = skip_capture and telemetry is None and self._optional_segments
             self.last_idle_tail = skip_capture and telemetry is None and self.spec._idle_tail[1] is not None
-            self.last_capture_tail = not skip_capture and telemetry is None and self._capture_tail is not None
+            self.last_capture = not skip_capture and telemetry is None and bool(self.captures)
             if telemetry is None and self._cuda_submission_regions:
                 joined = self._masked_idle_region
                 if skip_capture and joined is not None and joined.policy.masked and joined.try_masked(context):
@@ -15610,7 +15644,7 @@ class _GraphExecutable:
                 joined_idle = skip_capture and self._probe_region is not None
                 use_idle = idle or joined_idle or self.last_idle_tail
                 regions = self._idle_regions if use_idle else self._cuda_submission_regions
-                if self.last_capture_tail:
+                if self.last_capture:
                     regions = self._capture_steps
                 probe_slot = prepared.probe_slot if context is not None else None
                 if probe_slot is not None and self._probe_region is not None:
@@ -15627,7 +15661,7 @@ class _GraphExecutable:
                 self.last_snapshot_skipped = skip_capture
                 return
             steps = self._idle_steps if idle or self.last_idle_tail else self._submission_steps
-            if self.last_capture_tail:
+            if self.last_capture:
                 steps = self._capture_steps
             for run, telemetry_entries, reversed_telemetry_entries in steps:
                 if telemetry is None or not telemetry_entries:
@@ -15966,8 +16000,9 @@ class _GraphInstance:
         try:
             if not preserve_executables:
                 self._observation_arena.retire_latest()
-            if self._executable is not None and self._executable._capture_tail is not None:
-                self._executable._capture_tail.invalidate_runtime(preserve_executables=preserve_executables)
+            if self._executable is not None:
+                for capture in self._executable.captures:
+                    capture.invalidate_runtime(preserve_executables=preserve_executables)
             if self._backend_executable is not None:
                 invalidate = getattr(self._backend_executable, "invalidate_runtime", None)
                 if invalidate is not None:
@@ -16044,14 +16079,14 @@ class _GraphInstance:
     def _segment_stats(self, node, diagnostic):
         stats = node._selected_stats(diagnostic)
         variants = self.spec._snapshot_payloads
-        if not variants and not self.spec._decision_tail:
+        if not variants and not self.spec._decision_runs:
             return stats
         members, tail = self.spec._idle_tail
         idle = self._executable is not None and bool(self._executable.last_skipped)
-        capture = self._executable._capture_tail if self._executable is not None else None
-        if capture is not None and node in capture.members:
+        capture = self._executable.capture_by_node.get(node) if self._executable is not None else None
+        if capture is not None:
             owner = node is capture.members[0]
-            if self._executable.last_capture_tail:
+            if self._executable.last_capture:
                 stats = _shared_segment_stats(node, stats, capture, owner, diagnostic)
             elif owner:
                 node._include_other_cache(stats, capture._selected_stats(diagnostic))

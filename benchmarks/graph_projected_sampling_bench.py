@@ -17,8 +17,9 @@ counter so the branch never sees its destination (requires --ratio).
 With --trial compare the tentative solution with the committed field after
 the decision. The selected arm reads the previous publication's high count
 before the trial scan reuses it. The last scan supplies the next decision.
-The segmented modes keep the same elision but record the tail in separate
-runs. The idle modes combine the unsampled tail only.
+The segmented modes retain elision without combining segments. The idle
+modes combine the unsampled tail only. Tail modes keep the original
+segments before the branch.
 The ordered modes opt only raw counts out of exclusive submission on this
 single ordered stream. With ordered_high only the high count opts out,
 so a joint scan still writes an exclusive active count.
@@ -43,6 +44,9 @@ from taichi_forge.graph import _graph
 class Case:
     def __init__(self, a, label, loads, steps):
         self.label = label
+        tail_only = label.startswith("tail_")
+        if tail_only:
+            label = label[len("tail_"):]
         self.idle = None
         manual = label in ("pair", "hand", "guarded", "block", "fused")
         mode = "guarded" if label == "fused" else label.removesuffix("_single").removesuffix("_wait")
@@ -59,10 +63,14 @@ class Case:
                        ordered_counts=ordered.get(label), trial=a.trial)
         start = perf_counter_ns()
         if label in ("segmented", "segmented_ordered"):
-            with patch.object(_graph, "_decision_tail_nodes", return_value=()):
+            with patch.object(_graph, "_decision_runs", return_value=()):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        elif tail_only:
+            runs = _graph._decision_runs
+            with patch.object(_graph, "_decision_runs", lambda nodes: _graph._decision_suffix(nodes, runs(nodes))):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif label in ("idle", "idle_ordered"):
-            with patch.object(_graph._OrderedCaptureTail, "try_create", return_value=None):
+            with patch.object(_graph._OrderedCapture, "try_create", return_value=None):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif label == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -106,7 +114,7 @@ class Case:
         stats = self.g.latest_observation_stats()
         assert not (stats["pending"] or stats["request_pending"] or stats["skipped"])
         assert stats["delivered"] == (0 if a.off else a.samples + 1)
-        capture_tail = getattr(self.g._instance._executable, "_capture_tail", None)
+        captures = getattr(self.g._instance._executable, "captures", ())
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == (32 + 4 * a.active_change + 12 * a.entry) * stats["delivered"]
         np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
@@ -146,7 +154,7 @@ class Case:
                               acquisitions=sum(m.workspace_lane_acquisitions for m in memory),
                               known=sum(m.persistent_bytes for m in memory), omitted=omitted, events=events,
                               joined=len(probe._spec._idle_tail[0]),
-                              capture_runs=len(capture_tail.members) if capture_tail is not None else 0,
+                              capture_runs=sum(len(c.members) for c in captures),
                               idle_reuses=sum(slot.get("probe_reuses", 0) for g in graphs
                                               for slot in g._instance._observation_arena._slots))))
         for graph in graphs:
@@ -160,7 +168,8 @@ def main():
                    choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
-                            "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered"))
+                            "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
+                            "tail_direct", "tail_ordered"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")

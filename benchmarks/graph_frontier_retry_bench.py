@@ -10,8 +10,8 @@ advancing the seed cursor. The ordered modes keep the cursor and reached
 count on one ordered stream with no other users. By default the band
 counter is separate and exclusive. The reuse_ordered variants store the
 band in the reached count after the retry decision, even with --history.
-The segmented controls keep identical scans and record the runs after
-the retry decision separately.
+The segmented controls keep identical scans and record each segment
+separately. Tail controls join only the work after the retry decision.
 
 With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
@@ -156,6 +156,9 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 class Case:
     def __init__(self, a, mode, ops, schedule, steps):
         self.label = mode
+        tail_only = mode.startswith("tail_")
+        if tail_only:
+            mode = mode[len("tail_"):]
         segmented = mode.startswith("segmented")
         if segmented:
             mode = "direct" if mode == "segmented" else mode[len("segmented_"):]
@@ -165,7 +168,11 @@ class Case:
         params = (a, ops, mode, schedule, steps)
         start = perf_counter_ns()
         if segmented:
-            with patch.object(_graph, "_decision_tail_nodes", return_value=()):
+            with patch.object(_graph, "_decision_runs", return_value=()):
+                self.g, self.bound, self.data = make_case(*params)
+        elif tail_only:
+            runs = _graph._decision_runs
+            with patch.object(_graph, "_decision_runs", lambda nodes: _graph._decision_suffix(nodes, runs(nodes))):
                 self.g, self.bound, self.data = make_case(*params)
         elif mode == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
@@ -251,9 +258,9 @@ class Case:
         skips = sum(s.get("snapshot_producer_skips", 0) for s in graphs[-1]._graph_stats if isinstance(s, dict))
         submit, tail, poll, whole = np.array(self.costs[1:]).T / 1000
         first = self.costs[0][-1] / 1000
-        capture = getattr(self.g._instance._executable, "_capture_tail", None)
+        captures = getattr(self.g._instance._executable, "captures", ())
         print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
-                              joined=len(graphs[-1]._spec._idle_tail[0]), capture_runs=len(capture.members) if capture else 0,
+                              joined=len(graphs[-1]._spec._idle_tail[0]), capture_runs=sum(len(c.members) for c in captures),
                               submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
                               poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
@@ -288,7 +295,8 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered",
-                            "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered"))
+                            "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
+                            "tail_direct", "tail_reuse_ordered"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)

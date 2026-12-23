@@ -681,7 +681,7 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, requir
     assert tail.fixed_runtime_args["offset"] == 9
     assert g._optional_snapshot_workspace == (ordered and not required)
     executable = g._instance._executable
-    capture_tail = executable._capture_tail
+    capture_tail, = executable.captures
     assert len(capture_tail.members) == 3 and len(capture_tail.snapshots) == 3
     previous = 4
     live = g._instance._fixed_runtime_args["prior"]
@@ -717,7 +717,7 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, requir
         expected = dict(saved=dict(display=first ** 2, prior=previous), sum=dict(result=combined),
                         end=dict(result=final, other=other_value))
         sampled = mode is True or i == (5 if capacity == 1 else 3)
-        assert executable.last_capture_tail == sampled
+        assert executable.last_capture == sampled
         if sampled:
             stats = [g._instance._segment_stats(n, False) for n in capture_tail.members]
             assert all(not s["diagnostics_counters_complete"] for s in stats)
@@ -764,7 +764,7 @@ def test_branch_capture_uses_only_its_own_workspace(monkeypatch, route):
     b.observe(result, name="after")
     lanes = 2 if route == "lanes" else 1
     g = b.compile(workspace_lanes=lanes)
-    assert bool(g._instance._executable._capture_tail) == (lanes == 2)
+    assert bool(g._instance._executable.captures) == (lanes == 2)
     values = [0] * lanes
     held = []
     for i in range(lanes * 4):
@@ -781,7 +781,7 @@ def test_branch_capture_uses_only_its_own_workspace(monkeypatch, route):
         if sample:
             held.append((t, {"before": {names[2]: first, "saved": first ** 2}, "after": {names[2]: first - 1}}))
     if lanes == 2:
-        caches = [instance._executable._capture_tail._jit_cache for instance in g._workspace_pool.instances]
+        caches = [instance._executable.captures[0]._jit_cache for instance in g._workspace_pool.instances]
         assert caches[0] is not caches[1]
     g.close()
     for t, expected in reversed(held):
@@ -809,8 +809,8 @@ def test_ordered_condition_slots_keep_the_same_carried_value(monkeypatch, capaci
     b.dispatch(advance, result)
     b.observe(result, saved, name="after")
     g = b.compile()
-    tail = g._instance._executable._capture_tail
-    assert (tail is not None) == (capacity <= 4)
+    captures = g._instance._executable.captures
+    assert len(captures) == int(capacity <= 4)
     storage = g._instance._fixed_runtime_args["saved"]
     frames = []
     tickets = []
@@ -841,7 +841,8 @@ def test_ordered_condition_slots_keep_the_same_carried_value(monkeypatch, capaci
     t.wait()
     assert g._instance._fixed_runtime_args["saved"] is storage and storage[None] == previous
     assert not g.execution_stats().memory.internal_storage_waits
-    if tail is not None:
+    if captures:
+        tail, = captures
         caches = tuple(tail.slot_caches.values())
         assert len(caches) == len(set(map(id, caches))) == capacity
         stats = tail.snapshot_graph_stats
@@ -852,3 +853,67 @@ def test_ordered_condition_slots_keep_the_same_carried_value(monkeypatch, capaci
     g.close()
     for t, expected in reversed(tickets):
         assert t.observations() == expected
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("trailing", [False, True])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_ordered_condition_reads_between_decisions(monkeypatch, ordered, trailing):
+    @ti.kernel
+    def choose(x: S, flag: S):
+        flag[None] = int(x[None] > 0)
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    b = ti.graph.GraphBuilder()
+    x, result, flag = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0)
+                       for k in ("x", "result", "flag")]
+    saved = b.private_ndarray("saved", ti.i32, (), exclusive_submission=not ordered)
+    b.observe(saved, x, name="entry")
+    for label in ("first", "second"):
+        if label == "second":
+            b.dispatch(advance, x)
+            b.observe(x, result, name="between")
+        b.dispatch(square_score, x, saved)
+        b.observe(saved, name=label)
+        cond, yes = b.create_sequential(), b.create_sequential()
+        cond.dispatch(choose, x, flag)
+        yes.dispatch(use_old_flag, saved, result)
+        b.if_then_else(cond, yes, predicate=flag)
+    if trailing:
+        b.dispatch(advance, result)
+        b.observe(result, name="done")
+    g = b.compile()
+    saved_array = g._instance._fixed_runtime_args["saved"]
+    saved_array.fill(11)
+    executable = g._instance._executable
+    expected_runs = (2 if ti.lang.impl.current_cfg().arch == ti.vulkan else 0) + int(trailing)
+    assert len(executable.captures) == expected_runs
+    previous = 11
+    held = []
+    for i, value in enumerate((3, 0, -1, 2, 1, 0, 4, -2, 3)):
+        data = {k: ti.ndarray(ti.i32, shape=()) for k in ("x", "result", "flag")}
+        alias = i % 2 == 0
+        data["x"].fill(value)
+        if alias:
+            data["result"] = data["x"]
+        else:
+            data["result"].fill(i)
+        sample = i not in (1, 3, 6)
+        t = g.submit(data, observations=sample)
+        assert executable.last_capture == (sample and bool(expected_runs))
+        t.wait()
+        first = (value if alias else i) + (value * value if value > 0 else 0)
+        second = (first if alias else value) - 1
+        middle = second if alias else first
+        expected = dict(entry=dict(saved=previous, x=value), first=dict(saved=value * value),
+                        between=dict(x=second, result=middle), second=dict(saved=second * second))
+        previous = second * second
+        final = middle + (previous if second > 0 else 0) - int(trailing)
+        if trailing:
+            expected["done"] = dict(result=final)
+        assert saved_array[None] == previous and data["result"][None] == final
+        if sample:
+            held.append((t, expected))
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
