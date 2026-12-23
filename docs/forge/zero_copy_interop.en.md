@@ -347,6 +347,24 @@ Run `python benchmarks/torch_cuda_submission.py` with `--depth 1` and
 `--depth 6`, then repeat with `--reverse`. Use `--default` to measure the
 case where both streams already coincide.
 
+If the operation builds a workspace, use `--depth 12 --scratch` to compare
+fresh and reused native arrays. Both run two Forge kernels per link.
+The fresh path allocates an intermediate at every link. The reuse path
+allocates once before timing. Each round swaps which path runs first.
+The paired difference includes allocation, initialization, diagnostics
+and retirement. Reuse works here because the second
+kernel is the last reader and all native accesses share the Forge stream.
+Torch peak memory excludes that intermediate. The default benchmark has
+one Forge kernel per link.
+
+On Python 3.11 and later, `torch_cuda_call` and `torch_cuda_submission`
+can reuse the formatting of common stack frames while a submission builds
+arrays. Each allocation still gets its current source and call stack.
+This saves host work when allocations repeat within a submission. A
+worker that invokes `torch_cuda_call` gets the same benefit inside that
+call. A worker scope alone does not enable it. Keep capacity decisions,
+saved values and outstanding readers in the workspace's lifetime plan.
+
 ### Declaring reads from a closure or workspace
 
 If a mixed call reads camera fields, targets or an incoming gradient

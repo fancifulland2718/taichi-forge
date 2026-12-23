@@ -237,6 +237,10 @@ with torch.cuda.stream(torch.cuda.Stream(device=device)):
 
 运行 `python benchmarks/torch_cuda_submission.py`，分别加 `--depth 1` 和 `--depth 6`，再用 `--reverse` 反向复测。用 `--default` 测量调用流已是默认流时的代价。
 
+如果操作中会创建工作区，可用 `--depth 12 --scratch` 配对比较新建与复用。两组每环都运行两个 Forge 内核，前者每环新建原生中间数组，后者在计时前分配一次。每轮交换先后顺序。配对差值包含分配、初始化、诊断和回收。这里能复用是因为第二个内核就是最后一位读者，所有原生访问都在 Forge 流上排序。Torch 峰值不含这块原生存储。默认基准每环只运行一个 Forge 内核。
+
+在 Python 3.11 及以上版本，`torch_cuda_call` 和 `torch_cuda_submission` 在一次提交内创建数组时可以复用相同栈帧的格式化文本。每次分配仍获取当前源码和调用栈。多次分配时可减少主机工作。工作流内部调用 `torch_cuda_call` 时，复用范围限于该次调用，单独进入工作流不会启用。调用方仍要决定工作区容量，保护保存值，并确认未结束的读者何时完成。
+
 ### 声明闭包或工作区中读取的张量
 
 混合调用可能通过闭包读取相机字段、目标图或上游梯度。将这些张量列入 `reads`，让系统在同一次流交接中完成检查和登记，保持原函数参数不变。开放返回结构的形式也可用 `torch_cuda_submission(device, inputs=(x,), reads=(label, weights))`。能力项为 `submission_reads`，原生视图另查 `submission_native_views`。
