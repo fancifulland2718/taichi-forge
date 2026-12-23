@@ -17,7 +17,7 @@ import taichi_forge.lang
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl, ops, runtime_ops
 from taichi_forge.lang.any_array import AnyArray
-from taichi_forge.lang._definition import CallableDefinition
+from taichi_forge.lang._definition import CallableDefinition, guarded_template_reads
 from taichi_forge.lang._compile_profile import python_compile_profile_event
 from taichi_forge.lang.argpack import ArgPackType, ArgPack
 from taichi_forge.lang.ast import (
@@ -789,11 +789,16 @@ class Func:
             self.arguments.append(KernelArgument(annotation, param.name, param.default))
 
 
+_SKIPPED_SCALAR = object()
+
+
 class TaichiCallableTemplateMapper:
     def __init__(self, arguments, template_slot_locations):
         self.arguments = arguments
         self.num_args = len(arguments)
         self.template_slot_locations = template_slot_locations
+        self._guarded_definition = None
+        self._guarded_reads = ()
         self.mapping = {}
         self._next_mapping_id = 0
         self._static_arg_features = tuple("#" for _ in arguments)
@@ -1180,7 +1185,25 @@ class TaichiCallableTemplateMapper:
                 feature = self.extract_arg(arg, annotation, name)
                 extracted[i] = feature
                 key_features[i] = self._make_cache_key(feature)
+        if self._guarded_definition is not None:
+            self._project_guarded_scalars(args, key_features)
         return tuple(extracted), tuple(key_features)
+
+    def _project_guarded_scalars(self, args, key):
+        definition = self._guarded_definition
+        if self._guarded_reads is None:
+            slots = {self.arguments[i].name: i for i in self.template_slot_locations}
+            self._guarded_reads = guarded_template_reads(definition, slots)
+            if not self._guarded_reads:
+                self._guarded_definition = None
+                return
+        # Never change the lowering arguments. Validate the actual binding
+        # before sharing a key, and never ask an object for its truth value.
+        scope = definition.function.__globals__
+        for module, flag, taken, index in self._guarded_reads:
+            if (args[flag] is (not taken) and type(args[index]) in (bool, int, float)
+                    and scope.get(module) is taichi_forge and taichi_forge.static is impl.static):
+                key[index] = _SKIPPED_SCALAR
 
     @staticmethod
     def _make_cache_key(value):
@@ -1499,6 +1522,11 @@ class Kernel:
         self.mapper = TaichiCallableTemplateMapper(
             self.arguments, self.template_slot_locations
         )
+        if (_SOURCE_TEMPLATE_CACHE and autodiff_mode == AutodiffMode.NONE
+                and self._definition.compiled is None and len(self.template_slot_locations) >= 2
+                and "static" in _func.__code__.co_names):
+            self.mapper._guarded_definition = self._definition
+            self.mapper._guarded_reads = None
         impl.get_runtime().kernels.add(self)
         self.reset()
         self.kernel_cpp = None

@@ -259,3 +259,81 @@ def test_template_scalar_identity_and_reuse(reverse):
         for value in [0.0, -0.0][::step]:
             assert np.signbit(signed(value)) == np.signbit(value)
         assert [len(k._primal.mapper.mapping) for k in (add, classify, signed)] == [4, 3, 2]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, fast_math=False)
+def test_static_arm_only_specializes_live_scalar_templates(reverse):
+    @ti.kernel
+    def pick(x: ti.i32, use_a: ti.template(), a: ti.template(), b: ti.template()) -> ti.i32:
+        if ti.static(use_a):
+            return x + a
+        else:
+            return x - b
+
+    rows = [(True, 2, 3), (False, 2, 3), (True, 2, 9), (False, 4, 3), (True, 4, 9), (False, 2, 9)]
+    if reverse:
+        rows.reverse()
+    for x in (1, 10):
+        for use_a, a, b in rows:
+            assert pick(x, use_a, a, b) == (x + a if use_a else x - b)
+    kernel = pick._primal
+    assert len(kernel.compiled_kernels) == len(kernel.mapper.mapping) == 4
+    before, features = kernel.mapper.lookup((1, False, 100, 3))
+    assert features[2] == 100
+    assert kernel.mapper.lookup((1, False, 200, 3))[0] == before
+    assert kernel.mapper.retire_instance_ids({before}) == 1
+    assert kernel.mapper.lookup((1, False, 100, 3))[0] != before
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False, kernel_specialization_limit=2)
+def test_skipped_scalar_does_not_exhaust_specialization_budget():
+    @ti.kernel
+    def scale(enabled: ti.template(), factor: ti.template()) -> ti.i32:
+        value = 1
+        if ti.static(enabled):
+            value *= factor
+        return value
+
+    for factor in range(12):
+        assert scale(False, factor) == 1
+    assert scale(True, 7) == 7
+    with pytest.raises(ti.TaichiRuntimeError, match="kernel_specialization_limit"):
+        scale(True, 8)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False, fast_math=False)
+def test_scalar_projection_preserves_other_reads_and_unknown_guards():
+    @ti.kernel
+    def shared(enabled: ti.template(), factor: ti.template()) -> ti.i32:
+        value = factor
+        if ti.static(enabled):
+            value *= factor
+        return value
+
+    @ti.kernel
+    def runtime(enabled: ti.i32, factor: ti.template()) -> ti.i32:
+        value = 1
+        if enabled:
+            value = factor
+        return value
+
+    @ti.kernel
+    def signed(enabled: ti.template(), x: ti.template()) -> ti.f32:
+        if ti.static(enabled):
+            return x
+        else:
+            return 1.0
+
+    for factor in (2, 3):
+        assert shared(False, factor) == factor
+        assert runtime(0, factor) == 1
+        assert runtime(1, factor) == factor
+    for x in (0.0, -0.0):
+        assert signed(False, x) == 1.0
+        assert np.signbit(signed(True, x)) == np.signbit(x)
+    assert len(signed._primal.mapper.mapping) == 3
+    # An integer guard must not use the direct boolean proof.
+    for x in (2, 3):
+        assert signed(0, x) == 1.0
+    assert len(signed._primal.mapper.mapping) == 5

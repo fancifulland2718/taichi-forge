@@ -81,3 +81,46 @@ class CallableDefinition:
     @staticmethod
     def _result(tree, filename, lines, start, cache):
         return DefinitionTemplate(ASTTemplate(tree) if cache else None, filename, lines, start, {} if cache else None)
+
+
+def guarded_template_reads(definition, slots):
+    """Find scalar slots whose every read is inside one static arm.
+
+    Only direct tests of an unchanged template parameter qualify. A guard
+    shared by nested uses is sufficient. Keep unreferenced parameters in the
+    key too, since callers may use them as explicit specialization tokens.
+    """
+    tree, _ = definition.acquire(cache=True)
+    function = definition.function
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        return ()
+    local = set(definition.signature.parameters) | set(function.__code__.co_freevars)
+    reads = {}
+    writes = set()
+    pending = [(part, frozenset()) for part in tree.body[0].body]
+    while pending:
+        part, guards = pending.pop()
+        if isinstance(part, (ast.FunctionDef, ast.ClassDef, ast.Lambda, ast.NamedExpr, ast.Import, ast.ImportFrom)):
+            return ()
+        if isinstance(part, ast.Name):
+            if not isinstance(part.ctx, ast.Load):
+                writes.add(part.id)
+            elif part.id in slots:
+                reads[part.id] = reads.get(part.id, guards) & guards
+        if isinstance(part, ast.If):
+            test = part.test
+            if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                    and test.func.attr == "static" and isinstance(test.func.value, ast.Name)
+                    and len(test.args) == 1 and not test.keywords and isinstance(test.args[0], ast.Name)
+                    and test.args[0].id in slots and test.func.value.id not in local):
+                module, flag = test.func.value.id, test.args[0].id
+                pending.append((test, guards))
+                for taken, body in ((True, part.body), (False, part.orelse)):
+                    arm = guards | {(module, flag, taken)}
+                    pending.extend((child, arm) for child in body)
+                continue
+        pending.extend((child, guards) for child in ast.iter_child_nodes(part))
+
+    return tuple((module, slots[flag], taken, slots[name])
+                 for name, guards in reads.items() for module, flag, taken in guards
+                 if not writes.intersection((module, flag, name)))
