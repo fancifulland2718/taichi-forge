@@ -727,6 +727,72 @@ Run `python benchmarks/torch_cuda_workspace_call.py` with and without
 `--native` and `--reverse` to compare preemptive cloning with late snapshots
 using manual unpack or the handle. Times include both backward passes.
 
+### Reserving fixed workspace inputs
+
+Some plans keep a matrix or a constant calibration tensor at a fixed
+address. Declare these references where the operator saves the workspace.
+Each live marker reserves its own reads, even without CUDA save hooks.
+Check `saved_workspace_fixed_reads`.
+
+```python
+from types import SimpleNamespace
+
+
+class Scale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight):
+        plan = SimpleNamespace(weight=weight.detach())
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, fixed_reads=(plan.weight,))
+        return x * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        def grad(plan, saved, incoming):
+            return incoming * plan.weight
+
+        return ctx.state.call(ctx, grad, dy), None
+
+
+device = ti.interop.torch_cuda_device()
+x = torch.ones(8, device=device, requires_grad=True)
+weight = torch.full_like(x, 3)
+first = Scale.apply(x, weight)
+second = Scale.apply(x, weight)
+for y in (second, first):
+    (dx,) = torch.autograd.grad(y.sum(), x)
+    torch.testing.assert_close(dx, torch.full_like(x, 3))
+with ti.interop.torch_cuda_access(writes=(weight,)):
+    weight.zero_()
+```
+
+- Use a tuple or list of ready, strided Torch CUDA tensors with version
+  counters. Use Torch storage or original `torch_cuda_view` storage from
+  the current runtime. No copies or layout conversion. A strided range
+  includes its holes. Keep addresses, shapes and bindings stable.
+- The marker pins detached aliases. They do not appear in the saved tuple.
+  Both `unpack` and `call` check versions. The latter includes fixed reads
+  in its stream registration and result alias checks. A collecting group's
+  `consume()` holds these reservations through its return edge. Retaining a
+  graph, another owner or a marker can prolong protection. Discarding the
+  graph can release it without a backward. Still order all producers and
+  consumers. Marker release does not signal GPU completion.
+- Checked writes cannot overlap live reservations. Ordinary Torch mutations
+  can bypass the guard. A shared version counter can detect changes even
+  outside the declared slice, while an independent alias may have a separate
+  counter. Group snapshots cannot redirect fixed inputs. For earlier reuse,
+  clone explicitly before binding, use `group.workspace()` to prepare the
+  inputs, or redesign backward to read the replaceable saved tuple.
+- A flat CUDA Graph may read a reserved array through a local collective if
+  every use is proven read-only. The save guard checks the current binding
+  on each replay. Unknown writes, atomic destinations and conflicts with
+  external writers remain blocked. This check does not authorize scheduling
+  changes or CUDA Graph capture.
+
+Run `python benchmarks/torch_cuda_fixed_reads.py` with and without
+`--native` and `--reverse`. The `copy`, `outer` and `fixed` modes protect
+Torch saves. The `plain` mode reserves the fixed weight without extra
+save hooks and relies on Torch's ordinary version checks for the input.
+
 ### Letting Torch consume a Forge result
 
 With the same tensors and stream, import managed views once and enqueue all

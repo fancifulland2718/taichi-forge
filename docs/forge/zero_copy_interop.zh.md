@@ -455,6 +455,48 @@ for retain in (True, False):
 
 运行 `python benchmarks/torch_cuda_workspace_call.py`，分别加上或去掉 `--native` 和 `--reverse`。对比提前克隆、按需快照加手工解包以及按需快照加句柄调用的复制量和两次反向总成本。
 
+### 保护工作区中地址固定的输入
+
+若计划必须在原地址保留相机矩阵或标定常量，在算子保存工作区时声明这些读取。即使不安装 CUDA 保存钩子，每个存活的标记都会独立保护自己的读取。能力项为 `saved_workspace_fixed_reads`。
+
+```python
+from types import SimpleNamespace
+
+
+class Scale(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight):
+        plan = SimpleNamespace(weight=weight.detach())
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, fixed_reads=(plan.weight,))
+        return x * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        def grad(plan, saved, incoming):
+            return incoming * plan.weight
+
+        return ctx.state.call(ctx, grad, dy), None
+
+
+device = ti.interop.torch_cuda_device()
+x = torch.ones(8, device=device, requires_grad=True)
+weight = torch.full_like(x, 3)
+first = Scale.apply(x, weight)
+second = Scale.apply(x, weight)
+for y in (second, first):
+    (dx,) = torch.autograd.grad(y.sum(), x)
+    torch.testing.assert_close(dx, torch.full_like(x, 3))
+with ti.interop.torch_cuda_access(writes=(weight,)):
+    weight.zero_()
+```
+
+- 传入元组或列表，元素为已就绪、带版本计数的步幅布局 Torch CUDA 张量。支持 Torch 自有存储和本代 `torch_cuda_view` 原始存储。入口不复制或整理布局，保护范围包括步幅空隙。期间保持地址、形状和绑定稳定。
+- 标记持有分离梯度的别名，不把它们加到保存元组。`unpack` 和 `call` 都检查版本，后者还为固定读取处理流登记和返回别名检查。收集组的 `consume()` 会将保护维持到交回依赖。保留图、其他所有者或标记都可能延长保护。丢弃计算图时即使没有反向也可解除保护。仍须排好生产者与消费者的顺序，标记释放不表示设备完成。
+- 受检查的写入不得与保护范围重叠。普通 Torch 原地修改可以绕过检查。共用版本计数时，修改切片之外的内容也可能触发版本错误。独立包装可能拥有另一份版本计数。保存组快照不能重定向固定输入。若需提前复用，请在绑定前显式克隆、通过 `group.workspace()` 准备输入，或改由反向读取可替换的保存元组。
+- 对扁平 CUDA Graph，局部集合操作涉及的受保护数组只有在每处使用均能证明只读时才能读取。每次回放仍核对当前绑定。可能写入的参数、原子写目标和活动外部写冲突仍会被拒绝。该检查不改变调度或 CUDA Graph 捕获资格。
+
+运行 `python benchmarks/torch_cuda_fixed_reads.py`，分别加上或去掉 `--native` 和 `--reverse`。`copy`、`outer` 和 `fixed` 均开启保存组保护。`plain` 仅声明固定权重，不安装额外保存钩子，输入沿用 Torch 的普通版本检查。
+
 ### 反向还要读取前向之后才生成的数据
 
 如果标签或上游梯度由 Forge 在前向之后生成，可以用 `saves.consume(reads=(late,))` 把它和保存值放在同一次交接里。沿用上文的 `stream`，下例在反向提交后立即复用梯度输入。
