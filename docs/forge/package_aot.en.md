@@ -254,6 +254,16 @@ of `x` can vary on each call. The package checks the template arguments as a
 pair, so it rejects `model.read(x, 3, True)`. To use that pair, include the
 corresponding call in the model.
 
+For a Host method that calls `self.read(5, 1, True)`, changing only `5` to
+`7` can reuse the numerical library without starting a producer worker.
+The incremental exporter checks the previous package, restores the old
+literal to compare the complete source syntax, and verifies that every
+published implementation takes `x` as an ordinary `ti.i32` value. It then
+updates the Host call and the manifest. The same check applies to a named
+argument such as `x=5`. Changing a template argument requires checking the
+call domain again. If the receiver or the parameter binding is ambiguous,
+the exporter uses normal declaration discovery.
+
 Suppose you replace `value` with `value * 2` in an assignment inside
 `if ti.static(diagnostics)` in `read`. The incremental producer can restore
 the capture for `step` if it verifies the old expression and all its bindings
