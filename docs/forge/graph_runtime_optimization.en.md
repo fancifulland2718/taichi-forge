@@ -39,6 +39,28 @@ Each Graph serializes its host invocation. That does not prevent data races
 between independent Graphs or simulation/rendering users of the same storage.
 Use application-owned slots, snapshots or a producer/consumer protocol.
 
+## Decide who needs this step's result
+
+Start with the last read of each value. In a work queue, publish the
+extent, use it for the current dispatch, then reset the queue. A display
+can lag even when the dispatch cannot. Observe the extent and a generation
+before reset. Keep the actual reader in the Graph.
+
+| Consumer | What to express | What the caller still owns |
+| --- | --- | --- |
+| Device work on this step | Bind the extent to `dispatch_bounded` or use the predicate in device control. An unrelated write can stay between publication and use. | Define capacity, overflow and retry behavior. A possible count write through a view can restore preparation. |
+| Host feedback | Keep the default exact ticket and call `ticket.observations()` before the dependent update. | Bound retained tickets. A busy slot can force a wait or a copy. A decision history works only if every required outcome arrives before reuse. |
+| Display on demand | Call `request_observation()` and submit with `observations="requested"`. Call `poll_observations()` for a complete sample or `None`. | Requests coalesce. Use the recorded generation, since a full ring can defer capture to another step. |
+| Both host feedback and display | Use `observations="exact_and_requested"` for one packet with two readers. | Every step still pays for exact delivery. Polling cannot release the ticket's claim. |
+| External reader or another stream | Establish ordering with the consumer and keep the owner alive through its last read. | A Graph ticket covers its own work. Reuse external storage only after the external user releases it. |
+
+Keep private storage exclusive unless all uses are already ordered.
+`exclusive_submission=False` declares that guarantee. It creates no fence.
+The display ring bounds pending samples. Separately account for retained
+exact results, application histories and recording storage across bindings.
+Keep a handwritten schedule as a comparison for short runs, frequent
+exact reads and workloads with more active domains than available slots.
+
 ## Select an execution contract at construction time
 
 Use the public selector when the application requires a particular complete
@@ -458,7 +480,7 @@ For example, sample the step number and prior cleanup markers at entry.
 Packing stays in place. An observation-only graph has no payload to replay.
 
 ```sh
-python benchmarks/graph_mpm_impulse_bench.py --arch cuda --reader before
+python benchmarks/graph_mpm_impulse_bench.py --arch cuda --reader before --samples 3
 python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --joint --active-change --modes direct guarded_single guarded fused
 ```
 
@@ -467,6 +489,22 @@ scalars and `pair` selects between two graphs. Independent runs of the
 same public counters (`public`, `repeat`) expose floating atomic variation.
 The projected solve retains both active counts to compute their difference
 with `--active-change`. Add `--entry` to check cleanup markers.
+
+**MPM qualification.** The impulse benchmark compares every component
+of the final affine matrix `C` with `public` using
+`abs(actual - reference) <= 1e-4 + 2e-4 * abs(reference)`. Each row
+reports `C_mismatches`. Any violation fails the run even when aggregate
+errors are small. With 4096 particles and `--reader before`,
+`--samples 3` (25 steps) and `--samples 40` (321 steps) both failed on an RTX 5090
+with CUDA and Vulkan. Even `repeat` failed. Independent scatters can
+differ before the first observation. Keep the application's qualified
+solver for uses that depend on this tolerance.
+
+The [shared-grid test](../../tests/python/test_graph_mpm_impulse.py)
+supplies identical grid inputs after one scatter per step. It checks
+the update, particle state, optional readers and clearing against a
+direct path for 25 steps. This isolates the observation schedule.
+It cannot qualify independent trajectories or measure their speed.
 
 ### Reuse a count after a device decision
 

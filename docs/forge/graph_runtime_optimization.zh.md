@@ -31,6 +31,23 @@ finally:
 同一 Graph 的 host invocation 会串行化，但这不能消除独立 Graph 或仿真/渲染对共享数据的竞争。
 应用仍需 slot、snapshot 或 producer/consumer 所有权协议。
 
+## 按最后一次读取决定何时等待
+
+以工作队列为例，先发布有效项数，供当步调度使用，最后重置队列。显示可以晚到，
+调度必须用当步计数。把真实读者留在图里，在重置前一起观测计数和代次。
+
+| 谁要用结果 | 如何表达依赖 | 调用者还要负责什么 |
+| --- | --- | --- |
+| 当步设备计算 | 把有效范围交给 `dispatch_bounded`，或在设备控制流中使用谓词。发布与消费之间可保留无关写入。 | 定义容量、溢出和重试规则。视图可能写入计数时，会保留必要的准备步骤。 |
+| 主机反馈 | 默认保留精确票据，在依赖该值的更新前调用 `ticket.observations()`。 | 限制持有的票据数。槽忙时可能等待或复制旧结果。仅当下一次使用前能取齐所需决策时才可合并读取。 |
+| 按需显示 | 调用 `request_observation()`，提交时用 `observations="requested"`。调用 `poll_observations()` 返回一份完整快照或 `None`。 | 请求会合并，槽满可能推迟采样。用包里的代次判断来源。 |
+| 主机反馈和显示共用 | 用 `observations="exact_and_requested"` 让两个读者共享一份快照。 | 每步仍需精确交付。显示端取走快照后票据仍可读取。 |
+| 外部读者或另一条流 | 与消费者建立执行顺序，让存储所有者存活到末次读取完成。 | 图票据只覆盖自身工作，外部使用者释放后才能复用对应存储。 |
+
+私有存储默认独占。仅当全部访问已有顺序保证时才声明 `exclusive_submission=False`，
+该选项不会插入同步。观测槽限制待取显示快照数，持有的精确结果、业务历史和不同绑定下的
+录制存储须另计。短任务、频繁精确读取或活跃域多于可用槽时，保留手写路径做整步对照。
+
 ## 在构建时选择执行合同
 
 应用需要确定的完整执行合同，而不是搜索性能最优方案时，使用公开选择入口：
@@ -409,13 +426,25 @@ CUDA 和 Vulkan 的普通 JIT 图逐次检查联合写入的所有输出。有�
 清理标记。打包留在原位置。仅有观测、没有计算命令的图不走这一回放路径。
 
 ```sh
-python benchmarks/graph_mpm_impulse_bench.py --arch cuda --reader before
+python benchmarks/graph_mpm_impulse_bench.py --arch cuda --reader before --samples 3
 python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --joint --active-change --modes direct guarded_single guarded fused
 ```
 
 MPM 基准的 `single` 复用质量标量，`split` 手动拆成两个，`pair` 维护两张图。
 `public` 和 `repeat` 独立运行同一组公开计数，便于检查浮点原子累加的波动。
 `--active-change` 同时保留条件发布前后的活动量以求差，`--entry` 检查清理标记。
+
+**MPM 采用边界。** 动量基准将末步仿射矩阵 `C` 与 `public` 逐分量比较，
+要求 `abs(实测值 - 参考值) <= 1e-4 + 2e-4 * abs(参考值)`。每路输出
+`C_mismatches`。任一分量超差即判失败，即使整体误差很小。RTX 5090 上使用
+4096 粒子和 `--reader before`，CUDA、Vulkan 在 `--samples 3`（25 步）
+和 `--samples 40`（321 步）均未通过。重复运行公开路径的 `repeat` 也超差。
+独立的粒子到网格累加在第一次观测前就可能产生不同结果。依赖该精度的应用应保留
+已验收的求解路径。
+
+[同网格回归](../../tests/python/test_graph_mpm_impulse.py)每步只做一次粒子到网格累加，
+把相同网格交给直接执行和图执行两条路径。连续 25 步核对更新、粒子状态、可选读者和
+网格清理。该对照用于隔离观测调度的影响，不能证明独立轨迹通过验收或推断其速度。
 
 ### 在设备决策后复用计数
 
