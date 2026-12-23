@@ -2789,7 +2789,7 @@ class Model:
 @test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=False)
 def test_unified_lookup_rejects_changed_helper(tmp_path):
     import pytest
-    from taichi_forge_runtime.aot import AotError
+    from taichi_forge_runtime.aot import AotError, Scalar
 
     @ti.real_func
     def advance(x: ti.i32) -> ti.i32:
@@ -2813,10 +2813,73 @@ def test_unified_lookup_rejects_changed_helper(tmp_path):
             data = source.read(root_path if member == helper else member)
             dest.writestr(member, data)
 
-    with ti.aot.borrow_runtime() as runtime, runtime.load_module(damaged) as module:
-        with pytest.raises(AotError, match="Changed unified LLVM helper") as error:
-            module.kernel("step")
-        assert error.value.code == -2  # TI_ERROR_CORRUPTED_DATA
+    with ti.aot.borrow_runtime() as runtime:
+        # A warm compiler entry must never vouch for another archive.
+        with runtime.load_module(path) as good:
+            with good.kernel("step").bind(Scalar("i32", 5)).prepare(specialize=True, constant_args=(0,)) as call:
+                call.submit().wait()
+        with runtime.load_module(damaged) as module:
+            with pytest.raises(AotError, match="Changed unified LLVM helper") as error:
+                module.kernel("step")
+            assert error.value.code == -2  # TI_ERROR_CORRUPTED_DATA
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_reopen_verifies_calls_before_reusing_cpu_code(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def advance(x: ti.i32, delta: ti.i32) -> ti.i32:
+        return x + delta
+
+    @ti.kernel
+    def step(data: ti.types.ndarray(ti.i32, 1), delta: ti.i32):
+        data[0] = advance(data[0], delta)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(step)
+    path = tmp_path / "step.tcm"
+    producer.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def count(profile, stage):
+        return sum(int(r["calls"]) for r in profile.records(include_python=False) if r["path"].endswith(stage))
+
+    with Runtime("cpu") as runtime:
+        # A new module and allocation each time. Direct launches keep delta
+        # dynamic and must not select either of the two bound variants.
+        for initial, delta, fixed, miss in (
+            (10, 2, True, True),
+            (20, 2, True, False),
+            (30, 3, True, True),
+            (40, 2, False, True),
+            (50, 4, False, False),
+            (60, 2, True, False),
+        ):
+            with runtime.load_module(path) as loaded, closing(runtime.ndarray("i32", (1,))) as data:
+                data.from_numpy(np.array([initial], dtype=np.int32))
+                with ti.compile_profile() as lookup:
+                    kernel = loaded.kernel("step")
+                assert count(lookup, "cpp.unified.prepare.inspect_arguments") == 1
+                bound = kernel.bind(data, Scalar("i32", delta))
+                with ti.compile_profile() as prepare:
+                    with bound.prepare(specialize=fixed, constant_args=(1,) if fixed else ()) as call:
+                        call.submit().wait()
+                assert data.to_numpy()[0] == initial + delta
+                assert count(prepare, "cpp.unified.prepare.read_kernel") == int(miss)
+                assert count(prepare, "cpp.compile.kernel") == int(miss)
+
+        # The same code and ABI cannot override resource availability.
+        missing = tmp_path / "unavailable.tcm"
+        with zipfile.ZipFile(path) as source, zipfile.ZipFile(missing, "w") as dest:
+            for member in source.namelist():
+                dest.writestr(member, source.read(member))
+            dest.writestr("unified_absent_inputs.json", json.dumps({arch: {"step": [0]}}))
+        with runtime.load_module(missing) as loaded, pytest.raises(RuntimeError, match="unavailable resource slot"):
+            loaded.kernel("step")
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)

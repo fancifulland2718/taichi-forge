@@ -809,8 +809,8 @@ class UnifiedModule final : public aot::Module {
     };
     // Direct calls use the verified generic interface as well. A different
     // cache key retains its dynamic arguments instead of a bound fact set.
-    if (arch() == Arch::vulkan && trees.empty() && directory_.is_immutable() &&
-        absent.empty() && cfg.offline_cache && !cfg.print_ir) {
+    if (trees.empty() && directory_.is_immutable() && absent.empty() && !cfg.print_ir &&
+        (arch_is_cpu(arch()) || (arch() == Arch::vulkan && cfg.offline_cache))) {
       auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
                                                  *signature, {}, caps, trees);
       return program.compile_kernel_execution_handle(cfg, caps, *kernel, read_source);
@@ -966,7 +966,12 @@ class UnifiedModule final : public aot::Module {
     const bool inspectable = directory_.is_immutable() && absent.empty() && !cfg.print_ir;
     const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
-    if (!unbound && immutable_vulkan && cfg.offline_cache)
+    // Lookup already verified the immutable closure for this module. Probe
+    // the CPU compiler's in-memory key (including selected helpers, ABI and
+    // bound facts) before expanding it again. Storage and unavailable inputs
+    // still require instance-specific validation. Launch state stays local.
+    const bool reusable_cpu = arch_is_cpu(arch()) && inspectable && trees.empty();
+    if (!unbound && (reusable_cpu || (immutable_vulkan && cfg.offline_cache)))
       restore_source = read_source;
     auto declare = [&] {
       return LLVM::declare_unified_kernel(program, name, directory_.identity(name),
