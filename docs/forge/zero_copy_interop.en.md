@@ -576,7 +576,7 @@ with torch.cuda.stream(torch.cuda.default_stream()):
   (including during an older cleanup), keep the new candidate under caller
   ownership. Do not close it early. Never retire a workspace that a saved
   graph or another module can submit again. A released lease alone does
-  not establish GPU completion. This queue does not check tensor aliases
+  not establish GPU completion. `defer` does not check tensor aliases
   or repair a partially written workspace.
 - Use independent callbacks on one submitting thread and device. A callback
   runs with the Forge default stream current and may run before earlier
@@ -593,6 +593,51 @@ with torch.cuda.stream(torch.cuda.default_stream()):
   `capacity_waits` and `drain_waits` count attempted event synchronizations,
   including failures, without additional probes. None measures elapsed
   time, allocator reuse or physical release.
+
+#### Submitting the last reader with the cleanup
+
+With `retirement_final_read`, the queue can take care of a single final
+worker read. Using the same `Scratch` class, replace the manual wait, stream
+switch and error drain above with the following code.
+
+```python
+reader = torch.cuda.Stream()
+with ti.interop.torch_cuda_retirements(limit=4) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    with queue.final_read(reader, scratch.close, reads=(scratch.array,)) as (values,):
+        total = values.sum()
+    del scratch, values
+assert total.item() == 7168
+```
+
+- Choose the worker and provide inputs ready on the current or Forge
+  default stream. The worker waits for both producers as needed. Submit
+  all last reads of the retiring owner on this worker. The queue keeps
+  one completion event for this prefix and does not make either producer
+  join the worker. The result above is used only after draining. Arrange
+  a separate handoff for earlier use of results.
+- Pass a nonempty tuple or list of dense Forge arrays or detached Torch
+  CUDA tensors with version counters. Use Torch-owned storage or current
+  canonical Forge exports. Strided views keep their layout. There is no
+  packing. The declared spans include gaps. Existing saves, reservations
+  and active writes on those spans prevent admission. The queue pins
+  them and excludes checked writes until collection, then releases the
+  guards before invoking cleanup on the default stream.
+- Transfer only an independent owner with no other outstanding or future
+  uses. These checks cannot find unrelated aliases, hidden graph uses,
+  direct Torch writes or resources outside the declared ranges. Do not
+  rebind, resize, save for backward or submit new accesses. Use `defer`
+  for already submitted work with known last uses on several streams.
+- The queue makes room before entering the body. Ownership transfers
+  only on successful scope exit. On partial failure the queue attempts
+  to synchronize the worker before propagating the error. If that wait
+  also fails, the original error chains the wait failure. Keep the owner
+  and queue and retry `drain()` before reuse. This pending entry holds
+  the guards and owner but never invokes the rejected cleanup. In this
+  recovery case the queue may wait for the entire worker stream.
 
 Run `python benchmarks/torch_cuda_retirements.py` with `--limit 1` or
 `--limit 4`, with and without `--cycles 0`. The comparison includes the

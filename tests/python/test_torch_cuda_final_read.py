@@ -184,3 +184,69 @@ def test_older_cleanup_failure_precedes_new_reader_and_can_retry():
         with q.final_read(worker, close, reads=(b,)) as (value,):
             result = value.sum()
     assert calls == ["old", "new"] and result.item() == 160
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_collect_one_prefix_without_releasing_sibling_or_waiting_for_tail(monkeypatch):
+    torch = _torch()
+    bank = torch.ones(128, device="cuda")
+    first, second = bank[:64], bank[64:]
+    worker = torch.cuda.Stream()
+    record = torch.cuda.Stream.record_event
+    events, released = [], []
+
+    def mark(stream):
+        event = record(stream)
+        if stream == worker:
+            events.append(event)
+        return event
+
+    with ti.interop.torch_cuda_retirements() as q:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", mark)
+            with q.final_read(worker, lambda: released.append(1), reads=(first,)) as (src,):
+                left = src.sum()
+            with q.final_read(worker, lambda: released.append(2), reads=(second,)) as (src,):
+                right = src.sum()
+        assert len(events) == 2
+        events[0].synchronize()
+        tail = worker.record_event()
+        query = torch.cuda.Event.query
+
+        def ready(event):
+            assert event is not tail
+            return event is events[0] and query(event)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "query", ready)
+            patch.setattr(torch.cuda.Event, "synchronize", lambda *_: pytest.fail("blocking collect"))
+            assert q.collect() == 1 and q.pending == 1 and released == [1]
+        with ti.interop.torch_cuda_access(writes=(first,)):
+            first.zero_()
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(bank,)):
+            pytest.fail("second reader lost")
+    assert released == [1, 2] and left.item() == right.item() == 64
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_failed_completion_probe_keeps_final_read_and_cleanup_until_retry(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    src = ti.ndarray(ti.i32, 64)
+    ti.interop.torch_cuda_view(src).fill_(2)
+    released = []
+
+    def fail(event):
+        raise LookupError("completion")
+
+    with monkeypatch.context() as patch, pytest.raises(LookupError, match="completion"):
+        with ti.interop.torch_cuda_retirements() as q:
+            with q.final_read(worker, lambda: released.append(True), reads=(src,)) as (value,):
+                result = value.sum()
+            patch.setattr(torch.cuda.Event, "query", fail)
+    assert not released and q.pending == 1
+    with pytest.raises(RuntimeError, match="reserved"):
+        ti.interop.launch_torch_batch([(_overwrite, (src,))])
+    q.drain()
+    ti.interop.launch_torch_batch([(_overwrite, (src,))])
+    assert released == [True] and result.item() == 128

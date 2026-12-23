@@ -1,6 +1,8 @@
 """Retire growing Forge buffers after independent CUDA readers.
 
-Compare an immediate event wait with bounded deferred host cleanup.
+Compare an immediate wait, a cleanup queue and two protected paths.
+Guarded manually holds a reservation until cleanup. Final orders the last
+read and manages the reservation as part of the same operation.
 The reported time includes the final drain. Wait counts measure event
 synchronization calls, not the time stalled or device-wide barriers.
 """
@@ -43,9 +45,15 @@ def main():
     default = torch.cuda.default_stream()
     workers = [torch.cuda.Stream(), torch.cuda.Stream()]
 
-    def run(defer):
+    def run(mode):
         results, expected = [], []
         peak = immediate = 0
+
+        def observe(value):
+            if args.cycles:
+                torch.cuda._sleep(args.cycles)
+            results.append(value.sum())
+
         start = perf_counter_ns()
         with ti.interop.torch_cuda_retirements(limit=args.limit) as queue:
             for i in range(args.steps):
@@ -53,40 +61,55 @@ def main():
                 buf = Buffer(size)
                 ti.interop.launch_torch_batch([(publish, (buf.array, i + 1))])
                 reader = workers[i % len(workers)]
-                reader.wait_stream(default)
-                try:
-                    with torch.cuda.stream(reader):
-                        if args.cycles:
-                            torch.cuda._sleep(args.cycles)
-                        results.append(buf.view.sum())
-                        expected.append(size * (i + 1))
-                    if defer:
-                        queue.defer(buf.close, streams=(reader,))
-                        peak = max(peak, queue.pending)
-                    else:
-                        reader.record_event().synchronize()
-                        immediate += 1
-                        buf.close()
-                except BaseException:
-                    # A failed submission does not transfer the new owner.
-                    reader.synchronize()
-                    raise
+                expected.append(size * (i + 1))
+
+                if mode == "final":
+                    with queue.final_read(reader, buf.close, reads=(buf.array,)) as (value,):
+                        observe(value)
+                    del value
+                else:
+                    loan = ti.interop.defer_torch_cuda_read(buf.array) if mode == "guarded" else None
+
+                    def release(owner=buf, reservation=loan):
+                        if reservation is not None:
+                            reservation.close()
+                        owner.close()
+
+                    try:
+                        reader.wait_stream(default)
+                        with torch.cuda.stream(reader):
+                            observe(buf.view)
+                        if mode == "immediate":
+                            reader.record_event().synchronize()
+                            immediate += 1
+                            release()
+                        else:
+                            queue.defer(release, streams=(reader,))
+                    except BaseException:
+                        reader.synchronize()
+                        if loan is not None:
+                            loan.close()
+                        raise
+                    del release
+                peak = max(peak, queue.pending)
         default.synchronize()
         elapsed = (perf_counter_ns() - start) / args.steps / 1e6
         assert torch.stack(results).tolist() == expected
         return elapsed, peak, immediate, queue.capacity_waits, queue.drain_waits
 
     with torch.cuda.stream(default):
-        for mode in (False, True):
+        modes = ["immediate", "deferred", "guarded", "final"]
+        for mode in modes:
             run(mode)
-        samples = {False: [], True: []}
+        samples = {mode: [] for mode in modes}
         for i in range(8):
-            for mode in ((False, True) if i % 2 else (True, False)):
+            offset = i % len(modes)
+            for mode in modes[offset:] + modes[:offset]:
                 samples[mode].append(run(mode))
         for mode, rows in samples.items():
             ms, peak, immediate, capacity, drain = map(median, zip(*rows))
             print(
-                f"{'deferred' if mode else 'immediate'} ms/step={ms:.4f} "
+                f"{mode} ms/step={ms:.4f} "
                 f"peak_pending={peak:g} immediate={immediate:g} capacity={capacity:g} drain={drain:g}"
             )
 
