@@ -248,3 +248,69 @@ def test_worker_output_saved_only_by_workspace_marker():
     (grad,) = groups[0].call_backward(lambda: torch.autograd.grad(y.sum(), x))
     ti.interop.torch_cuda_zero(image)
     torch.testing.assert_close(grad, torch.full_like(x, 4))
+
+
+@pytest.mark.parametrize("backward_first", [True, False])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_worker_join_keeps_previous_borrow_and_new_backward_independent(backward_first):
+    torch = _torch()
+    caller, recycled, reader = (torch.cuda.Stream() for _ in range(3))
+    completed = torch.cuda.Event()
+    releases = []
+
+    def retire():
+        assert completed.query()
+        releases.append(True)
+
+    def forward(x):
+        y = x * 3
+        return y, y.square().sum()
+
+    with torch.cuda.stream(caller), ti.interop.torch_cuda_retirements(limit=1) as queue:
+        previous = torch.arange(64, dtype=torch.float32, device="cuda")
+        ticket = queue.final_borrow(recycled, lambda value: value[1::2], previous, cleanup=retire)
+        x = torch.ones_like(previous, requires_grad=True)
+
+        # This worker now computes the next step. Joining its later result
+        # cannot complete a consumer that has yet to use the earlier ticket.
+        with ti.interop.torch_cuda_saved_group(protect=True) as saves:
+            with ti.interop.torch_cuda_workers(saves=saves) as workers:
+                image, loss = workers.apply(recycled, forward, x)
+                workers.join(loss)
+        assert queue.collect() == 0 and not releases
+        for value in (previous, image.detach()):
+            with pytest.raises(RuntimeError, match="reserved"):
+                ti.interop.torch_cuda_zero(value)
+
+        def backward():
+            with saves.consume():
+                (grad,) = torch.autograd.grad(loss, x)
+            ti.interop.torch_cuda_zero(image.detach())
+            return grad
+
+        def consume_previous():
+            with pytest.raises(LookupError, match="after read"):
+                with torch.cuda.stream(reader), queue.consume(ticket) as (view,):
+                    assert view.data_ptr() == previous[1:].data_ptr()
+                    observed = view.clone()
+                    observed.record_stream(caller)
+                    completed.record()
+                    raise LookupError("after read")
+            queue.drain()
+            assert releases == [True]
+            ti.interop.torch_cuda_zero(previous)
+            return observed
+
+        if backward_first:
+            grad = backward()
+            with pytest.raises(RuntimeError, match="reserved"):
+                ti.interop.torch_cuda_zero(previous)
+            observed = consume_previous()
+        else:
+            observed = consume_previous()
+            with pytest.raises(RuntimeError, match="reserved"):
+                ti.interop.torch_cuda_zero(image.detach())
+            grad = backward()
+        torch.testing.assert_close(grad, torch.full_like(x, 18), rtol=0, atol=0)
+        torch.testing.assert_close(observed, torch.arange(1, 64, 2, dtype=x.dtype, device=x.device), rtol=0, atol=0)
+    assert releases == [True]
