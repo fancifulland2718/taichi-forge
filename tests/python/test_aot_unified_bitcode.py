@@ -3902,6 +3902,73 @@ def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
                     np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])
 
 
+@pytest.mark.parametrize("writes", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def tile(values: ti.types.ndarray(ti.f32, 2), row: ti.i32, scale: ti.f32) -> ti.f32:
+        v = scale
+        for j in ti.static(range(24)):
+            v = v + values[row, j]
+        return v
+
+    @ti.real_func
+    def reduce_tiles(values: ti.types.ndarray(ti.f32, 2), row: ti.i32) -> ti.f32:
+        v = 0.0
+        # The repeated leaf becomes large only after expanding its nested calls.
+        for j in ti.static(range(32)):
+            v = tile(values, row, v)
+        if ti.static(writes):
+            values[row, 0] = v
+        return v
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.f32, 2), y: ti.types.ndarray(ti.f32, 2),
+             out: ti.types.ndarray(ti.f32, 1), paired: ti.i32):
+        for i in range(4):
+            v = reduce_tiles(x, i)
+            if paired:
+                v += reduce_tiles(y, i)
+            out[i] = v
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "tiles.tcm"
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("f32", (4, 24))) as x, closing(runtime.ndarray("f32", (4, 27))) as y:
+            with closing(runtime.ndarray("f32", (4,))) as out:
+                # Two read-only calls, one live call, then a cached pair with new data.
+                for epoch, mode in enumerate((1, 0, 1)):
+                    a = np.arange(96, dtype=np.float32).reshape(4, 24) + epoch
+                    b = np.arange(108, dtype=np.float32).reshape(4, 27) + 31 + epoch
+                    x.from_numpy(a)
+                    y.from_numpy(b)
+                    bound = kernel.bind(x, y, out, Scalar("i32", mode))
+                    with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(3,)) as call:
+                        call.submit().wait()
+                    first, second = 32 * a.sum(1), 32 * b[:, :24].sum(1)
+                    np.testing.assert_array_equal(out.to_numpy(), first + mode * second)
+                    np.testing.assert_array_equal(x.to_numpy()[:, 0], first if writes else a[:, 0])
+                    np.testing.assert_array_equal(y.to_numpy()[:, 0], second if writes and mode else b[:, 0])
+                    stages = profile.records(include_python=False)
+
+                    def calls(stage):
+                        return sum(int(row["calls"]) for row in stages if row["path"].endswith(stage))
+
+                    shared = int(epoch == 0 and not writes)
+                    assert calls("cpp.unified.prepare.shared_cpu_function") == shared
+                    assert calls("cpp.compile.llvm.function_body_emit") == shared
+                    assert calls("cpp.unified.prepare.compile") == int(epoch != 2)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_only_specializes_scalars_in_selected_helper_calls(tmp_path):
     from contextlib import closing
