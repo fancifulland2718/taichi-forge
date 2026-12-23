@@ -922,10 +922,11 @@ a full overwrite.
 With two to four slots, a capture can use its own fresh scalar while
 the original workspace is busy. A required calculation can also borrow
 completed scratch without consuming the packed result. This requires
-freshness for the entire private frame. Indirect packets stay at their
-original addresses. Reading the prior value, accumulating across steps
-or writing the scalar through an indirect dispatch keeps the original
-lease. Explicit workspace lanes still wait for their own storage.
+freshness for every exclusive scalar. With a mandatory reader, separate
+state explicitly ordered on one queue can remain at its original address.
+Indirect packets stay in place. Reading the previous exclusive value,
+accumulating into it or writing it through an indirect dispatch keeps the
+original lease. Explicit workspace lanes still wait for their own storage.
 A full ring preserves exact results and can skip a display request.
 
 In a separate three-slot RTX 5090 run, the second bounded consumer

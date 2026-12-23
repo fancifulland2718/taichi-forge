@@ -1315,6 +1315,41 @@ readback. Explicitly allowing ordered reuse of both derived scalars on
 one device queue brought that guarded graph to 99 µs. This stronger
 application guarantee is never inferred from the display rate.
 
+**Vulkan JIT with a prior-step reader.** A rejected projection can read
+the previously published count while this step records an activity delta.
+Keep the count at one address on the explicitly ordered queue. The
+exclusive derived values can use separate scratch when each has a proven
+full definition before any read. This applies to eligible control graphs
+and hand-guarded replays. A carried exclusive value still requires its
+original workspace. The example keeps all required reductions even with
+display off.
+
+With a single automatic lane, default waiting and two to four observation
+slots, contention before the first capture can allocate just the first
+slot's private scalars. The slot inherits any unfinished use when its
+packet is first allocated. If no capture occurs, closing the graph still
+drains that use. After the first capture only existing slots can lend
+scratch. Exact tickets keep their packets. The display may skip a full
+ring. Explicit workspace selection retains its original fence.
+
+```bash
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --arch vulkan --metric delta --lanes 4 --writer device --readback off --rounds 8 --samples 144 --modes canonical_ordered adaptive_ordered canonical_guarded_ordered guarded_ordered
+```
+
+On a shared RTX 5090, with 4,096 elements and up to six iterations, mean
+time through completion per step fell from 429 to 306 µs for the loop and
+303 to 250 µs for the guarded graph. The canonical controls disable scratch
+borrowing but use the same recording caches. Neither route read back a
+packet. The two private scalars cost eight bytes. Including backend
+arguments, known persistent storage rose from 2,456 to 4,848 bytes for
+the loop and 3,188 to 6,364 bytes for the guarded graph. These figures
+exclude driver and host metadata.
+
+With four slots and four exact results per batch, the loop mean fell
+from 544 to 419 µs but P95 of the batch averages rose from 625 to 675 µs.
+An application that can explicitly order all derived values on one queue
+can still run faster. Display cadence alone does not grant that permission.
+
 **Exact decisions with a display at the batch boundary.** The projection
 example can use a narrower host dependency when the update needs only
 acceptance. `--readback decisions` records one bit per solve before
