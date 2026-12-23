@@ -7269,18 +7269,10 @@ class _ObservationReplay:
             or getattr(spec, "_complete_recipe_id", None) is not None
         ):
             return None
-        if isinstance(spec.nodes[0], _CompiledObservationGraphNode):
-            # Pack the entry values in place before any writes. Only the
-            # plain recording below admits this form. An observation-only
-            # graph has no payload to replay on an unsampled invocation.
-            if (not any(isinstance(node, _CompiledCGraphNode) for node in spec.nodes)
-                    or spec.native_count or spec.temporary_actions or spec.lifetime_leases
-                    or spec.publication_guard is not None or spec.exclusive_provider_submission
-                    or getattr(spec, "_storage_plans", ())):
-                return None
-        elif not isinstance(spec.nodes[0], _CompiledCGraphNode):
-            return None
-        elif _ordered_indirect_observations(spec, capacity):
+        # An entry observation reads the previous generation before reset.
+        # The indirect replay validates every command and records each pack
+        # in place, including any before the first payload dispatch.
+        if _ordered_indirect_observations(spec, capacity):
             replay = cls(spec, set(), False)
             if spec.publication_guard is not None:
                 # A successful frame-wide guard certifies precisely the
@@ -7294,6 +7286,16 @@ class _ObservationReplay:
                 }
                 replay._published = cls(spec, set(), False, omit=omit)
             return replay
+        if isinstance(spec.nodes[0], _CompiledObservationGraphNode):
+            # The remaining entry path requires a plain payload. An
+            # observation alone has nothing to replay when unsampled.
+            if (not any(isinstance(node, _CompiledCGraphNode) for node in spec.nodes)
+                    or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+                    or spec.publication_guard is not None or spec.exclusive_provider_submission
+                    or getattr(spec, "_storage_plans", ())):
+                return None
+        elif not isinstance(spec.nodes[0], _CompiledCGraphNode):
+            return None
         frame = _snapshot_storage_bindings(spec)
         if any(not isinstance(v, GraphOwnedNdarray) for v in frame.values()):
             return None

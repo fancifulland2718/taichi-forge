@@ -2219,3 +2219,88 @@ def test_vulkan_observed_publication_respects_intervening_alias_and_block_change
     graph.close()
     for ticket, result in reversed(held):
         assert ticket.observations() == result
+
+
+@pytest.mark.parametrize("slots", [1, 3, 6])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_entry_observes_prior_generation_across_guarded_publications(monkeypatch, slots):
+    monkeypatch.setenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", "auto")
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
+    capacity = 65
+
+    @ti.kernel
+    def write(side: ti.types.ndarray(ti.i32, ndim=1), value: ti.i32):
+        side[0] = value
+
+    @ti.kernel
+    def visit(state: ti.types.ndarray(ti.i32, ndim=1), hits: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=32)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                hits[i] += 1
+
+    work = [ti.algorithms.DeviceWorklist(capacity, ti.i32) for _ in range(2)]
+    ports = [w.graph_args(f"front{i}") for i, w in enumerate(work)]
+    builder = ti.graph.GraphBuilder()
+    builder.observe(*(p.generation for p in ports), name="entry")
+    builder.observe(*(p.accepted for p in ports), name="previous")
+    args = {}
+    sides = []
+    for i, (w, p) in enumerate(zip(work, ports)):
+        args.update(w.runtime_arguments(f"front{i}", include_capacity=True))
+        count, replacement = (ti.graph.Arg(ti.graph.ArgKind.SCALAR, f"{k}{i}", ti.i32)
+                              for k in ("count", "replacement"))
+        side, hits = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, f"{k}{i}", ti.i32, ndim=1)
+                      for k in ("side", "hits"))
+        args[hits.name] = ti.ndarray(ti.i32, shape=capacity)
+        sides.append(ti.ndarray(ti.i32, shape=2))
+        builder.append_native(ti.algorithms.DeviceWorklistSequence(p).prepare_next())
+        builder.dispatch(_append_range, *p.append_arguments(), count)
+        builder.append_native(ti.algorithms.DeviceWorklistSequence(p).finalize_next())
+        builder.dispatch(write, side, replacement)
+        builder.dispatch_bounded(visit, p.next_extent, hits, extent=p.next_extent, capacity=capacity, block_dim=32)
+        p.observe(builder, name=f"published{i}")
+    graph = builder.compile()
+    assert (graph._instance._kind == "observation_replay") == (slots <= 4)
+    previous = [0, 0]
+    held = []
+    bound = None
+    for step, alias in enumerate((None, 1, None, 0, None, 1, None)):
+        counts = (1 + step, 0 if step % 2 else 71)
+        for i in range(2):
+            args[f"count{i}"] = counts[i]
+            args[f"replacement{i}"] = 64 - i
+            args[f"hits{i}"].fill(0)
+            args[f"side{i}"] = sides[i] if i != alias else ti.experimental.ndarray_view(work[i].next_extent.state)
+        if bound is None:
+            bound = graph.bind(args)
+        else:
+            bound.replace(args)
+        if step == 2:
+            graph.submit(bound, observations=False).wait()
+        else:
+            assert graph.request_observation()
+            if step == 3:
+                before = graph.latest_observation_stats()
+                with pytest.raises(RuntimeError):
+                    graph.submit({}, observations="exact_and_requested")
+                assert graph.latest_observation_stats() == before
+            ticket = graph.submit(bound, observations="exact_and_requested")
+            ticket.wait()
+            values = graph.poll_observations().values
+            assert values["entry"] == {p.generation.name: step for p in ports}
+            assert values["previous"] == {p.accepted.name: n for p, n in zip(ports, previous)}
+            for i, p in enumerate(ports):
+                stats = p.decode_observation(values[f"published{i}"])
+                assert (stats.generated, stats.generation) == (counts[i], step + 1)
+            held.append((ticket, values))
+        previous = [min(n, capacity) for n in counts]
+        for i in range(2):
+            n = previous[i] if i != alias else 64 - i
+            np.testing.assert_array_equal(args[f"hits{i}"].to_numpy(), np.arange(capacity) < n)
+        # Both regions share one binding proof. Never use a stale grid
+        # from either publication when even one writer can alias.
+        assert sum(s.get("publication_prepare_skips", 0) for s in graph._graph_stats) == (2 if alias is None else 0)
+    graph.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
