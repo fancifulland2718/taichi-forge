@@ -2306,7 +2306,7 @@ def test_vulkan_entry_observes_prior_generation_across_guarded_publications(monk
         assert ticket.observations() == expected
 
 
-@pytest.mark.parametrize("consumer", ["display", "required", "previous", "accumulate"])
+@pytest.mark.parametrize("consumer", ["display", "required", "previous", "accumulate", "bounded", "atomic", "bounded_write"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, consumer):
     monkeypatch.setenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", "auto")
@@ -2325,6 +2325,18 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
         for i in range(capacity):
             if i < ti.device_extent_count(state):
                 hits[i] += 1
+
+    @ti.kernel
+    def apply_meter(state: vector, hits: vector, meter: scalar):
+        ti.loop_config(block_dim=32)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                if ti.static(consumer == "bounded"):
+                    hits[i] = hits[i] + meter[None]
+                elif ti.static(consumer == "atomic"):
+                    hits[i] += meter[None]
+                else:
+                    ti.atomic_add(meter[None], 1)
 
     @ti.kernel
     def summarize(accepted: scalar, generation: scalar, meter: scalar):
@@ -2353,13 +2365,17 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
     builder.dispatch(write, side)
     builder.dispatch_bounded(visit, ports.next_extent, hits, extent=ports.next_extent, capacity=capacity, block_dim=32)
     builder.dispatch(summarize, ports.accepted, ports.generation, meter)
+    if consumer in ("bounded", "atomic", "bounded_write"):
+        builder.dispatch_bounded(apply_meter, ports.next_extent, hits, meter,
+                                 extent=ports.next_extent, capacity=capacity, block_dim=32)
     builder.observe(meter, ports.generation, name="current")
     if consumer == "required":
         builder.dispatch(record, meter, log, ports.generation)
     graph = builder.compile()
     assert graph._instance._kind == "observation_replay"
     assert graph._optional_snapshot_workspace == (consumer == "display")
-    assert graph._slot_local_probes == (consumer in ("display", "required"))
+    rotating = consumer in ("display", "required", "bounded")
+    assert graph._slot_local_probes == rotating
 
     class Pending:
         waited = False
@@ -2390,6 +2406,10 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
             visits[:value] += 1
         base = (expected[-1] if expected else 0) if consumer == "accumulate" else 100 * (i + 1)
         expected.append(base + value)
+        if not alias and consumer in ("bounded", "atomic"):
+            visits[:value] += expected[-1]
+        if not alias and consumer == "bounded_write":
+            expected[-1] += value
         capture = i in (2, 3, 5, 7, 8)
         if i == 2:
             # Deterministically exercise contention without relying on GPU
@@ -2399,10 +2419,10 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
         fence = graph._instance._exclusive_internal_completion
         ticket = graph.submit(args, observations=capture, workspace_lane=0 if i == 6 else None)
         if i == 2:
-            assert pending.waited == (consumer in ("previous", "accumulate"))
+            assert pending.waited != rotating
         if i == 3:
             ticket.wait()  # Idle readers can now borrow completed scratch.
-        if i == 4 and consumer == "required":
+        if i == 4 and consumer in ("required", "bounded"):
             assert not pending.waited
         if i == 6:
             assert pending.waited  # An explicit lane retains its original fence.

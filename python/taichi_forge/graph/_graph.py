@@ -7269,9 +7269,9 @@ def _indirect_snapshot_producers(spec, omitted):
     if (not frame or spec.native_execution_observer_leases
             or spec.binding_plan.static_fast_path_blockers != ("lane_fixed_bindings",)):
         return set()
-    # Only ordinary kernels may touch the private frame. Provider commands
-    # and indirect dispatches (possibly zero work) are never definitions
-    # or optional consumers. Keep their argument checks and packet storage.
+    # Only ordinary kernels can define a fresh frame. An indirect
+    # consumer may run zero lanes, so only its proven reads qualify.
+    # Keep provider commands, binding checks and packets mandatory.
     for node in spec.nodes:
         if isinstance(node, _CompiledObservationGraphNode):
             continue
@@ -7279,10 +7279,14 @@ def _indirect_snapshot_producers(spec, omitted):
         for command, ir in zip(node.recording_dispatches, effects):
             if not isinstance(ir, (DispatchNode, NativeCallNode)):
                 return set()
-            if (not isinstance(ir, DispatchNode) or ir.bounded_domain is not None or ir.synchronization
-                    or command.dispatch_packet is not None or id(command) in omitted):
-                if (any(arg.name in frame for arg in command.args)
-                        or any(effect.resource in frame for effect in ir.effects)):
+            private = {arg.name for arg in command.args if arg.name in frame}
+            private.update(effect.resource for effect in ir.effects if effect.resource in frame)
+            if not private:
+                continue
+            if not isinstance(ir, DispatchNode) or ir.synchronization or id(command) in omitted:
+                return set()
+            if command.dispatch_packet is not None or ir.bounded_domain is not None:
+                if not all(_snapshot_reads_only(ir, name) for name in private):
                     return set()
     spec._probe_bindings = frame
     return _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, omitted=omitted, indirect=True)
