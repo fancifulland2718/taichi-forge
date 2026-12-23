@@ -195,7 +195,8 @@ class Case:
         loop_only = mode.startswith("looponly_")
         separate = mode.startswith("separate_")
         full_cycle = mode.startswith("fullcycle_")
-        adaptive = loop_only or separate or full_cycle or mode.startswith("adaptive_")
+        split_choice = mode.startswith("splitchoice_")
+        adaptive = loop_only or separate or full_cycle or split_choice or mode.startswith("adaptive_")
         if conditional or adaptive:
             mode = mode.split("_", 1)[1]
         tail_only = mode.startswith("tail_")
@@ -234,6 +235,12 @@ class Case:
                 self.g, self.bound, self.data = make_case(*params)
         else:
             self.g, self.bound, self.data = make_case(*params)
+        if (split_choice or full_cycle) and self.g._control_policy is not None:
+            # Prior recording: join only the masked WHILE, keep the
+            # conditional WHILE and its terminal choice separate.
+            joined = self.g._instance._executable._masked_idle_region
+            if joined is not None:
+                joined.join_conditional = False
         if loop_only and self.g._control_policy is not None:
             self.g._instance._executable._trial_decision = None
         if mode in ("pair", "guarded_pair", "unrolled"):
@@ -287,7 +294,14 @@ class Case:
             and n._trial_masked_caches["terminal"]._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
             for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
         )
+        joined_conditional = any(
+            "terminal" in n._native_region_caches
+            and n._native_region_caches["terminal"]._debug_graph_stats(False)["last_path"]
+            in ("cuda_capture", "cuda_exact_replay", "cuda_patched_replay")
+            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
+        )
         comparison = dict(eligible=policy is not None, arm_trial=arm_trial or idle_choice, idle_choice=idle_choice,
+                          joined_conditional=joined_conditional,
                           masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
@@ -380,6 +394,7 @@ def main():
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
                             "adaptive_reuse_ordered", "looponly_reuse_ordered", "separate_reuse_ordered",
+                            "splitchoice_reuse_ordered", "splitchoice_direct", "splitchoice_public",
                             "fullcycle_reuse_ordered", "fullcycle_direct", "fullcycle_public",
                             "separate_direct", "separate_public", "conditional_public", "adaptive_public"))
     p.add_argument("--side", type=int, default=128)

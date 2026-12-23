@@ -49,7 +49,8 @@ class Case:
         loop_only = label.startswith("looponly_")
         separate = label.startswith("separate_")
         full_cycle = label.startswith("fullcycle_")
-        adaptive = loop_only or separate or full_cycle or label.startswith("adaptive_")
+        split_choice = label.startswith("splitchoice_")
+        adaptive = loop_only or separate or full_cycle or split_choice or label.startswith("adaptive_")
         if conditional or adaptive:
             label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
@@ -99,6 +100,12 @@ class Case:
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         else:
             self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        if (split_choice or full_cycle) and self.g._control_policy is not None:
+            # Prior recording: join only the masked WHILE, keep the
+            # conditional WHILE and its terminal choice separate.
+            joined = self.g._instance._executable._masked_idle_region
+            if joined is not None:
+                joined.join_conditional = False
         if loop_only and self.g._control_policy is not None:
             self.g._instance._executable._trial_decision = None
         if label == "late":
@@ -151,7 +158,14 @@ class Case:
             and n._trial_masked_caches["terminal"]._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
             for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
         )
+        joined_conditional = any(
+            "terminal" in n._native_region_caches
+            and n._native_region_caches["terminal"]._debug_graph_stats(False)["last_path"]
+            in ("cuda_capture", "cuda_exact_replay", "cuda_patched_replay")
+            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
+        )
         comparison = dict(eligible=policy is not None, arm_trial=arm_trial or idle_choice, idle_choice=idle_choice,
+                          joined_conditional=joined_conditional,
                           masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
@@ -172,7 +186,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 count, _, pending = refs[i % len(refs)][0]
                 assert self.data["predicate"][None] == pending
-                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_")):
+                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_", "splitchoice_")):
                     assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
@@ -217,6 +231,7 @@ def main():
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
+                            "splitchoice_ordered", "splitchoice_direct",
                             "fullcycle_ordered", "fullcycle_direct",
                             "looponly_ordered", "separate_ordered", "separate_direct"))
     p.add_argument("--load-profile", choices=("mixed", "short", "long"), default="mixed",
