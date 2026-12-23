@@ -2332,7 +2332,7 @@ def _source_version(tree, kind, schemas, definitions, application):
 
 
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
-                    *, projection=None, numerical_slice=None, log=None, explicit_publication=False):
+                    *, projection=None, numerical_slice=None, log=None, explicit_publication=False, retry_writer=None):
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
@@ -2880,6 +2880,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             stats = compilation.streaming_export_statistics if compilation.portable else None
             entries_to_build = log.definitions(entries_to_build, name, source_index + 1, len(sources), stats)
         for definition in entries_to_build:
+            if retry_writer:
+                retry_writer()
             owner_name, node = definition["owner"], definition["node"]
             definition_name = definition.get("function_identity", name + "." + definition["name"])
             owner = owner_context(owner_name) if owner_name is not None else None

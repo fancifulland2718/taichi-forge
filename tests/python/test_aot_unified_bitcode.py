@@ -2340,6 +2340,77 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_interrupted_cold_export_only_recovers_completed_captures(tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package as producer
+
+    source = tmp_path / "src/interrupted_engine.py"
+    source.parent.mkdir()
+    source.write_text("""import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.cells = scope.field(ti.i32, shape=1, initialization='zero')
+    @ti.kernel
+    def first(self, x: ti.i32):
+        self.cells[0] += x
+    @ti.kernel
+    def second(self, x: ti.i32):
+        self.cells[0] += x + 1
+    @ti.kernel
+    def third(self) -> ti.i32:
+        return self.cells[0]
+""", encoding="utf8")
+    cache = tmp_path / "cache"
+
+    def export(name, index):
+        return ti.aot.export_package([source.stem], tmp_path / name, source_root=source.parent, arch=[ti.cpu],
+                                     distribution=dict(name="demo", default="model", exports={"model": source.stem}),
+                                     artifact_format="unified-bc-library", build_cache=index)
+
+    def interrupt_worker(request):
+        # Control only the worker's retry clock. Stop after its second write,
+        # without giving the PackageExportError handler a chance to save.
+        worker = textwrap.dedent("""
+            import sys, time
+            from functools import partial
+            from types import SimpleNamespace
+            from pathlib import Path
+            from taichi_forge.aot import _unified_package as producer
+            producer.time = SimpleNamespace(perf_counter=time.perf_counter, monotonic=lambda: 0)
+            producer._retry_writer = partial(producer._retry_writer, interval=0)
+            original = producer._save_retry
+            def save(directory, *args):
+                previous = (directory / 'retry.json').exists()
+                original(directory, *args)
+                if previous:
+                    raise SystemExit(7)
+            producer._save_retry = save
+            producer._run_worker(Path(sys.argv[1]))
+        """)
+        request_path = Path(request["directory"]) / "request.json"
+        request_path.write_text(json.dumps(request), encoding="utf8")
+        subprocess.run([sys.executable, "-c", worker, str(request_path)], check=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(producer, "_spawn_worker", interrupt_worker)
+        with pytest.raises(subprocess.CalledProcessError) as stopped:
+            export("interrupted", cache)
+        assert stopped.value.returncode == 7
+    assert not (tmp_path / "interrupted").exists()
+    assert not (cache / "unified/latest.json").exists()
+    assert (cache / "unified/retry.json").exists()
+    source.write_text(source.read_text(encoding="utf8").replace("x + 1", "x + 3"), encoding="utf8")
+    export("resumed", cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["unified_capture_restores"] == 1 and stats["unified_root_emissions"] == 2
+    assert not (cache / "unified/retry.zip").exists()
+    export("fresh", tmp_path / "fresh-cache")
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "fresh" / name).read_bytes() == (tmp_path / "resumed" / name).read_bytes()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_retry_rechecks_completed_captures(tmp_path, monkeypatch):
     from taichi_forge.aot._package import PackageExportError
     from taichi_forge_runtime.aot import load_package

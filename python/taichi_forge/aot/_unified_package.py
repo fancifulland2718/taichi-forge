@@ -268,18 +268,17 @@ def _worker(request, *, previous_declarations=None):
         from taichi_forge_build._indexed import CaptureSlots
 
         projection.capture_slots = CaptureSlots()
+        retry_writer = None
+        if retry_directory is not None:
+            retry_writer = _retry_writer(retry_directory, directory.parent, cache, compilation, log)
         try:
             manifest, documents = _export_package(
                 directory, declarations, source_root, (), "unified-bc-library", compilation,
-                cache, assets, projection=projection, numerical_slice=selection, log=log, explicit_publication=explicit)
+                cache, assets, projection=projection, numerical_slice=selection, log=log, explicit_publication=explicit,
+                retry_writer=retry_writer)
         except PackageExportError:
-            if retry_directory is not None and cache.captures:
-                try:
-                    _save_retry(retry_directory, directory.parent, cache, compilation.module._aot_builder)
-                except Exception as error:
-                    # The original source diagnostic is authoritative, even on disk or cache failures.
-                    if log:
-                        log.write(f"could not retain optional retry captures: {error}")
+            if retry_writer:
+                retry_writer(force=True)
             raise
         if log:
             log.stage("record producer results and retire compiler")
@@ -797,13 +796,42 @@ def _packed_root_recovery(bodies, files):
     return recover
 
 
+def _retry_writer(directory, workspace, cache, compilation, log, *, interval=300):
+    """Bound lost work on a cold worker exit without publishing a partial build."""
+    deadline = time.monotonic() + interval
+
+    def save(*, force=False):
+        nonlocal deadline
+        if not cache.captures or (not force and time.monotonic() < deadline):
+            return
+        started = time.monotonic()
+        try:
+            _save_retry(directory, workspace, cache, compilation.module._aot_builder)
+            if log:
+                log.write(f"saved retry captures in {time.monotonic() - started:.3f}s")
+        except Exception as error:
+            # A cache failure must not abort a build or mask its diagnostic.
+            if log:
+                log.write(f"could not retain optional retry captures: {error}")
+        finally:
+            # As the snapshot grows, keep its cost small relative to production.
+            now = time.monotonic()
+            deadline = now + max(interval, 20 * (now - started))
+
+    return save
+
+
 def _save_retry(directory, workspace, cache, builder):
     """Keep completed capture candidates without promoting any module, host file or entry family."""
+    with tempfile.TemporaryDirectory(dir=workspace) as temp:
+        scratch = Path(temp)
+        builder.dump(str(scratch), "")
+        _write_retry(directory, workspace, cache, scratch)
+
+
+def _write_retry(directory, workspace, cache, scratch):
     from taichi_forge_build._digests import file_digest
 
-    scratch = workspace / "retry"
-    scratch.mkdir()
-    builder.dump(str(scratch), "")
     bodies = workspace / "bodies"
     snapshot = workspace / "baseline.tcm"
     prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
