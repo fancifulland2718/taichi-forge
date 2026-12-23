@@ -1325,6 +1325,61 @@ torch.testing.assert_close(diff, torch.ones_like(diff))
   borrowing when the last use is known. Make an explicit copy into separate
   storage if the source must be overwritten early.
 
+#### Sharing a compact target across training stages
+
+With `deferred_read_packing`, opt into `pack=True` at publication when a
+reader needs compact data. A strided slice or dense transpose takes one
+compact snapshot. A compact input still borrows storage unless selected
+by `snapshot`. Selecting a noncompact input does not copy twice.
+`snapshot_bytes` includes the layout copy. A copy holds the value at
+publication. Reserve again for new data, even at the same address.
+For a strict borrow use the default, or `allow_strided=True` to retain
+the original strides. Inside a pipeline pass `pipeline=pipe` and enable
+strided stages for noncompact sources.
+
+With `reads_across_stages`, a single read-only scope can cover multiple
+uses on the entering stream. Here the first loss needs the old model for
+backward and the next computation uses its replacement.
+
+```python
+bank = torch.arange(32, device="cuda", dtype=torch.float32)
+model = torch.ones(16, device="cuda", requires_grad=True)
+pending = ti.interop.defer_torch_cuda_read(bank[::2], pack=True)
+assert pending.snapshot_bytes == model.nbytes
+
+with ti.interop.torch_cuda_access(reads=(pending,), across_stages=True) as (label,):
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        loss = (model.square() * label).sum()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        assert pipe.snapshot_saved([group], before_writing=(model,)) == model.nbytes
+    with ti.interop.torch_cuda_access(writes=(model,)):
+        model.detach().fill_(3)
+    later = model.detach() * label
+
+with group.consume():
+    (grad,) = torch.autograd.grad(loss, model)
+torch.testing.assert_close(grad, 2 * bank[::2])
+torch.testing.assert_close(later, 3 * bank[::2])
+```
+
+- Only pending handles in `reads` qualify. The scope orders the reads with
+  Forge at entry and exit. Join other streams separately. A late snapshot
+  between operations must be disjoint from all shared ranges, including
+  stride gaps. Both the requested write and the full selected save are
+  checked. Ordinary read stages, active forward groups and backward
+  consumption still block late snapshots.
+- Use checked writes. A compact borrow can block source reuse. To force
+  independence for that case too, pass `snapshot=(source,)` at publication.
+  Each copy is a read stage with ordering and allocation costs. Use separate
+  readers when consumers need different return points. A changed binding
+  during submission fails before consuming the handle. Retry with its
+  current binding. The outer scope consumes its handles even on a body
+  exception. Saved values have their own lifetime after the scope exits.
+- Run `benchmarks/torch_cuda_shared_reads.py` with and without `--native`
+  to compare per-step and shared preparation, including a manual baseline.
+  A stable target is an application decision. Prefer ordinary per-step
+  preparation when data changes every step.
+
 #### Dispatching a queued read to a worker
 
 With `worker_deferred_reads`, pass a pending read to `group.apply` where

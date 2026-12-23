@@ -1381,6 +1381,37 @@ torch.testing.assert_close(diff, torch.ones_like(diff))
 - 进入阶段前校验失败会保留登记，可重试或调用 `read.close()` 取消。成功进入后，正常退出或抛错都会交回已提交的依赖并关闭登记。`closed` 表示这次登记结束，设备可能仍在执行。若 Torch 会保存原值供反向读取，仍须在前向使用 `torch_cuda_saved_values()` 并分别交接反向。
 - 从登记到交回都应只读。Torch 直接写、独立指针和其他队列可能绕过检查。消费前发现版本变化会拒绝，包括共享版本计数的别名改动。可确定最后使用时刻时可直接借用。必须早写时请先显式复制到独立缓冲。
 
+#### 在多个训练阶段共享连续目标
+
+有 `deferred_read_packing` 能力时，可以在发布时显式选择 `pack=True`。隔列切片、稠密转置等不连续输入会直接生成一份连续快照。连续输入仍借用原存储，除非被 `snapshot` 选中。不连续输入同时被选中也只复制一次。布局整理的逻辑字节计入 `snapshot_bytes`。快照只反映发布时的值，原址更新后也要重新发布。严格借用使用默认值，要保留原步长可传 `allow_strided=True`。流水线内传 `pipeline=pipe`，不连续来源需要流水线允许非连续阶段。
+
+有 `reads_across_stages` 能力时，一个只读范围可覆盖进入流上的多次使用。下例中第一次损失的反向仍需原模型，下一次计算使用改写后的模型。
+
+```python
+bank = torch.arange(32, device="cuda", dtype=torch.float32)
+model = torch.ones(16, device="cuda", requires_grad=True)
+pending = ti.interop.defer_torch_cuda_read(bank[::2], pack=True)
+assert pending.snapshot_bytes == model.nbytes
+
+with ti.interop.torch_cuda_access(reads=(pending,), across_stages=True) as (label,):
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        loss = (model.square() * label).sum()
+    with ti.interop.torch_cuda_pipeline() as pipe:
+        assert pipe.snapshot_saved([group], before_writing=(model,)) == model.nbytes
+    with ti.interop.torch_cuda_access(writes=(model,)):
+        model.detach().fill_(3)
+    later = model.detach() * label
+
+with group.consume():
+    (grad,) = torch.autograd.grad(loss, model)
+torch.testing.assert_close(grad, 2 * bank[::2])
+torch.testing.assert_close(later, 3 * bank[::2])
+```
+
+- 仅支持在 `reads` 中传入待消费的读取登记。范围在进入、退出时与 Forge 交接，其他流需要另行汇合。操作之间进行的晚快照必须避开所有共享范围及其步长空隙，既检查待写区，也检查被选中保存值的完整范围。普通读取阶段、尚在收集前向的组、正在消费的反向仍会阻止晚快照。
+- 使用受检查的写入。连续借用可能阻止原址复用，此时若也需要独立存储，可在发布时加 `snapshot=(source,)`。每次复制都是有排序和分配成本的读取阶段。若消费者需要分别交回，请使用独立登记。提交期间换绑会在消费前拒绝，可按当前绑定重试。进入范围后即使算子抛错也会关闭登记。退出后保存值仍有独立的寿命。
+- 运行 `benchmarks/torch_cuda_shared_reads.py`，分别带上和省略 `--native`，比较逐步整理、共享整理和手工基线。目标何时更新由应用决定，每步都变时优先逐步准备。
+
 #### 将排队读取直接交给工作流
 
 有 `worker_deferred_reads` 能力时，可把尚未消费的读取登记直接传给 `group.apply`，算子收到解析后的 Torch 张量。下面的生产模块通过 DLPack 返回隔列切片，流水线验证视图范围后将登记绑定到原 Forge 存储。示例在默认流上运行。
