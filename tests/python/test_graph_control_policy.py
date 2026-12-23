@@ -337,6 +337,93 @@ def test_conditional_idle_choice_requires_native_support_and_active_binding(monk
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_idle_choice_publishes_arguments_with_binding_revision(monkeypatch, choice):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    graph, args = build(choice=choice)
+    bound = graph.bind(args)
+    original = bound._version.execution_frame
+    assert isinstance(original, _graph._ti_core._CudaLoopArguments)
+    joined = graph._instance._executable._masked_idle_region
+    compiled = joined.compiled_graph
+    policy = graph._control_policy
+    begin = policy.begin
+    seen = []
+
+    class Entry:
+        def __getattr__(self, name):
+            return getattr(compiled, name)
+
+        def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            seen.append(values)
+            return compiled.jit_submit_adaptive_cuda_region_cached(config, values, cache, *rest)
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = len(seen) % 2 == 1
+        return serial
+
+    monkeypatch.setattr(joined, "compiled_graph", Entry())
+    monkeypatch.setattr(policy, "begin", trial)
+    args["limit"].fill(2)
+    first = graph.submit(bound, observations=False)
+    snapshot = graph.submit(bound)
+    second = graph.submit(bound, observations=False)
+    assert seen == [original, original]
+    new_total = ti.ndarray(ti.i32, shape=())
+    new_total.fill(5)
+    with monkeypatch.context() as patch:
+        def fail(_):
+            raise RuntimeError("prepare arguments failed")
+
+        patch.setattr(joined.compiled_graph, "_prepare_cuda_loop_arguments", fail)
+        with pytest.raises(RuntimeError, match="prepare arguments failed"):
+            bound.update(total=new_total)
+    assert bound.revision == 1 and bound._version.execution_frame is original
+    bound.update(total=new_total)
+    current = bound._version.execution_frame
+    assert current is not original and bound.revision == 2
+    args["limit"].fill(12)
+    for _ in range(2):
+        graph.submit(bound, observations=False).wait()
+    assert seen == [original, original, current, current]
+    assert args["total"][None] == 36 and new_total[None] == 61
+    assert args["starts"][None] == 5 and args["checks"][None] == 37
+    assert snapshot.observations()["observation"] == dict(counter=-1, total=24)
+    second.wait()
+    first.wait()
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_idle_choice_rejects_foreign_frame_before_launch(monkeypatch, choice):
+    require_routes()
+    graph, args = build(choice=choice)
+    other, foreign_args = build(choice=choice)
+    foreign = other.bind(foreign_args)._version.execution_frame
+    bound = graph.bind(args)
+    joined = graph._instance._executable._masked_idle_region
+    compiled = joined.compiled_graph
+
+    class Entry:
+        def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            return compiled.jit_submit_adaptive_cuda_region_cached(config, foreign, cache, *rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(joined, "compiled_graph", Entry())
+        with pytest.raises(RuntimeError, match="another Graph"):
+            graph.submit(bound, observations=False)
+    assert args["starts"][None] == foreign_args["starts"][None] == 0
+    graph.submit(bound, observations=False).wait()
+    assert args["starts"][None] == 1 and args["total"][None] == 10
+    other.close()
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("masked", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):

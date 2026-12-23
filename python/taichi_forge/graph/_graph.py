@@ -15472,13 +15472,19 @@ class _CudaWhileSubmissionRegion:
             caches[key] = self.control.new_submission_cache()
         return args, caches[key]
 
-    def try_trial(self, context, probe_slot=None, *, masked):
+    def try_trial(self, context, probe_slot=None, *, masked, prepared=None):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         if predicate is None:
             return False
         args, cache = self._bindings_and_cache(context, probe_slot, masked=masked)
         if self.terminal is not None:
+            # A borrowed probe or slot overlay replaces the canonical frame.
+            # Always convert its actual values, even on the same binding.
+            version = prepared.binding_version
+            if (version is not None and version.execution_frame is not None
+                    and version.flattened_args is args and version.execution_arguments is prepared.arguments):
+                args = version.execution_frame
             self.terminal._last_report = self.terminal._pending_report = None
         if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
             context.compile_config(), args, cache, predicate, control.max_iterations,
@@ -16060,7 +16066,7 @@ class _GraphExecutable:
                 if (
                     skip_capture and joined is not None and joined.policy.active
                     and (joined.policy.masked or joined.join_conditional)
-                    and joined.try_trial(context, masked=joined.policy.masked)
+                    and joined.try_trial(context, masked=joined.policy.masked, prepared=prepared)
                 ):
                     self.last_skipped = idle or ()
                     self.last_regions = (joined,)
@@ -16480,7 +16486,18 @@ class _GraphInstance:
 
     def prepare_binding_version(self, version):
         prepare = getattr(self._backend_executable, "prepare_binding_version", None)
-        return version if prepare is None else prepare(version)
+        if prepare is not None:
+            return prepare(version)
+        if (self._backend_executable is None and version.fast_path_qualified
+                and version.flattened_args is not None and isinstance(self._executable, _GraphExecutable)):
+            joined = self._executable._masked_idle_region
+            if joined is not None and joined.terminal is not None:
+                prepare = getattr(joined.compiled_graph, "_prepare_cuda_loop_arguments", None)
+                if prepare is not None:
+                    frame = prepare(version.flattened_args)
+                    if frame is not None:
+                        return replace(version, execution_frame=frame)
+        return version
 
     def _run_prepared_backend(self, prepared, temporaries=None):
         self._backend_executable.run_prepared(prepared)
