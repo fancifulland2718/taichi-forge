@@ -4,8 +4,10 @@ Each step consumes one load and shares the previously published field.
 Only that load can change before its next use. Acceptances double it up
 to 4096, rejections quarter it. No write follows the last use of a load.
 The host can defer feedback through at most one traversal of the inputs.
-Compare writers in separate runs. A display shares the final exact packet
-of every batch. Use one mode per process for setup and first use.
+Compare writers in separate runs. Device feedback updates the same
+element after its last reader, before cleanup. Only this version can
+omit the exact host reader. A requested display uses the last packet.
+Use one mode per process for setup and first use.
 """
 
 import argparse
@@ -78,30 +80,47 @@ def update_inputs(case, first, packets, steps, writer):
             case.data["loads"].fill(case.loads[lane])
 
 
-def advance(case, first, count, steps, writer, expected):
+def advance(case, first, count, steps, args, expected):
+    exact = args.readback == "exact"
+    show = args.readback != "off"
     start = perf_counter_ns()
-    tickets = [case.g.submit(case.bound) for _ in range(count - 1)]
-    if not case.g.request_observation():
+    tickets = []
+    packets = []
+    for _ in range(count - 1):
+        if exact:
+            tickets.append(case.g.submit(case.bound))
+        else:
+            case.g.submit(case.bound, observations=False)
+    if show and not case.g.request_observation():
         raise AssertionError("pending display request")
-    last = case.g.submit(case.bound, observations="exact_and_requested")
+    mode = "exact_and_requested" if exact else "requested" if show else False
+    last = case.g.submit(case.bound, observations=mode)
     submitted = perf_counter_ns()
-    # Wait on the tail first. Older tickets must still yield their own values.
-    tail = last.observations()
-    packets = [t.observations() for t in tickets] + [tail]
+    if exact:
+        # Wait on the tail first. Older tickets must still yield their own values.
+        tail = last.observations()
+        packets = [t.observations() for t in tickets] + [tail]
+    else:
+        last.wait()
     ready = perf_counter_ns()
-    update_inputs(case, first, packets, steps, writer)
+    if args.writer != "device":
+        assert exact
+        update_inputs(case, first, packets, steps, args.writer)
     updated = perf_counter_ns()
-    display = case.g.poll_observations()
+    display = case.g.poll_observations() if show else None
     end = perf_counter_ns()
     case.costs.append((submitted - start, ready - submitted, updated - ready, end - updated, end - start))
-    assert display.values == tail
-    assert packets == expected[first:first + count]
+    if show:
+        assert display.values == expected[first + count - 1]
+    if exact:
+        assert packets == expected[first:first + count]
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
-    p.add_argument("--writer", choices=("fill", "index", "kernel"), default="fill")
+    p.add_argument("--writer", choices=("fill", "index", "kernel", "device"), default="fill")
+    p.add_argument("--readback", choices=("exact", "display", "off"), default="exact")
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--samples", type=int, default=240)
     p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
@@ -113,24 +132,30 @@ def main():
         p.error("use at least two samples and a positive even size with i32 basis points")
     if a.writer == "fill" and a.lanes != 1:
         p.error("fill replaces the whole input and requires exactly one load")
-    if not 1 <= a.rounds <= a.lanes:
+    if min(a.rounds, a.lanes) < 1:
+        p.error("rounds and lanes must be positive")
+    if a.writer != "device" and a.readback != "exact":
+        p.error("host feedback needs every exact result")
+    if a.writer != "device" and a.rounds > a.lanes:
         p.error("host feedback must arrive before the next use of each load")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     steps = a.samples * a.rounds + 1
     initial = np.resize(np.array([1, 4096, 0.25, 32, 0, 0.5, 128], np.float32), a.lanes)
     expected, counts, events, field, final = trajectory(a.size, steps, initial)
     options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
-                              fixed_thresholds=True, joint=True, ratio=True, active_change=True)
+                              fixed_thresholds=True, joint=True, ratio=True, active_change=True,
+                              device_feedback=a.writer == "device")
     cases = []
     for mode in a.modes:
         case = Case(options, mode, initial, steps)
-        case.loads = initial.tolist()
-        advance(case, 0, 1, steps, a.writer, expected)
+        if a.writer != "device":
+            case.loads = initial.tolist()
+        advance(case, 0, 1, steps, a, expected)
         cases.append(case)
     rng = random.Random(23057)
     for i in range(1, steps, a.rounds):
         for case in rng.sample(cases, len(cases)):
-            advance(case, i, a.rounds, steps, a.writer, expected)
+            advance(case, i, a.rounds, steps, a, expected)
 
     for case in cases:
         d = case.data
@@ -142,17 +167,23 @@ def main():
         np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
         assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
         stats = case.g.latest_observation_stats()
-        assert stats["delivered"] == a.samples + 1 and not (stats["pending"] or stats["request_pending"])
+        deliveries = 0 if a.readback == "off" else a.samples + 1
+        assert stats["delivered"] == deliveries and not (stats["pending"] or stats["request_pending"])
         memory = case.g.execution_stats().memory
-        assert memory.observation_host_readback_bytes == 48 * steps
+        assert memory.observation_host_readback_bytes == 48 * (steps if a.readback == "exact" else deliveries)
         submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
-        active_batches = max(0, a.samples - a.lanes // a.rounds)
+        active_batches = 0 if a.writer == "device" else max(0, a.samples - a.lanes // a.rounds)
         first = case.costs[0][-1] / 1000
         print(json.dumps(dict(
             config=vars(a), label=case.label, events=events, comparison=loop_comparison(case.g, case.bound),
             host=memory.observation_host_readback_bytes, build_ms=case.build_ms, first_us=first,
-            median_submit_us=float(np.median(submit)), median_exact_us=float(np.median(exact)),
-            median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0, median_poll_us=float(np.median(poll)),
+            known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
+            slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
+            median_submit_us=float(np.median(submit)),
+            median_exact_us=float(np.median(exact)) if a.readback == "exact" else None,
+            median_completion_us=float(np.median(exact)),
+            median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0,
+            median_poll_us=float(np.median(poll)) if deliveries else 0.0,
             mean_us=float(whole.mean()), p50_us=float(np.median(whole)),
             p95_us=float(np.percentile(whole, 95)), worst_us=float(whole.max()),
             inclusive_us=(case.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,

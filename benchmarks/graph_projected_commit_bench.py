@@ -123,13 +123,30 @@ def consume(step: S, version: S, field: X, sample: ti.types.ndarray(ti.f32, 0)):
         sample[None] = field[step[None] % field.shape[0]]
 
 
-@ti.kernel
-def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X):
+@ti.func
+def record_and_clear(step: ti.template(), version: ti.template(), sample: ti.template(),
+                     history: ti.template(), readings: ti.template()):
     history[step[None]] = version[None]
     readings[step[None]] = sample[None]
     version[None] = -3
     sample[None] = -2.0
     step[None] += 1
+
+
+@ti.kernel
+def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X):
+    record_and_clear(step, version, sample, history, readings)
+
+
+@ti.kernel
+def finish_with_feedback(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X, loads: X):
+    # Only the current lane has been consumed. Its last use has no successor.
+    i = step[None]
+    if i + loads.shape[0] < history.shape[0]:
+        lane = i % loads.shape[0]
+        value = loads[lane]
+        loads[lane] = ti.min(4096.0, 2.0 * value) if version[None] == i else 0.25 * value
+    record_and_clear(step, version, sample, history, readings)
 
 
 @ti.kernel
@@ -185,7 +202,8 @@ def active_difference(initial: S, final: S, delta: S):
 
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
-          active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False, maskable=False):
+          active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False, maskable=False,
+          device_feedback=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -313,7 +331,11 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     sample_field("after", field)
     b.dispatch(consume, step, version, field, sample)
     b.observe(step, version, sample, name="read")
-    b.dispatch(finish, step, version, sample, port("history", steps), port("readings", steps, ti.f32))
+    outputs = (step, version, sample, port("history", steps), port("readings", steps, ti.f32))
+    if device_feedback:
+        b.dispatch(finish_with_feedback, *outputs, rhs)
+    else:
+        b.dispatch(finish, *outputs)
     b.observe(step, name="done")
     graph = b.compile()
     return graph, graph.bind(args), args
