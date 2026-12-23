@@ -550,6 +550,46 @@ assert score.item() == 30
 
 运行 `python benchmarks/torch_cuda_retirement_readers.py`，再加 `--cycles 0` 复测，对比单流、显式回传和复用完成事件。加 `--reverse` 反转起始顺序。
 
+### 让 Warp 在实际读者的流上提交
+
+外部模块使用 NVIDIA Warp 的隐式流时，只切换 Torch 流可能让两边在不同的流上工作。即使刚才使用过相同的 Torch 句柄，其他模块也可能已经换了 Warp 流。Torch CUDA 提供方的 `warp_stream_scope` 表示有此作用域。Warp 是可选依赖，使用前安装并初始化。以下示例假设 Forge 和 Torch 已在同一 CUDA 设备上运行。
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker, reader = [torch.cuda.Stream(device=device) for _ in range(2)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+@wp.kernel
+def twice(x: wp.array(dtype=wp.float32), y: wp.array(dtype=wp.float32)):
+    i = wp.tid()
+    y[i] = 2.0 * x[i]
+
+
+def run(x):
+    with ti.interop.torch_cuda_warp_stream():
+        y = torch.empty_like(x)
+        wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)])
+        return y
+
+
+with ti.interop.torch_cuda_retirements() as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers:
+        pending = readers.call(reader, run)
+assert pending.join().sum().item() == 128
+```
+
+- 在读者、工作流或有序访问的**内部**进入作用域。进入时核对当前 Torch 流、Warp 主上下文设备及 Forge UUID，按需绑定隐式 Warp 流。退出或异常时恢复先前设备和流。作用域不插入流等待，不复制数据，也不负责存储寿命。示例由读者负责排序与保活，`join()` 交回新结果。
+- 绑定单流的计划可保存 `with ti.interop.torch_cuda_warp_stream() as stream` 得到的 Warp 流。复用或反向时用 `expected=stream` 要求原设备和流。若当前 Torch 流不同，提交前拒绝。保持实际流的所有者存活，不要仅保存裸句柄。
+- 外部操作须在作用域内提交到选定流。显式选用其他流、保留命令以后执行、未声明的外部写入都需要另行安排。不得在图捕获中使用。嵌套限同一主机线程，独立修改 Warp 全局设备或流的代码也须由应用串行化。
+- 对自定义反向，使用下节的 `torch_cuda_save_workspace` 绑定计划的生存期。在 `handle.unpack(ctx)` 之后按该计划要求的流进入作用域。保存值释放只允许在已有顺序保证下复用，并不表示设备已执行完毕。仅做记录时也可以保存脱离梯度图的损失值。
+
+运行 `python benchmarks/torch_cuda_warp_workspace.py`，比较保存在上下文、仅保留脱离梯度图的历史及按反向保存值管理计划，使用 `--reverse` 反转起始顺序。统计的是斜率缓冲区的逻辑字节数。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。

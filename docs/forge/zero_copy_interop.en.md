@@ -913,6 +913,68 @@ Run `python benchmarks/torch_cuda_retirement_readers.py` with and without
 `--cycles 0` to compare a single stream, explicit result transfer and
 a shared completion event. Use `--reverse` to reverse the starting order.
 
+### Submit implicit Warp launches on the actual reader stream
+
+Changing the Torch stream alone can leave NVIDIA Warp on a different
+stream. Other modules can change Warp even if the Torch handle repeats.
+The Torch CUDA capability `warp_stream_scope` advertises the scope.
+Install the optional Warp dependency and initialize it before use.
+This example assumes Forge and Torch already use the same CUDA device.
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker, reader = [torch.cuda.Stream(device=device) for _ in range(2)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+@wp.kernel
+def twice(x: wp.array(dtype=wp.float32), y: wp.array(dtype=wp.float32)):
+    i = wp.tid()
+    y[i] = 2.0 * x[i]
+
+
+def run(x):
+    with ti.interop.torch_cuda_warp_stream():
+        y = torch.empty_like(x)
+        wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)])
+        return y
+
+
+with ti.interop.torch_cuda_retirements() as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers:
+        pending = readers.call(reader, run)
+assert pending.join().sum().item() == 128
+```
+
+- Enter **inside** an ordered access, worker or reader scope. On entry,
+  Forge checks the current Torch stream, Warp primary device and Forge
+  UUID and binds Warp as needed. Exit restores the previous device and
+  stream, including on body failure. The scope adds no stream waits,
+  transfers no data and manages no storage lifetime. Here the reader
+  provides ordering and lifetime, and `join()` hands off fresh output.
+- A single-stream plan can keep the Warp stream yielded by
+  `with ti.interop.torch_cuda_warp_stream() as stream`. When reusing it
+  or running backward, pass `expected=stream` to require the same device
+  and stream. A different current Torch stream fails before submission.
+  Keep the actual stream owner alive. A raw handle alone is insufficient.
+- Submit all accesses on the selected stream inside the scope. Explicit
+  side streams, later command replay and undeclared external writes need
+  their own coordination. Graph capture is unsupported. Nest on one host
+  thread and serialize independent changes to Warp's global device or stream.
+- For a custom backward, use `torch_cuda_save_workspace` below to tie the
+  plan lifetime to saved values. After `handle.unpack(ctx)`, enter the scope
+  with the stream required by that plan. Reuse after save release still
+  requires ordering. Release does not imply GPU completion. For logging
+  alone, keeping detached losses can also avoid retaining the plan.
+
+Run `python benchmarks/torch_cuda_warp_workspace.py` to compare keeping a
+plan on the context, detaching history, and using a saved workspace.
+Pass `--reverse` to reverse the starting order. Bytes count slope buffers only.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom
