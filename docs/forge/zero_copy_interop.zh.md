@@ -662,7 +662,7 @@ assert src.count_nonzero().item() == 0
 
 ### 限制长寿命输入上的在途调用
 
-`limit` 限制输入所有者数量。同一所有者可以有许多读者。另设 `command_limit`，可限制整个队列中 `prepare` 和 `defer_call` 的调用数量。Torch CUDA 能力位为 `retirement_command_limit`。默认值 `None` 不限制此数量。
+`limit` 限制输入所有者数量。同一所有者可以有许多读者。另设 `command_limit`，可限制整个队列中 `prepare`、`defer_call` 和 `submit_read` 的调用数量。Torch CUDA 能力位为 `retirement_command_limit`。默认值 `None` 不限制此数量。
 
 ```python
 device = ti.interop.torch_cuda_device()
@@ -691,12 +691,37 @@ assert torch.stack(outputs).eq(680).all()
 assert src.count_nonzero().item() == 0
 ```
 
-- `pending_commands` 统计构造中、尚未提交和等待回收的调用。跨多个输入的一次调用只计一次。即时读取和应用仍持有的独立结果不占这个名额。缓冲大小与保留的结果总量需另外控制。
+- `pending_commands` 统计构造中、尚未提交和等待回收的调用。跨多个输入的一次调用只计一次。`readers.call` 等作用域内即时读取和应用仍持有的独立结果不占这个名额。缓冲大小与保留的结果总量需另外控制。
 - 达到上限时，登记操作先查询并回收已完成的命令，不执行输入清理。仍无空位时，**主机等待**一条已提交或已取消的命令。优先选最先登记完成标记的提交或取消，记录失败时才需要按整条流恢复。队列无法预测哪条流先结束。`command_waits` 统计这类主机等待尝试。查询或等待失败仍保留相应命令。
 - 若所有名额都在构造或等待提交，登记会在调用新构造函数前抛出 `RuntimeError`。离开读者作用域后可提交或取消已有令牌。上限至少要容纳提交前必须一起登记的最大一组。启用前确保已提交工作无需等待主机后续提交就能完成。
 - 取消尚未启动的延迟回调可直接释放名额。提前准备的命令可能已经访问了临时缓冲，取消后仍保留准备阶段的完成标记。共享输入受保护直到全部读者用完。
 
 运行 `python benchmarks/torch_cuda_prepared_call.py --shared --cycles 2200000` 比较轮询与限制名额。用 `--command-limit 8` 调整上限，用 `--cycles 0` 去掉模拟慢读者的延迟。
+
+### 直接用已有读票提交
+
+已有读票、操作和执行流时，可用 `queue.submit_read(stream, operation, *tickets)`。Torch CUDA 提供方的能力位为 `retirement_submit_read`。传入 `final_borrow` 或 `fork` 返回的原票。队列检查命令名额，用实际末读的完成事件交接新结果。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, late = [torch.cuda.Stream(device=device) for _ in range(2)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+bias = torch.ones(8, device=device, dtype=torch.float32)
+
+with ti.interop.torch_cuda_retirements(limit=2, command_limit=1) as queue:
+    a = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    b = queue.final_borrow(worker, lambda x: x, bias, cleanup=bias.zero_)
+    (extra,) = queue.fork(a)
+    total = queue.submit_read(late, torch.add, a, b)
+    queue.discard(extra)
+assert total.join().sum().item() == 72
+assert src.count_nonzero().item() == 0 and bias.count_nonzero().item() == 0
+```
+
+- 回调按票序接收各份发布结果。流传 `None` 时使用当前流。依赖仅来自原生产者。所有读取都须在选定流上提交，输入只读。在该流上分配独立、脱离梯度图的 Torch 输出。在实际消费流上调用一次 `join()`。
+- 名额全被未提交的命令占用、流无效或等待生产者失败时，原票仍可重试或取消。进入回调后即使部分失败也会用掉这些票，其他读票仍然独立。多张票合成一次调用时共用一个命令名额、完成事件和失败边界。需独立取消或完成时分别提交。
+- 已在读者作用域内且要立即执行时用 `readers.call`。要在作用域内选择操作、稍后提交时用 `readers.defer_call`。需要在流上提前准备数据时用 `readers.prepare`。后两者的令牌交给 `queue.submit`。操作使用的私有状态须保持有效，可变命令参数在执行时绑定。
+- 运行 `python benchmarks/torch_cuda_prepared_call.py --shared` 在相同的四个名额下对照 `bounded-deferred` 和 `direct`。前者在分派前预留命令名额，后者在提交时申请。两者都在等待提交时保留输入。
 
 ### 让自定义算子的工作区随反向保存值释放
 

@@ -1086,8 +1086,8 @@ Use `--native` for Forge inputs and `--reverse` for reverse starting order.
 ### Limit outstanding calls on a long-lived input
 
 `limit` counts owners. A single owner can have many readers. Set
-`command_limit` separately to bound the number of `prepare` and
-`defer_call` operations sharing the queue. Check the Torch CUDA
+`command_limit` separately to bound the number of `prepare`, `defer_call` and
+`submit_read` operations sharing the queue. Check the Torch CUDA
 capability `retirement_command_limit`. The default `None` leaves this
 number unrestricted.
 
@@ -1120,8 +1120,8 @@ assert src.count_nonzero().item() == 0
 
 - Builders, open calls and spent calls awaiting collection count toward
   `pending_commands`. A call on several publications counts once.
-  Immediate reads and independent results held by your code are outside
-  this limit. Bound buffer sizes and retained results separately.
+  Scoped reads such as `readers.call` and independent results held by your
+  code are outside this limit. Bound buffer sizes and retained results separately.
 - At capacity, registration polls completed commands without invoking
   input cleanup. If needed it waits **on the host** for one spent call,
   preferring the earliest recorded submission or cancellation over
@@ -1140,6 +1140,51 @@ assert src.count_nonzero().item() == 0
 Run `python benchmarks/torch_cuda_prepared_call.py --shared --cycles 2200000`
 to compare polling with the bounded case. Repeat with `--command-limit 8`
 and with `--cycles 0`. The synthetic delay models a slow reader.
+
+### Submit directly from existing read tickets
+
+When the tickets, operation and execution stream are already known, use
+`queue.submit_read(stream, operation, *tickets)`. The Torch CUDA provider
+advertises `retirement_submit_read`. The call takes the original tickets
+from `final_borrow` or `fork`. It handles command admission and publishes
+a fresh result with the same event used for the actual last read.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, late = [torch.cuda.Stream(device=device) for _ in range(2)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+bias = torch.ones(8, device=device, dtype=torch.float32)
+
+with ti.interop.torch_cuda_retirements(limit=2, command_limit=1) as queue:
+    a = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    b = queue.final_borrow(worker, lambda x: x, bias, cleanup=bias.zero_)
+    (extra,) = queue.fork(a)
+    total = queue.submit_read(late, torch.add, a, b)
+    queue.discard(extra)
+assert total.join().sum().item() == 72
+assert src.count_nonzero().item() == 0 and bias.count_nonzero().item() == 0
+```
+
+- The callback receives one publication per ticket in argument order.
+  Pass `None` as the stream to use the current one. Only the original
+  producers supply dependencies. Submit every read on the selected
+  stream. Keep inputs read-only. Return independent detached Torch
+  outputs allocated there. Join once on the actual consumer stream.
+- A full set of open commands, invalid stream or failed producer wait
+  leaves the original tickets available for retry or discard. Once the
+  callback starts, even partial failure spends those tickets. Other
+  tickets stay independent. One call on multiple tickets shares one
+  admission slot, completion and failure boundary. Use separate calls
+  for independent cancellation or completion.
+- Use `readers.call` for immediate work inside an open reader scope.
+  Use `readers.defer_call` when the choice is made there but submission
+  must happen later. Use `readers.prepare` for actual setup on a stream.
+  Both return tokens for `queue.submit`. Keep any private state alive
+  through the operation and bind mutable launch parameters at execution.
+- Run `python benchmarks/torch_cuda_prepared_call.py --shared` to compare
+  `bounded-deferred` and `direct` with the same four-command limit.
+  Only the former reserves the command slots before dispatch. Both keep
+  the input tickets alive while waiting to submit.
 
 ### Keeping an opaque workspace until the last backward
 

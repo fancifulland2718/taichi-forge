@@ -49,6 +49,9 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
 
         return delayed
 
+    def run_now(x):
+        return plan(x)()
+
     def measure(mode):
         source.fill_(2)
         caller.synchronize()
@@ -56,20 +59,27 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
         torch.cuda.reset_peak_memory_stats()
         outputs = []
         start = perf_counter_ns()
-        cap = limit if mode == "bounded" else None
+        cap = limit if mode in ("bounded", "bounded-deferred", "direct") else None
         with ti.interop.torch_cuda_retirements(limit=1, command_limit=cap) as queue:
             last = queue.final_borrow(worker, lambda x: x[1::2], owner, cleanup=source.zero_)
             for _ in range(16):
                 tokens = []
                 for _ in range(4):
                     (t,) = queue.fork(last)
+                    if mode == "direct":
+                        tokens.append(t)
+                        continue
                     with queue.readers(t) as readers:
-                        if mode == "deferred":
-                            tokens.append(readers.defer_call(lambda x: plan(x)()))
+                        if mode in ("deferred", "bounded-deferred"):
+                            tokens.append(readers.defer_call(run_now))
                         else:
                             tokens.append(readers.prepare(prep, plan))
                 for token in reversed(tokens):
-                    outputs.append(queue.submit(token, stream=late).join())
+                    if mode == "direct":
+                        result = queue.submit_read(late, run_now, token)
+                    else:
+                        result = queue.submit(token, stream=late)
+                    outputs.append(result.join())
                 if mode in ("collect", "deferred"):
                     retired = queue.collect()
                     assert retired == 0 and queue.pending == 1
@@ -83,7 +93,7 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
         assert source.count_nonzero().item() == 0
         return elapsed, peak, queue.command_waits
 
-    modes = ["retain", "collect", "bounded", "deferred"]
+    modes = ["retain", "collect", "bounded", "deferred", "bounded-deferred", "direct"]
     if reverse:
         modes.reverse()
     samples = {mode: [] for mode in modes}
@@ -104,7 +114,7 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shared", action="store_true", help="measure 64 reads sharing a long-lived input")
-    parser.add_argument("--command-limit", type=int, default=4, help="bounded case in --shared, at least four")
+    parser.add_argument("--command-limit", type=int, default=4, help="bounded cases in --shared, at least four")
     parser.add_argument("--cycles", type=int, default=0, help="synthetic CUDA delay per shared read")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--native", action="store_true", help="borrow Forge storage")
