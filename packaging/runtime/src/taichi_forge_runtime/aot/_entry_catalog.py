@@ -47,7 +47,10 @@ def pack_entries(headers, roots, read, *, retained=None):
     directory = {}
     for scope, entries in sorted(scopes.items()):
         definitions = directory[scope] = {}
-        for number, group in enumerate(_groups(entries, read, retained)):
+        # Reading a definition can also require a shared row dictionary.
+        # Leave room for it by targeting smaller blocks. A single record
+        # still follows the archive's existing standalone size rule.
+        for number, group in enumerate(_groups(entries, read, retained, target=BLOCK_LIMIT // 2)):
             direct = group[0][2] > BLOCK_LIMIT
             yield group[0][0] if direct else _block(scope, number), _block_payload(group, retained, read)
             offset = 0

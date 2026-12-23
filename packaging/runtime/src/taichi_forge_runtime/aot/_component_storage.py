@@ -91,7 +91,7 @@ _ROW_FIELDS = {"captures": list, "access_paths": dict, "members": dict, "dense_a
 # become a singleton that could never share any rows. Keep independent
 # size classes so small readers never have to fetch a wide dictionary.
 _PAGE_BYTES = 192 * 1024
-_PAGE_LIMITS = (_PAGE_BYTES, 2 * _PAGE_BYTES, 4 * _PAGE_BYTES)
+_PAGE_LIMITS = tuple(n * _PAGE_BYTES for n in range(1, 5))
 
 
 def _entry_pages(entries):

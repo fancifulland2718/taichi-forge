@@ -25,13 +25,13 @@ def _block_name(number):
     return BLOCK_PREFIX + str(number) + ".bin"
 
 
-def _groups(names, read, retained):
+def _groups(names, read, retained, *, target=BLOCK_LIMIT):
     group, size = [], 0
     for name in names:
         span = retained.get(name)
         data = None if span else read(name)
         length = span[2] if span else len(data)
-        if group and size + length > BLOCK_LIMIT:
+        if group and size + length > target:
             yield group
             group, size = [], 0
         group.append((name, data, length))

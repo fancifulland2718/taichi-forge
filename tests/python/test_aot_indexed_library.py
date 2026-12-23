@@ -1144,6 +1144,27 @@ def test_relink_reuses_only_whole_entry_blocks_in_original_order():
     assert sorted(relink(list(docs), spans)) == [a, b]
 
 
+def test_indexed_block_target_preserves_the_standalone_threshold():
+    from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT
+    from taichi_forge_runtime.aot._entry_catalog import CATALOG, entry_name, load_catalog, pack_entries
+
+    sizes = (BLOCK_LIMIT // 3, BLOCK_LIMIT // 3, BLOCK_LIMIT, BLOCK_LIMIT + 1)
+    headers = {s: dict(definition="sim.State." + s) for s in "abcd"}
+    docs = {entry_name(s): s.encode() * n for s, n in zip(headers, sizes)}
+    roots = dict.fromkeys(headers)
+    blocks = dict(pack_entries(headers, roots, docs.__getitem__))
+    raw = blocks.pop(CATALOG)
+    index = dict(entries=roots, members={k: hashlib.sha256(v).hexdigest() for k, v in blocks.items()},
+                 entry_catalog_sha256=hashlib.sha256(raw).hexdigest())
+    catalog = load_catalog(index, {CATALOG: raw}.__getitem__)
+    assert len(blocks) == 4
+    for name, data in docs.items():
+        member, start, length = catalog.location(name)
+        assert (member == name) == (len(data) > BLOCK_LIMIT)
+        assert start == 0 and length == len(data)
+        assert catalog.read(name, blocks.__getitem__) == data
+
+
 def test_source_catalog_isolates_receiver_blocks_and_checks_references():
     from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT
     from taichi_forge_runtime.aot._entry_catalog import CATALOG, entry_name, load_catalog, pack_entries

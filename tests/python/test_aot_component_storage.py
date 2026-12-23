@@ -376,10 +376,10 @@ def test_wide_entries_share_bounded_rows_without_growing_small_lookups():
     from hashlib import sha256
     from taichi_forge_runtime.aot import _component_storage as storage
 
-    # Interleave the same capture names at three sizes. An entry larger
+    # Interleave the same capture names at four sizes. An entry larger
     # than the last budget must still be independently representable.
     rng = random.Random(816)
-    facts = [rng.randbytes(n * 512).hex() for n in (6, 210, 470, 800)]
+    facts = [rng.randbytes(n * 512).hex() for n in (6, 210, 470, 620, 800)]
     entries = {}
     for replica in range(4):
         for lane, fact in enumerate(facts):
@@ -391,7 +391,7 @@ def test_wide_entries_share_bounded_rows_without_growing_small_lookups():
     docs = encode_entry_documents(entries, imports=imports)
     assert encode_entry_documents(dict(reversed(entries.items())), imports={}) == docs
     cache = {}
-    for lane, limit in enumerate((192, 384, 768)):
+    for lane, limit in enumerate((192, 384, 576, 768)):
         page, = imports[f"0-{lane}"]
         assert len(docs[page]) <= 1024 * limit + 1
         assert all(imports[f"{i}-{lane}"] == {page} for i in range(4))
@@ -408,9 +408,9 @@ def test_wide_entries_share_bounded_rows_without_growing_small_lookups():
         actual["contract"]["captures"][0][1].clear()
         assert actual["contract"]["captures"][1][1][0] == facts[lane]
         assert decode_entry_document(json.loads(docs[name]), read, row_cache=cache) == entries[name]
-    assert not imports["0-3"]
-    assert json.loads(docs["0-3"]) == entries["0-3"]
-    assert len(cache) == 3
+    assert not imports["0-4"]
+    assert json.loads(docs["0-4"]) == entries["0-4"]
+    assert len(cache) == 4
     doc = json.loads(docs["0-2"])
     oversized = b" " * (storage._PAGE_LIMITS[-1] + 2)
     doc["references"][0][1] = sha256(oversized).hexdigest()
