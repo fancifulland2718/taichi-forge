@@ -108,6 +108,24 @@ class _RotatingChoicePolicy(_ObservedControlPolicy):
         self._order = self._balanced if len(pattern) > 1 else ControlPolicy._order
         self._review = False
 
+    def _decide(self, conditional, masked, selected):
+        if len(self._pattern) > 1 and len(self._samples) == len(self._balanced):
+            # After first use, the balanced order gives one route three
+            # even and two odd cycles, and the other the reverse. If the
+            # two cost ranges are disjoint, pooled medians can compare a
+            # long cycle on one route with a short cycle on the other.
+            phases = (self._samples[2::2], self._samples[3::2])
+            if max(phases[0]) < min(phases[1]) or max(phases[1]) < min(phases[0]):
+                selected = True
+                for parity, costs in enumerate(phases):
+                    order = self._balanced[2 + parity :: 2]
+                    slowest_masked = max(t for t, flag in zip(costs, order) if flag)
+                    fastest_conditional = min(t for t, flag in zip(costs, order) if not flag)
+                    if slowest_masked >= 0.90 * fastest_conditional:
+                        selected = False
+                        break
+        super()._decide(conditional, masked, selected)
+
     def _expire(self):
         if len(self._pattern) <= 1:
             return super()._expire()

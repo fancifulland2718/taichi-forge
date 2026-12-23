@@ -976,6 +976,24 @@ def test_joined_choice_compares_complete_rotations_and_reviews_both(period, winn
     assert policy.decisions == 3 and policy.selected != winner
 
 
+@pytest.mark.parametrize("long_first", [False, True])
+@pytest.mark.parametrize("short_mask,long_mask,expected", [
+    (75, 160, True), (90, 160, False), (70, 180, False), (110, 160, False), (75, 220, False),
+])
+def test_joined_choice_compares_disjoint_cycle_costs_at_same_parity(long_first, short_mask, long_mask, expected):
+    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+
+    policy, binding = _RotatingChoicePolicy(), Binding()
+    for i in range(14):
+        # The workload changes at the boundary of each complete rotation.
+        costs = (long_mask, 200) if bool(i % 2) != long_first else (short_mask, 100)
+        for position in range(4):
+            window(policy, binding, *costs, capture=position)
+        assert policy.decisions == int(i == 13)
+    assert policy.selected is expected
+    assert window(policy, binding, capture=0) is expected
+
+
 def test_joined_choice_rejects_parity_bias_missed_capture_and_binding_change():
     from taichi_forge.graph._control_policy import _RotatingChoicePolicy
 

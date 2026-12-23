@@ -234,7 +234,7 @@ def main():
                             "splitchoice_ordered", "splitchoice_direct",
                             "fullcycle_ordered", "fullcycle_direct",
                             "looponly_ordered", "separate_ordered", "separate_direct"))
-    p.add_argument("--load-profile", choices=("mixed", "short", "long"), default="mixed",
+    p.add_argument("--load-profile", choices=("mixed", "short", "long", "alternating", "reversed"), default="mixed",
                    help="Change early-exit frequency without changing the sweep budget or display cadence")
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
@@ -270,8 +270,16 @@ def main():
         "short": [-1, 0, 2.0 ** -10, 0, 0, 0, 0],
         "long": [4096, 2048, 4096, 2048, 4096, 2048, 4096],
     }
+    if a.load_profile in ("alternating", "reversed"):
+        # The first step is timed separately. Switch work every eight
+        # batches thereafter without rebinding or changing display cadence.
+        first, second = (0, 4096) if a.load_profile == "alternating" else (4096, 0)
+        block = 8 * a.rounds
+        profiles[a.load_profile] = [second] + [first] * block + [second] * (block - 1)
     loads = np.array(profiles[a.load_profile], np.float32)
-    refs = [reference(load, a.size, a.budget) for load in loads]
+    # Repeated loads share immutable reference fields, including at large sizes.
+    solutions = {load: reference(load, a.size, a.budget) for load in np.unique(loads)}
+    refs = [solutions[load] for load in loads]
     totals = [int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD))) for _, x in refs]
     timed = 1 + a.samples * a.rounds
     steps = timed + len(refs)
