@@ -62,6 +62,7 @@ def capabilities():
         "saved_group_workspace": True,
         "saved_workspace": True,
         "saved_workspace_call": True,
+        "saved_workspace_fixed_reads": True,
         "saved_workspace_prepare_backward": True,
         "retirements": True,
         "deferred_read": True,
@@ -1531,6 +1532,10 @@ class _SavedWorkspace:
 
     def unpack(self, ctx):
         """Return (workspace, saved_tensors) during this function's backward."""
+        workspace, saved, _ = self._unpack(ctx)
+        return workspace, saved
+
+    def _unpack(self, ctx):
         import torch
 
         if self._generation != impl.runtime_generation():
@@ -1550,7 +1555,13 @@ class _SavedWorkspace:
             or marker.data_ptr() != self._address
         ):
             raise RuntimeError("Saved workspace requires the original context and storage-preserving CPU save hooks")
-        return anchor.workspace, saved[:-1]
+        fixed = anchor.fixed
+        if fixed is not None:
+            error = _torch_saved._workspace_error((fixed,))
+            if error:
+                del anchor, fixed, saved, marker
+                raise RuntimeError(error)
+        return anchor.workspace, saved[:-1], fixed
 
     def call(self, ctx, operation, *gradients, on_error=None):
         """Submit operation(workspace, saved, *gradients) in a custom backward.
@@ -1567,9 +1578,12 @@ class _SavedWorkspace:
         """
         if not callable(operation) or (on_error is not None and not callable(on_error)):
             raise TypeError("Expected a callable workspace operation and optional error handler")
-        workspace, saved = self.unpack(ctx)
+        workspace, saved, fixed = self._unpack(ctx)
+        reads = saved + gradients
+        if fixed is not None:
+            reads += fixed.tensors
         try:
-            return torch_cuda_call(lambda: operation(workspace, saved, *gradients), reads=saved + gradients)
+            return torch_cuda_call(lambda: operation(workspace, saved, *gradients), reads=reads)
         except BaseException as error:
             if on_error is not None:
                 try:
@@ -1577,9 +1591,13 @@ class _SavedWorkspace:
                 except BaseException as cleanup:
                     raise error from cleanup
             raise
+        finally:
+            # A retained exception must not pin the reservation after a
+            # successful retry has released the marker.
+            del fixed
 
 
-def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False):
+def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False, fixed_reads=()):
     """Save an opaque workspace lease alongside a custom Function's tensors.
 
     In eager forward assign the returned handle to ctx instead of calling
@@ -1594,11 +1612,17 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False):
     launching the adjoint. Finish field declarations first and keep them
     unchanged until backward.
 
+    Use fixed_reads for read-only CUDA tensors the workspace must keep
+    at their original addresses. Checked writes are excluded while the
+    CPU marker lives. Unpack checks their versions and call includes
+    them in the read set, without appending them to the saved tuple.
+    Keep the bindings stable. Snapshots cannot redirect these aliases.
+
     The lease must not reference this graph or its outputs. Save tensors
     explicitly for version checks. Use ordinary saves or hooks preserving
     the one-byte CPU marker's storage (including Forge save hooks). Keep
     workspace reads ordered with subsequent reuse, including on failure.
-    This manages Python lifetime only, without any CUDA completion signal.
+    The marker lifetime is not a CUDA completion signal.
     """
     import torch
 
@@ -1612,6 +1636,18 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False):
             raise TypeError(f"Expected saved tensors on {device} or None")
     if type(prepare_backward) is not bool:
         raise TypeError("prepare_backward must be a bool")
+    if not isinstance(fixed_reads, (tuple, list)):
+        raise TypeError("Pass fixed_reads as a tuple or list")
+    if fixed_reads:
+        fixed_reads = tuple(fixed_reads)
+        for value in fixed_reads:
+            if not isinstance(value, torch.Tensor) or value.device != device:
+                raise TypeError(f"Expected fixed workspace tensors on {device}")
+            if value.layout != torch.strided or value.is_nested or value.is_inference():
+                raise BufferError("Expected strided fixed inputs with version counters")
+            storage = value.untyped_storage()
+            if not storage.resizable() and _native_exports.get(storage) != impl.runtime_generation():
+                raise ValueError("Expected Torch storage or a current Forge CUDA export in fixed_reads")
     if prepare_backward:
         # The LLVM root module must be built on the runtime owner thread.
         # A pure Torch forward may have never launched a Forge kernel.
@@ -1621,6 +1657,7 @@ def torch_cuda_save_workspace(ctx, workspace, *tensors, prepare_backward=False):
     # keep the marker or owner on ctx: ctx can outlive the final backward.
     anchor = _WorkspaceAnchor(1)
     anchor.workspace = workspace
+    anchor.fixed = _torch_saved.fixed_workspace(fixed_reads, impl.runtime_generation()) if fixed_reads else None
     marker = torch.frombuffer(anchor, dtype=torch.uint8)
     ctx.save_for_backward(*tensors, marker)
     return _SavedWorkspace(anchor, marker)
@@ -1658,7 +1695,8 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
 
     Use the group's consume() for backward on the collecting stream.
     Keep separate workspace aliases stable through their last use, even
-    when a hook takes a snapshot of the same bytes. Use group.workspace()
+    when a hook takes a snapshot of the same bytes. A fixed_reads declaration
+    on a saved workspace disallows overlapping group snapshots. Use group.workspace()
     for declared inputs with the lifetime of the enclosed CUDA saves.
     """
     import torch

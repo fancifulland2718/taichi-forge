@@ -189,6 +189,23 @@ class _Workspace:
                 _live.add(self, *bounds)
 
 
+def fixed_workspace(inputs, generation):
+    """Reserve aliases held by the CPU marker independently of CUDA saves."""
+    groups = getattr(_collectors, "stack", ())
+    for value in inputs:
+        bounds = span(value)
+        if _external_writes:
+            check(bounds, reader=True)
+        if any(_overlaps(bounds, group._targets) for group in groups):
+            raise RuntimeError("A snapshot cannot redirect a fixed workspace input")
+    workspace = _Workspace(inputs, generation)
+    for group in groups:
+        if group._fixed_reads is None:
+            group._fixed_reads = WeakSet()
+        group._fixed_reads.add(workspace)
+    return workspace
+
+
 def _workspace_error(workspaces):
     # Return the reason without raising here. A retained traceback must
     # not become another owner of the workspace's write exclusions.
@@ -356,6 +373,9 @@ def _select_saves(groups, targets, device):
             if group._generation != impl.runtime_generation() or group._device != device:
                 raise RuntimeError("Saved group belongs to another runtime or device")
             group._check_group()
+            for workspace in group._fixed_reads or ():
+                if any(_overlaps(span(t), targets) for t in workspace.tensors):
+                    raise RuntimeError("A late snapshot cannot redirect a fixed workspace input")
             for pack in group._pending:
                 if pack in selected:
                     continue
@@ -413,6 +433,7 @@ class SavedValues:
         self.snapshot_bytes = 0
         self.workspace_snapshot_bytes = 0
         self._has_workspace = False
+        self._fixed_reads = None
 
     @contextmanager
     def workspace(self, *inputs):
@@ -481,7 +502,7 @@ class SavedValues:
             return
         import torch
 
-        if not self.saved_count:
+        if not self.saved_count and not self._fixed_reads:
             raise RuntimeError("No CUDA saves collected from torch_cuda_saved_values")
         if self._owner != (get_ident(), torch.cuda.current_stream(self._device).cuda_stream):
             raise RuntimeError("Consume the saved group on the collecting thread and CUDA stream")
@@ -527,6 +548,11 @@ class SavedValues:
             pending = tuple(dict.fromkeys(pack for scope in (self, *also) for pack in scope._pending))
         else:
             pending = tuple(self._pending)
+        # Backward may release a CPU marker before the outer return edge.
+        # Pin only the fixed reads, without delaying workspace recycling.
+        fixed = ()
+        if self._fixed_reads or also:
+            fixed = tuple(w for scope in (self, *also) for w in scope._fixed_reads or ())
         borrowed = []
         previous = getattr(_collectors, "consuming", False)
         _collectors.consuming = True
@@ -564,7 +590,7 @@ class SavedValues:
             for bounds in borrowed:
                 _live.release(*bounds)
             # An exception traceback may retain this frame.
-            del pending
+            del pending, fixed
 
     def _pack(self, value):
         import torch
