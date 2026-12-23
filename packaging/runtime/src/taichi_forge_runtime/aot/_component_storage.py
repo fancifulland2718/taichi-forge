@@ -262,9 +262,16 @@ def _unpack_input_paths(record):
     choices = resolve(alternatives, paths)
     names = sorted(bindings)
     selected, = resolve([[bindings[name] for name in names]], choices)
-    # The public inspection result is mutable, even between two members of
-    # the same entry. Copies must not inherit storage aliases.
-    return {name: [[deepcopy(test) for test in path] for path in rows]
+    # Tests were parsed from JSON, so only arrays and objects need fresh
+    # storage. Expand each occurrence separately, even inside a single path.
+    def copy_value(value):
+        if type(value) is list:
+            return [copy_value(item) for item in value]
+        if type(value) is dict:
+            return {key: copy_value(item) for key, item in value.items()}
+        return value
+
+    return {name: [[copy_value(test) for test in path] for path in rows]
             for name, rows in zip(names, selected)}
 
 

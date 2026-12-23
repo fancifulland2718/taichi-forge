@@ -145,6 +145,8 @@ def test_input_path_storage_preserves_order_multiplicity_and_private_inspection(
     paths = [[parent, child, tests[i], parent] for i in range(16)]
     reads = {f"field_{i}": paths for i in range(40)}
     reads.update(empty=[], always=[[]], reversed=[[child, parent]], numeric=[[parent, [child[0], 0]]])
+    nested = [["const", {"terms": [1, True, None]}], False]
+    reads["nested"] = [[nested, nested]]
     entry = dict(version=1, entry="a", contract=dict(input_requirements=reads))
     name = "component_entries/a.json"
     data = encode_entry_documents({name: entry, "component_entries/b.json": dict(entry, entry="b")})
@@ -160,6 +162,8 @@ def test_input_path_storage_preserves_order_multiplicity_and_private_inspection(
     result = decode_entry_document(doc, data.__getitem__)
     assert storage._json_bytes(result) == storage._json_bytes(entry)
     observed = result["contract"]["input_requirements"]
+    observed["nested"][0][0][0][1]["terms"].clear()
+    assert observed["nested"][0][1][0][1]["terms"] == [1, True, None]
     observed["field_0"][0][0][0].clear()
     assert observed["field_0"][0][-1] == observed["field_1"][0][0] == parent
     assert decode_entry_document(doc, data.__getitem__) == entry
