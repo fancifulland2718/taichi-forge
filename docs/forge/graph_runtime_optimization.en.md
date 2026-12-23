@@ -686,13 +686,51 @@ their normal routes. A new binding version resets the comparison.
 Eligible batches have 4 to 128 consecutive submissions with matching
 capture positions and prompt waits. Dropped tickets require no extra polls.
 
-Four baseline batches precede the comparison. The first batch on each
+An observed JIT graph may also have one automatic IF or SWITCH after
+the loop. Every submission route, including skipped and active snapshots,
+must execute the same loop before the same decision. This includes a loop
+in the unconditional part of an ordered condition. A loop inside an arm
+does not qualify. Only the loop schedule varies. The selector, selected
+arm, snapshots and cleanup keep their order. Private storage remains
+exclusive by default. Reuse nonexclusive counts only on one ordered
+stream with no other users.
+
+For observed JIT graphs, a comparison unit is one repeated batch or a
+cycle of 2 to 8 batches. Forge checks lengths, consumer modes and actual
+capture positions. It keeps eight recent descriptions and counts exact
+matches at each distance. A varying pattern must repeat twice before
+measurement starts. Each cycle sums submission through completion time
+and divides by the total step count, excluding gaps between batches.
+A missed capture invalidates a mismatched sample. A gap over 1 ms within
+a batch or before entering the wait interrupts the comparison.
+
+Four baseline units precede the comparison. The first unit on each
 route is excluded from the decision. At least four of five masked timings
-must improve on the conditional median by more than 10%. The decision
-expires after 48 comparable batches or earlier after repeated slowdowns.
+must improve on the conditional median by more than 10%. Reuse lasts at
+most 48 batches in whole units, less after repeated slowdowns.
 Timing includes host submission and completion waits, so unrelated host
 delays may affect selection. Trials cost capture time and cache storage.
 Keep a fixed route if an occasional long batch would be unacceptable.
+
+Compare the same maskable loop with selection disabled (`conditional_*`)
+and enabled (`adaptive_*`). The projection uses a counted sweep for both.
+The guarded, unrolled and fused controls change the implementation.
+The default request rotates across eight positions in a batch. This
+takes 16 batches to recognize and another 96 to decide. Add `--fixed`
+for the first position or `--off` for no requests. Run one mode per
+process to compare construction, first use and `inclusive_us`.
+
+```bash
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --history --samples 192 --modes conditional_reuse_ordered adaptive_reuse_ordered guarded_reuse_ordered unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --samples 192 --modes conditional_ordered adaptive_ordered guarded_ordered fused
+```
+
+On one RTX 5090, with `--fixed --samples 176` in separate processes,
+the retry loop's median whole step fell from 296 to 256 µs. Including
+construction and first use gave 577 and 572 µs per step. The hand-unrolled
+pair averaged 450 µs including setup. Rotating the display can increase
+tail time even with a lower median. Check the full distribution before
+removing a specialized path.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
