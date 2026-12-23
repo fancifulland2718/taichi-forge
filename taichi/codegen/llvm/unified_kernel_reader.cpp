@@ -253,6 +253,53 @@ int descriptor_origin(llvm::Value *value, llvm::Function &fn) {
   return -1;
 }
 
+// The frontend can lower a scalar test through a private short-circuit
+// flag. Expose its defining value only in the inspection copy. Tests with
+// multiple incoming values remain phis and cannot prove a scalar guard.
+void expose_branch_predicates(llvm::Function &fn) {
+  std::vector<llvm::AllocaInst *> flags;
+  for (auto &inst : fn.getEntryBlock()) {
+    auto *slot = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (slot && slot->getAllocatedType()->isIntegerTy(1) &&
+        llvm::isAllocaPromotable(slot))
+      flags.push_back(slot);
+  }
+  if (flags.empty())
+    return;
+  for (auto &bb : fn)
+    llvm::ConstantFoldTerminator(&bb, true);
+  llvm::removeUnreachableBlocks(fn);
+  llvm::DominatorTree dom(fn);
+  llvm::PromoteMemToReg(flags, dom);
+}
+
+// A scalar is optional in the variant key only if every load is in the
+// same arm of a branch on another bound i32. No proof crosses a join.
+std::optional<UnifiedArgumentReads::Guard> scalar_guard(llvm::BasicBlock &bb) {
+  auto *pred = bb.getSinglePredecessor();
+  if (!pred)
+    return {};
+  auto *branch = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+  if (!branch || !branch->isConditional() ||
+      branch->getSuccessor(0) == branch->getSuccessor(1))
+    return {};
+  bool nonzero = branch->getSuccessor(0) == &bb;
+  auto *condition = branch->getCondition();
+  while (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+    if (!constant || !constant->isZero() || !cmp->isEquality())
+      return {};
+    if (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ)
+      nonzero = !nonzero;
+    condition = cmp->getOperand(0);
+  }
+  auto *load = llvm::dyn_cast<llvm::CallInst>(condition);
+  if (!load || !load->getCalledFunction() || load->arg_size() != 3 ||
+      !load->getCalledFunction()->getName().starts_with("forge.arg.i32."))
+    return {};
+  return std::make_pair(literal(load->getArgOperand(2)), nonzero);
+}
+
 bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
                             UnifiedArgumentReads &summary) {
   auto &arrays = table[&fn];
@@ -278,8 +325,13 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
       if (port.starts_with("forge.arg.i32.")) {
         if (call->arg_size() != 3)
           return false;
-        if (!call->use_empty())
-          summary.scalars.insert(literal(call->getArgOperand(2)));
+        if (!call->use_empty()) {
+          const int slot = literal(call->getArgOperand(2));
+          const auto guard = fn.arg_size() == 1 ? scalar_guard(bb) : std::nullopt;
+          auto [it, first] = summary.scalars.emplace(slot, guard);
+          if (!first && it->second != guard)
+            it->second.reset();
+        }
       } else if (port.starts_with("forge.array.address.") ||
                  port.starts_with("forge.array.extent.")) {
         // Frame forwarding can leave unused descriptor unpack operations.
@@ -417,8 +469,11 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
       auto result = llvm::InlineFunction(*call, info, false, nullptr, false);
       TI_ERROR_IF(!result.isSuccess(), "Cannot inline unified LLVM helper {}", name);
     }
-    if (summary && resolved)
+    if (summary && resolved) {
+      if (&fn == &entry)
+        expose_branch_predicates(fn);
       resolved = collect_argument_reads(fn, summaries, *summary);
+    }
   };
   visit(entry);
   if (summary && resolved)

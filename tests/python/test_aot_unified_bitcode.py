@@ -3900,3 +3900,51 @@ def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
                                 if row["path"].endswith("cpp.unified.prepare.read_kernel"))
                     assert reads == int(miss)
                     np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_only_specializes_scalars_in_selected_helper_calls(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def combine(value: ti.i32, shared: ti.i32) -> ti.i32:
+        return 10 * value + shared
+
+    @ti.kernel
+    def choose(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, x: ti.i32, y: ti.i32, common: ti.i32):
+        if mode == 0:
+            out[0] = combine(x, common)
+        else:
+            out[0] = combine(y, common + 1)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(choose)
+    archive = tmp_path / "guarded.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded, closing(runtime.ndarray("i32", (1,))) as out:
+        kernel = loaded.kernel("choose")
+
+        def run(mode, x, y, common, miss, *, fixed=True):
+            args = (1, 2, 3, 4) if fixed else (2, 3, 4)
+            bound = kernel.bind(out, *(Scalar("i32", v) for v in (mode, x, y, common)))
+            with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=args) as call:
+                call.submit().wait()
+            assert out.to_numpy()[0] == (10 * x + common if mode == 0 else 10 * y + common + 1)
+            compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
+                           for row in profile.records(include_python=False))
+            assert compiled == miss, (mode, x, y, common, fixed)
+
+        run(0, 2, 3, 4, True)
+        run(0, 2, 9, 4, False)  # y is only read in the inactive arm
+        run(0, 2, 9, 6, True)   # common is read in both arms
+        run(-3, 2, 9, 6, True)
+        run(-3, 7, 9, 6, False)
+        run(-3, 7, 8, 6, True)
+        run(0, 2, 8, 4, False)
+        # A live predicate cannot justify dropping either selected scalar.
+        run(0, 2, 9, 4, True, fixed=False)
+        run(0, 2, 8, 4, True, fixed=False)
+        run(1, 2, 8, 4, False, fixed=False)

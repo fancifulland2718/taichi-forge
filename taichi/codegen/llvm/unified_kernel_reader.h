@@ -3,9 +3,11 @@
 #include <map>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "taichi/common/platform_macros.h"
@@ -39,7 +41,10 @@ struct UnifiedArgumentReads {
   };
   // Keep the full dependency collector authoritative for internal calls.
   bool prove_strides{true};
-  std::set<int> scalars;
+  // A slot and the zero/nonzero arm in which a scalar is read. A missing
+  // guard means the argument must participate whenever selected.
+  using Guard = std::pair<int, bool>;
+  std::map<int, std::optional<Guard>> scalars;
   std::map<int, Array> arrays;
 };
 

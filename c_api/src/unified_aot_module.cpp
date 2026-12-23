@@ -408,6 +408,11 @@ class SelectedDirectory final : public VirtualDir {
 using Facts = std::map<std::vector<int>, int>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
 
+struct SpecializationReads {
+  std::set<std::vector<int>> paths;
+  std::map<int, LLVM::UnifiedArgumentReads::Guard> guards;
+};
+
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
 struct LayoutVariants {
@@ -591,7 +596,8 @@ class UnifiedModule final : public aot::Module {
   aot::Kernel *specialize_kernel(aot::Kernel &kernel, LaunchContextBuilder &context,
                                  const std::vector<uint32_t> &indices,
                                  const std::vector<uint32_t> &) override {
-    const auto &reads = specialization_reads_.at(kernel.name);
+    const auto &inputs = specialization_reads_.at(kernel.name);
+    const auto &reads = inputs.paths;
     // Only read the paths found in the unbound IR. An arbitrary array can
     // have shape and stride slots in its ABI without using them as constants.
     Facts facts;
@@ -607,6 +613,14 @@ class UnifiedModule final : public aot::Module {
       std::vector<int> path{int(index)};
       if (reads.count(path))
         bind(path);
+    }
+    // A live (unselected) predicate may change between submissions. Only
+    // omit a constant when this specialization fixes its branch as dead.
+    for (const auto &[slot, guard] : inputs.guards) {
+      const auto &[predicate, nonzero] = guard;
+      auto value = facts.find({predicate});
+      if (value != facts.end() && (value->second != 0) != nonzero)
+        facts.erase({slot});
     }
     for (const auto &path : reads) {
       // A root scalar is eligible only when explicitly selected above.
@@ -960,7 +974,8 @@ class UnifiedModule final : public aot::Module {
     };
     std::unique_ptr<Kernel> kernel;
     if (unbound) {
-      auto &reads = specialization_reads_[name];
+      auto &inputs = specialization_reads_[name];
+      auto &reads = inputs.paths;
       auto &layout_reads = layout_reads_[name];
       const bool descriptor_offsets = arch() == Arch::vulkan &&
           !caps.get(DeviceCapability::spirv_has_physical_storage_buffer);
@@ -1014,8 +1029,11 @@ class UnifiedModule final : public aot::Module {
           auto declaration = declare();
           note_gradients(*declaration);
           ArrayPaths proven;
-          for (int slot : ports.scalars)
+          for (const auto &[slot, guard] : ports.scalars) {
             reads.insert({slot});
+            if (guard)
+              inputs.guards.emplace(slot, *guard);
+          }
           for (const auto &[slot, array] : ports.arrays) {
             const auto it = declaration->nested_parameters.find({slot});
             TI_ERROR_IF(it == declaration->nested_parameters.end(),
@@ -1145,7 +1163,7 @@ class UnifiedModule final : public aot::Module {
   std::vector<int> physical_trees_;
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
-  std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
+  std::map<std::string, SpecializationReads> specialization_reads_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
