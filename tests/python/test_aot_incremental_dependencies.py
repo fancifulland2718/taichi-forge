@@ -1128,7 +1128,7 @@ class Model:
         assert all(x != y for x, y in zip(old, new))
 
 
-@pytest.mark.parametrize("bound", ["threshold", "bound", "call", "first"])
+@pytest.mark.parametrize("bound", ["threshold", "bound", "call", "first", "scale"])
 @pytest.mark.parametrize("loop", [False, True])
 def test_static_arm_edits_recheck_only_reachable_thresholds(tmp_path, monkeypatch, loop, bound):
     from taichi_forge_runtime.aot import Runtime, load_package
@@ -1188,6 +1188,11 @@ def limited(x):
 
     def build(tag, limit, fresh=False):
         edited = source.replace("LIMIT", str(limit)).replace("EXTRA", "limited(2)" if limit == 6 else "0")
+        if bound == "scale":
+            edited = source.replace("LIMIT", "4")
+            if limit == 6:
+                edited = edited.replace("10 + self.bias[None]", "(10 + self.bias[None]) * 2")
+                edited = edited.replace("result += 3", "result += 3 * 2")
         if tag == "repaired":
             edited = edited.replace("return result + self.extra[None]", "return result")
         model.write_text(edited)
@@ -1203,7 +1208,11 @@ def limited(x):
                 cls = package.module(model.stem).Model
                 expected = 5 + (3 if loop and 5 > limit else 0)
                 increment = (5 + 2 * (limit == 6)) if bound in ("call", "first") else 10
-                expected += increment * (5 > limit) if active else -1
+                if bound == "scale":
+                    factor = 2 if limit == 6 else 1
+                    expected = 5 + 3 * loop * factor + (10 * factor if active else -1)
+                else:
+                    expected += increment * (5 > limit) if active else -1
                 assert cls(active, True).read(5) == expected
                 if bound in ("call", "first") and active:
                     assert cls(True, True).read(9) == 18 + 2 * (limit == 6) + 3 * loop

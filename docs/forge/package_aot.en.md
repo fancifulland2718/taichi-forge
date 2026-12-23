@@ -254,11 +254,14 @@ of `x` can vary on each call. The package checks the template arguments as a
 pair, so it rejects `model.read(x, 3, True)`. To use that pair, include the
 corresponding call in the model.
 
-If only a multiplier inside `if ti.static(diagnostics)` changes, an
-incremental build can restore the capture for `step` when the source,
-bindings and capture records prove that it always skips that branch.
-Editing the condition requires a fresh check. This example relies on
-calls in the model definition. Running JIT examples or passing
+Suppose you replace `value` with `value * 2` in an assignment inside
+`if ti.static(diagnostics)` in `read`. The incremental producer can restore
+the capture for `step` if it verifies the old expression and all its bindings
+and every expansion of `read` for `step` skipped the edit. A shared inline helper
+called with both choices in one kernel must account for both paths.
+Changing the condition requires a fresh check.
+
+This example relies on calls in the model definition. Running JIT examples or passing
 `template_args` to `Module.add_kernel` does not declare a free function's
 open template domain for `export_package`.
 
