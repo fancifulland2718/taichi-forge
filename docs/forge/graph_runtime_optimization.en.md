@@ -1279,6 +1279,42 @@ batch gave little benefit (85 to 84 µs). Some host feedback runs and
 larger projections regressed on a busy machine. Compare whole batches
 with the required readers and the strongest available implementation.
 
+A device reader can require a value that is also displayed. In the
+projection benchmark, `--metric share` records published coverage in
+basis points and `--metric delta` records the difference between published
+and trial active counts. Both check the entire device history, including
+rejected trials and steps without a host packet.
+
+For the opt-in CUDA loop with a joined terminal IF or SWITCH, the single
+automatic lane can reuse scratch in a two-to-four-slot observation arena.
+Every exclusive output needs a full definition before use. The producer
+and its required readers use the same addresses until completion. The
+previous count read by a rejection stays in ordered storage. Under
+contention an unsampled step can borrow available scratch from an existing
+slot without taking its packed result. It creates no display capacity.
+A later capture checks that use independently of the pack. With no safe
+slot the ordinary workspace fence still applies.
+
+```bash
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --metric share --lanes 4 --writer device --readback display --rounds 8 --samples 192 --modes canonical_ordered adaptive_ordered guarded_ordered
+```
+
+On an RTX 5090 the three runs delivered 193 packets each. After the first
+step, mean / P95 / maximum time through completion and polling per step
+(batch time divided by eight) was 244 / 387 / 593 µs with canonical
+scratch, 169 / 398 / 621 µs with reuse and 202 / 263 / 697 µs guarded.
+Workspace waits fell from 1,344 to 653. Known persistent bytes rose from
+6,852 to 13,500 including argument storage, excluding driver and host
+metadata. With four steps per batch and exact readback, mean time rose
+from 321 to 323 µs despite fewer workspace waits. With readback off from
+the start there is no slot to borrow.
+
+The machine was shared. In a separate 128-batch display comparison,
+reuse took 184 µs versus 213 µs for a guarded graph with the same grouped
+readback. Explicitly allowing ordered reuse of both derived scalars on
+one device queue brought that guarded graph to 99 µs. This stronger
+application guarantee is never inferred from the display rate.
+
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
 condition and body kernel. The conditional graph holds the gate open.
