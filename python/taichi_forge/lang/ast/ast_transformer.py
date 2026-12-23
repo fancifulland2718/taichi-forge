@@ -2281,10 +2281,11 @@ class ASTTransformer(Builder):
         # An inline helper can run several times in one capture. Collect
         # every outcome for each source location before device lowering.
         if (is_static_if and ctx.deployment is not None and hasattr(ctx.deployment, "_inline_arms")
-                and ctx.func.func in ctx.deployment.inline_functions and hasattr(node, "lineno")
-                and len(node.test.args) == 1 and isinstance(node.test.args[0], (ast.Name, ast.Compare))):
+                and ctx.func.func in ctx.deployment.inline_functions and hasattr(node, "lineno")):
+            # An integer mask can select a branch just as a comparison can.
+            # Never invoke a user conversion or freeze a model/device guard.
             value = node.test.ptr
-            outcome = value if type(value) is bool else None
+            outcome = bool(value) if type(value) is bool or type(value) is int else None
             ctx.deployment._inline_arms.add((ctx.func, node.lineno, node.col_offset, outcome))
 
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)

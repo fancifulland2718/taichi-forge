@@ -2824,6 +2824,62 @@ def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_
             ti.reset()
 
 
+def test_unified_inline_mask_tracks_each_call_site(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.syspath_prepend(str(source))
+    path = source / "masked_queries.py"
+    original = """import taichi_forge as ti
+@ti.func
+def score(x, policy: ti.template()):
+    result = x
+    if ti.static(policy & 2):
+        result = 5 * x
+    else:
+        result = 3 * x
+    return result
+
+@ti.kernel
+def low(x: ti.i32) -> ti.i32:
+    return score(x, 1)
+
+@ti.kernel
+def high(x: ti.i32) -> ti.i32:
+    return score(x, 6)
+
+@ti.kernel
+def combined(x: ti.i32) -> ti.i32:
+    return score(x, 1) + score(x, 3)
+"""
+    low_edit = original.replace("3 * x", "7 * x")
+    high_edit = low_edit.replace("5 * x", "11 * x")
+    changed_mask = high_edit.replace("policy & 2", "policy & 1")
+    cache = tmp_path / "cache"
+    for label, text, expected, restored in (
+        ("initial", original, (3, 5, 8), 0),
+        ("low", low_edit, (7, 5, 12), 1),
+        ("high", high_edit, (7, 11, 18), 1),
+        ("mask", changed_mask, (11, 7, 22), 0),
+    ):
+        ti.reset()
+        path.write_text(text, encoding="utf8")
+        module = importlib.import_module(path.stem)
+        output = tmp_path / label
+        try:
+            ti.aot.export_package(module, output, arch=[ti.cpu], artifact_format="unified-bc-library",
+                                  build_cache=cache, source_root=source)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["unified_capture_restores"] == restored
+        assert "rebuilt_public_root" not in stats
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
+            assert (pkg.host.low(1), pkg.host.high(1), pkg.host.combined(1)) == expected
+
+
 def test_unified_inline_coefficients_follow_all_static_calls(tmp_path, monkeypatch):
     from taichi_forge_runtime.aot import load_package
 
