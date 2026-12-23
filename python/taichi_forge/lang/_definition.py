@@ -95,6 +95,20 @@ def guarded_template_reads(definition, slots):
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
         return ()
     local = set(definition.signature.parameters) | set(function.__code__.co_freevars)
+
+    def static_guard(test):
+        if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "static" and isinstance(test.func.value, ast.Name)
+                and len(test.args) == 1 and not test.keywords and test.func.value.id not in local):
+            return None
+        condition = test.args[0]
+        inverted = isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not)
+        if inverted:
+            condition = condition.operand
+        if isinstance(condition, ast.Name) and condition.id in slots:
+            return test.func.value.id, condition.id, inverted
+        return None
+
     reads = {}
     writes = set()
     pending = [(part, frozenset()) for part in tree.body[0].body]
@@ -107,18 +121,14 @@ def guarded_template_reads(definition, slots):
                 writes.add(part.id)
             elif part.id in slots:
                 reads[part.id] = reads.get(part.id, guards) & guards
-        if isinstance(part, ast.If):
-            test = part.test
-            if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
-                    and test.func.attr == "static" and isinstance(test.func.value, ast.Name)
-                    and len(test.args) == 1 and not test.keywords and isinstance(test.args[0], ast.Name)
-                    and test.args[0].id in slots and test.func.value.id not in local):
-                module, flag = test.func.value.id, test.args[0].id
-                pending.append((test, guards))
-                for taken, body in ((True, part.body), (False, part.orelse)):
-                    arm = guards | {(module, flag, taken)}
-                    pending.extend((child, arm) for child in body)
-                continue
+        guard = static_guard(part.test) if isinstance(part, ast.If) else None
+        if guard is not None:
+            module, flag, inverted = guard
+            pending.append((part.test, guards))
+            for taken, body in ((not inverted, part.body), (inverted, part.orelse)):
+                arm = guards | {(module, flag, taken)}
+                pending.extend((child, arm) for child in body)
+            continue
         pending.extend((child, guards) for child in ast.iter_child_nodes(part))
 
     return tuple((module, slots[flag], taken, slots[name])

@@ -376,3 +376,22 @@ def test_guarded_field_templates_keep_resource_identity():
     assert read(True, a) == 2
     assert read(True, b) == 3
     assert len(read._primal.mapper.mapping) == 4
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_negated_and_direct_guards_agree_on_live_template_reads():
+    @ti.kernel
+    def select(skip: ti.template(), delta: ti.template()) -> ti.i32:
+        value = 10
+        if ti.static(not skip):
+            value += delta
+        if ti.static(skip):
+            value += 1
+        else:
+            value += delta
+        return value
+
+    for delta in (2, 8):
+        assert select(True, delta) == 11
+        assert select(False, delta) == 10 + 2 * delta
+    assert len(select._primal.compiled_kernels) == 3
