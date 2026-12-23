@@ -209,12 +209,12 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
 
     def trial(*a):
         serial = begin(*a)
-        policy.masked = i not in (1, 6)
+        policy.masked = i not in (1, 6, 8)
         return serial
 
     monkeypatch.setattr(policy, "begin", trial)
     total = checks = 0
-    for i, limit in enumerate((0, 8, 12, 3, 9, 1, 8), 1):
+    for i, limit in enumerate((0, 8, 12, 3, 9, 1, 8, 4), 1):
         args["limit"].fill(limit)
         capture = i % 3 != 0
         ticket = graph.submit(args if i == 5 else bound, observations=capture)
@@ -233,7 +233,7 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
         assert args["predicate"][None] == int(limit > 8)
         assert args["total"][None] == total
         steps = graph._instance._executable.last_regions
-        assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i not in (1, 5, 6)]
+        assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i not in (1, 5, 6, 8)]
     assert not policy.disabled
     branch = next(n for n in graph._spec.structured_control_nodes if hasattr(n, "_trial_arm_cache"))
     assert branch._trial_arm_cache is not branch._native_jit_cache
@@ -310,7 +310,36 @@ def test_terminal_choice_trial_counts_all_arms(choice):
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
+def test_conditional_idle_choice_requires_native_support_and_active_binding(monkeypatch, choice):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    with monkeypatch.context() as patch:
+        patch.delattr(_graph._ti_core.CompiledGraphJITCache, "_supports_conditional_loop_choice")
+        graph, args = build(choice=choice)
+    executable = graph._instance._executable
+    joined = executable._masked_idle_region
+    assert not joined.join_conditional
+    args["limit"].fill(2)
+    bound = graph.bind(args)
+    graph.submit(bound, observations=False).wait()
+    assert joined not in executable.last_regions
+    joined.join_conditional = True
+    graph.submit(args, observations=False).wait()
+    assert joined not in executable.last_regions
+    assert "terminal" not in joined.control._native_region_caches
+    for _ in range(2):
+        graph.submit(bound, observations=False).wait()
+        assert executable.last_regions == (joined,) and not joined.last_masked
+    assert joined.control_path() == "cuda_exact_replay"
+    assert args["starts"][None] == 4 and args["total"][None] == 48
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@pytest.mark.parametrize("masked", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):
     from taichi_forge.graph._control_policy import _RotatingChoicePolicy
 
     require_routes()
@@ -319,13 +348,13 @@ def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
     begin = policy.begin
     executable = graph._instance._executable
     joined = executable._masked_idle_region
-    assert joined is not None and joined.terminal is not None
+    assert joined is not None and joined.terminal is not None and joined.join_conditional
     assert isinstance(policy, _RotatingChoicePolicy)
     assert policy is joined.policy is executable._decision_policy
 
     def trial(*a):
         serial = begin(*a)
-        policy.masked = True
+        policy.masked = masked
         return serial
 
     monkeypatch.setattr(policy, "begin", trial)
@@ -349,8 +378,11 @@ def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
         ticket = graph.submit(bindings[slot], observations=False)
         assert ti.runtime.stats().submission.graph_backend_submissions - before == 1
         ticket.wait()
-        assert executable.last_regions == (joined,) and joined.last_masked
-        assert joined.control_path().startswith("cuda_masked_")
+        assert executable.last_regions == (joined,) and joined.last_masked == masked
+        if masked:
+            assert joined.control_path().startswith("cuda_masked_")
+        else:
+            assert joined.control_path() in ("cuda_capture", "cuda_exact_replay")
         count = min(limit, 8)
         checks += count + 3
         total += count + (20 if count == 8 else 10)
@@ -366,14 +398,15 @@ def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
     assert snap["observation"] == dict(counter=-1, total=total + 10)
     if choice == "if":
         assert snap["before"] == dict(counter=0, checks=checks + 1)
-    assert joined.terminal._trial_arm_cache is not None
+    assert (joined.terminal._trial_arm_cache if masked else joined.terminal._trial_baseline_cache) is not None
     graph.close()
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("launched", [False, True])
+@pytest.mark.parametrize("masked", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_masked_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, launched):
+def test_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked):
     from taichi_forge.graph import _graph
 
     require_routes()
@@ -387,11 +420,12 @@ def test_masked_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, la
 
     def trial(*a):
         serial = begin(*a)
-        policy.masked = True
+        policy.masked = masked
         return serial
 
     class Entry:
         def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            assert rest[-1] is masked
             if not launched:
                 invalid = _graph._ti_core.CompiledGraphJITCache._for_masked_loop_choice(
                     "missing", *joined.choice_layout[1:]

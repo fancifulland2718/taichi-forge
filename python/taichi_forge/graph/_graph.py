@@ -15407,6 +15407,7 @@ class _CudaWhileSubmissionRegion:
         self.last_combined = False
         self.last_masked = False
         self.terminal = None
+        self.join_conditional = False
         self.without_snapshot = without_snapshot
         self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
@@ -15449,7 +15450,7 @@ class _CudaWhileSubmissionRegion:
 
     def _bindings_and_cache(self, context, probe_slot, *, masked):
         args = context.flattened_args(self.runtime_arg_names)
-        if not masked and not self._snapshots:
+        if not masked and not self._snapshots and self.terminal is None:
             return args, self._conditional_cache
         key = self.without_snapshot
         if self._snapshots:
@@ -15471,22 +15472,23 @@ class _CudaWhileSubmissionRegion:
             caches[key] = self.control.new_submission_cache()
         return args, caches[key]
 
-    def try_masked(self, context, probe_slot=None):
+    def try_trial(self, context, probe_slot=None, *, masked):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
         if predicate is None:
             return False
-        args, cache = self._bindings_and_cache(context, probe_slot, masked=True)
+        args, cache = self._bindings_and_cache(context, probe_slot, masked=masked)
         if self.terminal is not None:
             self.terminal._last_report = self.terminal._pending_report = None
         if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
             context.compile_config(), args, cache, predicate, control.max_iterations,
-            self.prefix_count, self.suffix_count, control.condition_dispatch_count, True,
+            self.prefix_count, self.suffix_count, control.condition_dispatch_count, masked,
         ):
             control._last_report = None
             self.policy.shared_prepared = True
             self._last_cache = cache
-            self.last_combined = self.last_masked = True
+            self.last_combined = True
+            self.last_masked = masked
             return True
         # A declined capture launched nothing. Never catch and retry
         # an exception from a potentially submitted graph.
@@ -15494,7 +15496,7 @@ class _CudaWhileSubmissionRegion:
         return False
 
     def run(self, context, temporaries=None, *, probe_slot=None):
-        if self.policy is not None and self.policy.masked and self.try_masked(context, probe_slot):
+        if self.policy is not None and self.policy.masked and self.try_trial(context, probe_slot, masked=True):
             return
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
@@ -15618,6 +15620,11 @@ def _masked_idle_choice(spec, executable, decision, branch):
     before_arms = sum(n.dispatch_count for n in nodes[index + 1:arm_index])
     joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=True)
     joined.terminal = branch
+    # Older native libraries ignore terminal metadata on a conditional
+    # WHILE and would execute every arm as unconditional suffix work.
+    joined.join_conditional = getattr(
+        _ti_core.CompiledGraphJITCache, "_supports_conditional_loop_choice", lambda: False
+    )()
     joined.choice_layout = (
         selector, before_arms, branch._native_branch_dispatch_counts,
         0 if is_if else 2, -1 if is_if else branch._native_default_branch,
@@ -16050,7 +16057,11 @@ class _GraphExecutable:
                     _reset_control_flow_reports(self.spec.structured_control_nodes)
             if telemetry is None and self._cuda_submission_regions:
                 joined = self._masked_idle_region
-                if skip_capture and joined is not None and joined.policy.masked and joined.try_masked(context):
+                if (
+                    skip_capture and joined is not None and joined.policy.active
+                    and (joined.policy.masked or joined.join_conditional)
+                    and joined.try_trial(context, masked=joined.policy.masked)
+                ):
                     self.last_skipped = idle or ()
                     self.last_regions = (joined,)
                     self.last_snapshot_skipped = True

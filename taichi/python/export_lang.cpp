@@ -7067,6 +7067,7 @@ void export_lang(py::module &m) {
   py::class_<aot::CompiledGraphJITCache>(m, "CompiledGraphJITCache",
                                       py::release_gil_before_calling_cpp_dtor())
       .def(py::init<>())
+      .def_static("_supports_conditional_loop_choice", [] { return true; })
       .def_static("_for_masked_loop_choice",
                   [](std::string selector, std::size_t before_arms,
                      std::vector<int> counts, int kind, int fallback) {

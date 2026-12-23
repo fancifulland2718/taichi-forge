@@ -3087,6 +3087,91 @@ bool cuda_while_predicate_stable(
   return publishes;
 }
 
+// A WHILE may end in one latched IF/SWITCH. Both loop encodings must
+// agree on the arm span, gate ordinals and selector lifetime.
+struct CudaMaskedArms {
+  int kind;
+  const std::vector<int> &counts;
+  int fallback;
+  std::size_t begin;
+  std::size_t total{0};
+  std::size_t index{0};
+  std::size_t next{0};
+
+  bool validate(std::size_t available) {
+    if ((kind != 0 && kind != 2) || counts.empty() ||
+        counts.size() > std::numeric_limits<std::uint32_t>::max() ||
+        (kind == 0 && counts.size() > 2) ||
+        (kind == 2 && fallback >= 0 &&
+         static_cast<std::size_t>(fallback) >= counts.size())) {
+      return false;
+    }
+    for (int n : counts) {
+      if (n <= 0 || static_cast<std::size_t>(n) > available - total)
+        return false;
+      total += n;
+    }
+    next = begin + counts.front();
+    return true;
+  }
+
+  // Called in dispatch order once during packet preparation.
+  std::uint32_t ordinal(std::size_t i) {
+    if (i < begin || i >= begin + total)
+      return 0;
+    while (i >= next)
+      next += counts[++index];
+    return static_cast<std::uint32_t>(index + 1);
+  }
+
+  cuda::MaskedBranchGraphLayout layout(void *selector, void *gate) const {
+    return {reinterpret_cast<std::uintptr_t>(selector),
+            reinterpret_cast<std::uintptr_t>(gate),
+            static_cast<std::uint32_t>(kind),
+            static_cast<std::uint32_t>(counts.size()),
+            fallback < 0 ? (std::numeric_limits<std::uint32_t>::max)()
+                         : static_cast<std::uint32_t>(fallback),
+            total};
+  }
+};
+
+// The latch captures a raw selector address. It must belong to this
+// graph's leased arguments. Rebinding it requires a fresh capture even
+// when ordinary kernel arguments could be patched in place.
+bool resolve_cuda_terminal_selector(
+    const CompiledGraphJITCache::TerminalChoice &choice,
+    const std::unordered_map<std::string, IValue> &args,
+    Program &program,
+    cuda::CudaDevice *selector_device,
+    const CudaGraphSignatureCandidate &signature,
+    DeviceAllocation &terminal_allocation) {
+  const auto it = args.find(choice.selector);
+  if (it == args.end() || it->second.tag != ArgKind::kNdarray ||
+      !it->second.val) {
+    return false;
+  }
+  auto *array = reinterpret_cast<Ndarray *>(it->second.val);
+  if (array->owning_program() != &program || array->get_nelement() != 1 ||
+      array->get_element_data_type() != PrimitiveType::i32) {
+    return false;
+  }
+  terminal_allocation = array->get_device_allocation();
+  // Bound arrays can carry both an owner and a qualified storage view.
+  // The launch packets and the latch must name the very same scalar.
+  const auto bound = std::find_if(
+      signature.entries.begin(), signature.entries.end(),
+      [&](const auto &entry) { return entry.name == choice.selector; });
+  if (terminal_allocation.device != selector_device ||
+      bound == signature.entries.end() ||
+      bound->device != terminal_allocation.device ||
+      bound->alloc_id != terminal_allocation.alloc_id ||
+      bound->byte_offset != 0 || bound->byte_size != sizeof(std::int32_t) ||
+      bound->dtype_id != PrimitiveTypeID::i32) {
+    return false;
+  }
+  return true;
+}
+
 bool try_run_cuda_masked_control_graph(
     const CompiledGraph &graph,
     const CompileConfig &compile_config,
@@ -3120,8 +3205,6 @@ bool try_run_cuda_masked_control_graph(
   const bool is_while = control_type == 1;
   const auto *choice = cache.terminal_choice.get();
   const int branch_type = choice ? choice->kind : control_type;
-  const bool is_if = branch_type == 0;
-  const bool is_switch = branch_type == 2;
   const auto &branch_dispatch_counts = choice ? choice->counts : standalone_counts;
   const int default_branch = choice ? choice->fallback : standalone_default;
   // Prefix (including the first condition) and suffix run exactly once.
@@ -3134,35 +3217,22 @@ bool try_run_cuda_masked_control_graph(
     return structural_fallback();
   }
   const auto body_end = count - suffix_count;
-  std::size_t branch_dispatch_total = 0;
-  const bool valid_branch_counts = std::all_of(
-      branch_dispatch_counts.begin(), branch_dispatch_counts.end(),
-      [&](int count) {
-        if (count <= 0 || static_cast<std::size_t>(count) >
-                              graph.dispatches.size() - branch_dispatch_total)
-          return false;
-        branch_dispatch_total += static_cast<std::size_t>(count);
-        return true;
-      });
+  if (choice && (!is_while || !shared_condition_count ||
+                 choice->before_arms > suffix_count)) {
+    return structural_fallback();
+  }
+  const auto arm_begin = choice ? body_end + choice->before_arms : 0;
+  CudaMaskedArms arms{branch_type, branch_dispatch_counts, default_branch,
+                      arm_begin};
   const bool encoding_representable =
       !is_while || (max_iterations > 0 &&
                     graph.dispatches.size() <=
                         (std::numeric_limits<std::size_t>::max)() /
                             static_cast<std::size_t>(max_iterations));
   if (compile_config.debug || graph.dispatches.empty() ||
-      ((!is_while || choice) && !is_if && !is_switch) ||
-      (choice && (!is_while || !shared_condition_count ||
-                  choice->before_arms > suffix_count ||
-                  branch_dispatch_total > suffix_count - choice->before_arms)) ||
       (is_while && max_iterations <= 0) ||
-      (!is_while && branch_dispatch_total != count) ||
-      ((!is_while || choice) &&
-       (branch_dispatch_counts.empty() || !valid_branch_counts ||
-        branch_dispatch_counts.size() >
-            std::numeric_limits<std::uint32_t>::max())) ||
-      (is_if && branch_dispatch_counts.size() > 2) ||
-      (is_switch && default_branch >= 0 &&
-       static_cast<std::size_t>(default_branch) >= branch_dispatch_counts.size()) ||
+      ((!is_while || choice) && !arms.validate(count - arm_begin)) ||
+      (!is_while && arms.total != count) ||
       !encoding_representable ||
       selector.get_nelement() != 1 ||
       selector.get_element_data_type() != PrimitiveType::i32 ||
@@ -3197,37 +3267,12 @@ bool try_run_cuda_masked_control_graph(
   if (!signature.has_value()) {
     return structural_fallback();
   }
-  // The latch captures a raw selector address. It must belong to this
-  // graph's leased arguments. Rebinding it requires a fresh capture even
-  // when ordinary kernel arguments could be patched in place.
   DeviceAllocation terminal_allocation = kDeviceNullAllocation;
-  const auto arm_begin = choice ? body_end + choice->before_arms : 0;
-  const auto arm_end = arm_begin + branch_dispatch_total;
-  if (choice) {
-    const auto it = args.find(choice->selector);
-    if (it == args.end() || it->second.tag != ArgKind::kNdarray ||
-        !it->second.val) {
-      return structural_fallback();
-    }
-    auto *array = reinterpret_cast<Ndarray *>(it->second.val);
-    if (array->owning_program() != &program || array->get_nelement() != 1 ||
-        array->get_element_data_type() != PrimitiveType::i32) {
-      return structural_fallback();
-    }
-    terminal_allocation = array->get_device_allocation();
-    // Bound arrays can carry both an owner and a qualified storage view.
-    // The launch packets and the latch must name the very same scalar.
-    const auto bound = std::find_if(
-        signature->entries.begin(), signature->entries.end(),
-        [&](const auto &entry) { return entry.name == choice->selector; });
-    if (terminal_allocation.device != selector_device ||
-        bound == signature->entries.end() ||
-        bound->device != terminal_allocation.device ||
-        bound->alloc_id != terminal_allocation.alloc_id ||
-        bound->byte_offset != 0 || bound->byte_size != sizeof(std::int32_t) ||
-        bound->dtype_id != PrimitiveTypeID::i32) {
-      return structural_fallback();
-    }
+  const auto arm_end = arm_begin + arms.total;
+  if (choice && !resolve_cuda_terminal_selector(*choice, args, program,
+                                                selector_device, *signature,
+                                                terminal_allocation)) {
+    return structural_fallback();
   }
   if (std::find(signature->allocations.begin(), signature->allocations.end(),
                 selector_allocation) == signature->allocations.end()) {
@@ -3391,18 +3436,9 @@ bool try_run_cuda_masked_control_graph(
   // A direct loop predicate always belongs to the caller.
   void *branch_ptr = choice ? selector_device->get_alloc_info(terminal_allocation).ptr
                             : selector_ptr;
-  std::size_t branch_index = 0;
-  std::size_t branch_end = arm_begin;
-  if (branch_dispatch_total) {
-    branch_end += branch_dispatch_counts.front();
-  }
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
-    const bool in_arm = i >= arm_begin && i < arm_end;
-    while (in_arm && i >= branch_end) {
-      ++branch_index;
-      branch_end +=
-          static_cast<std::size_t>(branch_dispatch_counts[branch_index]);
-    }
+    const auto ordinal = arms.ordinal(i);
+    const bool in_arm = ordinal != 0;
     const auto &dispatch = graph.dispatches[i];
     TI_ASSERT(dispatch.ti_kernel);
     auto *prog = dispatch.ti_kernel->program;
@@ -3432,8 +3468,7 @@ bool try_run_cuda_masked_control_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    const std::uint32_t expected =
-        in_arm ? static_cast<std::uint32_t>(branch_index + 1) : 1u;
+    const std::uint32_t expected = in_arm ? ordinal : 1u;
     const bool prepared =
         gated ? launcher->prepare_cuda_graph_gated_launch(
                     handle, launch_ctx, capture_packet.packet,
@@ -3479,16 +3514,8 @@ bool try_run_cuda_masked_control_graph(
       }
     }
     if (!is_while || choice) {
-      const cuda::MaskedBranchGraphLayout layout{
-          reinterpret_cast<std::uintptr_t>(branch_ptr),
-          reinterpret_cast<std::uintptr_t>(state->masked_gate),
-          static_cast<std::uint32_t>(branch_type),
-          static_cast<std::uint32_t>(branch_dispatch_counts.size()),
-          default_branch < 0 ? (std::numeric_limits<std::uint32_t>::max)()
-                             : static_cast<std::uint32_t>(default_branch),
-          branch_dispatch_total};
       cuda::capture_masked_branch_graph(
-          layout, capture_stream,
+          arms.layout(branch_ptr, state->masked_gate), capture_stream,
           [&](std::size_t i) { capture_payload(arm_begin + i); });
       for (auto i = arm_end; i < count; ++i) {
         capture_payload(i);
@@ -4790,9 +4817,29 @@ bool try_run_cuda_bounded_graph(
   if (!signature.has_value()) {
     return structural_fallback();
   }
+  const auto *choice = cache.terminal_choice.get();
+  DeviceAllocation terminal_allocation = kDeviceNullAllocation;
+  std::optional<CudaMaskedArms> arms;
+  const auto body_end = graph.dispatches.size() - suffix_dispatch_count;
+  if (choice) {
+    if (!shared_condition_count || prefix_dispatch_count >= body_end ||
+        choice->before_arms > suffix_dispatch_count ||
+        !graph.cuda_expanded_control_eligible() ||
+        graph.has_parallel_dispatch_groups() ||
+        !cuda::driver_graph_mask_latch_compiled() ||
+        !resolve_cuda_terminal_selector(*choice, args, program, predicate_device,
+                                        *signature, terminal_allocation)) {
+      return structural_fallback();
+    }
+    arms.emplace(CudaMaskedArms{choice->kind, choice->counts, choice->fallback,
+                                body_end + choice->before_arms});
+    if (!arms->validate(suffix_dispatch_count - choice->before_arms))
+      return structural_fallback();
+  }
   state = select_cuda_graph_replay_slot_by_signature(
       cache, signature->entries, [&](const CompiledGraphCudaState &candidate) {
         return candidate.conditional_mode && candidate.conditional_type == -1 &&
+               candidate.masked_inner_selector_allocation == terminal_allocation &&
                candidate.conditional_prefix_dispatch_count ==
                    prefix_dispatch_count &&
                candidate.conditional_suffix_dispatch_count ==
@@ -4854,6 +4901,7 @@ bool try_run_cuda_bounded_graph(
   };
 
   if (state->conditional_mode && state->conditional_type == -1 &&
+      state->masked_inner_selector_allocation == terminal_allocation &&
       state->conditional_prefix_dispatch_count == prefix_dispatch_count &&
       state->conditional_suffix_dispatch_count == suffix_dispatch_count &&
       state->graph_exec &&
@@ -4893,6 +4941,7 @@ bool try_run_cuda_bounded_graph(
   const bool structurally_compatible =
       !graph.cuda_capture_commands_require_exact_bindings() &&
       state->conditional_mode && state->conditional_type == -1 &&
+      state->masked_inner_selector_allocation == terminal_allocation &&
       state->conditional_prefix_dispatch_count == prefix_dispatch_count &&
       state->conditional_suffix_dispatch_count == suffix_dispatch_count &&
       state->graph_exec &&
@@ -4943,6 +4992,15 @@ bool try_run_cuda_bounded_graph(
   if (shared_condition_count) {
     prepare_open_gate(*state, capture_stream);
   }
+  if (arms) {
+    try {
+      cuda::driver_graph_prepare_mask_latch();
+    } catch (...) {
+      return structural_fallback();
+    }
+    driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
+    state->masked_inner_selector_allocation = terminal_allocation;
+  }
   std::vector<std::vector<std::size_t>> range_selections(graph.dispatches.size());
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
     const auto &dispatch = graph.dispatches[i];
@@ -4963,10 +5021,11 @@ bool try_run_cuda_bounded_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    const bool shared =
-        shared_condition_count &&
-        i >= prefix_dispatch_count - shared_condition_count &&
-        i < graph.dispatches.size() - suffix_dispatch_count;
+    const auto ordinal = arms ? arms->ordinal(i) : 0u;
+    const bool shared = ordinal ||
+                        (shared_condition_count &&
+                         i >= prefix_dispatch_count - shared_condition_count &&
+                         i < body_end);
     const auto &registration = cache.kernels[i].execution_handle->registration();
     auto handle = shared
                       ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
@@ -4982,7 +5041,8 @@ bool try_run_cuda_bounded_graph(
     const bool prepared =
         shared ? launcher->prepare_cuda_graph_gated_launch(
                      handle, launch_ctx, capture_packet.packet,
-                     state->open_gate, 1u, capture_stream)
+                     ordinal ? state->masked_gate : state->open_gate,
+                     ordinal ? ordinal : 1u, capture_stream)
                : launcher->prepare_cuda_graph_launch(
                      handle, launch_ctx, capture_packet.packet, capture_stream);
     if (!prepared) {
@@ -5046,7 +5106,6 @@ bool try_run_cuda_bounded_graph(
         });
     const auto loop =
         builder.add_while(parent_graph.get(), dependencies, conditional_handle);
-    const auto body_end = state->packets.size() - suffix_dispatch_count;
     builder.capture(loop.body, {}, [&](void *stream) {
       record_range(prefix_dispatch_count, body_end, stream);
       cuda::driver_graph_set_conditional(state->conditional_control,
@@ -5054,7 +5113,18 @@ bool try_run_cuda_bounded_graph(
     });
     if (suffix_dispatch_count) {
       builder.capture(parent_graph.get(), {loop.node}, [&](void *stream) {
-        record_range(body_end, state->packets.size(), stream);
+        if (!arms) {
+          record_range(body_end, state->packets.size(), stream);
+          return;
+        }
+        record_range(body_end, arms->begin, stream);
+        auto *selector = predicate_device->get_alloc_info(terminal_allocation).ptr;
+        cuda::capture_masked_branch_graph(
+            arms->layout(selector, state->masked_gate), stream,
+            [&](std::size_t i) {
+              record_range(arms->begin + i, arms->begin + i + 1, stream);
+            });
+        record_range(arms->begin + arms->total, state->packets.size(), stream);
       });
     }
     // Each conditional body still owns the original captured nodes. Freeze
