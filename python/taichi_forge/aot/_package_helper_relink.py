@@ -143,7 +143,7 @@ class HelperRelinker:
         bound = {ref[:2] for ref in code.methods.values()}
         inline_arms = vars(code).pop("_inline_arms", None) if native is not None else None
         if inline_arms:
-            from ._package_branch_inputs import inactive_coefficients
+            from ._package_branch_inputs import inactive_operands
 
             # An outlined use can be shared with other callers and has
             # separate dependency records. Keep mixed calls conservative.
@@ -160,7 +160,7 @@ class HelperRelinker:
                 if (fn not in inlined or fn in standalone or ident not in referenced
                         or "." in ident[1] or getattr(_callable(*ident), "func", None) is not wrapper):
                     continue
-                values = inactive_coefficients(wrapper._definition, arms, self.syntax)
+                values = inactive_operands(wrapper._definition, arms, self.syntax)
                 if values:
                     inactive.append([_definition(fn), values])
             if inactive:

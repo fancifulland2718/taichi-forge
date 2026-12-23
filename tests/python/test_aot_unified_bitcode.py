@@ -2839,6 +2839,8 @@ def score(x, policy: ti.template()):
         result = 5 * x
     else:
         result = 3 * x
+    if ti.static(not (policy & 2)):
+        result += ti.cast(0 < x < 2, ti.i32)
     return result
 
 @ti.kernel
@@ -2855,12 +2857,14 @@ def combined(x: ti.i32) -> ti.i32:
 """
     low_edit = original.replace("3 * x", "7 * x")
     high_edit = low_edit.replace("5 * x", "11 * x")
-    changed_mask = high_edit.replace("policy & 2", "policy & 1")
+    threshold = high_edit.replace("0 < x < 2", "0 < x < 1")
+    changed_mask = threshold.replace("policy & 2", "policy & 1")
     cache = tmp_path / "cache"
     for label, text, expected, restored in (
-        ("initial", original, (3, 5, 8), 0),
-        ("low", low_edit, (7, 5, 12), 1),
-        ("high", high_edit, (7, 11, 18), 1),
+        ("initial", original, (4, 5, 9), 0),
+        ("low", low_edit, (8, 5, 13), 1),
+        ("high", high_edit, (8, 11, 19), 1),
+        ("threshold", threshold, (7, 11, 18), 1),
         ("mask", changed_mask, (11, 7, 22), 0),
     ):
         ti.reset()

@@ -2285,7 +2285,9 @@ class ASTTransformer(Builder):
             # An integer mask can select a branch just as a comparison can.
             # Never invoke a user conversion or freeze a model/device guard.
             value = node.test.ptr
-            outcome = bool(value) if type(value) is bool or type(value) is int else None
+            # Logical negation of a static integer can produce numpy.bool_.
+            known = type(value) is bool or type(value) is int or type(value) is np.bool_
+            outcome = bool(value) if known else None
             ctx.deployment._inline_arms.add((ctx.func, node.lineno, node.col_offset, outcome))
 
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)

@@ -92,9 +92,9 @@ def inactive_thresholds(code, memo, facts):
     return _inactive_values(code.kernel._definition, arms, memo, _thresholds, facts)
 
 
-def inactive_coefficients(definition, arms, memo):
-    """Only arithmetic literals skipped by every expansion of this helper."""
-    return _inactive_values(definition, arms, memo, _coefficients)
+def inactive_operands(definition, arms, memo):
+    """Numeric operands skipped by every expansion of this helper."""
+    return _inactive_values(definition, arms, memo, _numeric_operands)
 
 
 def _inactive_values(definition, arms, memo, literals, facts=None):
@@ -129,12 +129,17 @@ def _compiled(tree, actual):
     return _code_definition(body)
 
 
-def _coefficients(tree, _modules):
+def _numeric_operands(tree, _modules):
     for node in ast.walk(tree):
         if isinstance(node, ast.BinOp):
-            for arg in (node.left, node.right):
-                if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
-                    yield arg
+            operands = (node.left, node.right)
+        elif isinstance(node, ast.Compare):
+            operands = (node.left, *node.comparators)
+        else:
+            continue
+        for arg in operands:
+            if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
+                yield arg
 
 
 def _reconstruct(definition, actual, previous, literals=_thresholds):
@@ -162,7 +167,7 @@ def prior_inline_syntax(definition, old, values, memo):
     key = "prior inline", definition, actual, tuple(map(tuple, values))
     if key not in memo:
         try:
-            memo[key] = _reconstruct(definition, actual, values, _coefficients)
+            memo[key] = _reconstruct(definition, actual, values, _numeric_operands)
         except (IndexError, SyntaxError, ValueError, TypeError, OverflowError):
             memo[key] = None
     proof = memo[key]
