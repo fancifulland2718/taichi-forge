@@ -74,6 +74,7 @@ def capabilities():
         "deferred_read_snapshot": True,
         "deferred_read_packing": True,
         "deferred_batch_read": True,
+        "batch_zero": True,
         "strided_deferred_read": True,
         "declared_access": True,
         "reads_across_stages": True,
@@ -2298,6 +2299,57 @@ class _Layout:
         return context if bind is None else bind(compiled, arrays)
 
 
+def torch_cuda_zero(*targets):
+    """Clear detached Torch and dense Forge CUDA buffers in one handoff.
+
+    Use (torch_cuda_zero, targets) as a command in launch_torch_batch
+    or a pipeline batch to place the clear between kernels. Requires the
+    same device, ownership and ordering as an ordinary batch. No copies.
+    """
+    return launch_torch_batch([(torch_cuda_zero, targets)])
+
+
+def _prepare_zero(targets, prog, device, default, torch, ranges):
+    """Prepare every destination before the first write, including mixed batches."""
+    native, tensors = [], []
+    for target in targets:
+        if isinstance(target, _DENSE_ARRAYS):
+            _check_dense(target)
+            base = getattr(target, "_torch_cuda_export", None)
+            if base is None:
+                native.append(target)
+                if ranges is not None:
+                    ptr, size = _ti_core._cuda_ndarray_span(prog, target.arr)
+                    if size:
+                        ranges.append((ptr, ptr + size, True))
+                continue
+            # Update the canonical Torch version even for a native argument.
+            tensors.append(base)
+        else:
+            _check_deferred(target, device, torch, True)
+            if not target.is_contiguous():
+                _check_strided_write(target)
+            storage = target.untyped_storage()
+            if storage.resizable():
+                target.record_stream(default)
+            elif _native_exports.get(storage) != impl.runtime_generation():
+                raise ValueError("Zero targets require Torch storage or a current Forge CUDA export")
+            tensors.append(target.detach())
+        if ranges is not None and tensors[-1].numel():
+            ranges.append((*_torch_saved.span(tensors[-1]), True))
+    return native, tensors
+
+
+def _check_zero(native, tensors):
+    for array in native:
+        array._check_runtime()
+        if getattr(array, "_torch_cuda_export", None) is not None:
+            raise RuntimeError("CUDA zero target was exported during submission")
+    if _torch_saved._live:
+        for tensor in tensors:
+            _torch_saved.check(_torch_saved.span(tensor))
+
+
 def launch_torch_batch(commands, *, pack_inputs=False):
     """Submit (kernel, positional_args) pairs as one CUDA borrow.
 
@@ -2311,6 +2363,13 @@ def launch_torch_batch(commands, *, pack_inputs=False):
     immediately before their kernel and return the total bytes packed.
     Reject possible writes and same-kernel output overlap. Compact
     tensors still bind directly. No dtype or device conversion.
+
+    Insert (torch_cuda_zero, tuple_of_targets) to clear buffers before,
+    between or after kernels, or without any kernel. All destinations
+    and commands are prepared first. Accept dense Forge arrays and detached
+    Torch CUDA tensors with known storage and non-overlapping layouts.
+    Zeroing does not pack or convert. After execution starts, a failure
+    can leave partial writes. Keep all bindings stable through submission.
 
     A deferred read can occupy multiple proven read-only slots in one
     batch. Its original bytes remain protected throughout the whole batch.
@@ -2333,15 +2392,26 @@ def _launch_batch(commands, pipeline, pack_inputs):
 
     # Materialize lazy producers before taking the input event. Keep every
     # argument alive through submission, even for one-shot iterators.
-    commands = [(kernel, tuple(args)) for kernel, args in commands]
-    if not commands:
+    prepared = []
+    for kernel, args in commands:
+        if kernel is torch_cuda_zero and not isinstance(args, (tuple, list)):
+            # In particular never iterate an ndarray through host indexing.
+            raise TypeError("Pass zero targets as a tuple or list")
+        prepared.append((kernel, tuple(args)))
+    if not prepared:
         return 0 if pack_inputs else None
     prog, device, caller, default = _streams()
     pending = []
     deferred = {}
     scratch = {} if pack_inputs else None
     ranges = [] if pipeline is not None else None
-    for function, args in commands:
+    clears = []
+    for function, args in prepared:
+        if function is torch_cuda_zero:
+            targets = _prepare_zero(args, prog, device, default, torch, ranges)
+            clears.append(targets)
+            pending.append((torch_cuda_zero, targets, ()))
+            continue
         if not getattr(function, "_is_wrapped_kernel", False) or function._is_classkernel:
             raise TypeError("Expected a free @ti.kernel function")
         kernel = function._primal
@@ -2351,11 +2421,26 @@ def _launch_batch(commands, pipeline, pack_inputs):
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
         pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch, deferred))
-    config, caps = prog.config(), prog.get_device_caps()
+    if len(pending) != len(clears):
+        config, caps = prog.config(), prog.get_device_caps()
+    for native, tensors in clears:
+        _check_zero(native, tensors)
     order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
     packed_bytes = 0
     with _consume_deferred(order, deferred) if deferred else order:
+        # A stream handoff may have run Python and installed a guard.
+        for native, tensors in clears:
+            _check_zero(native, tensors)
         for compiled, context, copies in pending:
+            if compiled is torch_cuda_zero:
+                native, tensors = context
+                for array in native:
+                    prog.fill_uint(array.arr, 0)
+                if tensors:
+                    with torch.cuda.stream(default) if caller != default else nullcontext():
+                        for tensor in tensors:
+                            tensor.zero_()
+                continue
             if copies:
                 with torch.cuda.stream(default):
                     for source, destination in copies:
@@ -2674,6 +2759,7 @@ class _TorchCudaPipeline:
         """Order a batch by its original ranges, with no immediate return edge.
 
         As in launch_torch_batch, explicit input packing returns bytes copied.
+        torch_cuda_zero commands are writes in this stage, in batch order.
         """
         with self._submission():
             return _launch_batch(commands, self, pack_inputs)
