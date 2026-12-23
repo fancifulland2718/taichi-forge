@@ -962,8 +962,18 @@ python benchmarks/graph_projected_solve_bench.py --mixed --rounds 9 --samples 12
 当前试选要求单个自动工作区通道、一个无嵌套控制的 WHILE、1 至 16 轮，条件与循环体的调度数乘以
 预算不超过 64。带观测的 JIT 图还可以在循环之后有一个自动 IF 或 SWITCH。
 无论本步采样与否，都要在同一决策前无条件执行同一循环。有序条件中的循环可以参与，
-分支体内的循环不参与。只改变循环的执行方式，保留选择器读取、所选分支、快照和清理的
-次序。私有存储仍默认独占。只有单一有序流且没有其他使用者时，才能显式复用非独占计数器。
+分支体内的循环不参与。保留选择器读取、所选分支、快照和清理的次序。
+私有存储仍默认独占。只有单一有序流且没有其他使用者时，才能显式复用非独占计数器。
+
+当各分支体只含普通数组或标量调度，且循环按上界展开后加上全部分支体仍不超过
+64 次调度时，同一次比较还可涵盖末端选择。否则只改变循环。条件图在设备端选定分支，
+另一条路径在任何分支体执行前锁存选择器，用掩码控制各分支内核。分支可以覆写选择器。
+每次选择只计算一次条件，保留条件副作用。准备返回未发射时，只让尚未发射的分支
+回到普通路径并停止试选。发射后抛错直接向上传递，不重放。
+
+对于参与比较的绑定调用，条件图让内核的门控保持开启，与掩码路径共用已注册的内核，
+避免首次切换时重新编译各分支内核。仍需单独录制并占用设备存储。普通路径、
+参与比较的条件图和掩码图分别缓存。字典调用仍走普通路径。
 
 保留明确指定的配方。普通字典、遥测、阻塞等待、显式通道、
 带节流的提交和其他后端不参与。绑定更新后重新收集证据。只比较连续提交
@@ -983,20 +993,42 @@ python benchmarks/graph_projected_solve_bench.py --mixed --rounds 9 --samples 12
   停顿超过 1 毫秒会中断学习。无规律的请求可能一直走条件图。
 
 以下两组基准在同一份允许掩码的循环上关闭（`conditional_*`）或允许（`adaptive_*`）
-试选。投影两组都使用带计数器的扫描。手写保护、展开和融合对照改变了实现。
+试选。用 `looponly_*` 单独试选循环。投影三组都使用带计数器的扫描。输出中的
+`comparison.arm_trial` 表示已创建掩码分支缓存，不能据此判断哪条路径胜出。
+手写保护、展开和融合对照改变了实现。
 默认每批轮换一次请求位置。覆盖八个位置需要 16 批确认周期，再用 96 批作出选择。
 加 `--fixed` 固定在每批第一步，或加 `--off` 关闭请求。要比较构建、首次使用和
 `inclusive_us`，每次只指定一种模式，分别启动进程。
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --history --samples 192 --modes conditional_reuse_ordered adaptive_reuse_ordered guarded_reuse_ordered unrolled
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --samples 192 --modes conditional_ordered adaptive_ordered guarded_ordered fused
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered looponly_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered looponly_ordered adaptive_ordered guarded_ordered
 ```
 
-单张 RTX 5090 上分进程运行 `--fixed --samples 176`，重试队列的整步中位数从
-296 降至 256 微秒。计入构建和首步后，每步均摊分别为 577 和 572 微秒，
-手写展开双图为 450 微秒。轮换显示位置时，中位数下降仍可能伴随尾延迟增加。
-替换专用路径前应核对完整分布。
+下表使用一张 RTX 5090、三个槽和每批八步，在以上命令中加 `--fixed`，
+每种模式单独启动进程。单位为微秒。P50、P95 取 192 批的整步均摊耗时，
+包含试选。等待列为**八步整批**末票等待的中位数。最后一列将构建与首步
+一并计入 1,537 步。非独占存储仅适用于上述单一有序流。
+
+| 工作负载和模式 | P50 | P95 | 整批等待 | 含准备均摊 |
+| --- | ---: | ---: | ---: | ---: |
+| 重试队列，条件图 | 287 | 320 | 1584 | 532 |
+| 重试队列，只试循环 | 255 | 323 | 1283 | 526 |
+| 重试队列，联合试选 | 176 | 317 | 744 | 459 |
+| 重试队列，手写展开 | 138 | 141 | 680 | 364 |
+| 投影，条件图 | 212 | 223 | 1125 | 464 |
+| 投影，只试循环 | 137 | 217 | 541 | 398 |
+| 投影，联合试选 | 78 | 210 | 77 | 376 |
+| 投影，手写保护 | 58 | 64 | 157 | 278 |
+
+手写保护投影的末票等得更久，整步仍然更快。每步提交为 37 微秒，联合试选为 67。
+未采样核对步中，联合试选的队列和投影分别保持五次和三次后端提交，手写对照均为一次。
+相比只试循环，已知常驻存储分别从 1,720 增至 1,816 字节、从 2,348 增至
+2,876 字节，不含驱动内部占用。
+
+另做交错对照并轮换请求位置，投影整步均值从 170 降至 145 微秒，P95 从 219 变为
+220。改为接受时读取并计算活跃数变化后，均值从 184 降至 154 微秒，P50 从 196
+升至 201。收益受采样节奏和发射代价影响，替换专用路径前应核对分布和首次录制成本。
 
 先用条件图运行四个比较单位，再交错比较，排除两种调度各自首次测量。
 余下五次掩码测量至少四次比条件图中位数快 10% 以上才选掩码，否则继续用条件图。

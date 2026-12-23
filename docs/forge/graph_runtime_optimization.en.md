@@ -844,10 +844,25 @@ An observed JIT graph may also have one automatic IF or SWITCH after
 the loop. Every submission route, including skipped and active snapshots,
 must execute the same loop before the same decision. This includes a loop
 in the unconditional part of an ordered condition. A loop inside an arm
-does not qualify. Only the loop schedule varies. The selector, selected
-arm, snapshots and cleanup keep their order. Private storage remains
-exclusive by default. Reuse nonexclusive counts only on one ordered
-stream with no other users.
+does not qualify. The selector, selected arm, snapshots and cleanup
+keep their order. Private storage remains exclusive by default. Reuse
+nonexclusive counts only on one ordered stream with no other users.
+
+The same comparison can include the terminal choice when all its arms
+are ordinary array or scalar dispatches and the expanded loop plus all
+arm dispatches fit the 64-dispatch limit. Otherwise only the loop varies.
+The conditional baseline selects an arm on device. The alternative
+latches the selector before running any arm and gates the arm kernels.
+An arm can overwrite the selector. Each path evaluates the condition
+once per choice, including its side effects. If preparation declines,
+only the unlaunched arms return to the ordinary route and trials stop.
+An exception after launch propagates without replay.
+
+For eligible bound submissions, the conditional path uses the same gated
+kernel registrations with a gate held open. This avoids compiling another
+set of arm kernels during the first switch. It still costs a separate
+capture and device storage. The ordinary, conditional trial and masked
+trial caches are independent. Dictionary calls use the ordinary cache.
 
 For observed JIT graphs, a comparison unit is one repeated batch or a
 cycle of 2 to 8 batches. Forge checks lengths, consumer modes and actual
@@ -867,7 +882,10 @@ delays may affect selection. Trials cost capture time and cache storage.
 Keep a fixed route if an occasional long batch would be unacceptable.
 
 Compare the same maskable loop with selection disabled (`conditional_*`)
-and enabled (`adaptive_*`). The projection uses a counted sweep for both.
+and enabled (`adaptive_*`). Use `looponly_*` to vary only the loop.
+The projection uses a counted sweep for all three. In the output,
+`comparison.arm_trial` indicates that the masked arm cache was created.
+It does not identify the winner.
 The guarded, unrolled and fused controls change the implementation.
 The default request rotates across eight positions in a batch. This
 takes 16 batches to recognize and another 96 to decide. Add `--fixed`
@@ -875,16 +893,42 @@ for the first position or `--off` for no requests. Run one mode per
 process to compare construction, first use and `inclusive_us`.
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --history --samples 192 --modes conditional_reuse_ordered adaptive_reuse_ordered guarded_reuse_ordered unrolled
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --samples 192 --modes conditional_ordered adaptive_ordered guarded_ordered fused
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered looponly_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered looponly_ordered adaptive_ordered guarded_ordered
 ```
 
-On one RTX 5090, with `--fixed --samples 176` in separate processes,
-the retry loop's median whole step fell from 296 to 256 µs. Including
-construction and first use gave 577 and 572 µs per step. The hand-unrolled
-pair averaged 450 µs including setup. Rotating the display can increase
-tail time even with a lower median. Check the full distribution before
-removing a specialized path.
+The following measurements used one RTX 5090, three slots, eight steps
+per batch and `--fixed` added to the commands above, with each mode in a
+fresh process. Times are microseconds. The first two columns after the
+mode give whole-step percentiles across 192 batches, including trials.
+The wait column is the median wait for the last ticket of **eight** steps.
+The final column includes construction and the first step across 1,537
+steps. Use nonexclusive storage only with the ordered stream described above.
+
+| Workload and mode | P50 | P95 | Batch wait | Mean with setup |
+| --- | ---: | ---: | ---: | ---: |
+| Retry, conditional | 287 | 320 | 1584 | 532 |
+| Retry, loop trial | 255 | 323 | 1283 | 526 |
+| Retry, joint trial | 176 | 317 | 744 | 459 |
+| Retry, hand-unrolled | 138 | 141 | 680 | 364 |
+| Projection, conditional | 212 | 223 | 1125 | 464 |
+| Projection, loop trial | 137 | 217 | 541 | 398 |
+| Projection, joint trial | 78 | 210 | 77 | 376 |
+| Projection, hand-guarded | 58 | 64 | 157 | 278 |
+
+The hand-guarded projection finished sooner despite a longer final wait.
+It submitted in 37 µs per step versus 67 for the joint trial. Joint trials
+kept five backend submissions for retry and three for projection on
+unsampled checks. Both hand controls needed one. Known persistent
+storage rose from 1,720 to 1,816 bytes and from 2,348 to 2,876 bytes
+relative to loop trials, excluding driver allocations.
+
+With rotating requests in an interleaved run, projection's mean step
+fell from 170 to 145 µs but P95 rose from 219 to 220. Adding an accepted
+reader and an active-count delta instead of the rejected trial reader
+reduced the mean from 184 to 154 µs while P50 rose from 196 to 201.
+These results depend on cadence and launch costs. Check the distribution
+and the cost of the first capture before replacing a specialized path.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
