@@ -410,6 +410,16 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   return extents;
 }
 
+bool feeds_only_indices(Stmt *extent,
+                        const StmtUseIndex &uses,
+                        const std::set<Stmt *> *dispatch = nullptr);
+
+bool ordinary_inner_range(RangeForStmt *loop) {
+  return !loop->model_block_dim && loop->device_options.empty() &&
+         !loop->one_to_one && !loop->is_bit_vectorized && !loop->reversed &&
+         loop->range_hint.empty();
+}
+
 // Find descriptor reads feeding checked parallel bounds, including the
 // product of spans in an ndrange. Additional loads in the loop body are
 // checked separately against the same descriptor path.
@@ -423,22 +433,40 @@ std::set<Stmt *> parallel_dispatch_extents(Kernel &kernel,
   // Check the source rank before resolving any host descriptor offsets.
   // Keep the existing CPU policy for direct leading extents.
   const bool cpu = arch_is_cpu(kernel.arch);
+  const bool primal = kernel.autodiff_mode == AutodiffMode::kNone;
+  auto ndarray_axis = [&](ExternalTensorShapeAlongAxisStmt *shape) {
+    const auto param = kernel.nested_parameters.find(shape->arg_id);
+    return shape->arg_id.size() == 1 && param != kernel.nested_parameters.end() &&
+           param->second.ptype == ParameterType::kNdarray &&
+           param->second.total_dim > param->second.element_shape.size() &&
+           unsigned(shape->axis) < param->second.total_dim - param->second.element_shape.size();
+  };
   bool candidate = false;
   bool has_range = false;
+  bool coordinates = false;
+  std::vector<RangeForStmt *> inner_ranges;
   for (const auto &stmt : root->statements) {
-    has_range |= stmt->is<RangeForStmt>();
-    auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
-    if (!shape)
-      continue;
-    const auto param = kernel.nested_parameters.find(shape->arg_id);
-    if (shape->arg_id.size() != 1 || param == kernel.nested_parameters.end() ||
-        param->second.ptype != ParameterType::kNdarray ||
-        param->second.total_dim <= param->second.element_shape.size() ||
-        unsigned(shape->axis) >= param->second.total_dim - param->second.element_shape.size())
-      return {};
-    candidate |= !cpu || shape->axis > 0;
+    if (auto *loop = stmt->cast<RangeForStmt>()) {
+      has_range = true;
+      if (primal) {
+        for (const auto &child : loop->body->statements) {
+          coordinates |= child->is<DecorationStmt>();
+          auto *inner = child->cast<RangeForStmt>();
+          if (!inner || !ordinary_inner_range(inner))
+            continue;
+          auto *width = inner->end->cast<ExternalTensorShapeAlongAxisStmt>();
+          if (width && width->axis > 0 && ndarray_axis(width))
+            inner_ranges.push_back(inner);
+        }
+      }
+    } else if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      if (!ndarray_axis(shape))
+        return {};
+      candidate |= !cpu || shape->axis > 0;
+    }
   }
-  if (!candidate || !has_range)
+  const bool inspect_body = coordinates || !inner_ranges.empty();
+  if ((!candidate && !inspect_body) || !has_range)
     return {};
 
   // Cooperative code can require a particular launch configuration or
@@ -454,7 +482,7 @@ std::set<Stmt *> parallel_dispatch_extents(Kernel &kernel,
   // checking. Use the same typed bounds and ABI as JIT offloading.
   irpass::type_check(root, config);
   StmtUseIndex uses;
-  uses.rebuild(root, root);
+  uses.rebuild(root, inspect_body ? nullptr : root);
   std::set<Stmt *> dispatch, extents;
   for (auto it = root->statements.rbegin(); it != root->statements.rend(); ++it) {
     auto *stmt = it->get();
@@ -476,6 +504,23 @@ std::set<Stmt *> parallel_dispatch_extents(Kernel &kernel,
     if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
         shape && (!cpu || shape->axis > 0))
       extents.insert(stmt);
+  }
+  if (inspect_body && !dispatch.empty()) {
+    // A direct reduction bound is an ordinary serial loop input. Preserve
+    // exact specialization if this read escapes, or its parent is unchecked.
+    for (auto *inner : inner_ranges) {
+      if (dispatch.count(inner->parent->parent_stmt()) && uses.users(inner->end).size() == 1)
+        extents.insert(inner->end);
+    }
+    // Ndarray iteration shares SSA values between the flat dispatch size
+    // and coordinate reconstruction, including the leading dimension.
+    if (coordinates) {
+      for (const auto &stmt : root->statements) {
+        auto *axis = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
+        if (axis && !dispatch.count(axis) && feeds_only_indices(axis, uses, &dispatch))
+          extents.insert(axis);
+      }
+    }
   }
   return extents;
 }
@@ -510,7 +555,14 @@ bool compares_loaded_index(Stmt *user, Stmt *extent) {
 // flat iteration index and to select a destination row. Follow every use
 // through integer arithmetic. Addresses consume the index, not the value
 // subsequently loaded or stored. Never delete or simplify the arithmetic.
-bool feeds_only_indices(Stmt *extent, const StmtUseIndex &uses) {
+bool feeds_only_indices(Stmt *extent,
+                        const StmtUseIndex &uses,
+                        const std::set<Stmt *> *dispatch) {
+  // For a shared SSA value require both a checked dispatch and the
+  // coordinate hint emitted by ndarray iteration. The hint alone says
+  // nothing about other users, which must all be checked independently.
+  bool reaches_dispatch = false;
+  bool coordinate = false;
   std::vector<Stmt *> work{extent};
   std::set<Stmt *> visited;
   while (!work.empty()) {
@@ -527,6 +579,27 @@ bool feeds_only_indices(Stmt *extent, const StmtUseIndex &uses) {
           return false;
         continue;
       }
+      if (dispatch) {
+        if (dispatch->count(user)) {
+          reaches_dispatch = true;
+          continue;
+        }
+        if (auto *loop = user->cast<RangeForStmt>();
+            loop && ordinary_inner_range(loop) && dispatch->count(loop->parent->parent_stmt()) &&
+            (loop->begin == stmt || loop->end == stmt))
+          continue;
+        if (auto *hint = user->cast<DecorationStmt>();
+            hint && hint->decoration.size() == 2 &&
+            hint->decoration[0] == uint32_t(DecorationStmt::Decoration::kLoopUnique)) {
+          coordinate = true;
+          continue;
+        }
+        if (auto *cast = user->cast<UnaryOpStmt>();
+            cast && cast->op_type == UnaryOpType::cast_value && cast->ret_type == PrimitiveType::i32) {
+          work.push_back(cast);
+          continue;
+        }
+      }
       auto *op = user->cast<BinaryOpStmt>();
       if (!op || op->is_bit_vectorized || op->ret_type != PrimitiveType::i32)
         return false;
@@ -538,12 +611,19 @@ bool feeds_only_indices(Stmt *extent, const StmtUseIndex &uses) {
         case BinaryOpType::floordiv:
           work.push_back(op);
           break;
+        case BinaryOpType::div:
+        case BinaryOpType::mod:
+        case BinaryOpType::min:
+          if (!dispatch)
+            return false;
+          work.push_back(op);
+          break;
         default:
           return false;
       }
     }
   }
-  return true;
+  return !dispatch || (reaches_dispatch && coordinate);
 }
 
 // Different reads of the same ABI word may have different consumers,

@@ -833,6 +833,90 @@ def test_unified_vulkan_rebinds_pitches_without_freezing_adjacent_storage(tmp_pa
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_ndarray_tiles_keep_live_coordinates_and_reduction_bounds(tmp_path):
+    from contextlib import ExitStack, closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    matrix = ti.types.ndarray(ti.i32, 2)
+    vector = ti.types.ndarray(ti.i32, 1)
+
+    @ti.kernel
+    def tiles(src: matrix, partial: matrix, count: ti.i32):
+        for i, j in partial:
+            total = 0
+            for k in range(j * 4, ti.min(count, (j + 1) * 4)):
+                total += src[i, k]
+            partial[i, j] = total
+
+    @ti.kernel
+    def reduce_rows(partial: matrix, out: vector):
+        for i in out:
+            total = 0
+            for j in range(partial.shape[1]):
+                total += partial[i, j]
+            out[i] = total
+
+    @ti.kernel
+    def numeric(partial: matrix, out: vector):
+        for i in out:
+            total = 0
+            for j in range(partial.shape[1]):
+                total += partial[i, j]
+            out[i] = total + partial.shape[1]
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    for fn in (tiles, reduce_rows, numeric):
+        producer.add_kernel(fn)
+    path = tmp_path / "rows.tcm"
+    producer.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(path) as module, ExitStack() as stack:
+        kept = []
+        for step, (rows, width) in enumerate(((2, 3), (5, 7), (9, 4), (3, 13), (7, 6), (2, 3))):
+            count = 4 * width - 1
+            src = stack.enter_context(closing(runtime.ndarray("i32", (rows, count))))
+            partial = stack.enter_context(closing(runtime.ndarray("i32", (rows, width))))
+            out = stack.enter_context(closing(runtime.ndarray("i32", (rows,))))
+            values = np.arange(rows * count, dtype=np.int32).reshape(rows, count) + step + 1
+            src.from_numpy(values)
+            calls = []
+            for name, args in (
+                ("tiles", (src, partial, Scalar("i32", count))),
+                ("reduce_rows", (partial, out)),
+                ("numeric", (partial, out)),
+            ):
+                with ti.compile_profile() as profile:
+                    call = stack.enter_context(module.kernel(name).bind(*args).prepare(specialize=True))
+                    with closing(call.submit()) as ticket:
+                        ticket.wait()
+                compiled = any(row["path"].endswith("cpp.compile.kernel")
+                               for row in profile.records(include_python=False))
+                if name == "numeric":
+                    assert compiled == (step < 5)
+                else:
+                    # Vulkan may retain a fixed pitch separately from the first grid.
+                    budget = 1 if arch == "cuda" else 3 if arch == "vulkan" else 2
+                    if step == 0 or step >= budget:
+                        assert compiled == (step == 0), (name, step)
+                    calls.append(call)
+                if name != "tiles":
+                    bias = width if name == "numeric" else 0
+                    np.testing.assert_array_equal(out.to_numpy(), values.sum(axis=1) + bias)
+            kept.append((calls, partial, out, values))
+
+        # New preparations must not rewrite the descriptor of an older call.
+        for calls, partial, out, values in reversed(kept):
+            partial.fill(-1)
+            out.fill(-1)
+            for call in calls:
+                with closing(call.submit()) as ticket:
+                    ticket.wait()
+            np.testing.assert_array_equal(out.to_numpy(), values.sum(axis=1))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_ndrange_keeps_address_width_live(tmp_path):
     from contextlib import ExitStack, closing
     import numpy as np
