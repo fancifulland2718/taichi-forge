@@ -94,29 +94,82 @@ def inactive_operands(definition, arms, memo):
     return _inactive_values(definition, arms, memo, _numeric_operands)
 
 
-def _inactive_values(definition, arms, memo, literals, facts=None):
+class _SkippedArithmetic(ast.NodeTransformer):
+    """Record or restore trailing scalar operations in skipped expressions."""
+
+    operators = {"Add": ast.Add, "Sub": ast.Sub, "Mult": ast.Mult}
+
+    def __init__(self, previous=None):
+        self.position = 0
+        self.layers = []
+        self.previous = previous
+
+    def visit(self, node):
+        # Number nodes in the residual expression. Adding x * 2 or
+        # removing (x + 3) * 4 leaves the slot of x and its peers stable.
+        slot = self.position
+        self.position += 1
+        while (isinstance(node, ast.BinOp) and type(node.op).__name__ in self.operators
+               and isinstance(node.right, ast.Constant) and type(node.right.value) in (int, float)):
+            if self.previous is None:
+                self.layers.append((slot, type(node.op).__name__, node.right.value))
+            node = node.left
+        if self.previous is None:
+            for child in ast.iter_child_nodes(node):
+                self.visit(child)
+            return node
+        node = self.generic_visit(node)
+        for op, value in reversed(self.previous.get(slot, ())):
+            node = ast.copy_location(ast.BinOp(node, self.operators[op](), ast.Constant(value)), node)
+        return node
+
+    def apply(self, body):
+        for stmt in body:
+            if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) and stmt.value is not None:
+                value = self.visit(stmt.value)
+                if self.previous is not None:
+                    stmt.value = value
+
+
+def _inactive_values(definition, arms, memo, literals, facts=None, *, replay=None):
     key = literals, definition, definition.function.__code__
     if key not in memo:
         tree = _tree(definition)
         modules = _bound_modules(definition)
         numbers = {id(n): (i, n.value) for i, n in enumerate(literals(tree, modules))}
         groups = {}
-        if numbers:
-            candidates = facts is not None and _formulas(definition, memo)
-            for i, node in enumerate(n for n in ast.walk(tree) if isinstance(n, ast.If)):
-                for taken, body in ((True, node.orelse), (False, node.body)):
-                    values = [numbers[id(n)] for stmt in body for n in literals(stmt, modules)]
-                    if values:
-                        groups[node.lineno, node.col_offset, taken] = values, i if candidates else None
+        for i, node in enumerate(n for n in ast.walk(tree) if isinstance(n, ast.If)):
+            for taken, body in ((True, node.orelse), (False, node.body)):
+                if not body:
+                    continue
+                values = [numbers[id(n)] for stmt in body for n in literals(stmt, modules)]
+                arithmetic = _SkippedArithmetic()
+                arithmetic.apply(body)
+                if values or arithmetic.position:
+                    layers = arithmetic.layers if arithmetic.position else None
+                    groups[i, taken] = (node.lineno, node.col_offset), values, layers
+        # Keep compact operands, never the acquired function tree.
         memo[key] = groups
     result = {}
-    for (line, col, taken), (values, index) in memo[key].items():
+    skipped = []
+    candidates = facts is not None and _formulas(definition, memo)
+    for branch, (position, values, layers) in memo[key].items():
         # Static unrolling can visit the same if with different arguments.
-        if arms.get((line, col)) == {taken}:
-            result.update(values)
-            if index is not None:
-                _record_suite(definition, index, taken, memo, facts)
-    return sorted(result.items())
+        index, taken = branch
+        if replay is not None:
+            if branch not in replay:
+                continue
+        elif arms.get(position) != {taken}:
+            continue
+        result.update(values)
+        # An empty stack still proves an insertion into a bare expression.
+        skipped.append((index, taken, layers))
+        if values and candidates:
+            _record_suite(definition, index, taken, memo, facts)
+    values = sorted(result.items())
+    if any(layers is not None for _, _, layers in skipped):
+        return dict(literals=values, skipped=skipped)
+    return values
 
 
 def _compiled(tree, actual):
@@ -158,23 +211,59 @@ def _reconstruct(definition, actual, previous, literals=_thresholds):
     return _digest(prior), value_digest((ast.dump(tree.body[0]), prior)), current
 
 
-def prior_inline_syntax(definition, old, values, memo):
+def _prior_arithmetic(definition, actual, skipped):
+    # Slot numbers are only reconstruction hints. The reconstructed
+    # bytecode and complete source digest must both match the old capture.
+    tree = _tree(definition)
+    if _compiled(tree, actual) != _code_definition(actual):
+        return None
+    guards = [n for n in ast.walk(tree) if isinstance(n, ast.If)]
+    for index, taken, layers in skipped:
+        if layers is None:
+            continue
+        previous = {}
+        for slot, op, value in layers:
+            previous.setdefault(slot, []).append((op, value))
+        guard = guards[index]
+        _SkippedArithmetic(previous).apply(guard.orelse if taken else guard.body)
+    prior = _compiled(ast.fix_missing_locations(tree), actual)
+    return _digest(prior), value_digest((ast.dump(tree.body[0]), prior))
+
+
+def _prior_syntax(definition, old, values, memo, literals):
     """Rebuild the old syntax. The caller still verifies all live bindings."""
+    from ._package_capture_cache import _syntax
+
     actual = definition.function.__code__
-    key = "prior inline", definition, actual, tuple(map(tuple, values))
+    skipped = ()
+    if isinstance(values, dict):
+        skipped = tuple((i, taken, None if layers is None else tuple(map(tuple, layers)))
+                        for i, taken, layers in values["skipped"])
+        values = values["literals"]
+    key = "prior operands", literals, definition, actual, old[2], tuple(map(tuple, values)), skipped
     if key not in memo:
         try:
-            memo[key] = _reconstruct(definition, actual, values, _numeric_operands)
-        except (IndexError, SyntaxError, ValueError, TypeError, OverflowError):
+            proof = _prior_arithmetic(definition, actual, skipped) if skipped else None
+            if values and (not proof or proof[0] != old[2]):
+                proof = _reconstruct(definition, actual, values, literals)
+            memo[key] = proof
+        except (IndexError, KeyError, SyntaxError, ValueError, TypeError, OverflowError, RecursionError):
             memo[key] = None
     proof = memo[key]
     if not proof or proof[0] != old[2]:
         return None
-    from ._package_capture_cache import _syntax
-
     syntax, _ = _syntax(definition, memo, portable=True)
     previous = (proof[1], syntax[1]) if isinstance(syntax, tuple) else proof[1]
-    return previous, proof[2]
+    if skipped:
+        decisions = {(i, taken) for i, taken, _ in skipped}
+        current = _inactive_values(definition, None, memo, literals, replay=decisions)
+    else:
+        current = proof[2]
+    return previous, current
+
+
+def prior_inline_syntax(definition, old, values, memo):
+    return _prior_syntax(definition, old, values, memo, _numeric_operands)
 
 
 def restore_inactive(code, facts, memo):
@@ -214,20 +303,9 @@ def restore_inactive(code, facts, memo):
                 facts["entry"] = code.entry_definition = active
                 _record_suite(definition, index, taken, memo, facts)
                 return {active[:2]: previous}
-    old = tuple(map(tuple, facts["inactive_thresholds"]))
-    key = "prior_thresholds", definition, kernel.func.__code__, old
-    if key not in memo:
-        try:
-            memo[key] = _reconstruct(definition, kernel.func.__code__, old)
-        except (IndexError, SyntaxError, ValueError, TypeError, OverflowError):
-            memo[key] = None
-    proof = memo[key]
-    if not proof or proof[0] != code.entry_definition[2]:
+    proof = _prior_syntax(definition, code.entry_definition, facts["inactive_thresholds"], memo, _thresholds)
+    if not proof:
         return None
-    syntax, _ = _syntax(definition, memo, portable=True)
-    # Keep the current target decisions. The regular source digest must
-    # still match every binding, transitive dependency and option.
-    previous = (proof[1], syntax[1]) if isinstance(syntax, tuple) else proof[1]
-    facts["inactive_thresholds"] = proof[2]
+    previous, facts["inactive_thresholds"] = proof
     facts["entry"] = code.entry_definition = active
     return {active[:2]: previous}

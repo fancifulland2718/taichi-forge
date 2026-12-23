@@ -1269,12 +1269,19 @@ class Model:
 """
     diagnostic = original.replace("value * 2", "value * 5")
     step = diagnostic.replace("value * 3", "value * 7")
+    bare = step.replace("value * 7", "value")
+    nested = bare.replace("value = value\n", "value = (value + 2) * 3\n")
+    active = nested.replace("value + 2", "value - 1").replace("value * 5", "value * 6")
     flipped = step.replace("ti.static(diagnostics)", "ti.static(not diagnostics)")
     cache = tmp_path / "cache"
     for label, source, expected, hits in (
         ("initial", original, (9, 15), 0),
         ("report", diagnostic, (21, 15), 1),
         ("step", step, (21, 31), 1),
+        ("remove", bare, (21, 7), 1),
+        ("insert", nested, (21, 21), 1),
+        ("both", active, (25, 12), 0),
+        ("restore", step, (21, 31), 0),
         ("guard", flipped, (29, 23), 0),
         ("clean", step, (21, 31), 0),
     ):
@@ -1297,4 +1304,5 @@ class Model:
             with pytest.raises(ValueError, match="definition-proven domain"):
                 instance.read(3, 3, True)
     for name in ("code.tcm", "package.json"):
-        assert (tmp_path / "step" / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()
+        for label in ("step", "restore"):
+            assert (tmp_path / label / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()

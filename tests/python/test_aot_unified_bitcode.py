@@ -2927,12 +2927,17 @@ def direct(x: ti.i32) -> ti.i32:
 """
     first = original.replace("x * 2", "x * 11")
     second = first.replace("x * 3", "x * 17")
+    bare = second.replace("x * 11", "x")
+    scaled = bare.replace("value = x\n    else", "value = x * 4 * 5\n    else")
     guard = second.replace('mode == "wide"', 'mode == "other"')
     cache = tmp_path / "cache"
     for name, text, expected, restored in (
         ("cold", original, (3, 2), 0),
         ("first", first, (3, 11), 1),
         ("second", second, (17, 11), 1),
+        ("bare", bare, (17, 1), 1),
+        ("scaled", scaled, (17, 20), 1),
+        ("restored", second, (17, 11), 1),
         ("guard", guard, (11, 17), 0),
         ("clean", second, (17, 11), 0),
     ):
