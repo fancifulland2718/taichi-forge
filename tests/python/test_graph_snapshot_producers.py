@@ -298,6 +298,89 @@ def test_large_ring_rebinds_one_cache_without_reusing_held_results(monkeypatch):
     graph.close()
 
 
+@pytest.mark.parametrize("state", ["ordered", "reader", "public", "exclusive"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_large_ring_preserves_last_reader_without_packing_idle_steps(monkeypatch, state):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "7")
+    b = ti.graph.GraphBuilder()
+    x = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "x", ti.i32, ndim=1)
+    current = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "current", ti.i32, ndim=0)
+    data = dict(x=ti.ndarray(ti.i32, shape=5), current=ti.ndarray(ti.i32, shape=()))
+    data["x"].fill(0)
+    data["current"].fill(-1)
+    if state == "public":
+        total = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "total", ti.i32, ndim=0)
+        data["total"] = ti.ndarray(ti.i32, shape=())
+    else:
+        total = b.private_ndarray("total", ti.i32, (), exclusive_submission=state == "exclusive")
+    b.observe(current, name="entry")
+    b.dispatch(_increment, x)
+    b.dispatch(_reset_sum, x, total)
+    b.observe(total, name="first")
+    b.dispatch(_read, total, current)
+    b.dispatch(_increment, x)
+    b.dispatch(_reset_sum, x, total)
+    b.observe(total, current, name="second")
+    if state in ("reader", "exclusive"):
+        # Another declaration of the same public output must still write.
+        out = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "current", ti.i32, ndim=0)
+        b.dispatch(_read, total, out)
+
+    g = b.compile()
+    bound = g.bind(data)
+    assert not g._slot_local_probes and not g._reuse_idle_probes
+    assert len(g._spec._idle_tail[0]) == (3 if state in ("reader", "exclusive") else 2)
+
+    def expected(i):
+        first = 5 * (2 * i - 1)
+        prior = 10 * (i - 1) - (5 if state in ("ordered", "public") else 0)
+        return dict(entry=dict(current=prior if i > 1 else -1),
+                    first=dict(total=first), second=dict(total=10 * i, current=first))
+
+    held = [g.submit(bound) for _ in range(7)]
+    held[-1].wait()
+    assert g.request_observation()
+    with pytest.raises((ValueError, RuntimeError, KeyError), match="current"):
+        g.submit({k: v for k, v in data.items() if k != "current"}, observations="requested")
+    for i in range(8, 15):
+        g.submit(data if i % 2 else bound, observations="requested").wait()
+        assert g.latest_observation_stats()["request_pending"]
+        assert g._instance._executable.last_idle_tail
+        assert sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats) == int(state == "ordered")
+        assert data["current"][None] == expected(i + 1)["entry"]["current"]
+        if state == "public":
+            assert data["total"][None] == i * 10
+    assert held[3].observations() == expected(4)
+    g.submit(bound, observations="requested").wait()
+    assert g.poll_observations().values == expected(15)
+    assert not g._instance._executable.last_idle_tail
+    assert not g.latest_observation_stats()["request_pending"]
+    assert all(v == 30 for v in data["x"].to_numpy())
+    assert g.execution_stats().memory.observation_arena_slots == 7
+    g.close()
+    for i in (7, 6, 5, 3, 2, 1):
+        assert held[i - 1].observations() == expected(i)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_large_ring_redeclared_output_requires_identical_array_contract(monkeypatch):
+    from taichi_forge.graph._graph import _same_snapshot_binding
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "7")
+    graph, _ = _build(_reset_sum, reader=True)
+    scalar = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    another = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    assert _same_snapshot_binding(graph._spec, scalar, another)
+    for other in (
+        another._with_needs_grad(True),
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.f32, ndim=0),
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=1),
+        ti.graph.Arg(ti.graph.ArgKind.SCALAR, "result", ti.i32),
+    ):
+        assert not _same_snapshot_binding(graph._spec, scalar, other)
+    graph.close()
+
+
 @ti.kernel
 def _scale(value: SCALAR, out: SCALAR):
     out[None] = 2 * value[None]

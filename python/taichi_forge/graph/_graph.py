@@ -6753,6 +6753,10 @@ def _optional_control_segments(spec):
         # An application can own every counter. Preserve all public writes,
         # including the final value on submissions without a display.
         return {}
+    return _snapshot_segment_variants(spec, segments)
+
+
+def _snapshot_segment_variants(spec, segments):
     skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
     variants = {}
     for node in segments:
@@ -6808,7 +6812,25 @@ def _ordered_idle_tail(spec, variants):
     suffix = _decision_suffix(spec.nodes, spec._decision_runs)
     if not suffix:
         return (), None
-    tail, = suffix
+    return _join_idle_segments(spec, suffix[0], variants)
+
+
+def _same_snapshot_binding(spec, first, arg):
+    if first is arg:
+        return True
+    # A flat recording can spell the same public scalar array again
+    # in another segment. Keep both declarations on the dispatches.
+    # This never promotes a binding to checked for producer elision.
+    return (
+        not spec.structured_control_count and first.name == arg.name and arg.name not in spec.fixed_runtime_args
+        and first.tag == arg.tag == ArgKind.NDARRAY
+        and first.field_dim == arg.field_dim == 0
+        and not first.element_shape and not arg.element_shape
+        and first.dtype() == arg.dtype() and first.needs_grad == arg.needs_grad
+    )
+
+
+def _join_idle_segments(spec, tail, variants):
     members = []
     for node in tail:
         if isinstance(node, _CompiledObservationGraphNode):
@@ -6833,7 +6855,7 @@ def _ordered_idle_tail(spec, variants):
             if not isinstance(ir, DispatchNode):
                 return (), None
             for arg in dispatch.args:
-                if arguments.setdefault(arg.name, arg) is not arg:
+                if not _same_snapshot_binding(spec, arguments.setdefault(arg.name, arg), arg):
                     return (), None
             commands.append((dispatch, ir))
     builder = _new_runtime_graph_builder(())
@@ -6846,6 +6868,28 @@ def _ordered_idle_tail(spec, variants):
         fixed_runtime_args={key: spec.fixed_runtime_args[key] for key in arguments if key in spec.fixed_runtime_args},
     )
     return tuple(members), combined
+
+
+def _plain_idle_payload(spec, capacity):
+    """Large snapshot rings can still replay work that touches no slot."""
+    if (
+        capacity <= 4 or not spec.observation_count or spec.structured_control_count
+        or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+        or spec.publication_guard is not None or spec.exclusive_provider_submission
+        or getattr(spec, "_storage_plans", ()) or getattr(spec, "_complete_recipe_id", None) is not None
+        or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+    ):
+        return {}
+    frame = _snapshot_storage_bindings(spec)
+    if any(not isinstance(value, GraphOwnedNdarray) for value in frame.values()):
+        return {}
+    segments = [n for n in spec.nodes if not isinstance(n, _CompiledObservationGraphNode)]
+    if not segments or any(not _plain_snapshot_segment(n) or n.publication_variant is not None for n in segments):
+        return {}
+    spec._probe_bindings = frame
+    variants = _snapshot_segment_variants(spec, segments) if frame else {}
+    spec._idle_tail = _join_idle_segments(spec, segments, variants)
+    return variants
 
 
 def _record_snapshot(capture, node, reserved, index):
@@ -15477,8 +15521,11 @@ class _GraphExecutable:
         # invalidation; each WHILE owns both standalone and region caches.
         # As with the original nodes, the spec owns the alternate JIT caches.
         if spec._snapshot_payloads is None:
-            variants = _optional_control_segments(spec)
-            spec._idle_tail = _ordered_idle_tail(spec, variants)
+            if spec.structured_control_count:
+                variants = _optional_control_segments(spec)
+                spec._idle_tail = _ordered_idle_tail(spec, variants)
+            else:
+                variants = _plain_idle_payload(spec, observation_capacity)
             spec._snapshot_payloads = variants
         optional = self._optional_segments = spec._snapshot_payloads
         self.last_skipped = ()
@@ -15492,6 +15539,7 @@ class _GraphExecutable:
         self._masked_idle_region = None
         self._probe_region = None
         self._idle_steps = ()
+        self._plain_idle = ()
         self.payload_private_names = None
         members, tail = spec._idle_tail
         self.last_idle_tail = False
@@ -15503,10 +15551,12 @@ class _GraphExecutable:
                     name for node in retained for name in node.recording_runtime_arg_names
                 )
             if tail is not None:
-                # The intervening branch arms end any CUDA WHILE region.
-                # Only the following commands share the new cache.
+                # A structured graph joins only the commands after its
+                # decision. A flat graph joins the complete retained run.
                 retained = (*retained[:-len(members)], tail)
-            if self._cuda_submission_regions:
+            if not spec.structured_control_count:
+                self._plain_idle = retained
+            elif self._cuda_submission_regions:
                 if len(pure) != len(optional):
                     self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
                 else:
@@ -15655,10 +15705,16 @@ class _GraphExecutable:
                 reuse_publications=prepared.reuse_publications,
             )
         try:
-            for node in self.spec.nodes:
+            # A large ring still packs each admitted observation in place.
+            # Its idle recording never receives a destination or a slot.
+            idle = bool(self._plain_idle) and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
+            for node in self._plain_idle if idle else self.spec.nodes:
                 node.run(context, temporaries)
-            self.last_skipped = self.last_regions = ()
-            self.last_snapshot_skipped = self.last_capture = self.last_idle_tail = False
+            self.last_skipped = self._optional_segments if idle else ()
+            self.last_regions = ()
+            self.last_snapshot_skipped = idle
+            self.last_capture = False
+            self.last_idle_tail = idle and self.spec._idle_tail[1] is not None
         finally:
             if context is not None:
                 context.end()
@@ -16128,9 +16184,9 @@ class _GraphInstance:
     def _segment_stats(self, node, diagnostic):
         stats = node._selected_stats(diagnostic)
         variants = self.spec._snapshot_payloads
-        if not variants and not self.spec._decision_runs:
-            return stats
         members, tail = self.spec._idle_tail
+        if not variants and not self.spec._decision_runs and not members:
+            return stats
         idle = self._executable is not None and bool(self._executable.last_skipped)
         capture = self._executable.capture_by_node.get(node) if self._executable is not None else None
         if capture is not None:
