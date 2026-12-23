@@ -135,6 +135,54 @@ def test_package_contract_snapshots_share_only_immutable_layouts(monkeypatch):
         assert decode_entry_document(json.loads(documents[name]), documents.__getitem__) == expected
 
 
+def test_input_path_storage_preserves_order_multiplicity_and_private_inspection():
+    from hashlib import sha256
+    from taichi_forge_runtime.aot import _component_storage as storage
+
+    parent = [["dim", "parent" * 20], True]
+    child = [["dim", "child" * 20], False]
+    tests = [[["dim", f"flag_{i}"], True] for i in range(16)]
+    paths = [[parent, child, tests[i], parent] for i in range(16)]
+    reads = {f"field_{i}": paths for i in range(40)}
+    reads.update(empty=[], always=[[]], reversed=[[child, parent]], numeric=[[parent, [child[0], 0]]])
+    entry = dict(version=1, entry="a", contract=dict(input_requirements=reads))
+    name = "component_entries/a.json"
+    data = encode_entry_documents({name: entry, "component_entries/b.json": dict(entry, entry="b")})
+    doc = json.loads(data[name])
+    path, digest = doc["references"][0]
+    assert path == ["contract", "input_requirements"]
+    assert json.loads(data["component_entries/b.json"])["references"] == doc["references"]
+    payload = data[storage._record_file(digest)]
+    assert len(payload) < len(storage._json_bytes(reads)) // 4
+    assert storage._zip_cost("", payload, 6) < storage._zip_cost("", storage._json_bytes(reads), 6)
+    record = json.loads(payload)
+    assert record[0] == "input_paths_v1"
+    result = decode_entry_document(doc, data.__getitem__)
+    assert storage._json_bytes(result) == storage._json_bytes(entry)
+    observed = result["contract"]["input_requirements"]
+    observed["field_0"][0][0][0].clear()
+    assert observed["field_0"][0][-1] == observed["field_1"][0][0] == parent
+    assert decode_entry_document(doc, data.__getitem__) == entry
+
+    def reject(changed):
+        damaged = storage._json_bytes(changed)
+        tampered = deepcopy(doc)
+        tampered["references"][0][1] = sha256(damaged).hexdigest()
+        with pytest.raises(ValueError, match="input path|digest mismatch"):
+            decode_entry_document(tampered, lambda _: damaged)
+
+    for index in (-1, False, len(record[2])):
+        bad = deepcopy(record)
+        bad[1]["field_0"] = index
+        reject(bad)
+    bad = deepcopy(record)
+    bad[-1].append(parent)
+    reject(bad)
+    bad = deepcopy(record)
+    bad[-1][0][1] = False
+    reject(bad)
+
+
 def test_sealed_package_paths_share_storage_before_projection():
     from taichi_forge.aot._component import _ComponentCode
     from taichi_forge.aot._package import _input_requirement_paths, _same_entry_contract

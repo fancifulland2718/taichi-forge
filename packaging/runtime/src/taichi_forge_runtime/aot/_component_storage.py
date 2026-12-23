@@ -184,13 +184,80 @@ def _expand_entry_rows(document, read_bytes, cache):
                 entry_contract=dict(entry, contract=contract))
 
 
+_PATH_FORMAT = "input_paths_v1"
+
+
+def _pack_input_paths(reads, original):
+    """Keep all alternatives local to their input section, including guard order."""
+    bindings, alternatives, branches, tests = {}, {}, {}, {}
+    for name in sorted(reads):
+        paths = reads[name]
+        if not isinstance(paths, (list, tuple)):
+            return original
+        choices = []
+        for path in paths:
+            if not isinstance(path, (list, tuple)):
+                return original
+            terms = []
+            for test in path:
+                if not isinstance(test, (list, tuple)) or len(test) != 2:
+                    return original
+                # Python equality merges 1, 1.0 and True. Keep the exact wire
+                # values even for caller and callee guards with similar tests.
+                terms.append(tests.setdefault(_json_bytes(test), len(tests)))
+            choices.append(branches.setdefault(tuple(terms), len(branches)))
+        bindings[name] = alternatives.setdefault(tuple(choices), len(alternatives))
+    prefix = _json_bytes([_PATH_FORMAT, bindings, list(alternatives), list(branches)])
+    packed = prefix[:-1] + b",[" + b",".join(tests) + b"]]"
+    if len(packed) >= len(original) or _zip_cost("", packed, 6) >= _zip_cost("", original, 6):
+        return original
+    return packed
+
+
+def _unpack_input_paths(record):
+    if (len(record) != 5 or record[0] != _PATH_FORMAT or not isinstance(record[1], dict)
+            or not all(isinstance(rows, list) for rows in record[2:])):
+        raise ValueError("Invalid input path record")
+    _, bindings, alternatives, branches, tests = record
+    if any(not isinstance(test, list) or len(test) != 2 for test in tests):
+        raise ValueError("Invalid input path test")
+
+    def resolve(rows, values):
+        # Each table is numbered on first use. Reject holes, unused tails,
+        # boolean/negative indices and indirect or out-of-range references.
+        used = 0
+        result = []
+        for row in rows:
+            if not isinstance(row, list):
+                raise ValueError("Invalid input path row")
+            items = []
+            for index in row:
+                if type(index) is not int or not 0 <= index <= used or index >= len(values):
+                    raise ValueError("Invalid input path reference")
+                used += index == used
+                items.append(values[index])
+            result.append(items)
+        if used != len(values):
+            raise ValueError("Unused input path record")
+        return result
+
+    paths = resolve(branches, tests)
+    choices = resolve(alternatives, paths)
+    names = sorted(bindings)
+    selected, = resolve([[bindings[name] for name in names]], choices)
+    # The public inspection result is mutable, even between two members of
+    # the same entry. Copies must not inherit storage aliases.
+    return {name: [[deepcopy(test) for test in path] for path in rows]
+            for name, rows in zip(names, selected)}
+
+
 def encode_entry_documents(entries, *, imports=None):
     """Preserve every logical entry while sharing exact records in the library."""
     documents = {}
     pages = _share_entry_rows(entries, documents) if imports is not None else {}
     # Layouts are immutable schema strings. The digest is a property of the
     # exact encoded string, independent of its local binding name.
-    layouts = {}
+    layouts, input_paths = {}, {}
     for name, entry in entries.items():
         original = _json_bytes(entry)
         references = []
@@ -206,6 +273,11 @@ def encode_entry_documents(entries, *, imports=None):
                 # A reference adds a filename, digest and separate ZIP record.
                 digest = sha256(payload).hexdigest() if len(payload) >= 1024 else None
                 if digest is not None:
+                    if path == ("contract", "input_requirements"):
+                        if digest not in input_paths:
+                            input_paths[digest] = _pack_input_paths(value, payload)
+                        payload = input_paths[digest]
+                        digest = sha256(payload).hexdigest()
                     documents[_record_file(digest)] = payload
                 if type(value) is str:
                     layouts[value] = digest
@@ -430,6 +502,10 @@ def _decode_document(document, read_bytes, storage_format, content_key, director
             if not isinstance(record, record_type):
                 raise ValueError("Invalid component compiler record")
             records[digest] = record
+        if (record_type_for_path is _entry_record_type and path == ["contract", "input_requirements"]
+                and isinstance(records[digest], list) and records[digest][:1] == [_PATH_FORMAT]):
+            parent[part] = _unpack_input_paths(records[digest])
+            continue
         if record_type_for_path is not None and not isinstance(records[digest], record_type_for_path(path)):
             raise ValueError("Invalid component compiler record type for path")
         # Separate logical calls and component instances must never share mutable
