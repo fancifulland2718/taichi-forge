@@ -7,6 +7,10 @@ The host can defer feedback through at most one traversal of the inputs.
 Compare writers in separate runs. Device feedback updates the same
 element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
+With --readback decisions the exact host reader needs only the ordered
+accept/reject outcomes, never intermediate samples. Each tail packet
+covers at most 31 steps and one visit per load. The display still gets
+the complete requested step. Use exact for every intermediate packet.
 With --metric the device also records a derived value after every
 publication decision, including steps with no host observation.
 Use one mode per process for setup and first use. The canonical_ordered
@@ -33,7 +37,7 @@ def write_load(loads: ti.types.ndarray(ti.f32, ndim=1), index: ti.i32, value: ti
     loads[index] = value
 
 
-def trajectory(size, steps, initial):
+def trajectory(size, steps, initial, *, decisions=False):
     # The oracle can know future loads. The graph only receives the initial array.
     loads = initial.copy()
     solutions = {}
@@ -61,19 +65,34 @@ def trajectory(size, steps, initial):
             read=dict(step=i, version=-1 if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
             done=dict(step=i + 1),
         ))
+        if decisions:
+            snapshots[-1]["done"]["decisions"] = sum(
+                1 << age for age, item in enumerate(reversed(snapshots[-31:]))
+                if item["read"]["version"] == i - age
+            )
         if i + len(loads) < steps:
             loads[lane] = load / 4 if rejected else min(4096.0, load * 2)
     return snapshots, counts, events, previous, loads
 
 
-def update_inputs(case, first, packets, steps, writer):
+def completed_choices(done, first, count, lanes):
+    """Validate the exact interval before mutating any load."""
+    if not 1 <= count <= min(31, lanes) or done["step"] != first + count:
+        raise ValueError("feedback range does not match the completed decision window")
+    word = done["decisions"]
+    if not 0 <= word < 1 << 31:
+        raise ValueError("invalid decision history")
+    return [bool(word & (1 << bit)) for bit in reversed(range(count))]
+
+
+def update_inputs(case, first, choices, steps, writer):
     # All graph uses of this array in the batch have completed. A kernel
     # write is ordered before the next solve on this same device stream.
-    for i, packet in enumerate(packets, first):
+    for i, accepted in enumerate(choices, first):
         if i + len(case.loads) >= steps:
             break
         lane = i % len(case.loads)
-        if packet["read"]["version"] == i:
+        if accepted:
             case.loads[lane] = min(4096.0, 2 * case.loads[lane])
         else:
             case.loads[lane] *= 0.25
@@ -87,7 +106,8 @@ def update_inputs(case, first, packets, steps, writer):
 
 def advance(case, first, count, steps, args, expected):
     exact = args.readback == "exact"
-    show = args.readback != "off"
+    decisions = args.readback == "decisions"
+    show = args.readback != "off" and args.display_every and len(case.costs) % args.display_every == 0
     start = perf_counter_ns()
     tickets = []
     packets = []
@@ -98,19 +118,26 @@ def advance(case, first, count, steps, args, expected):
             case.g.submit(case.bound, observations=False)
     if show and not case.g.request_observation():
         raise AssertionError("pending display request")
-    mode = "exact_and_requested" if exact else "requested" if show else False
+    if exact or decisions:
+        mode = "exact_and_requested" if show else True
+    else:
+        mode = "requested" if show else False
     last = case.g.submit(case.bound, observations=mode)
     submitted = perf_counter_ns()
     if exact:
         # Wait on the tail first. Older tickets must still yield their own values.
         tail = last.observations()
         packets = [t.observations() for t in tickets] + [tail]
+    elif decisions:
+        tail = last.observations()
+        choices = completed_choices(tail["done"], first, count, args.lanes)
     else:
         last.wait()
     ready = perf_counter_ns()
     if args.writer != "device":
-        assert exact
-        update_inputs(case, first, packets, steps, args.writer)
+        if exact:
+            choices = [p["read"]["version"] == i for i, p in enumerate(packets, first)]
+        update_inputs(case, first, choices, steps, args.writer)
     updated = perf_counter_ns()
     display = case.g.poll_observations() if show else None
     end = perf_counter_ns()
@@ -119,13 +146,17 @@ def advance(case, first, count, steps, args, expected):
         assert display.values == expected[first + count - 1]
     if exact:
         assert packets == expected[first:first + count]
+    elif decisions:
+        assert tail == expected[first + count - 1]
+        assert choices == [expected[i]["read"]["version"] == i for i in range(first, first + count)]
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
     p.add_argument("--writer", choices=("fill", "index", "kernel", "device"), default="fill")
-    p.add_argument("--readback", choices=("exact", "display", "off"), default="exact")
+    p.add_argument("--readback", choices=("exact", "decisions", "display", "off"), default="exact")
+    p.add_argument("--display-every", type=int, default=1, help="Request every Nth batch starting at setup, 0 disables")
     p.add_argument("--metric", choices=("share", "delta"))
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--samples", type=int, default=240)
@@ -140,17 +171,22 @@ def main():
         p.error("fill replaces the whole input and requires exactly one load")
     if min(a.rounds, a.lanes) < 1:
         p.error("rounds and lanes must be positive")
-    if a.writer != "device" and a.readback != "exact":
-        p.error("host feedback needs every exact result")
+    if a.display_every < 0:
+        p.error("display interval must be nonnegative")
+    if a.writer != "device" and a.readback not in ("exact", "decisions"):
+        p.error("host feedback needs exact results or exact decisions")
+    decisions = a.readback == "decisions"
+    if decisions and (a.writer == "device" or a.rounds > 31):
+        p.error("decision history requires a host writer and at most 31 steps per batch")
     if a.writer != "device" and a.rounds > a.lanes:
         p.error("host feedback must arrive before the next use of each load")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
     steps = a.samples * a.rounds + 1
     initial = np.resize(np.array([1, 4096, 0.25, 32, 0, 0.5, 128], np.float32), a.lanes)
-    expected, counts, events, field, final = trajectory(a.size, steps, initial)
+    expected, counts, events, field, final = trajectory(a.size, steps, initial, decisions=decisions)
     options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
                               fixed_thresholds=True, joint=True, ratio=True, active_change=True,
-                              device_feedback=a.writer == "device", metric=a.metric)
+                              device_feedback=a.writer == "device", metric=a.metric, decision_history=decisions)
     cases = []
     for mode in a.modes:
         # Disable only slot-local choice scratch before first use. Keep
@@ -181,25 +217,26 @@ def main():
         np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
         assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
         stats = case.g.latest_observation_stats()
-        deliveries = 0 if a.readback == "off" else a.samples + 1
+        deliveries = 0 if a.readback == "off" or not a.display_every else a.samples // a.display_every + 1
         assert stats["delivered"] == deliveries and not (stats["pending"] or stats["request_pending"])
         memory = case.g.execution_stats().memory
-        assert memory.observation_host_readback_bytes == 48 * (steps if a.readback == "exact" else deliveries)
+        read_bytes = 52 * (a.samples + 1) if decisions else 48 * (steps if a.readback == "exact" else deliveries)
+        assert memory.observation_host_readback_bytes == read_bytes
         submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
         active_batches = 0 if a.writer == "device" else max(0, a.samples - a.lanes // a.rounds)
         first = case.costs[0][-1] / 1000
         print(json.dumps(dict(
             config=vars(a), label=case.label, events=events, comparison=loop_comparison(case.g, case.bound),
-            host=memory.observation_host_readback_bytes, build_ms=case.build_ms, first_us=first,
+            host=memory.observation_host_readback_bytes, delivered=deliveries, build_ms=case.build_ms, first_us=first,
             known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
             slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
             local_outputs=sorted(case.g._choice_probes or ()),
             scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
             median_submit_us=float(np.median(submit)),
-            median_exact_us=float(np.median(exact)) if a.readback == "exact" else None,
+            median_exact_us=float(np.median(exact)) if a.readback == "exact" or decisions else None,
             median_completion_us=float(np.median(exact)),
             median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0,
-            median_poll_us=float(np.median(poll)) if deliveries else 0.0,
+            median_poll_us=float(np.median(poll[a.display_every - 1::a.display_every])) if deliveries > 1 else 0.0,
             mean_us=float(whole.mean()), p50_us=float(np.median(whole)),
             p95_us=float(np.percentile(whole, 95)), worst_us=float(whole.max()),
             inclusive_us=(case.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,

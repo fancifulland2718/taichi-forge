@@ -139,6 +139,16 @@ def finish(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V,
 
 
 @ti.kernel
+def finish_with_decisions(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X,
+                          decisions: S):
+    # The host needs only acceptance. Keep the most recent 31 outcomes
+    # in order across batch boundaries, without signed overflow.
+    accepted = int(version[None] == step[None])
+    decisions[None] = (decisions[None] & 0x3fffffff) * 2 + accepted
+    record_and_clear(step, version, sample, history, readings)
+
+
+@ti.kernel
 def finish_with_feedback(step: S, version: S, sample: ti.types.ndarray(ti.f32, 0), history: V, readings: X, loads: X):
     # Only the current lane has been consumed. Its last use has no successor.
     i = step[None]
@@ -203,7 +213,7 @@ def active_difference(initial: S, final: S, delta: S):
 def build(mode, size, loads, steps, budget, storage="private", *, coverage=False, reader=None,
           shared=None, public_count=False, ratio=False, joint=False, fused=False, fixed_thresholds=False,
           active_change=False, entry=False, split_count=False, ordered_counts=None, trial=False, maskable=False,
-          device_feedback=False, metric=None):
+          device_feedback=False, metric=None, decision_history=False):
     args = {} if shared is None else shared
 
     def port(name, length=None, dtype=ti.i32):
@@ -335,11 +345,18 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     b.dispatch(consume, step, version, field, sample)
     b.observe(step, version, sample, name="read")
     outputs = (step, version, sample, port("history", steps), port("readings", steps, ti.f32))
-    if device_feedback:
-        b.dispatch(finish_with_feedback, *outputs, rhs)
+    if decision_history:
+        decisions = port("decisions")
+        if shared is None:
+            args["decisions"].fill(0)
+        b.dispatch(finish_with_decisions, *outputs, decisions)
+        b.observe(step, decisions, name="done")
     else:
-        b.dispatch(finish, *outputs)
-    b.observe(step, name="done")
+        if device_feedback:
+            b.dispatch(finish_with_feedback, *outputs, rhs)
+        else:
+            b.dispatch(finish, *outputs)
+        b.observe(step, name="done")
     graph = b.compile()
     return graph, graph.bind(args), args
 
