@@ -56,12 +56,14 @@ class Case:
         manual = label in ("pair", "hand", "guarded", "block", "fused")
         mode = "guarded" if label == "fused" else label.removesuffix("_single").removesuffix("_wait")
         ordered = {"ordered": "raw", "ordered_high": "high", "segmented_ordered": "raw",
-                   "idle_ordered": "raw", "guarded_ordered": "raw", "hand_ordered": "raw"}
+                   "idle_ordered": "raw", "guarded_ordered": "raw", "hand_ordered": "raw", "branch_ordered": "raw"}
         mode = mode.removesuffix("_ordered")
-        if mode not in ("hand", "guarded", "block"):
+        if label == "branch_public":
+            mode = "branch"
+        if mode not in ("hand", "guarded", "block", "branch"):
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
-        public = label in ("public", "segmented_public")
+        public = label in ("public", "segmented_public", "branch_public")
         options = dict(reader=a.reader, public_count=public or (manual and bool(a.reader)),
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
@@ -148,7 +150,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 if self.label.startswith(("conditional_", "adaptive_")):
                     assert self.data["count"][None] == refs[i % len(refs)][0][0]
-                if self.label in ("public", "segmented_public"):
+                if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
             assert not reads.call_count
         assert self.data["step"][None] == len(fields)
@@ -185,6 +187,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "split", "retained", "late", "pair", "hand", "guarded", "block",
                             "hand_single", "guarded_single", "block_single", "fused",
+                            "branch_ordered", "branch_single", "branch_public",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",

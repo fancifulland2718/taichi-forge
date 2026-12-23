@@ -18,6 +18,8 @@ The unrolled pair uses two graphs. Keep the same bounded expansion and
 guarded retry in one graph with unrolled_single (exclusive private state),
 unrolled_ordered (private state on one ordered stream), or unrolled_public
 (caller-owned state, including every visible write to the count).
+The branch variants keep the expanded traversal but use Graph IF and the
+ordinary record kernel instead of a specialized guarded retry write.
 
 With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
@@ -107,8 +109,9 @@ def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
     sampled = storage is None
     minimum = (a.side**2 + 7) // 8
 
-    ordered = mode in ("ordered", "guarded_ordered", "reuse_ordered", "guarded_reuse_ordered", "unrolled_ordered")
-    public = mode in ("public", "pair", "guarded_pair", "unrolled", "unrolled_public")
+    ordered = mode in ("ordered", "guarded_ordered", "reuse_ordered", "guarded_reuse_ordered",
+                       "unrolled_ordered", "branch_ordered")
+    public = mode in ("public", "pair", "guarded_pair", "unrolled", "unrolled_public", "branch_public")
     log = None
 
     def start(b, port, *inputs):
@@ -145,7 +148,7 @@ def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
                 b.dispatch(record, generation, band, port("bands", steps))
 
     route = "public" if public else "probe"
-    if mode.startswith("unrolled"):
+    if mode.startswith(("unrolled", "branch_")):
         route = "unrolled" if public else "unrolled_private"
     elif mode == "block":
         route = "hand_block"
@@ -245,7 +248,7 @@ class Case:
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
         counters = []
-        state = self.data if self.idle or self.mode in ("public", "unrolled_public") else self.g._instance._fixed_runtime_args
+        state = self.data if self.idle or self.mode in ("public", "unrolled_public", "branch_public") else self.g._instance._fixed_runtime_args
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, timed + len(refs)):
                 before = ti.runtime.stats()
@@ -259,7 +262,7 @@ class Case:
                 if a.carry:
                     actual = tuple(self.data[k][None] for k in ("depth", "active", "status"))
                     assert (*actual, state["total"][None]) == terminal
-                elif self.mode in ("public", "unrolled_public"):
+                elif self.mode in ("public", "unrolled_public", "branch_public"):
                     assert state["total"][None] == bands[i % len(refs)]
                 counters.append((after.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
                                  after.synchronization.backend_waits - before.synchronization.backend_waits,
@@ -321,7 +324,7 @@ def main():
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "unrolled_single", "unrolled_ordered", "unrolled_public",
-                            "block", "segmented", "segmented_ordered",
+                            "block", "segmented", "segmented_ordered", "branch_single", "branch_ordered", "branch_public",
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
@@ -342,6 +345,8 @@ def main():
         p.error("--stream requires --carry without --history")
     if a.carry and any(mode.endswith("reuse_ordered") for mode in a.modes):
         p.error("--carry already reuses the count in ordered mode")
+    if a.carry and any(mode.startswith("branch_") for mode in a.modes):
+        p.error("branch modes require the retry decision without --carry")
     if a.carry and any(mode.startswith("guarded") for mode in a.modes):
         p.error("guarded log writes are inapplicable with --carry")
     if "block" in a.modes and not (a.carry and a.arch == "cuda" and 256 < a.side**2 <= 16384):

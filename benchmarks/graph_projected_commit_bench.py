@@ -276,7 +276,8 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
     checked = mode in ("direct", "ordered", "split", "portable")
     entry = start_checked_counted if maskable else start_checked
     options = dict(entry=entry, check=pending) if checked else {}
-    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, maskable=maskable, **options)
+    sweeps = "guarded" if mode == "branch" else mode
+    solve = record_solve(b, sweeps, size, budget, port, x, rhs, step, changed, predicate, maskable=maskable, **options)
     if mode in ("hand", "guarded", "block"):
         b.append(solve)
         b.dispatch(guarded_publish, rhs, step, predicate, x, field, version, events)
@@ -284,11 +285,16 @@ def build(mode, size, loads, steps, budget, storage="private", *, coverage=False
             b.dispatch(guarded_record, step, version, counter, counts,
                        template_args=dict(accepted=reader == "accepted", trial=trial))
     else:
-        if mode == "split":
+        if mode in ("split", "branch"):
             b.append(solve)
             solve = b.create_sequential()
         selector = changed
-        if mode != "direct":
+        if mode == "branch":
+            # Keep the same guarded sweeps. Use a single device choice for
+            # publication, the event stamp and the conditional count reader.
+            selector = port("selector") if public_count else raw("selector")
+            solve.dispatch(classify, rhs, step, predicate, selector)
+        elif mode != "direct":
             selector = b.private_ndarray("selector", ti.i32, ()) if storage != "bound" else port("selector")
             if storage == "indexed":
                 solve.dispatch(classify, rhs, step, predicate, selector)
