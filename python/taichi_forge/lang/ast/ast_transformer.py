@@ -2278,6 +2278,15 @@ class ASTTransformer(Builder):
     def build_If(ctx, node):
         is_static_if = ASTTransformer.build_branch_test(ctx, node.test)
 
+        # An inline helper can run several times in one capture. Collect
+        # every outcome for each source location before device lowering.
+        if (is_static_if and ctx.deployment is not None and hasattr(ctx.deployment, "_inline_arms")
+                and ctx.func.func in ctx.deployment.inline_functions and hasattr(node, "lineno")
+                and len(node.test.args) == 1 and isinstance(node.test.args[0], (ast.Name, ast.Compare))):
+            arms = ctx.deployment._inline_arms.setdefault(ctx.func, {})
+            value = node.test.ptr
+            arms.setdefault((node.lineno, node.col_offset), set()).add(value if type(value) is bool else None)
+
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)
         if getattr(node.test.ptr, "_portable_prepare_condition", False):
             branch = terminal_value_branch(node, ctx.deployment_body) or node
@@ -2312,8 +2321,6 @@ class ASTTransformer(Builder):
             truth = getattr(node.test.ptr, "_uniform_truth", None) if model_test else bool(node.test.ptr)
             if (ctx.deployment is not None and ctx.func is getattr(ctx.deployment, "kernel", None)
                     and hasattr(ctx.deployment, "_static_arms") and hasattr(node, "lineno")):
-                # Record only the original entry. Inlined helpers have their
-                # own source positions and can be invoked in several contexts.
                 arms = ctx.deployment._static_arms.setdefault((node.lineno, node.col_offset), set())
                 arms.add(truth if not model_test else None)
             if truth is not None:

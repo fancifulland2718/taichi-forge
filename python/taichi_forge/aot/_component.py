@@ -2372,6 +2372,7 @@ class _Capture:
         self.static = {}
         self.static_objects = {}
         self._static_arms = {}
+        self._inline_arms = {}
         self.numeric_static = set()
         self.objects = {}
         self.missing_resource = None
@@ -3764,6 +3765,7 @@ class _ComponentCode:
         if compilation and compilation.portable and compilation.capture_scope is not None:
             self._helper_observations = context.outlined_values, context.inline_functions
             self._static_arms = context._static_arms
+            self._inline_arms = context._inline_arms
         self.semantic_key = self.contract_key(context.contract)
         # Copy plain dependency facts, never the lowering context/owner/Exprs.
         self.entry_definition = context.entry_definition

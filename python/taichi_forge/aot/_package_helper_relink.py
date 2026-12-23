@@ -141,6 +141,22 @@ class HelperRelinker:
         incomplete = set()
         referenced = {ref[:2] for ref in code.functions.values()}
         bound = {ref[:2] for ref in code.methods.values()}
+        inline_arms = vars(code).pop("_inline_arms", None) if native is not None else None
+        if inline_arms:
+            from ._package_branch_inputs import inactive_coefficients
+
+            # An outlined use can be shared with other callers and has
+            # separate dependency records. Keep mixed calls conservative.
+            standalone = {fn.func for fn, _, _ in outlined}
+            for wrapper, arms in inline_arms.items():
+                fn = wrapper.func
+                ident = fn.__module__, fn.__qualname__
+                if (fn not in inlined or fn in standalone or ident not in referenced
+                        or "." in ident[1] or getattr(_callable(*ident), "func", None) is not wrapper):
+                    continue
+                values = inactive_coefficients(wrapper._definition, arms, self.syntax)
+                if values:
+                    facts.setdefault("inactive_inline", []).append([_definition(fn), values])
         for function, instance, result in outlined:
             src = function.func
             ident = (src.__module__, src.__qualname__)
@@ -274,9 +290,24 @@ class HelperRelinker:
                 if unit:
                     replacements[unit] = current
                 successors.append([abi, current if unit else unit])
-            edits.append((row, old, new, current_syntax, successors))
+            edits.append((row, old, new, (current_syntax, successors)))
             prior[ident] = syntax
-        for row, old, new, current_syntax, successors in edits:
+        if facts.get("inactive_inline"):
+            from ._package_branch_inputs import prior_inline_syntax
+
+            for row in facts["inactive_inline"]:
+                old, values = row
+                ident = tuple(old[:2])
+                wrapper = _callable(*ident)
+                new = _definition(wrapper)
+                if new == tuple(old):
+                    continue
+                proof = prior_inline_syntax(wrapper.func._definition, old, values, self.syntax)
+                if not proof:
+                    return None
+                prior[ident], current = proof
+                edits.append((row, old, new, (current,)))
+        for row, old, new, payload in edits:
             if row in methods and tuple(old) != new:
                 # The matched method ABI includes its coefficient-normalized
                 # body. This source change also preserves the resource reads
@@ -294,7 +325,7 @@ class HelperRelinker:
             for entry in facts["maps"]["methods"]:
                 if entry[-1] == old:
                     entry[-1] = list(new)
-            row[:] = new, current_syntax, successors
+            row[:] = new, *payload
         if prior:
             self._record_method_calls(facts)
             return prior, replacements
@@ -335,6 +366,9 @@ class HelperRelinker:
                     return False
                 kernel["key"] = new_symbol
                 native[field] = json.dumps(artifact, separators=(",", ":"))
+        if not replacements and facts.get("inactive_inline"):
+            # An inactive inline edit changes only the exported symbol.
+            return True
         updated = dict(replacements)
         pending = set()
 

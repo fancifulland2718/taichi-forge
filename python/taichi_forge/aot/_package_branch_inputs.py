@@ -1,4 +1,4 @@
-"""Proof for reusing a portable capture after an inactive threshold edit."""
+"""Proofs for reusing portable captures after inactive numeric edits."""
 
 import ast
 import __future__
@@ -89,18 +89,26 @@ def inactive_thresholds(code, memo, facts):
     arms = getattr(code, "_static_arms", None)
     if not arms:
         return ()
-    definition = code.kernel._definition
-    key = "thresholds", definition, definition.function.__code__
+    return _inactive_values(code.kernel._definition, arms, memo, _thresholds, facts)
+
+
+def inactive_coefficients(definition, arms, memo):
+    """Only arithmetic literals skipped by every expansion of this helper."""
+    return _inactive_values(definition, arms, memo, _coefficients)
+
+
+def _inactive_values(definition, arms, memo, literals, facts=None):
+    key = literals, definition, definition.function.__code__
     if key not in memo:
         tree = _tree(definition)
         modules = _bound_modules(definition)
-        numbers = {id(n): (i, n.value) for i, n in enumerate(_thresholds(tree, modules))}
+        numbers = {id(n): (i, n.value) for i, n in enumerate(literals(tree, modules))}
         groups = {}
         if numbers:
-            candidates = _formulas(definition, memo)
+            candidates = facts is not None and _formulas(definition, memo)
             for i, node in enumerate(n for n in ast.walk(tree) if isinstance(n, ast.If)):
                 for taken, body in ((True, node.orelse), (False, node.body)):
-                    values = [numbers[id(n)] for stmt in body for n in _thresholds(stmt, modules)]
+                    values = [numbers[id(n)] for stmt in body for n in literals(stmt, modules)]
                     if values:
                         groups[node.lineno, node.col_offset, taken] = values, i if candidates else None
         memo[key] = groups
@@ -121,14 +129,22 @@ def _compiled(tree, actual):
     return _code_definition(body)
 
 
-def _reconstruct(definition, actual, previous):
+def _coefficients(tree, _modules):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp):
+            for arg in (node.left, node.right):
+                if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
+                    yield arg
+
+
+def _reconstruct(definition, actual, previous, literals=_thresholds):
     tree = _tree(definition)
     # Never execute the source. Require a round trip to the live bytecode,
     # including constants, signatures and scope. Closures, class name mangling
     # and noncanonical wrappers can simply miss this optimization.
     if _compiled(tree, actual) != _code_definition(actual):
         return None
-    numbers = list(_thresholds(tree, _bound_modules(definition)))
+    numbers = list(literals(tree, _bound_modules(definition)))
     current = []
     for index, value in previous:
         node = numbers[index]
@@ -138,6 +154,25 @@ def _reconstruct(definition, actual, previous):
         node.value = value
     prior = _compiled(tree, actual)
     return _digest(prior), value_digest((ast.dump(tree.body[0]), prior)), current
+
+
+def prior_inline_syntax(definition, old, values, memo):
+    """Rebuild the old syntax. The caller still verifies all live bindings."""
+    actual = definition.function.__code__
+    key = "prior inline", definition, actual, tuple(map(tuple, values))
+    if key not in memo:
+        try:
+            memo[key] = _reconstruct(definition, actual, values, _coefficients)
+        except (IndexError, SyntaxError, ValueError, TypeError, OverflowError):
+            memo[key] = None
+    proof = memo[key]
+    if not proof or proof[0] != old[2]:
+        return None
+    from ._package_capture_cache import _syntax
+
+    syntax, _ = _syntax(definition, memo, portable=True)
+    previous = (proof[1], syntax[1]) if isinstance(syntax, tuple) else proof[1]
+    return previous, proof[2]
 
 
 def restore_inactive(code, facts, memo):

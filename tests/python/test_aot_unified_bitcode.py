@@ -2824,6 +2824,69 @@ def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_
             ti.reset()
 
 
+def test_unified_inline_coefficients_follow_all_static_calls(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import load_package
+
+    source = tmp_path / "src"
+    source.mkdir()
+    monkeypatch.syspath_prepend(str(source))
+    path = source / "inline_choices.py"
+    original = """import taichi_forge as ti
+@ti.func
+def scale(x, mode: ti.template()):
+    value = x
+    if ti.static(mode == "wide"):
+        value = x * 2
+    else:
+        value = x * 3
+    return value
+
+@ti.kernel
+def ordinary(x: ti.i32) -> ti.i32:
+    return scale(x, "other")
+
+@ti.kernel
+def wide(x: ti.i32) -> ti.i32:
+    return scale(x, "wide")
+
+@ti.kernel
+def both(x: ti.i32) -> ti.i32:
+    return scale(x, "wide") + scale(x, "other")
+"""
+    first = original.replace("x * 2", "x * 11")
+    second = first.replace("x * 3", "x * 17")
+    guard = second.replace('mode == "wide"', 'mode == "other"')
+    cache = tmp_path / "cache"
+    for name, text, expected, restored in (
+        ("cold", original, (3, 2), 0),
+        ("first", first, (3, 11), 1),
+        ("second", second, (17, 11), 1),
+        ("guard", guard, (11, 17), 0),
+        ("clean", second, (17, 11), 0),
+    ):
+        ti.reset()
+        if name == "clean":
+            cache = tmp_path / "clean-cache"
+        path.write_text(text, encoding="utf8")
+        module = importlib.import_module(path.stem)
+        try:
+            output = tmp_path / name
+            ti.aot.export_package(module, output, arch=[ti.cpu], artifact_format="unified-bc-library",
+                                  build_cache=cache, source_root=source)
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["unified_capture_restores"] == restored
+        assert "rebuilt_public_root" not in stats
+        ti.init(arch=ti.cpu, enable_fallback=False)
+        with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
+            assert pkg.host.ordinary(5) == 5 * expected[0]
+            assert pkg.host.wide(5) == 5 * expected[1]
+            assert pkg.host.both(5) == 5 * sum(expected)
+    for member in ("code.tcm", "package.json"):
+        assert (tmp_path / "second" / member).read_bytes() == (tmp_path / "clean" / member).read_bytes()
+
+
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):
     import pytest
     from taichi_forge_runtime.aot import load_package
