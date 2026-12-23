@@ -1001,10 +1001,16 @@ class _GraphObservationArenaLease:
             previous._arena._reuses += 1
         self._previous = None
 
-    def attach(self, completion):
+    def attach(self, completion, *, capture_version=None):
         if self._state is None:
             return None
         state = self._state.attach(completion)
+        # A failed preparation never changes placement. Do not keep a
+        # retired binding or its device allocations alive for a cache hit.
+        if capture_version is not None:
+            state._slot["capture_version"] = weakref.ref(capture_version)
+        else:
+            state._slot.pop("capture_version", None)
         if self._using_probe:
             state._slot["probe_captures"] += 1
         self._state = None
@@ -1225,7 +1231,25 @@ class _GraphObservationArena:
                 "Latest observations require completion-attached readback"
             )
 
-    def acquire(self, *, latest=False):
+    def _free_slot(self, capture_version):
+        # Slots have independent recordings. Reordering a batch of
+        # published bindings need not record every shape in every slot.
+        # Never wait, reclaim, or allocate to honor a preference. A free
+        # packet can still have outstanding scratch use on an idle replay.
+        first = None
+        for slot in self._slots:
+            if slot["state"] is not None:
+                continue
+            if capture_version is None:
+                return slot
+            if first is None:
+                first = slot
+            previous = slot.get("capture_version")
+            if previous is not None and previous() is capture_version and "probe_use" not in slot:
+                return slot
+        return first
+
+    def acquire(self, *, latest=False, capture_version=None):
         if not self.nodes:
             return None
         if latest:
@@ -1233,10 +1257,7 @@ class _GraphObservationArena:
         while True:
             with self._lock:
                 allocated = False
-                slot = next(
-                    (item for item in self._slots if item["state"] is None),
-                    None,
-                )
+                slot = self._free_slot(capture_version)
                 if slot is None and len(self._slots) < self.capacity:
                     slot = self._new_slot()
                     allocated = True
@@ -16644,8 +16665,8 @@ class _GraphInstance:
     def temporary_arena_stats(self):
         return self._temporary_arena.stats
 
-    def acquire_observation_lease(self, *, latest=False):
-        return self._observation_arena.acquire(latest=latest)
+    def acquire_observation_lease(self, *, latest=False, capture_version=None):
+        return self._observation_arena.acquire(latest=latest, capture_version=capture_version)
 
     def bind_observation_buffers(self, bindings):
         for node in self._observation_nodes:
@@ -22563,6 +22584,11 @@ class Graph:
                     if isinstance(executable, _GraphExecutable):
                         for capture in executable.captures:
                             capture.slot_caches = {}
+        self._prefer_capture_slot = (
+            self._slot_local_probes and impl.current_cfg().arch == _ti_core.Arch.vulkan
+            and isinstance(executable, _GraphExecutable)
+            and any(capture.slot_caches is not None for capture in executable.captures)
+        )
         self._rotate_replay_probes = self._slot_local_probes and (indirect_probes or mixed_probes)
         self._allow_unpacked_probe = mixed_probes
         # Keep the capture address stable on straight CUDA replays.
@@ -23508,8 +23534,14 @@ class Graph:
                 # A captured frame can own fresh scratch through the last
                 # current-step read. Mandatory producers also run on idle.
                 early_slot = exact_probe or (latest and not idle and (optional_workspace or rotate_capture))
+                capture_version = None
                 if early_slot:
-                    observation_lease = self._instance.acquire_observation_lease(latest=latest)
+                    if (exact_probe and self._prefer_capture_slot and binding_version is not None
+                            and binding_version.fast_path_qualified):
+                        capture_version = binding_version
+                    observation_lease = self._instance.acquire_observation_lease(
+                        latest=latest, capture_version=capture_version
+                    )
                 skip_workspace = optional_workspace and (
                     not observations or idle or (early_slot and observation_lease is None)
                 )
@@ -23694,7 +23726,7 @@ class Graph:
                         temporary_lease.attach(completion)
                         temporary_lease = None
                     if observation_lease is not None:
-                        observation_state = observation_lease.attach(completion)
+                        observation_state = observation_lease.attach(completion, capture_version=capture_version)
                         observation_lease = None
                     if telemetry_lease is not None:
                         telemetry_state = telemetry_lease.attach(

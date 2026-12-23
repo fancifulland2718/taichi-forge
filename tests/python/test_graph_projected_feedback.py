@@ -198,3 +198,79 @@ def test_projection_feedback_before_first_capture(monkeypatch, capture):
     g.close()
     if capture == "busy":
         assert busy.waited
+
+
+@pytest.mark.parametrize("capacity", [2, 3, 4])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_projection_feedback_reorders_free_slots_only(monkeypatch, capacity):
+    bench = feedback_bench(monkeypatch)
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(capacity))
+    loads = np.array([1, -4, 4096, 0, 32, 0.25], np.float32)
+    steps = 3 * capacity + 4
+    options = SimpleNamespace(size=256, budget=6, reader="rejected", entry=True, trial=True,
+                              fixed_thresholds=True, joint=True, ratio=True, active_change=True,
+                              metric="delta", device_feedback=True)
+    expected, counts, events, field, final = bench.trajectory(options.size, steps, loads)
+    case = bench.Case(options, "ordered", loads, steps)
+    graph, data = case.g, case.data
+    targets = [ti.ndarray(ti.i32, steps + i) for i in range(capacity)]
+    written = [np.full(steps + i, -10000, np.int32) for i in range(capacity)]
+    for array in targets:
+        array.fill(-10000)
+    bindings = [graph.bind(dict(data, metrics=array)) for array in targets]
+    assert all(b.fast_path_qualified and b.revision == 1 for b in bindings)
+    arena = graph._instance._observation_arena
+    pending = []
+
+    def submit(i, index, slot, *, shared=False):
+        if shared:
+            assert graph.request_observation()
+        ticket = graph.submit(bindings[index], observations="exact_and_requested" if shared else True)
+        assert ticket._observation._slot["index"] == slot
+        pending.append((i, ticket))
+        written[index][i] = expected[i]["after"]["delta"]
+
+    def check_batch():
+        for i, ticket in reversed(pending):
+            assert ticket.observations() == expected[i]
+        pending.clear()
+
+    for i in range(capacity):
+        submit(i, i, i)
+    check_batch()
+    for i in reversed(range(capacity)):
+        submit(2 * capacity - 1 - i, i, i, shared=i == capacity - 1)
+    check_batch()
+    assert graph.poll_observations().values == expected[capacity]
+    # An earlier idle replay can still use scratch in a free slot.
+    last = capacity - 1
+    busy = arena._slots[last]["probe_use"] = _Pending()
+    with arena._lock:
+        assert arena._free_slot(bindings[last]._version) is arena._slots[0]
+    assert not busy.waited
+    busy.wait()
+    del arena._slots[last]["probe_use"]
+    # Even a completed exact ticket owns its slot until read or displaced.
+    submit(2 * capacity, last, last)
+    pending[-1][1].wait()
+    for i in range(last):
+        submit(2 * capacity + 1 + i, last, i)
+    assert arena.stats["materializations"] == 2 * capacity
+    check_batch()
+    # A new version does not inherit its predecessor's placement. Write
+    # through an alias of the history. The later version stamp must win.
+    ti.sync()
+    bindings[last].update(metrics=ti.experimental.ndarray_view(data["history"]))
+    assert bindings[last].statistics()["live_retired_versions"] == 0
+    for i in range(3 * capacity, steps):
+        ticket = graph.submit(bindings[last])
+        assert ticket._observation._slot["index"] == 0
+        assert ticket.observations() == expected[i]
+    for actual, want in zip(targets, written):
+        np.testing.assert_array_equal(actual.to_numpy(), want)
+    np.testing.assert_array_equal(data["history"].to_numpy(), [packet["read"]["version"] for packet in expected])
+    np.testing.assert_array_equal(data["counts"].to_numpy(), counts)
+    np.testing.assert_array_equal(data["events"].to_numpy(), events)
+    np.testing.assert_array_equal(data["field"].to_numpy(), field)
+    np.testing.assert_array_equal(data["loads"].to_numpy(), final)
+    graph.close()
