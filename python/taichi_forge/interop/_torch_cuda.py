@@ -68,6 +68,7 @@ def capabilities():
         "retirement_final_read": True,
         "retirement_final_call": True,
         "retirement_final_borrow": True,
+        "retirement_fork": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1446,6 +1447,42 @@ class _FinalResult:
             self._busy = False
 
 
+class _BorrowedResult:
+    """One publication, one cleanup slot, possibly several read tickets."""
+
+    def __init__(self, worker, ready, loans, payload, fresh):
+        self.worker = worker
+        self.ready = ready
+        self.loans = loans
+        self.payload = payload
+        self.fresh = fresh
+        self.remaining = 1
+        self.tails = None
+
+    def fork(self):
+        if self.tails is None:
+            self.versions = tuple(value._version for value in self.fresh)
+            self.tails = {}
+        self.remaining += 1
+
+    def prepare(self, current):
+        for loan in self.loans:
+            loan._resolve()
+        if self.tails is not None and any(v._version != version for v, version in zip(self.fresh, self.versions)):
+            raise RuntimeError("A shared worker result changed version before consumption")
+        if self.worker != current.cuda_stream:
+            current.wait_event(self.ready)
+        for value in self.fresh:
+            value.record_stream(current)
+
+    def fence(self, current, marker):
+        if self.tails is None:
+            return (marker,)
+        # A later prefix subsumes earlier reads on this stream alone.
+        self.tails[current.cuda_stream] = marker
+        return self.tails.values()
+
+
 class _CudaRetirements:
     """Host cleanup for independent owners after their last CUDA reads."""
 
@@ -1458,6 +1495,7 @@ class _CudaRetirements:
         self._limit = limit
         self._pending = {}
         self._borrowed = {}
+        self._tickets = {}
         self._busy = False
         self._closed = False
         self._capacity_waits = 0
@@ -1626,21 +1664,45 @@ class _CudaRetirements:
                 loan._resolve()
             payload = tuple(views) if multiple else views[0]
         (ready,), _ = self._pending[key]
-        self._borrowed[key] = stream.cuda_stream, ready, loans, payload, fresh
+        self._borrowed[key] = _BorrowedResult(stream.cuda_stream, ready, loans, payload, fresh)
+        self._tickets[key] = key
         return key
 
     def _check_tickets(self, tickets):
-        if not tickets or any(type(key) is not object or key not in self._borrowed for key in tickets):
+        if not tickets or any(type(key) is not object or key not in self._tickets for key in tickets):
             raise ValueError("Expected outstanding borrowed tickets from this queue")
         if len(set(tickets)) != len(tickets):
             raise ValueError("Duplicate borrowed ticket")
+
+    def fork(self, *tickets):
+        """Return one additional independent read ticket per outstanding ticket.
+
+        The original tickets stay valid. Fork before exposing the results.
+        Each reader chooses its stream on consume entry. All readers of a
+        publication share one queue slot. Consume or discard every ticket.
+        """
+        with self._operation():
+            self._check_tickets(tickets)
+            copies = tuple(object() for _ in tickets)
+            for ticket, copy in zip(tickets, copies):
+                key = self._tickets[ticket]
+                self._borrowed[key].fork()
+                self._tickets[copy] = key
+            return copies
+
+    def _spend(self, tickets):
+        for ticket in tickets:
+            key = self._tickets.pop(ticket)
+            group = self._borrowed[key]
+            group.remaining -= 1
+            if not group.remaining:
+                del self._borrowed[key]
 
     def discard(self, *tickets):
         """Cancel unconsumed results. Cleanup still waits for their workers."""
         with self._operation():
             self._check_tickets(tickets)
-            for key in tickets:
-                del self._borrowed[key]
+            self._spend(tickets)
 
     @contextmanager
     def consume(self, *tickets):
@@ -1649,46 +1711,37 @@ class _CudaRetirements:
         Yield a tuple in ticket order. Do not retain, mutate or save the
         views, or enqueue work that does not return to this stream.
         Before entry a failed handoff can be retried. Once entered, even
-        partial submission retires the entire batch after this stream.
+        partial submission spends these tickets. Other readers remain live.
         """
         import torch
 
         with self._operation() as current:
             self._check_tickets(tickets)
             with torch.cuda.stream(current):
-                results = []
-                for key in tickets:
-                    worker, ready, loans, payload, fresh = self._borrowed[key]
-                    for loan in loans:
-                        loan._resolve()
-                    if worker != current.cuda_stream:
-                        current.wait_event(ready)
-                    for value in fresh:
-                        value.record_stream(current)
-                    results.append(payload)
+                keys = tuple(self._tickets[t] for t in tickets)
+                groups = {key: self._borrowed[key] for key in keys}
+                for group in groups.values():
+                    group.prepare(current)
+                results = tuple(groups[key].payload for key in keys)
 
-                # Install a conservative fence before exposing any input.
-                # If marking the prefix fails, drain can still wait for the
-                # entire actual consumer stream. Never revert to worker-only.
-                for key in tickets:
-                    del self._borrowed[key]
-                    self._pending[key] = (current,), self._pending[key][1]
+                def fence(marker):
+                    for key, group in groups.items():
+                        self._pending[key] = group.fence(current, marker), self._pending[key][1]
 
-                def seal():
-                    event = current.record_event()
-                    for key in tickets:
-                        self._pending[key] = (event,), self._pending[key][1]
-
+                # On marker failure keep this stream alongside any earlier
+                # independent readers. Never revert to worker-only cleanup.
+                fence(current)
+                self._spend(tickets)
                 try:
-                    yield tuple(results)
+                    yield results
                 except BaseException as error:
                     try:
-                        seal()
+                        fence(current.record_event())
                     except BaseException as marker_error:
                         raise error from marker_error
                     raise
                 else:
-                    seal()
+                    fence(current.record_event())
 
     @contextmanager
     def _final_read(self, stream, cleanup, reads, *, publish=False, borrow=False):
@@ -1821,7 +1874,8 @@ def torch_cuda_retirements(*, limit=8):
         yield queue
     finally:
         queue._closed = True
-        # No view escaped from tickets that were never consumed.
+        # Discard unused tickets, retaining all submitted reader fences.
+        queue._tickets.clear()
         queue._borrowed.clear()
         if queue.pending:
             queue.drain()
