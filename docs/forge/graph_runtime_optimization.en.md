@@ -968,6 +968,9 @@ but ignores short waits. `adaptive_*` also compares short waits.
 `percall_*` keeps adaptive selection and converts capture arguments on
 every sampled step. `comparison.prepared_capture_slots` counts the current
 version's retained destination frames after timing.
+Use `ungrouped_*` to disable only grouping of readback sources.
+`comparison.readback_sources` lists the source count of each allocated
+observation slot after timing. An empty list means no slot was allocated.
 The projection modes use the same counted sweep.
 Use `--load-profile short` or `--load-profile long` to change early exits
 with a fixed budget. `reference_sweeps` reports useful iterations for each
@@ -1237,6 +1240,44 @@ With `--writer device --rounds 8 --samples 192` in the reversed run,
 the two adaptive means were both about 181 µs per step. Waiting for a
 free slot became more frequent (363 to 497 waits). Preparing arguments
 can reduce submission time without improving throughput.
+
+**Fewer CUDA copies for the same exact packet.** An eligible joined
+capture on one automatic workspace lane can share a private array per
+scalar type within each slot. Each pack writes a disjoint slice at its
+original point in the graph. The pinned tail copy reads each array once.
+Freezing a ticket restores the original group order before decoding.
+This preserves repeated reads of a value before and after a write.
+A slot whose views cannot be prepared uses separate buffers. Synchronous
+reads use the actual layout of their slot too.
+
+This applies only to the existing one-to-four-slot CUDA recording with
+attached pinned readback, when grouping removes at least three copies.
+On small retry queues, reducing three sources to one shortened submission
+without consistent whole-step gains. Those queues retain three sources.
+Larger rings, host-visible packs and deferred readback keep their layout.
+
+```sh
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --lanes 4 --writer device --readback exact --rounds 8 --samples 192 --modes guarded_ordered adaptive_ordered ungrouped_ordered
+```
+
+On an RTX 5090, each mode accepted 1,028 steps and rejected 509, including
+the first step. Each read 73,776 bytes. Grouping ten i32 and two f32 values
+reduced the sources from seven to two in each slot. Both adaptive runs
+used 168 masked batches. Excluding the first step, mean / P95 / maximum
+batch times divided by eight changed from 194 / 233 / 1,044 to
+180 / 220 / 816 µs. The guarded graph measured 181 / 200 / 654 µs.
+Median submission fell from 120 to 108 µs per step, and the remaining
+wait and decode took 57 / 55 µs. Slot waits rose from 383 to 601.
+Known persistent storage stayed at 16,860 bytes for both adaptive runs
+versus 8,444 bytes for the guarded graph, excluding driver and host
+metadata. Grouping adds view descriptors and can require reordering
+on the host.
+
+With `--rounds 4 --samples 384`, adaptive means fell from 187 to 176 µs,
+versus 169 µs guarded. Sampling only the last step of each eight-step
+batch gave little benefit (85 to 84 µs). Some host feedback runs and
+larger projections regressed on a busy machine. Compare whole batches
+with the required readers and the strongest available implementation.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
