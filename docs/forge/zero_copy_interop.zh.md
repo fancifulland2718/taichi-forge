@@ -2163,7 +2163,7 @@ with torch.cuda.stream(torch.cuda.Stream()):
     assert [v.item() for v in first.wait()] == [11, 19]
 ```
 
-- 传入非空列表或元组，元素可以是 Torch 自有的紧凑、脱离梯度的 CUDA 张量，可导出的稠密 Forge 数组，或这两类来源的排队读取。各项须非空且同为 i32、i64、f32 或 f64。Torch 来源在当前流上就绪，工作流结果须先接回。无效布局会在消耗排队读取前被拒绝。开始读取后打包或复制失败会消耗这些读取。原生读取的回程依赖提交失败时，Forge 会先等待执行读取的流，再释放保护并抛出异常。
+- 传入非空列表或元组，元素可以是 Torch 自有的紧凑、脱离梯度的 CUDA 张量，可导出的稠密 Forge 数组、其当前 CUDA 导出的紧凑视图，或对这些来源的排队读取。各项须非空且同为 i32、i64、f32 或 f64。Torch 来源在当前流上就绪，工作流结果须先接回。无效布局会在消耗排队读取前被拒绝。开始读取后打包或复制失败会消耗这些读取。原生读取的回程依赖提交失败时，Forge 会先等待执行读取的流，再释放保护并抛出异常。
 - 单个来源直接复制到锁页主机内存，多个来源默认先在 CUDA 上打包。`packed_bytes` 统计写入打包缓冲区的字节数，`host_bytes` 统计传给主机的字节数。应用先前做的打包另计。严格借用和 Vulkan 的 `readback_batch` 行为不变。
 - 入队后可在提交流上复用输入。Forge 默认流承接原生存储的最后一次读取，打包模式在打包后交回，直接复制在最后一次复制后交回。排队读取在消费前保护原字节，不保存历史副本。其他写入者仍需自行排序。
 - `done()` 查询复制事件，`wait()` 等到本次复制完成，后续工作不在等待范围内。默认重复调用返回同一个 CPU 张量元组，保留输入顺序和形状。各次请求独立持有存储。限制未消费请求和保留结果的数量可控制锁页内存。Torch 分配器可以缓存已归还的块。即使没有显式主机等待，首次使用和分配仍有成本。
@@ -2189,6 +2189,34 @@ assert ticket.host_bytes == 24 and ticket.wait() == (1, 2, 3)
 - `as_values=True` 让 `wait()` 按来源顺序把所有元素展开为一个 Python 数值元组。领取成功后票据缓存元组，释放自身对锁页存储及事件的引用。领取失败仍保留引用，允许重试。转换每个元素都要花费 CPU 时间和内存，大结果或需保留形状时宜使用默认张量模式。
 
 运行 `python benchmarks/torch_cuda_readback.py`，再加 `--native` 测试 Forge 计数。加 `--tail-cycles 16000000` 比较主机决策和后续工作全部完成的时间，用 `--reverse` 反向复测。两项基准均使用独立计数存储。`direct` 跳过打包，`values` 还会领取 Python 数值。基准的打包统计包括应用自己做的整理。
+
+### 从复用的前缀和数组读取末项
+
+查询 Torch CUDA 提供方的 `readback_native_views`。多次扫描复用同一原生数组时，每次扫描后立即提交末项回读。下面每次向主机复制 8 字节，不需要额外的设备计数器、发布内核或设备暂存复制。各份结果可稍后按任意顺序取回。
+
+```python
+device = ti.interop.torch_cuda_device()
+prefix = ti.ndarray(ti.i64, 337)
+scan = ti.algorithms.PrefixSumExecutor(337)
+with torch.cuda.stream(torch.cuda.default_stream(device)):
+    view = ti.interop.torch_cuda_view(prefix)
+    tail = view[-1:]
+    tickets = []
+    for weight in (2, 3):
+        view.fill_(weight)
+        scan.run(prefix)
+        tickets.append(ti.interop.torch_cuda_readback([tail], pack=False, as_values=True))
+
+second, first = reversed(tickets)
+assert second.wait() == (1011,) and first.wait() == (674,)
+assert all(t.host_bytes == 8 and t.packed_bytes == 0 for t in tickets)
+```
+
+使用当前运行时通过 `torch_cuda_view` 导出的紧凑、脱离梯度的视图。视图共享原分配，沿用原生数组的流依赖。更换分配后要重新取视图。独立导入同一地址的 DLPack 包装不符合条件。也可以传入对该导出视图的排队读取。在流水线内用 `pipe.readback`，后续阶段可按所选字节范围排序。独立工作流的写入须先接回。
+
+只保存视图不会保存当时的值。下一次覆盖前必须提交回读。每个请求各有完成事件和锁页内存。若多次扫描只想在主机等一次，可以在生产流上逐次显式克隆末项，最后统一回读，另计这些设备复制。非紧凑输入须显式整理或处理拒绝。内核的严格零复制绑定要求不变。
+
+运行 `python benchmarks/torch_cuda_prefix_readback.py`，对照上述两种路径、发布内核、复用锁页缓冲区和整数组回读。用 `--size` 和 `--views` 改变一次决策的工作量。
 
 ### 回读流水线阶段写入的计数
 

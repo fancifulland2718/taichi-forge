@@ -3608,7 +3608,8 @@ with torch.cuda.stream(torch.cuda.Stream()):
 ```
 
 - Pass a nonempty list or tuple of compact, detached CUDA tensors owned by
-  Torch, exportable dense Forge arrays, or pending reads of either. Use
+  Torch, exportable dense Forge arrays, compact views of their current
+  CUDA exports, or pending reads of these sources. Use
   nonempty inputs of one type, i32, i64, f32 or f64. Supply Torch values
   ready on the current stream. Join worker outputs before submission.
   Invalid layouts fail before pending reads are consumed. Once the read
@@ -3665,6 +3666,51 @@ time to finish later work. Repeat with `--reverse` for the other order.
 Both benchmarks use separate counters. `direct` skips packing and
 `values` also requests Python numbers. Reported packing includes the
 application's own staging.
+
+### Read the end of a shared prefix sum
+
+Check `readback_native_views` in the Torch CUDA provider. When successive
+scans overwrite one native buffer, request the count after each scan.
+The example takes one eight-byte host copy per scan without a separate
+device counter, publication kernel or staging copy. The tickets may be
+consumed later in either order.
+
+```python
+device = ti.interop.torch_cuda_device()
+prefix = ti.ndarray(ti.i64, 337)
+scan = ti.algorithms.PrefixSumExecutor(337)
+with torch.cuda.stream(torch.cuda.default_stream(device)):
+    view = ti.interop.torch_cuda_view(prefix)
+    tail = view[-1:]
+    tickets = []
+    for weight in (2, 3):
+        view.fill_(weight)
+        scan.run(prefix)
+        tickets.append(ti.interop.torch_cuda_readback([tail], pack=False, as_values=True))
+
+second, first = reversed(tickets)
+assert second.wait() == (1011,) and first.wait() == (674,)
+assert all(t.host_bytes == 8 and t.packed_bytes == 0 for t in tickets)
+```
+
+Use compact, detached views of the current runtime's `torch_cuda_view`
+export. Each view shares the allocation and its native stream ordering.
+Recreate it when replacing the allocation. A separate DLPack import of
+the same pointer is ineligible. A pending read of such a canonical view
+works too. On a pipeline use `pipe.readback` so later stages see the
+selected byte ranges. For independent worker writes, join them first.
+
+An alias alone does not capture a value. Submit before the next overwrite.
+Each request has its own completion and pinned storage. If you need a
+single host wait for several successive scans, explicitly clone each
+tail on the producer stream and read the copies together. Count those
+device copies separately. For noncompact views, explicitly arrange a
+compact input or handle the rejection. Neither path changes strict
+zero-copy kernel binding.
+
+Run `python benchmarks/torch_cuda_prefix_readback.py` to compare both
+routes with a publication kernel, a reusable pinned buffer and full-array
+readback. Change `--size` and `--views` to vary the cost of each decision.
 
 ### Reading counters written by a pipeline stage
 

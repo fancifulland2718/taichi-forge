@@ -368,3 +368,24 @@ def test_readback_releases_reservations_on_failed_registration(monkeypatch):
     assert not read.closed
     ti.interop.torch_cuda_zero(y)
     assert ti.interop.torch_cuda_readback((read, y), as_values=True).wait() == (1, 1, 0, 0)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_readback_native_view_requires_current_runtime_after_reset():
+    torch = _torch()
+    data = ti.ndarray(ti.i64, 32)
+    tail = ti.interop.torch_cuda_view(data)[-1:]
+    tail.fill_(19)
+    completed = ti.interop.torch_cuda_readback([tail], as_values=True)
+    assert completed.wait() == (19,)
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    other = ti.interop.defer_torch_cuda_read(torch.ones(1, dtype=torch.int64, device="cuda"))
+    with pytest.raises(ValueError, match="current Forge CUDA export"):
+        ti.interop.torch_cuda_readback([other, tail])
+    assert not other.closed
+    fresh = ti.ndarray(ti.i64, 32)
+    current = ti.interop.torch_cuda_view(fresh)[-1:]
+    current.fill_(23)
+    assert ti.interop.torch_cuda_readback([other, current], as_values=True).wait() == (1, 23)
+    assert completed.wait() == (19,)

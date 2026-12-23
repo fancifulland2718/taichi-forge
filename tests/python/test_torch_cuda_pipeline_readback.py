@@ -334,8 +334,9 @@ def test_manual_retirement_preserves_unfinished_peer_and_live_reservation(monkey
         pending.close()
 
 
+@pytest.mark.parametrize("tail_only", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_ticket_wait_releases_last_native_pin_even_before_pipeline_exit(monkeypatch):
+def test_ticket_wait_releases_last_native_pin_even_before_pipeline_exit(monkeypatch, tail_only):
     torch = _torch()
     side = torch.cuda.Stream()
     with ti.interop.torch_cuda_pipeline() as pipe:
@@ -344,7 +345,7 @@ def test_ticket_wait_releases_last_native_pin_even_before_pipeline_exit(monkeypa
         ti.sync()
         before = core.query_int64("cuda_async_free_calls")
         with torch.cuda.stream(side):
-            request = pipe.readback([a])
+            request = pipe.readback([ti.interop.torch_cuda_view(a)[-1:] if tail_only else a])
         del a
         gc.collect()
 
