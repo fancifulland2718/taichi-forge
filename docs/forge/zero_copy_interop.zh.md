@@ -623,7 +623,7 @@ assert y.sum().item() == 240
 
 - 进入作用域和查询时都可传入预期的 Torch 设备。查询检查本线程最内层作用域、当前运行时代次和两个框架的实际绑定。作用域外、换设备或换流后查询会报错。查询不会修复绑定或插入等待。有意换流时，用嵌套作用域重新绑定，在实际使用处查询。
 - 保持物理流的所有者存活。裸句柄可能复用。若计划跨调用使用，保留其 Warp 流，下次用 `expected=plan.stream` 进入。缓存键、淘汰、工作区寿命和共享启动参数的串行修改仍由应用负责。
-- 独立可微前向应把单流保存组留在收集流上。工作流组外另用 `torch_cuda_saved_values()` 收集工作流保存值。工作流返回后，每次联合反向都在收集流上用 `group_saves.consume(also=(worker_saves,))`。保存钩子自身不负责排序。运行 `python benchmarks/torch_cuda_warp_workspace.py --workers`，在两个流各有工作区池、两次反向的条件下比较直接传流和现场查询。基准用调用流上的共享视图让梯度先合并再到达共同叶子。
+- 联合反向时可用 `torch_cuda_workers(saves=group)` 加入外层受保护的保存组。分开收集时，工作流汇合后将各份记录传给 `group.consume(also=...)`。单独套一层 `torch_cuda_saved_values()` 会漏掉内层钩子的保存值。运行 `python benchmarks/torch_cuda_warp_workspace.py --workers`，在两个流各有工作区池、两次反向的条件下比较直接传流和现场查询。基准用调用流上的共享视图让梯度先合并再到达共同叶子。
 
 ### 先记录命令，离开读者作用域后再提交
 
@@ -1235,7 +1235,7 @@ torch.testing.assert_close(diagnostic, torch.full_like(src, 9))
 
 ### 合并多次前向的损失
 
-一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。所有这些前向和反向都要在同一 CUDA 设备、同一条流上执行。
+一次反向用到多次独立保护的前向时，把相关保存记录一起传入。即使反向途中释放了最后一份保存引用，Forge 也会等这次读完再写。下例的前向和反向在同一 CUDA 设备和流上执行。需要独立工作流时，参见下文 `saved_group_workers` 示例。
 
 ```python
 with torch.cuda.stream(stream):
@@ -1278,9 +1278,9 @@ with torch.cuda.stream(stream):
 torch.testing.assert_close(dw, torch.full_like(dw, 10))
 ```
 
-- 默认只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。没有收集过任何 CUDA 保存值时，`consume()` 会拒绝执行。已有部分记录时，组无法判断是否还有遗漏。
+- 默认只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。`consume()` 要求组中收集过 CUDA 保存值或仍有工作区标记持有 `fixed_reads`。后者的保存计数可以为零。已有部分记录时，组无法判断是否还有遗漏。
 - 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块可以自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
-- 在同一线程、设备和流上收集及消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
+- 在同一线程、设备和流上建立组并消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
 - 组不安排不同流之间的梯度累积。两条流同时持有引用同一叶节点的计算图时，Torch 可能增加同步。已知最后使用者且能保证原值不被提前覆盖时，可继续直接借用。
 
 用 `python benchmarks/torch_cuda_joint_backward.py --alternate` 在隔步加入第三个分支的条件下比较手工排序、列出保存记录和按组收集。
@@ -1311,6 +1311,40 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
 - 组可选择同设备的稠密步幅 Torch 张量、合格的 Forge 数组、Torch CUDA 直接导入或尚未消费的延迟读取。选择范围和保存范围都包含步幅空隙。选中延迟读取会将存储保留到组作用域结束，读取仍待消费。已进入读取阶段时请传解析出的张量。保持存储尺寸固定。其他读者和没有快照的保存值仍会阻止提前复用。
 - 组不安排前向顺序，也无法发现隐藏写入。仍须声明访问，交回工作流，在收集时的流上交接每次反向。其他线程或第三方保存钩子可能绕过收集。作用域内避免使用检查点重算、图捕获和运行时重置。
 - Torch CUDA 能力字段为 `saved_group_protection` 和 `saved_group_snapshot`。运行 `python benchmarks/torch_cuda_group_reuse.py` 比较双缓冲、手工克隆、立即消费并保护反向及两种排队交接，覆盖独立当步读取和逆序反向。
+
+#### 联合反向时收集工作流保存值
+
+模块可以保留自己的 Forge 保存钩子，只返回计算结果。下例在调用流保存一个输入，两条工作流各保存一份权重引用。Torch CUDA 能力项为 `saved_group_workers`。
+
+```python
+device = ti.interop.torch_cuda_device()
+left, right = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+x = torch.full((64,), 3.0, device=device, requires_grad=True)
+weight = torch.full_like(x, 2.0)
+
+
+def term(image, w):
+    with ti.interop.torch_cuda_saved_values():
+        return (image * w).sum()
+
+
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    image = x.square()
+    with ti.interop.torch_cuda_workers(saves=group) as workers:
+        a = workers.apply(left, term, image, weight)
+        b = workers.apply(right, term, image, weight)
+    loss = a + 2 * b
+
+assert group.saved_count == 3 and group.snapshot_bytes == 0
+with group.consume():
+    (grad,) = torch.autograd.grad(loss, x)
+assert grad.eq(36).all()
+```
+
+- 在收集线程、设备和流上传入当前唯一活跃的 `torch_cuda_saved_group(protect=True)`。只允许通过该工作流组进入相应的流。即使已经部分汇合，也要先退出整个工作流组，再在收集流上用 `consume()` 包住每次反向。所用自动微分算子须把反向工作交回收集流。
+- `apply` 负责前向依赖和分配器登记。使用 `on` 时自行管理存储寿命。另有外部读取时须声明并保护到末读。第三方保存钩子可能绕过收集。
+- 要显式复制工作流保存的权重，可在前向开始前给外层保存组传入 `snapshot=(weight,)`。前向后在调用流上替换保存值需要给原工作流的反向另加依赖，因此 `snapshot_saved` 命中工作流保存值时整批拒绝。只命中调用流保存值时仍可按需复制。工作区单独持有的别名请用 `fixed_reads` 声明并保持到反向读完。即使自定义算子只保存 CPU 标记，声明时也会检查实际前向流。
+- 运行 `python benchmarks/torch_cuda_warp_workspace.py --worker-saves`。没有模块内钩子时比较分开收集与合并收集（`split`、`joined`），有内层钩子时比较逐模块导出记录与直接合并（`manual`、`nested`）。
 
 #### 模块在反向中使用独立包装的保存值
 

@@ -1021,11 +1021,10 @@ assert y.sum().item() == 240
   outlives a call, keep its Warp stream and enter the next scope with
   `expected=plan.stream`. The application still owns cache keys, eviction,
   workspace lifetimes and serialization of shared launch parameters.
-- For independent differentiable forwards, keep single-stream saved groups
-  on their collecting stream. Collect worker saves separately with
-  `torch_cuda_saved_values()` around the worker group. After joining the
-  workers, use `group_saves.consume(also=(worker_saves,))` on the collecting
-  stream for each joint backward. The save hook alone does not order work.
+- For a joint backward, pass the enclosing protected saved group as
+  `torch_cuda_workers(saves=group)`. If you collect worker saves separately,
+  pass each record in `group.consume(also=...)` after joining. An outer
+  `torch_cuda_saved_values()` alone misses saves under inner hooks.
   Run `python benchmarks/torch_cuda_warp_workspace.py --workers` to compare
   passing a stream and looking it up with two worker pools and two reverse
   passes. The benchmark uses a caller-stream view to join gradients before
@@ -2696,7 +2695,8 @@ torch.testing.assert_close(diagnostic, torch.full_like(src, 9))
 When one backward uses several protected forwards, pass their scopes together.
 This gives Forge one return dependency even if autograd releases the last
 reference to a saved tensor inside backward. Use the same CUDA device and
-stream for all these forwards and their backward.
+stream for the example below. For independent worker forwards, see
+the joined worker example under `saved_group_workers` below.
 
 ```python
 with torch.cuda.stream(stream):
@@ -2757,13 +2757,14 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
 
 - The default group observes CUDA saves made through Forge hooks while it is
   active. Unguarded operations, earlier saves and saves on other threads
-  are outside its scope. Consumption raises if the group never collected a
-  CUDA save. A nonzero count cannot establish that every module participated.
+  are outside its scope. Consumption requires a CUDA save or live
+  `fixed_reads` on a workspace marker. The latter can have a zero save
+  count. A nonzero count cannot establish that every module participated.
 - The group tracks live saves without keeping the graph alive, including
   after a partial forward or discarded output. Modules can choose local
   snapshots. Nested groups count shared snapshots independently without
   making another copy.
-- Collect and consume on one thread, device and stream. Enter
+- Open the group and consume on one thread, device and stream. Enter
   `group.consume()` for each backward. Use
   `group.consume(pipeline=pipe, reads=(late,))` for a staged read with late
   inputs. This orders all surviving saves in the group, even branches the
@@ -2826,6 +2827,58 @@ torch.testing.assert_close(dw, torch.full_like(dw, 6))
   capabilities. Run `python benchmarks/torch_cuda_group_reuse.py` to
   compare two buffers, a manual clone, immediate protected use and two
   queued paths with a separate current reader and reverse backward.
+
+#### Collect worker saves for a joint backward
+
+A module can keep its own Forge save hook and return just its result.
+Here the caller saves one input and the two workers each save a weight.
+Check the Torch CUDA capability `saved_group_workers`.
+
+```python
+device = ti.interop.torch_cuda_device()
+left, right = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+x = torch.full((64,), 3.0, device=device, requires_grad=True)
+weight = torch.full_like(x, 2.0)
+
+
+def term(image, w):
+    with ti.interop.torch_cuda_saved_values():
+        return (image * w).sum()
+
+
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    image = x.square()
+    with ti.interop.torch_cuda_workers(saves=group) as workers:
+        a = workers.apply(left, term, image, weight)
+        b = workers.apply(right, term, image, weight)
+    loss = a + 2 * b
+
+assert group.saved_count == 3 and group.snapshot_bytes == 0
+with group.consume():
+    (grad,) = torch.autograd.grad(loss, x)
+assert grad.eq(36).all()
+```
+
+- Pass the sole active `torch_cuda_saved_group(protect=True)` on its
+  collecting thread, device and stream. Only the streams entered through
+  these workers participate. Finish the entire worker group before each
+  `consume()`, even after a partial join. Run each backward on the
+  collecting stream with autograd operations that return their work to it.
+- `apply` handles the forward dependencies and allocator registration.
+  With `on`, manage storage lifetime yourself. Declare any external reads
+  through their last use. Other hook implementations can hide saves.
+- To copy a worker operand explicitly, select it with `snapshot=(weight,)`
+  on the enclosing group before forward. Late replacement on the caller
+  would need an extra dependency to the original worker for backward.
+  Selecting any worker save in `snapshot_saved` rejects the whole request.
+  Caller-only saves remain eligible. Declare aliases held independently
+  by a workspace in `fixed_reads` and keep them stable through backward.
+  The declaration checks the active forward stream even if the custom
+  function saves only a CPU marker.
+- Run `python benchmarks/torch_cuda_warp_workspace.py --worker-saves`.
+  Compare separate and joined collection without inner hooks (`split`,
+  `joined`) and with module hooks (`manual`, `nested`). Only `manual`
+  requires both modules to export their records.
 
 #### When a module saves an independent wrapper
 
