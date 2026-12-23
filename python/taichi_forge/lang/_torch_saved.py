@@ -293,8 +293,9 @@ class _ReadIndex:
 class _ReadStage:
     """One nestable set of declared inputs, indexed only if a save needs it."""
 
-    def __init__(self, tensors):
+    def __init__(self, tensors, *, shared=None):
         self.tensors = tensors
+        self.shared = shared
         self.ranges = None
         self.index = None
 
@@ -364,12 +365,20 @@ def _workspace_reads(pending):
 def _select_saves(groups, targets, device):
     from taichi_forge.lang import impl
 
+    stages = getattr(_collectors, "reads", ())
     if (
         getattr(_collectors, "stack", ())
         or getattr(_collectors, "consuming", False)
-        or getattr(_collectors, "reads", ())
+        or any(stage.shared is None for stage in stages)
     ):
         raise RuntimeError("Snapshot saved values between stages, outside forward and backward")
+    # An explicit multi-stage loan remains pinned through its return
+    # event. Neither a requested write nor the full save selected by a
+    # partial write may touch that loan. Ordinary stages still block all.
+    shared = tuple(bounds for stage in stages for bounds in stage.shared)
+    del stages
+    if shared and any(_overlaps(bounds, targets) for bounds in shared):
+        raise RuntimeError("Snapshot would overlap a read shared across stages")
     if not isinstance(groups, (tuple, list)):
         raise TypeError("Pass saved groups as a tuple or list")
     selected = {}
@@ -390,7 +399,10 @@ def _select_saves(groups, targets, device):
                 for workspace in pack.workspaces:
                     if any(_overlaps(span(t), targets) for t in workspace.tensors):
                         raise RuntimeError("A late snapshot cannot redirect a backward workspace")
-                if _overlaps(span(pack.tensor), targets):
+                bounds = span(pack.tensor)
+                if _overlaps(bounds, targets):
+                    if shared and _overlaps(bounds, shared):
+                        raise RuntimeError("Saved value overlaps a read shared across stages")
                     reason = pack.snapshot_error()
                     if reason:
                         raise RuntimeError(reason)

@@ -72,6 +72,7 @@ def capabilities():
         "deferred_batch_read": True,
         "strided_deferred_read": True,
         "declared_access": True,
+        "reads_across_stages": True,
         "readback": True,
         "pipeline_readback": True,
         "pipeline_retire_completed": True,
@@ -1054,7 +1055,7 @@ def _consume_deferred(order, deferred, *, bindings=None):
             for item in deferred:
                 value = item._resolve()
                 if bindings is not None and value is not bindings[item]:
-                    raise RuntimeError("Deferred read changed during worker submission")
+                    raise RuntimeError("Deferred read changed during submission")
             for item in deferred:
                 item._active = True
             entered = True
@@ -1289,7 +1290,7 @@ def _readback(sources, pipeline, pack, as_values):
     return _CudaReadback(event, host, shapes, sizes, packed, copies, as_values, pipeline, current.cuda_stream)
 
 
-def torch_cuda_access(*tensors, reads=(), writes=()):
+def torch_cuda_access(*tensors, reads=(), writes=(), across_stages=False):
     """Order a Torch operation between ordinary Forge CUDA submissions.
 
     Use reads and writes instead of positional arguments to check writes
@@ -1300,18 +1301,30 @@ def torch_cuda_access(*tensors, reads=(), writes=()):
     tensors in order. Torch-only scopes yield None. Enqueue all external work
     on the current Torch stream inside the scope. On exit the Forge default
     stream waits for that work, including on exceptions. No host wait.
+
+    Set across_stages=True with only deferred reads to lend their values
+    to several operations on this stream. The outer scope remains read-only
+    and consumes the handles on exit. Between operations a pipeline may
+    snapshot saved values disjoint from these reservations. This does not
+    order other streams, relax nested stages or permit overlapping writes.
     """
-    return _torch_access(tensors, reads, writes)
+    if type(across_stages) is not bool:
+        raise TypeError("across_stages must be a bool")
+    return _torch_access(tensors, reads, writes, across_stages=across_stages)
 
 
 @contextmanager
-def _torch_access(tensors, reads, writes, *, backward=False):
+def _torch_access(tensors, reads, writes, *, backward=False, across_stages=False):
     import torch
 
     prog, device, current, default = _streams()
     deferred = []
     if not isinstance(reads, (tuple, list)) or not isinstance(writes, (tuple, list)):
         raise TypeError("Pass reads and writes as tuples or lists")
+    if across_stages:
+        reads, writes = tuple(reads), tuple(writes)
+        if tensors or writes or not reads or not all(isinstance(item, _DeferredRead) for item in reads):
+            raise TypeError("Use only deferred reads across stages")
     declared = bool(reads or writes)
     if declared:
         if tensors:
@@ -1335,10 +1348,14 @@ def _torch_access(tensors, reads, writes, *, backward=False):
     if backward:
         order = _disjoint_order(order, sources, targets, "Backward")
     if deferred:
-        order = _consume_deferred(order, deferred)
+        # A nested snapshot during registration can rebind a reservation
+        # before the return dependency has been installed.
+        bindings = dict(zip(deferred, sources)) if across_stages else None
+        order = _consume_deferred(order, deferred, bindings=bindings)
     if declared and not backward:
-        with _torch_saved.external_access(sources, targets), order, _torch_saved._ReadStage(sources):
-            yield resolved if converted else None
+        with _torch_saved.external_access(sources, targets) as spans, order:
+            with _torch_saved._ReadStage(sources, shared=spans if across_stages else None):
+                yield resolved if converted else None
     elif deferred:
         with order, _torch_saved._ReadStage(tuple(item.tensor for item in deferred)):
             yield resolved
