@@ -2771,10 +2771,13 @@ When a cotangent is ready at backward entry, pass it directly in
 writes cannot overwrite it during allocator registration, even during
 registration of an earlier operand. The same protection applies to
 declared inputs of `torch_cuda_access`, `pipe.access`, `pipe.apply`
-and `pipe.defer_call`. Existing destinations declared in `writes` or
-`out` also exclude checked readers. Protection covers registration
-through the return dependency or pipeline stage event. Continue to order
-later users through the pipeline. A stage event can still be pending.
+and `pipe.defer_call`. Protection covers registration through the return
+dependency or pipeline stage event. Existing backward destinations,
+`torch_cuda_access` writes and `pipe.apply` outputs also exclude checked
+readers. In plain `pipe.access`, destinations exclude reentry through
+admission. The body then owns the declared writes and can run a checked
+Graph. Continue to order later users through the pipeline. A stage event
+can still be pending.
 
 For an earlier producer or a gap between stages, reserve the value at
 production with `defer_torch_cuda_read` or `pipe.defer_results` and pass

@@ -168,18 +168,24 @@ def test_pipeline_guards_borrowed_result_until_next_reader(monkeypatch, defer):
         with pytest.raises(ti.interop.TorchCudaReservedWriteError):
             ti.interop.torch_cuda_zero(y)
 
+    def register():
+        visit()
+        if not defer:
+            with pytest.raises(RuntimeError, match="external write"):
+                with ti.interop.torch_cuda_access(reads=(result,)):
+                    pytest.fail("exposed a destination during registration")
+
     with ti.interop.torch_cuda_pipeline() as pipe:
         with monkeypatch.context() as patch:
-            first = _observe_registration(torch, patch, visit)
+            first = _observe_registration(torch, patch, register)
             if defer:
                 (pending,) = pipe.defer_call(lambda a, b: b[1:], x, y)
             else:
                 with pipe.access(reads=(x, y), writes=(result,)):
                     visit()
-                    with pytest.raises(RuntimeError, match="external write"):
-                        with ti.interop.torch_cuda_access(reads=(result,)):
-                            pytest.fail("exposed an unfinished output")
-                    result.copy_(x + y)
+                    # The declared writer now owns the destination.
+                    ti.interop.torch_cuda_zero(result)
+                    result.add_(x + y)
                     (pending,) = pipe.defer_results(y[1:])
             assert first == [x.data_ptr()]
         with pytest.raises(ti.interop.TorchCudaReservedWriteError):

@@ -1535,6 +1535,19 @@ def _stage_guard(sources, targets, writes, disjoint):
 
 
 @contextmanager
+def _enter_writing_stage(order, tensors, stream, targets):
+    # A plain pipeline stage can delegate the declared write to a
+    # checked Graph. Keep callbacks out through admission, then let
+    # the implementation in the body perform its own access checks.
+    with ExitStack() as entered:
+        with _torch_saved.reserve_ranges((), targets):
+            for tensor in tensors:
+                tensor.record_stream(stream)
+            entered.enter_context(order)
+        yield
+
+
+@contextmanager
 def _backward_access(tensors, writes, pipeline, saved_inputs):
     if pipeline is None:
         with _torch_access((), tensors, writes, saved_inputs=saved_inputs) as resolved:
@@ -3387,8 +3400,9 @@ class _TorchCudaPipeline:
 
     @contextmanager
     def access(self, *, reads=(), writes=()):
-        """Declare in-place uses as writes. Checked reentrant operations
-        must respect these ranges from registration through the stage event.
+        """Declare in-place uses as writes. Reads remain protected through
+        the stage event. Writes exclude reentry during registration and
+        admission, then the body owns them and may dispatch a checked Graph.
         With a Forge ndarray, Torch import or deferred read, yield
         resolved tensors in reads-then-writes order.
         """
@@ -3642,11 +3656,17 @@ class _TorchCudaPipeline:
                     _torch_saved.check(bounds)
             if saved_inputs and not targets and not _torch_saved._external_writes:
                 sources = sources[saved_inputs:]
-            with _stage_guard(sources, targets, writes, disjoint):
-                for tensor in reads + writes:
-                    tensor.record_stream(stream)
+            delegate = writes and not disjoint
+            with _stage_guard(sources, () if delegate else targets, writes, disjoint):
                 order = self._stage(stream, ranges)
-                with _consume_deferred(order, deferred) if deferred else order:
+                if deferred:
+                    order = _consume_deferred(order, deferred)
+                if delegate:
+                    order = _enter_writing_stage(order, reads + writes, stream, targets)
+                else:
+                    for tensor in reads + writes:
+                        tensor.record_stream(stream)
+                with order:
                     self._pin_foreign(stream, reads, writes)
                     self._active_access = stream, ranges, reads, writes, origins
                     try:
