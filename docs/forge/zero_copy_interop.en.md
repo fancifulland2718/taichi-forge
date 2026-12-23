@@ -1788,6 +1788,59 @@ Run `python benchmarks/torch_cuda_worker_results.py` and repeat with
 `--reverse` to compare single-stream execution, fixed events, `on` and
 `apply` for two gradients feeding a Forge update.
 
+#### Returning a saved activation from a worker
+
+With `worker_saved_outputs`, the same `apply` can return an image and
+its loss even when the forward saved the image for backward. There is
+no extra image allocation or pack. Joining the loss publishes both outputs.
+
+```python
+x = torch.zeros(32, device="cuda", requires_grad=True)
+worker = torch.cuda.Stream()
+
+
+def render(t):
+    image = t.sigmoid()
+    return image, image.square().sum()
+
+
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    with ti.interop.torch_cuda_workers(saves=group) as workers:
+        image, score = workers.apply(worker, render, x)
+        workers.join(score)
+        observed = image.detach().mean()
+
+with group.consume():
+    (dx,) = torch.autograd.grad(score, x)
+ti.interop.torch_cuda_zero(image.detach())
+assert observed.item() == 0.5 and dx.eq(0.25).all()
+```
+
+- Until the join or group exit, checked reads and writes of the result
+  are blocked. `join_reads(x)` alone only returns the input. After joining,
+  checked writes to saved spans remain blocked through their last use.
+  Retaining the graph can extend this protection. A disjoint Torch write
+  can still change a saved view's shared version counter.
+- Only saves made within this operation, including nested modules and
+  fixed workspace reads, can participate. Each overlapping reservation
+  must still belong to that forward and share the result's Torch storage.
+  Earlier saves, independent read loans and separately imported DLPack
+  aliases cannot be used to establish this. The checks for fresh results,
+  preallocated `out=` destinations and explicit copies are unchanged.
+- Finish any nested workers before returning. Keep all aliases stable.
+  Use a separate handoff for another consumer stream and finish external
+  reads before reuse. A failed join retains the pending result fence.
+  After a submission failure, leave the worker group before recovery.
+
+Shared autograd leaves across streams can add Torch dependencies even
+after the worker has joined. Forge keeps the original graph. Detaching
+each branch to create separate leaves changes where gradients accumulate.
+Consider this only for independent derivatives explicitly combined by
+the caller. Fewer device waits alone do not imply lower step time.
+
+Run `python benchmarks/torch_cuda_worker_publication.py` to compare
+`apply`, manual registration inside `on` and an explicit image clone.
+
 ### Reading a Forge array on a worker
 
 When `worker_forge_inputs` is true in the `torch_cuda` provider, pass an

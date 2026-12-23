@@ -1689,6 +1689,40 @@ with torch.cuda.stream(torch.cuda.default_stream()):
 
 运行 `python benchmarks/torch_cuda_worker_results.py`，再加 `--reverse` 重跑，比较两份梯度反馈给 Forge 时的单流、固定事件、`on` 和 `apply`。
 
+#### 工作流返回反向保存的图像
+
+能力项 `worker_saved_outputs` 可用时，即使前向已为反向保存图像，同一次 `apply` 仍能返回原图和损失，无需额外分配图像或打包。接回损失时，同次调用的图像也可读取。
+
+```python
+x = torch.zeros(32, device="cuda", requires_grad=True)
+worker = torch.cuda.Stream()
+
+
+def render(t):
+    image = t.sigmoid()
+    return image, image.square().sum()
+
+
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    with ti.interop.torch_cuda_workers(saves=group) as workers:
+        image, score = workers.apply(worker, render, x)
+        workers.join(score)
+        observed = image.detach().mean()
+
+with group.consume():
+    (dx,) = torch.autograd.grad(score, x)
+ti.interop.torch_cuda_zero(image.detach())
+assert observed.item() == 0.5 and dx.eq(0.25).all()
+```
+
+- 显式接回或退出工作流组前，受检查的读写均不能访问结果。`join_reads(x)` 只交回输入。接回后，反向保存的范围仍拒绝受检查写入，直到最后使用完成。保留计算图会延长保护。即使写入的字节不重叠，Torch 写入仍可能改变保存视图共享的版本计数。
+- 只接纳此次操作中产生的保存记录，包括嵌套模块和工作区固定读取。每一份重叠保留都须仍属本次前向，且与结果共享同一份 Torch 存储。早先的保存、独立读凭据或另外导入的 DLPack 别名都不能充当该证明。新分配结果、预分配 `out=` 目标和显式复制的检查保持不变。
+- 返回前接回嵌套工作流，保持别名绑定稳定。其他消费流仍需独立交接，复用前须完成外部末读。接回失败时仍会保护待交付结果。提交失败后先退出工作流组再恢复。
+
+即使工作流已接回，多个流共享叶节点时，Torch 仍可能增加依赖。Forge 保留原计算图。分支分别分离并创建新叶节点会改变梯度累积位置，仅在调用方独立求导并明确合并各分支梯度时考虑。设备等待次数减少不能单独证明整步变快。
+
+运行 `python benchmarks/torch_cuda_worker_publication.py` 可比较 `apply`、在 `on` 内手工登记和显式克隆图像的整步代价。
+
 ### 在工作流上读取 Forge 数组
 
 当 `torch_cuda` 提供方的 `worker_forge_inputs` 为真时，可将能导出且不带 Forge 梯度的稠密 CUDA `ti.ndarray` 直接传给 `apply`。算子收到共享同一存储的 Torch 张量，只允许读取。即使已有 `torch_cuda_view`，这里也要传数组本身。单独的包装张量无法证明谁负责释放存储，接口也不会隐式转成 Torch 自有存储。
