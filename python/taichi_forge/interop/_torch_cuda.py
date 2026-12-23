@@ -81,6 +81,7 @@ def capabilities():
         "retirement_command_limit": True,
         "retirement_submit_read": True,
         "retirement_adopt_result": True,
+        "retirement_adopt_results": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1619,6 +1620,11 @@ class _FinalResult:
             return self._result
 
 
+def _close_loans(loans):
+    for loan in loans:
+        loan.close()
+
+
 class _BorrowedResult:
     """One publication, one cleanup slot, possibly several read tickets."""
 
@@ -1949,13 +1955,20 @@ class _CudaRetirements:
                         failures[0].add_note(f"Additional CUDA retirement failure: {other!r}")
                 raise failures[0]
 
-    def _make_room(self):
-        if self.pending >= self._limit and not self._collect():
-            for key in self._pending:
+    def _make_room(self, count=1):
+        if self.pending + count <= self._limit:
+            return
+        # Open publications cannot be collected. Refuse an impossible
+        # batch without running unrelated cleanups or waiting on events.
+        if len(self._borrowed) + count > self._limit:
+            raise RuntimeError("Queue full of borrowed results. Consume or discard before submitting")
+        self._collect()
+        if self.pending + count > self._limit:
+            for key in tuple(self._pending):
                 if key not in self._borrowed:
                     self._release(key, wait=True, capacity=True)
-                    return
-            raise RuntimeError("Queue full of borrowed results. Consume or discard before submitting")
+                    if self.pending + count <= self._limit:
+                        break
 
     def final_read(self, stream, cleanup, *, reads):
         """Submit one final read on a worker and retire its independent owner.
@@ -2002,46 +2015,63 @@ class _CudaRetirements:
         On failure the result remains available. As for final_borrow,
         require untransformed views with version counters.
         """
+        return self.adopt_results(result)[0]
+
+    def adopt_results(self, *results):
+        """Transfer fresh results together into ordered read-only tickets.
+
+        Each result uses one owner slot and its own producer event. If
+        admission fails, no new ticket is issued and none of the supplied
+        results is spent. Earlier producers and cleanups are not undone.
+        Pass distinct results and consume or discard every returned ticket.
+        """
         import torch
 
-        if not isinstance(result, _FinalResult):
-            raise TypeError("Expected a fresh final result")
+        if not results or not all(isinstance(r, _FinalResult) for r in results):
+            raise TypeError("Expected one or more fresh final results")
         if self._closed:
             raise RuntimeError("CUDA retirement queue is closed")
+        if len(results) > self._limit:
+            raise ValueError("Result batch exceeds the queue owner limit")
 
-        loans = []
-
-        def release():
-            for loan in loans:
-                loan.close()
-
-        key = object()
-        with result._handoff(), self._operation():
-            for value in result._values:
-                _check_deferred(value, self._device, torch, True)
-                _torch_saved.check(_torch_saved.span(value))
+        keys = tuple(object() for _ in results)
+        staged = []
+        # Lock the entire batch before metadata checks or capacity
+        # callbacks can reenter a later result. Commit only after the
+        # receiving queue has restored the caller stream.
+        with ExitStack() as transfers:
+            for result in results:
+                transfers.enter_context(result._handoff())
             try:
-                # Keep private aliases separate from the wrappers exposed
-                # to readers. Repeated or overlapping outputs share a slot.
-                for value in result._values:
-                    loans.append(_DeferredRead(value.detach()))
-                payload = result._result
-                if isinstance(payload, tuple):
-                    payload = tuple(v.detach() if v is not None else None for v in payload)
-                else:
-                    payload = payload.detach()
-                group = _BorrowedResult(result._stream, result._event, loans, payload, ())
-                self._make_room()
-                self._pending[key] = (result._event,), release
-                self._borrowed[key] = group
-                self._tickets[key] = key
+                with self._operation():
+                    for result in results:
+                        for value in result._values:
+                            _check_deferred(value, self._device, torch, True)
+                            _torch_saved.check(_torch_saved.span(value))
+                        # Check siblings before reserving any of them.
+                        # Repeated views within a single result are legal.
+                        payload = result._result
+                        if isinstance(payload, tuple):
+                            payload = tuple(v.detach() if v is not None else None for v in payload)
+                        else:
+                            payload = payload.detach()
+                        group = _BorrowedResult(result._stream, result._event, [], payload, ())
+                        staged.append(group)
+                        for value in result._values:
+                            group.loans.append(_DeferredRead(value.detach()))
+                    self._make_room(len(results))
+                    for key, group in zip(keys, staged):
+                        self._pending[key] = (group.ready,), partial(_close_loans, group.loans)
+                        self._borrowed[key] = group
+                        self._tickets[key] = key
             except BaseException:
-                self._tickets.pop(key, None)
-                self._borrowed.pop(key, None)
-                self._pending.pop(key, None)
-                release()
+                for key, group in zip(keys, staged):
+                    self._tickets.pop(key, None)
+                    self._borrowed.pop(key, None)
+                    self._pending.pop(key, None)
+                    _close_loans(group.loans)
                 raise
-        return key
+        return keys
 
     def final_borrow(self, stream, operation, *reads, cleanup):
         """Retire inputs only after a later consumer of their views.
@@ -2309,9 +2339,7 @@ class _CudaRetirements:
         loans = []
         key = object()
 
-        def release():
-            for loan in loans:
-                loan.close()
+        release = partial(_close_loans, loans)
 
         def retire():
             release()
@@ -2423,8 +2451,8 @@ def torch_cuda_retirements(*, limit=8, command_limit=None):
     command. If all are unsubmitted, refuse before invoking a new builder.
     The default imposes no command limit. This is not a byte limit.
 
-    Open final_borrow and adopt_result tickets and outstanding calls hold
-    owner slots.
+    Each open final_borrow or adopted result holds one owner slot.
+    Outstanding calls also keep their input owners live.
     Consume, submit or discard them before drain. Exit discards unused
     tickets and unsubmitted commands and drains accepted callbacks even
     on error. Failed event checks keep the owner pending

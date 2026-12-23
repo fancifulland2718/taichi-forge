@@ -183,3 +183,162 @@ def test_adopt_detects_illegal_version_change_before_next_reader():
             with q.consume(other):
                 pytest.fail("mutated output exposed")
         q.discard(other)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_batch_adoption_preserves_producer_events_and_ticket_order(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["retirement_adopt_results"]
+    left, right, reader, other = [torch.cuda.Stream() for _ in range(4)]
+    a = torch.full((32,), 2.0, device="cuda")
+    b = torch.full_like(a, 3)
+    marks, waits, addresses = [], [], []
+    record, wait = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event
+
+    def mark(stream):
+        event = record(stream)
+        marks.append(event)
+        return event
+
+    def follow(stream, event):
+        waits.append((stream, event))
+        wait(stream, event)
+
+    def produce(x):
+        y = x.square()
+        addresses.append(y.data_ptr())
+        return y[::2], None, y[:4]
+
+    with ti.interop.torch_cuda_retirements(limit=2) as source, ti.interop.torch_cuda_retirements(limit=2) as dest:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", mark)
+            first = source.final_call(left, produce, a, cleanup=a.zero_)
+            early = marks[-1]
+            second = source.final_call(right, torch.neg, b, cleanup=b.zero_)
+            late = marks[-1]
+            marks.clear()
+            patch.setattr(torch.cuda.Stream, "wait_event", follow)
+            reverse, forward = dest.adopt_results(second, first)
+            assert not waits and not marks and dest.pending == 2
+            (sibling,) = dest.fork(forward)
+            with torch.cuda.stream(reader), dest.consume(reverse, forward) as (v, sections):
+                even, missing, head = sections
+                assert missing is None and even.stride() == (2,)
+                assert even.data_ptr() == head.data_ptr() == addresses[0]
+                with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+                    ti.interop.torch_cuda_zero(v)
+                total = v.sum() + even.sum()
+            with torch.cuda.stream(other), dest.consume(sibling) as (sections,):
+                torch.cuda._sleep(500000)
+                tail = sections[2].sum()
+            assert waits == [(reader, late), (reader, early), (other, early)]
+    assert all(event.query() for event in marks)
+    assert total.item() == -32 and tail.item() == 16
+    assert not a.count_nonzero() and not b.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_batch_adoption_pressure_never_spends_a_prefix():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    xs = [torch.full((8,), float(i), device="cuda") for i in range(4)]
+    with ti.interop.torch_cuda_retirements() as source:
+        results = [source.final_call(worker, torch.square, x, cleanup=x.zero_) for x in xs]
+    with ti.interop.torch_cuda_retirements(limit=3) as dest:
+        with pytest.raises(TypeError, match="final result"):
+            dest.adopt_results()
+        with pytest.raises(ValueError, match="limit"):
+            dest.adopt_results(*results)
+        with pytest.raises(RuntimeError, match="being joined"):
+            dest.adopt_results(results[0], results[0])
+        held = dest.adopt_result(results[-1])
+        with pytest.raises(RuntimeError, match="full"):
+            dest.adopt_results(*results[:3])
+        assert dest.pending == 1 and not dest.capacity_waits
+        dest.discard(held)
+        tickets = dest.adopt_results(*results[:3])
+        assert dest.pending == 3
+        with dest.consume(*tickets) as values:
+            assert [v[0].item() for v in values] == [0, 1, 4]
+        for result in results:
+            with pytest.raises(RuntimeError, match="already joined"):
+                result.join()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_batch_adoption_invalid_last_result_preserves_join_and_retry():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    a, b = [torch.ones(16, device="cuda") for _ in range(2)]
+
+    def inference(x):
+        with torch.inference_mode():
+            return x + 3
+
+    with ti.interop.torch_cuda_retirements() as q:
+        good = q.final_call(worker, torch.neg, a, cleanup=a.zero_)
+        bad = q.final_call(worker, inference, b, cleanup=b.zero_)
+        q.drain()
+        with pytest.raises(ValueError, match="version counter"):
+            q.adopt_results(good, bad)
+        assert not q.pending and bad.join().eq(4).all()
+        with q.consume(q.adopt_result(good)) as (v,):
+            assert v.eq(-1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_batch_adoption_owns_all_results_during_cleanup_and_rolls_back():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    xs = [torch.ones(32, device="cuda") for _ in range(3)]
+    calls = []
+
+    def fail():
+        calls.append(1)
+        for result in results:
+            with pytest.raises(RuntimeError, match="being joined"):
+                result.join()
+        raise LookupError("cleanup error")
+
+    with ti.interop.torch_cuda_retirements(limit=3) as q:
+        results = tuple(
+            q.final_call(worker, torch.neg, x, cleanup=fail if i == 1 else x.zero_) for i, x in enumerate(xs)
+        )
+        with pytest.raises(LookupError, match="cleanup error"):
+            q.adopt_results(*results)
+        assert calls == [1]
+        tickets = q.adopt_results(*results)
+        with q.consume(*tickets) as values:
+            total = sum(v.sum() for v in values)
+    assert total.item() == -96 and calls == [1] and not q.pending
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_adoption_releases_every_ticket_on_stream_restore_error(monkeypatch, batch):
+    from contextlib import contextmanager
+
+    torch = _torch()
+    caller, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    stream = torch.cuda.stream
+
+    @contextmanager
+    def interrupted(target):
+        with stream(target):
+            yield
+        raise LookupError("restore interrupted")
+
+    xs = [torch.ones(8, device="cuda") for _ in range(2 if batch else 1)]
+    with ti.interop.torch_cuda_retirements() as source:
+        results = [source.final_call(worker, torch.square, x, cleanup=x.zero_) for x in xs]
+    with torch.cuda.stream(caller), ti.interop.torch_cuda_retirements(limit=2) as dest:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "stream", interrupted)
+            with pytest.raises(LookupError, match="restore interrupted"):
+                if batch:
+                    dest.adopt_results(*results)
+                else:
+                    dest.adopt_result(results[0])
+        assert not dest.pending
+        with dest.consume(*dest.adopt_results(*results)) as values:
+            assert all(v.eq(1).all() for v in values)
