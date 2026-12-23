@@ -80,6 +80,7 @@ def capabilities():
         "retirement_deferred_call": True,
         "retirement_command_limit": True,
         "retirement_submit_read": True,
+        "retirement_scoped_submit_read": True,
         "retirement_adopt_result": True,
         "retirement_adopt_results": True,
         "deferred_read": True,
@@ -1675,14 +1676,15 @@ class _PreparedCommand:
 class _BorrowedReaders:
     """Independent reads of one batch, discovered during dispatch."""
 
-    def __init__(self, queue, keys, groups):
+    def __init__(self, queue, tickets, keys, groups):
+        self._keys = dict(zip(tickets, keys))
         self._queue = queue
         self._groups = groups
         self._results = tuple(groups[key].payload for key in keys)
         self._ready = set()
 
     def _close(self):
-        self._queue = self._groups = self._results = None
+        self._queue = self._keys = self._groups = self._results = None
 
     def on(self, stream=None):
         """Read on the given CUDA stream, or the current one at entry.
@@ -1711,6 +1713,29 @@ class _BorrowedReaders:
             ticket._set_result(result, sources, self._queue._device, torch)
         return ticket
 
+    def submit_read(self, stream, operation, *tickets):
+        """Run a bounded read of selected publications in this scope.
+
+        Use tickets passed to readers() to select arguments in order.
+        These selectors remain usable until scope exit, even on failure.
+        As with call(), return fresh detached outputs. An interrupted
+        operation can have submitted work. Only repeat safe operations.
+        """
+        queue = self._check_open()
+        if not callable(operation):
+            raise TypeError("Expected a callable reader operation")
+        if not tickets or any(type(t) is not object or t not in self._keys for t in tickets):
+            raise ValueError("Expected tickets from this reader scope")
+        if len(set(tickets)) != len(tickets):
+            raise ValueError("Duplicate reader ticket")
+        keys = tuple(self._keys[t] for t in tickets)
+        groups = {key: self._groups[key] for key in keys}
+        inputs = tuple(groups[key].payload for key in keys)
+        _, _, current, _ = _streams()
+        return queue._dispatch(
+            current if stream is None else stream, (), groups, None, _PreparedCommand(operation), inputs, scope=self
+        )
+
     def prepare(self, stream, operation):
         """Build a one-shot call for later submission on this queue.
 
@@ -1724,21 +1749,29 @@ class _BorrowedReaders:
             raise TypeError("Expected a callable reader preparation")
         import torch
 
-        with self._on(stream, publish=True, preparing=True) as (results, ready):
-            # Count a builder before it can enter another reader. If a
-            # command is returned, pin it even on marker recording failure.
-            current = torch.cuda.current_stream()
-            command = _PreparedCommand()
-            commands = self._queue._commands.setdefault(next(iter(self._groups)), {})
-            commands[command] = None
-            try:
-                command.invoke = operation(*results)
-                if not callable(command.invoke):
-                    raise TypeError("Reader preparation must return a callable")
-            except BaseException:
-                del commands[command]
-                raise
-            command.tail = current
+        command = _PreparedCommand()
+        try:
+            with self._on(stream, publish=True, preparing=True) as (results, ready):
+                current = torch.cuda.current_stream()
+                # The handoff may have admitted a nested call. Count this
+                # builder from entry through completion recording.
+                self._queue._make_command_room()
+                commands = self._queue._commands.setdefault(next(iter(self._groups)), {})
+                commands[command] = None
+                try:
+                    invoke = operation(*results)
+                    if not callable(invoke):
+                        raise TypeError("Reader preparation must return a callable")
+                    command.invoke = invoke
+                except BaseException:
+                    del commands[command]
+                    raise
+        except BaseException:
+            if command.invoke is not None:
+                # Preparation succeeded but recording or restoring failed.
+                # No token can be returned. Retain buffers until completion.
+                command.tail = current
+            raise
         return self._reserve(ready, command)
 
     def defer_call(self, operation):
@@ -2220,7 +2253,7 @@ class _CudaRetirements:
                 current if stream is None else stream, tickets, groups, None, _PreparedCommand(operation), inputs
             )
 
-    def _dispatch(self, stream, tickets, groups, ready, command, inputs=()):
+    def _dispatch(self, stream, tickets, groups, ready, command, inputs=(), *, scope=None):
         import torch
 
         if not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
@@ -2232,18 +2265,25 @@ class _CudaRetirements:
             # reservation. Prepared and deferred calls already hold a slot.
             if inputs:
                 self._make_command_room()
-                self._share(groups)
+                if scope is None:
+                    self._share(groups)
             if ready is not None and stream.cuda_stream != ready._stream:
                 stream.wait_event(ready._event)
+            ordered = ready is not None or (scope is not None and stream.cuda_stream in scope._ready)
             for group in groups.values():
-                group.prepare(stream, ordered=ready is not None)
+                group.prepare(stream, ordered=ordered)
+            if scope is not None:
+                # A wait or metadata check can reenter this scope.
+                self._make_command_room()
             ticket = _FinalResult(stream, self._thread, self._generation)
             with self._reader_scope(groups, stream, ticket, command):
                 if inputs:
                     self._commands.setdefault(next(iter(groups)), {})[command] = None
                 self._spend(tickets, submitting=True)
                 result = command.invoke(*inputs)
-                sources = tuple(loan._resolve() for group in groups.values() for loan in group.loans)
+                # A closure may also see unselected siblings through on().
+                owners = groups if scope is None else scope._groups
+                sources = tuple(loan._resolve() for group in owners.values() for loan in group.loans)
                 ticket._set_result(result, sources, self._device, torch)
             return ticket
 
@@ -2274,8 +2314,8 @@ class _CudaRetirements:
     @contextmanager
     def _reader_scope(self, groups, current, ticket=None, command=None):
         def fence(marker):
-            if command is not None:
-                command.tail = marker
+            # While the callback is running its command slot is still
+            # open. A nested dispatcher must not collect a partial prefix.
             for key, group in groups.items():
                 self._pending[key] = group.fence(current, marker), self._pending[key][1]
 
@@ -2285,6 +2325,8 @@ class _CudaRetirements:
             except BaseException:
                 # A nested read may have recorded an earlier prefix on the
                 # very same stream. Cover the outer tail on failure, too.
+                if command is not None:
+                    command.tail = current
                 fence(current)
                 raise
             fence(marker)
@@ -2322,7 +2364,7 @@ class _CudaRetirements:
             groups = {key: self._borrowed[key] for key in keys}
             with torch.cuda.stream(current):
                 self._share(groups)
-                readers = _BorrowedReaders(self, keys, groups)
+                readers = _BorrowedReaders(self, tickets, keys, groups)
                 self._spend(tickets)
                 try:
                     yield readers

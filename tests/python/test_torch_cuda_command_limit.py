@@ -172,3 +172,32 @@ def test_command_pressure_follows_actual_submission_order(monkeypatch):
         q.discard(extra)
         assert q.command_waits == 1
     assert left.join().item() == right.join().item() == 32
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_prepared_call_keeps_slot_during_completion_recording(monkeypatch):
+    torch = _torch()
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(8, device="cuda")
+    record = torch.cuda.Stream.record_event
+    observed = []
+
+    def nested(stream):
+        stream.synchronize()
+        try:
+            readers.defer_call(torch.sum)
+        except RuntimeError as error:
+            assert "Command limit" in str(error)
+            observed.append("full")
+        else:
+            observed.append("admitted")
+        return record(stream)
+
+    with ti.interop.torch_cuda_retirements(command_limit=1) as q:
+        t = q.final_borrow(w, lambda v: v, x, cleanup=x.zero_)
+        with q.readers(t) as readers, monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", nested)
+            token = readers.prepare(r, lambda v: v.sum)
+        assert observed == ["full"] and q.pending_commands == 1
+        result = q.submit(token, stream=w)
+    assert result.join().item() == 8

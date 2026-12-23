@@ -159,3 +159,184 @@ def test_submit_read_partial_failure_spends_only_entered_ticket(monkeypatch, fai
     assert closed == [1] and q.pending_commands == 0
     if failure != "mutation":
         assert last.join().item() == 32
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_submit_selects_workers_in_argument_order(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["retirement_scoped_submit_read"]
+    w, p, r, other = [torch.cuda.Stream() for _ in range(4)]
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    y = torch.ones(8, device="cuda")
+    waits, markers = [], []
+    wait, record = torch.cuda.Stream.wait_event, torch.cuda.Stream.record_event
+
+    def follow(stream, event):
+        waits.append((stream, event))
+        wait(stream, event)
+
+    def mark(stream):
+        event = record(stream)
+        markers.append(event)
+        return event
+
+    def combine(right, left, again):
+        assert torch.cuda.current_stream() == r
+        assert left.data_ptr() == again.data_ptr() == x[1:].data_ptr()
+        assert left.stride() == (2,) and right.data_ptr() == y.data_ptr()
+        return right + left + again
+
+    with ti.interop.torch_cuda_retirements(limit=2, command_limit=2) as q:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", mark)
+            a = q.final_borrow(w, lambda v: v[1::2], x, cleanup=x.zero_)
+            first = markers[-1]
+            b = q.final_borrow(p, lambda v: v, y, cleanup=y.zero_)
+            second = markers[-1]
+        duplicate, unused = q.fork(a, b)
+        with q.readers(a, b, duplicate) as readers:
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.cuda.Stream, "wait_event", follow)
+                direct = readers.submit_read(other, torch.neg, b)
+                assert waits == [(other, second)]
+                with readers.on(r) as (left, right, again):
+                    assert right.data_ptr() == y.data_ptr()
+                    combined = readers.submit_read(None, combine, b, a, duplicate)
+                assert waits == [(other, second), (r, first), (r, second)]
+                with readers.on(other):
+                    pass
+                assert (other, first) in waits
+            for wrong in ((), (unused,), (object(),), (a, a)):
+                with pytest.raises(ValueError):
+                    readers.submit_read(r, torch.sum, *wrong)
+            with pytest.raises(TypeError, match="callable"):
+                readers.submit_read(r, None, a)
+        with pytest.raises(RuntimeError, match="scope"):
+            readers.submit_read(r, torch.sum, b)
+        with pytest.raises(ValueError, match="outstanding"):
+            q.discard(a)
+        q.discard(unused)
+    assert direct.join().eq(-1).all() and combined.join().sum().item() == 136
+    assert not x.count_nonzero() and not y.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_command_cannot_retire_while_callback_still_builds():
+    torch = _torch()
+    x = torch.ones(8, device="cuda")
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+
+    def outer(v):
+        assert q.pending_commands == 1
+        # Even a completed prefix does not finish this callback.
+        r.synchronize()
+        for attempt in (lambda: readers.submit_read(r, torch.sum, a), lambda: readers.defer_call(torch.sum)):
+            with pytest.raises(RuntimeError, match="Command limit"):
+                attempt()
+        return v.square()
+
+    with ti.interop.torch_cuda_retirements(limit=1, command_limit=1) as q:
+        a = q.final_borrow(w, lambda v: v, x, cleanup=x.zero_)
+        with q.readers(a) as readers:
+            first = readers.submit_read(r, outer, a)
+            last = readers.submit_read(w, torch.sum, a)
+            assert q.pending_commands == 1
+    assert first.join().eq(1).all() and last.join().item() == 8
+
+
+@pytest.mark.parametrize("marker_fails", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_command_partial_failure_retains_buffers_and_reader_tail(monkeypatch, marker_fails):
+    torch = _torch()
+    x = torch.ones(64, device="cuda")
+    w, first, other = [torch.cuda.Stream() for _ in range(3)]
+    seen = torch.empty_like(x)
+    done = torch.cuda.Event()
+
+    def interrupt(v):
+        torch.cuda._sleep(1000000)
+        seen.copy_(v)
+        done.record(first)
+        raise LookupError("interrupted")
+
+    def fail(*args):
+        raise ArithmeticError("marker")
+
+    def cleanup():
+        assert done.query()
+        x.zero_()
+
+    owner = ref(interrupt)
+    with ti.interop.torch_cuda_retirements(limit=1, command_limit=1) as q:
+        a = q.final_borrow(w, lambda v: v, x, cleanup=cleanup)
+        with q.readers(a) as readers:
+            with monkeypatch.context() as patch, pytest.raises(LookupError, match="interrupted") as error:
+                if marker_fails:
+                    patch.setattr(torch.cuda.Stream, "record_event", fail)
+                readers.submit_read(first, interrupt, a)
+            if marker_fails:
+                assert isinstance(error.value.__cause__, ArithmeticError)
+            del interrupt, error
+            assert owner() is not None and q.pending_commands == 1
+            last = readers.submit_read(other, torch.sum, a)
+            assert done.query()
+        assert q.pending == 1
+    assert seen.eq(1).all() and last.join().item() == 64 and not x.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_submit_rejects_sibling_alias_and_allows_new_read_after_failed_wait(monkeypatch):
+    torch = _torch()
+    w, r, other = [torch.cuda.Stream() for _ in range(3)]
+    x, y = [torch.ones(8, device="cuda") for _ in range(2)]
+
+    def fail(*args):
+        raise LookupError("wait")
+
+    with ti.interop.torch_cuda_retirements(command_limit=1) as q:
+        a = q.final_borrow(w, lambda v: (v, -v), x, cleanup=x.zero_)
+        b = q.final_borrow(w, lambda v: v, y, cleanup=y.zero_)
+        with q.readers(a, b) as readers:
+            with monkeypatch.context() as patch, pytest.raises(LookupError, match="wait"):
+                patch.setattr(torch.cuda.Stream, "wait_event", fail)
+                readers.submit_read(r, torch.sum, a)
+            assert not q.pending_commands
+            with readers.on(other) as ((_, fresh), borrowed):
+                with pytest.raises(ValueError, match="fresh storage"):
+                    readers.submit_read(r, lambda v: fresh[:1], b)
+                with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+                    ti.interop.torch_cuda_zero(fresh)
+            final = readers.submit_read(r, lambda pair: pair[1].sum(), a)
+    assert final.join().item() == -8
+
+
+@pytest.mark.parametrize("prepare", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_admission_rechecks_capacity_after_reentrant_wait(monkeypatch, prepare):
+    torch = _torch()
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(8, device="cuda")
+    saved, invoked = [], []
+    wait = torch.cuda.Stream.wait_event
+
+    def reserve(stream, event):
+        if not saved:
+            saved.append(readers.defer_call(torch.sum))
+        wait(stream, event)
+
+    def run(v):
+        invoked.append(1)
+        return v.sum if prepare else v.sum()
+
+    with ti.interop.torch_cuda_retirements(command_limit=1) as q:
+        t = q.final_borrow(w, lambda v: v, x, cleanup=x.zero_)
+        with q.readers(t) as readers:
+            with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="Command limit"):
+                patch.setattr(torch.cuda.Stream, "wait_event", reserve)
+                if prepare:
+                    readers.prepare(r, run)
+                else:
+                    readers.submit_read(r, run, t)
+            assert not invoked and q.pending_commands == 1
+        result = q.submit(saved.pop(), stream=w)
+    assert result.join().item() == 8 and not x.count_nonzero()
