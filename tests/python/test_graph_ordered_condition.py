@@ -466,7 +466,8 @@ def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
     b.observe(x, checks, result, name="after")
     g = b.compile()
     members, tail = g._spec._idle_tail
-    assert len(members) == (0 if redeclare else 2)
+    vk = ti.lang.impl.current_cfg().arch == ti.vulkan
+    assert len(members) == (0 if redeclare and not vk else 2)
     held = []
     for sample, alias, telemetry in ((True, False, False), (False, True, False), (False, False, False),
                                      (False, True, "summary"), (True, True, False)):
@@ -484,8 +485,8 @@ def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
         elif telemetry:
             assert ticket.telemetry().regions[0].logical_iterations == 2
             assert not g._instance._executable.last_skipped
-        elif not redeclare:
-            assert tail.dispatch_count == 3
+        elif vk or not redeclare:
+            assert tail.dispatch_count == (5 if vk else 3)
             report = g.execution_stats()
             assert sum(segment.persistent_argument_bytes for segment in report.segments) <= report.memory.persistent_bytes
             for member in members:
@@ -676,7 +677,10 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, requir
     b.observe(result, other, name="end")
     g = b.compile()
     members, tail = g._spec._idle_tail
-    assert len(members) == 3 and tail.dispatch_count == (5 if required else 3)
+    # Vulkan also records packet generation, the gated arm and, for
+    # a standalone choice, the selector kernel following the loop.
+    extra = (2 + required) if ti.lang.impl.current_cfg().arch == ti.vulkan else 0
+    assert len(members) == 3 and tail.dispatch_count == (5 if required else 3) + extra
     assert tail.fixed_runtime_args["prior"] is g._spec.fixed_runtime_args["prior"]
     assert tail.fixed_runtime_args["offset"] == 9
     assert g._optional_snapshot_workspace == (ordered and not required)
@@ -721,7 +725,7 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, requir
         if sampled:
             stats = [g._instance._segment_stats(n, False) for n in capture_tail.members]
             assert all(not s["diagnostics_counters_complete"] for s in stats)
-            assert stats[0]["known_compiled_dispatches"] == 7 + required
+            assert stats[0]["known_compiled_dispatches"] == 7 + required + extra
             assert not any(s["known_compiled_dispatches"] for s in stats[1:])
         if mode is True:
             held.append((t, expected))
@@ -1039,3 +1043,69 @@ def test_observed_private_choice_certifies_only_complete_bindings(exclusive):
     assert g.binding_statistics()["version_fast_replays"] == 3
     assert g.binding_statistics()["control_publish_validations"] == 2
     g.close()
+
+
+@pytest.mark.parametrize("budget", [0, 3])
+@pytest.mark.parametrize("embedded", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, debug=False)
+def test_terminal_choice_after_last_check(monkeypatch, budget, embedded):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "6")
+    b = ti.graph.GraphBuilder()
+    x, checks, status, flag, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "checks", "status", "flag", "result")
+    ]
+    pred = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=1)
+    cond, check, body, done, more = [b.create_sequential() for _ in range(5)]
+    b.dispatch(advance, x)
+    b.observe(x, name="entry")
+    check.dispatch(evaluate_active, x, pred, checks, status)
+    body.dispatch(advance, x)
+    owner = cond if embedded else b
+    owner.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                     carried_state=(x,), max_iterations=budget)
+    if not embedded:
+        b.observe(x, status, name="exit")
+    cond.dispatch(decide, status, flag)
+    for arm, tag in ((done, 100), (more, 200)):
+        arm.dispatch(consume, status, flag, result, template_args=dict(tag=tag))
+    b.if_then_else(cond, more, predicate=flag, else_region=done)
+    b.observe(status, flag, result, name="chosen")
+    b.dispatch(advance, result)
+    b.observe(result, checks, name="done")
+    g = b.compile()
+    exe = g._instance._executable
+    assert len(exe.captures) == 2
+    assert len(exe._idle_steps) == len(exe._capture_steps) == 3
+    held = []
+    for i, value in enumerate((0, 1, 2, 3, 8, 0, 4, 3, 7, 1)):
+        args = frame(value + 1)
+        for key in ("result", "flag"):
+            args[key] = ti.ndarray(ti.i32, shape=())
+            args[key].fill(0)
+        sample = i not in (2, 6, 9)
+        telemetry = "summary" if i == 6 else False
+        t = g.submit(g.bind(args) if i % 2 else args, observations=sample, telemetry=telemetry)
+        t.wait()
+        turns = min(value, budget)
+        remaining = value - turns
+        chosen = remaining + (210 if remaining else 110)
+        assert args["checks"][None] == turns + 1
+        assert args["predicate"][0] == (-7 if remaining else 0)
+        assert args["result"][None] == chosen - 1
+        assert exe.last_idle_tail == (not sample and not telemetry)
+        # The seventh exact submission preserves the oldest result
+        # before reusing its original destination and both recordings.
+        assert exe.last_capture == (sample and len(held) % 6 < 4)
+        if telemetry:
+            assert t.telemetry().regions[0].logical_iterations == turns
+        if sample:
+            expected = dict(entry=dict(x=value), chosen=dict(status=-8, flag=-5, result=chosen),
+                            done=dict(result=chosen - 1, checks=turns + 1))
+            if not embedded:
+                expected["exit"] = dict(x=remaining, status=remaining + 10)
+            held.append((t, expected))
+    assert all(len(c.slot_caches) == 4 for c in exe.captures)
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
