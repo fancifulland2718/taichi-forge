@@ -89,6 +89,45 @@ def test_legal_rows_and_live_scalar_implementations_are_independent(produce):
             assert (root / left / member).read_bytes() == (root / right / member).read_bytes()
 
 
+@pytest.mark.parametrize("keyword", [False, True])
+def test_method_value_edits_skip_declaration_discovery(produce, monkeypatch, keyword):
+    import subprocess
+
+    # The template preceding x is absent from the numerical ABI.
+    source = MODEL.replace("x: ti.i32, scale: ti.template()", "scale: ti.template(), x: ti.i32")
+    rows = ((2, True), (3, False))
+    for label, x, choices, host_only in (
+        ("base", 5, rows, False),
+        ("value", 7, rows, True),
+        ("back", 5, rows, True),
+        ("mixed", 7, (*rows, (2, False)), False),
+        ("clean", 7, rows, False),
+    ):
+        arguments = f"row[0], {x}, row[1]" if not keyword else f"row[0], negate=row[1], x={x}"
+        with monkeypatch.context() as scoped:
+            if host_only:
+                def no_worker(*args, **kwargs):
+                    raise AssertionError("a scalar value edit launched the producer")
+
+                scoped.setattr(subprocess, "Popen", no_worker)
+            dest, _, stats = produce(label, repr(choices), f"result.append(self.evaluate({arguments}))",
+                                     fresh=label == "clean", source=source)
+        if host_only:
+            assert stats["compiled_definitions"] == []
+            assert stats["unified_root_emissions"] == 0
+        if label == "mixed":
+            assert stats["rebuilt_public_root"] == "scheduled"
+            assert stats["unified_root_emissions"] == 1
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            assert model.collect(0) == [x * (-s if n else s) for s, n in choices]
+            with pytest.raises(ValueError, match="definition-proven domain"):
+                model.evaluate(3, x, True)
+    for member in ("code.tcm", "package.json", "host/scheduled.py"):
+        for left, right in (("value", "clean"), ("back", "base")):
+            assert (dest.parent / left / member).read_bytes() == (dest.parent / right / member).read_bytes()
+
+
 def test_iteration_rows_preserve_correlations_and_order(produce):
     call = """scale, negate = row
             gain = scale
