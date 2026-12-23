@@ -907,12 +907,18 @@ class _GraphObservationState:
             self._result is not None or self._completion is None or self._completion.done()
         )
 
+    def can_replace_display(self):
+        # Only the display owns this packet. The Graph lifecycle lock keeps
+        # it stable until launch, even if argument preparation releases the GIL.
+        with self._lock:
+            return self.latest and not self._released and self._ready_locked()
+
     def try_reclaim(self):
-        # Never wait, read back an old snapshot, or steal a ticket's result.
+        # Only discarded packets may be reclaimed before launch.
         with self._lock:
             if self._released:
                 return True
-            if not self._attached or not (self.latest or self._discarded):
+            if not self._attached or not self._discarded:
                 return False
             if self._completion is not None and not self._completion.done():
                 return False
@@ -969,10 +975,26 @@ def _probe_available(slot):
 
 
 class _GraphObservationArenaLease:
-    def __init__(self, state):
+    def __init__(self, state, previous=None):
         self._state = state
+        self._previous = previous
         self.bindings = state.bindings
         self._using_probe = False
+
+    def commit_replacement(self):
+        previous = self._previous
+        if previous is None:
+            return
+        # Preparation only needs addresses. Until the first possible write,
+        # the old packet still owns the slot, so cancelling the uninstalled
+        # state cannot release it. Never restore bytes after a launch error.
+        with previous._lock, previous._arena._lock:
+            if previous._released or previous._slot["state"] is not previous:
+                raise TaichiRuntimeError("Graph display slot changed before submission")
+            previous._released = True
+            previous._slot["state"] = self._state
+            previous._arena._reuses += 1
+        self._previous = None
 
     def attach(self, completion):
         if self._state is None:
@@ -1149,8 +1171,13 @@ class _GraphObservationArena:
                 # Exact tickets cannot be reclaimed for display. In
                 # particular, never join an exact reader's host copy.
                 displays = (state for state in states if state.latest)
-                if not any(state.try_reclaim() for state in sorted(displays, key=lambda item: item.sequence)):
-                    return None
+                for previous in sorted(displays, key=lambda item: item.sequence):
+                    if previous.can_replace_display():
+                        with self._lock:
+                            state = _GraphObservationState(self, previous._slot, self._next_sequence)
+                            self._next_sequence += 1
+                        return _GraphObservationArenaLease(state, previous)
+                return None
             else:
                 oldest = min(states, key=lambda item: item.sequence)
                 if oldest.make_reusable(preserve_display=True, wait_for_reader=False):
@@ -23230,6 +23257,8 @@ class Graph:
                         timestamp_telemetry
                     )
                     runtime.prog._record_runtime_graph_submission()
+                    if latest and observation_lease is not None:
+                        observation_lease.commit_replacement()
                     telemetry_recorder = (
                         telemetry_lease.recorder
                         if telemetry_lease is not None

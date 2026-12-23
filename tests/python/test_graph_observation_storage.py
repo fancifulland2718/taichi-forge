@@ -796,6 +796,36 @@ def shared_values(i):
     return {"before": {"y": 2 * i - 1}, "after": {"y": 2 * i}}
 
 
+@pytest.mark.parametrize("mode", ["requested", "latest"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_rejected_display_preserves_full_slot_until_launch(monkeypatch, mode):
+    graph, bound, value = shared_counter(monkeypatch, 1)
+    first = graph.submit(bound, observations="latest")
+    first.wait()
+    arena = graph._instance._observation_arena
+    assert graph.request_observation()
+    before = graph.latest_observation_stats()
+    assert before["pending"] == 1 and before["request_pending"]
+    with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+        graph.submit({}, observations=mode)
+    assert graph.latest_observation_stats() == before
+    with pytest.raises(RuntimeError, match="scalar ndarray"):
+        graph.submit({"x": value, "y": ti.ndarray(ti.i32, shape=2)}, observations=mode)
+    assert graph.latest_observation_stats() == before
+    assert value[None] == 2 and arena.stats["materializations"] == 0
+    sample = graph.poll_observations()
+    assert sample.sequence == first.sequence and sample.values == shared_values(1)
+    graph.submit(bound, observations="requested").wait()
+    assert not graph.latest_observation_stats()["request_pending"]
+    # A successful replacement still reuses the only slot without copying.
+    graph.submit(bound, observations="latest").wait()
+    assert arena.stats["materializations"] == 1
+    assert graph.latest_observation_stats()["superseded"] == 1
+    assert graph.poll_observations().values == shared_values(3)
+    assert graph.poll_observations() is None
+    graph.close()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_share_exact_packet_across_requested_display_and_alias_writes(monkeypatch):
     graph, bound, value = shared_counter(monkeypatch, 1)
