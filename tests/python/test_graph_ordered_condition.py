@@ -928,3 +928,72 @@ def test_ordered_condition_reads_between_decisions(monkeypatch, storage, trailin
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("kind,capacity", [("if", 2), ("switch", 7)])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_observed_choice_keeps_original_selector_and_slot(monkeypatch, kind, capacity):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(capacity))
+    b = ti.graph.GraphBuilder()
+    x, flag, result = [
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=0)
+        for name in ("x", "flag", "result")
+    ]
+    b.dispatch(advance, x)
+    b.observe(x, result, name="entry")
+    cond = b.create_sequential()
+    cond.dispatch(decide, x, flag)
+    arms = [b.create_sequential() for _ in range(3)]
+    for i, arm in enumerate(arms):
+        # The selector changes before the second dispatch of the same arm.
+        arm.dispatch(consume, x, flag, result, template_args=dict(tag=100 * i))
+        arm.dispatch(set_case, result, template_args=dict(delta=i + 1))
+    if kind == "if":
+        b.if_then_else(cond, arms[1], predicate=flag, else_region=arms[0])
+    else:
+        b.switch(cond, arms[:2], selector=flag, default_region=arms[2])
+    b.observe(result, x, flag, name="chosen")
+    again = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    b.dispatch(advance, again)
+    b.observe(result, name="done")
+    g = b.compile()
+    exe = g._instance._executable
+    vk = ti.lang.impl.current_cfg().arch == ti.vulkan
+    assert bool(g._spec._choice_recording) == vk
+    if vk:
+        assert sum(d.dispatch_packet is not None for d in g._spec._idle_tail[1].recording_dispatches) == (
+            4 if kind == "if" else 6
+        )
+    held = []
+    for i in range(capacity + 2):
+        data = {k: ti.ndarray(ti.i32, shape=()) for k in ("x", "result", "flag")}
+        code = (0, -1, 1)[i % 3]
+        data["x"].fill(11 + code)
+        data["flag"].fill(0)
+        data["result"].fill(i)
+        if i % 2:
+            data["result"] = data["flag"]
+        if i == 0:
+            with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+                g.submit({"x": data["x"]}, observations=False)
+            assert data["x"][None] == 11
+        entry = int(data["result"][None])
+        sample = i >= 2
+        ticket = g.submit(g.bind(data) if i % 2 else data, observations=sample)
+        if vk:
+            assert exe.last_capture == (sample and len(held) < 4)
+            assert exe.last_idle_tail == (not sample)
+        ticket.wait()
+        arm = int(code != 0) if kind == "if" else (code if code >= 0 else 2)
+        chosen = (-5 if i % 2 else entry + 10 + code + arm * 100) + arm + 1
+        assert data["result"][None] == chosen - 1
+        assert data["x"][None] == -8
+        if sample:
+            held.append((ticket, dict(entry=dict(x=10 + code, result=entry),
+                                      chosen=dict(x=-8, result=chosen, flag=chosen if i % 2 else -5),
+                                      done=dict(result=chosen - 1))))
+    if vk:
+        assert len(exe.captures[0].slot_caches) == min(capacity, 4)
+    g.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected

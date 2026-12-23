@@ -6653,7 +6653,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
     return skip
 
 
-def _plain_snapshot_segment(node):
+def _plain_snapshot_segment(node, *, allow_packets=False):
     return not (
         not isinstance(node, _CompiledCGraphNode)
         or node.source_native_count
@@ -6666,7 +6666,7 @@ def _plain_snapshot_segment(node):
             for ir in _recording_dispatch_ir_nodes(node, node.dispatch_count)
         )
         or any(
-            dispatch.dispatch_packet is not None
+            (dispatch.dispatch_packet is not None and not allow_packets)
             or any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in dispatch.args)
             for dispatch in node.recording_dispatches
         )
@@ -6808,21 +6808,50 @@ def _decision_suffix(nodes, runs):
     return (runs[-1],) if isinstance(preceding, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)) else ()
 
 
+def _vulkan_choice_recording(spec):
+    """Expand an already lowered choice for recording only, never for liveness."""
+    if (impl.current_cfg().arch != _ti_core.Arch.vulkan or impl.current_cfg().debug
+            or spec.structured_control_count != 1
+            or len(spec._decision_runs) != 2 or spec.publication_guard is not None
+            or spec.exclusive_provider_submission or getattr(spec, "_storage_plans", ())):
+        return ()
+    before, after = spec._decision_runs
+    choice, = spec.structured_control_roots
+    if (not isinstance(choice, (_CompiledIfGraphNode, _CompiledSwitchGraphNode))
+            or choice.lowering_mode != "auto" or choice._has_nested_control
+            or choice._vulkan_branch is None or not _plain_snapshot_segment(choice._condition)
+            or choice._condition.publication_variant is not None or choice._vulkan_branch.publication_variant is not None
+            or not _plain_snapshot_segment(choice._vulkan_branch, allow_packets=True)
+            or tuple(spec.nodes) != (*before, choice, *after)):
+        return ()
+    # The packet generators latch the decision before any arm can
+    # overwrite the selector. Keep every indirect dispatch in order.
+    return (*before, choice._condition, choice._vulkan_branch, *after)
+
+
 def _ordered_idle_tail(spec, variants):
+    recording = _vulkan_choice_recording(spec)
+    if recording:
+        members, combined = _join_idle_segments(spec, recording, variants, choice=True)
+        owners = tuple(n for n in members if n in spec.nodes)
+        if combined is not None and owners:
+            spec._choice_recording = recording
+            spec._decision_runs = (tuple(spec.nodes),)
+            return owners, combined
     suffix = _decision_suffix(spec.nodes, spec._decision_runs)
     if not suffix:
         return (), None
     return _join_idle_segments(spec, suffix[0], variants)
 
 
-def _same_snapshot_binding(spec, first, arg):
+def _same_snapshot_binding(spec, first, arg, *, choice=False):
     if first is arg:
         return True
     # A flat recording can spell the same public scalar array again
     # in another segment. Keep both declarations on the dispatches.
     # This never promotes a binding to checked for producer elision.
     return (
-        not spec.structured_control_count and first.name == arg.name and arg.name not in spec.fixed_runtime_args
+        (choice or not spec.structured_control_count) and first.name == arg.name and arg.name not in spec.fixed_runtime_args
         and first.tag == arg.tag == ArgKind.NDARRAY
         and first.field_dim == arg.field_dim == 0
         and not first.element_shape and not arg.element_shape
@@ -6830,14 +6859,14 @@ def _same_snapshot_binding(spec, first, arg):
     )
 
 
-def _join_idle_segments(spec, tail, variants):
+def _join_idle_segments(spec, tail, variants, *, choice=False):
     members = []
     for node in tail:
         if isinstance(node, _CompiledObservationGraphNode):
             continue
         payload = variants.get(node, node)
         if payload is not None:
-            if not _plain_snapshot_segment(payload) or payload.publication_variant is not None:
+            if not _plain_snapshot_segment(payload, allow_packets=choice) or payload.publication_variant is not None:
                 return (), None
             # Use the instance's prepared frame, never materialize another
             # copy of a private count shared with an earlier decision.
@@ -6854,13 +6883,16 @@ def _join_idle_segments(spec, tail, variants):
         for dispatch, ir in zip(payload.recording_dispatches, effects):
             if not isinstance(ir, DispatchNode):
                 return (), None
-            for arg in dispatch.args:
-                if not _same_snapshot_binding(spec, arguments.setdefault(arg.name, arg), arg):
+            args = dispatch.args
+            if dispatch.dispatch_packet is not None:
+                args = (*args, dispatch.dispatch_packet)
+            for arg in args:
+                if not _same_snapshot_binding(spec, arguments.setdefault(arg.name, arg), arg, choice=choice):
                     return (), None
             commands.append((dispatch, ir))
     builder = _new_runtime_graph_builder(())
     for dispatch, ir in commands:
-        builder.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+        _record_backend_dispatch(builder, None, dispatch, ir)
     combined = _CompiledCGraphNode(
         builder.compile(), len(commands), arguments.keys(),
         SequentialRegion(tuple(ir for _, ir in commands), name="idle_tail"),
@@ -6927,7 +6959,7 @@ class _OrderedCapture(_CGraphJITExecutable):
             if exclusive:
                 if spec._fresh_snapshot_outputs == spec._probe_bindings.keys():
                     return None
-            elif not 1 <= capacity <= 4:
+            elif not spec._choice_recording and not 1 <= capacity <= 4:
                 return None
         elif capacity <= 4 or impl.current_cfg().arch != _ti_core.Arch.vulkan:
             return None
@@ -6935,15 +6967,20 @@ class _OrderedCapture(_CGraphJITExecutable):
         # The idle proof never inspected omitted commands or packing
         # sources for redeclarations. Check the complete recording too.
         declarations = {}
-        for node in nodes:
+        recording = spec._choice_recording or nodes
+        for node in recording:
             if isinstance(node, _CompiledObservationGraphNode):
                 args = (arg for _, arg in node._pack_inputs)
             else:
                 args = (arg for dispatch in node.recording_dispatches for arg in dispatch.args)
             for arg in args:
-                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg):
+                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg,
+                                              choice=bool(spec._choice_recording)):
                     return None
-        return cls(nodes, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
+        capture = cls(recording, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
+        if spec._choice_recording:
+            capture.members = tuple(n for n in capture.members if n in nodes)
+        return capture
 
     def __init__(self, nodes, reserved, exclusive):
         builder = _new_runtime_graph_builder(())
@@ -13542,6 +13579,7 @@ class _GraphSpec:
         self._temporary_binding_cache = {}
         self._snapshot_payloads = None
         self._decision_runs = ()
+        self._choice_recording = ()
         self._idle_tail = (), None
         self._fresh_snapshot_outputs = set()
         self._has_optional_phase = False
@@ -15562,9 +15600,9 @@ class _GraphExecutable:
                     name for node in retained for name in node.recording_runtime_arg_names
                 )
             if tail is not None:
-                # A structured graph joins only the commands after its
-                # decision. A flat graph joins the complete retained run.
-                retained = (*retained[:-len(members)], tail)
+                # A recorded choice includes the entire submission. Its
+                # accounting owners only include top-level kernel segments.
+                retained = (tail,) if spec._choice_recording else (*retained[:-len(members)], tail)
             if not spec.structured_control_count:
                 self._plain_idle = retained
             elif self._cuda_submission_regions:
@@ -15588,7 +15626,7 @@ class _GraphExecutable:
                 self.capture_by_node.update(dict.fromkeys(capture.members, capture))
         if spec._decision_runs:
             # Plan after lowering. Never take a prefix or suffix away from
-            # an existing CUDA loop recording, or cross a control boundary.
+            # an existing CUDA loop recording.
             runs = {run[0]: run for run in spec._decision_runs}
             steps = self._cuda_submission_regions or flattened
             result = []
@@ -15760,6 +15798,10 @@ class _GraphExecutable:
             idle = skip_capture and telemetry is None and self._optional_segments
             self.last_idle_tail = skip_capture and telemetry is None and self.spec._idle_tail[1] is not None
             self.last_capture = not skip_capture and telemetry is None and bool(self.captures)
+            if self.spec._choice_recording:
+                self.last_capture = self.last_capture and self.captures[0].accepts_slot()
+                if self.last_capture or self.last_idle_tail:
+                    _reset_control_flow_reports(self.spec.structured_control_nodes)
             if telemetry is None and self._cuda_submission_regions:
                 joined = self._masked_idle_region
                 if skip_capture and joined is not None and joined.policy.masked and joined.try_masked(context):
