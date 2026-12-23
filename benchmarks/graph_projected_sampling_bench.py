@@ -47,7 +47,8 @@ class Case:
         self.label = label
         conditional = label.startswith("conditional_")
         loop_only = label.startswith("looponly_")
-        adaptive = loop_only or label.startswith("adaptive_")
+        separate = label.startswith("separate_")
+        adaptive = loop_only or separate or label.startswith("adaptive_")
         if conditional or adaptive:
             label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
@@ -73,6 +74,10 @@ class Case:
         start = perf_counter_ns()
         if conditional:
             with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        elif loop_only or separate:
+            # Same policy, bindings and arms. Disable only the combined idle graph.
+            with patch.object(_graph, "_masked_idle_choice", return_value=None):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif label in ("segmented", "segmented_ordered", "segmented_public"):
             with patch.object(_graph, "_decision_runs", return_value=()):
@@ -136,7 +141,12 @@ class Case:
         # Inspect caches only after the last timed wait. A prepared trial
         # need not be the schedule selected for subsequent batches.
         arm_trial = any(getattr(n, "_trial_arm_cache", None) is not None for n in self.g._spec.structured_control_nodes)
-        comparison = dict(eligible=policy is not None, arm_trial=arm_trial,
+        idle_choice = any(
+            "terminal" in n._trial_masked_caches
+            and n._trial_masked_caches["terminal"]._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
+            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
+        )
+        comparison = dict(eligible=policy is not None, arm_trial=arm_trial or idle_choice, idle_choice=idle_choice,
                           masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
@@ -157,7 +167,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 count, _, pending = refs[i % len(refs)][0]
                 assert self.data["predicate"][None] == pending
-                if self.label.startswith(("conditional_", "adaptive_", "looponly_")):
+                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_")):
                     assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
@@ -201,7 +211,7 @@ def main():
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
-                            "looponly_ordered"))
+                            "looponly_ordered", "separate_ordered", "separate_direct"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")

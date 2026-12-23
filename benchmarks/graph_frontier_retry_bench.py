@@ -193,7 +193,8 @@ class Case:
         # the loop comparison alone at the same batch waits.
         conditional = mode.startswith("conditional_")
         loop_only = mode.startswith("looponly_")
-        adaptive = loop_only or mode.startswith("adaptive_")
+        separate = mode.startswith("separate_")
+        adaptive = loop_only or separate or mode.startswith("adaptive_")
         if conditional or adaptive:
             mode = mode.split("_", 1)[1]
         tail_only = mode.startswith("tail_")
@@ -209,6 +210,10 @@ class Case:
         start = perf_counter_ns()
         if conditional:
             with patch.object(_graph, "_control_policy_for_submission", return_value=None):
+                self.g, self.bound, self.data = make_case(*params, maskable=True)
+        elif loop_only or separate:
+            # Same policy, bindings and arms. Disable only the combined idle graph.
+            with patch.object(_graph, "_masked_idle_choice", return_value=None):
                 self.g, self.bound, self.data = make_case(*params, maskable=True)
         elif adaptive:
             self.g, self.bound, self.data = make_case(*params, maskable=True)
@@ -272,7 +277,12 @@ class Case:
         # Inspect caches only after the last timed wait. A prepared trial
         # need not be the schedule selected for subsequent batches.
         arm_trial = any(getattr(n, "_trial_arm_cache", None) is not None for n in self.g._spec.structured_control_nodes)
-        comparison = dict(eligible=policy is not None, arm_trial=arm_trial,
+        idle_choice = any(
+            "terminal" in n._trial_masked_caches
+            and n._trial_masked_caches["terminal"]._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
+            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
+        )
+        comparison = dict(eligible=policy is not None, arm_trial=arm_trial or idle_choice, idle_choice=idle_choice,
                           masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
@@ -364,7 +374,8 @@ def main():
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
-                            "adaptive_reuse_ordered", "looponly_reuse_ordered", "conditional_public", "adaptive_public"))
+                            "adaptive_reuse_ordered", "looponly_reuse_ordered", "separate_reuse_ordered",
+                            "separate_direct", "separate_public", "conditional_public", "adaptive_public"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)
