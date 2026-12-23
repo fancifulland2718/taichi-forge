@@ -22472,8 +22472,8 @@ class Graph:
             and 1 < self._instance._observation_arena.capacity <= 4
             and not getattr(self._spec, "_storage_plans", ())
         )
-        # Idle elision alone is insufficient: a probe may read another
-        # private value. Rotation requires a fresh definition for every one.
+        # Idle elision alone is insufficient. Each storage declaration
+        # that moves must have its own complete definition on this step.
         repeated_replay = isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase
         eligible_probes = (
             bounded_snapshots
@@ -22483,34 +22483,45 @@ class Graph:
         )
         if bounded_snapshots and isinstance(executable, _GraphExecutable):
             executable.prepare_probe_region()
-        self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
-        # Joined CUDA choices already record each capture slot separately.
-        # Keep ordered state (including any previous-step reader) at its
-        # original address. Only the exclusive snapshot outputs can move,
-        # and every one needs its own full-overwrite proof. A required
-        # reader uses that same frame, even on unsampled steps borrowing
-        # an available slot without acquiring its readback.
+        self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(executable)
+        self._rotating_probes = self._spec._probe_bindings
+        mixed_probes = False
         self._choice_probes = None
+        # A previous-step reader pins its source but need not pin a
+        # different scalar. Keep all explicitly ordered state at the
+        # canonical address, including inputs to this step's decision.
         if (bounded_snapshots and not empty_payload_frame and self._spec._fresh_snapshot_outputs
-                and self._instance._exclusive_internal_storage
-                and isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None
-                and not self._slot_local_probes):
+                and self._instance._exclusive_internal_storage and not self._slot_local_probes):
             exclusive = {name: value for name, value in self._spec._probe_bindings.items()
                          if value.exclusive_submission}
             if exclusive and exclusive.keys() <= self._spec._fresh_snapshot_outputs:
-                self._choice_probes = exclusive
+                if isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None:
+                    # Joined CUDA choices already record each capture slot separately.
+                    self._choice_probes = exclusive
+                elif (impl.current_cfg().arch == _ti_core.Arch.vulkan
+                      and isinstance(executable, _GraphExecutable) and self._contains_structured_control_value
+                      and not self._optional_snapshot_workspace
+                      and exclusive.keys().isdisjoint(self._spec.control_binding_plan.names)):
+                    self._rotating_probes = exclusive
+                    mixed_probes = True
+                    self._slot_local_probes = True
+                    # With overlapping captures the canonical lease no
+                    # longer protects one patchable recording.
+                    for capture in executable.captures:
+                        capture.slot_caches = {}
         self._rotate_indirect_probes = indirect_probes and self._slot_local_probes
         # Keep the capture address stable on straight CUDA replays.
         # An idle replay has its own cache. When one of several writes
         # feeds a current reader, it can borrow fresh scratch independently.
         self._reuse_idle_probes = (
-            eligible_probes and not self._optional_snapshot_workspace
+            (eligible_probes or mixed_probes) and not self._optional_snapshot_workspace
             and (impl.current_cfg().arch == _ti_core.Arch.vulkan or repeated_replay)
         )
         # A repeated count can still need one definition on idle steps
         # even when a hand schedule has no explicit control nodes.
         self._start_idle_probe = self._reuse_idle_probes and (
             self._spec._has_optional_phase or self._rotate_indirect_probes
+            or mixed_probes
             or any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
         )
         if self._cuda_concurrent_workspace_pair:
@@ -23518,7 +23529,7 @@ class Graph:
                         binding_version=binding_version,
                     )
                     if borrowed_probe is not None or local_probe:
-                        declarations = self._choice_probes if choice_capture else self._spec._probe_bindings
+                        declarations = self._choice_probes if choice_capture else self._rotating_probes
                         if borrowed_probe is not None:
                             prepared = _with_probe_frame(prepared, borrowed_probe, declarations, capture=False)
                         else:

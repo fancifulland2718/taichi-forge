@@ -86,3 +86,66 @@ def test_projection_feedback_wraps_with_an_unread_display(monkeypatch, mode):
     graph.close()
     for ticket, index in reversed(held):
         assert ticket.observations() == expected[index]
+
+
+@pytest.mark.parametrize("metric", ["share", "delta"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypatch, metric):
+    class Pending:
+        waited = False
+
+        def done(self):
+            return self.waited
+
+        def wait(self):
+            self.waited = True
+
+    bench = feedback_bench(monkeypatch)
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    loads = np.array([1, -4, 4096, 0, 32, 0.25], np.float32)
+    steps = 19
+    options = SimpleNamespace(size=256, budget=6, reader="rejected", entry=True, trial=True,
+                              fixed_thresholds=True, joint=True, ratio=True, active_change=True,
+                              metric=metric, device_feedback=True)
+    expected, counts, events, field, final = bench.trajectory(options.size, steps, loads)
+    assert min(events) > 0 and any(n > 0 for n in counts)
+    case = bench.Case(options, "ordered", loads, steps)
+    graph, data = case.g, case.data
+    assert graph._slot_local_probes and graph._reuse_idle_probes
+    assert set(graph._rotating_probes) == {"share", "delta"}
+    assert "above" not in graph._spec._fresh_snapshot_outputs
+    instance = graph._instance
+    prior = instance._fixed_runtime_args["above"]
+    pending = instance._exclusive_internal_completion = Pending()
+    held = []
+    for i in range(steps):
+        if i == 1:
+            assert graph.request_observation()
+            with pytest.raises(RuntimeError, match="loads"):
+                graph.submit({}, observations="exact_and_requested")
+            assert graph.latest_observation_stats()["request_pending"]
+        mode = "exact_and_requested" if i == 1 else i % 3 != 2
+        ticket = graph.submit(case.bound, observations=mode, workspace_lane=0 if i == 5 else None)
+        if mode:
+            held.append((ticket, i))
+        if i == 1:
+            ticket.wait()  # The packed results stay unread while scratch is borrowed.
+        if i == 2:
+            ticket.wait()
+            slots = instance._observation_arena._slots
+            assert sum(slot.get("probe_reuses", 0) for slot in slots) == 1
+            assert all(set(slot["probe"]) == {"share", "delta"} for slot in slots)
+            assert not pending.waited and instance._exclusive_internal_completion is pending
+        if i == 5:
+            assert pending.waited
+    ticket.wait()
+    assert prior is instance._fixed_runtime_args["above"]
+    assert graph.poll_observations().values == expected[1]
+    np.testing.assert_array_equal(data["loads"].to_numpy(), final)
+    np.testing.assert_array_equal(data["counts"].to_numpy(), counts)
+    np.testing.assert_array_equal(data["events"].to_numpy(), events)
+    np.testing.assert_array_equal(data["metrics"].to_numpy(), [item["after"][metric] for item in expected])
+    np.testing.assert_array_equal(data["field"].to_numpy(), field)
+    graph.close()
+    for ticket, index in reversed(held):
+        assert ticket.observations() == expected[index]
