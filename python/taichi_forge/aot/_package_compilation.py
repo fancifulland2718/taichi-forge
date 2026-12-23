@@ -51,6 +51,7 @@ class PackageCompilation(FunctionLibrary):
         self.capture_cache = None
         self.capture_scope = None
         self.entry_scopes = {}
+        self._input_paths = {}
 
     def __enter__(self):
         from ._component import _definition_digests
@@ -188,6 +189,30 @@ class PackageCompilation(FunctionLibrary):
                 # Function already owns its body and needs no callback lease.
                 function.compiled = {}
 
+    def retain_input_paths(self, contract):
+        """Share only immutable read conditions in sealed, build-owned entries."""
+        reads = contract.get("input_requirements")
+        if not reads or not self.portable:
+            return
+        from ._package_capture_cache import _tuples
+
+        for name, paths in reads.items():
+            # An outlined call can repeat a long chain of parent guards for
+            # hundreds of members. Preserve order, multiplicity and scalar
+            # types (e.g. False and 0 compare equal as Python tuple keys).
+            # These are plain JSON arrays after both capture and recovery.
+            key = json.dumps(paths, separators=(",", ":")).encode("ascii")
+            stored = self._input_paths.get(key)
+            if stored is None:
+                stored = _tuples(paths)
+                try:
+                    hash(stored)
+                except TypeError:
+                    # Leave unexpected mutable values to ordinary validation.
+                    continue
+                self._input_paths[key] = stored
+            reads[name] = stored
+
     def compile(self, code):
         """Export each discovered implementation before exploring its neighbors."""
         identity = code.kernel, code.key
@@ -197,6 +222,7 @@ class PackageCompilation(FunctionLibrary):
             raise RuntimeError("Package compilation cannot retire a caller-owned kernel")
         symbol = definition_symbol(code)
         code.export(self.module, symbol)
+        self.retain_input_paths(self.module._component_entries[symbol]["contract"])
         if self.capture_scope is not None:
             self.capture_cache.remember_capture(self.capture_scope, code, self.module, symbol)
         if self.object_kernel is code.kernel:
@@ -262,6 +288,7 @@ class PackageCompilation(FunctionLibrary):
         if self._released:
             return
         self.candidate_indices.clear()
+        self._input_paths.clear()
         self.dense_projections.clear()
         self.dense_placements.clear()
         if self.dense_member_access is not None:

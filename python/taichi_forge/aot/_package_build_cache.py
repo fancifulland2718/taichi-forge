@@ -988,6 +988,7 @@ class PackageBuildCache:
                 if changes:
                     self.relinker.restores += 1
             identity = kernel, key
+            compilation.retain_input_paths(entry["contract"])
             module._component_entries[symbol] = entry
             module._exported_kernels[symbol] = identity
             module._content.extend(("kernel:" + symbol, "component_entry:" + symbol))

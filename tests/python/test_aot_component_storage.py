@@ -135,6 +135,38 @@ def test_package_contract_snapshots_share_only_immutable_layouts(monkeypatch):
         assert decode_entry_document(json.loads(documents[name]), documents.__getitem__) == expected
 
 
+def test_sealed_package_paths_share_storage_before_projection():
+    from taichi_forge.aot._component import _ComponentCode
+    from taichi_forge.aot._package import _input_requirement_paths, _same_entry_contract
+    from taichi_forge.aot._package_compilation import PackageCompilation
+
+    compilation = PackageCompilation(portable=True)
+    outer = [["dim", "enabled"], True]
+    member = [["dim", "member"], False]
+    paths = [[outer, member], [outer, member, outer]]
+    original = {"input_requirements": {"x": paths, "y": paths, "z": [[member, outer]], "always": [[]]}}
+    left, right = deepcopy(original), deepcopy(original)
+    compilation.retain_input_paths(left)
+    compilation.retain_input_paths(right)
+    reads = left["input_requirements"]
+    assert reads is not right["input_requirements"]
+    assert reads["x"] is reads["y"] is right["input_requirements"]["x"]
+    assert reads["x"] != reads["z"]
+    assert _same_entry_contract(reads["always"], [[]])
+    assert _input_requirement_paths(reads["x"]) == _input_requirement_paths(paths)
+    assert json.dumps(left) == json.dumps(right) == json.dumps(original)
+    with pytest.raises(TypeError):
+        reads["x"][0][0][1] = False
+    code = _ComponentCode.__new__(_ComponentCode)
+    code._contract = left
+    code.contract["input_requirements"]["x"].clear()
+    assert code.contract == original
+    numeric = json.loads(json.dumps(original).replace("false", "0"))
+    compilation.retain_input_paths(numeric)
+    assert numeric["input_requirements"]["x"] is not reads["x"]
+    assert json.dumps(numeric) == json.dumps(original).replace("false", "0")
+
+
 def test_shared_entry_groups_preserve_binding_names_and_exact_schema_strings(tmp_path):
     rng = random.Random(52)
     # Schema JSON is itself a string in entry contracts. Preserve its exact

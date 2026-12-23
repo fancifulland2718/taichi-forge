@@ -3306,7 +3306,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         # The original read relationship decides whether this
                         # member has an independent guard. Only compact the
                         # predicates shipped to the consumer.
-                        if reads.get(key, [[]]) != reads.get(resource["input_record"], [[]]):
+                        if not _same_entry_contract(reads.get(key, [[]]), reads.get(resource["input_record"], [[]])):
                             # Keep ownership admission for present storage, but
                             # do not require a late member on an inactive branch.
                             resource["required_when"] = requirements.get(key, [[]])
