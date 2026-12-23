@@ -6,7 +6,9 @@ to 4096, rejections quarter it. No write follows the last use of a load.
 The host can defer feedback through at most one traversal of the inputs.
 The batch writer sends the host's choices back in one launch. It changes
 only loads with a subsequent use, including a partial final update.
-Compare writers in separate runs. Device feedback updates the same
+Use --compare-host for a shuffled comparison that drains each update
+inside its own timing interval. Separate runs measure ordered updates
+without this extra synchronization. Device feedback updates the same
 element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
 With --readback decisions the exact host reader needs only the ordered
@@ -24,6 +26,7 @@ Use ungrouped_ordered to keep one readback source per node and type.
 import argparse
 import json
 import random
+from itertools import product
 from time import perf_counter_ns
 from types import SimpleNamespace
 
@@ -163,6 +166,9 @@ def advance(case, first, count, steps, args, expected):
         if exact:
             choices = [p["read"]["version"] == i for i, p in enumerate(packets, first)]
         update_inputs(case, first, choices, steps, args.writer)
+        if args.compare_host:
+            # No competing case can inherit the previous writer's work.
+            ti.sync()
     updated = perf_counter_ns()
     display = case.g.poll_observations() if show else None
     end = perf_counter_ns()
@@ -179,8 +185,9 @@ def advance(case, first, count, steps, args, expected):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
-    p.add_argument("--writer", choices=("fill", "index", "kernel", "batch", "device"), default="fill")
-    p.add_argument("--readback", choices=("exact", "decisions", "display", "off"), default="exact")
+    p.add_argument("--writer", choices=("fill", "index", "kernel", "batch", "device"))
+    p.add_argument("--readback", choices=("exact", "decisions", "display", "off"))
+    p.add_argument("--compare-host", action="store_true", help="Cross both exact readers with scalar and batch updates")
     p.add_argument("--display-every", type=int, default=1, help="Request every Nth batch starting at setup, 0 disables")
     p.add_argument("--metric", choices=("share", "delta"))
     p.add_argument("--size", type=int, default=4096)
@@ -190,6 +197,10 @@ def main():
     modes = ("batchonly_ordered", "adaptive_ordered", "guarded_ordered")
     p.add_argument("--modes", nargs="+", choices=("canonical_ordered", "percall_ordered", "ungrouped_ordered", *modes), default=modes)
     a = p.parse_args()
+    if a.compare_host and (a.writer or a.readback):
+        p.error("--compare-host selects the writers and readbacks")
+    a.writer = a.writer or ("batch" if a.compare_host else "fill")
+    a.readback = a.readback or ("decisions" if a.compare_host else "exact")
     if a.samples < 2 or a.size < 2 or a.size % 2 or a.size > np.iinfo(np.int32).max // 10000:
         p.error("use at least two samples and a positive even size with i32 basis points")
     if a.writer == "fill" and a.lanes != 1:
@@ -211,11 +222,19 @@ def main():
     steps = a.samples * a.rounds + 1
     initial = np.resize(np.array([1, 4096, 0.25, 32, 0, 0.5, 128], np.float32), a.lanes)
     expected, counts, events, field, final = trajectory(a.size, steps, initial, decisions=decisions)
-    options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
-                              fixed_thresholds=True, joint=True, ratio=True, active_change=True,
-                              device_feedback=a.writer == "device", metric=a.metric, decision_history=decisions)
+    configs = [a]
+    full = expected
+    if a.compare_host:
+        configs = [argparse.Namespace(**{**vars(a), "writer": writer, "readback": readback})
+                   for writer in ("kernel", "batch") for readback in ("exact", "decisions")]
+        full = trajectory(a.size, steps, initial)[0]
     cases = []
-    for mode in a.modes:
+    for config, mode in product(configs, a.modes):
+        compact = config.readback == "decisions"
+        reference_steps = expected if compact else full
+        options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
+                                  fixed_thresholds=True, joint=True, ratio=True, active_change=True,
+                                  device_feedback=config.writer == "device", metric=a.metric, decision_history=compact)
         # Disable only slot-local choice scratch before first use. Keep
         # recording, adaptive scheduling and every timed call identical.
         canonical = mode == "canonical_ordered"
@@ -223,52 +242,58 @@ def main():
         if canonical:
             case.label = mode
             case.g._choice_probes = None
-        if a.writer != "device":
+        if config.writer != "device":
             case.loads = initial.tolist()
-        advance(case, 0, 1, steps, a, expected)
-        cases.append(case)
+        advance(case, 0, 1, steps, config, reference_steps)
+        cases.append((case, config, reference_steps))
     rng = random.Random(23057)
     for i in range(1, steps, a.rounds):
-        for case in rng.sample(cases, len(cases)):
-            advance(case, i, a.rounds, steps, a, expected)
+        for case, config, reference_steps in rng.sample(cases, len(cases)):
+            advance(case, i, a.rounds, steps, config, reference_steps)
 
-    for case in cases:
-        d = case.data
-        np.testing.assert_array_equal(d["loads"].to_numpy(), final)
-        np.testing.assert_array_equal(d["counts"].to_numpy(), counts)
-        np.testing.assert_array_equal(d["field"].to_numpy(), field)
-        np.testing.assert_array_equal(d["events"].to_numpy(), events)
-        np.testing.assert_array_equal(d["history"].to_numpy(), [item["read"]["version"] for item in expected])
-        if a.metric:
-            np.testing.assert_array_equal(d["metrics"].to_numpy(), [item["after"][a.metric] for item in expected])
-        np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
-        assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
-        stats = case.g.latest_observation_stats()
-        deliveries = 0 if a.readback == "off" or not a.display_every else a.samples // a.display_every + 1
-        assert stats["delivered"] == deliveries and not (stats["pending"] or stats["request_pending"])
-        memory = case.g.execution_stats().memory
-        read_bytes = 52 * (a.samples + 1) if decisions else 48 * (steps if a.readback == "exact" else deliveries)
-        assert memory.observation_host_readback_bytes == read_bytes
-        submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
-        active_batches = 0 if a.writer == "device" else max(0, a.samples - a.lanes // a.rounds)
-        first = case.costs[0][-1] / 1000
-        print(json.dumps(dict(
-            config=vars(a), label=case.label, events=events, comparison=loop_comparison(case.g, case.bound),
-            host=memory.observation_host_readback_bytes, delivered=deliveries, build_ms=case.build_ms, first_us=first,
-            known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
-            slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
-            local_outputs=sorted(case.g._choice_probes or ()),
-            scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
-            median_submit_us=float(np.median(submit)),
-            median_exact_us=float(np.median(exact)) if a.readback == "exact" or decisions else None,
-            median_completion_us=float(np.median(exact)),
-            median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0,
-            median_poll_us=float(np.median(poll[a.display_every - 1::a.display_every])) if deliveries > 1 else 0.0,
-            mean_us=float(whole.mean()), p50_us=float(np.median(whole)),
-            p95_us=float(np.percentile(whole, 95)), worst_us=float(whole.max()),
-            inclusive_us=(case.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,
-        )))
-        case.g.close()
+    for case, config, reference_steps in cases:
+        report(case, config, reference_steps, counts, events, field, final)
+
+
+def report(case, a, expected, counts, events, field, final):
+    steps = len(expected)
+    decisions = a.readback == "decisions"
+    d = case.data
+    np.testing.assert_array_equal(d["loads"].to_numpy(), final)
+    np.testing.assert_array_equal(d["counts"].to_numpy(), counts)
+    np.testing.assert_array_equal(d["field"].to_numpy(), field)
+    np.testing.assert_array_equal(d["events"].to_numpy(), events)
+    np.testing.assert_array_equal(d["history"].to_numpy(), [item["read"]["version"] for item in expected])
+    if a.metric:
+        np.testing.assert_array_equal(d["metrics"].to_numpy(), [item["after"][a.metric] for item in expected])
+    np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
+    assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
+    stats = case.g.latest_observation_stats()
+    deliveries = 0 if a.readback == "off" or not a.display_every else a.samples // a.display_every + 1
+    assert stats["delivered"] == deliveries and not (stats["pending"] or stats["request_pending"])
+    memory = case.g.execution_stats().memory
+    read_bytes = 52 * (a.samples + 1) if decisions else 48 * (steps if a.readback == "exact" else deliveries)
+    assert memory.observation_host_readback_bytes == read_bytes
+    submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
+    active_batches = 0 if a.writer == "device" else max(0, a.samples - a.lanes // a.rounds)
+    first = case.costs[0][-1] / 1000
+    print(json.dumps(dict(
+        config=vars(a), label=case.label, events=events, comparison=loop_comparison(case.g, case.bound),
+        host=memory.observation_host_readback_bytes, delivered=deliveries, build_ms=case.build_ms, first_us=first,
+        known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
+        slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
+        local_outputs=sorted(case.g._choice_probes or ()),
+        scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
+        median_submit_us=float(np.median(submit)),
+        median_exact_us=float(np.median(exact)) if a.readback == "exact" or decisions else None,
+        median_completion_us=float(np.median(exact)),
+        median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0,
+        median_poll_us=float(np.median(poll[a.display_every - 1::a.display_every])) if deliveries > 1 else 0.0,
+        mean_us=float(whole.mean()), p50_us=float(np.median(whole)),
+        p95_us=float(np.percentile(whole, 95)), worst_us=float(whole.max()),
+        inclusive_us=(case.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,
+    )))
+    case.g.close()
 
 
 if __name__ == "__main__":
