@@ -98,13 +98,22 @@ UNPACK = """
         return self.evaluate(x, row[0], row[1])
 """])
 def test_iteration_row_survives_host_forwarding(produce, helper):
-    dest, _, _ = produce("schedule", "((2, True), (3, False))",
-                         "result.append(self.dispatch(x, row))", helper=helper)
-    with Runtime("cpu") as rt, load_package(rt, dest) as package:
-        model = package.host.Model()
-        assert model.collect(4) == [-8, 12]
-        with pytest.raises(ValueError, match="definition-proven domain"):
-            model.dispatch(4, (3, True))
+    # Both columns retain exactly the same values. Only the pairing changes.
+    for label, rows, expected, missing in (
+        ("schedule", ((2, True), (3, False)), [-8, 12], ((2, False), (3, True))),
+        ("swapped", ((2, False), (3, True)), [8, -12], ((2, True), (3, False))),
+    ):
+        dest, _, stats = produce(label, repr(rows), "result.append(self.dispatch(x, row))", helper=helper)
+        assert stats["unified_capture_restores"] == 0
+        assert stats["unified_root_emissions"] == 2
+        if label == "swapped":
+            assert stats["rebuilt_public_root"] == "scheduled"
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            assert model.collect(4) == expected
+            for row in missing:
+                with pytest.raises(ValueError, match="definition-proven domain"):
+                    model.dispatch(4, row)
 
 
 @pytest.mark.parametrize("rows", ["((2, True), (3, False, 1))", "((2, True), (x, False))"])

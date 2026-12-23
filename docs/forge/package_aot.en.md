@@ -261,6 +261,28 @@ and every expansion of `read` for `step` skipped the edit. A shared inline helpe
 called with both choices in one kernel must account for both paths.
 Changing the condition requires a fresh check.
 
+A Host loop can express the same two pairs. For example, you can replace
+`report` and `step` with these methods.
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((1, True), (3, False), (1, True)):
+        result.append(self.dispatch(x, row))
+    return result
+
+def dispatch(self, x, row):
+    policy, diagnostics = row
+    return self.read(x, policy, diagnostics)
+```
+
+The loop calls `read` three times in order. The repeated pair shares one
+specialization. For a row of scalar literals, the helper can unpack the
+parameter directly or use fixed positions such as `row[0]` and `row[1]`.
+Keep the row immutable and match the unpacking width. If an input comes
+from runtime data, the exporter cannot use this loop alone to establish
+all the template choices.
+
 This example relies on calls in the model definition. Running JIT examples or passing
 `template_args` to `Module.add_kernel` does not declare a free function's
 open template domain for `export_package`.

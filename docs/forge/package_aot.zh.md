@@ -212,6 +212,24 @@ def step(self, x):
 就可以恢复 `step` 的捕获。如果同一个内核以两种选择调用共享的内联函数，就要同时考虑两条路径。
 改变条件本身需要重新检查。
 
+也可以把这两个组合写在 Host 循环里。例如，用下面的方法替换 `report` 和 `step`。
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((1, True), (3, False), (1, True)):
+        result.append(self.dispatch(x, row))
+    return result
+
+def dispatch(self, x, row):
+    policy, diagnostics = row
+    return self.read(x, policy, diagnostics)
+```
+
+循环按顺序调用三次 `read`，重复出现的组合共用一份特化实现。每行是标量字面量组成的
+不可变元组，辅助方法可直接拆开参数，也可用 `row[0]` 和 `row[1]` 取固定位置的值。
+拆分时变量个数须与该行长度一致。若模板实参来自运行时数据，仅凭这个循环无法证明完整的组合范围。
+
 这个例子依赖模型定义中的调用关系。
 单独运行几次 JIT 或给 `Module.add_kernel` 传入 `template_args`，都不会为
 `export_package` 声明自由函数的开放模板范围。
