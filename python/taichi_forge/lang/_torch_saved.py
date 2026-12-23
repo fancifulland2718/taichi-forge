@@ -18,6 +18,9 @@ class _Intervals:
     def __init__(self):
         self._starts = []
         self._ends = []
+        # A release cannot invalidate a prior admission. A new reservation
+        # can, even if another one was released and the count did not grow.
+        self.acquisitions = 0
         self._lock = RLock()
 
     def __len__(self):
@@ -35,6 +38,7 @@ class _Intervals:
         with self._lock:
             insort(self._starts, lo)
             insort(self._ends, hi)
+            self.acquisitions += 1
 
     def release(self, lo, hi):
         with self._lock:

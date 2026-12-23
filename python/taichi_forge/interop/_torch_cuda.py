@@ -1184,12 +1184,14 @@ def _check_deferred(value, device, torch, allow_strided):
 
 
 @contextmanager
-def _consume_deferred(order, deferred):
+def _consume_deferred(order, deferred, *, preflight=None):
     # Keep the write exclusion through the return event. Validation or
     # ordering failures before entry leave every reservation available.
     entered = False
     try:
         with order:
+            if preflight is not None:
+                preflight()
             # Compilation and ordering may run Python after initial validation.
             # Recheck the whole set before activating even one reservation.
             # A reentrant snapshot can move a still-valid reader, leaving
@@ -2898,7 +2900,9 @@ def launch_torch_batch(commands, *, pack_inputs=False):
 
     Insert (torch_cuda_zero, tuple_of_targets) to clear buffers before,
     between or after kernels, or without any kernel. All destinations
-    and commands are prepared first. Accept dense Forge arrays and detached
+    and commands are prepared first. Reservations added during preparation
+    or the stream handoff are checked before the first command and before
+    activating deferred reads. Accept dense Forge arrays and detached
     Torch CUDA tensors with known storage and non-overlapping layouts.
     Zeroing does not pack or convert. After execution starts, a failure
     can leave partial writes. Keep all bindings stable through submission.
@@ -2914,6 +2918,29 @@ def launch_torch_batch(commands, *, pack_inputs=False):
     aliases and inputs without gradients. Use a separate output if unsure.
     """
     return _launch_batch(commands, None, pack_inputs)
+
+
+def _check_batch_access(prepared, pending, deferred, clears, acquired):
+    for native, tensors in clears:
+        _check_zero(native, tensors)
+    # Later argument registration, compilation or the stream handoff can
+    # run Python after earlier kernels were bound. Revisit their original
+    # slots only on a new reservation, including newly exported arrays.
+    live = _torch_saved._live
+    if acquired == live.acquisitions or not live:
+        return
+    prog = impl.get_runtime().prog
+    for (function, args), (compiled, _, _) in zip(prepared, pending):
+        if function is torch_cuda_zero:
+            continue
+        for index, slot, _ in function._primal._torch_batch_layout.arrays:
+            value = args[index]
+            if isinstance(value, _DENSE_ARRAYS):
+                _torch_saved.check_array(value, compiled, slot)
+            else:
+                if isinstance(value, _DeferredRead):
+                    value = deferred[value]
+                _torch_saved.check(_torch_saved.span(value), prog, compiled, slot)
 
 
 def _launch_batch(commands, pipeline, pack_inputs):
@@ -2939,6 +2966,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
     ranges = [] if pipeline is not None else None
     registered = set() if len(prepared) > 1 else None
     clears = []
+    acquired = _torch_saved._live.acquisitions
     for function, args in prepared:
         if function is torch_cuda_zero:
             targets = _prepare_zero(args, prog, device, default, torch, ranges, registered)
@@ -2960,10 +2988,13 @@ def _launch_batch(commands, pipeline, pack_inputs):
         _check_zero(native, tensors)
     order = _handoff(caller, default) if pipeline is None else pipeline._stage(default, ranges)
     packed_bytes = 0
-    with _consume_deferred(order, deferred) if deferred else order:
-        # A stream handoff may have run Python and installed a guard.
-        for native, tensors in clears:
-            _check_zero(native, tensors)
+    if deferred:
+        # A failed final admission must leave pending reads available.
+        check = partial(_check_batch_access, prepared, pending, deferred, clears, acquired)
+        order = _consume_deferred(order, deferred, preflight=check)
+    with order:
+        if not deferred:
+            _check_batch_access(prepared, pending, deferred, clears, acquired)
         for compiled, context, copies in pending:
             if compiled is torch_cuda_zero:
                 native, tensors = context

@@ -623,3 +623,91 @@ def test_mixed_shape_cache_preserves_pipeline_ranges_and_pack_policy():
             with torch.cuda.stream(worker), pipe.access(reads=(y,)):
                 torch.testing.assert_close(y, torch.full_like(y, value))
         assert copy._primal._torch_batch_layout.borrowed.hits >= 6
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("phase", ["prepare", "handoff"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_batch_rechecks_new_reservations_before_first_command(monkeypatch, native, phase):
+    torch = _torch()
+
+    @ti.kernel
+    def copy(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = src[i]
+
+    launch = ti.interop.launch_torch_batch
+    worker = torch.cuda.Stream()
+    x = torch.ones(16, device="cuda")
+    y = ti.ndarray(ti.f32, 16) if native else torch.empty_like(x)
+    prefix, tail = torch.full_like(x, 4), torch.empty_like(x)
+    launch([(copy, (x, y))])
+    visible = ti.interop.torch_cuda_view(y) if native else y
+    x.fill_(3)
+    worker.wait_stream(torch.cuda.default_stream())
+    loans = []
+    record = torch.Tensor.record_stream
+    wait = torch.cuda.Stream.wait_stream
+
+    def register(value, stream):
+        record(value, stream)
+        if value is tail:
+            loans.append(ti.interop.defer_torch_cuda_read(visible))
+
+    def handoff(stream, source):
+        wait(stream, source)
+        if source == worker:
+            loans.append(ti.interop.defer_torch_cuda_read(visible))
+
+    with torch.cuda.stream(worker):
+        src = ti.interop.defer_torch_cuda_read(x)
+        commands = [(ti.interop.torch_cuda_zero, (prefix,)), (copy, (src, y)), (copy, (x, tail))]
+        with monkeypatch.context() as patch:
+            if phase == "prepare":
+                patch.setattr(torch.Tensor, "record_stream", register)
+            else:
+                patch.setattr(torch.cuda.Stream, "wait_stream", handoff)
+            with pytest.raises(RuntimeError, match="reserved"):
+                launch(commands)
+        assert not src.closed and len(loans) == 1 and prefix.eq(4).all() and visible.eq(1).all()
+        loans.pop().close()
+        launch(commands)
+        assert src.closed and not prefix.count_nonzero() and visible.eq(3).all() and tail.eq(3).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_handoff_new_save_replaces_unrelated_loan_without_growing_count(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] += src[i]
+
+    worker = torch.cuda.Stream()
+    x = torch.ones(16, device="cuda")
+    y = torch.full_like(x, 3)
+    w = torch.ones_like(x, requires_grad=True)
+    earlier = ti.interop.defer_torch_cuda_read(x)
+    wait = torch.cuda.Stream.wait_stream
+    retained = []
+    worker.wait_stream(torch.cuda.default_stream())
+
+    def save(stream, source):
+        if source == worker:
+            earlier.close()
+            retained.append((w * y).sum())
+        wait(stream, source)
+
+    with torch.cuda.stream(worker):
+        launch = ti.interop.launch_torch_batch
+        with ti.interop.torch_cuda_saved_group(protect=True) as group, monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_stream", save)
+            with pytest.raises(RuntimeError, match="reserved"):
+                launch([(add, (x, y))])
+        assert earlier.closed and group.saved_count == 1
+        with group.consume():
+            (grad,) = torch.autograd.grad(retained.pop(), w)
+        assert grad.eq(3).all()
+        launch([(add, (x, y))])
+        assert y.eq(4).all()
