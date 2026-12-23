@@ -52,8 +52,10 @@ def main():
             ]
             with torch.cuda.stream(first):
                 delay()
-            if mode in ("adopt", "repost"):
-                if mode == "adopt":
+            if mode in ("batch", "adopt", "repost"):
+                if mode == "batch":
+                    tickets = queue.adopt_results(*results)
+                elif mode == "adopt":
                     tickets = [queue.adopt_result(r) for r in results]
                 else:
                     with torch.cuda.stream(worker):
@@ -93,13 +95,13 @@ def main():
         assert all(src.count_nonzero().item() == 0 for src in sources)
         return elapsed, peak
 
-    modes = ["hold", "chain", "copy", "repost", "adopt"]
+    modes = ["hold", "chain", "copy", "repost", "adopt", "batch"]
     if args.reverse:
         modes.reverse()
     samples = {mode: [] for mode in modes}
     for mode in modes:
         measure(mode)
-    for i in range(15):
+    for i in range(3 * len(modes)):
         j = i % len(modes)
         for mode in modes[j:] + modes[:j]:
             samples[mode].append(measure(mode))

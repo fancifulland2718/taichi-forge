@@ -1320,12 +1320,41 @@ assert src.count_nonzero().item() == 0
   result stays available. Inference tensors and views with conjugate or
   negative flags are rejected. You can still use `join()`.
   Discarding the last unused ticket still protects outstanding device work.
+
+For several producers, `queue.adopt_results(*results)` returns a tuple of
+tickets in argument order. Check `retirement_adopt_results`. Each result
+keeps its producer event and occupies one slot, even when it contains
+several views. Pass a nonempty batch of distinct fresh results that fits
+the total owner limit. An open ticket can temporarily prevent admission.
+
+```python
+with ti.interop.torch_cuda_retirements(limit=2) as queue:
+    x = torch.full((32,), 3.0, device=device)
+    y = torch.full_like(x, 5)
+    first = queue.final_call(left, torch.square, x, cleanup=x.zero_)
+    second = queue.final_call(right, torch.neg, y, cleanup=y.zero_)
+    tickets = queue.adopt_results(first, second)
+    with queue.readers(*tickets) as readers:
+        total = readers.call(left, lambda a, b: (a + b).sum())
+        peak = readers.call(right, lambda a, b: (a - b).amax())
+
+assert total.join().item() == 128 and peak.join().item() == 14
+```
+
+- On admission failure none of the supplied results is spent. Release
+  capacity and retry the batch, or join individual results. If you loop
+  over `adopt_result` instead, keep every ticket already returned when
+  handling a later failure. Earlier producer work and any cleanups that
+  ran during admission still take effect. After successful adoption,
+  consume or discard each ticket. Entering `readers` spends the tickets
+  even if a later reader fails.
 - Run `python benchmarks/torch_cuda_adopt_result.py --native --cycles 6000000`
   and repeat without the delay. `hold` retains a fixed batch and signals both
   streams from the worker. `chain` also orders the second stream after
   unrelated work on the first. `copy` clones the second input. `repost` joins
-  and publishes again via `final_borrow`. Only `repost` and `adopt` use queue
-  protection for the intermediate results.
+  and publishes again via `final_borrow`. The `repost`, `adopt` and
+  `batch` routes protect the intermediate results in the queue. Compare
+  per-result adoption with one batch admission using the last two modes.
 
 ### Keeping an opaque workspace until the last backward
 

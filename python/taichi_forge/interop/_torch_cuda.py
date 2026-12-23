@@ -2070,6 +2070,10 @@ class _CudaRetirements:
                     self._borrowed.pop(key, None)
                     self._pending.pop(key, None)
                     _close_loans(group.loans)
+                # A retained traceback must not pin staged views after
+                # the caller retries and retires the original results.
+                staged.clear()
+                group = payload = value = None
                 raise
         return keys
 

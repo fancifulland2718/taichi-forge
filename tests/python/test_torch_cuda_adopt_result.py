@@ -342,3 +342,36 @@ def test_adoption_releases_every_ticket_on_stream_restore_error(monkeypatch, bat
         assert not dest.pending
         with dest.consume(*dest.adopt_results(*results)) as values:
             assert all(v.eq(1).all() for v in values)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_failed_adoption_traceback_does_not_keep_retried_outputs(cleanup_fails):
+    import gc
+
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    a, b, blocker = [torch.ones(4096, device="cuda") for _ in range(3)]
+
+    def cleanup():
+        if cleanup_fails:
+            raise RuntimeError("failed cleanup")
+
+    with ti.interop.torch_cuda_retirements(limit=2) as dest:
+        held = dest.final_borrow(worker, lambda x: x, blocker, cleanup=cleanup)
+        if cleanup_fails:
+            dest.discard(held)
+        gc.collect()
+        baseline = torch.cuda.memory_allocated()
+        with ti.interop.torch_cuda_retirements() as source:
+            left = source.final_call(worker, torch.neg, a, cleanup=a.zero_)
+            right = source.final_call(worker, torch.neg, b, cleanup=b.zero_)
+        with pytest.raises(RuntimeError, match="full|failed cleanup") as diagnostic:
+            dest.adopt_results(left, right)
+        if not cleanup_fails:
+            dest.discard(held)
+        dest.discard(*dest.adopt_results(left, right))
+        dest.drain()
+        gc.collect()
+        assert diagnostic.value.__traceback__ is not None
+        assert torch.cuda.memory_allocated() == baseline
