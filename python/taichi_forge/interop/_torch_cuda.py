@@ -77,6 +77,7 @@ def capabilities():
         "retirement_deferred_call": True,
         "retirement_command_limit": True,
         "retirement_submit_read": True,
+        "retirement_adopt_result": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1491,28 +1492,34 @@ class _FinalResult:
             raise ValueError("Final results must be detached")
         self._result, self._values = result, values
 
+    @contextmanager
+    def _handoff(self):
+        # Admission may collect owners and invoke arbitrary cleanup code.
+        # Reserve the result across that call, then commit only on success.
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Hand off a final result on its submitting thread and runtime")
+        if self._event is None or self._busy:
+            raise RuntimeError("Final result is already joined or adopted, or being joined or adopted")
+        self._busy = True
+        try:
+            yield
+            self._event = self._values = self._result = None
+        finally:
+            self._busy = False
+
     def join(self):
         """Order the current CUDA stream after production and return the result once.
 
         This does not wait on the host, drain cleanup or release the input
         loan. A failed handoff can be retried on the submitting thread.
         """
-        if self._thread != get_ident() or self._generation != impl.runtime_generation():
-            raise RuntimeError("Join a final result on its submitting thread and runtime")
-        if self._event is None or self._busy:
-            raise RuntimeError("Final result is already joined or being joined")
-        self._busy = True
-        try:
+        with self._handoff():
             _, _, current, _ = _streams()
             if current.cuda_stream != self._stream:
                 current.wait_event(self._event)
             for value in self._values:
                 value.record_stream(current)
-            result = self._result
-            self._event = self._values = self._result = None
-            return result
-        finally:
-            self._busy = False
+            return self._result
 
 
 class _BorrowedResult:
@@ -1875,8 +1882,8 @@ class _CudaRetirements:
         The operation receives read-only aliases on the worker. Return a
         fresh detached Torch CUDA tensor or a flat tuple with optional None
         entries. Use only worker allocations. Do not retain inputs or results.
-        Call ticket.join() once on the consuming stream, on this thread,
-        before or after collection. It shares the retirement event.
+        Call ticket.join() on the consuming stream or adopt_result(ticket)
+        for read-only use, once on this thread before or after collection.
         """
         import torch
 
@@ -1888,6 +1895,56 @@ class _CudaRetirements:
             originals = tuple(value.detach() for value in inputs)
             ticket._set_result(operation(*inputs), originals, self._device, torch)
         return ticket
+
+    def adopt_result(self, result):
+        """Transfer one fresh final result into a read-only ticket.
+
+        Use instead of join(). Reuse the producer event without routing
+        through the current stream. The queue holds the storage in a new
+        owner slot through the last reader, independently of input cleanup.
+        On failure the result remains available. As for final_borrow,
+        require untransformed views with version counters.
+        """
+        import torch
+
+        if not isinstance(result, _FinalResult):
+            raise TypeError("Expected a fresh final result")
+        if self._closed:
+            raise RuntimeError("CUDA retirement queue is closed")
+
+        loans = []
+
+        def release():
+            for loan in loans:
+                loan.close()
+
+        key = object()
+        with result._handoff(), self._operation():
+            for value in result._values:
+                _check_deferred(value, self._device, torch, True)
+                _torch_saved.check(_torch_saved.span(value))
+            try:
+                # Keep private aliases separate from the wrappers exposed
+                # to readers. Repeated or overlapping outputs share a slot.
+                for value in result._values:
+                    loans.append(_DeferredRead(value.detach()))
+                payload = result._result
+                if isinstance(payload, tuple):
+                    payload = tuple(v.detach() if v is not None else None for v in payload)
+                else:
+                    payload = payload.detach()
+                group = _BorrowedResult(result._stream, result._event, loans, payload, ())
+                self._make_room()
+                self._pending[key] = (result._event,), release
+                self._borrowed[key] = group
+                self._tickets[key] = key
+            except BaseException:
+                self._tickets.pop(key, None)
+                self._borrowed.pop(key, None)
+                self._pending.pop(key, None)
+                release()
+                raise
+        return key
 
     def final_borrow(self, stream, operation, *reads, cleanup):
         """Retire inputs only after a later consumer of their views.
@@ -2269,7 +2326,8 @@ def torch_cuda_retirements(*, limit=8, command_limit=None):
     command. If all are unsubmitted, refuse before invoking a new builder.
     The default imposes no command limit. This is not a byte limit.
 
-    Open final_borrow tickets and outstanding calls hold owner slots.
+    Open final_borrow and adopt_result tickets and outstanding calls hold
+    owner slots.
     Consume, submit or discard them before drain. Exit discards unused
     tickets and unsubmitted commands and drains accepted callbacks even
     on error. Failed event checks keep the owner pending
