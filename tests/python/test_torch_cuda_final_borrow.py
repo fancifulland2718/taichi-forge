@@ -221,3 +221,50 @@ def test_partial_borrowed_batch_keeps_consumer_when_marker_and_drain_fail(monkey
             pytest.fail("unknown completion")
         q.drain()
     assert result.item() == 128 and calls == [1]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_external_borrowed_producer_and_consumer_prefixes(monkeypatch):
+    torch = _torch()
+    device = ti.interop.torch_cuda_device()
+    source, submit, worker, last = [torch.cuda.Stream(device=device) for _ in range(4)]
+    with torch.cuda.stream(source):
+        x = torch.full((256,), 3, device=device)
+    # External wrappers do not own the native streams. Keep all owners live.
+    writer = torch.cuda.ExternalStream(source.cuda_stream, device=device)
+    reader = torch.cuda.ExternalStream(last.cuda_stream, device=device)
+    ready = []
+    marked = []
+    waits = []
+    record, wait = torch.cuda.Stream.record_event, torch.cuda.Stream.wait_event
+
+    def mark(stream):
+        event = record(stream)
+        if stream.cuda_stream == worker.cuda_stream:
+            ready.append(event)
+        if stream.cuda_stream == last.cuda_stream:
+            marked.append(event)
+        return event
+
+    def edge(stream, event):
+        if stream.cuda_stream == last.cuda_stream:
+            waits.append(event)
+        wait(stream, event)
+
+    def close():
+        assert marked[0].query()
+        x.zero_()
+
+    with ti.interop.torch_cuda_retirements() as queue:
+        with monkeypatch.context() as patch, torch.cuda.stream(submit):
+            patch.setattr(torch.cuda.Stream, "record_event", mark)
+            patch.setattr(torch.cuda.Stream, "wait_event", edge)
+            submit.wait_stream(writer)
+            t = queue.final_borrow(worker, lambda v: (v[::2], v.sum()), x, cleanup=close)
+            scope = queue.consume(t)
+            tail = worker.record_event()
+            with torch.cuda.stream(reader), scope as ((part, total),):
+                result = part.sum() + total
+            assert len(ready) == 2 and waits == [ready[0]] and tail not in waits
+            assert len(marked) == 1
+    assert result.item() == 1152 and not x.count_nonzero()

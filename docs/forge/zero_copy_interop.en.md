@@ -721,6 +721,9 @@ assert score.item() == 3591
   runtime UUID and checks the explicit worker device. `consume` selects
   the current stream **on entry**. Stream identity and device agreement
   cannot identify previous writes on other streams. Order those first.
+  For external streams, wrap the actual handle on its known device and
+  keep its owner alive through cleanup and any recovery. A wrapper does
+  not establish the provenance of a raw handle.
 - Return at least one nonempty, detached, same-dtype view covered by a
   declared read. The queue checks storage identity and element coverage,
   including holes in strided inputs. A flat tuple may also contain fresh
