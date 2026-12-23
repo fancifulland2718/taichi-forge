@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from taichi_forge.graph import _graph
 
-LOOP_MODES = ("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_",
+LOOP_MODES = ("conditional_", "adaptive_", "percall_", "looponly_", "separate_", "fullcycle_",
               "splitchoice_", "idleonly_", "boundidle_", "batchonly_")
 
 
@@ -21,7 +21,17 @@ def loop_recording(label):
     with ExitStack() as stack:
         if label.startswith(("batchonly_", "idleonly_", "boundidle_", "splitchoice_")):
             stack.enter_context(patch.object(_graph, "_RotatingChoicePolicy", _BatchOnlyChoicePolicy))
-        if label.startswith("conditional_"):
+        if label.startswith("percall_"):
+            original = _graph._cuda_loop_choice
+
+            def percall(*args, capture=False):
+                region = original(*args, capture=capture)
+                if capture and region is not None:
+                    region._capture_frames = None
+                return region
+
+            stack.enter_context(patch.object(_graph, "_cuda_loop_choice", percall))
+        elif label.startswith("conditional_"):
             stack.enter_context(patch.object(_graph, "_control_policy_for_submission", return_value=None))
         elif label.startswith(("looponly_", "separate_")):
             stack.enter_context(patch.object(_graph, "_cuda_loop_choice", return_value=None))
@@ -70,7 +80,10 @@ def loop_comparison(graph, bound):
                 else:
                     joined_conditional = True
     version = getattr(bound, "_version", None)
-    return dict(eligible=policy is not None, arm_trial=bool(arm_trial or idle_choice or sampled[1]),
+    joined = getattr(graph._instance._executable, "_sampled_choice_region", None)
+    frames = getattr(joined, "_capture_frames", None)
+    prepared_slots = len(frames.get(version, ())) if frames and version is not None else 0
+    return dict(prepared_capture_slots=prepared_slots, eligible=policy is not None, arm_trial=bool(arm_trial or idle_choice or sampled[1]),
                 idle_choice=idle_choice, joined_conditional=joined_conditional,
                 prepared_arguments=isinstance(getattr(version, "execution_frame", None),
                                               getattr(_graph._ti_core, "_CudaLoopArguments", ())),

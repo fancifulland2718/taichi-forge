@@ -195,7 +195,7 @@ def main():
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
-                            "batchonly_ordered", "batchonly_direct",
+                            "batchonly_ordered", "batchonly_direct", "percall_ordered", "percall_direct",
                             "idleonly_ordered", "boundidle_ordered", "idleonly_direct", "boundidle_direct",
                             "splitchoice_ordered", "splitchoice_direct",
                             "fullcycle_ordered", "fullcycle_direct",

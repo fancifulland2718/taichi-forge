@@ -9,6 +9,7 @@ element after its last reader, before cleanup. Only this version can
 omit the exact host reader. A requested display uses the last packet.
 Use one mode per process for setup and first use. The canonical_ordered
 control keeps the same trials but uses the original exclusive workspace.
+Use percall_ordered to disable only prepared capture arguments.
 """
 
 import argparse
@@ -127,7 +128,7 @@ def main():
     p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
     p.add_argument("--rounds", type=int, default=1, help="Steps per measured batch")
     modes = ("batchonly_ordered", "adaptive_ordered", "guarded_ordered")
-    p.add_argument("--modes", nargs="+", choices=("canonical_ordered", *modes), default=modes)
+    p.add_argument("--modes", nargs="+", choices=("canonical_ordered", "percall_ordered", *modes), default=modes)
     a = p.parse_args()
     if a.samples < 2 or a.size < 2 or a.size % 2 or a.size > np.iinfo(np.int32).max // 10000:
         p.error("use at least two samples and a positive even size with i32 basis points")
