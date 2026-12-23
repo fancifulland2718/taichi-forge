@@ -149,6 +149,7 @@ def build(*, audit_condition=False, choice=None, **options):
         if choice == "if":
             builder.observe(count, checks, name="before")
         decision.dispatch(choose, count, flag)
+        decision.dispatch(audit, checks)
         arms = [builder.create_sequential() for _ in range(2)]
         for arm, tag in zip(arms, (10, 20)):
             arm.dispatch(consume, count, flag, total, template_args=dict(tag=tag))
@@ -218,12 +219,12 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
         assert (ticket._control_sample is None) == (i == 5)
         ticket.wait()
         count = min(8, limit)
-        checks += count + 1
+        checks += count + 3
         total += count + (20 if count == 8 else 10)
         if capture:
             snap = ticket.observations()
             if choice == "if":
-                assert snap["before"] == dict(counter=count, checks=checks)
+                assert snap["before"] == dict(counter=count, checks=checks - 2)
             assert snap["observation"] == dict(counter=-1, total=total)
         assert args["starts"][None] == i and args["checks"][None] == checks
         assert args["counter"][None] == -1 and args["flag"][None] == -2
@@ -232,6 +233,57 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
         steps = graph._instance._executable.last_regions
         assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i != 5]
     assert not policy.disabled
+    branch = next(n for n in graph._spec.structured_control_nodes if hasattr(n, "_trial_arm_cache"))
+    assert branch._trial_arm_cache is not branch._native_jit_cache
+    assert branch._trial_arm_cache._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
+    assert len(branch.snapshot_graph_stats) == 5  # Two caches, condition, two arms.
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@pytest.mark.parametrize("launched", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, choice, launched):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    graph, args = build(choice=choice)
+    bound = graph.bind(args)
+    args["limit"].fill(3)
+    policy = graph._control_policy
+    begin = policy.begin
+    submit = _graph._try_masked_arms
+    attempts = []
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = True
+        return serial
+
+    def fail(branch, context):
+        attempts.append(branch)
+        if not launched:
+            return False
+        assert submit(branch, context)
+        raise RuntimeError("after arm launch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "begin", trial)
+        patch.setattr(_graph, "_try_masked_arms", fail)
+        if launched:
+            with pytest.raises(RuntimeError, match="after arm launch"):
+                graph.submit(bound, observations=False)
+            ti.sync()
+        else:
+            graph.submit(bound, observations=False).wait()
+    assert len(attempts) == 1 and not policy.masked
+    assert policy.disabled == (not launched)
+    assert args["total"][None] == 13 and args["flag"][None] == -2
+    assert args["starts"][None] == 1 and args["checks"][None] == 6
+    args["limit"].fill(10)
+    ticket = graph.submit(bound)
+    assert ticket.observations()["observation"] == dict(counter=-1, total=41)
+    assert args["starts"][None] == 2 and args["checks"][None] == 17
     graph.close()
 
 

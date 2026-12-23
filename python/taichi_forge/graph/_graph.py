@@ -10130,6 +10130,43 @@ def _branch_report_source(node, runtime_args, selector):
     return node._cuda_decision
 
 
+def _branch_caches(branch):
+    yield branch._native_jit_cache
+    if branch._trial_arm_cache is not None:
+        yield branch._trial_arm_cache
+
+
+def _try_masked_arms(branch, context):
+    # Use the existing device latch. An arm may overwrite its own selector.
+    is_if = isinstance(branch, _CompiledIfGraphNode)
+    selector = context.runtime_args()[branch.predicate if is_if else branch.selector]
+    array = getattr(selector, "arr", None)
+    if array is None:
+        return False
+    if branch._trial_arm_cache is None:
+        branch._trial_arm_cache = _ti_core.CompiledGraphJITCache()
+    arms = branch._native_branches
+    return arms.compiled_graph.jit_run_conditional_cuda_masked_cached(
+        context.compile_config(), context.flattened_args(arms.recording_runtime_arg_names),
+        branch._trial_arm_cache, array, branch._native_branch_dispatch_counts,
+        0 if is_if else 2, -1 if is_if else branch._native_default_branch,
+    )
+
+
+def _submit_trial_decision(step, policy, context):
+    if isinstance(step, _BranchArms):
+        branch = step.branch  # The loop and the rest of the condition ran.
+    else:
+        branch = step
+        branch._condition.run(context)
+    branch._last_report = branch._pending_report = None
+    if not _try_masked_arms(branch, context):
+        # False means no arm launched. Never repeat the condition, or
+        # catch an exception from a potentially submitted branch.
+        policy.interrupt(disable=True)
+        branch._submit_arms(context)
+
+
 class _CompiledIfGraphNode:
     needs_runtime_args = True
     source_native_count = 0
@@ -10249,6 +10286,7 @@ class _CompiledIfGraphNode:
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
+        self._trial_arm_cache = None
         nodes = tuple(
             node for node in (self._condition, self._then, self._else) if node
         )
@@ -10503,10 +10541,11 @@ class _CompiledIfGraphNode:
         self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
-        if preserve_executables:
-            self._native_jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._native_jit_cache.clear_runtime_state()
+        for cache in _branch_caches(self):
+            if preserve_executables:
+                cache.retire_snode_tree_runtime_state()
+            else:
+                cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         self._then.invalidate_runtime(preserve_executables=preserve_executables)
         if self._else is not None:
@@ -10520,7 +10559,7 @@ class _CompiledIfGraphNode:
         child_stats = tuple(node.debug_graph_stats for node in nodes)
         if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
-        return (self._native_jit_cache._debug_graph_stats(), *child_stats)
+        return (*(cache._debug_graph_stats() for cache in _branch_caches(self)), *child_stats)
 
     @property
     def snapshot_graph_stats(self):
@@ -10531,7 +10570,7 @@ class _CompiledIfGraphNode:
         if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
-            self._native_jit_cache._debug_graph_stats(False),
+            *(cache._debug_graph_stats(False) for cache in _branch_caches(self)),
             *child_stats,
         )
 
@@ -10695,6 +10734,7 @@ class _CompiledSwitchGraphNode:
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
+        self._trial_arm_cache = None
         nodes = (self._condition, *self._branches)
         if self._default is not None:
             nodes = (*nodes, self._default)
@@ -10952,10 +10992,11 @@ class _CompiledSwitchGraphNode:
         self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
-        if preserve_executables:
-            self._native_jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._native_jit_cache.clear_runtime_state()
+        for cache in _branch_caches(self):
+            if preserve_executables:
+                cache.retire_snode_tree_runtime_state()
+            else:
+                cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         for branch in self._branches:
             branch.invalidate_runtime(preserve_executables=preserve_executables)
@@ -10970,7 +11011,7 @@ class _CompiledSwitchGraphNode:
         child_stats = tuple(node.debug_graph_stats for node in nodes)
         if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
-        return (self._native_jit_cache._debug_graph_stats(), *child_stats)
+        return (*(cache._debug_graph_stats() for cache in _branch_caches(self)), *child_stats)
 
     @property
     def snapshot_graph_stats(self):
@@ -10981,7 +11022,7 @@ class _CompiledSwitchGraphNode:
         if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
-            self._native_jit_cache._debug_graph_stats(False),
+            *(cache._debug_graph_stats(False) for cache in _branch_caches(self)),
             *child_stats,
         )
 
@@ -15449,7 +15490,7 @@ class _CudaWhileSubmissionRegion:
 def _decision_loop_regions(spec, executable):
     """Find the same unconditional WHILE before the same choice on every route."""
     if spec.structured_control_count != 2 or not spec.observation_count:
-        return ()
+        return (), None
     routes = [executable._cuda_submission_regions]
     if executable._idle_regions:
         routes.append(executable._idle_regions)
@@ -15462,19 +15503,20 @@ def _decision_loop_regions(spec, executable):
             step, (_CompiledCGraphNode, _CompiledObservationGraphNode, _OrderedCapture)
         )]
         if len(controls) != 2 or not isinstance(controls[0], _CudaWhileSubmissionRegion):
-            return ()
-        region, branch = controls
+            return (), None
+        region, step = controls
+        branch = step
         if isinstance(branch, _BranchArms):
             # An ordered condition is unconditional. Never move a trial
             # into a branch arm, where this submission might skip it.
             branch = branch.branch
         if (not isinstance(branch, (_CompiledIfGraphNode, _CompiledSwitchGraphNode))
                 or branch.lowering_mode != "auto"
-                or (regions and (region.control is not regions[0].control or branch is not decision))):
-            return ()
+                or (regions and (region.control is not regions[0].control or step is not decision))):
+            return (), None
         regions.append(region)
-        decision = branch
-    return tuple(regions)
+        decision = step
+    return tuple(regions), decision
 
 
 def _control_policy_for_submission(spec, executable):
@@ -15486,7 +15528,7 @@ def _control_policy_for_submission(spec, executable):
         or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
     ):
         return None
-    decision_regions = _decision_loop_regions(spec, executable)
+    decision_regions, decision = _decision_loop_regions(spec, executable)
     if decision_regions:
         region = decision_regions[0]
     elif spec.structured_control_count == 1:
@@ -15513,10 +15555,19 @@ def _control_policy_for_submission(spec, executable):
         return None
     region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
     if decision_regions:
-        # Time the full submission, but vary only the loop. A joined idle
-        # region must never replace the trailing decision or its readers.
+        # A single trial covers the full step. Only add ordinary, already
+        # admitted arms that still fit the bounded dispatch budget.
         for route in decision_regions:
             route.policy = region.policy
+        branch = decision.branch if isinstance(decision, _BranchArms) else decision
+        if (
+            branch._cuda_control_lowering == "cuda_conditional_graph"
+            and branch.supports_native_submission
+            and _plain_snapshot_segment(branch._native_branches)
+            and control.max_iterations * control.dispatch_count + sum(branch._native_branch_dispatch_counts) <= 64
+        ):
+            executable._trial_decision = decision
+            executable._decision_policy = region.policy
         return region.policy
     if spec.observation_count == 1:
         # The snapshot copy is an ordering boundary only while active. Keep
@@ -15658,6 +15709,7 @@ class _GraphExecutable:
         # Pure probes can stand alone. Splitting a mixed segment would
         # penalize every capture, even when the consumer requests every step.
         pure = tuple(node for node, payload in optional.items() if payload is None)
+        self._trial_decision = self._decision_policy = None
         self._cuda_submission_regions = _cuda_while_submission_regions(flattened, pure)
         self._idle_regions = ()
         self._masked_idle_region = None
@@ -15899,7 +15951,9 @@ class _GraphExecutable:
                     self._probe_region.run(context, temporaries, probe_slot=probe_slot)
                 else:
                     for node in regions:
-                        if _is_structured_control_node(node):
+                        if node is self._trial_decision and self._decision_policy.masked:
+                            _submit_trial_decision(node, self._decision_policy, context)
+                        elif _is_structured_control_node(node):
                             node.run_for_submission(context, temporaries)
                         else:
                             node.run(context, temporaries)
