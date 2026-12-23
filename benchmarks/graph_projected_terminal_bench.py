@@ -55,7 +55,7 @@ def update(x: X, loads: X, step: S, changed: S, predicate: S, color: ti.template
             changed[None] = 0
     # A zero template size selects the bound domain. Include the last red
     # element when a domain has an odd number of unknowns.
-    for j in range((x.shape[0] + (1 - color)) >> 1 if ti.static(size == 0) else size // 2):
+    for j in range((x.shape[0] + 1 - color) // 2 if ti.static(size == 0) else size // 2):
         if ti.static(guarded):
             if predicate[None]:
                 relax(x, loads, step, changed, 2 * j + color, x.shape[0] if ti.static(size == 0) else size)
