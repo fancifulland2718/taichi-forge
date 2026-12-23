@@ -3,7 +3,7 @@
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
-from threading import get_ident
+from threading import RLock, get_ident
 from uuid import UUID
 from weakref import WeakKeyDictionary, finalize, ref
 
@@ -23,6 +23,7 @@ _ACCESS_ARRAYS = _DENSE_ARRAYS + (ExternalDenseView,)
 # Only a canonical export has the runtime's stream-ordered allocation
 # lease. A second DLPack wrapper can have the very same data pointer.
 _native_exports = WeakKeyDictionary()
+_warp_scope_lock = RLock()
 
 
 @lru_cache(maxsize=1)
@@ -55,6 +56,7 @@ def capabilities():
         "copy_fallback": False,
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
+        "warp_stream_scope": True,
         "saved_values": True,
         "saved_group": True,
         "saved_group_protection": True,
@@ -155,6 +157,52 @@ def _streams():
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Torch CUDA borrowing does not support CUDA Graph capture")
     return runtime.prog, device, torch.cuda.current_stream(device), torch.cuda.default_stream(device)
+
+
+@contextmanager
+def torch_cuda_warp_stream():
+    """Bind implicit Warp launches to the current Torch stream for this scope.
+
+    Initialize Warp first. Only the same primary CUDA device is supported.
+    Yield the active Warp stream, restoring the previous device and stream
+    on exit. No synchronization or ownership transfer is implied. Use inside
+    an ordered access, worker or reader scope and submit all work there.
+    Serialize independent changes to Warp's device and stream externally.
+    """
+    import warp as wp
+
+    # Warp's implicit device and streams are shared mutable state. Nested
+    # submissions on this thread are fine. Never block a competing submitter
+    # that an enclosing operation might itself be waiting for.
+    if not _warp_scope_lock.acquire(blocking=False):
+        raise RuntimeError("Concurrent Warp stream scopes are unsupported")
+    try:
+        _, device, current, _ = _streams()
+        target = wp.device_from_torch(device)
+        if (
+            not target.is_cuda
+            or not target.is_primary
+            or target.ordinal != device.index
+            or UUID(str(target.uuid).removeprefix("GPU-")) != UUID(bytes=current_cuda_device_uuid())
+        ):
+            raise RuntimeError("Warp must use the Forge primary CUDA device")
+        if target.is_capturing:
+            raise RuntimeError("Warp stream scopes do not support graph capture")
+        # Other modules may have changed Warp since an earlier submission.
+        # Inspect the actual stream even for a repeated Torch handle.
+        with wp.ScopedDevice(target):
+            previous = wp.get_stream(target)
+            stream = previous
+            try:
+                if (previous.cuda_stream or 0) != current.cuda_stream:
+                    stream = wp.stream_from_torch(current)
+                    wp.set_stream(stream, device=target, sync=False)
+                yield stream
+            finally:
+                if wp.get_stream(target) is not previous:
+                    wp.set_stream(previous, device=target, sync=False)
+    finally:
+        _warp_scope_lock.release()
 
 
 @contextmanager

@@ -37,6 +37,7 @@ from ._torch_cuda import (
     torch_cuda_saved_values,
     torch_cuda_submission,
     torch_cuda_view,
+    torch_cuda_warp_stream,
     torch_cuda_workers,
     torch_cuda_zero,
 )
@@ -109,6 +110,7 @@ __all__ = [
     "torch_cuda_saved_values",
     "torch_cuda_submission",
     "torch_cuda_view",
+    "torch_cuda_warp_stream",
     "torch_cuda_workers",
     "torch_cuda_zero",
     "torch_access",

@@ -1,0 +1,127 @@
+"""Bind implicit Warp launches at the actual CUDA access boundary."""
+
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+
+
+def _providers():
+    torch = pytest.importorskip("torch")
+    wp = pytest.importorskip("warp")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    wp.init()
+    return torch, wp, wp.device_from_torch(ti.interop.torch_cuda_device())
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_stream_tracks_entry_and_restores_nested_device(monkeypatch):
+    torch, wp, device = _providers()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["warp_stream_scope"]
+    a, b = torch.cuda.Stream(), torch.cuda.Stream()
+    outer = wp.Stream(device=device)
+    enter = ti.interop.torch_cuda_warp_stream
+    scope = enter()
+    changes = []
+    original = wp.set_stream
+
+    def track(stream, device, sync):
+        changes.append((stream.cuda_stream, sync))
+        original(stream, device=device, sync=sync)
+
+    with wp.ScopedStream(outer, sync_enter=False), wp.ScopedDevice("cpu"), monkeypatch.context() as patch:
+        patch.setattr(wp, "set_stream", track)
+        with torch.cuda.stream(a), scope as first:
+            assert wp.get_device() == device
+            assert wp.get_stream() is first and first.cuda_stream == a.cuda_stream
+            with enter() as same:
+                assert first is same
+            with pytest.raises(ArithmeticError), torch.cuda.stream(b), enter() as second:
+                assert wp.get_stream() is second and second.cuda_stream == b.cuda_stream
+                raise ArithmeticError("external operation")
+            assert wp.get_stream() is first
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(RuntimeError, match="Concurrent"):
+                    pool.submit(enter().__enter__).result()
+        assert wp.get_device().is_cpu and wp.get_stream(device) is outer
+    assert changes == [(s.cuda_stream, False) for s in (a, b, a, outer)]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_current_stream_drift_and_default_handle():
+    torch, wp, device = _providers()
+    owner = torch.cuda.Stream()
+    for stream in (owner, torch.cuda.default_stream(), owner):
+        external = wp.Stream(device=device)
+        with wp.ScopedStream(external, sync_enter=False), torch.cuda.stream(stream):
+            with ti.interop.torch_cuda_warp_stream() as active:
+                assert (active.cuda_stream or 0) == stream.cuda_stream
+                assert wp.get_stream(device) is active
+            assert wp.get_stream(device) is external
+
+
+@pytest.mark.parametrize("bad", ["uuid", "primary", "ordinal", "capture"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_stream_rejects_wrong_context_before_binding(monkeypatch, bad):
+    torch, wp, device = _providers()
+    previous = wp.get_stream(device)
+    fake = SimpleNamespace(
+        is_cuda=True,
+        is_primary=bad != "primary",
+        ordinal=device.ordinal + int(bad == "ordinal"),
+        uuid="GPU-00000000-0000-0000-0000-000000000000" if bad == "uuid" else device.uuid,
+        is_capturing=bad == "capture",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(wp, "device_from_torch", lambda _: fake)
+        with pytest.raises(RuntimeError, match="primary|capture"), ti.interop.torch_cuda_warp_stream():
+            pytest.fail("unsupported execution context")
+    with ti.interop.torch_cuda_warp_stream() as actual:
+        assert (actual.cuda_stream or 0) == torch.cuda.current_stream().cuda_stream
+    assert wp.get_stream(device) is previous
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_implicit_warp_launch_inside_late_reader():
+    torch, wp, device = _providers()
+
+    @wp.kernel
+    def sample(x: wp.array(dtype=wp.float32), out: wp.array(dtype=wp.float32)):
+        i = wp.tid()
+        out[i] = x[i] * 2.0
+
+    native = ti.ndarray(ti.f32, 512)
+    x = ti.interop.torch_cuda_view(native)
+    x.fill_(3)
+    owner, unrelated = wp.Stream(device=device), wp.Stream(device=device)
+    worker = torch.cuda.Stream()
+    read = wp.stream_to_torch(owner)
+    marks = []
+
+    def process(v):
+        with ti.interop.torch_cuda_warp_stream() as active:
+            assert active.cuda_stream == owner.cuda_stream
+            y = torch.empty_like(v)
+            torch.cuda._sleep(500000)
+            wp.launch(sample, dim=v.numel(), inputs=[wp.from_torch(v), wp.from_torch(y)])
+            marks.append(read.record_event())
+            return y
+
+    def close():
+        assert marks[0].query()
+        x.fill_(9)
+
+    with wp.ScopedStream(unrelated, sync_enter=False):
+        with ti.interop.torch_cuda_retirements(limit=1) as q:
+            key = q.final_borrow(worker, lambda v: v[1::2], native, cleanup=close)
+            with q.readers(key) as readers:
+                output = readers.call(read, process)
+                assert wp.get_stream(device) is unrelated
+                with pytest.raises(RuntimeError, match="reserved"):
+                    ti.interop.torch_cuda_zero(x)
+        assert output.join().eq(6).all()
+        assert x.eq(9).all()
