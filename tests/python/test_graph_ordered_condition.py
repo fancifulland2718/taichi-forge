@@ -501,6 +501,8 @@ def test_ordered_idle_tail_preserves_late_alias_and_diagnostics(redeclare):
 @pytest.mark.parametrize("reader", ["display", "before", "after", "both", "arm", "previous", "partial", "effect"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
 def test_reused_display_scalar_around_ordered_condition(monkeypatch, reader):
+    from unittest.mock import Mock
+
     @ti.kernel
     def partial(x: S, score: S):
         if x[None] > 0:
@@ -559,8 +561,18 @@ def test_reused_display_scalar_around_ordered_condition(monkeypatch, reader):
             assert g.latest_observation_stats()["request_pending"] and args["result"][None] == total
         mode = (True, True, "requested", False, "requested", False, False, True)[i]
         telemetry = "summary" if i == 5 else False
-        t = g.submit(bound if i % 2 else args, observations=mode, telemetry=telemetry)
-        t.wait()
+        # At step six the loop exits with a false predicate. A possible
+        # arm reader must still keep the pre-loop square on this frame.
+        rotate = reader == "arm" and ti.lang.impl.current_cfg().arch == ti.vulkan
+        borrow = rotate and i == 6
+        with monkeypatch.context() as patch:
+            if borrow:
+                prior = g._instance._fixed_runtime_args["score"][None]
+                busy = Mock()
+                busy.done.return_value = False
+                patch.setattr(g._instance, "_exclusive_internal_completion", busy)
+            t = g.submit(bound if i % 2 else args, observations=mode, telemetry=telemetry)
+            t.wait()
         terminal = max(0, value - 2)
         first = value ** 2
         last = first if reader == "partial" and not terminal else terminal ** 2
@@ -592,10 +604,14 @@ def test_reused_display_scalar_around_ordered_condition(monkeypatch, reader):
                 assert not g._slot_local_probes and not g._reuse_idle_probes
                 assert g._instance._fixed_runtime_args["score"][None] == last
             if reader == "arm":
-                # Only the post-branch square can disappear. The possible
-                # read pins the first square even on a non-taken arm.
-                assert not g._slot_local_probes and not g._reuse_idle_probes
-                assert g._instance._fixed_runtime_args["score"][None] == first
+                assert g._slot_local_probes == g._reuse_idle_probes == rotate
+                if borrow:
+                    busy.wait.assert_not_called()
+                    assert g._instance._fixed_runtime_args["score"][None] == prior
+                    slot, = [s for s in g._instance._observation_arena._slots if s.get("probe_reuses")]
+                    assert slot["probe"]["score"][None] == first
+                else:
+                    assert g._instance._fixed_runtime_args["score"][None] == first
         if i == 2:
             assert g.latest_observation_stats()["request_pending"]
             assert held[0][0].observations() == held[0][1]
