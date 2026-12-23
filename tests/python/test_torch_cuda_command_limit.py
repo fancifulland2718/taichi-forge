@@ -131,3 +131,44 @@ def test_command_pressure_polls_across_owners_and_counts_multi_input_once():
         last = q.submit(pair, stream=w)
     assert q.pending_commands == q.pending == 0
     assert first.join().item() == 32 and last.join().eq(2).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_command_pressure_follows_actual_submission_order(monkeypatch):
+    torch = _torch()
+    x, y = [torch.ones(32, device="cuda") for _ in range(2)]
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+    marks, waited = [], []
+    record = torch.cuda.Stream.record_event
+    sync = torch.cuda.Event.synchronize
+
+    def track(stream):
+        event = record(stream)
+        if stream == r:
+            marks.append(event)
+        return event
+
+    def observe(event):
+        waited.append(event)
+        sync(event)
+
+    with ti.interop.torch_cuda_retirements(limit=2, command_limit=2) as q:
+        a = q.final_borrow(w, lambda v: v, x, cleanup=x.zero_)
+        b = q.final_borrow(w, lambda v: v, y, cleanup=y.zero_)
+        (tail,) = q.fork(a)
+        with q.readers(a) as readers:
+            second = readers.prepare(w, lambda v: lambda: v.sum())
+        with q.readers(b) as readers:
+            first = readers.defer_call(torch.sum)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", track)
+            left = q.submit(first, stream=r)
+            right = q.submit(second, stream=r)
+            patch.setattr(torch.cuda.Event, "query", lambda event: False)
+            patch.setattr(torch.cuda.Event, "synchronize", observe)
+            with q.readers(tail) as readers:
+                extra = readers.defer_call(torch.sum)
+            assert len(marks) == 2 and waited == marks[:1]
+        q.discard(extra)
+        assert q.command_waits == 1
+    assert left.join().item() == right.join().item() == 32

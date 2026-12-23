@@ -1552,6 +1552,10 @@ class _BorrowedResult:
 class _PreparedCommand:
     """Private state has a shorter lifetime than a shared input publication."""
 
+    # A failed marker only has a whole-stream fallback. Prefer any
+    # explicit completion prefix to waiting for unrelated later work.
+    order = float("inf")
+
     def __init__(self, invoke=None):
         self.invoke = invoke
         self.tail = None
@@ -1694,6 +1698,7 @@ class _CudaRetirements:
             raise ValueError("Command limit must be a positive integer or None")
         self._command_limit = command_limit
         self._command_waits = 0
+        self._command_serial = 0
         _, self._device, _, self._default = _streams()
         self._generation = impl.runtime_generation()
         self._thread = get_ident()
@@ -1779,6 +1784,13 @@ class _CudaRetirements:
         self._collect_commands()
         return before - self.pending
 
+    def _command_marker(self, command, event):
+        command.tail = event
+        if self._command_limit is not None:
+            # Reservation order can be the reverse of dispatch order.
+            self._command_serial += 1
+            command.order = self._command_serial
+
     def _collect_commands(self):
         # Never run input cleanups during reader dispatch. A sibling may
         # hold an input indefinitely even when this command is finished.
@@ -1789,7 +1801,7 @@ class _CudaRetirements:
                     continue
                 if command.tail.query():
                     del commands[command]
-                elif candidate is None:
+                elif candidate is None or command.order < candidate[1].order:
                     candidate = commands, command
         return candidate
 
@@ -1969,7 +1981,7 @@ class _CudaRetirements:
                     if ready is None:
                         del self._commands[next(iter(groups))][command]
                     else:
-                        command.tail = ready._event
+                        self._command_marker(command, ready._event)
                 keys = groups.keys()
             else:
                 keys = (self._tickets.pop(ticket),)
@@ -2058,6 +2070,8 @@ class _CudaRetirements:
                 fence(current)
                 raise
             fence(marker)
+            if command is not None:
+                self._command_marker(command, marker)
             if ticket is not None:
                 ticket._event = marker
 
