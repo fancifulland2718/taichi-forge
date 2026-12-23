@@ -76,6 +76,7 @@ def capabilities():
         "retirement_prepared_call": True,
         "retirement_deferred_call": True,
         "retirement_command_limit": True,
+        "retirement_submit_read": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -2001,33 +2002,62 @@ class _CudaRetirements:
         """Submit one prepared or deferred call and return a fresh-result ticket.
 
         Wait for preparation if present, otherwise just the original workers.
-        Validation and ordering failures before command entry allow retry or discard. Entry spends
-        the token even on partial submission. Join the result once.
+        Before command entry retry or discard is allowed. Entry spends the
+        token even on partial submission. Join the result once.
         """
-        import torch
-
         with self._operation() as current:
             if type(token) is not object or token not in self._prepared:
                 raise ValueError("Expected an outstanding prepared call from this queue")
             groups, ready, command = self._prepared[token]
-            if stream is None:
-                stream = current
-            if not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
-                raise TypeError("Expected a CUDA stream on the Forge device")
-            with torch.cuda.stream(stream):
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("CUDA retirements do not support graph capture")
-                if ready is not None and stream.cuda_stream != ready._stream:
-                    stream.wait_event(ready._event)
-                for group in groups.values():
-                    group.prepare(stream, ordered=ready is not None)
-                ticket = _FinalResult(stream, self._thread, self._generation)
-                with self._reader_scope(groups, stream, ticket, command):
-                    self._spend((token,), submitting=True)
-                    result = command.invoke()
-                    sources = tuple(loan._resolve() for group in groups.values() for loan in group.loans)
-                    ticket._set_result(result, sources, self._device, torch)
-                return ticket
+            return self._dispatch(current if stream is None else stream, (token,), groups, ready, command)
+
+    def submit_read(self, stream, operation, *tickets):
+        """Spend outstanding read tickets directly on one bounded command.
+
+        Pass the original publications in ticket order, just like readers.call.
+        Use None for the current stream. Only producer dependencies are
+        inherited. Return fresh detached outputs and join the result once.
+        Unlike entering readers(), admission and handoff failures leave the
+        original tickets available for retry or discard. Once the callback
+        starts, even partial failure spends them. Siblings remain independent.
+        """
+        if not callable(operation):
+            raise TypeError("Expected a callable reader operation")
+        with self._operation() as current:
+            self._check_tickets(tickets)
+            keys = tuple(self._tickets[t] for t in tickets)
+            groups = {key: self._borrowed[key] for key in keys}
+            inputs = tuple(groups[key].payload for key in keys)
+            return self._dispatch(
+                current if stream is None else stream, tickets, groups, None, _PreparedCommand(operation), inputs
+            )
+
+    def _dispatch(self, stream, tickets, groups, ready, command, inputs=()):
+        import torch
+
+        if not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
+            raise TypeError("Expected a CUDA stream on the Forge device")
+        with torch.cuda.stream(stream):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("CUDA retirements do not support graph capture")
+            # A direct call has at least one publication and no earlier
+            # reservation. Prepared and deferred calls already hold a slot.
+            if inputs:
+                self._make_command_room()
+                self._share(groups)
+            if ready is not None and stream.cuda_stream != ready._stream:
+                stream.wait_event(ready._event)
+            for group in groups.values():
+                group.prepare(stream, ordered=ready is not None)
+            ticket = _FinalResult(stream, self._thread, self._generation)
+            with self._reader_scope(groups, stream, ticket, command):
+                if inputs:
+                    self._commands.setdefault(next(iter(groups)), {})[command] = None
+                self._spend(tickets, submitting=True)
+                result = command.invoke(*inputs)
+                sources = tuple(loan._resolve() for group in groups.values() for loan in group.loans)
+                ticket._set_result(result, sources, self._device, torch)
+            return ticket
 
     @contextmanager
     def consume(self, *tickets):
@@ -2233,7 +2263,8 @@ def torch_cuda_retirements(*, limit=8, command_limit=None):
     saved values for backward, or declaring dependencies before reuse.
 
     limit bounds input owners. Independently, command_limit can bound
-    prepared and deferred calls, including builders and unsubmitted calls.
+    submit_read, prepare and defer_call operations, including builders
+    and unsubmitted calls.
     At capacity, poll private completions and if needed wait for one spent
     command. If all are unsubmitted, refuse before invoking a new builder.
     The default imposes no command limit. This is not a byte limit.
