@@ -547,15 +547,15 @@ in place. A required history keeps its scan even without a display request.
 
 On unsampled steps, the final recording needs at least two remaining
 segments. On sampled steps, Vulkan can also record ordinary kernels and
-packs before or between decisions. Each run ends at a control boundary.
+packs before or between decisions. These runs normally stop at a decision.
 CUDA keeps the final run only. In the tested solves, a separate recording
 before the loop reduced submission time but increased completion time.
 
 Each workspace instance owns its recordings. A nonrotating private frame
 with an exclusive binding can protect a single cache per run. With no
 exclusive binding, each admitted snapshot slot gets its own cache on
-first use, for up to four slots. Larger nonexclusive rings retain separate
-segments on sampled steps. Only the packing destinations change with the
+first use, for up to four slots. Larger nonexclusive rings normally retain
+separate segments on sampled steps. Only the packing destinations change with the
 slot. Carried counts stay at the same address.
 
 The `public` cases expose the counter to the application. Even an unsampled
@@ -579,6 +579,61 @@ kernel segments in the respective recordings. They do not count physical
 submissions. Use `--rounds 1` for a display every step. Compare construction,
 first step, steady completion and batch tail waits against the handwritten
 alternatives. One recording can still issue several command buffers.
+
+### Let one device choice guard the work
+
+In the traversal, use `if_then_else` to record a retry only when the
+current frontier qualifies. The next step reads that log before deciding
+whether to start another seed. In the projection, `switch` selects acceptance,
+an unfinished solve or an invalid load. Only acceptance publishes the field.
+Put the event stamp and any required count reader in their respective arms.
+A rejected trial reads the previous published count before the trial scan
+reuses that storage. A display request never decides whether to retry or publish.
+
+For a flat automatic Vulkan IF or SWITCH already lowered to indirect
+dispatches, JIT submission can record the condition, packet generation,
+all gated commands and the surrounding kernels together. Each side needs
+ordinary work and at least one side needs an observation alongside it.
+The decision is latched before any arm can overwrite the selector.
+The original barriers and indirect launches remain. The unsampled
+recording omits only proven display work. Where sampling can also be
+recorded, a nonrotating exclusive frame protects one recording. Without
+exclusive storage, up to four distinct snapshot destinations get separate
+recordings. Additional slots keep their original commands. Nested control,
+explicit recipes, provider work, synchronous execution and telemetry keep
+their existing paths.
+
+A stable single-lane binding can certify a private selector and the
+observation sources together at bind or update. This also applies to
+eligible automatic CUDA choices with a recorded suffix. CUDA retains
+its original launch boundaries. Raw dictionaries and volatile bindings
+still require replay validation. A binding certificate covers storage
+identity and layout. It says nothing about the current selector value,
+ordering on another stream or completion of a read.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --samples 96 --modes branch_ordered branch_single branch_public unrolled_ordered unrolled adaptive_reuse_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --trial --reader rejected --fixed-thresholds --samples 96 --modes branch_ordered branch_single branch_public guarded_ordered guarded adaptive_ordered
+```
+
+`branch_ordered` assumes a single ordered stream and no other users of the
+nonexclusive arrays. Use `branch_single` for default exclusive storage.
+`branch_public` retains externally visible count writes even without a
+request. All three keep the bounded expansion or guarded sweeps. Only the
+final choice moves out of handwritten guards. Add `--history` to require
+both queue scans. Remove `--entry` in the trial to sample only after the
+choice. The `adaptive` cases also change the loop implementation.
+
+On one RTX 5090 with driver 610.88 and three slots, 96 batches of eight
+steps rotated one request per batch. Median/P95 microseconds per step
+include submission, waiting for the final ticket and polling, after the
+first step. The ordered Vulkan choice measured 370/456 for traversal
+and 235/303 for projection. Handwritten single graphs measured 350/391
+and 192/255. On CUDA the respective pairs were 237/248 versus 140/146
+and 125/138 versus 59/70. Retain the handwritten paths for latency
+comparisons. A single Vulkan recording still pays for packet generation and
+gated launches. Run each mode separately to compare construction,
+first use and `inclusive_us` without sharing warmed kernels.
 
 ### Keep one flat graph with a large snapshot ring
 
