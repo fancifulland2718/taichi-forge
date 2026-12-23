@@ -10,6 +10,8 @@ advancing the seed cursor. The ordered modes keep the cursor and reached
 count on one ordered stream with no other users. By default the band
 counter is separate and exclusive. The reuse_ordered variants store the
 band in the reached count after the retry decision, even with --history.
+Public exposes the cursor and reused counter to the caller. It must
+leave the final counter value available even on unsampled steps.
 The segmented controls keep identical scans and record each segment
 separately. Tail controls join only the work after the retry decision.
 
@@ -102,15 +104,15 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
     minimum = (a.side**2 + 7) // 8
 
     ordered = mode in ("ordered", "guarded_ordered", "reuse_ordered", "guarded_reuse_ordered")
-    paired = mode in ("pair", "guarded_pair", "unrolled")
+    public = mode in ("public", "pair", "guarded_pair", "unrolled")
     log = None
 
     def start(b, port, *inputs):
         nonlocal log
         # A manual pair must share its cursor across both entry points.
-        cursor = port("cursor") if paired else b.private_ndarray("cursor", ti.i32, (), exclusive_submission=not ordered)
+        cursor = port("cursor") if public else b.private_ndarray("cursor", ti.i32, (), exclusive_submission=not ordered)
         if a.carry:
-            log = port("total") if paired else b.private_ndarray("total", ti.i32, (), exclusive_submission=not ordered)
+            log = port("total") if public else b.private_ndarray("total", ti.i32, (), exclusive_submission=not ordered)
         else:
             log = port("retry", steps)
         b.dispatch(seed_or_resume, *inputs, cursor, log, template_args=dict(side=a.side, carry=a.carry))
@@ -138,7 +140,7 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
             if a.history:
                 b.dispatch(record, generation, band, port("bands", steps))
 
-    route = "unrolled" if mode == "unrolled" else "public" if mode in ("pair", "guarded_pair") else "probe"
+    route = "unrolled" if mode == "unrolled" else "public" if mode in ("public", "pair", "guarded_pair") else "probe"
     if mode == "block":
         route = "hand_block"
     g, bound, data = build(route, ops, a.side, a.budget, schedule, steps, early_history=True,
@@ -222,7 +224,7 @@ class Case:
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == stats["delivered"] * 32 == (0 if a.off else a.samples + 1) * 32
         counters = []
-        state = self.data if self.idle else self.g._instance._fixed_runtime_args
+        state = self.data if self.idle or self.mode == "public" else self.g._instance._fixed_runtime_args
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, timed + len(refs)):
                 before = ti.runtime.stats()
@@ -236,6 +238,8 @@ class Case:
                 if a.carry:
                     actual = tuple(self.data[k][None] for k in ("depth", "active", "status"))
                     assert (*actual, state["total"][None]) == terminal
+                elif self.mode == "public":
+                    assert state["total"][None] == bands[i % len(refs)]
                 counters.append((after.submission.graph_backend_submissions - before.submission.graph_backend_submissions,
                                  after.synchronization.backend_waits - before.synchronization.backend_waits,
                                  None if not q else r["queue_submit_calls"] - q["queue_submit_calls"],
@@ -296,7 +300,7 @@ def main():
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
                             "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered",
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
-                            "tail_direct", "tail_reuse_ordered"))
+                            "tail_direct", "tail_reuse_ordered", "public", "segmented_public"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)

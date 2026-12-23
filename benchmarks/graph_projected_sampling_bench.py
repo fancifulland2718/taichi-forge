@@ -20,6 +20,7 @@ before the trial scan reuses it. The last scan supplies the next decision.
 The segmented modes retain elision without combining segments. The idle
 modes combine the unsampled tail only. Tail modes keep the original
 segments before the branch.
+Public leaves the last high count in a caller-owned scalar on every step.
 The ordered modes opt only raw counts out of exclusive submission on this
 single ordered stream. With ordered_high only the high count opts out,
 so a joint scan still writes an exclusive active count.
@@ -56,13 +57,14 @@ class Case:
         if mode not in ("hand", "guarded", "block"):
             mode = "direct"
         params = (mode, a.size, loads, steps, a.budget)
-        options = dict(reader=a.reader, public_count=manual and bool(a.reader),
+        public = label in ("public", "segmented_public")
+        options = dict(reader=a.reader, public_count=public or (manual and bool(a.reader)),
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
                        ordered_counts=ordered.get(label), trial=a.trial)
         start = perf_counter_ns()
-        if label in ("segmented", "segmented_ordered"):
+        if label in ("segmented", "segmented_ordered", "segmented_public"):
             with patch.object(_graph, "_decision_runs", return_value=()):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif tail_only:
@@ -133,6 +135,8 @@ class Case:
                                  None if not q else r["submitted_command_buffers"] - q["submitted_command_buffers"]))
                 np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[i])
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
+                if self.label in ("public", "segmented_public"):
+                    assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
             assert not reads.call_count
         assert self.data["step"][None] == len(fields)
         assert self.data["version"][None] == -3 and self.data["sample"][None] == -2.0
@@ -169,7 +173,7 @@ def main():
                             "hand_single", "guarded_single", "block_single", "fused",
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
-                            "tail_direct", "tail_ordered"))
+                            "tail_direct", "tail_ordered", "public", "segmented_public"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")

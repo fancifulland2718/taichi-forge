@@ -855,10 +855,10 @@ def test_ordered_condition_slots_keep_the_same_carried_value(monkeypatch, capaci
         assert t.observations() == expected
 
 
-@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("storage", ["exclusive", "ordered", "public"])
 @pytest.mark.parametrize("trailing", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
-def test_ordered_condition_reads_between_decisions(monkeypatch, ordered, trailing):
+def test_ordered_condition_reads_between_decisions(monkeypatch, storage, trailing):
     @ti.kernel
     def choose(x: S, flag: S):
         flag[None] = int(x[None] > 0)
@@ -867,7 +867,10 @@ def test_ordered_condition_reads_between_decisions(monkeypatch, ordered, trailin
     b = ti.graph.GraphBuilder()
     x, result, flag = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0)
                        for k in ("x", "result", "flag")]
-    saved = b.private_ndarray("saved", ti.i32, (), exclusive_submission=not ordered)
+    if storage == "public":
+        saved = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "saved", ti.i32, ndim=0)
+    else:
+        saved = b.private_ndarray("saved", ti.i32, (), exclusive_submission=storage == "exclusive")
     b.observe(saved, x, name="entry")
     for label in ("first", "second"):
         if label == "second":
@@ -883,7 +886,7 @@ def test_ordered_condition_reads_between_decisions(monkeypatch, ordered, trailin
         b.dispatch(advance, result)
         b.observe(result, name="done")
     g = b.compile()
-    saved_array = g._instance._fixed_runtime_args["saved"]
+    saved_array = ti.ndarray(ti.i32, shape=()) if storage == "public" else g._instance._fixed_runtime_args["saved"]
     saved_array.fill(11)
     executable = g._instance._executable
     expected_runs = (2 if ti.lang.impl.current_cfg().arch == ti.vulkan else 0) + int(trailing)
@@ -899,7 +902,15 @@ def test_ordered_condition_reads_between_decisions(monkeypatch, ordered, trailin
         else:
             data["result"].fill(i)
         sample = i not in (1, 3, 6)
+        if storage == "public":
+            if i == 1:
+                with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+                    g.submit(data, observations=False)
+                assert saved_array[None] == previous
+            data["saved"] = saved_array
         t = g.submit(data, observations=sample)
+        if storage == "public":
+            assert not executable.last_skipped
         assert executable.last_capture == (sample and bool(expected_runs))
         t.wait()
         first = (value if alias else i) + (value * value if value > 0 else 0)

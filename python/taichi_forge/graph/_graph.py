@@ -6723,7 +6723,6 @@ def _optional_control_segments(spec):
     if (
         not spec.supports_native_structured_submission
         or not spec.observation_count
-        or not spec.fixed_runtime_args
         or spec.native_count
         or spec.temporary_actions
         or spec.lifetime_leases
@@ -6734,7 +6733,10 @@ def _optional_control_segments(spec):
     ):
         return {}
     frame = _control_probe_bindings(spec)
-    if not frame:
+    if frame is None:
+        return {}
+    if not frame and (spec.publication_guard is not None or spec.exclusive_provider_submission
+                      or getattr(spec, "_storage_plans", ())):
         return {}
     segments = []
     for node in _ordered_submission_nodes(spec.nodes):
@@ -6747,6 +6749,10 @@ def _optional_control_segments(spec):
     # Recording across an observation does not require eliding any
     # producer. Keep this independent of the liveness proof below.
     spec._decision_runs = _decision_runs(spec.nodes)
+    if not frame:
+        # An application can own every counter. Preserve all public writes,
+        # including the final value on submissions without a display.
+        return {}
     skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
     variants = {}
     for node in segments:
