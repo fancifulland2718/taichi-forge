@@ -100,6 +100,7 @@ def test_named_rebinding_and_body_changes(model, tmp_path):
             ("alias", MODEL, (2, 3, 3)),
             ("swap", MODEL, (3, 2)),
             ("edit", edited, (3, 2)),
+            ("combined", MODEL, (2, 3)),
             ("clean", edited, (3, 2)),
         ):
             ti.init(arch=ti.cpu, offline_cache=False, enable_fallback=False)
@@ -121,6 +122,9 @@ def test_named_rebinding_and_body_changes(model, tmp_path):
             if label in ("alias", "swap"):
                 assert stats["rebuilt_public_root"] == mod.__name__
                 assert stats["unified_root_emissions"] == 0
+            if label == "combined":
+                assert stats["rebuilt_public_root"] == mod.__name__
+                assert stats["unified_root_emissions"] == 2
             if label == "edit":
                 assert stats["rebuilt_kernel"] == mod.__name__ + ".tune"
                 assert stats["unified_root_emissions"] == 2
@@ -133,4 +137,5 @@ def test_named_rebinding_and_body_changes(model, tmp_path):
     finally:
         ti.reset()
     for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "combined" / name).read_bytes() == (tmp_path / "initial" / name).read_bytes()
         assert (tmp_path / "edit" / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()

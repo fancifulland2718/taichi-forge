@@ -532,15 +532,6 @@ class FrozenBuildCache:
         if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
             return None
         base = json.loads((previous / "package.json").read_bytes())["base"]
-        # Isolate a binding change only if substituting the prior request
-        # recreates the full key with today's sources, tools and options.
-        prior = getattr(self, "_prior_named_context", None)
-        if (prior and self.key and self.key != self.last.get("key")
-                and base.get("discovery") == "named_numerical_exports"
-                and base["module_roots"] == [self._named_exports[0]]
-                and self._key(self.snapshot_files, prior) == self.last.get("key")
-                and self.is_recorded_output(previous)):
-            return self._named_exports[0]
         report = base["dependencies"]
         resolved, current = self.snapshot_files[str(self.kernel_root)]
         prior = current.copy()
@@ -559,11 +550,23 @@ class FrozenBuildCache:
             if item.suffix == ".py" and item.name != "__init__.py":
                 changed[".".join(item.with_suffix("").parts)] = path
                 del prior[path]
-        if not changed or self._key({**self.snapshot_files, str(self.kernel_root): (resolved, prior)}) != self.last["key"]:
-            return None
-        from ._root_update import isolated_scope
+        from ._root_update import independent_root, isolated_scope
 
-        root = isolated_scope(base["module_roots"], report, changed)
+        restored = {**self.snapshot_files, str(self.kernel_root): (resolved, prior)}
+        context = getattr(self, "_prior_named_context", None)
+        if context is not None and context != self.context:
+            # A binding edit invalidates the selected root even with no file
+            # edits. Substituting both the previous bindings and source digests
+            # must reproduce the entire key, including tools and settings.
+            if (not self.key or base.get("discovery") != "named_numerical_exports"
+                    or base["module_roots"] != [self._named_exports[0]]
+                    or self._key(restored, context) != self.last["key"]):
+                return None
+            root = independent_root(base["module_roots"], report, changed)
+        elif changed and self._key(restored) == self.last["key"]:
+            root = isolated_scope(base["module_roots"], report, changed)
+        else:
+            return None
         if root and self.is_recorded_output(previous):
             self._changed_module_paths = set(changed.values())
             return root
