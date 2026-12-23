@@ -15,10 +15,11 @@ class _ObservedControlPolicy(ControlPolicy):
     """Compare only equal JIT consumer sequences at the same wait cadence."""
 
     _match_consumer_positions = True
-    _max_period = 4
+    _max_period = 8
 
     def _reset(self):
         self._recent = []
+        self._matches = bytearray(self._max_period + 1)
         self._restart()
 
     def _restart(self, pattern=()):
@@ -53,15 +54,19 @@ class _ObservedControlPolicy(ControlPolicy):
         window = bytes(self._consumers), self._captures
         self._consumers.clear()
         recent = self._recent
+        # A run of p matches at distance p proves two complete cycles.
+        # Keep only one cycle of descriptors, even for long rotations.
+        for period in range(2, len(recent) + 1):
+            if window != recent[-period]:
+                self._matches[period] = 0
+            elif self._matches[period] < period:
+                self._matches[period] += 1
         recent.append(window)
-        if len(recent) > 2 * self._max_period:
+        if len(recent) > self._max_period:
             recent.pop(0)
         if len(self._pattern) <= 1 and recent.count(window) != len(recent):
-            # Two complete consecutive occurrences, shortest period first.
-            # Start measuring only at the next boundary, with fresh costs.
-            for period in range(2, len(recent) // 2 + 1):
-                if (recent[-period:] == recent[-2 * period:-period]
-                        and any(item != window for item in recent[-period:])):
+            for period in range(2, len(recent) + 1):
+                if self._matches[period] == period and any(item != window for item in recent[-period:]):
                     self._restart(tuple(recent[-period:]))
                     return None
         if not self._pattern:

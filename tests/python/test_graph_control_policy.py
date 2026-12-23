@@ -636,7 +636,7 @@ def test_control_windows_match_consumer_positions_and_actual_captures():
     assert not p._samples and not p._consumers
 
 
-@pytest.mark.parametrize("period", [2, 3, 4])
+@pytest.mark.parametrize("period", range(2, 9))
 def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(period):
     from taichi_forge.graph._control_policy import _ObservedControlPolicy
 
@@ -667,12 +667,32 @@ def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(p
     extra = sum(i * 10 * (5 + 2 * i) for i in range(period)) / sum(5 + 2 * i for i in range(period))
     assert p.costs == pytest.approx((100 + extra, 50 + extra))
     assert p.selected and p.decisions == 1
-    assert p._remaining * period == 48
+    assert p._remaining == 48 // period
     assert submit(0)
     assert submit(1, change=True)
     assert not p._samples and not p.costs and not p._cycle_steps
     submit(0, slow=True)
     assert not p._recent and not p._pattern
+
+
+def test_rotating_display_needs_two_full_matches_and_forgets_old_positions():
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+
+    p, v = _ObservedControlPolicy(), Binding()
+    for i in range(15):
+        window(p, v, capture=i % 8)
+    assert len(p._pattern) <= 1
+    window(p, v, capture=-1)  # Last display missed its slot.
+    assert len(p._pattern) <= 1
+    for i in range(15):
+        window(p, v, capture=i % 8)
+    assert len(p._pattern) <= 1
+    p.interrupt()
+    window(p, v, capture=7)
+    assert len(p._pattern) == 1 and not any(p._matches)
+    for i in range(36):
+        window(p, v, count=9, capture=i % 9)
+    assert len(p._recent) == 8 and not p.decisions and not p.masked_batches
 
 
 def test_observed_control_matches_capture_only_cycle_and_drops_interrupted_evidence():
