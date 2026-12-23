@@ -2889,11 +2889,15 @@ def _prepare_zero(targets, prog, device, default, torch, ranges, registered):
     return native, tensors
 
 
+def _check_native_zero(array):
+    array._check_runtime()
+    if getattr(array, "_torch_cuda_export", None) is not None:
+        raise RuntimeError("CUDA zero target was exported during submission")
+
+
 def _check_zero(native, tensors):
     for array in native:
-        array._check_runtime()
-        if getattr(array, "_torch_cuda_export", None) is not None:
-            raise RuntimeError("CUDA zero target was exported during submission")
+        _check_native_zero(array)
     if _torch_saved._live:
         for tensor in tensors:
             _torch_saved.check(_torch_saved.span(tensor))
@@ -2919,8 +2923,11 @@ def launch_torch_batch(commands, *, pack_inputs=False):
     or the stream handoff are checked before the first command and before
     activating deferred reads. Accept dense Forge arrays and detached
     Torch CUDA tensors with known storage and non-overlapping layouts.
-    Zeroing does not pack or convert. After execution starts, a failure
-    can leave partial writes. Keep all bindings stable through submission.
+    Zeroing does not pack or convert. New saves and reservations made
+    by earlier operations are checked before subsequent kernels and
+    individual clears, including after input packing. A late conflict
+    leaves prior work submitted and consumes active deferred reads.
+    Keep all bindings stable through submission.
 
     A deferred read can occupy multiple proven read-only slots in one
     batch. Its original bytes remain protected throughout the whole batch.
@@ -2945,17 +2952,21 @@ def _check_batch_access(prepared, pending, deferred, clears, acquired):
     if acquired == live.acquisitions or not live:
         return
     prog = impl.get_runtime().prog
-    for (function, args), (compiled, _, _) in zip(prepared, pending):
-        if function is torch_cuda_zero:
-            continue
-        for index, slot, _ in function._primal._torch_batch_layout.arrays:
-            value = args[index]
-            if isinstance(value, _DENSE_ARRAYS):
-                _torch_saved.check_array(value, compiled, slot)
-            else:
-                if isinstance(value, _DeferredRead):
-                    value = deferred[value]
-                _torch_saved.check(_torch_saved.span(value), prog, compiled, slot)
+    for command, (compiled, _, _) in zip(prepared, pending):
+        if compiled is not torch_cuda_zero:
+            _check_kernel_access(command, compiled, deferred, prog)
+
+
+def _check_kernel_access(command, compiled, deferred, prog):
+    function, args = command
+    for index, slot, _ in function._primal._torch_batch_layout.arrays:
+        value = args[index]
+        if isinstance(value, _DENSE_ARRAYS):
+            _torch_saved.check_array(value, compiled, slot)
+        else:
+            if isinstance(value, _DeferredRead):
+                value = deferred[value]
+            _torch_saved.check(_torch_saved.span(value), prog, compiled, slot)
 
 
 def _launch_batch(commands, pipeline, pack_inputs):
@@ -3010,21 +3021,38 @@ def _launch_batch(commands, pipeline, pack_inputs):
     with order:
         if not deferred:
             _check_batch_access(prepared, pending, deferred, clears, acquired)
-        for compiled, context, copies in pending:
+        # Torch dispatch hooks can save values between commands, even
+        # between two clears. After a new reservation check only the
+        # operation about to run. A completed output can now be a reader.
+        live = _torch_saved._live
+        for command, (compiled, context, copies) in zip(prepared, pending):
             if compiled is torch_cuda_zero:
                 native, tensors = context
                 for array in native:
+                    # A new export needs a versioned clear even when
+                    # there has been no new reservation.
+                    _check_native_zero(array)
                     prog.fill_uint(array.arr, 0)
                 if tensors:
                     with torch.cuda.stream(default) if caller != default else nullcontext():
                         for tensor in tensors:
+                            if live.acquisitions != acquired and live:
+                                _torch_saved.check(_torch_saved.span(tensor))
                             tensor.zero_()
                 continue
             if copies:
+                # Avoid staging for an already blocked command. The
+                # copies themselves can install more guards.
+                if live.acquisitions != acquired and live:
+                    _check_kernel_access(command, compiled, deferred, prog)
                 with torch.cuda.stream(default):
                     for source, destination in copies:
+                        if _torch_saved._external_writes:
+                            _torch_saved.check(_torch_saved.span(source), reader=True)
                         destination.copy_(source)
                         packed_bytes += destination.nbytes
+            if live.acquisitions != acquired and live:
+                _check_kernel_access(command, compiled, deferred, prog)
             prog.compile_and_launch_kernel(config, caps, compiled, context)
     return packed_bytes if pack_inputs else None
 
