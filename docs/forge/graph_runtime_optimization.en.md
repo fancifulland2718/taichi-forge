@@ -890,9 +890,21 @@ overwrite rules protect every slot on both paths.
 For a stable published binding, Forge can prepare the idle recording's
 array and scalar arguments once. The binding version owns the converted
 values and their Python owners. Updates prepare another version before
-publication. A slot overlay, borrowed scratch or active observation uses
-the current frame instead. Each submission still checks access rights,
-runtime resources and allocation signatures before replay.
+publication. Borrowing scratch bypasses the prepared idle arguments.
+
+Joined captures prepare their own arguments on first use. The conditional
+and masked routes can share one conversion per destination for the same
+binding version. Switching to slot-local scratch replaces that conversion.
+The recording retains at most one version's set of frames, keyed weakly by
+version identity. Alternating bindings can require repeated preparation.
+Every replay still checks access rights, resources and allocation signatures.
+
+A completed CUDA display with a separate pinned copy stays readable until
+the next copy into that slot can begin. This covers a native argument
+rejection and a failure after device work but before the copy. A failure
+can leave device side effects in place. Once a copy may have started,
+the old bytes are no longer eligible for display. Host-visible packs can
+be overwritten by the graph itself and keep the earlier cutoff.
 
 If preparation declines before launch, trials stop and the ordinary route
 executes only the unlaunched work. This covers the whole step for a joined
@@ -953,6 +965,9 @@ choice separate. `fullcycle_*` uses that recording with the original
 per-call conversion, and `boundidle_*` to add prepared idle arguments.
 Both keep sampled steps segmented. `batchonly_*` adds sampled recording
 but ignores short waits. `adaptive_*` also compares short waits.
+`percall_*` keeps adaptive selection and converts capture arguments on
+every sampled step. `comparison.prepared_capture_slots` counts the current
+version's retained destination frames after timing.
 The projection modes use the same counted sweep.
 Use `--load-profile short` or `--load-profile long` to change early exits
 with a fixed budget. `reference_sweeps` reports useful iterations for each
@@ -1199,6 +1214,29 @@ original order were 193 / 184 / 157 µs. Two steps per batch gave mixed
 results (204 to 208 µs, then 223 to 205 µs). With eight steps and
 192 batches, 1,344 internal waits disappeared but slot waits rose from
 zero to 507. Exact tickets still require bounded storage and backpressure.
+
+**Repeated exact feedback.** To isolate capture argument conversion,
+compare the following modes in one process. For setup and first use,
+run one mode per fresh process.
+
+```sh
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --writer kernel --lanes 4 --rounds 1 --samples 1024 --modes percall_ordered adaptive_ordered guarded_ordered
+```
+
+On the same GPU, each mode accepted 686 and rejected 339 steps, including
+the first step. With that step excluded, means were 256 / 236 / 219 µs.
+Median submission fell from 106 to 90 µs, and the remaining exact wait
+and decode took 91 / 89 µs. Reversing the first two modes for 1,536
+measured steps gave means of 239 / 227 / 203 µs in the original order.
+P95 fell from 301 to 283 µs but the maximum rose from 1,206 to 3,701 µs.
+Scheduling decisions can vary with the timing samples. Known device and
+readback storage stayed equal between the adaptive modes. The additional
+host argument maps are outside that count.
+
+With `--writer device --rounds 8 --samples 192` in the reversed run,
+the two adaptive means were both about 181 µs per step. Waiting for a
+free slot became more frequent (363 to 497 waits). Preparing arguments
+can reduce submission time without improving throughput.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
