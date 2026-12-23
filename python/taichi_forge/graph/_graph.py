@@ -1118,6 +1118,9 @@ class _GraphObservationArena:
         self.readback_mode = _observation_readback_mode()
         self._grouped = None
         self._reader_progress = None
+        # Before the first display, the next slot may already own private
+        # scratch. No packet, ticket or readback allocation is needed.
+        self._next_probe = {}
         if not self.nodes:
             self.capacity = 0
             self._slots = []
@@ -1206,6 +1209,12 @@ class _GraphObservationArena:
                 else None
             ),
         }
+        if self._next_probe:
+            # Transfer both the address and any outstanding idle use.
+            # A capture may pack here immediately, but cannot write the
+            # scratch until its own completion check succeeds.
+            slot.update(self._next_probe)
+            self._next_probe = {}
         self._slots.append(slot)
         self._allocations += 1
         return slot
@@ -1295,7 +1304,7 @@ class _GraphObservationArena:
             if self._reader_progress is not None:
                 self._reader_progress.notify()
 
-    def available_probe(self, *, allow_first_use=False):
+    def available_probe(self, *, allow_first_use=False, allow_unpacked=False):
         # A ticket owns the packed bytes, not the inputs to the pack.
         # Never consume display capacity or force readback just to reuse
         # an existing scalar. The Graph lifecycle lock excludes a new
@@ -1319,6 +1328,10 @@ class _GraphObservationArena:
                 if completion is not None and not completion.done():
                     continue
             return slot
+        # Before any capture, borrow just the first slot's scratch.
+        # Once a packet exists only use materialized slots.
+        if allow_unpacked and not self._slots and _probe_available(self._next_probe):
+            return self._next_probe
         return None
 
     def retire_latest(self):
@@ -1330,7 +1343,7 @@ class _GraphObservationArena:
                 if slot["state"] is not None and slot["state"].latest
             )
         # An unsampled use has no observation state for close to drain.
-        borrowed = [slot["probe_use"] for slot in self._slots if "probe_use" in slot]
+        borrowed = [slot["probe_use"] for slot in (*self._slots, self._next_probe) if "probe_use" in slot]
         if states or borrowed:
             program = impl.get_runtime().prog
             if program is not None and not program._runtime_has_fatal_fault():
@@ -1395,7 +1408,7 @@ class _GraphObservationArena:
                 "materialized": bool(self._slots),
                 "capacity": self.capacity if self.nodes else 0,
                 "slots": len(self._slots),
-                "reserved_bytes": sum(
+                "reserved_bytes": self._next_probe.get("probe_bytes", 0) + sum(
                     slot["payload_bytes"] + slot.get("probe_bytes", 0) for slot in self._slots
                 ),
                 "allocations": self._allocations,
@@ -22521,6 +22534,7 @@ class Graph:
                         for capture in executable.captures:
                             capture.slot_caches = {}
         self._rotate_replay_probes = self._slot_local_probes and (indirect_probes or mixed_probes)
+        self._allow_unpacked_probe = mixed_probes
         # Keep the capture address stable on straight CUDA replays.
         # An idle replay has its own cache. When one of several writes
         # feeds a current reader, it can borrow fresh scratch independently.
@@ -23479,7 +23493,8 @@ class Graph:
                         and (rotate_capture or idle or not observations)
                         and not self._instance.exclusive_internal_storage_available):
                     borrowed_probe = self._instance._observation_arena.available_probe(
-                        allow_first_use=self._start_idle_probe or borrow_choice
+                        allow_first_use=self._start_idle_probe or borrow_choice,
+                        allow_unpacked=self._allow_unpacked_probe,
                     )
                 skip_workspace = skip_workspace or local_probe or borrowed_probe is not None
                 if skip_workspace:

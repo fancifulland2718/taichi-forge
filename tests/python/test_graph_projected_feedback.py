@@ -88,19 +88,20 @@ def test_projection_feedback_wraps_with_an_unread_display(monkeypatch, mode):
         assert ticket.observations() == expected[index]
 
 
+class _Pending:
+    waited = False
+
+    def done(self):
+        return self.waited
+
+    def wait(self):
+        self.waited = True
+
+
 @pytest.mark.parametrize("mode", ["ordered", "guarded_ordered"])
 @pytest.mark.parametrize("metric", ["share", "delta"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypatch, metric, mode):
-    class Pending:
-        waited = False
-
-        def done(self):
-            return self.waited
-
-        def wait(self):
-            self.waited = True
-
     bench = feedback_bench(monkeypatch)
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
     loads = np.array([1, -4, 4096, 0, 32, 0.25], np.float32)
@@ -117,7 +118,7 @@ def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypa
     assert "above" not in graph._spec._fresh_snapshot_outputs
     instance = graph._instance
     prior = instance._fixed_runtime_args["above"]
-    pending = instance._exclusive_internal_completion = Pending()
+    pending = instance._exclusive_internal_completion = _Pending()
     held = []
     for i in range(steps):
         if i == 1:
@@ -150,3 +151,50 @@ def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypa
     graph.close()
     for ticket, index in reversed(held):
         assert ticket.observations() == expected[index]
+
+
+@pytest.mark.parametrize("capture", ["ready", "busy", "never"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_projection_feedback_before_first_capture(monkeypatch, capture):
+    bench = feedback_bench(monkeypatch)
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    loads = np.array([1, -4, 4096], np.float32)
+    options = SimpleNamespace(size=256, budget=6, reader="rejected", entry=True, trial=True,
+                              fixed_thresholds=True, joint=True, ratio=True, active_change=True,
+                              metric="delta", device_feedback=True)
+    expected, counts, _, _, _ = bench.trajectory(options.size, 3, loads)
+    case = bench.Case(options, "ordered", loads, 3)
+    g, instance = case.g, case.g._instance
+    arena = instance._observation_arena
+    g.submit(case.bound, observations=False).wait()
+    canonical = instance._exclusive_internal_completion = _Pending()
+    with pytest.raises(RuntimeError, match="loads"):
+        g.submit({}, observations=False)
+    assert not arena._next_probe and not canonical.waited
+    g.submit(case.bound, observations="requested").wait()
+    assert not canonical.waited
+    scratch = arena._next_probe["probe"]
+    assert set(scratch) == {"share", "delta"}
+    memory = g.execution_stats().memory
+    assert memory.observation_arena_slots == memory.observation_host_readback_bytes == 0
+    assert memory.persistent_observation_bytes == 8
+    np.testing.assert_array_equal(case.data["counts"].to_numpy()[:2], counts[:2])
+
+    # Simulate an idle submission still using this frame. Closing must
+    # drain it even if a display never creates any readback buffers.
+    if capture != "ready":
+        busy = arena._next_probe["probe_use"] = _Pending()
+    if capture == "never":
+        g.close()
+        assert busy.waited
+        return
+    ticket = g.submit(case.bound)
+    assert ticket.observations() == expected[2]
+    assert not arena._next_probe and arena._slots[0]["probe"] is scratch
+    assert canonical.waited == (capture == "busy")
+    assert arena._slots[0]["probe_captures"] == int(capture == "ready")
+    assert g.execution_stats().memory.persistent_observation_bytes == 56
+    np.testing.assert_array_equal(case.data["metrics"].to_numpy(), [item["after"]["delta"] for item in expected])
+    g.close()
+    if capture == "busy":
+        assert busy.waited

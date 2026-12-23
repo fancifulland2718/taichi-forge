@@ -282,6 +282,7 @@ def report(case, a, expected, counts, events, field, final):
     deliveries = 0 if a.readback == "off" or not a.display_every else a.samples // a.display_every + 1
     assert stats["delivered"] == deliveries and not (stats["pending"] or stats["request_pending"])
     memory = case.g.execution_stats().memory
+    arena = case.g._instance._observation_arena
     read_bytes = 52 * (a.samples + 1) if decisions else 48 * (steps if a.readback == "exact" else deliveries)
     assert memory.observation_host_readback_bytes == read_bytes
     submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
@@ -293,7 +294,7 @@ def report(case, a, expected, counts, events, field, final):
         known=memory.persistent_bytes, storage_waits=memory.internal_storage_waits,
         slots=memory.observation_arena_slots, slot_waits=memory.observation_arena_waits,
         local_outputs=sorted(case.g._rotating_probes if case.g._slot_local_probes else case.g._choice_probes or ()),
-        scratch_reuses=sum(s.get("probe_reuses", 0) for s in case.g._instance._observation_arena._slots),
+        scratch_reuses=sum(s.get("probe_reuses", 0) for s in (*arena._slots, arena._next_probe)),
         argument_bytes=memory.persistent_argument_bytes, observation_bytes=memory.persistent_observation_bytes,
         scratch_captures=sum(s.get("probe_captures", 0) for s in case.g._instance._observation_arena._slots),
         median_submit_us=float(np.median(submit)),
