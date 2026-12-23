@@ -458,6 +458,29 @@ python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes spl
 深度和种子，完成、溢出或决定放弃重试后才由设备推进种子。两跳计数仍独占，
 加 `--history` 可让每步都需要它。比较工作区申请和等待次数时也要比较整步耗时。
 
+### 在设备决策后一起录制显示与清理
+
+把观测放在输入仍有效的位置。例如先记录已发布的计数，再清理场。
+CUDA 和 Vulkan JIT 提交可将顶层 IF 或 switch 后最后一串普通 kernel
+与快照打包一起录制。打包仍在清理前读取原值。决策、各分支和前面的循环
+都留在原位。即使没有显示请求，逐步写入历史需要的扫描也会保留。
+
+未采样步可一起录制至少两个保留段。采样步使用不轮换且含独占绑定的私有
+工作区时，可将一个或多个计算段与打包一起录制。每个工作区实例独立缓存
+采样录制结果。同一名称请复用同一参数声明，重新声明可能阻止合并。
+遥测和同步 `run()` 保留原有分段。仅凭合并不能省略生产者、轮换存储
+或跳过工作区等待。
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered pair guarded_ordered unrolled
+```
+
+`segmented` 与 `direct` 使用相同的生产者检查。求解基准的 `idle` 只合并
+未采样步。`joined` 和 `capture_runs` 分别统计两种录制包含的原始计算段数，
+不能据此推断物理提交次数。用 `--rounds 1` 逐步显示。与手写方案比较时，
+请分别检查构造、首步、稳态完成和批尾等待。一次录制仍可能提交多个命令缓冲。
+
 ### 为下一步保留计数
 
 若首次完整覆写私有标量前有读者，它可能需要上次提交的末次写入。入口观测和

@@ -528,6 +528,35 @@ completion, overflow or a decision not to retry. The ordered case keeps
 the two-hop count exclusive. Add `--history` to require it on every
 step. Compare whole steps as well as lane acquisitions and waits.
 
+### Record a display and cleanup after a device decision
+
+Leave the observation at the point where its inputs are valid. For example,
+record the published count, then clear the field. CUDA and Vulkan JIT
+submission can record the final sequence of ordinary kernels and snapshot
+packs after a top-level IF or switch together. Packing still reads the
+value before cleanup. The decision, its arms and any preceding loop stay
+in place. A required history keeps its scan even without a display request.
+
+On unsampled steps, at least two remaining segments can share a recording.
+On sampled steps, packing can share a recording with one or more segments
+on a nonrotating private frame with an exclusive binding. Each workspace
+instance owns its capture cache. Keep the same argument declaration for
+each name. Redeclarations can prevent joining. Telemetry and synchronous
+`run()` retain the original segments. Joining alone never permits skipping
+a producer, rotating storage or bypassing a workspace wait.
+
+```sh
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered pair guarded_ordered unrolled
+```
+
+Compare `segmented` and `direct` with the same producer checks. The solve's
+`idle` joins only unsampled work. `joined` and `capture_runs` count original
+kernel segments in the respective recordings. They do not count physical
+submissions. Use `--rounds 1` for a display every step. Compare construction,
+first step, steady completion and batch tail waits against the handwritten
+alternatives. One recording can still issue several command buffers.
+
 ### Keep a count for the next submission
 
 When a private scalar is read before its first complete definition, the last
