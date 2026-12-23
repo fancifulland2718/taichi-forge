@@ -73,6 +73,7 @@ def capabilities():
         "retirement_fork": True,
         "retirement_readers": True,
         "retirement_reader_call": True,
+        "retirement_prepared_call": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1585,6 +1586,34 @@ class _BorrowedReaders:
             ticket._set_result(result, sources, self._queue._device, torch)
         return ticket
 
+    def prepare(self, stream, operation):
+        """Build a one-shot call for later submission on this queue.
+
+        As in call(), pass one borrowed result per argument. Return a
+        zero-argument callable holding the command and its private buffers.
+        Do not export or invoke it yourself. It must submit all reads on
+        the selected stream and return independent detached Torch outputs.
+        Submit or discard the opaque token after leaving readers().
+        """
+        if not callable(operation):
+            raise TypeError("Expected a callable reader preparation")
+        queue = self._queue
+        with self._on(stream, publish=True) as (results, ready):
+            command = operation(*results)
+            if not callable(command):
+                raise TypeError("Reader preparation must return a callable")
+            # This publication waits for the same preparation and execution
+            # as the rest of the batch. Pin the callable before even trying
+            # to record the preparation event, including on marker failure.
+            owner = next(iter(self._groups))
+            queue._commands.setdefault(owner, []).append(command)
+        token = object()
+        queue._prepared[token] = self._groups, ready, command
+        for key, group in self._groups.items():
+            group.remaining += 1
+            queue._borrowed[key] = group
+        return token
+
     @contextmanager
     def _on(self, stream, *, publish=False):
         import torch
@@ -1624,6 +1653,8 @@ class _CudaRetirements:
         self._pending = {}
         self._borrowed = {}
         self._tickets = {}
+        self._prepared = {}
+        self._commands = {}
         self._busy = False
         self._closed = False
         self._capacity_waits = 0
@@ -1665,7 +1696,7 @@ class _CudaRetirements:
     def _release(self, key, *, wait=False, capacity=False):
         if key in self._borrowed:
             if wait:
-                raise RuntimeError("Consume or discard borrowed results before draining the queue")
+                raise RuntimeError("Consume, submit or discard borrowed results before draining the queue")
             return
         events, cleanup = self._pending[key]
         for event in events:
@@ -1680,6 +1711,7 @@ class _CudaRetirements:
         # A failed event leaves the owner pending. A cleanup may already
         # have destroyed part of its state, so never invoke it twice.
         del self._pending[key]
+        self._commands.pop(key, None)
         cleanup()
 
     def _collect(self):
@@ -1792,8 +1824,11 @@ class _CudaRetirements:
         self._tickets[key] = key
         return key
 
-    def _check_tickets(self, tickets):
-        if not tickets or any(type(key) is not object or key not in self._tickets for key in tickets):
+    def _check_tickets(self, tickets, *, allow_prepared=False):
+        if not tickets or any(
+            type(key) is not object or (key not in self._tickets and not (allow_prepared and key in self._prepared))
+            for key in tickets
+        ):
             raise ValueError("Expected outstanding borrowed tickets from this queue")
         if len(set(tickets)) != len(tickets):
             raise ValueError("Duplicate borrowed ticket")
@@ -1836,17 +1871,54 @@ class _CudaRetirements:
 
     def _spend(self, tickets):
         for ticket in tickets:
-            key = self._tickets.pop(ticket)
-            group = self._borrowed[key]
-            group.remaining -= 1
-            if not group.remaining:
-                del self._borrowed[key]
+            if ticket in self._prepared:
+                groups, _, _ = self._prepared.pop(ticket)
+                keys = groups.keys()
+            else:
+                keys = (self._tickets.pop(ticket),)
+            for key in keys:
+                group = self._borrowed[key]
+                group.remaining -= 1
+                if not group.remaining:
+                    del self._borrowed[key]
 
     def discard(self, *tickets):
-        """Cancel unconsumed results. Cleanup still waits for their workers."""
+        """Cancel unused reads or prepared calls, retaining submitted work."""
         with self._operation():
-            self._check_tickets(tickets)
+            self._check_tickets(tickets, allow_prepared=True)
             self._spend(tickets)
+
+    def submit(self, token, *, stream=None):
+        """Submit one prepared call and return a fresh-result ticket.
+
+        The selected stream waits for preparation. Validation and ordering
+        failures before command entry allow retry or discard. Entry spends
+        the token even on partial submission. Join the result once.
+        """
+        import torch
+
+        with self._operation() as current:
+            if type(token) is not object or token not in self._prepared:
+                raise ValueError("Expected an outstanding prepared call from this queue")
+            groups, ready, command = self._prepared[token]
+            if stream is None:
+                stream = current
+            if not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
+                raise TypeError("Expected a CUDA stream on the Forge device")
+            with torch.cuda.stream(stream):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError("CUDA retirements do not support graph capture")
+                if stream.cuda_stream != ready._stream:
+                    stream.wait_event(ready._event)
+                for group in groups.values():
+                    group.prepare(stream, ordered=True)
+                ticket = _FinalResult(stream, self._thread, self._generation)
+                with self._reader_scope(groups, stream, ticket):
+                    self._spend((token,))
+                    result = command()
+                    sources = tuple(loan._resolve() for group in groups.values() for loan in group.loans)
+                    ticket._set_result(result, sources, self._device, torch)
+                return ticket
 
     @contextmanager
     def consume(self, *tickets):
@@ -2047,9 +2119,10 @@ def torch_cuda_retirements(*, limit=8):
     Never use this as a substitute for releasing graph references, holding
     saved values for backward, or declaring dependencies before reuse.
 
-    Open final_borrow tickets count against capacity. Consume or discard
-    them before drain. Exit discards unconsumed tickets and drains accepted
-    callbacks even on error. Failed event checks keep the owner pending
+    Open final_borrow tickets and prepared calls count against capacity.
+    Consume, submit or discard them before drain. Exit discards unused
+    tickets and unsubmitted commands and drains accepted callbacks even
+    on error. Failed event checks keep the owner pending
     for a drain retry. Cleanup failures propagate once.
     """
     queue = _CudaRetirements(limit)
@@ -2059,6 +2132,7 @@ def torch_cuda_retirements(*, limit=8):
         queue._closed = True
         # Discard unused tickets, retaining all submitted reader fences.
         queue._tickets.clear()
+        queue._prepared.clear()
         queue._borrowed.clear()
         if queue.pending:
             queue.drain()
