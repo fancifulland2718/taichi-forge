@@ -69,6 +69,7 @@ def capabilities():
         "retirement_final_call": True,
         "retirement_final_borrow": True,
         "retirement_fork": True,
+        "retirement_readers": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1467,10 +1468,10 @@ class _BorrowedResult:
         self.fresh = ()
         self.tails = {}
 
-    def prepare(self, current):
+    def prepare(self, current, *, ordered=False):
         for loan in self.loans:
             loan._resolve()
-        if self.worker != current.cuda_stream:
+        if not ordered and self.worker != current.cuda_stream:
             current.wait_event(self.ready)
         for value in self.fresh:
             value.record_stream(current)
@@ -1481,6 +1482,48 @@ class _BorrowedResult:
         # A later prefix subsumes earlier reads on this stream alone.
         self.tails[current.cuda_stream] = marker
         return self.tails.values()
+
+
+class _BorrowedReaders:
+    """Independent reads of one batch, discovered during dispatch."""
+
+    def __init__(self, queue, keys, groups):
+        self._queue = queue
+        self._groups = groups
+        self._results = tuple(groups[key].payload for key in keys)
+        self._ready = set()
+
+    def _close(self):
+        self._queue = self._groups = self._results = None
+
+    @contextmanager
+    def on(self, stream=None):
+        """Read on the given CUDA stream, or the current one at entry.
+
+        A nested reader follows the original workers, not its parent.
+        Do not use this to transfer intermediate results between readers.
+        """
+        import torch
+
+        queue = self._queue
+        if queue is None or queue._thread != get_ident() or queue._generation != impl.runtime_generation():
+            raise RuntimeError("Use readers inside their original scope, thread and runtime")
+        _, device, current, _ = _streams()
+        if stream is None:
+            stream = current
+        if not isinstance(stream, torch.cuda.Stream) or stream.device != device:
+            raise TypeError("Expected a CUDA stream on the Forge device")
+        with torch.cuda.stream(stream) if current != stream else nullcontext():
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("CUDA retirements do not support graph capture")
+            # The publication set cannot change during dispatch. Version
+            # checks still apply on every visit, even on a returning stream.
+            known = stream.cuda_stream in self._ready
+            for group in self._groups.values():
+                group.prepare(stream, ordered=known)
+            self._ready.add(stream.cuda_stream)
+            with queue._reader_scope(self._groups, stream):
+                yield self._results
 
 
 class _CudaRetirements:
@@ -1674,6 +1717,25 @@ class _CudaRetirements:
         if len(set(tickets)) != len(tickets):
             raise ValueError("Duplicate borrowed ticket")
 
+    def _share(self, groups):
+        # A worker allocation becomes shared too. A checked Forge
+        # write need not change a Torch version counter. Reserve every
+        # such span before publishing any additional ticket.
+        guards = {}
+        try:
+            for key, group in groups.items():
+                if group.tails is None:
+                    guards[key] = []
+                    for value in group.fresh:
+                        guards[key].append(_DeferredRead(value.detach()))
+        except BaseException:
+            for loans in guards.values():
+                for loan in loans:
+                    loan.close()
+            raise
+        for key, loans in guards.items():
+            self._borrowed[key].share(loans)
+
     def fork(self, *tickets):
         """Return one additional independent read ticket per outstanding ticket.
 
@@ -1685,24 +1747,7 @@ class _CudaRetirements:
             self._check_tickets(tickets)
             keys = tuple(self._tickets[t] for t in tickets)
             copies = tuple(object() for _ in tickets)
-            # A worker allocation becomes shared too. A checked Forge
-            # write need not change a Torch version counter. Reserve every
-            # such span before publishing any additional ticket.
-            guards = {}
-            try:
-                for key in keys:
-                    group = self._borrowed[key]
-                    if group.tails is None and key not in guards:
-                        guards[key] = []
-                        for value in group.fresh:
-                            guards[key].append(_DeferredRead(value.detach()))
-            except BaseException:
-                for loans in guards.values():
-                    for loan in loans:
-                        loan.close()
-                raise
-            for key, loans in guards.items():
-                self._borrowed[key].share(loans)
+            self._share({key: self._borrowed[key] for key in keys})
             for key, copy in zip(keys, copies):
                 self._borrowed[key].remaining += 1
                 self._tickets[copy] = key
@@ -1742,24 +1787,61 @@ class _CudaRetirements:
                     group.prepare(current)
                 results = tuple(groups[key].payload for key in keys)
 
-                def fence(marker):
-                    for key, group in groups.items():
-                        self._pending[key] = group.fence(current, marker), self._pending[key][1]
+                with self._reader_scope(groups, current):
+                    self._spend(tickets)
+                    yield results
 
-                # On marker failure keep this stream alongside any earlier
-                # independent readers. Never revert to worker-only cleanup.
+    @contextmanager
+    def _reader_scope(self, groups, current):
+        def fence(marker):
+            for key, group in groups.items():
+                self._pending[key] = group.fence(current, marker), self._pending[key][1]
+
+        def finish():
+            try:
+                marker = current.record_event()
+            except BaseException:
+                # A nested read may have recorded an earlier prefix on the
+                # very same stream. Cover the outer tail on failure, too.
                 fence(current)
+                raise
+            fence(marker)
+
+        fence(current)
+        try:
+            yield
+        except BaseException as error:
+            try:
+                finish()
+            except BaseException as marker_error:
+                raise error from marker_error
+            raise
+        else:
+            finish()
+
+    @contextmanager
+    def readers(self, *tickets):
+        """Spend tickets on entry for a dynamically chosen set of readers.
+
+        Use `with readers.on(stream) as results` for each read-only use of
+        the same batch, including nested calls. Each reader must finish
+        submitting inside its own scope. No calls to this queue until the
+        outer scope exits. With no readers this discards the tickets.
+        """
+        import torch
+
+        with self._operation() as current:
+            self._check_tickets(tickets)
+            keys = tuple(self._tickets[t] for t in tickets)
+            groups = {key: self._borrowed[key] for key in keys}
+            with torch.cuda.stream(current):
+                self._share(groups)
+                readers = _BorrowedReaders(self, keys, groups)
                 self._spend(tickets)
                 try:
-                    yield results
-                except BaseException as error:
-                    try:
-                        fence(current.record_event())
-                    except BaseException as marker_error:
-                        raise error from marker_error
-                    raise
-                else:
-                    fence(current.record_event())
+                    yield readers
+                finally:
+                    readers._close()
 
     @contextmanager
     def _final_read(self, stream, cleanup, reads, *, publish=False, borrow=False):
