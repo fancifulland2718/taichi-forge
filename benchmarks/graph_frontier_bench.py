@@ -220,7 +220,7 @@ def build(mode, ops, side, budget, schedule, steps, *, maskable=False, early_his
             raise ValueError("The hand frontier block requires CUDA and 257 to 16384 cells")
         builder.dispatch(hand_block, distance, queue, counts, depth, active, limit, status,
                          template_args={"side": side, "budget": budget, "width": 512 if size > 4096 else 256})
-    elif mode in ("hand", "masked", "unrolled", "reader_unrolled"):
+    elif mode in ("hand", "masked", "unrolled", "reader_unrolled", "unrolled_private"):
         for _ in range(budget):
             level(builder)
     else:
