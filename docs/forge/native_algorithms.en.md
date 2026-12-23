@@ -883,6 +883,33 @@ can omit preparation when effects are known and all intervening writers
 are proven disjoint from the count at invocation. Rebinding a writer to
 the count or an overlapping view restores preparation. The guarded path
 keeps a conservative recording for telemetry and uncertain bindings.
+For eligible Vulkan graphs with Graph-owned indirect packets and up to
+four observation slots, a guarded publication can replay in one recording
+with its consumers. This includes an observation of the previous
+generation before the first reset. Packing stays at the declared point.
+An unsampled step keeps the device readers and omits the packs.
+
+The original binding check selects between two recordings. Only the
+preparations certified by that check can be omitted. If a writer aliases
+either of two published counts, the complete recording keeps both
+preparations. A different block size still needs its own grid. Each
+route can retain one unsampled cache and one per used observation slot.
+Explicit launch state, larger rings and unsupported provider commands
+keep their previous paths.
+
+In a local RTX 5090 comparison, an ordinary device reader logged each
+published count before the first bounded consumer. A second consumer
+saved the processed work items. Each eight-step batch requested a display,
+retained two exact packets and ran five unsampled steps. With entry
+and intermediate observations, mean time through completion and retrieval
+fell from 394 to 286 µs per step. Explicit shared launch state took
+383 µs and a hand-masked schedule took 380 µs. A combined recording
+retaining preparation took 280 µs. The gain came primarily from combining
+commands. Both paths submitted to the queue once per measured step.
+The sampled command buffer count fell from six to one. Known persistent
+storage for the segmented and automatic runs was 1,308 and 12,300 bytes
+respectively, excluding driver and host metadata.
+
 Passing `worklist.next_extent.dispatch_state(block_dim)` to
 both sides remains a compatibility route for explicit packet publication.
 CPU and CUDA keep the same source-level composition but do not consume that
