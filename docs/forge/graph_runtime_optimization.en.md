@@ -1315,6 +1315,43 @@ readback. Explicitly allowing ordered reuse of both derived scalars on
 one device queue brought that guarded graph to 99 µs. This stronger
 application guarantee is never inferred from the display rate.
 
+**Exact decisions with a display at the batch boundary.** The projection
+example can use a narrower host dependency when the update needs only
+acceptance. `--readback decisions` records one bit per solve before
+cleanup. An exact ticket at the end of the batch contains the completed
+step count, the last 31 decisions (newest in bit zero) and the full
+display for that step. The host checks the endpoint and consumes the
+last batch's bits in execution order. A batch cannot exceed 31 steps or
+visit a load twice. The host must apply feedback before reusing a load.
+Invalid inputs and exhausted iteration budgets both prevent publication
+and trigger the same load reduction. Device history distinguishes them.
+
+Keep `--readback exact` (the default) for intermediate samples, versions
+or rejection reasons. Each requested display shares the last exact
+ticket. `--display-every 0` stops display requests but keeps the exact
+host read. The optional `--writer batch` returns the host's decisions in
+one launch, excluding loads with no future use. It works with either
+exact reader. These choices belong to this application. Graph never
+infers permission to drop intermediate results.
+
+```bash
+TI_GRAPH_OBSERVATION_SLOTS=3 python benchmarks/graph_projected_feedback_bench.py --compare-host --metric share --lanes 8 --rounds 8 --samples 128 --modes adaptive_ordered guarded_ordered
+```
+
+The comparison shuffles all four reader/writer combinations and includes
+a synchronization after host updates. On an RTX 5090, each run accepted
+733 steps and rejected 292 including setup. With 129 complete displays,
+readback fell from 49,200 to 6,708 bytes. Excluding setup, the adaptive
+graph took 198 µs per step for full packets with scalar updates, 120.5 µs
+for decisions with scalar updates and 99 µs for decisions with one batch
+update. The last combination took 94 µs on the guarded graph. Adaptive
+P95 fell from 234 to 157 µs. These are batch times divided by eight.
+Reversing mode order gave 202 to 108 µs. At one step per batch the
+decision word increased each packet from 48 to 52 bytes with no
+consistent speedup. Use separate processes for startup comparisons and
+individual writer runs to measure continuous execution without the extra
+synchronization.
+
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
 condition and body kernel. The conditional graph holds the gate open.
