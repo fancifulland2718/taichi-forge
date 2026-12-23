@@ -975,6 +975,81 @@ Run `python benchmarks/torch_cuda_warp_workspace.py` to compare keeping a
 plan on the context, detaching history, and using a saved workspace.
 Pass `--reverse` to reverse the starting order. Bytes count slope buffers only.
 
+### Record now and submit after the readers exit
+
+Warp's `record_cmd=True` builds a command. Its input still has to be
+read when `launch()` runs. Use the Torch CUDA capability
+`retirement_prepared_call` to give the queue a single future use.
+Here the second stream is chosen after the recording scope closes.
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker, prep, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+@wp.kernel
+def twice(x: wp.array(dtype=wp.float32), y: wp.array(dtype=wp.float32)):
+    i = wp.tid()
+    y[i] = 2.0 * x[i]
+
+
+def build(x):
+    with ti.interop.torch_cuda_warp_stream():
+        y = torch.empty_like(x)
+        cmd = wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)], record_cmd=True)
+
+    def execute():
+        with ti.interop.torch_cuda_warp_stream():
+            cmd.launch()
+        return y
+
+    return execute
+
+
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers:
+        token = readers.prepare(prep, build)
+    assert queue.collect() == 0
+    pending = queue.submit(token, stream=late)
+assert pending.join().sum().item() == 128
+assert src.count_nonzero().item() == 0
+```
+
+- `readers.prepare(stream, build)` passes the same arguments as
+  `readers.call`. Return a private zero-argument callable holding the
+  recorded command and any scratch buffers. Keep all borrowed views
+  read-only and confined to that callable and the reader scopes. A
+  builder that fails before returning owns cleanup of its private state.
+- After leaving `readers`, submit once on the same queue and thread.
+  The current stream is the default for both stages. A different submission
+  stream waits for preparation. Sibling readers and unrelated work on
+  the preparation stream after recording supply no extra dependencies.
+  Enqueue **all** uses in the callable on the selected stream and return
+  fresh detached Torch outputs. Join once on the consuming stream.
+- Keep private command parameters stable. Rebinding a shared launch for
+  the next batch can redirect an earlier read even with both inputs alive.
+  For a mutable cache, bind and launch together inside the returned
+  callable. Honor any plan's stream restriction. Keep external stream
+  owners alive. No graph capture, hidden replay or cross-device use.
+- Failure before callable entry allows retry or `queue.discard(token)`.
+  After entry the token is spent even on error. Queue exit discards
+  unsubmitted tokens. Discard cannot undo work already enqueued. Cleanup
+  still waits for recorded uses, including preparation. Finish or discard
+  outstanding tokens before draining. Tokens share the original input
+  slots and can block capacity. Limit private buffers separately because
+  the queue can retain commands until their publication is retired.
+- Prefer `readers.call` for immediate work. Fork a ticket before reading
+  if the entire operation can be built later. To release inputs early,
+  explicitly clone on the reader stream and hand off the copy instead.
+  Compare these last two options with a prepared command using
+  `python benchmarks/torch_cuda_prepared_call.py`. Use `--native` for
+  Forge inputs and `--reverse` to reverse the starting order.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom

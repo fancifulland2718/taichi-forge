@@ -590,6 +590,54 @@ assert pending.join().sum().item() == 128
 
 运行 `python benchmarks/torch_cuda_warp_workspace.py`，比较保存在上下文、仅保留脱离梯度图的历史及按反向保存值管理计划，使用 `--reverse` 反转起始顺序。统计的是斜率缓冲区的逻辑字节数。
 
+### 先记录命令，离开读者作用域后再提交
+
+Warp 的 `record_cmd=True` 只记录命令。调用 `launch()` 时仍需读取原输入。Torch CUDA 提供方的 `retirement_prepared_call` 表示队列可以接管一次未来的读取。这里在记录作用域结束后才选择执行流。
+
+```python
+import warp as wp
+
+wp.init()
+device = ti.interop.torch_cuda_device()
+worker, prep, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+@wp.kernel
+def twice(x: wp.array(dtype=wp.float32), y: wp.array(dtype=wp.float32)):
+    i = wp.tid()
+    y[i] = 2.0 * x[i]
+
+
+def build(x):
+    with ti.interop.torch_cuda_warp_stream():
+        y = torch.empty_like(x)
+        cmd = wp.launch(twice, dim=x.numel(), inputs=[wp.from_torch(x), wp.from_torch(y)], record_cmd=True)
+
+    def execute():
+        with ti.interop.torch_cuda_warp_stream():
+            cmd.launch()
+        return y
+
+    return execute
+
+
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    with queue.readers(ticket) as readers:
+        token = readers.prepare(prep, build)
+    assert queue.collect() == 0
+    pending = queue.submit(token, stream=late)
+assert pending.join().sum().item() == 128
+assert src.count_nonzero().item() == 0
+```
+
+- `readers.prepare(stream, build)` 和 `readers.call` 传入相同的参数。构造函数返回无参可调用对象，由它独占命令与临时缓冲。借用视图只读，只能在该对象和读者作用域内使用。若构造过程在返回前失败，构造方负责其私有状态的清理。
+- 离开 `readers` 后，在原线程、原队列上提交一次。两个阶段各自默认使用进入时的当前流。换流提交时，执行流等待准备完成。其他读者和记录结束后准备流上的后续工作不会自动成为依赖。可调用对象须在选定流上提交**全部**访问，返回独立、脱离梯度图的 Torch 结果。在实际消费流上调用一次 `join()`。
+- 保持私有命令参数不变。若下一批改写了共享命令的参数，即使两批输入都还活着，旧命令也可能访问新地址。使用可变缓存时，将绑定参数和启动一起放进返回的可调用对象。遵守计划原有的流限制，保活外部流的所有者。不支持图捕获、隐藏的后续重放或跨设备调用。
+- 进入可调用对象前失败可重试或用 `queue.discard(token)` 取消。一旦进入，即使出错也不能再次使用令牌。队列退出时自动取消未提交的命令。取消无法撤销已提交的工作，清理仍会等待准备阶段等已记录的访问。排空前必须先提交或取消。令牌沿用原输入的队列名额，可能让后续申请因容量不足而失败。命令可保留到相关输入退役，需另行限制私有缓冲总量。
+- 可立即执行时优先用 `readers.call`。若构造也能推迟，在开始读取前用 `fork` 分出第二张票。若要提前释放原输入，可在读者流上显式克隆并交接副本。运行 `python benchmarks/torch_cuda_prepared_call.py` 对照分票、复制和提前记录。用 `--native` 选择 Forge 输入，`--reverse` 反转初始顺序。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。
