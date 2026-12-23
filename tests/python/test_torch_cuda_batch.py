@@ -748,3 +748,50 @@ def test_native_specialization_rechecks_rank_dtype_and_live_storage():
             del src
             gc.collect()
             assert old() is None
+
+
+@pytest.mark.parametrize("block_output", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_pipeline_rechecks_original_slots_before_explicit_pack(monkeypatch, block_output):
+    torch = _torch()
+
+    @ti.kernel
+    def copy(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        for i in dst:
+            dst[i] = src[i]
+
+    worker = torch.cuda.Stream()
+    default = torch.cuda.default_stream()
+    x = torch.arange(32, device="cuda", dtype=torch.float32)[::2]
+    y = torch.empty_like(x)
+    wait = torch.cuda.Stream.wait_event
+    loans = []
+
+    def reserve(stream, event):
+        wait(stream, event)
+        if stream == default:
+            loans.append(ti.interop.defer_torch_cuda_read(y if block_output else x, allow_strided=True))
+
+    with ti.interop.torch_cuda_pipeline(allow_strided=True) as pipe:
+        with torch.cuda.stream(worker), pipe.access(writes=(y,)):
+            y.fill_(-1)
+        src = ti.interop.defer_torch_cuda_read(x, allow_strided=True)
+        commands = [(copy, (src, y))]
+        with pytest.raises(BufferError, match="compact"):
+            pipe.launch_batch(commands)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", reserve)
+            if block_output:
+                with pytest.raises(RuntimeError, match="reserved"):
+                    pipe.launch_batch(commands, pack_inputs=True)
+            else:
+                assert pipe.launch_batch(commands, pack_inputs=True) == x.nbytes
+        assert len(loans) == 1
+        loans.pop().close()
+        if block_output:
+            assert not src.closed
+            with pipe.access(reads=(y,)):
+                assert y.eq(-1).all()
+            assert pipe.launch_batch(commands, pack_inputs=True) == x.nbytes
+        assert src.closed
+    torch.testing.assert_close(y, x)

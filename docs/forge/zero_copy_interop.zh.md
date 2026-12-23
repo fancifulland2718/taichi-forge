@@ -192,6 +192,8 @@ Python 布局还会按参数位置记住最近一次使用的原生元素类型�
 
 准备后续参数和交接流时可能再次执行 Python 代码。此时若新增预约，Forge 会在整批执行前复查原始参数。例如，批尾输出新增了待读预约，批首的清零也不会执行。拒绝后待消费的读取仍可重试。开始执行后的错误可能留下部分写入。整批期间应保持绑定稳定，并将独立工作排序到最后一次使用。
 
+运行 `python benchmarks/torch_cuda_mixed_batch.py`，在两种尺寸间交替使用六个原生数组、一个 Torch 输入和一个 Torch 输出，比较默认流和独立调用流的提交成本。
+
 ### 混合批次只交接一次流
 
 初始化 CUDA 后，用 `ti.interop.torch_cuda_device()` 按 UUID 找到匹配的 Torch 设备。查询不会切换设备，重置后应重新查询。即使只有一张卡，无法匹配也会报错。能力位为 `ti.interop.capabilities()["providers"]["torch_cuda"]` 下的 `device_query` 和 `submission`。

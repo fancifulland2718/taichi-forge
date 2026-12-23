@@ -244,6 +244,10 @@ remain available on rejection. Once execution starts, an error can
 leave partial writes. Keep bindings stable throughout the batch and
 order independent work through its last use.
 
+Run `python benchmarks/torch_cuda_mixed_batch.py` to time alternating
+shapes with six native arrays, a Torch input and a Torch output. Compare
+the same command on the default stream and on a separate caller stream.
+
 ### One stream handoff for a mixed batch
 
 Use `ti.interop.torch_cuda_device()` after CUDA initialization to find the
