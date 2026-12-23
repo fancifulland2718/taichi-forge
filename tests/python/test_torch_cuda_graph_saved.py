@@ -367,3 +367,92 @@ def test_raw_dlpack_graph_releases_last_import_without_another_submission():
     assert ref() is None
     torch.testing.assert_close(data, torch.ones_like(data))
     graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_graph_collective_reader_proof_is_only_for_saved_values(monkeypatch):
+    from weakref import WeakKeyDictionary
+
+    from taichi_forge._lib import core
+    from taichi_forge.lang import _torch_saved, impl
+
+    torch = _torch()
+    if not hasattr(core, "_torch_cuda_collective_write_slots"):
+        pytest.skip("requires CUDA collective write analysis")
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        ti.loop_config(block_dim=64)
+        for i in range(64):
+            value = src[i]
+            ti.simt.block.sync()
+            ti.atomic_add(dst[i], value)
+
+    data = torch.full((64,), 2.0, device="cuda")
+    other = torch.zeros_like(data)
+    x = torch.ones_like(data, requires_grad=True)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(add, _arg("src"), _arg("dst"))
+    graph = builder.compile()
+    compiled = next(iter(add._primal.compiled_kernels.values()))
+    prog = impl.get_runtime().prog
+    assert prog._kernel_resource_effects(compiled)["opaque"]
+    assert not _torch_saved.read_only(prog, compiled, 1)
+    assert not _torch_saved.read_only(prog, compiled, ())
+    with ti.interop.from_dlpack(data) as src, ti.interop.from_dlpack(other) as dst:
+        bound = graph.bind({"src": src, "dst": dst})
+        with ti.interop.torch_cuda_saved_values():
+            loss = (x * data).sum()
+        with monkeypatch.context() as patch:
+            patch.setattr(core, "_torch_cuda_collective_write_slots", lambda *_: None)
+            patch.setattr(_torch_saved, "_writes", WeakKeyDictionary())
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                graph.run(bound)
+        graph.run(bound)
+        graph.submit(bound).wait()
+        torch.testing.assert_close(other, torch.full_like(data, 4))
+        # Neither a cached name nor a read-only argument proves disjointness.
+        bound.update(dst=src)
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            graph.run(bound)
+        bound.update(src=dst)
+        with pytest.raises(RuntimeError, match="saved for backward"):
+            graph.run(bound)
+        torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.full_like(data, 2))
+        graph.run(bound)
+        torch.testing.assert_close(data, torch.full_like(data, 6))
+        bound.update(src=src, dst=dst)
+        with ti.interop.torch_cuda_access(writes=(data,)), pytest.raises(RuntimeError, match="active external write"):
+            graph.run(bound)
+        assert prog._kernel_resource_effects(compiled)["opaque"]
+        graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_graph_collective_reader_rejects_write_in_another_dispatch_or_slot():
+    torch = _torch()
+
+    @ti.kernel
+    def add(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1)):
+        ti.loop_config(block_dim=64)
+        for i in range(64):
+            value = src[i]
+            ti.simt.block.sync()
+            dst[i] += value
+
+    data = torch.full((64,), 2.0, device="cuda")
+    other = torch.zeros_like(data)
+    x = torch.ones_like(data, requires_grad=True)
+    with ti.interop.from_dlpack(data) as src, ti.interop.from_dlpack(other) as dst:
+        with ti.interop.torch_cuda_saved_values():
+            loss = (x * data).sum()
+        for name in ("dst", "src"):
+            builder = ti.graph.GraphBuilder()
+            builder.dispatch(add, _arg("src"), _arg("dst"))
+            builder.dispatch(add, _arg(name), _arg("src"))
+            graph = builder.compile()
+            with pytest.raises(RuntimeError, match="saved for backward"):
+                graph.run({"src": src, "dst": dst})
+            torch.testing.assert_close(other, torch.zeros_like(data))
+            graph.close()
+        torch.testing.assert_close(torch.autograd.grad(loss, x)[0], data)

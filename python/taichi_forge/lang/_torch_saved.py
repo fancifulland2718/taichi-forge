@@ -120,10 +120,18 @@ def _write_slots(prog, kernel):
 
 
 def read_only(prog, kernel, slot):
+    # Effects use argument paths. A bare integer never matches a tuple
+    # in the write set, even when it identifies the very same argument.
+    if not isinstance(slot, tuple) or not slot:
+        return False
     if kernel not in _writes:
         _writes[kernel] = _write_slots(prog, kernel)
     slots = _writes[kernel]
     return slots is not None and slot not in slots
+
+
+class ReservedWriteError(RuntimeError):
+    """A possible write needs proof that this argument is read-only."""
 
 
 def check(bounds, prog=None, kernel=None, slot=None, *, reader=False):
@@ -132,7 +140,7 @@ def check(bounds, prog=None, kernel=None, slot=None, *, reader=False):
             raise RuntimeError("CUDA access overlaps an active external write. Finish its handoff first.")
         if reader or (kernel is not None and read_only(prog, kernel, slot)):
             return
-        raise RuntimeError(
+        raise ReservedWriteError(
             "Possible write to a CUDA value saved for backward or reserved for a deferred read or external access. "
             "Use a disjoint output, finish the read or backward first, or explicitly snapshot during forward."
         )

@@ -10969,6 +10969,47 @@ class _GraphBindingVersion:
     submission_guards: tuple = ()
 
 
+def _saved_collective_reader(nodes, name):
+    """Prove a flat CUDA argument read-only for the save guard alone."""
+    if len(nodes) != 1 or not isinstance(nodes[0], _CompiledCGraphNode):
+        return False
+    node = nodes[0]
+    if (
+        node.parallel_backend != "cuda"
+        or node.source_native_count
+        or node.temporary_actions
+        or node.composer_applied_groups
+        or node.parallel_dispatch_groups
+        or node.physical_dispatch_count != node.dispatch_count
+        or len(node.recording_dispatches) != node.dispatch_count
+        or not isinstance(node.ir_node, SequentialRegion)
+        or len(node.ir_node.children) != node.dispatch_count
+    ):
+        return False
+    # A local collective can obscure reads in Graph IR. Use the same
+    # per-slot write proof as eager borrowing, across *every* occurrence.
+    # Never change IR effects, parallel admission or scheduling metadata.
+    opaque_use = False
+    prog = impl.get_runtime().prog
+    for ir, record in zip(node.ir_node.children, node.recording_dispatches):
+        if (
+            not isinstance(ir, DispatchNode)
+            or record.dispatch_packet is not None
+            or ir.bounded_domain is not None
+            or len(ir.bindings) != len(record.args)
+        ):
+            return False
+        for slot, (binding, arg) in enumerate(zip(ir.bindings, record.args)):
+            if binding.name != arg.name or arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR):
+                return False
+            if arg.name != name:
+                continue
+            if arg.tag != ArgKind.NDARRAY or not _torch_saved.read_only(prog, record.kernel, (slot,)):
+                return False
+            opaque_use |= ir.opaque
+    return opaque_use
+
+
 def _check_saved_graph_value(value, *, reader=False):
     from taichi_forge.lang.device_extent import DeviceExtent
 
@@ -12679,7 +12720,16 @@ class _GraphSpec:
             )
         for name, value in arguments.items():
             if name not in self._saved_read_only:
-                _check_saved_graph_value(value)
+                try:
+                    _check_saved_graph_value(value)
+                except _torch_saved.ReservedWriteError:
+                    if not isinstance(value, (Ndarray, DenseNdarrayView)) or not _saved_collective_reader(
+                        self.nodes, name
+                    ):
+                        raise
+                    # Active external writers exclude even proven readers.
+                    _check_saved_graph_value(value, reader=True)
+                    self._saved_read_only = self._saved_read_only.union((name,))
             elif _torch_saved._external_writes:
                 _check_saved_graph_value(value, reader=True)
 
