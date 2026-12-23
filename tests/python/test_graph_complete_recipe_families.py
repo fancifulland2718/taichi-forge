@@ -2034,6 +2034,7 @@ def test_complete_recipe_partitions_binding_churn_from_stable_cuda_recording():
         with context.materialize(catalog.baseline.recipe) as baseline:
             baseline_id = baseline.materialized_physical_id
             assert len(baseline.executor.execution_stats().segments) == 1
+            assert {cmd.recording_scope for cmd in baseline.manifest.commands} == {"graph"}
         with context.materialize(entry.recipe) as candidate:
             graph = candidate.executor
             bindings = tuple(graph.bind(frame) for frame in frames)
@@ -2045,6 +2046,10 @@ def test_complete_recipe_partitions_binding_churn_from_stable_cuda_recording():
             stats = graph.execution_stats()
 
             assert candidate.materialized_physical_id != baseline_id
+            assert tuple(cmd.recording_scope for cmd in candidate.manifest.commands) == (
+                ("cuda_cgraph:0",) * (total_dispatches - 1) + ("cuda_cgraph:1",)
+            )
+            assert not candidate.manifest.command_topology_exact
             assert tuple(segment.dispatch_count for segment in stats.segments) == (
                 total_dispatches - 1,
                 1,

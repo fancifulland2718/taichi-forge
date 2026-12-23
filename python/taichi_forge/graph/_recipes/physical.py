@@ -1238,6 +1238,14 @@ def observe_graph_physical_manifest(definition, recipe, graph):
     command_topology_exact = False
     static_resources = {}
     execution_queue = graph._instance.physical_execution_queue
+    # A retained CUDA cgraph owns its recording across binding changes.
+    # Distinguish the actual split before physical deduplication, without
+    # attributing driver-level submissions or using recipe/source labels.
+    split_cuda_recording = (
+        definition.backend == "cuda"
+        and len(pipeline) > 1
+        and all(stage["kind"] == "cgraph" for stage in pipeline)
+    )
 
     def append_task(
         kind,
@@ -1278,6 +1286,11 @@ def observe_graph_physical_manifest(definition, recipe, graph):
                 ),
                 task_indices=(task_index,),
                 queue=queue,
+                recording_scope=(
+                    f"cuda_cgraph:{stage['stage_index']}"
+                    if split_cuda_recording
+                    else "graph"
+                ),
                 properties=properties,
             )
         )
