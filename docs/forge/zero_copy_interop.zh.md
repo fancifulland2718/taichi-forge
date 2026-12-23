@@ -636,7 +636,7 @@ assert src.count_nonzero().item() == 0
 - 离开 `readers` 后，在原线程、原队列上提交一次。两个阶段各自默认使用进入时的当前流。换流提交时，执行流等待准备完成。其他读者和记录结束后准备流上的后续工作不会自动成为依赖。可调用对象须在选定流上提交**全部**访问，返回独立、脱离梯度图的 Torch 结果。在实际消费流上调用一次 `join()`。
 - 保持私有命令参数不变。若下一批改写了共享命令的参数，即使两批输入都还活着，旧命令也可能访问新地址。使用可变缓存时，将绑定参数和启动一起放进返回的可调用对象。遵守计划原有的流限制，保活外部流的所有者。不支持图捕获、隐藏的后续重放或跨设备调用。
 - 进入可调用对象前失败可重试或用 `queue.discard(token)` 取消。一旦进入，即使出错也不能再次使用令牌。队列退出时自动取消未提交的命令。取消无法撤销已提交的工作，清理仍会等待准备阶段等已记录的访问。排空前必须先提交或取消。令牌沿用原输入的队列名额，可能让后续申请因容量不足而失败。
-- 用 `queue.collect()` 回收已经完成最后一次访问的命令私有状态，即使还有其他读者持有同一输入也可回收。返回值只统计退役的输入所有者。返回零时也可能已经释放了临时缓冲。收集只查询完成状态，不等待。仍需另行限制在途工作量，一个队列名额无法限制命令数量或显存总量。
+- 用 `queue.collect()` 回收已经完成最后一次访问的命令私有状态，即使还有其他读者持有同一输入也可回收。返回值只统计退役的输入所有者。返回零时也可能已经释放了临时缓冲。收集只查询完成状态，不等待。可另设下文的 command_limit 来限制在途调用数量。
 
 ### 查看布局后再决定未来的读取
 
@@ -659,6 +659,44 @@ assert src.count_nonzero().item() == 0
 提交时，操作按票序接收原发布结果。将可变命令的参数绑定和启动放在这次调用内。登记操作不记录事件，执行流按需等待各原始生产者。它不会继承首个读者的工作。不要让闭包捕获借用视图或依赖首个读者的中间结果。需要流上准备时使用 `prepare`。两种方式遵循相同的提交、取消、失败处理和结果交接规则。
 
 立即执行可用 `readers.call`，读取前需要独立票时用 `fork`。若要尽早释放原输入，在作用域内显式克隆并交接副本。运行 `python benchmarks/torch_cuda_prepared_call.py` 对照分票、复制和提前记录。加 `--shared` 对照长寿命输入下保留命令、轮询回收和延迟构造。用 `--native` 选择 Forge 输入，`--reverse` 反转初始顺序。
+
+### 限制长寿命输入上的在途调用
+
+`limit` 限制输入所有者数量。同一所有者可以有许多读者。另设 `command_limit`，可限制整个队列中 `prepare` 和 `defer_call` 的调用数量。Torch CUDA 能力位为 `retirement_command_limit`。默认值 `None` 不限制此数量。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, prep, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+def build(x):
+    scratch = x.square()
+    return lambda: scratch.sum()
+
+
+outputs = []
+with ti.interop.torch_cuda_retirements(limit=1, command_limit=2) as queue:
+    last = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    for _ in range(8):
+        (ticket,) = queue.fork(last)
+        with queue.readers(ticket) as readers:
+            token = readers.prepare(prep, build)
+        outputs.append(queue.submit(token, stream=late).join())
+        assert queue.pending_commands <= 2
+    with queue.readers(last) as readers:
+        tail = readers.call(late, torch.sum)
+assert tail.join().item() == 64
+assert torch.stack(outputs).eq(680).all()
+assert src.count_nonzero().item() == 0
+```
+
+- `pending_commands` 统计构造中、尚未提交和等待回收的调用。跨多个输入的一次调用只计一次。即时读取和应用仍持有的独立结果不占这个名额。缓冲大小与保留的结果总量需另外控制。
+- 达到上限时，登记操作先查询并回收已完成的命令，不执行输入清理。仍无空位时，**主机等待**一条已提交或已取消的命令。优先选最先登记完成标记的提交或取消，记录失败时才需要按整条流恢复。队列无法预测哪条流先结束。`command_waits` 统计这类主机等待尝试。查询或等待失败仍保留相应命令。
+- 若所有名额都在构造或等待提交，登记会在调用新构造函数前抛出 `RuntimeError`。离开读者作用域后可提交或取消已有令牌。上限至少要容纳提交前必须一起登记的最大一组。启用前确保已提交工作无需等待主机后续提交就能完成。
+- 取消尚未启动的延迟回调可直接释放名额。提前准备的命令可能已经访问了临时缓冲，取消后仍保留准备阶段的完成标记。共享输入受保护直到全部读者用完。
+
+运行 `python benchmarks/torch_cuda_prepared_call.py --shared --cycles 2200000` 比较轮询与限制名额。用 `--command-limit 8` 调整上限，用 `--cycles 0` 去掉模拟慢读者的延迟。
 
 ### 让自定义算子的工作区随反向保存值释放
 

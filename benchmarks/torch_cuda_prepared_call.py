@@ -34,14 +34,20 @@ def record(x):
     return execute
 
 
-def run_shared(owner, source, streams, n, reverse):
+def run_shared(owner, source, streams, n, reverse, limit, cycles):
     """Keep one reader pending while other readers finish in groups of four."""
     worker, prep, late = streams
     caller = torch.cuda.current_stream(source.device)
 
     def plan(x):
         execute = record(x)
-        return lambda: execute().sum()
+
+        def delayed():
+            if cycles:
+                torch.cuda._sleep(cycles)
+            return execute().sum()
+
+        return delayed
 
     def measure(mode):
         source.fill_(2)
@@ -50,7 +56,8 @@ def run_shared(owner, source, streams, n, reverse):
         torch.cuda.reset_peak_memory_stats()
         outputs = []
         start = perf_counter_ns()
-        with ti.interop.torch_cuda_retirements(limit=1) as queue:
+        cap = limit if mode == "bounded" else None
+        with ti.interop.torch_cuda_retirements(limit=1, command_limit=cap) as queue:
             last = queue.final_borrow(worker, lambda x: x[1::2], owner, cleanup=source.zero_)
             for _ in range(16):
                 tokens = []
@@ -63,7 +70,7 @@ def run_shared(owner, source, streams, n, reverse):
                             tokens.append(readers.prepare(prep, plan))
                 for token in reversed(tokens):
                     outputs.append(queue.submit(token, stream=late).join())
-                if mode != "retain":
+                if mode in ("collect", "deferred"):
                     retired = queue.collect()
                     assert retired == 0 and queue.pending == 1
             peak = torch.cuda.max_memory_allocated() - base
@@ -74,32 +81,41 @@ def run_shared(owner, source, streams, n, reverse):
         assert tail.join().item() == 2 * n
         assert torch.stack(outputs).eq(4 * n).all()
         assert source.count_nonzero().item() == 0
-        return elapsed, peak
+        return elapsed, peak, queue.command_waits
 
-    modes = ["retain", "collect", "deferred"]
+    modes = ["retain", "collect", "bounded", "deferred"]
     if reverse:
         modes.reverse()
     samples = {mode: [] for mode in modes}
     for mode in modes:
         measure(mode)
-    for i in range(9):
+    for i in range(12):
         offset = i % len(modes)
         for mode in modes[offset:] + modes[:offset]:
             samples[mode].append(measure(mode))
     for mode, rows in samples.items():
-        elapsed, peak = map(median, zip(*rows))
-        print(mode, f"{elapsed:.4f} ms/64 reads and tail, {peak} peak extra Torch bytes before tail")
+        elapsed, peak, waits = map(median, zip(*rows))
+        print(
+            mode,
+            f"{elapsed:.4f} ms/64 reads and tail, {peak:.0f} peak extra Torch bytes before tail, {waits:g} waits",
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shared", action="store_true", help="measure 64 reads sharing a long-lived input")
+    parser.add_argument("--command-limit", type=int, default=4, help="bounded case in --shared, at least four")
+    parser.add_argument("--cycles", type=int, default=0, help="synthetic CUDA delay per shared read")
     parser.add_argument("--reverse", action="store_true")
     parser.add_argument("--native", action="store_true", help="borrow Forge storage")
     parser.add_argument("--size", type=int, default=65536, help="number of elements per read")
     args = parser.parse_args()
     if not 1 <= args.size <= 1048576:
         parser.error("choose 1 to 1048576 elements")
+    if args.command_limit < 4:
+        parser.error("four calls are reserved before a group is submitted")
+    if not 0 <= args.cycles <= 10000000:
+        parser.error("choose 0 to 10000000 delay cycles")
     wp.init()
     ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
     device = ti.interop.torch_cuda_device()
@@ -115,7 +131,7 @@ def main():
         sources = owners = [torch.empty(2 * n, device=device, dtype=torch.float32) for _ in range(batch)]
 
     if args.shared:
-        run_shared(owners[0], sources[0], (worker, prep, late), n, args.reverse)
+        run_shared(owners[0], sources[0], (worker, prep, late), n, args.reverse, args.command_limit, args.cycles)
         return
 
     def run(mode):

@@ -1045,9 +1045,8 @@ assert src.count_nonzero().item() == 0
 - Call `queue.collect()` to drop private command state once its own last
   use finishes, even while another reader holds the same input. The
   return count only includes retired owners. Zero can still mean that
-  scratch buffers were released. Collection polls without waiting. Limit
-  outstanding work separately. A queue slot bounds neither the number of
-  these commands nor the memory they may allocate.
+  scratch buffers were released. Collection polls without waiting. To
+  bound outstanding commands separately, use command_limit below.
 
 ### Choose a future reader after inspecting the layout
 
@@ -1083,6 +1082,64 @@ source early. Run `python benchmarks/torch_cuda_prepared_call.py` to
 compare fork, copy and preparation. Add `--shared` to compare retaining
 private commands with polling or deferring work on a long-lived input.
 Use `--native` for Forge inputs and `--reverse` for reverse starting order.
+
+### Limit outstanding calls on a long-lived input
+
+`limit` counts owners. A single owner can have many readers. Set
+`command_limit` separately to bound the number of `prepare` and
+`defer_call` operations sharing the queue. Check the Torch CUDA
+capability `retirement_command_limit`. The default `None` leaves this
+number unrestricted.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, prep, late = [torch.cuda.Stream(device=device) for _ in range(3)]
+src = torch.arange(16, device=device, dtype=torch.float32)
+
+
+def build(x):
+    scratch = x.square()
+    return lambda: scratch.sum()
+
+
+outputs = []
+with ti.interop.torch_cuda_retirements(limit=1, command_limit=2) as queue:
+    last = queue.final_borrow(worker, lambda x: x[1::2], src, cleanup=src.zero_)
+    for _ in range(8):
+        (ticket,) = queue.fork(last)
+        with queue.readers(ticket) as readers:
+            token = readers.prepare(prep, build)
+        outputs.append(queue.submit(token, stream=late).join())
+        assert queue.pending_commands <= 2
+    with queue.readers(last) as readers:
+        tail = readers.call(late, torch.sum)
+assert tail.join().item() == 64
+assert torch.stack(outputs).eq(680).all()
+assert src.count_nonzero().item() == 0
+```
+
+- Builders, open calls and spent calls awaiting collection count toward
+  `pending_commands`. A call on several publications counts once.
+  Immediate reads and independent results held by your code are outside
+  this limit. Bound buffer sizes and retained results separately.
+- At capacity, registration polls completed commands without invoking
+  input cleanup. If needed it waits **on the host** for one spent call,
+  preferring the earliest recorded submission or cancellation over
+  whole-stream recovery after a marker failure. It cannot predict which
+  stream finishes first. Check `command_waits` for host wait attempts.
+  A failed check or wait retains the affected command.
+- If every slot is held by a builder or unsubmitted call, registration
+  raises `RuntimeError` before calling a new builder. Leave the reader
+  scope to submit or discard previously reserved tokens. Size the limit
+  for the largest group reserved before submission. Use independent
+  work that can complete without waiting for a future host submission.
+- Discarding a deferred call frees its slot directly. A prepared call
+  may have already used its buffers. Discard preserves its preparation
+  fence. The queue still protects shared inputs until all readers finish.
+
+Run `python benchmarks/torch_cuda_prepared_call.py --shared --cycles 2200000`
+to compare polling with the bounded case. Repeat with `--command-limit 8`
+and with `--cycles 0`. The synthetic delay models a slow reader.
 
 ### Keeping an opaque workspace until the last backward
 
