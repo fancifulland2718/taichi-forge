@@ -1234,3 +1234,67 @@ def limited(x):
     # update must admit both formerly rejected configurations.
     if not loop:
         assert build("repaired", 6) == build("repaired", 6, fresh=True)
+
+
+def test_template_call_edits_keep_only_inactive_operands(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    model = src / "call_coefficients.py"
+    monkeypatch.delitem(sys.modules, model.stem, raising=False)
+    original = """import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.i32, shape=())
+
+    @ti.kernel
+    def read(self, x: ti.i32, policy: ti.template(), diagnostics: ti.template()) -> ti.i32:
+        value = x + self.bias[None]
+        if ti.static(diagnostics):
+            value = value * 2
+        else:
+            value = value * 3
+        return value + policy
+
+    def report(self, x):
+        return self.read(x, 1, True)
+
+    def step(self, x):
+        return self.read(x, 3, False)
+"""
+    diagnostic = original.replace("value * 2", "value * 5")
+    step = diagnostic.replace("value * 3", "value * 7")
+    flipped = step.replace("ti.static(diagnostics)", "ti.static(not diagnostics)")
+    cache = tmp_path / "cache"
+    for label, source, expected, hits in (
+        ("initial", original, (9, 15), 0),
+        ("report", diagnostic, (21, 15), 1),
+        ("step", step, (21, 31), 1),
+        ("guard", flipped, (29, 23), 0),
+        ("clean", step, (21, 31), 0),
+    ):
+        model.write_text(source, encoding="utf8")
+        dest = tmp_path / label
+        if label == "clean":
+            cache = tmp_path / "fresh"
+        try:
+            ti.aot.export_package(importlib.import_module(model.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(model.stem, None)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["unified_capture_restores"] == hits
+        assert stats["unified_root_emissions"] == 2 - hits
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            instance = package.host.Model()
+            instance.bias[None] = 1
+            assert (instance.report(3), instance.step(3)) == expected
+            with pytest.raises(ValueError, match="definition-proven domain"):
+                instance.read(3, 3, True)
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "step" / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()

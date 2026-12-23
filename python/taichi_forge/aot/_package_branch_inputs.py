@@ -26,15 +26,12 @@ def _bound_modules(definition):
 
 
 def _thresholds(tree, modules):
-    # Stable positions in the exact syntax tree, independent of line shifts.
-    # A bound assigned to a local value can be skipped only when the actual
-    # static decisions exclude the assignment. Never look through an outer
-    # call (a type, asset, loop bound or execution policy can use a number).
+    # A template choice can guard arithmetic in the entry itself, just
+    # as in an inline helper. Keep direct call arguments opaque except
+    # for the existing proof of a local DSL bound.
     for node in ast.walk(tree):
-        if isinstance(node, ast.If) and isinstance(node.test, ast.Compare):
-            for arg in (node.test.left, *node.test.comparators):
-                if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
-                    yield arg
+        if isinstance(node, (ast.BinOp, ast.Compare)):
+            yield from _operand_literals(node)
         elif (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
               and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute)
               and isinstance(node.value.func.value, ast.Name) and node.value.func.value.id in modules):
@@ -129,17 +126,17 @@ def _compiled(tree, actual):
     return _code_definition(body)
 
 
+def _operand_literals(node):
+    operands = (node.left, node.right) if isinstance(node, ast.BinOp) else (node.left, *node.comparators)
+    for arg in operands:
+        if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
+            yield arg
+
+
 def _numeric_operands(tree, _modules):
     for node in ast.walk(tree):
-        if isinstance(node, ast.BinOp):
-            operands = (node.left, node.right)
-        elif isinstance(node, ast.Compare):
-            operands = (node.left, *node.comparators)
-        else:
-            continue
-        for arg in operands:
-            if isinstance(arg, ast.Constant) and type(arg.value) in (int, float):
-                yield arg
+        if isinstance(node, (ast.BinOp, ast.Compare)):
+            yield from _operand_literals(node)
 
 
 def _reconstruct(definition, actual, previous, literals=_thresholds):
