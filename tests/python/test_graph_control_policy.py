@@ -109,7 +109,19 @@ def audit(checks: S):
     checks[None] += 2
 
 
-def build(*, audit_condition=False, **options):
+@ti.kernel
+def choose(counter: S, flag: S):
+    flag[None] = int(counter[None] == 8)
+
+
+@ti.kernel
+def consume(counter: S, flag: S, total: S, tag: ti.template()):
+    total[None] += counter[None] + tag
+    counter[None] = -1
+    flag[None] = -2
+
+
+def build(*, audit_condition=False, choice=None, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -125,11 +137,27 @@ def build(*, audit_condition=False, **options):
         condition.dispatch(audit, checks)
     body = builder.create_sequential()
     body.dispatch(advance, predicate, count)
-    builder.while_loop(
+    decision = builder.create_sequential() if choice else None
+    owner = decision if choice == "switch" else builder
+    owner.while_loop(
         condition, body, predicate=predicate, counter=count, control_inputs=(count, limit, checks),
         carried_state=(count,), **dict({"max_iterations": 8, "masked_execution": True}, **options),
     )
-    builder.dispatch(finish, count, total)
+    if choice:
+        args["flag"] = ti.ndarray(ti.i32, shape=())
+        flag = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "flag", ti.i32, ndim=0)
+        if choice == "if":
+            builder.observe(count, checks, name="before")
+        decision.dispatch(choose, count, flag)
+        arms = [builder.create_sequential() for _ in range(2)]
+        for arm, tag in zip(arms, (10, 20)):
+            arm.dispatch(consume, count, flag, total, template_args=dict(tag=tag))
+        if choice == "if":
+            builder.if_then_else(decision, arms[1], predicate=flag, else_region=arms[0])
+        else:
+            builder.switch(decision, arms, selector=flag)
+    else:
+        builder.dispatch(finish, count, total)
     builder.observe(count, total)
     return builder.compile(), args
 
@@ -159,6 +187,51 @@ def test_policy_exclusions_and_explicit_wait(monkeypatch):
     assert instrumented._control_sample is None
     assert instrumented.telemetry().regions[0].logical_iterations == 0
     assert args["starts"][None] == args["checks"][None] == 22
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice):
+    require_routes()
+    for options in (dict(masked_execution=False), dict(chunk_size=4), dict(max_iterations=17)):
+        graph, _ = build(choice=choice, **options)
+        assert graph._control_policy is None
+        graph.close()
+
+    graph, args = build(choice=choice)
+    bound = graph.bind(args)
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    total = checks = 0
+    for i, limit in enumerate((0, 8, 12, 3, 9, 1, 8), 1):
+        args["limit"].fill(limit)
+        capture = i % 3 != 0
+        ticket = graph.submit(args if i == 5 else bound, observations=capture)
+        assert (ticket._control_sample is None) == (i == 5)
+        ticket.wait()
+        count = min(8, limit)
+        checks += count + 1
+        total += count + (20 if count == 8 else 10)
+        if capture:
+            snap = ticket.observations()
+            if choice == "if":
+                assert snap["before"] == dict(counter=count, checks=checks)
+            assert snap["observation"] == dict(counter=-1, total=total)
+        assert args["starts"][None] == i and args["checks"][None] == checks
+        assert args["counter"][None] == -1 and args["flag"][None] == -2
+        assert args["predicate"][None] == int(limit > 8)
+        assert args["total"][None] == total
+        steps = graph._instance._executable.last_regions
+        assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i != 5]
+    assert not policy.disabled
     graph.close()
 
 

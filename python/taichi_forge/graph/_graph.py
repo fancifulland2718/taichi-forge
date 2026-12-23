@@ -15278,22 +15278,59 @@ class _CudaWhileSubmissionRegion:
         return cache._debug_graph_stats(False)["last_path"]
 
 
+def _decision_loop_regions(spec, executable):
+    """Find the same unconditional WHILE before the same choice on every route."""
+    if spec.structured_control_count != 2 or not spec.observation_count:
+        return ()
+    routes = [executable._cuda_submission_regions]
+    if executable._idle_regions:
+        routes.append(executable._idle_regions)
+    if executable.captures:
+        routes.append(executable._capture_steps)
+    regions = []
+    decision = None
+    for steps in routes:
+        controls = [step for step in steps if not isinstance(
+            step, (_CompiledCGraphNode, _CompiledObservationGraphNode, _OrderedCapture)
+        )]
+        if len(controls) != 2 or not isinstance(controls[0], _CudaWhileSubmissionRegion):
+            return ()
+        region, branch = controls
+        if isinstance(branch, _BranchArms):
+            # An ordered condition is unconditional. Never move a trial
+            # into a branch arm, where this submission might skip it.
+            branch = branch.branch
+        if (not isinstance(branch, (_CompiledIfGraphNode, _CompiledSwitchGraphNode))
+                or branch.lowering_mode != "auto"
+                or (regions and (region.control is not regions[0].control or branch is not decision))):
+            return ()
+        regions.append(region)
+        decision = branch
+    return tuple(regions)
+
+
 def _control_policy_for_submission(spec, executable):
     if (
         not isinstance(executable, _GraphExecutable)
         or not executable._cuda_submission_regions
-        or spec.structured_control_count != 1
         or spec.native_count or spec.lifetime_leases or spec.temporary_actions
         or getattr(spec, "_complete_recipe_id", None) is not None
-        # An inline snapshot can split an otherwise eligible sequence.
-        # Inspect the same ordered children as the native submission planner.
-        or (len(executable._cuda_submission_regions) != 1
-            and not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
-                        for n in (_ordered_submission_nodes(spec.nodes) if spec.observation_count else spec.nodes)))
         or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
     ):
         return None
-    region = next(n for n in executable._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+    decision_regions = _decision_loop_regions(spec, executable)
+    if decision_regions:
+        region = decision_regions[0]
+    elif spec.structured_control_count == 1:
+        # An inline snapshot can split an otherwise eligible sequence.
+        nodes = _ordered_submission_nodes(spec.nodes) if spec.observation_count else spec.nodes
+        if (len(executable._cuda_submission_regions) != 1
+                and not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
+                            for n in nodes)):
+            return None
+        region = next(n for n in executable._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+    else:
+        return None
     control = region.control
     # Opt-in masked loops only. Bound the alternate recording independently
     # of the native capability limit. Never replace an explicit recipe.
@@ -15307,6 +15344,12 @@ def _control_policy_for_submission(spec, executable):
     ):
         return None
     region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
+    if decision_regions:
+        # Time the full submission, but vary only the loop. A joined idle
+        # region must never replace the trailing decision or its readers.
+        for route in decision_regions:
+            route.policy = region.policy
+        return region.policy
     if spec.observation_count == 1:
         # The snapshot copy is an ordering boundary only while active. Keep
         # every other dispatch in source order unless already proven optional
