@@ -5,7 +5,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache
 from threading import get_ident
 from uuid import UUID
-from weakref import finalize, ref
+from weakref import WeakKeyDictionary, finalize, ref
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import _torch_saved, impl
@@ -20,6 +20,9 @@ from ._vulkan_cuda import current_cuda_device_uuid
 
 _DENSE_ARRAYS = (ScalarNdarray, VectorNdarray, MatrixNdarray)
 _ACCESS_ARRAYS = _DENSE_ARRAYS + (ExternalDenseView,)
+# Only a canonical export has the runtime's stream-ordered allocation
+# lease. A second DLPack wrapper can have the very same data pointer.
+_native_exports = WeakKeyDictionary()
 
 
 @lru_cache(maxsize=1)
@@ -74,6 +77,8 @@ def capabilities():
         "worker_handoff": True,
         "submission": True,
         "submission_call": True,
+        "submission_reads": True,
+        "submission_native_views": _can_export(),
         "device_query": True,
         "worker_apply": True,
         "worker_readback": True,
@@ -160,7 +165,7 @@ def _handoff(source, target):
 
 
 @contextmanager
-def torch_cuda_submission(device=None, inputs=()):
+def torch_cuda_submission(device=None, inputs=(), *, reads=()):
     """Run a mixed eager batch on the Forge CUDA stream and return it once.
 
     Enter with ready Torch-owned read-only inputs, optionally including
@@ -168,6 +173,11 @@ def torch_cuda_submission(device=None, inputs=()):
     scope orders streams and records allocator use without packing data.
     Each kernel still checks its own bindings. Supply the expected Torch
     device to reject a mismatched batch before entering the body.
+
+    Declare additional read-only tensors used through closures or
+    workspace fields in reads. These may also be views of canonical
+    torch_cuda_view exports of the current runtime. No independent
+    DLPack wrappers. Keep all inputs stable until the handoff.
 
     Yield the original stream if it differs, otherwise None. Before exit,
     call result.record_stream(caller) on Torch outputs escaping to a
@@ -184,19 +194,38 @@ def torch_cuda_submission(device=None, inputs=()):
             raise ValueError(f"Forge CUDA is running on {bound}, received {expected}")
     if not isinstance(inputs, (tuple, list)):
         raise TypeError("Pass submission inputs as a tuple or list")
-    reads = tuple(value for value in inputs if value is not None)
-    for value in reads:
+    if not isinstance(reads, (tuple, list)):
+        raise TypeError("Pass submission reads as a tuple or list")
+    positional = tuple(value for value in inputs if value is not None)
+    captures = tuple(value for value in reads if value is not None)
+    reads = positional + captures
+    register = []
+    seen = set()
+    for i, value in enumerate(reads):
         if not isinstance(value, torch.Tensor) or value.device != bound:
             raise TypeError(f"Expected Torch tensors on {bound} or None")
-        if value.layout != torch.strided or value.is_nested or not value.untyped_storage().resizable():
-            raise ValueError("Submission inputs require dense Torch-owned storage")
+        if value.layout != torch.strided or value.is_nested:
+            raise ValueError("Submission inputs require dense strided tensors")
+        storage = value.untyped_storage()
+        if not storage.resizable():
+            if i < len(positional):
+                raise ValueError("Submission inputs require dense Torch-owned storage")
+            if _native_exports.get(storage) != impl.runtime_generation():
+                raise ValueError("Expected Torch storage or a current Forge CUDA export in reads")
+            # These accesses are submitted on the native retirement stream.
+            # Keep the lease through the return edge, not record_stream().
+            continue
+        if not captures or i < len(positional) or storage not in seen:
+            register.append(value)
+        if captures:
+            seen.add(storage)
 
     switch = caller != default
     with torch.cuda.stream(default) if switch else nullcontext():
         if switch and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Torch CUDA submission does not support CUDA Graph capture")
         with _torch_saved.external_access(reads, ()) if reads else nullcontext(), _handoff(caller, default):
-            for value in reads:
+            for value in register:
                 value.record_stream(default)
             # A saved DLPack alias can have its own version counter.
             # Let save hooks watch overlapping declared inputs as well.
@@ -204,7 +233,7 @@ def torch_cuda_submission(device=None, inputs=()):
                 yield caller if switch else None
 
 
-def torch_cuda_call(operation, *inputs, device=None):
+def torch_cuda_call(operation, *inputs, device=None, reads=()):
     """Run one mixed eager submission and register its results on the caller.
 
     Pass ready read-only Torch CUDA tensors or None positionally. The
@@ -213,20 +242,28 @@ def torch_cuda_call(operation, *inputs, device=None):
     entries for missing gradients. Views of fresh storage are allowed.
     No layout conversion, copying or detaching is performed here.
 
+    Declare captured tensors in reads as for torch_cuda_submission.
+    They share the same guards and result alias checks as positional
+    inputs but are not passed to the operation.
+
     Keep all work on that stream or join it there before returning, even
     on error. Use torch_cuda_submission for other return structures. A
     separate handoff is needed for consumers beyond the entering stream.
     """
     import torch
 
-    with torch_cuda_submission(device, inputs) as caller:
+    if not isinstance(reads, (tuple, list)):
+        raise TypeError("Pass submission reads as a tuple or list")
+    reads = tuple(reads)
+    declared = inputs + reads
+    with torch_cuda_submission(device, inputs, reads=reads) as caller:
         result = operation(*inputs)
         outputs = result if isinstance(result, tuple) else (result,)
         values = tuple(value for value in outputs if value is not None)
         if not values:
             raise ValueError("Return at least one fresh CUDA tensor")
         bound = caller.device if caller is not None else torch_cuda_device()
-        sources = tuple(_storage_bounds(t) for t in inputs if t is not None)
+        sources = tuple(_storage_bounds(t) for t in declared if t is not None)
         for value in values:
             if not isinstance(value, torch.Tensor) or value.device != bound:
                 raise TypeError(f"Expected a Torch tensor on {bound} or a flat tuple of results")
@@ -235,7 +272,7 @@ def torch_cuda_call(operation, *inputs, device=None):
             bounds = _storage_bounds(value)
             if _torch_saved._overlaps(bounds, sources) or (
                 bounds[0] == bounds[1]
-                and any(t is not None and t.untyped_storage() is value.untyped_storage() for t in inputs)
+                and any(t is not None and t.untyped_storage() is value.untyped_storage() for t in declared)
             ):
                 raise ValueError("Submission results require fresh storage, not input aliases")
             if _torch_saved._live:
@@ -822,6 +859,7 @@ def _export(array, prog, device, torch):
             raise RuntimeError("Expected fixed DLPack storage for a Forge CUDA view")
         array._check_runtime()
         base = array.__dict__.setdefault("_torch_cuda_export", tensor)
+        _native_exports[base.untyped_storage()] = impl.runtime_generation()
     else:
         _ti_core._check_torch_cuda_context(device.index)
     return base.detach()
