@@ -197,12 +197,15 @@ def test_policy_exclusions_and_explicit_wait(monkeypatch):
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice):
     require_routes()
+    # Large rings keep the segmented capture, including independent arm caches.
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "5")
     for options in (dict(masked_execution=False), dict(chunk_size=4), dict(max_iterations=17)):
         graph, _ = build(choice=choice, **options)
         assert graph._control_policy is None
         graph.close()
 
     graph, args = build(choice=choice)
+    assert graph._instance._executable._sampled_choice_region is None
     bound = graph.bind(args)
     policy = graph._control_policy
     begin = policy.begin
@@ -276,7 +279,13 @@ def test_terminal_choice_rebinds_selector_and_reads_held_versions(monkeypatch, c
         index = (step // 2) % len(bindings)
         bound, _, count = bindings[index]
         masked = bool(step % 2)
+        executable = graph._instance._executable
+        sampled = executable._sampled_choice_region
+        before = ti.runtime.stats().submission.graph_backend_submissions
         ticket = graph.submit(bound)
+        assert ti.runtime.stats().submission.graph_backend_submissions - before == 1
+        assert executable.last_regions == (sampled,) and sampled.last_masked == masked
+        assert not executable.last_snapshot_skipped
         checks += count + 3
         totals[index] += count + (20 if count == 8 else 10)
         expected = {"observation": dict(counter=-1, total=totals[index])}
@@ -288,6 +297,8 @@ def test_terminal_choice_rebinds_selector_and_reads_held_versions(monkeypatch, c
     for (_, arrays, _), total in zip(bindings, totals):
         assert arrays["total"][None] == total and arrays["flag"][None] == -2
     assert graph.execution_stats().memory.observation_arena_slots == 3
+    for caches in (sampled.control._native_region_caches, sampled.control._trial_masked_caches):
+        assert 1 <= sum(isinstance(k, tuple) and k[0] == "choice" for k in caches) <= 3
     graph.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
@@ -430,6 +441,7 @@ def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):
     from taichi_forge.graph._control_policy import _RotatingChoicePolicy
 
     require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
     graph, args = build(choice=choice)
     policy = graph._control_policy
     begin = policy.begin
@@ -485,24 +497,28 @@ def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):
     assert snap["observation"] == dict(counter=-1, total=total + 10)
     if choice == "if":
         assert snap["before"] == dict(counter=0, checks=checks + 1)
-    assert (joined.terminal._trial_arm_cache if masked else joined.terminal._trial_baseline_cache) is not None
+    assert executable.last_regions == (executable._sampled_choice_region,)
+    assert joined.terminal._trial_arm_cache is None and joined.terminal._trial_baseline_cache is None
     graph.close()
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("launched", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked):
+def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked, capture):
     from taichi_forge.graph import _graph
 
     require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
     graph, args = build(choice=choice)
     bound = graph.bind(args)
     args["limit"].fill(3)
     policy = graph._control_policy
     begin = policy.begin
-    joined = graph._instance._executable._masked_idle_region
+    executable = graph._instance._executable
+    joined = executable._sampled_choice_region if capture else executable._masked_idle_region
     original = joined.compiled_graph
 
     def trial(*a):
@@ -526,10 +542,16 @@ def test_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, launched,
         patch.setattr(joined, "compiled_graph", Entry())
         if launched:
             with pytest.raises(RuntimeError, match="after terminal launch"):
-                graph.submit(bound, observations=False)
+                graph.submit(bound, observations=capture)
             ti.sync()
         else:
-            graph.submit(bound, observations=False).wait()
+            ticket = graph.submit(bound, observations=capture)
+            ticket.wait()
+            if capture:
+                snap = ticket.observations()
+                assert snap["observation"] == dict(counter=-1, total=13)
+                if choice == "if":
+                    assert snap["before"] == dict(counter=3, checks=4)
     assert not policy.masked and policy.disabled == (not launched)
     assert args["starts"][None] == 1 and args["checks"][None] == 6
     assert args["total"][None] == 13 and args["flag"][None] == -2

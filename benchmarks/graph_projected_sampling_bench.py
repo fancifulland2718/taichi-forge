@@ -40,18 +40,14 @@ import taichi_forge as ti
 from graph_projected_commit_bench import build
 from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 from taichi_forge.graph import _graph
+from graph_loop_choice_controls import LOOP_MODES, loop_comparison, loop_recording
 
 
 class Case:
     def __init__(self, a, label, loads, steps):
         self.label = label
-        conditional = label.startswith("conditional_")
-        loop_only = label.startswith("looponly_")
-        separate = label.startswith("separate_")
-        full_cycle = label.startswith("fullcycle_")
-        split_choice = label.startswith("splitchoice_")
-        adaptive = loop_only or separate or full_cycle or split_choice or label.startswith("adaptive_")
-        if conditional or adaptive:
+        maskable = label.startswith(LOOP_MODES)
+        if maskable:
             label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
         if tail_only:
@@ -72,18 +68,10 @@ class Case:
                        ratio=a.ratio, joint=a.joint, fused=label == "fused",
                        fixed_thresholds=a.fixed_thresholds and label != "fused",
                        active_change=a.active_change, entry=a.entry, split_count=label == "split",
-                       ordered_counts=ordered.get(label), trial=a.trial, maskable=conditional or adaptive)
+                       ordered_counts=ordered.get(label), trial=a.trial, maskable=maskable)
         start = perf_counter_ns()
-        if conditional:
-            with patch.object(_graph, "_control_policy_for_submission", return_value=None):
-                self.g, self.bound, self.data = build(*params, coverage=True, **options)
-        elif full_cycle:
-            # Retain the same joined recording but always measure twelve cycles.
-            with patch.object(_graph, "_RotatingChoicePolicy", _graph._ObservedControlPolicy):
-                self.g, self.bound, self.data = build(*params, coverage=True, **options)
-        elif loop_only or separate:
-            # Same policy, bindings and arms. Disable only the combined idle graph.
-            with patch.object(_graph, "_masked_idle_choice", return_value=None):
+        if maskable:
+            with loop_recording(self.label):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif label in ("segmented", "segmented_ordered", "segmented_public"):
             with patch.object(_graph, "_decision_runs", return_value=()):
@@ -100,13 +88,7 @@ class Case:
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         else:
             self.g, self.bound, self.data = build(*params, coverage=True, **options)
-        if (split_choice or full_cycle) and self.g._control_policy is not None:
-            # Prior recording: join only the masked WHILE, keep the
-            # conditional WHILE and its terminal choice separate.
-            joined = self.g._instance._executable._masked_idle_region
-            if joined is not None:
-                joined.join_conditional = False
-        if loop_only and self.g._control_policy is not None:
+        if self.label.startswith("looponly_") and self.g._control_policy is not None:
             self.g._instance._executable._trial_decision = None
         if label == "late":
             self.g._start_idle_probe = False
@@ -149,26 +131,7 @@ class Case:
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == (32 + 4 * a.active_change + 12 * a.entry) * stats["delivered"]
         np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
-        policy = self.g._control_policy
-        # Inspect caches only after the last timed wait. A prepared trial
-        # need not be the schedule selected for subsequent batches.
-        arm_trial = any(getattr(n, "_trial_arm_cache", None) is not None for n in self.g._spec.structured_control_nodes)
-        idle_choice = any(
-            "terminal" in n._trial_masked_caches
-            and n._trial_masked_caches["terminal"]._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
-            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
-        )
-        joined_conditional = any(
-            "terminal" in n._native_region_caches
-            and n._native_region_caches["terminal"]._debug_graph_stats(False)["last_path"]
-            in ("cuda_capture", "cuda_exact_replay", "cuda_patched_replay")
-            for n in self.g._spec.structured_control_nodes if isinstance(n, _graph._CompiledWhileGraphNode)
-        )
-        comparison = dict(eligible=policy is not None, arm_trial=arm_trial or idle_choice, idle_choice=idle_choice,
-                          joined_conditional=joined_conditional,
-                          masked_batches=policy.masked_batches if policy else 0,
-                          decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
-                          period=len(policy._pattern) if policy else 0)
+        comparison = loop_comparison(self.g, self.bound)
         counters = []
         with patch.object(_graph, "_control_scalar_values", wraps=_graph._control_scalar_values) as reads:
             for i in range(timed, len(fields)):
@@ -186,7 +149,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 count, _, pending = refs[i % len(refs)][0]
                 assert self.data["predicate"][None] == pending
-                if self.label.startswith(("conditional_", "adaptive_", "looponly_", "separate_", "fullcycle_", "splitchoice_")):
+                if self.label.startswith(LOOP_MODES):
                     assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
@@ -231,6 +194,7 @@ def main():
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
+                            "idleonly_ordered", "boundidle_ordered", "idleonly_direct", "boundidle_direct",
                             "splitchoice_ordered", "splitchoice_direct",
                             "fullcycle_ordered", "fullcycle_direct",
                             "looponly_ordered", "separate_ordered", "separate_direct"))

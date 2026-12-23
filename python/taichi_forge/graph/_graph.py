@@ -15460,9 +15460,9 @@ class _CudaWhileSubmissionRegion:
             key = ("capture", probe_slot)
         caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
         if self.terminal is not None:
-            # Never share a replay or its captured latch address with a
-            # standalone loop, a segmented trial or a sampled frame.
-            key = "terminal"
+            # Keep the captured latch and the pack destinations local to
+            # this schedule and slot. All observations share one arena slot.
+            key = ("choice", id(self._snapshots[0][0]._active_buffers)) if self._snapshots else "terminal"
             if key not in caches:
                 cache = _ti_core.CompiledGraphJITCache._for_masked_loop_choice(*self.choice_layout)
                 if self.control._submission_diagnostics:
@@ -15482,7 +15482,7 @@ class _CudaWhileSubmissionRegion:
             # A borrowed probe or slot overlay replaces the canonical frame.
             # Always convert its actual values, even on the same binding.
             version = prepared.binding_version
-            if (version is not None and version.execution_frame is not None
+            if (not self._snapshots and version is not None and version.execution_frame is not None
                     and version.flattened_args is args and version.execution_arguments is prepared.arguments):
                 args = version.execution_frame
             self.terminal._last_report = self.terminal._pending_report = None
@@ -15578,19 +15578,23 @@ def _decision_loop_regions(spec, executable):
     return tuple(regions), decision
 
 
-def _masked_idle_choice(spec, executable, decision, branch):
-    """Join only the already admitted unsampled route, in source order."""
+def _cuda_loop_choice(spec, executable, decision, branch, *, capture=False):
+    """Record one fully ordered route, preserving the chosen consumers."""
     if (
         not hasattr(_ti_core.CompiledGraphJITCache, "_for_masked_loop_choice")
         or spec.publication_guard is not None or getattr(spec, "_storage_plans", ())
         or spec._choice_recording
     ):
         return None
-    steps = executable._idle_regions or executable._cuda_submission_regions
+    steps = executable._cuda_submission_regions
+    if not capture:
+        steps = executable._idle_regions or steps
     nodes = []
     control = None
     for step in steps:
         if isinstance(step, _CompiledObservationGraphNode):
+            if capture:
+                nodes.append(step)
             continue
         if isinstance(step, _CudaWhileSubmissionRegion):
             control = step.control
@@ -15606,8 +15610,17 @@ def _masked_idle_choice(spec, executable, decision, branch):
 
     # One prepared argument frame must serve every dispatch. Keep private
     # binding identity and reject ambiguous declarations before recording.
+    if capture:
+        snapshots = tuple(n for n in nodes if isinstance(n, _CompiledObservationGraphNode))
+        if snapshots != spec.observation_nodes:
+            return None
     declarations = {}
     for node in nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            for _, arg in node._pack_inputs:
+                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg, choice=True):
+                    return None
+            continue
         parts = (control._condition, control._chunks[1]) if node is control else (node,)
         for part in parts:
             if (not _plain_snapshot_segment(part) or part.publication_variant is not None
@@ -15623,8 +15636,13 @@ def _masked_idle_choice(spec, executable, decision, branch):
         return None
     index = nodes.index(control)
     arm_index = nodes.index(branch._native_branches)
-    before_arms = sum(n.dispatch_count for n in nodes[index + 1:arm_index])
-    joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=True)
+    # The latch goes after every pack between the loop and the choice.
+    # One physical pack can read up to four logical values.
+    before_arms = sum(
+        n.physical_dispatch_count if isinstance(n, _CompiledObservationGraphNode) else n.dispatch_count
+        for n in nodes[index + 1:arm_index]
+    )
+    joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=not capture)
     joined.terminal = branch
     # Older native libraries ignore terminal metadata on a conditional
     # WHILE and would execute every arm as unconditional suffix work.
@@ -15685,10 +15703,18 @@ def _control_policy_for_submission(spec, executable):
             and control.max_iterations * control.dispatch_count + sum(branch._native_branch_dispatch_counts) <= 64
         ):
             executable._trial_decision = decision
-            joined = _masked_idle_choice(spec, executable, decision, branch)
+            joined = _cuda_loop_choice(spec, executable, decision, branch)
             if joined is not None:
                 executable._masked_idle_region = joined
                 decision_regions = (*decision_regions, joined)
+                # Match the small-ring limit for separate ordered captures.
+                # Each route keeps one recording per admitted slot, never an
+                # eviction or a new wait to accommodate another destination.
+                if joined.join_conditional and 1 <= executable._observation_capacity <= 4:
+                    sampled = _cuda_loop_choice(spec, executable, decision, branch, capture=True)
+                    if sampled is not None:
+                        executable._sampled_choice_region = sampled
+                        decision_regions = (*decision_regions, sampled)
                 policy = _RotatingChoicePolicy
         shared = policy()
         for route in decision_regions:
@@ -15841,6 +15867,8 @@ class _GraphExecutable:
         self._cuda_submission_regions = _cuda_while_submission_regions(flattened, pure)
         self._idle_regions = ()
         self._masked_idle_region = None
+        self._sampled_choice_region = None
+        self._observation_capacity = observation_capacity
         self._probe_region = None
         self._idle_steps = ()
         self._plain_idle = ()
@@ -16062,15 +16090,16 @@ class _GraphExecutable:
                 if self.last_capture or self.last_idle_tail:
                     _reset_control_flow_reports(self.spec.structured_control_nodes)
             if telemetry is None and self._cuda_submission_regions:
-                joined = self._masked_idle_region
+                joined = self._masked_idle_region if skip_capture else self._sampled_choice_region
                 if (
-                    skip_capture and joined is not None and joined.policy.active
+                    joined is not None and joined.policy.active
                     and (joined.policy.masked or joined.join_conditional)
                     and joined.try_trial(context, masked=joined.policy.masked, prepared=prepared)
                 ):
                     self.last_skipped = idle or ()
                     self.last_regions = (joined,)
-                    self.last_snapshot_skipped = True
+                    self.last_capture = False
+                    self.last_snapshot_skipped = skip_capture
                     return
                 joined_idle = skip_capture and self._probe_region is not None
                 use_idle = idle or joined_idle or self.last_idle_tail
