@@ -1,6 +1,7 @@
 """Use each exact projection outcome to set the next load on the host.
 
-Double the load on acceptance and quarter it on rejection. The host owns
+Double the load up to 4096 on acceptance and quarter it on rejection.
+The cap keeps long runs finite even if every solve converges. The host owns
 one f32 input, so filling it and writing element zero have identical scope.
 Compare the writers in separate runs. Each timed step includes submission,
 exact readback, feedback and display polling. The final step has no successor.
@@ -46,7 +47,7 @@ def trajectory(size, steps):
             read=dict(step=i, version=-1 if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
             done=dict(step=i + 1),
         ))
-        load = load / 4 if rejected else load * 2
+        load = load / 4 if rejected else min(4096.0, load * 2)
     return snapshots, counts, events, previous
 
 
@@ -59,7 +60,10 @@ def advance(case, i, writer, last):
     current = ticket.observations()
     ready = perf_counter_ns()
     if not last:
-        case.load *= 2 if current["read"]["version"] == i else 0.25
+        if current["read"]["version"] == i:
+            case.load = min(4096.0, 2 * case.load)
+        else:
+            case.load *= 0.25
         if writer == "fill":
             case.data["loads"].fill(case.load)
         else:
