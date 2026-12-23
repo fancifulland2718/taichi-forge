@@ -192,7 +192,7 @@ with torch.cuda.stream(stream):
 
 初始化 CUDA 后，用 `ti.interop.torch_cuda_device()` 按 UUID 找到匹配的 Torch 设备。查询不会切换设备，重置后应重新查询。即使只有一张卡，无法匹配也会报错。能力位为 `ti.interop.capabilities()["providers"]["torch_cuda"]` 下的 `device_query` 和 `submission`。
 
-若整批 Torch 操作和 Forge 内核返回新分配的 Torch 结果，使用 `torch_cuda_call(operation, *inputs, device=None)`，对应能力位为 `submission_call`。调用前在匹配的设备和当前流上准备好输入。可选的设备参数用于核对预期设备。函数在 Forge 默认流执行，整批只在进入和退出时各交接一次。已在默认流上的嵌套调用不增加交接。Forge 会在交回前为所有返回张量登记调用流。
+若整批 Torch 操作和 Forge 内核返回新分配的 Torch 结果，使用 `torch_cuda_call(operation, *inputs, device=None, reads=())`，对应能力位为 `submission_call`。调用前在匹配的设备和当前流上准备好输入。可选的设备参数用于核对预期设备。函数在 Forge 默认流执行，整批只在进入和退出时各交接一次。已在默认流上的嵌套调用不增加交接。Forge 会在交回前为所有返回张量登记调用流。
 
 ```python
 @ti.kernel
@@ -225,9 +225,39 @@ with torch.cuda.stream(torch.cuda.Stream(device=device)):
 
 运行 `python benchmarks/torch_cuda_submission.py`，分别加 `--depth 1` 和 `--depth 6`，再用 `--reverse` 反向复测。用 `--default` 测量调用流已是默认流时的代价。
 
+### 声明闭包或工作区中读取的张量
+
+混合调用可能通过闭包读取相机字段、目标图或上游梯度。将这些张量列入 `reads`，让系统在同一次流交接中完成检查和登记，保持原函数参数不变。开放返回结构的形式也可用 `torch_cuda_submission(device, inputs=(x,), reads=(label, weights))`。能力项为 `submission_reads`，原生视图另查 `submission_native_views`。
+
+```python
+def weighted_error(x, label, weights):
+    def evaluate(value):
+        return (value - label).square() * weights
+
+    return ti.interop.torch_cuda_call(evaluate, x, reads=(label, weights))
+
+
+storage = ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 128))
+label, weights = storage[::2], storage[1::2]
+label.fill_(1)
+weights.fill_(3)
+caller = torch.cuda.Stream()
+caller.wait_stream(torch.cuda.default_stream())
+with torch.cuda.stream(caller):
+    x = torch.full((64,), 3.0, device="cuda")
+    result = weighted_error(x, label, weights)
+    assert result.eq(12).all()
+```
+
+- 传入元组或列表，元素为已就绪的只读 CUDA 张量或 `None`。可使用 Torch 自有存储，或与当前运行时导出的 Forge CUDA 数组共享原始存储的视图。切片和 detach 别名在放掉原数组后仍可用。拒绝独立 DLPack 包装和旧代次导出，即使地址相同。位置参数仍要求 Torch 自有存储。
+- 同一块 Torch 存储上的附加视图共用分配器登记。每个声明范围分别保护至交回依赖，步幅范围包含空隙。原生分配的租约覆盖排在 Forge 默认流上的访问。入口不整理布局。请声明每一处实际读取，期间保持绑定稳定。受检查的写入不能覆盖保留范围。`torch_cuda_call` 会拒绝与输入共用存储的结果，即使位于声明范围之外。底层 `torch_cuda_submission` 不检查返回值。
+- 调用者仍须排好此前的生产和后续读取。普通 Torch 写入可能绕过检查。反向需要保存值保护，并在提交时重新声明读取。不要用此入口隐藏写入或未汇合的其他流工作。
+
+运行 `python benchmarks/torch_cuda_submission_reads.py`，分别加上或去掉 `--native` 和 `--reverse`，比较手工登记、显式复制及一次声明的调用流完成代价。
+
 ### 仅为允许复制的输入整理布局
 
-如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用上例，把切片直接交给批次，在第二个内核使用前再复制。
+如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用前文的 `add` 内核和缓冲区，把切片直接交给批次，在第二个内核使用前再复制。
 
 ```python
 with torch.cuda.stream(stream):

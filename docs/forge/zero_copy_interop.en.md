@@ -239,7 +239,7 @@ reset. A missing match raises even on a single GPU. Check `device_query`
 and `submission` under `ti.interop.capabilities()["providers"]["torch_cuda"]`.
 
 For a mixed Torch and Forge operation that returns fresh Torch results,
-use `torch_cuda_call(operation, *inputs, device=None)` (capability
+use `torch_cuda_call(operation, *inputs, device=None, reads=())` (capability
 `submission_call`). Start on the matching device with inputs ready on
 the current stream. The optional device argument checks that match.
 The operation runs on the Forge default stream. The two streams exchange
@@ -307,11 +307,64 @@ Run `python benchmarks/torch_cuda_submission.py` with `--depth 1` and
 `--depth 6`, then repeat with `--reverse`. Use `--default` to measure the
 case where both streams already coincide.
 
+### Declaring reads from a closure or workspace
+
+If a mixed call reads camera fields, targets or an incoming gradient
+through a closure, pass those tensors in `reads`. They are checked and
+registered as part of the same handoff, without changing the operation's
+arguments. The open-ended form also accepts
+`torch_cuda_submission(device, inputs=(x,), reads=(label, weights))`.
+Check `submission_reads` and, for native views, `submission_native_views`.
+
+```python
+def weighted_error(x, label, weights):
+    def evaluate(value):
+        return (value - label).square() * weights
+
+    return ti.interop.torch_cuda_call(evaluate, x, reads=(label, weights))
+
+
+storage = ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 128))
+label, weights = storage[::2], storage[1::2]
+label.fill_(1)
+weights.fill_(3)
+caller = torch.cuda.Stream()
+caller.wait_stream(torch.cuda.default_stream())
+with torch.cuda.stream(caller):
+    x = torch.full((64,), 3.0, device="cuda")
+    result = weighted_error(x, label, weights)
+    assert result.eq(12).all()
+```
+
+- Pass a tuple or list of ready, read-only CUDA tensors or `None`. Use
+  Torch-owned storage or views sharing the original storage of a Forge
+  CUDA ndarray exported by this runtime. Slices and detached aliases
+  work even after dropping the original array. A separate DLPack wrapper
+  or an export from an earlier runtime is rejected, even at the same
+  address. Positional inputs still require Torch-owned storage.
+- Additional views share allocator registration for the same Torch
+  storage. Each declared span remains guarded separately through the
+  return dependency. Strided spans include gaps. The native allocation
+  lease covers uses ordered on the Forge default stream. There is no
+  layout copy. Declare every actual read and keep bindings stable.
+  Checked writes cannot overlap a reservation. `torch_cuda_call` rejects results
+  sharing input storage, even outside the declared span. The lower-level
+  `torch_cuda_submission` does not inspect results.
+- The caller still orders earlier producers and later readers. Ordinary
+  Torch writes bypass these checks. Use saved-value protection for
+  backward and declare reads again in that submission. Do not use this
+  to authorize hidden writes or launches on unjoined streams.
+
+Run `python benchmarks/torch_cuda_submission_reads.py` with and without
+`--native` and `--reverse` to compare manual registration, explicit copies
+and a single declaration on the caller stream.
+
 ### Packing noncompact read-only inputs on request
 
 Calling `.contiguous()` before the batch can copy stale data if an earlier
-kernel in that batch updates the source. Using the example above, pass the
-strided view directly and let Forge copy it just before the second kernel.
+kernel in that batch updates the source. Reuse the earlier `add` kernel and
+buffers. Pass the strided view directly and let Forge copy it just before
+the second kernel.
 
 ```python
 with torch.cuda.stream(stream):
