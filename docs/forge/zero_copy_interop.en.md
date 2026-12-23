@@ -689,6 +689,65 @@ assert score.item() == 7175
 Run `python benchmarks/torch_cuda_final_call.py` to compare with an extra
 manual event and allocator registration under the same input protection.
 
+#### Returning input views to a consumer chosen later
+
+With `retirement_final_borrow`, the worker can return views of its inputs.
+The worker event makes them ready. Cleanup must also wait for the actual
+last reader. The queue holds the input guards across both stages.
+
+```python
+device = ti.interop.torch_cuda_device()
+if torch.cuda.current_device() != device.index:
+    raise RuntimeError(f"Select the Forge CUDA device {device} first")
+worker = torch.cuda.Stream(device=device)
+with ti.interop.torch_cuda_retirements(limit=2) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    ticket = queue.final_borrow(worker, lambda x: (x[::2], x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    consumer = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(consumer):
+        with queue.consume(ticket) as ((part, peak),):
+            score = part.sum() + peak
+            del part, peak
+    torch.cuda.current_stream().wait_stream(consumer)
+assert score.item() == 3591
+```
+
+- Use the existing last-reader rules for input ownership and producer
+  readiness. The queue checks the current Torch device against the Forge
+  runtime UUID and checks the explicit worker device. `consume` selects
+  the current stream **on entry**. Stream identity and device agreement
+  cannot identify previous writes on other streams. Order those first.
+- Return at least one nonempty, detached, same-dtype view covered by a
+  declared read. The queue checks storage identity and element coverage,
+  including holes in strided inputs. A flat tuple may also contain fresh
+  detached Torch allocations made on the worker and `None`. No implicit
+  copies or foreign alias rebinding. For an independent lifetime, clone
+  the view explicitly and use `final_call`.
+- `queue.consume(*tickets)` yields one result per ticket in order. Issue
+  all final reads in this scope on its stream. Do not save, mutate, retain
+  or forward the views beyond it. Any internal streams must return to the
+  consumer before exit. Do not reenter the queue. The batch shares one
+  consumer event. Collection releases the input guards only after it
+  completes. A new result produced in the scope follows normal Torch
+  stream and allocator rules.
+- A failed entry can be retried or discarded. After entry the tickets
+  are spent even on an exception. If recording fails, the queue tracks
+  the entire consumer stream. Retain the queue and retry a failed drain.
+- Open tickets count against capacity. `collect()` skips them. If all
+  slots hold open tickets, admission fails before the next reader starts.
+  Consume or `queue.discard(*tickets)` before calling `drain()`. Discard
+  still waits for the worker at retirement. Queue exit automatically
+  discards unused tickets, then drains. A dropped ticket alone does not
+  free a slot.
+
+Run `python benchmarks/torch_cuda_final_borrow.py` to compare a borrowed
+slice with an explicit clone, including the cost of keeping the source
+live for a late Forge batch.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom

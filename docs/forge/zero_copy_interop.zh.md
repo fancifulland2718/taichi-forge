@@ -424,6 +424,39 @@ assert score.item() == 7175
 
 运行 `python benchmarks/torch_cuda_final_call.py`，可在同等输入保护下对照手工补事件并登记消费流的做法。
 
+#### 把输入视图交给稍后才确定的消费者
+
+有 `retirement_final_borrow` 能力时，工作流可以返回输入视图。工作流的事件只表示结果就绪，清理还要等到实际末读完成。队列在这两个阶段之间持续保护输入。
+
+```python
+device = ti.interop.torch_cuda_device()
+if torch.cuda.current_device() != device.index:
+    raise RuntimeError(f"Select the Forge CUDA device {device} first")
+worker = torch.cuda.Stream(device=device)
+with ti.interop.torch_cuda_retirements(limit=2) as queue:
+    scratch = Scratch(1024)
+    with ti.interop.torch_cuda_access(writes=(scratch.array,)) as (dst,):
+        dst.fill_(7)
+    del dst
+    ticket = queue.final_borrow(worker, lambda x: (x[::2], x.max()), scratch.array, cleanup=scratch.close)
+    del scratch
+    consumer = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(consumer):
+        with queue.consume(ticket) as ((part, peak),):
+            score = part.sum() + peak
+            del part, peak
+    torch.cuda.current_stream().wait_stream(consumer)
+assert score.item() == 3591
+```
+
+- 沿用末读入口对输入归属和生产顺序的要求。队列按 Forge 运行时 UUID 核对 Torch 当前设备，并检查显式工作流的设备。`consume` 在**进入作用域时**取得当前消费流。设备相符和流身份无法说明其他流上的早先写入是否完成，调用者须先建立这些依赖。
+- 至少返回一个非空、脱离梯度图、同类型且由已声明输入覆盖的视图。检查包括存储身份和逐元素覆盖关系，不能借用步幅空洞。扁平元组还可含工作流新分配的无梯度 Torch 张量与 `None`。不会自动复制或重新绑定外来别名。需要独立寿命时显式克隆视图并使用 `final_call`。
+- `queue.consume(*tickets)` 按票据顺序返回元组。在该消费流的作用域内提交所有最后读取。不许保存、修改、留存或向外传递视图。内部用到的其他流必须在退出前交回消费流。不得重入队列。整批共用一个消费完成事件，收集时确认完成后才解除输入保护。消费时新产生的结果仍遵循 Torch 的流和分配器规则。
+- 进入失败可重试或丢弃。成功进入后即使中途异常也不能再次消费。记录完成事件失败时，队列改为跟踪整条消费流。排空失败须保留队列，恢复后重试。
+- 未消费票据占用容量，`collect()` 跳过这些条目。如果所有空位都被未消费票据占用，队列会在启动下一次读取前拒绝提交。显式 `drain()` 前须先消费或调用 `queue.discard(*tickets)`。丢弃后退役仍等工作流。退出队列时自动丢弃未用票据再排空。仅删除 Python 票据引用不会腾出空位。
+
+运行 `python benchmarks/torch_cuda_final_borrow.py`，对比借用切片与显式克隆，并计入延迟 Forge 批次所需的输入保活成本。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。
