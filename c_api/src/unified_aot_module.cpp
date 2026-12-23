@@ -937,14 +937,20 @@ class UnifiedModule final : public aot::Module {
     const auto &absent = directory_.absent_inputs(name);
     const auto trees = storage(name);
     cfg.llvm_aot_relocatable_roots = !trees.empty();
+    std::string bitcode;
+    auto root = [&]() -> const std::string & {
+      if (bitcode.empty())
+        bitcode = directory_.root_unit(digest);
+      return bitcode;
+    };
     auto read_source = [&] {
-      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
+      return LLVM::read_bound_unified_kernel(program, name, root(),
           *signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
           absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
           directory_.bindings(name), library_->product_mode(cfg));
     };
-    const bool immutable_vulkan = arch() == Arch::vulkan &&
-        directory_.is_immutable() && absent.empty() && !cfg.print_ir;
+    const bool inspectable = directory_.is_immutable() && absent.empty() && !cfg.print_ir;
+    const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
     if (!unbound && immutable_vulkan && cfg.offline_cache)
       restore_source = read_source;
@@ -997,9 +1003,12 @@ class UnifiedModule final : public aot::Module {
       };
       // A verified immutable closure can describe an unbound call without
       // building the full numerical IR. Materialize only on a target miss.
-      if (immutable_vulkan && trees.empty()) {
+      if (inspectable && trees.empty()) {
         LLVM::UnifiedArgumentReads ports;
-        if (LLVM::inspect_unified_arguments(name, directory_.root_unit(digest), caps,
+        // LLVM leaf kernels have no helper expansion to avoid. The string
+        // table is only a cost hint; the reader verifies all actual calls.
+        if ((immutable_vulkan || root().find("forge.fn.") != std::string::npos) &&
+            LLVM::inspect_unified_arguments(name, root(), arch(), caps,
                 [this](const std::string &hash) { return directory_.unit(hash); },
                 directory_.bindings(name), ports)) {
           auto declaration = declare();
@@ -1022,7 +1031,8 @@ class UnifiedModule final : public aot::Module {
             for (const auto &[ndim, grad, affine] : array.addresses) {
               TI_ERROR_IF(ndim != rank, "Invalid unified array rank");
               note_descriptor({slot}, grad);
-              note_layout({slot}, ndim, affine);
+              if (arch() == Arch::vulkan)
+                note_layout({slot}, ndim, affine);
               supported &= affine;
             }
             if (supported)

@@ -646,10 +646,19 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
     from array import array
     from contextlib import closing
 
+    @ti.real_func
+    def increment(i: ti.i32) -> ti.i32:
+        return i + 1
+
     @ti.kernel
     def dispatch_only(data: ti.types.ndarray(ti.i32, 1)):
         for i in range(data.shape[0]):
             data[i] = i + 1
+
+    @ti.kernel
+    def dispatch_with_helper(data: ti.types.ndarray(ti.i32, 1)):
+        for i in range(data.shape[0]):
+            data[i] = increment(i)
 
     @ti.kernel
     def also_used_in_body(data: ti.types.ndarray(ti.i32, 1)):
@@ -658,19 +667,20 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
 
     producer = ti.aot.Module(artifact_format="unified-bc-library")
     producer.add_kernel(dispatch_only)
+    producer.add_kernel(dispatch_with_helper)
     producer.add_kernel(also_used_in_body)
     path = tmp_path / "dispatch.tcm"
     producer.archive(str(path))
 
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
-        for name in ("dispatch_only", "also_used_in_body"):
+        for name in ("dispatch_only", "dispatch_with_helper", "also_used_in_body"):
             kernel = module.kernel(name)
             for size in (4, 11, 23, 4):
                 with closing(runtime.ndarray("i32", (size,))) as data:
                     bound = kernel.bind(data)
                     with ti.compile_profile() as profile, bound.prepare(specialize=True) as call:
                         call.submit().wait()
-                    offset = 1 if name == "dispatch_only" else size
+                    offset = size if name == "also_used_in_body" else 1
                     assert array("i", data.read()).tolist() == [i + offset for i in range(size)]
                     if size == 23:
                         materialized = any("cpp.unified.prepare.compile" in row["path"]
@@ -3848,8 +3858,8 @@ def test_unified_vulkan_projects_layout_per_control_flow(tmp_path):
                     np.testing.assert_array_equal(data.to_numpy(), expected)
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_unified_vulkan_inspects_nested_descriptor_forwarding(tmp_path):
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
     from contextlib import closing
     import numpy as np
     from taichi_forge_runtime.aot import Runtime
@@ -3871,18 +3881,22 @@ def test_unified_vulkan_inspects_nested_descriptor_forwarding(tmp_path):
     module.add_kernel(step)
     archive = tmp_path / "forwarded.tcm"
     module.archive(str(archive))
+    arch = ti.cfg.arch.name
     ti.reset()
-    with Runtime("vulkan") as runtime, runtime.load_module(archive) as loaded:
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
         with ti.compile_profile() as profile:
             kernel = loaded.kernel("step")
         stages = {row["path"].split("/")[-1] for row in profile.records(include_python=False)}
         assert "cpp.unified.prepare.inspect_arguments" in stages
         assert "cpp.unified.prepare.read_kernel" not in stages
-        for a, b in ((3, 2), (3, 5), (2, 3)):
+        for a, b, miss in ((3, 2, True), (3, 5, True), (2, 3, True), (3, 2, False)):
             with closing(runtime.ndarray("i32", (2, a))) as x, closing(runtime.ndarray("i32", (2, b))) as y:
                 with closing(runtime.ndarray("i32", (2,))) as out:
                     x.from_numpy(np.arange(2 * a, dtype=np.int32).reshape(2, a))
                     y.from_numpy(np.arange(2 * b, dtype=np.int32).reshape(2, b) + 7)
-                    with kernel.bind(x, y, out).prepare(specialize=True) as ready:
+                    with ti.compile_profile() as prepare, kernel.bind(x, y, out).prepare(specialize=True) as ready:
                         ready.submit().wait()
+                    reads = sum(int(row["calls"]) for row in prepare.records(include_python=False)
+                                if row["path"].endswith("cpp.unified.prepare.read_kernel"))
+                    assert reads == int(miss)
                     np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])

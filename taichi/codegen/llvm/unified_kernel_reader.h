@@ -44,7 +44,7 @@ struct UnifiedArgumentReads {
 };
 
 bool inspect_unified_arguments(
-    const std::string &name, const std::string &bitcode,
+    const std::string &name, const std::string &bitcode, Arch arch,
     const DeviceCapabilityConfig &caps, const UnifiedUnitLoader &load_helper,
     const std::map<std::string, std::string> &bindings,
     UnifiedArgumentReads &reads);

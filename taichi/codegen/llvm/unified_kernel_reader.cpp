@@ -1619,15 +1619,24 @@ std::unique_ptr<llvm::Module> parse_unified_root(
 }  // namespace
 
 bool inspect_unified_arguments(
-    const std::string &name, const std::string &bitcode,
+    const std::string &name, const std::string &bitcode, Arch arch,
     const DeviceCapabilityConfig &caps, const UnifiedUnitLoader &load_helper,
     const std::map<std::string, std::string> &bindings,
     UnifiedArgumentReads &reads) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.inspect_arguments");
   llvm::LLVMContext context;
   auto module = parse_unified_root(context, name, bitcode);
-  return import_helpers(*module, *module->getFunction("entry"), load_helper,
-                        Arch::vulkan, caps, bindings, &reads);
+  if (!import_helpers(*module, *module->getFunction("entry"), load_helper,
+                      arch, caps, bindings, &reads))
+    return false;
+  // Only the reconstructed CPU loop can prove a leading extent is used
+  // solely for dispatch. Keep its existing dynamic-length reuse policy.
+  if (arch_is_cpu(arch)) {
+    for (const auto &[slot, array] : reads.arrays)
+      if (array.axes.count(0))
+        return false;
+  }
+  return true;
 }
 
 std::unique_ptr<Kernel> declare_unified_kernel(
