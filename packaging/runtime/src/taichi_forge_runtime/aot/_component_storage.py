@@ -87,13 +87,17 @@ _ENTRY_ROWS_FORMAT = "component_entry_records_v3"
 # Dict keys belong to the row. List order and multiplicity belong to the entry.
 _ROW_FIELDS = {"captures": list, "access_paths": dict, "members": dict, "dense_access": list,
                "method_paths": list, "resource_conditions": list, "constants": list, "static": list}
+# An entry wider than a normal page used to evict its neighbours and
+# become a singleton that could never share any rows. Keep independent
+# size classes so small readers never have to fetch a wide dictionary.
 _PAGE_BYTES = 192 * 1024
+_PAGE_LIMITS = (_PAGE_BYTES, 2 * _PAGE_BYTES, 4 * _PAGE_BYTES)
 
 
 def _entry_pages(entries):
     """Group neighboring entries by the actual size of their distinct rows."""
-    pool, page = {}, {}
-    size = expanded = 0
+    active = {}
+
     def locality(name):
         # Physical symbols are digests. Group by the names used for binding
         # instead. This affects only placement, never equality or slot order.
@@ -114,8 +118,13 @@ def _entry_pages(entries):
             continue
         rows = [row for values in columns.values() for row in values]
         unique = dict.fromkeys(rows)
+        footprint = len(unique) + sum(map(len, unique))
+        limit = next((n for n in _PAGE_LIMITS if footprint <= n), None)
+        if limit is None:
+            continue
+        pool, page, size, expanded = active.get(limit, ({}, {}, 0, 0))
         delta = sum(len(row) + 1 for row in unique if row not in pool)
-        if page and size + delta > _PAGE_BYTES:
+        if page and size + delta > limit:
             if expanded >= 2 * size and len(page) > 1:
                 yield pool, page
             pool, page = {}, {}
@@ -126,8 +135,10 @@ def _entry_pages(entries):
                 size += len(row) + 1
         expanded += sum(map(len, rows))
         page[name] = {key: [pool[row] for row in values] for key, values in columns.items()}
-    if expanded >= 2 * size and len(page) > 1:
-        yield pool, page
+        active[limit] = pool, page, size, expanded
+    for pool, page, size, expanded in active.values():
+        if expanded >= 2 * size and len(page) > 1:
+            yield pool, page
 
 
 def _share_entry_rows(entries, documents):
@@ -151,7 +162,7 @@ def _expand_entry_rows(document, read_bytes, cache):
     if path != ["rows"] or not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise ValueError("Invalid entry row dictionary")
     payload = read_bytes(_record_file(digest))
-    if len(payload) > _PAGE_BYTES + 1 or sha256(payload).hexdigest() != digest:
+    if len(payload) > _PAGE_LIMITS[-1] + 1 or sha256(payload).hexdigest() != digest:
         raise ValueError("Invalid entry row dictionary payload")
     rows = cache.get(digest) if cache is not None else None
     if rows is None:
@@ -166,13 +177,19 @@ def _expand_entry_rows(document, read_bytes, cache):
     if not isinstance(entry, dict) or not isinstance(entry.get("contract"), dict):
         raise ValueError("Invalid entry row contract")
     contract = dict(entry["contract"])
+    seen = set()
     for key, kind in _ROW_FIELDS.items():
         slots = contract.get(key)
         if not slots:
             continue
         if not isinstance(slots, list) or any(type(i) is not int or not 0 <= i < len(rows) for i in slots):
             raise ValueError("Invalid entry row index")
-        values = [rows[i] for i in slots]
+        # The final deepcopy preserves aliases inside one document. Do
+        # not turn two equal logical positions into a single mutable row.
+        values = []
+        for i in slots:
+            values.append(deepcopy(rows[i]) if i in seen else rows[i])
+            seen.add(i)
         if kind is dict:
             if any(not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str) for row in values):
                 raise ValueError("Invalid entry mapping row")
