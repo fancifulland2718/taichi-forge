@@ -309,6 +309,112 @@ def test_terminal_choice_trial_counts_all_arms(choice):
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
+    require_routes()
+    graph, args = build(choice=choice)
+    policy = graph._control_policy
+    begin = policy.begin
+    executable = graph._instance._executable
+    joined = executable._masked_idle_region
+    assert joined is not None and joined.terminal is not None
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = True
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    # Independent roots may reuse the consumed predicate. The nested
+    # switch keeps its stricter no-alias binding certificate.
+    flags = [args["flag"], ti.ndarray(ti.i32, shape=()), args["predicate"]]
+    if choice == "switch":
+        from taichi_forge.lang.exception import TaichiRuntimeError
+
+        with pytest.raises(TaichiRuntimeError, match="must not alias"):
+            graph.bind(dict(args, flag=args["predicate"]))
+        flags[2] = ti.ndarray(ti.i32, shape=())
+    bindings = [graph.bind(dict(args, flag=flag)) for flag in flags]
+    total = checks = 0
+    for i, limit in enumerate((0, 8, 2, 11, 1, 9, 3, 0, 12, 7, 8, 0)):
+        args["limit"].fill(limit)
+        for flag in flags:
+            flag.fill(51)
+        slot = i % len(flags)
+        before = ti.runtime.stats().submission.graph_backend_submissions
+        ticket = graph.submit(bindings[slot], observations=False)
+        assert ti.runtime.stats().submission.graph_backend_submissions - before == 1
+        ticket.wait()
+        assert executable.last_regions == (joined,) and joined.last_masked
+        assert joined.control_path().startswith("cuda_masked_")
+        count = min(limit, 8)
+        checks += count + 3
+        total += count + (20 if count == 8 else 10)
+        assert args["total"][None] == total and args["checks"][None] == checks
+        assert args["starts"][None] == i + 1 and args["counter"][None] == -1
+        for j, flag in enumerate(flags):
+            other = int(limit > 8) if flag is args["predicate"] else 51
+            assert flag[None] == (-2 if j == slot else other)
+    assert not policy.disabled and joined.terminal._trial_arm_cache is None
+    # A sampled step keeps the intermediate count and uses its own cache.
+    ticket = graph.submit(bindings[0])
+    snap = ticket.observations()
+    assert snap["observation"] == dict(counter=-1, total=total + 10)
+    if choice == "if":
+        assert snap["before"] == dict(counter=0, checks=checks + 1)
+    assert joined.terminal._trial_arm_cache is not None
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@pytest.mark.parametrize("launched", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_masked_idle_choice_failure_never_repeats_prefix(monkeypatch, choice, launched):
+    from taichi_forge.graph import _graph
+
+    require_routes()
+    graph, args = build(choice=choice)
+    bound = graph.bind(args)
+    args["limit"].fill(3)
+    policy = graph._control_policy
+    begin = policy.begin
+    joined = graph._instance._executable._masked_idle_region
+    original = joined.compiled_graph
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = True
+        return serial
+
+    class Entry:
+        def jit_submit_adaptive_cuda_region_cached(self, config, values, cache, *rest):
+            if not launched:
+                invalid = _graph._ti_core.CompiledGraphJITCache._for_masked_loop_choice(
+                    "missing", *joined.choice_layout[1:]
+                )
+                return original.jit_submit_adaptive_cuda_region_cached(config, values, invalid, *rest)
+            assert original.jit_submit_adaptive_cuda_region_cached(config, values, cache, *rest)
+            raise RuntimeError("after terminal launch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "begin", trial)
+        patch.setattr(joined, "compiled_graph", Entry())
+        if launched:
+            with pytest.raises(RuntimeError, match="after terminal launch"):
+                graph.submit(bound, observations=False)
+            ti.sync()
+        else:
+            graph.submit(bound, observations=False).wait()
+    assert not policy.masked and policy.disabled == (not launched)
+    assert args["starts"][None] == 1 and args["checks"][None] == 6
+    assert args["total"][None] == 13 and args["flag"][None] == -2
+    args["limit"].fill(11)
+    assert graph.submit(bound).observations()["observation"] == dict(counter=-1, total=41)
+    assert args["starts"][None] == 2 and args["checks"][None] == 17
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("launched", [False, True])
 @pytest.mark.parametrize("trial_mask", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
@@ -339,6 +445,8 @@ def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, cho
 
     with monkeypatch.context() as patch:
         patch.setattr(policy, "begin", trial)
+        # Isolate the segmented route even on builds with joined idle replay.
+        patch.setattr(graph._instance._executable, "_masked_idle_region", None)
         patch.setattr(_graph, "_try_trial_arms", fail)
         if launched:
             with pytest.raises(RuntimeError, match="after arm launch"):

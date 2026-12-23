@@ -15379,6 +15379,7 @@ class _CudaWhileSubmissionRegion:
         self.control = control
         self.last_combined = False
         self.last_masked = False
+        self.terminal = None
         self.without_snapshot = without_snapshot
         self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
@@ -15430,7 +15431,16 @@ class _CudaWhileSubmissionRegion:
             args = _snapshot_arguments(args, self._snapshots)
             key = ("capture", probe_slot)
         caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
-        if key not in caches:
+        if self.terminal is not None:
+            # Never share a replay or its captured latch address with a
+            # standalone loop, a segmented trial or a sampled frame.
+            key = "terminal"
+            if key not in caches:
+                cache = _ti_core.CompiledGraphJITCache._for_masked_loop_choice(*self.choice_layout)
+                if self.control._submission_diagnostics:
+                    cache._debug_graph_stats()
+                caches[key] = cache
+        elif key not in caches:
             caches[key] = self.control.new_submission_cache()
         return args, caches[key]
 
@@ -15440,6 +15450,8 @@ class _CudaWhileSubmissionRegion:
         if predicate is None:
             return False
         args, cache = self._bindings_and_cache(context, probe_slot, masked=True)
+        if self.terminal is not None:
+            self.terminal._last_report = self.terminal._pending_report = None
         if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
             context.compile_config(), args, cache, predicate, control.max_iterations,
             self.prefix_count, self.suffix_count, control.condition_dispatch_count, True,
@@ -15531,6 +15543,62 @@ def _decision_loop_regions(spec, executable):
     return tuple(regions), decision
 
 
+def _masked_idle_choice(spec, executable, decision, branch, policy):
+    """Join only the already admitted unsampled route, in source order."""
+    if (
+        not hasattr(_ti_core.CompiledGraphJITCache, "_for_masked_loop_choice")
+        or spec.publication_guard is not None or getattr(spec, "_storage_plans", ())
+        or spec._choice_recording
+    ):
+        return None
+    steps = executable._idle_regions or executable._cuda_submission_regions
+    nodes = []
+    control = None
+    for step in steps:
+        if isinstance(step, _CompiledObservationGraphNode):
+            continue
+        if isinstance(step, _CudaWhileSubmissionRegion):
+            control = step.control
+            nodes.extend(step.nodes)
+        elif step is decision:
+            # An ordered decision exposed all condition commands, including
+            # its loop. A flat one still owns its one-shot condition.
+            if not isinstance(step, _BranchArms):
+                nodes.append(branch._condition)
+            nodes.append(branch._native_branches)
+        else:
+            nodes.append(step)
+
+    # One prepared argument frame must serve every dispatch. Keep private
+    # binding identity and reject ambiguous declarations before recording.
+    declarations = {}
+    for node in nodes:
+        parts = (control._condition, control._chunks[1]) if node is control else (node,)
+        for part in parts:
+            if (not _plain_snapshot_segment(part) or part.publication_variant is not None
+                    or any(spec.fixed_runtime_args.get(k) is not v for k, v in part.fixed_runtime_args.items())):
+                return None
+            for dispatch in part.recording_dispatches:
+                for arg in dispatch.args:
+                    if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg, choice=True):
+                        return None
+    is_if = isinstance(branch, _CompiledIfGraphNode)
+    selector = branch.predicate if is_if else branch.selector
+    if selector not in declarations:
+        return None
+    index = nodes.index(control)
+    arm_index = nodes.index(branch._native_branches)
+    before_arms = sum(n.dispatch_count for n in nodes[index + 1:arm_index])
+    joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=True)
+    joined.policy = policy
+    joined.terminal = branch
+    joined.choice_layout = (
+        selector, before_arms, branch._native_branch_dispatch_counts,
+        0 if is_if else 2, -1 if is_if else branch._native_default_branch,
+    )
+    return joined
+
+
 def _control_policy_for_submission(spec, executable):
     if (
         not isinstance(executable, _GraphExecutable)
@@ -15581,6 +15649,7 @@ def _control_policy_for_submission(spec, executable):
         ):
             executable._trial_decision = decision
             executable._decision_policy = region.policy
+            executable._masked_idle_region = _masked_idle_choice(spec, executable, decision, branch, region.policy)
         return region.policy
     if spec.observation_count == 1:
         # The snapshot copy is an ordering boundary only while active. Keep

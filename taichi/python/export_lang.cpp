@@ -7067,6 +7067,17 @@ void export_lang(py::module &m) {
   py::class_<aot::CompiledGraphJITCache>(m, "CompiledGraphJITCache",
                                       py::release_gil_before_calling_cpp_dtor())
       .def(py::init<>())
+      .def_static("_for_masked_loop_choice",
+                  [](std::string selector, std::size_t before_arms,
+                     std::vector<int> counts, int kind, int fallback) {
+                    using Cache = aot::CompiledGraphJITCache;
+                    auto cache = std::make_unique<Cache>();
+                    cache->terminal_choice =
+                        std::make_unique<const Cache::TerminalChoice>(
+                            Cache::TerminalChoice{std::move(selector), before_arms,
+                                                  std::move(counts), kind, fallback});
+                    return cache;
+                  })
       .def_static("_for_adaptive_arms", [] {
         auto cache = std::make_unique<aot::CompiledGraphJITCache>();
         cache->share_cuda_arm_kernels = true;

@@ -836,6 +836,16 @@ struct CompiledGraphJITCache {
   std::uint64_t validated_snode_tree_epoch{0};
   // Set only at cache creation for an opted-in conditional baseline.
   bool share_cuda_arm_kernels{false};
+  // Private to a single masked WHILE recording. The suffix starts with
+  // unconditional work, then the arm kernels, then unconditional work.
+  struct TerminalChoice {
+    std::string selector;
+    std::size_t before_arms;
+    std::vector<int> counts;
+    int kind;
+    int fallback;
+  };
+  std::unique_ptr<const TerminalChoice> terminal_choice;
   bool cuda_sparse_access_prepared{false};
   Program *cuda_sparse_access_program{nullptr};
   std::shared_ptr<SparseTreeAdmission::Permit> cuda_sparse_access;
