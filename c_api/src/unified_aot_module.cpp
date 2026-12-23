@@ -931,8 +931,10 @@ class UnifiedModule final : public aot::Module {
       if (path.size() > 1)
         bind(path);
     }
-    if (auto found = first_dispatch_counts_.find(kernel.name); found != first_dispatch_counts_.end()) {
-      auto &counts = found->second;
+    const auto grid = first_dispatch_counts_.find(kernel.name);
+    bool dynamic_grid = false;
+    if (grid != first_dispatch_counts_.end()) {
+      auto &counts = grid->second;
       // An immutable Vulkan archive can supply a cached shader without
       // rebuilding source IR. Only ask for the typed proof once a second
       // count would otherwise require a distinct shader.
@@ -953,16 +955,16 @@ class UnifiedModule final : public aot::Module {
             ++it;
         }
       }
-      // Retain the first Vulkan grid as a whole. Mixing individual fixed
-      // and dynamic axes would form a Cartesian product of shader variants.
-      const bool dynamic_grid = arch() == Arch::vulkan && changed();
+      // Keep one fixed grid and one live grid. A separate fixed/live
+      // decision per axis makes the number of implementations exponential.
+      dynamic_grid = changed();
       for (auto &[path, first] : counts) {
         auto value = facts.find(path);
         if (value == facts.end())
           continue;
         if (!first)
           first = value->second;
-        else if (dynamic_grid || *first != value->second)
+        else if (dynamic_grid)
           facts.erase(value);
       }
     }
@@ -1019,6 +1021,15 @@ class UnifiedModule final : public aot::Module {
       variants.words.clear();
       variants.descriptors.clear();
       for (const auto &[path, role] : paths) {
+        // A live trailing dimension changes both dense indexing and the
+        // corresponding byte strides. Keep that array's pitches live, as
+        // on a layout miss. Still key modes, offsets and other arrays.
+        if (dynamic_grid && role == LayoutRole::pitch &&
+            std::any_of(grid->second.begin(), grid->second.end(), [&](const auto &axis) {
+              const auto &shape = axis.first;
+              return shape.size() == 3 && shape.front() == path.front() && shape.back() > 0;
+            }))
+          continue;
         const auto offset = kernel.args_type->get_element_offset(path);
         TI_ERROR_IF(kernel.args_type->get_element_type(path) != PrimitiveType::i32 ||
                         offset < 0 || size_t(offset) + sizeof(uint32_t) > kernel.args_size,

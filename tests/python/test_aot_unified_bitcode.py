@@ -874,13 +874,15 @@ def test_unified_ndarray_tiles_keep_live_coordinates_and_reduction_bounds(tmp_pa
     ti.reset()
     with Runtime(arch) as runtime, runtime.load_module(path) as module, ExitStack() as stack:
         kept = []
-        for step, (rows, width) in enumerate(((2, 3), (5, 7), (9, 4), (3, 13), (7, 6), (2, 3))):
+        # Change width alone, then both axes, then restore just the row
+        # count. A per-axis fixed/live key would prepare extra combinations.
+        for step, (rows, width) in enumerate(((2, 3), (2, 7), (9, 4), (2, 13), (7, 6), (2, 3))):
             count = 4 * width - 1
-            src = stack.enter_context(closing(runtime.ndarray("i32", (rows, count))))
+            src = stack.enter_context(closing(runtime.ndarray("i32", (rows, 64))))
             partial = stack.enter_context(closing(runtime.ndarray("i32", (rows, width))))
             out = stack.enter_context(closing(runtime.ndarray("i32", (rows,))))
             values = np.arange(rows * count, dtype=np.int32).reshape(rows, count) + step + 1
-            src.from_numpy(values)
+            src.from_numpy(np.pad(values, ((0, 0), (0, 64 - count)), constant_values=-99))
             calls = []
             for name, args in (
                 ("tiles", (src, partial, Scalar("i32", count))),
@@ -896,10 +898,10 @@ def test_unified_ndarray_tiles_keep_live_coordinates_and_reduction_bounds(tmp_pa
                 if name == "numeric":
                     assert compiled == (step < 5)
                 else:
-                    # Vulkan may retain a fixed pitch separately from the first grid.
-                    budget = 1 if arch == "cuda" else 3 if arch == "vulkan" else 2
-                    if step == 0 or step >= budget:
-                        assert compiled == (step == 0), (name, step)
+                    assert compiled == (step < (1 if arch == "cuda" else 2)), (name, step)
+                    if step >= 2:
+                        assert not any(row["path"].endswith("cpp.unified.prepare.compile")
+                                       for row in profile.records(include_python=False))
                     calls.append(call)
                 if name != "tiles":
                     bias = width if name == "numeric" else 0
