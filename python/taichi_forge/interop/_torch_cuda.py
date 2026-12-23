@@ -70,6 +70,7 @@ def capabilities():
         "retirement_final_borrow": True,
         "retirement_fork": True,
         "retirement_readers": True,
+        "retirement_reader_call": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1425,6 +1426,12 @@ class _FinalResult:
         self._generation = generation
         self._busy = False
 
+    def _set_result(self, result, sources, device, torch):
+        values = _submission_outputs(result, sources, device, torch)
+        if any(value.requires_grad for value in values):
+            raise ValueError("Final results must be detached")
+        self._result, self._values = result, values
+
     def join(self):
         """Order the current CUDA stream after production and return the result once.
 
@@ -1496,13 +1503,35 @@ class _BorrowedReaders:
     def _close(self):
         self._queue = self._groups = self._results = None
 
-    @contextmanager
     def on(self, stream=None):
         """Read on the given CUDA stream, or the current one at entry.
 
         A nested reader follows the original workers, not its parent.
         Do not use this to transfer intermediate results between readers.
         """
+        return self._on(stream)
+
+    def call(self, stream, operation):
+        """Submit a read and publish fresh results using its completion event.
+
+        The operation takes one argument per ticket, in order. Return
+        detached Torch storage allocated on this reader stream, as for
+        final_call. Join the returned ticket once on the actual consumer.
+        """
+        import torch
+
+        if not callable(operation):
+            raise TypeError("Expected a callable reader operation")
+        with self._on(stream, publish=True) as (results, ticket):
+            result = operation(*results)
+            # Include unexposed parts of inputs and the worker's fresh
+            # companions. Their original bindings remain private in loans.
+            sources = tuple(loan._resolve() for group in self._groups.values() for loan in group.loans)
+            ticket._set_result(result, sources, self._queue._device, torch)
+        return ticket
+
+    @contextmanager
+    def _on(self, stream, *, publish=False):
         import torch
 
         queue = self._queue
@@ -1522,8 +1551,9 @@ class _BorrowedReaders:
             for group in self._groups.values():
                 group.prepare(stream, ordered=known)
             self._ready.add(stream.cuda_stream)
-            with queue._reader_scope(self._groups, stream):
-                yield self._results
+            ticket = _FinalResult(stream, queue._thread, queue._generation) if publish else None
+            with queue._reader_scope(self._groups, stream, ticket):
+                yield (self._results, ticket) if publish else self._results
 
 
 class _CudaRetirements:
@@ -1664,11 +1694,7 @@ class _CudaRetirements:
             # Check against the original allocations even if an operation
             # rebinds an input wrapper before returning.
             originals = tuple(value.detach() for value in inputs)
-            result = operation(*inputs)
-            values = _submission_outputs(result, originals, self._device, torch)
-            if any(value.requires_grad for value in values):
-                raise ValueError("Final results must be detached")
-            ticket._result, ticket._values = result, values
+            ticket._set_result(operation(*inputs), originals, self._device, torch)
         return ticket
 
     def final_borrow(self, stream, operation, *reads, cleanup):
@@ -1792,7 +1818,7 @@ class _CudaRetirements:
                     yield results
 
     @contextmanager
-    def _reader_scope(self, groups, current):
+    def _reader_scope(self, groups, current, ticket=None):
         def fence(marker):
             for key, group in groups.items():
                 self._pending[key] = group.fence(current, marker), self._pending[key][1]
@@ -1806,6 +1832,8 @@ class _CudaRetirements:
                 fence(current)
                 raise
             fence(marker)
+            if ticket is not None:
+                ticket._event = marker
 
         fence(current)
         try:

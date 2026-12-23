@@ -189,3 +189,90 @@ def test_readers_retry_partial_entry_and_discard_when_unused(monkeypatch):
                 result = u.sum() + v.sum()
             assert len(seen) == 4 and seen[0] is seen[2] and seen[1] is seen[3]
     assert result.item() == 86 and closed == [1, 1, 1]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reader_call_returns_once_after_retirement_using_the_reader_event(monkeypatch):
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["retirement_reader_call"]
+    worker, reader, consumer = [torch.cuda.Stream() for _ in range(3)]
+    x = torch.full((128,), 3, device="cuda")
+    y = torch.ones_like(x)
+    marks, waits, registered = [], [], []
+    record = torch.cuda.Stream.record_event
+    wait = torch.cuda.Stream.wait_event
+    register = torch.Tensor.record_stream
+
+    def mark(stream):
+        event = record(stream)
+        if stream == reader:
+            marks.append(event)
+        return event
+
+    def follow(stream, event):
+        waits.append(event)
+        wait(stream, event)
+
+    def track(tensor, stream):
+        registered.append(stream)
+        register(tensor, stream)
+
+    with ti.interop.torch_cuda_retirements() as q:
+        a = q.final_borrow(worker, lambda v: (v[1::2], None, v.sum()), x, cleanup=lambda: x.fill_(7))
+        b = q.final_borrow(worker, lambda v: v[::2], y, cleanup=lambda: y.fill_(9))
+        with q.readers(a, b) as readers, monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", mark)
+            result = readers.call(reader, lambda p, u: (p[0] + u, p[1], p[2] + 1))
+            with readers.on(reader) as ((v, _, total), z):
+                other = v.sum() + z.sum() + total
+            assert len(marks) == 2
+    assert x.eq(7).all() and y.eq(9).all()
+    with torch.cuda.stream(consumer), monkeypatch.context() as patch:
+        patch.setattr(torch.cuda.Stream, "wait_event", follow)
+        patch.setattr(torch.Tensor, "record_stream", track)
+        values, missing, scalar = result.join()
+        assert waits == [marks[0]] and registered == [consumer, consumer]
+        with pytest.raises(RuntimeError, match="already joined"):
+            result.join()
+        answer = values.sum() + scalar
+    assert missing is None and answer.item() == 641 and other.item() == 640
+
+
+@pytest.mark.parametrize("bad", ["borrow", "companion", "hidden", "grad", "foreign", "empty", "raise"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reader_call_rejects_bad_publication_and_keeps_submitted_reads(bad):
+    torch = _torch()
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(256, device="cuda")
+    events, calls = [], []
+
+    def operation(pair):
+        v, companion = pair
+        torch.cuda._sleep(500000)
+        temp = v + companion
+        events.append(r.record_event())
+        if bad == "raise":
+            raise ArithmeticError("partial")
+        if bad == "grad":
+            return temp.requires_grad_()
+        return {
+            "borrow": v[:0],
+            "companion": companion,
+            "hidden": x[128:],
+            "foreign": torch.from_dlpack(temp),
+            "empty": (None,),
+        }[bad]
+
+    def retire():
+        assert events[0].query()
+        calls.append(1)
+
+    with ti.interop.torch_cuda_retirements() as q:
+        t = q.final_borrow(w, lambda v: (v[:128], v[:128] + 1), x, cleanup=retire)
+        with q.readers(t) as readers:
+            with pytest.raises(ArithmeticError if bad == "raise" else ValueError):
+                readers.call(r, operation)
+            with readers.on() as ((v, fresh),):
+                valid = (v + fresh).sum()
+        assert not calls
+    assert calls == [1] and valid.item() == 384
