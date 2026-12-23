@@ -535,6 +535,58 @@ apart. Both runs reported 272 `persistent_observation_bytes`. These
 figures depend on recording and completion order and give no bound on
 process GPU memory.
 
+### Reuse recordings across independent solve domains
+
+Call `graph.bind(args)` once per domain when each has its own field,
+controls, loads and history. Submit the corresponding binding as each
+domain becomes ready. Device updates to array contents require no new
+binding. Use `update()` or rebind to change arrays or by-value arguments.
+Keep state carried between steps in the correct domain. A private scalar
+on one graph instance cannot hold independent histories for several domains.
+
+On Vulkan JIT graphs that rotate scratch and record by slot, automatic
+exact submissions (including those shared with a display) prefer a free
+slot last used by the same stable binding version. Each slot keeps one
+weak reference. Revision numbers, dimensions and addresses alone cannot
+establish a match. Scratch still requires its own completion check.
+A miss follows normal admission without waiting, reading a packet or
+allocating extra slots to get a hit. Display-only submissions, raw
+dictionaries, explicit lanes and telemetry keep their original selection.
+Each result uses this submission's arguments and write order.
+
+```sh
+python benchmarks/graph_projected_domains_bench.py --samples 256
+python benchmarks/graph_projected_domains_bench.py --samples 192 --stride 2 --sizes 509 1018 1527 2036 2545 3054 3563 4072
+```
+
+Set `TI_GRAPH_OBSERVATION_SLOTS=4`. Each batch advances every domain
+once in shuffled order, waits for completion and reads exact packets in
+reverse order. Timing includes submission, waiting and retrieval, with
+the first batch reported separately. Use `--fixed-order` to keep the
+order stable or `--modes separate` to time one graph per domain alone.
+
+On a shared RTX 5090 the default four lengths were 509, 1018, 1527 and
+2036. Each timing below is the mean and the 95th percentile of batch
+means in microseconds per domain step. Bytes are known argument storage
+at the last check. `first` disables only the free slot preference.
+`direct` uses ordinary submission.
+
+| Requests | first | direct | Separate graphs | Argument bytes (first → direct) |
+| --- | ---: | ---: | ---: | ---: |
+| Four shuffled domains, all exact | 493 / 739 | 431 / 566 | 416 / 542 | 52572 → 14748 |
+| Four in fixed order, all exact | 417 / 505 | 416 / 523 | 417 / 656 | 14748 → 14748 |
+| Four shuffled, all lengths 4096 | 557 / 861 | 457 / 596 | 454 / 690 | 13716 → 13716 |
+| Eight shuffled, every other result exact | 597 / 818 | 569 / 808 | 441 / 642 | 119020 → 119020 |
+
+Fresh processes running 161 batches of the default shuffled domains took
+777, 727 and 948 microseconds per domain step for `first`, `direct` and
+`separate`, including array setup, graph construction, binding and the
+first batch, excluding process startup. In the eight-domain case the
+separate graphs allocated eight observation slots in total and used
+43904 known argument bytes. When stable domains outnumber slots, weigh
+the extra setup against repeated use. Slot counts alone cannot predict
+total storage or guarantee lower tail latency.
+
 ### Separate an ordered update from exclusive display storage
 
 A private array is exclusive by default. Keep that default unless the
