@@ -857,13 +857,17 @@ nonexclusive counts only on one ordered stream with no other users.
 The same comparison can include the terminal choice when all its arms
 are ordinary array or scalar dispatches and the expanded loop plus all
 arm dispatches fit the 64-dispatch limit. Otherwise only the loop varies.
-The conditional baseline selects an arm on device. The alternative
-latches the selector before running any arm and gates the arm kernels.
-An arm can overwrite the selector. Each path evaluates the condition
-once per choice, including its side effects.
+On separate recordings the conditional baseline selects an arm on device.
+The masked alternative latches the selector before running any arm and
+gates each arm kernel. An arm can overwrite the selector. Both schedules
+evaluate the condition once per choice, including its side effects.
 
-On an unsampled step, the masked schedule can record the entire sequence
-in one CUDA graph. Forge uses the existing idle plan, including required
+On an unsampled step, either loop schedule can record the entire sequence
+in one CUDA graph. In the conditional graph, WHILE still stops on device.
+After the loop, both schedules record the selector producer, latch, gated
+arms and cleanup in source order. Even inactive arms issue gated work.
+Older native libraries without this capability keep the conditional choice
+separate. Forge uses the existing idle plan, including required
 readers and cleanup. All dispatches must be ordinary and agree on one
 binding frame. The latch uses the bound i32 selector's allocation and
 requires the same four bytes at offset zero. Changing that allocation
@@ -877,9 +881,9 @@ executes only the unlaunched work. This covers the whole step for a joined
 recording and just the arms for a separate branch. An exception after
 launch propagates without replay.
 
-For eligible bound submissions, the conditional path uses the same gated
-kernel registrations with a gate held open. This avoids compiling another
-set of arm kernels during the first switch. It still costs a separate
+Eligible bound submissions share gated kernel registrations. Conditional
+loops hold the loop gate open. Only separately selected conditional arms
+use a permanently open arm gate. Each recording still costs a separate
 capture and device storage. The ordinary, conditional trial and masked
 trial caches are independent. Dictionary calls use the ordinary cache.
 
@@ -901,9 +905,15 @@ uses the reverse assignment and can only renew the same clear winner.
 A reversal at review or an inconclusive comparison needs all 12 cycles.
 
 Other trials start with four conditional units. A full comparison drops
-the first unit on each route and requires at least four of five masked
-timings to beat the conditional median by more than 10%. Reuse lasts at
-most 48 batches in whole units, less after repeated slowdowns.
+the first unit on each route. Normally at least four of five masked timings
+must beat the conditional median by more than 10%. A joined rotation can
+alternate between short and long workloads on successive cycles. If the
+remaining odd and even cycle times occupy disjoint ranges, compare within
+each group. In **both** groups the slowest masked cycle must take less than
+90% of the fastest conditional cycle. This avoids comparing three short
+cycles on one route against three long ones on the other. The rule uses
+existing timings and never reads workload counters back to the host.
+Reuse lasts at most 48 batches in whole units, less after repeated slowdowns.
 Timing includes host submission and completion waits, so unrelated host
 delays may affect selection. Trials cost capture time and cache storage.
 Keep a fixed route if an occasional long batch would be unacceptable.
@@ -911,15 +921,19 @@ Keep a fixed route if an occasional long batch would be unacceptable.
 Compare the same maskable loop with selection disabled (`conditional_*`)
 and enabled (`adaptive_*`). Use `looponly_*` to vary only the loop and
 `separate_*` to include the terminal choice with separate recordings.
-Use `fullcycle_*` for the joined recording with the original 12-cycle
-comparison. These modes use the same counted projection sweep.
+Use `splitchoice_*` to join only the masked loop and keep the conditional
+choice separate. `fullcycle_*` uses that recording with the original
+12-cycle comparison. The projection modes use the same counted sweep.
 Use `--load-profile short` or `--load-profile long` to change early exits
 with a fixed budget. `reference_sweeps` reports useful iterations for each
 input, excluding inactive work issued by masked or unrolled schedules.
-The benchmark reports
-`comparison.idle_choice` after a successful joined masked launch.
-`comparison.arm_trial` also covers a separate masked arm cache.
-Neither flag identifies the winning schedule.
+For an eight-position rotation, `--load-profile alternating` switches
+between zero and six useful sweeps every eight batches at the default
+budget. `reversed` starts the measured batches at full load instead.
+The benchmark checks `comparison.idle_choice` and
+`comparison.joined_conditional` after timing to identify successful
+joined masked and conditional launches. `comparison.arm_trial` also
+covers a separate masked arm cache. These flags do not identify the winner.
 The guarded, unrolled and fused controls change the implementation.
 The default request rotates across eight positions in a batch. This
 takes 16 batches to recognize, then 48 to choose a clear winner or 96
@@ -928,8 +942,8 @@ for the first position or `--off` for no requests. Run one mode per
 process to compare construction, first use and `inclusive_us`.
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered looponly_reuse_ordered separate_reuse_ordered adaptive_reuse_ordered unrolled_ordered
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered looponly_ordered separate_ordered adaptive_ordered guarded_ordered
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered looponly_reuse_ordered separate_reuse_ordered splitchoice_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered looponly_ordered separate_ordered splitchoice_ordered guarded_ordered
 ```
 
 The following measurements used one RTX 5090, three slots, eight steps
@@ -977,8 +991,8 @@ excluding construction and first use.
 | Projection | 147 / 232 | 119 / 225 | 60 / 69 |
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes unrolled_ordered adaptive_reuse_ordered fullcycle_reuse_ordered
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes guarded_ordered adaptive_ordered fullcycle_ordered
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes unrolled_ordered splitchoice_reuse_ordered fullcycle_reuse_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes guarded_ordered splitchoice_ordered fullcycle_ordered
 ```
 
 Both workloads ran 136 masked batches instead of 96. This reduces time
@@ -987,6 +1001,34 @@ Timings vary with host and device load. In a projection run with
 `--load-profile short --size 1048576 --samples 144`, mean step time rose
 from 322 to 363 µs. Reversing mode order gave 263 to 243 µs. Tail latency
 and speedups at larger sizes remain workload dependent.
+
+To isolate the conditional recording, use the same rotation and change
+only how unsampled conditional steps handle the final choice. This run
+used the same GPU model and slot count with variable system load.
+Each row interleaved four modes in a single process. Values are mean /
+P50 / P95 microseconds per step, including trials, wait and poll, excluding
+setup and the first step. Compare within a row.
+
+| Workload | Trials off | Only masked loop joined | Both loops eligible | Hand-written graph |
+| --- | ---: | ---: | ---: | ---: |
+| Retry | 659 / 694 / 902 | 354 / 234 / 822 | 300 / 239 / 572 | 191 / 188 / 239 |
+| Projection | 342 / 288 / 627 | 188 / 97 / 608 | 150 / 101 / 373 | 81 / 78 / 115 |
+
+```bash
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered splitchoice_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered splitchoice_ordered adaptive_ordered guarded_ordered
+```
+
+Both trial modes ran 56 conditional and 136 masked batches. The conditional
+recording reduced the mean and P95 while the median increased slightly.
+In separate fresh processes, known persistent storage rose from 2,704 to
+3,600 bytes for retry and from 3,956 to 4,844 for projection, excluding
+driver allocations. Including setup over 1,537 steps, means went from
+613 to 584 µs and 459 to 445 µs. The hand-written graphs took 455 and
+320 µs. With `--load-profile alternating --size 4194304 --samples 240`
+on projection, the mean fell from 378 to 364 µs while the worst batch
+average rose from 760 to 941 µs. Keep the fixed route for predictable
+scheduling. The comparison does not guarantee bounded latency.
 
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
