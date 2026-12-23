@@ -6840,6 +6840,64 @@ def _record_snapshot(capture, node, reserved, index):
     return tuple(private.items())
 
 
+class _OrderedCaptureTail(_CGraphJITExecutable):
+    """Keep packing in source order with one cache per workspace instance."""
+
+    @classmethod
+    def try_create(cls, spec):
+        # Only the canonical exclusive path. A rotating probe frame or a
+        # payload with no exclusive lease needs its original cache policy.
+        if (spec._idle_tail[1] is None or spec._fresh_snapshot_outputs == spec._probe_bindings.keys()
+                or not any(value.exclusive_submission for value in spec._probe_bindings.values())):
+            return None
+        start = len(spec.nodes)
+        while start and isinstance(spec.nodes[start - 1], (_CompiledCGraphNode, _CompiledObservationGraphNode)):
+            start -= 1
+        nodes = spec.nodes[start:]
+        if not any(isinstance(n, _CompiledObservationGraphNode) for n in nodes):
+            return None
+
+        # The idle proof never inspected omitted commands or packing
+        # sources for redeclarations. Check the complete recording too.
+        declarations = {}
+        for node in nodes:
+            if isinstance(node, _CompiledObservationGraphNode):
+                args = (arg for _, arg in node._pack_inputs)
+            else:
+                args = (arg for dispatch in node.recording_dispatches for arg in dispatch.args)
+            for arg in args:
+                if declarations.setdefault(arg.name, arg) is not arg:
+                    return None
+        return cls(nodes, set(spec.runtime_arg_names).union(spec.fixed_runtime_args))
+
+    def __init__(self, nodes, reserved):
+        builder = _new_runtime_graph_builder(())
+        self.members = tuple(n for n in nodes if isinstance(n, _CompiledCGraphNode))
+        self.snapshots = []
+        for node in nodes:
+            if isinstance(node, _CompiledObservationGraphNode):
+                bindings = _record_snapshot(builder, node, reserved, len(self.snapshots))
+                self.snapshots.append((node, bindings))
+            else:
+                effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+                for dispatch, ir in zip(node.recording_dispatches, effects):
+                    _record_backend_dispatch(builder, node.parallel_backend, dispatch, ir)
+        super().__init__(builder.compile())
+
+    def run(self, context, temporaries=None):
+        frame = _snapshot_arguments(context.flattened_args(), self.snapshots)
+        self.compiled_graph.jit_run_cached(context.compile_config(), frame, self._jit_cache)
+
+
+def _snapshot_arguments(frame, snapshots):
+    frame = dict(frame)
+    for node, bindings in snapshots:
+        arguments = node._active_buffers.arguments
+        for key, source in bindings:
+            frame[key] = arguments[source]
+    return frame
+
+
 def _ordered_indirect_observations(spec, capacity):
     """Admit recorded Vulkan dispatches without dropping any payload commands."""
     if (
@@ -6964,11 +7022,7 @@ class _ObservationReplay:
         frame = context.flattened_args()
         capture = self.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
         if capture:
-            frame = dict(frame)
-            for node, bindings in self.snapshots:
-                arguments = node._active_buffers.arguments
-                for key, source in bindings:
-                    frame[key] = arguments[source]
+            frame = _snapshot_arguments(frame, self.snapshots)
             slot = 0 if self.shared_capture else id(self.snapshots[0][0]._active_buffers)
             cache = self.capture_caches.get(slot)
             if cache is None:
@@ -15098,11 +15152,7 @@ class _CudaWhileSubmissionRegion:
         if self._snapshots:
             # Both routes consume the same admitted frame. A new slot
             # changes all destinations, never the loop's repeated span.
-            args = dict(args)
-            for snapshot, private in self._snapshots:
-                frame = snapshot._active_buffers.arguments
-                for name, source in private:
-                    args[name] = frame[source]
+            args = _snapshot_arguments(args, self._snapshots)
             key = ("capture", probe_slot)
         caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
         if key not in caches:
@@ -15368,6 +15418,15 @@ class _GraphExecutable:
             else:
                 self._idle_steps = self._build_submission_steps(retained)
 
+        self.last_capture_tail = False
+        self._capture_tail = tail = _OrderedCaptureTail.try_create(spec)
+        if tail is not None:
+            size = len(tail.members) + len(tail.snapshots)
+            if self._cuda_submission_regions:
+                self._capture_steps = (*self._cuda_submission_regions[:-size], tail)
+            else:
+                self._capture_steps = (*self._submission_steps[:-size], (tail.run, (), ()))
+
     def prepare_probe_region(self):
         # Joining commands does not authorize elision or rotating storage.
         # A separate first-use proof covers the whole private frame.
@@ -15484,7 +15543,7 @@ class _GraphExecutable:
             for node in self.spec.nodes:
                 node.run(context, temporaries)
             self.last_skipped = self.last_regions = ()
-            self.last_snapshot_skipped = False
+            self.last_snapshot_skipped = self.last_capture_tail = False
         finally:
             if context is not None:
                 context.end()
@@ -15507,6 +15566,7 @@ class _GraphExecutable:
                 and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
             )
             idle = skip_capture and telemetry is None and self._optional_segments
+            self.last_capture_tail = not skip_capture and telemetry is None and self._capture_tail is not None
             if telemetry is None and self._cuda_submission_regions:
                 joined = self._masked_idle_region
                 if skip_capture and joined is not None and joined.policy.masked and joined.try_masked(context):
@@ -15516,6 +15576,8 @@ class _GraphExecutable:
                     return
                 joined_idle = skip_capture and self._probe_region is not None
                 regions = self._idle_regions if idle or joined_idle else self._cuda_submission_regions
+                if self.last_capture_tail:
+                    regions = self._capture_steps
                 probe_slot = prepared.probe_slot if context is not None else None
                 if probe_slot is not None and self._probe_region is not None:
                     regions = (self._probe_region,)
@@ -15530,11 +15592,10 @@ class _GraphExecutable:
                 self.last_regions = regions
                 self.last_snapshot_skipped = skip_capture
                 return
-            for (
-                run,
-                telemetry_entries,
-                reversed_telemetry_entries,
-            ) in (self._idle_steps if idle else self._submission_steps):
+            steps = self._idle_steps if idle else self._submission_steps
+            if self.last_capture_tail:
+                steps = self._capture_steps
+            for run, telemetry_entries, reversed_telemetry_entries in steps:
                 if telemetry is None or not telemetry_entries:
                     run(context, temporaries)
                     continue
@@ -15564,6 +15625,15 @@ def _prefer_slot_local_probes(executable):
     return impl.current_cfg().arch == _ti_core.Arch.vulkan or (
         isinstance(executable, _GraphExecutable) and executable._probe_region is not None
     )
+
+
+def _shared_segment_stats(node, stats, recording, owner, diagnostic):
+    shared = recording._selected_stats(diagnostic)
+    if not owner:
+        shared = dict(_empty_backend_stats(), backend=shared["backend"], last_path=shared["last_path"],
+                      last_fallback_reason=shared["last_fallback_reason"])
+    shared["diagnostics_counters_complete"] = False
+    return node._include_other_cache(shared, stats)
 
 
 class _GraphInstance:
@@ -15859,6 +15929,8 @@ class _GraphInstance:
         try:
             if not preserve_executables:
                 self._observation_arena.retire_latest()
+            if self._executable is not None and self._executable._capture_tail is not None:
+                self._executable._capture_tail.invalidate_runtime(preserve_executables=preserve_executables)
             if self._backend_executable is not None:
                 invalidate = getattr(self._backend_executable, "invalidate_runtime", None)
                 if invalidate is not None:
@@ -15939,6 +16011,13 @@ class _GraphInstance:
             return stats
         members, tail = self.spec._idle_tail
         idle = self._executable is not None and bool(self._executable.last_skipped)
+        capture = self._executable._capture_tail if self._executable is not None else None
+        if capture is not None and node in capture.members:
+            owner = node is capture.members[0]
+            if self._executable.last_capture_tail:
+                stats = _shared_segment_stats(node, stats, capture, owner, diagnostic)
+            elif owner:
+                node._include_other_cache(stats, capture._selected_stats(diagnostic))
         if node in members:
             # Charge the shared cache once. Keep logical segment positions
             # without attributing aggregate task counts to individual runs.
@@ -15948,15 +16027,11 @@ class _GraphInstance:
                     node._include_other_cache(stats, tail._selected_stats(diagnostic))
                 stats["snapshot_producer_skips"] = 0
                 return stats
-            shared = tail._selected_stats(diagnostic)
-            if not owner:
-                shared = dict(_empty_backend_stats(), backend=shared["backend"], last_path=shared["last_path"],
-                              last_fallback_reason=shared["last_fallback_reason"])
-            shared["diagnostics_counters_complete"] = False
+            shared = _shared_segment_stats(node, stats, tail, owner, diagnostic)
             payload = variants.get(node, node)
             shared["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count
             shared["variant_physical_dispatches"] = payload.physical_dispatch_count
-            return node._include_other_cache(shared, stats)
+            return shared
         if node not in variants:
             return stats
         payload = variants[node]

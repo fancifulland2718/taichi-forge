@@ -668,6 +668,9 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
     assert tail.fixed_runtime_args["prior"] is g._spec.fixed_runtime_args["prior"]
     assert tail.fixed_runtime_args["offset"] == 9
     assert g._optional_snapshot_workspace == ordered
+    executable = g._instance._executable
+    capture_tail = executable._capture_tail
+    assert len(capture_tail.members) == 3 and len(capture_tail.snapshots) == 3
     previous = 4
     live = g._instance._fixed_runtime_args["prior"]
     live.fill(previous)
@@ -699,6 +702,13 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
         assert live[None] == previous and data["result"][None] == final and data["other"][None] == other_value
         expected = dict(saved=dict(display=first ** 2, prior=previous), sum=dict(result=combined),
                         end=dict(result=final, other=other_value))
+        sampled = mode is True or i == (5 if capacity == 1 else 3)
+        assert executable.last_capture_tail == sampled
+        if sampled:
+            stats = [g._instance._segment_stats(n, False) for n in capture_tail.members]
+            assert all(not s["diagnostics_counters_complete"] for s in stats)
+            assert stats[0]["known_compiled_dispatches"] == 7
+            assert not any(s["known_compiled_dispatches"] for s in stats[1:])
         if mode is True:
             held.append((t, expected))
         elif i == (5 if capacity == 1 else 3):
