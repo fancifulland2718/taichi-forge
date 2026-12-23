@@ -13,6 +13,47 @@ from tests import test_utils
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_template_only_requires_unresolved_ndarrays(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime
+
+    @ti.kernel
+    def choose(points: ti.types.ndarray(ti.math.vec3, 1),
+               indices: ti.types.ndarray(dtype=ti.i32),
+               mode: ti.template(),
+               out: ti.types.ndarray(ti.f32, 1)):
+        for i in out:
+            if ti.static(mode == "left"):
+                out[i] = points[indices[i]].x
+            else:
+                out[i] = points[indices[i]].z
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    ids = ti.ndarray(ti.i32, 2)
+    with pytest.raises(ti.TaichiCompilationError, match=r"missing \['indices'\]"):
+        module.add_kernel(choose, template_args={"mode": "left"})
+    with pytest.raises(ti.TaichiCompilationError, match=r"missing \['mode'\]"):
+        module.add_kernel(choose, template_args={"indices": ids})
+    with pytest.raises(ti.TaichiCompilationError, match="unexpected"):
+        module.add_kernel(choose, template_args={"mode": "left", "indices": ids, "typo": 1})
+    for mode in ("left", "right"):
+        module.add_kernel(choose, template_args={"indices": ids, "mode": mode}, name=mode)
+    path = tmp_path / "choices.tcm"
+    module.archive(str(path))
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(path) as library:
+        with closing(runtime.ndarray("f32", (5,), element_shape=(3,))) as points, \
+                closing(runtime.ndarray("i32", (5,))) as indices, closing(runtime.ndarray("f32", (5,))) as out:
+            values = np.arange(15, dtype=np.float32).reshape(5, 3)
+            points.from_numpy(values)
+            indices.from_numpy(np.arange(4, -1, -1, dtype=np.int32))
+            for mode, column in (("left", 0), ("right", 2)):
+                library.kernel(mode).bind(points, indices, out).run()
+                np.testing.assert_array_equal(out.to_numpy(), values[::-1, column])
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_cpu_export_without_standalone_runtime(tmp_path):
     """The Python producer must work without a separate AOT C runtime."""
 

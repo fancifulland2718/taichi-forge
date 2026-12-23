@@ -499,9 +499,11 @@ class Module:
           template_args (Dict[str, Any]): a dict where key is the template
             parameter name, and value is the instantiating arg. Note that this
             works for both :class:`~taichi_forge.types.template` and for
-            `:class:`~taichi_forge.types.ndarray`. An ArgPack exemplar may also
-            supply concrete types for its resource members; fully declared
-            ArgPacks can be omitted and are synthesized for compilation.
+            :class:`~taichi_forge.types.ndarray`. Arrays with a fully declared
+            element type and rank can be omitted even when another parameter
+            needs a template value. An ArgPack exemplar may supply concrete
+            types for its resource members. Fully declared ArgPacks can also
+            be omitted and are synthesized for compilation.
           name (str): Name to identify this kernel in the module. If not
             provided, uses the source function name, suffixed with ``_grad``
             for a reverse kernel. A bound method freezes its owner at export.
