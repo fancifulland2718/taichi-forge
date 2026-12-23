@@ -3,7 +3,7 @@
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache, partial
-from threading import RLock, get_ident
+from threading import RLock, get_ident, local
 from uuid import UUID
 from weakref import WeakKeyDictionary, finalize, ref
 
@@ -24,6 +24,7 @@ _ACCESS_ARRAYS = _DENSE_ARRAYS + (ExternalDenseView,)
 # lease. A second DLPack wrapper can have the very same data pointer.
 _native_exports = WeakKeyDictionary()
 _warp_scope_lock = RLock()
+_warp_binding = local()
 
 
 @lru_cache(maxsize=1)
@@ -57,6 +58,7 @@ def capabilities():
         "cuda_graph_capture": False,
         "scoped_byte_dependencies": True,
         "warp_stream_scope": True,
+        "warp_stream_query": True,
         "saved_values": True,
         "saved_group": True,
         "saved_group_protection": True,
@@ -164,11 +166,51 @@ def _streams():
     return runtime.prog, device, torch.cuda.current_stream(device), torch.cuda.default_stream(device)
 
 
+def _check_warp_device(requested, device):
+    if requested is not None:
+        import torch
+
+        requested = torch.device(requested)
+        if requested.type != "cuda" or requested.index not in (None, device.index):
+            raise ValueError(f"Forge CUDA is running on {device}, received {requested}")
+
+
+def current_torch_cuda_warp_stream(device=None):
+    """Return the live Warp stream inside torch_cuda_warp_stream on this thread.
+
+    Use at a nested plan lookup or launch. Reject a changed runtime,
+    device or stream before using the plan. This never binds a stream,
+    orders work or extends the lifetime of the enclosing scope.
+    """
+    binding = getattr(_warp_binding, "current", None)
+    if binding is None:
+        raise RuntimeError("Expected an active torch_cuda_warp_stream scope on this thread")
+    import warp as wp
+
+    generation, target, stream, handle = binding
+    if generation != impl.runtime_generation():
+        raise RuntimeError("Warp stream scope belongs to an earlier Forge runtime")
+    _, bound, current, _ = _streams()
+    _check_warp_device(device, bound)
+    if (
+        current.cuda_stream != handle
+        or wp.get_device() is not target
+        or wp.get_stream(target) is not stream
+        or (stream.cuda_stream or 0) != handle
+    ):
+        raise RuntimeError("Torch or Warp changed device or stream inside the Warp stream scope")
+    if target.is_capturing:
+        raise RuntimeError("Warp stream scopes do not support graph capture")
+    return stream
+
+
 @contextmanager
-def torch_cuda_warp_stream(*, expected=None):
+def torch_cuda_warp_stream(device=None, *, expected=None):
     """Bind implicit Warp launches to the current Torch stream for this scope.
 
     Initialize Warp first. Only the same primary CUDA device is supported.
+    Pass a Torch device to check it on entry. Nested helpers can query
+    current_torch_cuda_warp_stream() without passing the stream through.
     Yield the active Warp stream, restoring the previous device and stream
     on exit. For a stream-bound plan pass its live Warp stream as expected
     to require the same stream on entry, including backward or reuse.
@@ -184,12 +226,13 @@ def torch_cuda_warp_stream(*, expected=None):
     if not _warp_scope_lock.acquire(blocking=False):
         raise RuntimeError("Concurrent Warp stream scopes are unsupported")
     try:
-        _, device, current, _ = _streams()
-        target = wp.device_from_torch(device)
+        _, bound, current, _ = _streams()
+        _check_warp_device(device, bound)
+        target = wp.device_from_torch(bound)
         if (
             not target.is_cuda
             or not target.is_primary
-            or target.ordinal != device.index
+            or target.ordinal != bound.index
             or UUID(str(target.uuid).removeprefix("GPU-")) != UUID(bytes=current_cuda_device_uuid())
         ):
             raise RuntimeError("Warp must use the Forge primary CUDA device")
@@ -209,7 +252,14 @@ def torch_cuda_warp_stream(*, expected=None):
                 if (previous.cuda_stream or 0) != current.cuda_stream:
                     stream = expected if expected is not None else wp.stream_from_torch(current)
                     wp.set_stream(stream, device=target, sync=False)
-                yield stream
+                # A copied Python context must not carry a live binding
+                # past scope exit or onto another submission thread.
+                outer = getattr(_warp_binding, "current", None)
+                _warp_binding.current = (impl.runtime_generation(), target, stream, current.cuda_stream)
+                try:
+                    yield stream
+                finally:
+                    _warp_binding.current = outer
             finally:
                 if wp.get_stream(target) is not previous:
                     wp.set_stream(previous, device=target, sync=False)

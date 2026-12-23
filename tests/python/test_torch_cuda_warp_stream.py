@@ -1,6 +1,7 @@
 """Bind implicit Warp launches at the actual CUDA access boundary."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from types import SimpleNamespace
 
 import pytest
@@ -171,3 +172,101 @@ def test_stream_binding_rolls_back_after_partial_external_entry(monkeypatch):
         with pytest.raises(LookupError, match="partial bind"), ti.interop.torch_cuda_warp_stream():
             pytest.fail("entry failed")
     assert wp.get_stream(device) is previous
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_plan_lookup_follows_innermost_scope_only():
+    torch, wp, device = _providers()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["warp_stream_query"]
+    bound = ti.interop.torch_cuda_device()
+    lookup = ti.interop.current_torch_cuda_warp_stream
+    enter = ti.interop.torch_cuda_warp_stream
+    owner, nested = torch.cuda.Stream(), torch.cuda.default_stream()
+    external = wp.Stream(device=device)
+    with wp.ScopedStream(external, sync_enter=False, sync_exit=False), torch.cuda.stream(owner):
+        with pytest.raises(RuntimeError, match="active"):
+            lookup()
+        with pytest.raises(ValueError, match="received"), enter("cpu"):
+            pytest.fail("wrong device")
+        assert wp.get_stream(device) is external
+        with enter(bound) as first:
+            snapshot = copy_context()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with pytest.raises(RuntimeError, match="active"):
+                    pool.submit(snapshot.run, lookup).result()
+            assert lookup("cuda") is first
+            with pytest.raises(ValueError, match="received"):
+                lookup(f"cuda:{bound.index + 1}")
+            with torch.cuda.stream(nested):
+                with pytest.raises(RuntimeError, match="changed"):
+                    lookup()
+                with pytest.raises(LookupError), enter() as second:
+                    assert lookup() is second and (second.cuda_stream or 0) == 0
+                    raise LookupError("plan creation failed")
+                with pytest.raises(RuntimeError, match="changed"):
+                    lookup()
+            assert lookup(bound) is first
+        with pytest.raises(RuntimeError, match="active"):
+            snapshot.run(lookup)
+        assert wp.get_stream(device) is external
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_lookup_rejects_drift_without_rebinding(monkeypatch):
+    from taichi_forge.lang import impl
+
+    torch, wp, device = _providers()
+    lookup = ti.interop.current_torch_cuda_warp_stream
+    other = wp.Stream(device=device)
+    with torch.cuda.stream(torch.cuda.Stream()), ti.interop.torch_cuda_warp_stream() as active:
+        with wp.ScopedStream(other, sync_enter=False, sync_exit=False):
+            with pytest.raises(RuntimeError, match="changed"):
+                lookup()
+            assert wp.get_stream(device) is other
+        with wp.ScopedDevice("cpu"):
+            with pytest.raises(RuntimeError, match="changed"):
+                lookup()
+            assert wp.get_device().is_cpu
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            with pytest.raises(RuntimeError, match="capture"):
+                lookup()
+        with monkeypatch.context() as patch:
+            generation = impl.runtime_generation()
+            patch.setattr(impl, "runtime_generation", lambda: generation + 1)
+            with pytest.raises(RuntimeError, match="earlier"):
+                lookup()
+        assert lookup() is active
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_warp_lookup_in_delayed_reader_and_partial_failure():
+    torch, wp, device = _providers()
+    lookup = ti.interop.current_torch_cuda_warp_stream
+    previous = wp.get_stream(device)
+    stream, worker = torch.cuda.Stream(), torch.cuda.Stream()
+    x = torch.ones(64, device="cuda")
+    events = []
+
+    def dispatch(pair):
+        with ti.interop.torch_cuda_warp_stream(pair.device):
+            assert lookup().cuda_stream == stream.cuda_stream
+            torch.cuda._sleep(500000)
+            events.append(stream.record_event())
+            raise ArithmeticError("partial")
+
+    with ti.interop.torch_cuda_retirements() as queue:
+        result = queue.final_call(worker, torch.square, x, cleanup=x.zero_)
+        ticket = queue.adopt_result(result)
+        (extra,) = queue.fork(ticket)
+        with queue.readers(ticket) as readers:
+            token = readers.defer_call(dispatch)
+        with pytest.raises(ArithmeticError, match="partial"):
+            queue.submit(token, stream=stream)
+        with pytest.raises(RuntimeError, match="active"):
+            lookup()
+        assert wp.get_stream(device) is previous
+        with pytest.raises(ValueError, match="outstanding"):
+            queue.discard(token)
+        total = queue.submit_read(worker, torch.sum, extra)
+    assert events[0].query() and total.join().item() == 64 and not x.count_nonzero()
