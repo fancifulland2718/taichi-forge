@@ -599,9 +599,8 @@ The original barriers and indirect launches remain. The unsampled
 recording omits only proven display work. Where sampling can also be
 recorded, a nonrotating exclusive frame protects one recording. Without
 exclusive storage, up to four distinct snapshot destinations get separate
-recordings. Additional slots keep their original commands. Nested control,
-explicit recipes, provider work, synchronous execution and telemetry keep
-their existing paths.
+recordings. Additional slots keep their original commands. For a choice
+preceded by a device loop, see the next section.
 
 A stable single-lane binding can certify a private selector and the
 observation sources together at bind or update. This also applies to
@@ -634,6 +633,61 @@ and 125/138 versus 59/70. Retain the handwritten paths for latency
 comparisons. A single Vulkan recording still pays for packet generation and
 gated launches. Run each mode separately to compare construction,
 first use and `inclusive_us` without sharing warmed kernels.
+
+### Use the last loop check to choose the next action
+
+The frontier can let a device WHILE own termination. Expand only the
+current range and publish the next level unconditionally inside the body.
+An empty frontier or overflow must stop the loop before another queue swap.
+After the loop, record a retry with an IF and collect the optional two-hop
+count. The next step reads the retry before moving to another seed.
+This removes the per-level guards and repeated dispatches from the application.
+
+Vulkan JIT can now record the work **after** one automatic flat WHILE
+through a following automatic IF or SWITCH and the remaining ordinary
+work. This includes a loop in the unconditional part of the choice's
+condition. The original loop still runs its initial check, even at zero
+budget, and rechecks after every completed iteration. A condition with
+side effects runs exactly once at each of these points. The recording
+uses the resulting state without replaying the loop.
+
+The combined tail requires the existing indirect choice lowering,
+ordinary work after the choice and an eligible observation after the loop.
+A separate recording before the loop can keep its own snapshot cache.
+Each nonexclusive recording admits at most four distinct destinations.
+If any recording cannot accept the current slot, the submission uses
+the original segments. Snapshots still precede destructive cleanup.
+Telemetry, synchronous execution, loops inside selected arms and explicit
+recipes retain their previous paths.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --budget 16 --samples 72 --modes unrolled_ordered branch_ordered loop_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --trial --reader rejected --fixed-thresholds --samples 96 --modes ordered direct public branch_ordered guarded_ordered guarded
+```
+
+Use `loop_single` for default exclusive workspace and `loop_public` to
+expose the counter. Use `loop_ordered` only for a single ordered stream
+with no other users of the nonexclusive storage. Add `--history` to require
+the second scan every step. The unguarded loop body must never run on
+inactive iterations. A masked schedule still needs its original guarantees.
+
+On one RTX 5090 with driver 610.88, three slots and a 128 by 128 grid,
+72 batches of eight steps rotated one display request per batch. Median
+microseconds per step include submission, waiting for the last ticket
+and polling after a separate first step.
+
+| Budget | Device loop and IF | Expanded levels and IF | Handwritten guards |
+| --- | --- | --- | --- |
+| 7 | 268 | 229 | 212 |
+| 16 | 288 | 365 | 358 |
+| 32 | 385 | 635 | 616 |
+
+Compare within a row. Changing the budget changes which frontiers retry.
+The short traversal favored handwritten guards. So did the projection
+in a separate 96-batch run at 292 microseconds for the loop versus 203
+for guarded single-graph execution. On CUDA the 16-level loop measured
+540 versus 183 with handwritten guards. These observations do not set
+a dispatch threshold.
 
 ### Keep one flat graph with a large snapshot ring
 
