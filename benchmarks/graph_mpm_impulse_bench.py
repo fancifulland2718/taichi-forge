@@ -4,7 +4,9 @@ The grid stores momentum before normalization and velocity afterwards.
 Reuse the mass scalar across two joint reductions but retain both momenta.
 Compare a single graph, separate mass scalars, a shared pair of hand-built
 graphs, an always-executed graph and caller-owned counters. Every route
-delivers the same sampled records and optional current-step history.
+is checked against the same sampled records and optional current-step
+history. Independent P2G runs can fail the componentwise affine check.
+Report all routes before failing so a public rerun stays visible.
 """
 import argparse
 import json
@@ -39,7 +41,17 @@ def change(before: S, after: S, total: S, delta: S):
         delta[None] = (after[None] - before[None]) / total[None]
 
 
-def build(a, kernels, mode, steps, shared=None):
+def affine_mismatches(result, expected):
+    return int(np.count_nonzero(~np.isclose(result, expected, rtol=2e-4, atol=1e-4)))
+
+
+def check_affine_rows(rows):
+    failed = {name: row["C_mismatches"] for name, row in rows.items() if row["C_mismatches"]}
+    if failed:
+        raise AssertionError(f"MPM C component mismatches (atol=1e-4, rtol=2e-4): {failed}")
+
+
+def build(a, kernels, mode, steps, shared=None, *, grid_ready=False):
     init, clear, p2g, update, g2p, _, _ = kernels
     b = ti.graph.GraphBuilder()
     display = shared is None
@@ -70,7 +82,10 @@ def build(a, kernels, mode, steps, shared=None):
     state = port("x", vec, 1), port("v", vec, 1), port("C", ti.types.matrix(2, 2, ti.f32), 1), port("J", rank=1)
     grid = port("velocity", vec, 2), port("mass", rank=2)
     step = port("step", ti.i32)
-    b.dispatch(p2g, *state, *grid)
+    # The isolation test supplies the same post-P2G grid to both paths.
+    # Every timed route runs its own P2G.
+    if not grid_ready:
+        b.dispatch(p2g, *state, *grid)
     b.dispatch(advance, step)
     if display or a.reader:
         total = scalar("total")
@@ -152,6 +167,7 @@ class Case:
             expected = reference.data[key].to_numpy()
             errors[key] = float(np.max(np.abs(result - expected)))
             if key == "C":
+                mismatches = affine_mismatches(result, expected)
                 relative = np.linalg.norm(result - expected) / max(np.linalg.norm(expected), 1e-10)
                 assert relative < 1e-3 and errors[key] < 0.005, (relative, errors)
             else:
@@ -176,7 +192,8 @@ class Case:
                     inclusive_us=(self.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,
                     host=host, known=sum(m.persistent_bytes for m in memory),
                     waits=sum(m.internal_storage_waits for m in memory), delta=float(records[-1, 4]),
-                    errors=errors, delta_error=float(np.max(np.abs(records[:, 4] - np.asarray(reference.samples)[:, 4]))))
+                    errors=errors, C_mismatches=mismatches,
+                    delta_error=float(np.max(np.abs(records[:, 4] - np.asarray(reference.samples)[:, 4]))))
 
 
 def main():
@@ -216,7 +233,8 @@ def main():
         c.g.close()
         if c.idle:
             c.idle.close()
-    print(json.dumps(dict(config=vars(a), steps=steps, rows=rows)))
+    print(json.dumps(dict(config=vars(a), steps=steps, rows=rows)), flush=True)
+    check_affine_rows(rows)
 
 
 if __name__ == "__main__":
