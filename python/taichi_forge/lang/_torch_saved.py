@@ -1,7 +1,7 @@
 """CUDA ranges protected for deferred reads and autograd. No eager Torch import."""
 
 from bisect import bisect_left, bisect_right, insort
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from threading import RLock, get_ident, local
 from weakref import WeakKeyDictionary, WeakSet, finalize
 
@@ -363,7 +363,8 @@ def collect(device, stream, targets=(), *, protect=False):
 
     group = SavedValues(device, targets)
     group._generation = impl.runtime_generation()
-    group._owner = (get_ident(), stream)
+    group._owner = (get_ident(), stream.cuda_stream)
+    group._stream = stream
     group._protect = protect
     previous = getattr(_collectors, "stack", ())
     _collectors.stack = (*previous, group)
@@ -616,6 +617,51 @@ class SavedValues:
         if not isinstance(writes, (tuple, list)):
             raise TypeError("Pass writes as a sequence (tuple or list), even for one output")
 
+        with self._backward_inputs(also) as tensors:
+            saved_inputs = len(tensors)
+            tensors += tuple(reads)
+            if reads or writes:
+                writes = tuple(writes)
+                # Reserve late operands before even the first allocator
+                # callback. The pinned packs already protect their inputs.
+                with _backward_access(tensors, writes, pipeline, saved_inputs) as targets:
+                    yield targets if writes else None
+                return
+            if pipeline is None:
+                handoff = torch_cuda_access(*tensors)
+            else:
+                # Without explicit writes only fresh outputs are allowed.
+                handoff = pipeline.access(reads=tensors)
+            with handoff:
+                yield
+
+    def call_backward(self, operation, *reads, also=()):
+        """Run a backward on the collecting stream and return fresh gradients here.
+
+        Pass late read-only operands positionally. The callback receives
+        resolved tensors and must return a fresh detached Torch CUDA tensor
+        or a flat tuple of them with optional None entries. Keep all work
+        on the collecting stream or join it there, including on error.
+        Use consume() directly for pipelines, aliases or existing outputs.
+        """
+        import torch
+
+        from taichi_forge.interop._torch_cuda import _call_backward, _streams
+        from taichi_forge.lang import impl
+
+        if not callable(operation):
+            raise TypeError("Expected a callable backward operation")
+        if self._owner is None or self._owner[0] != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Use a saved group on its collecting thread and runtime")
+        _, device, caller, _ = _streams()
+        if device != self._device:
+            raise RuntimeError("Use the collecting CUDA device")
+        with torch.cuda.stream(self._stream) if caller != self._stream else nullcontext():
+            with self._backward_inputs(also, dispatch=True) as saved:
+                return _call_backward(operation, caller, saved, reads)
+
+    @contextmanager
+    def _backward_inputs(self, also, *, dispatch=False):
         # Hold the interval registrations as well as the storage. Autograd
         # can release a pack before a reentrant writer sees the return event.
         if not isinstance(also, (tuple, list)):
@@ -627,6 +673,8 @@ class SavedValues:
                     raise TypeError("Expected saved-value scopes in also")
                 if scope._device != self._device:
                     raise ValueError("Joint backward requires saved values on the same CUDA device")
+                if dispatch and (scope._owner is None or scope._generation != self._generation):
+                    raise RuntimeError("Dispatch joint backward with saved groups from the same runtime")
                 scope._check_group()
             # A group and its children can refer to the same pack. Deduplicate
             # by object identity, never by address or tensor equality.
@@ -645,22 +693,9 @@ class SavedValues:
             if self._has_workspace or (also and any(scope._has_workspace for scope in also)):
                 extra = _workspace_reads(pending)
             tensors = tuple(entry.tensor for entry in pending) + extra
-            saved_inputs = len(tensors)
-            tensors += tuple(reads)
-            if reads or writes:
-                writes = tuple(writes)
-                # Reserve late operands before even the first allocator
-                # callback. The pinned packs already protect their inputs.
-                with _backward_access(tensors, writes, pipeline, saved_inputs) as targets:
-                    yield targets if writes else None
-                return
-            if pipeline is None:
-                handoff = torch_cuda_access(*tensors)
-            else:
-                # Without explicit writes only fresh outputs are allowed.
-                handoff = pipeline.access(reads=tensors)
-            with handoff:
-                yield
+            if dispatch and fixed:
+                tensors += tuple(value for workspace in fixed for value in workspace.tensors)
+            yield tensors
         finally:
             _collectors.consuming = previous
             del pending, fixed

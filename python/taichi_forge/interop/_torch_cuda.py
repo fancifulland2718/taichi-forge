@@ -65,6 +65,7 @@ def capabilities():
         "saved_group_snapshot": True,
         "saved_group_workspace": True,
         "saved_group_workers": True,
+        "saved_group_call_backward": True,
         "saved_workspace": True,
         "saved_workspace_call": True,
         "saved_workspace_fixed_reads": True,
@@ -1476,7 +1477,7 @@ def torch_cuda_access(*tensors, reads=(), writes=(), across_stages=False):
 
 
 @contextmanager
-def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=False):
+def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=False, caller=None):
     import torch
 
     prog, device, current, default = _streams()
@@ -1505,6 +1506,12 @@ def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=Fa
         if not declared and _torch_saved._external_writes:
             _torch_saved.check(_torch_saved.span(tensor), reader=True)
 
+    if caller is not None:
+        for value in resolved[saved_inputs:]:
+            storage = value.untyped_storage()
+            if not storage.resizable() and _native_exports.get(storage) != impl.runtime_generation():
+                raise ValueError("Expected Torch storage or a current Forge CUDA export for backward")
+
     # record_stream itself can dispatch Python. Protect the last
     # declared operand before registering the first, through return.
     if not declared:
@@ -1524,6 +1531,8 @@ def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=Fa
             tensor.record_stream(current)
             tensor.record_stream(default)
         order = _handoff(default, current)
+        if caller is not None and caller != current and caller != default:
+            order = _backward_order(order, caller, current)
         with _consume_deferred(order, deferred) if deferred else order:
             if declared and saved_inputs is None:
                 with _torch_saved._ReadStage(sources, shared=spans if across_stages else None):
@@ -1533,6 +1542,31 @@ def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=Fa
                     yield resolved
             else:
                 yield resolved if converted else None
+
+
+@contextmanager
+def _backward_order(native, caller, current):
+    # Enter both edges before consuming any deferred read. Both returns
+    # still run inside the read guards if the callback or publication fails.
+    with native, _handoff(caller, current):
+        yield
+
+
+def _call_backward(operation, caller, saved, reads):
+    import torch
+
+    declared = saved + reads
+    with _torch_access((), declared, (), saved_inputs=len(saved), caller=caller) as resolved:
+        if resolved is None:
+            resolved = declared
+        result = operation(*resolved[len(saved) :])
+        values = _submission_outputs(result, resolved, caller.device, torch)
+        if any(value.requires_grad for value in values):
+            raise ValueError("Backward results must be detached")
+        if caller != torch.cuda.current_stream():
+            for value in values:
+                value.record_stream(caller)
+        return result
 
 
 def _stage_guard(sources, targets, writes, disjoint):
@@ -2714,7 +2748,8 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
 
     With protect=True, torch_cuda_workers(saves=group) can also collect
     joined worker forwards. Other stream switches remain unsupported.
-    Use the group's consume() for backward on the collecting stream.
+    Use the group's consume() on the collecting stream or call_backward()
+    to request fresh gradients from another stream on the same thread.
     Keep separate workspace aliases stable through their last use, even
     when a hook takes a snapshot of the same bytes. A fixed_reads declaration
     on a saved workspace disallows overlapping group snapshots. Use group.workspace()
@@ -2729,7 +2764,7 @@ def torch_cuda_saved_group(*, protect=False, snapshot=()):
     if not isinstance(snapshot, tuple) or snapshot:
         buffers = _snapshot_buffers(snapshot, prog, device, torch, allow_views=True)
         targets = tuple(map(_torch_saved.span, buffers))
-    with _torch_saved.collect(device, current.cuda_stream, targets, protect=protect) as group:
+    with _torch_saved.collect(device, current, targets, protect=protect) as group:
         if protect:
             with torch.autograd.graph.saved_tensors_hooks(group._pack, _torch_saved._Packed.unpack):
                 yield group

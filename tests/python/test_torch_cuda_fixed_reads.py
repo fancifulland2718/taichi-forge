@@ -79,6 +79,37 @@ def test_fixed_reads_without_cuda_saves_follow_marker_and_outer_return(native):
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_dispatch_with_only_fixed_reads_keeps_owner_until_return(monkeypatch):
+    torch = _torch()
+    caller, collector = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(collector):
+        x = torch.ones(8, device="cuda", requires_grad=True)
+        weight = torch.full_like(x, 3.0)
+        with ti.interop.torch_cuda_saved_group(protect=True) as group:
+            y = _scale(torch)(x, weight)
+    assert not group.saved_count
+    wait = torch.cuda.Stream.wait_stream
+    returned = []
+
+    def edge(dst, src):
+        if dst == caller and src == collector:
+            _blocked(weight)
+            returned.append(True)
+        wait(dst, src)
+
+    with torch.cuda.stream(caller):
+        with pytest.raises(ValueError, match="fresh"):
+            group.call_backward(lambda: weight)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_stream", edge)
+            for retain in (True, False):
+                (dx,) = group.call_backward(lambda: torch.autograd.grad(y.sum(), x, retain_graph=retain))
+                torch.testing.assert_close(dx, torch.full_like(x, 3.0))
+        assert returned == [True, True]
+        ti.interop.torch_cuda_zero(weight)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_fixed_reads_no_hook_multiple_owners_and_discard():
     torch = _torch()
     x = torch.ones(8, device="cuda", requires_grad=True)
