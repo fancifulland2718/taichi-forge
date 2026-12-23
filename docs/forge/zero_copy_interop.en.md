@@ -359,6 +359,61 @@ Run `python benchmarks/torch_cuda_submission_reads.py` with and without
 `--native` and `--reverse` to compare manual registration, explicit copies
 and a single declaration on the caller stream.
 
+### Clearing mixed CUDA buffers between kernels
+
+With `batch_zero`, use `ti.interop.torch_cuda_zero(*buffers)` for a
+standalone clear. In a batch pass the function itself with a tuple or list
+of buffers. For example, two views share scratch space and accumulate into
+one output. Clearing both buffers again before the second view would lose
+the first contribution.
+
+```python
+@ti.kernel
+def visit(tmp: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1), value: ti.f32):
+    for i in dst:
+        tmp[i] += value
+        dst[i] += tmp[i]
+
+
+device = ti.interop.torch_cuda_device()
+caller = torch.cuda.Stream(device=device)
+scratch = ti.ndarray(ti.f32, 64)
+zero = ti.interop.torch_cuda_zero
+with torch.cuda.stream(caller):
+    total = torch.empty(64, device=device, dtype=torch.float32)
+    ti.interop.launch_torch_batch([
+        (zero, (scratch, total)),
+        (visit, (scratch, total, 2.0)),
+        (zero, (scratch,)),
+        (visit, (scratch, total, 3.0)),
+    ])
+    assert total.eq(5).all()
+```
+
+- All commands and clear destinations are prepared before submission.
+  The batch executes in order with one stream handoff. A later packed
+  input sees the clear. Clearing does not count as packing. A pipeline
+  `pipe.launch_batch` tracks these writes in the same stage as the kernels.
+- Use dense Forge CUDA arrays without gradients or detached Torch CUDA
+  tensors with version counters. Torch destinations must use Torch-owned
+  storage or a current canonical Forge export. Noncompact Torch views must
+  have provably non-overlapping elements. Gaps are conservatively protected.
+  No conversion, layout copy or implicit fallback. Keep bindings stable.
+- Checked writes cannot clear active reservations or protected saves.
+  Clearing an exported native array also updates the canonical Torch
+  version. Independent foreign aliases and raw writes remain outside the
+  checks. Use a protected save group when backward depends on earlier values.
+- Repeating the same tensor object within a multi-command batch shares
+  allocator registration. Every argument still gets its own access checks.
+  A later batch registers again. If execution fails after submission begins,
+  some buffers may already have changed. Reinitialize or retire that
+  workspace before reuse.
+
+Compare checked alias access, standalone clears and interleaved commands
+with `python benchmarks/torch_cuda_batch_zero.py`. Add `--submission` when
+an outer scope already orders the whole operation, and `--reverse` to
+reverse the starting order.
+
 ### Packing noncompact read-only inputs on request
 
 Calling `.contiguous()` before the batch can copy stale data if an earlier

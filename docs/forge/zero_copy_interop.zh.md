@@ -255,6 +255,40 @@ with torch.cuda.stream(caller):
 
 运行 `python benchmarks/torch_cuda_submission_reads.py`，分别加上或去掉 `--native` 和 `--reverse`，比较手工登记、显式复制及一次声明的调用流完成代价。
 
+### 在内核之间清零混合 CUDA 缓冲区
+
+有 `batch_zero` 能力时，可直接调用 `ti.interop.torch_cuda_zero(*buffers)` 清零。在批次中传入函数本身和目标元组或列表。下面两个视图共用临时区并向同一个输出累加。第二次只清临时区，保留第一次的贡献。
+
+```python
+@ti.kernel
+def visit(tmp: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 1), value: ti.f32):
+    for i in dst:
+        tmp[i] += value
+        dst[i] += tmp[i]
+
+
+device = ti.interop.torch_cuda_device()
+caller = torch.cuda.Stream(device=device)
+scratch = ti.ndarray(ti.f32, 64)
+zero = ti.interop.torch_cuda_zero
+with torch.cuda.stream(caller):
+    total = torch.empty(64, device=device, dtype=torch.float32)
+    ti.interop.launch_torch_batch([
+        (zero, (scratch, total)),
+        (visit, (scratch, total, 2.0)),
+        (zero, (scratch,)),
+        (visit, (scratch, total, 3.0)),
+    ])
+    assert total.eq(5).all()
+```
+
+- 批次先准备全部命令并检查清零目标，再按顺序执行，只交接一次流。后续显式整理的输入能看到清零后的值，清零不计入整理字节数。`pipe.launch_batch` 将这些写入与内核计入同一阶段。
+- 目标可以是无梯度的稠密 Forge CUDA 数组，或脱离梯度图、有版本计数器的 Torch CUDA 张量。张量存储必须由 Torch 持有或属于本代规范 Forge 导出。非连续视图必须能证明各元素互不重叠，保护范围保守包含步幅空隙。不转换类型，不整理目标布局，不隐式回退。提交期间保持绑定稳定。
+- 受检查的写入不能清除仍受保护的保存值或借用范围。原生数组已导出时，清零还会更新规范 Torch 视图的版本。独立外来别名与直接指针写入仍不在检查范围内。反向依赖先前的值时使用带保护的保存组。
+- 多命令批次内重复使用同一张量对象时共用分配器登记，每个参数位置仍独立检查访问权限。下一批会重新登记。开始执行后发生异常时，部分缓冲可能已经改写。复用前应重新初始化或停用相关工作区。
+
+运行 `python benchmarks/torch_cuda_batch_zero.py` 比较受检查的视图写入、单独清零和批内交错清零。已有外层提交作用域时加 `--submission`，加 `--reverse` 反转起始顺序。
+
 ### 仅为允许复制的输入整理布局
 
 如果同一批次先写入一块存储再读取它的步幅切片，提前调用 `.contiguous()` 可能复制到旧值。沿用前文的 `add` 内核和缓冲区，把切片直接交给批次，在第二个内核使用前再复制。
