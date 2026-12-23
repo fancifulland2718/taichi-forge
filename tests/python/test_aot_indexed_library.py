@@ -393,6 +393,94 @@ def test_indexed_validation_reuses_named_fragments_only_during_the_scan(monkeypa
     assert rows["b"]["admission"] == rules[1]
 
 
+def test_indexed_logical_capture_slots_detach_on_access():
+    from taichi_forge_runtime.aot import _package_manifest as wire
+    from taichi_forge_runtime.aot._indexed_library import _IndexedEntries
+
+    first = dict(name="a", layout_owner_path=["child"], enabled=1)
+    second = dict(first, enabled=True)
+    entries = {"left": [first, second, first], "right": [second, first]}
+    groups = [list(wire._array_fragments(slots)) for slots in entries.values()]
+    groups.extend([['[{"name"', ':"old"}]'], ["[]"], ["[", "1", ",", "]"], ["{}"]])
+    fragments, recipes = [], []
+    for group in groups:
+        recipes.append(list(range(len(fragments), len(fragments) + len(group))))
+        fragments.extend(group)
+
+    def project():
+        rows = {k: dict(captures=i) for i, k in enumerate((*entries, "split", "empty", "bad", "wrong"))}
+        records = wire._EntryRecords(rows, dict(fragments=fragments, recipes=recipes))
+        records._sections = ("admission", "captures")
+        return _IndexedEntries(records)
+
+    bindings = project()
+    left = bindings.binding_header("left")["captures"]
+    right = bindings.binding_header("right")["captures"]
+    assert left[0] is left[2] is right[1]
+    assert left[1] is right[0] and left[1] is not left[0]
+    assert type(left[0]["enabled"]) is int and left[1]["enabled"] is True
+    assert project().binding_header("left")["captures"][0] is not left[0]
+    assert bindings.binding_header("split")["captures"] == [{"name": "old"}]
+    assert bindings.binding_header("empty")["captures"] == []
+    for name in ("bad", "wrong"):
+        with pytest.raises(ValueError):
+            bindings.binding_header(name)
+    current = bindings["left"]["captures"]
+    current[0]["layout_owner_path"].clear()
+    assert current[2] == left[0] == first
+    assert bindings["right"]["captures"] == entries["right"]
+
+
+def test_indexed_binding_validation_releases_parsed_leaves_and_checks_all_sections(monkeypatch):
+    import weakref
+    from taichi_forge_runtime.aot import _package_manifest as wire
+    from taichi_forge_runtime.aot._indexed_library import _IndexedEntries
+
+    class Leaf(dict):
+        pass
+
+    rule = dict(inputs={"large": {"terms": [1, 2]}}, tests=[{"item": True}], static_assertions=["guard"])
+    pieces = list(wire._fragments(rule))
+    groups = [pieces, ['{"in', 'puts":{}}'], ["[]"], ["{", '"x":', "[", "bad", "]", "}"],
+              ["{", '"x":', "{", '"bad":', "}", "}"], ["{", '"x":', "[", "1", ",", "]", "}"]]
+    fragments, recipes = [], []
+    for group in groups:
+        recipes.append(list(range(len(fragments), len(fragments) + len(group))))
+        fragments.extend(group)
+    headers = {"a": dict(admission=0, captures=2), "b": dict(admission=1, captures=2)}
+    rows = _IndexedEntries(wire._EntryRecords(headers, dict(fragments=fragments, recipes=recipes)))
+    rows._sections = ("admission", "captures")
+    original = json.loads
+    observed = []
+
+    def track(payload):
+        value = original(payload)
+        if isinstance(value, dict) and "large" in value:
+            value["large"] = Leaf(value["large"])
+            observed.append(weakref.ref(value["large"]))
+        if isinstance(value, dict) and "item" in value:
+            value = Leaf(value)
+            observed.append(weakref.ref(value))
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", track)
+        read = rows.validation_reader(check_only=True)
+        assert read(0, dict) is None
+        assert read(0, dict) is None
+        assert len(observed) == 2 and all(ref() is None for ref in observed)
+    assert list(wire.checked_admissions(rows, check_only=True)) == []
+    assert not rows._cache
+    assert list(wire.checked_admissions(rows)) == [rule, {"inputs": {}}]
+    for field, invalid in (("admission", [2, 3, 4, 5, 10, True]), ("captures", [0, 1, -1, False])):
+        for index in invalid:
+            rows.headers["b"] = dict(admission=1, captures=2)
+            rows.headers["b"][field] = index
+            with pytest.raises(ValueError):
+                list(wire.checked_admissions(rows, check_only=True))
+    assert rows["a"]["admission"] == rule
+
+
 def test_opening_an_indexed_projection_keeps_the_reader_reusable(tmp_path):
     source, doc = _library(tmp_path)
     base = doc["base"]

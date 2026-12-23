@@ -2596,10 +2596,11 @@ class LoadedPackage:
             raise ValueError("Field shape selection requires definition package format 70")
         # Legacy contracts need a static-assertion gate. Logical bindings
         # also require eager section validation before specialization checks.
-        tables = (manifest["entries"], bindings) if manifest["version"] < 106 else (bindings,)
+        check_only = manifest["version"] >= 106
+        tables = (bindings,) if check_only else (manifest["entries"], bindings)
         for table in tables:
-            for admission in checked_admissions(table):
-                if manifest["version"] < 106 and (admission or {}).get("static_assertions"):
+            for admission in checked_admissions(table, check_only=check_only):
+                if (admission or {}).get("static_assertions"):
                     raise ValueError("Prepared static assertions require definition package format 106")
         if manifest["version"] < 80 and any(
             (contract.get("admission") or {}).get("input_guard_values")

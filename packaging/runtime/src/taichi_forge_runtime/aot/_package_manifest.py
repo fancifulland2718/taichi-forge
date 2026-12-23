@@ -155,9 +155,12 @@ class _EntryRecords(Mapping):
             raise ValueError("Expected a definition package contract object")
         return value
 
-    def validation_reader(self):
+    def validation_reader(self, *, check_only=False):
         """Return a reader scoped to one read-only admission scan."""
         return self.section
+
+    def _binding_captures(self, index):
+        return self.section(index, list)
 
     def binding_header(self, symbol):
         # Linking needs code and capture slots, but not the admission tree.
@@ -167,7 +170,7 @@ class _EntryRecords(Mapping):
         if not isinstance(row, dict):
             raise ValueError("Invalid logical entry binding")
         if type(row.get("captures")) is int:
-            row["captures"] = self.section(row["captures"], list)
+            row["captures"] = self._binding_captures(row["captures"])
         index = row.get("admission")
         if type(index) is int:
             if not 0 <= index < len(self._recipes):
@@ -251,21 +254,26 @@ def entry_dependencies(manifest, exclude=()):
             yield dependencies
 
 
-def checked_admissions(records):
+def checked_admissions(records, *, check_only=False):
     """Check the same sections as values() without retaining every logical row.
 
     A pool index is local to the table and may occur with different expected
     types. Decoded or replaced rows always participate with their live values.
+    In check-only mode exhaust the scan without yielding admission objects.
     """
     if not isinstance(records, _EntryRecords):
         for row in records.values():
-            yield row.get("admission")
+            value = row.get("admission")
+            if not check_only:
+                yield value
         return
-    read = records.validation_reader()
+    read = records.validation_reader(check_only=check_only)
     seen = set()
     for symbol, header in records.headers.items():
         if symbol in records._cache:
-            yield records._cache[symbol].get("admission")
+            value = records._cache[symbol].get("admission")
+            if not check_only:
+                yield value
             continue
         for field in records._sections:
             value = header.get(field)
@@ -278,7 +286,7 @@ def checked_admissions(records):
                 value = read(value, expected)
             elif value is not None and not isinstance(value, expected):
                 raise ValueError("Invalid package entry contract reference")
-            if field == "admission":
+            if field == "admission" and not check_only:
                 yield value
 
 

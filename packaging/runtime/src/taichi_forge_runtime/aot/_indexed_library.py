@@ -89,23 +89,30 @@ def _restore_provenance(base, section):
         base["dependencies"] = {**base["dependencies"], **details}
 
 
-def _validation_reader(records):
+def _validation_reader(records, *, check_only=False):
     """Decode complete named rules for the read-only package-open checks.
 
     Recognize only the separators emitted by _fragments. Each leaf is still
     parsed by the JSON decoder. Old or differently split recipes use the
     ordinary decoder, including its diagnostics for malformed contracts.
+
+    When the loader needs only validation, cache success for each leaf
+    without retaining the nested objects across the entire scan.
     """
     @lru_cache(maxsize=1024)
     def member(piece):
         row = json.loads("{" + piece + "}")
         if len(row) != 1:
             raise ValueError
-        return next(iter(row.items()))
+        if not check_only:
+            return next(iter(row.items()))
 
     @lru_cache(maxsize=1024)
     def item(piece):
-        return json.loads(piece)
+        value = json.loads(piece)
+        # Keys are parsed here too and must still pass the string check.
+        if not check_only or type(value) is str:
+            return value
 
     def decode(pieces):
         if len(pieces) < 2 or pieces[0] != "{" or pieces[-1] != "}":
@@ -130,11 +137,17 @@ def _validation_reader(records):
                 if group and (len(group) % 2 == 0 or any(s != "," for s in group[1::2])):
                     raise ValueError
                 leaves = group[::2]
-                values = dict(map(member, leaves)) if token == "{" else list(map(item, leaves))
+                parse = member if token == "{" else item
+                if check_only:
+                    for leaf in leaves:
+                        parse(leaf)
+                else:
+                    values = dict(map(parse, leaves)) if token == "{" else list(map(parse, leaves))
                 pos = stop + 1
             else:
                 values = item(token)
-            result[key] = values
+            if not check_only:
+                result[key] = values
             if pos == end:
                 return result
             if pieces[pos] != "," or pos + 1 >= end:
@@ -147,10 +160,12 @@ def _validation_reader(records):
     def read(index, expected):
         if expected is dict:
             try:
-                return decode(records.pieces(index))
+                result = decode(records.pieces(index))
+                return None if check_only else result
             except (IndexError, ValueError):
                 pass
-        return records.section(index, expected)
+        result = records.section(index, expected)
+        return None if check_only else result
 
     return read
 
@@ -169,8 +184,26 @@ class _IndexedEntries(_EntryRecords):
             self._fragments, self._recipes = [], []
         self._cache = {}
 
-    def validation_reader(self):
-        return _validation_reader(self)
+    @cached_property
+    def _capture_slot(self):
+        # A projection owns its slot cache. Never intern across packages.
+        return lru_cache(maxsize=2048)(json.loads)
+
+    def _binding_captures(self, index):
+        # Logical bindings use _array_fragments. Resolve the read-only
+        # header like a physical interface, with one reference per position.
+        # __getitem__ detaches each position before exposing a live contract.
+        pieces = self.pieces(index)
+        if (len(pieces) >= 3 and len(pieces) % 2 == 1 and pieces[0] == "[" and pieces[-1] == "]"
+                and all(piece == "," for piece in pieces[2:-1:2])):
+            try:
+                return [self._capture_slot(piece) for piece in pieces[1:-1:2]]
+            except ValueError:
+                pass  # Older recipes can split a single value across fragments.
+        return super()._binding_captures(index)
+
+    def validation_reader(self, *, check_only=False):
+        return _validation_reader(self, check_only=check_only)
 
     def __getitem__(self, symbol):
         if symbol not in self._cache:
