@@ -146,6 +146,8 @@ def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None,
     if markers:
         args["scale"] = ti.ndarray(ti.f32, shape=())
         args["stamp"] = ti.ndarray(ti.i64, shape=())
+        args["scale"].fill(0.0)
+        args["stamp"].fill(0)
         scale = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "scale", ti.f32, ndim=0)
         stamp = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "stamp", ti.i64, ndim=0)
         builder.observe(scale, total, stamp, starts, checks, name="entry")
@@ -651,11 +653,13 @@ def test_joined_capture_groups_types_without_moving_reads(monkeypatch, choice):
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
+@pytest.mark.parametrize("markers", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_sampled_choice_native_rejection_keeps_unread_packet(monkeypatch, choice):
+def test_sampled_choice_native_rejection_keeps_unread_packet(monkeypatch, choice, markers):
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
-    graph, args = build(choice=choice, mixed="ordered")
+    graph, args = build(choice=choice, mixed="ordered", markers=markers)
+    assert (graph._instance._observation_arena._grouped is not None) == markers
     bound = graph.bind(args)
     first = graph.submit(bound, observations="latest")
     first.wait()
@@ -811,14 +815,17 @@ def test_choice_keeps_canonical_fence_for_carried_exclusive_or_unsupported_ring(
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("launched", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("capture,local", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "capture,local,markers", [(False, False, False), (True, False, False), (True, True, False), (True, True, True)]
+)
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked, capture, local):
+def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked, capture, local, markers):
     from taichi_forge.graph import _graph
 
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
-    graph, args = build(choice=choice, mixed="ordered" if local else None)
+    graph, args = build(choice=choice, mixed="ordered" if local else None, markers=markers)
+    assert (graph._instance._observation_arena._grouped is not None) == markers
     bound = graph.bind(args)
     if local:
         busy = graph._instance._exclusive_internal_completion = BusyWorkspace()

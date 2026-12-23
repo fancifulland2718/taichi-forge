@@ -1061,7 +1061,9 @@ class _GroupedObservationLayout:
                 stop = start + len(names)
                 ranges[node.name, key] = slice(start, stop)
                 sizes[key] = dtype, stop
-        if len(sizes) == len(ranges):
+        # Saving just one or two copies did not repay view preparation
+        # and replay costs on small retry queues. Keep their usual buffers.
+        if len(ranges) - len(sizes) < 3:
             return None
         return cls(sizes, ranges, packet_bytes)
 
