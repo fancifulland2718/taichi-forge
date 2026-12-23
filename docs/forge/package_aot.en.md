@@ -82,6 +82,19 @@ An independent arithmetic edit can leave caller code and its original import key
 
 Changes to argument or result types, or edits to a helper already inlined into a caller, can require rebuilding affected entries. Class kernel edits can reuse recorded receiver and template bindings. Resource declarations and template choices can require a full build. If the recipe fixes the entire invocation, it can call `recipe.reuse(previous_output)` before importing the engine. On a miss, pass the same recipe to the exporter at the new destination. Recipes that use numerical source text or annotations to configure other entries should pass a cache directory for those builds.
 
+A Host loop can enumerate legal template combinations as immutable tuples. With template parameters `scale` and `negate` and an ordinary scalar `x`, these calls declare two combinations.
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((2, True), (3, False), (2, True)):
+        scale, negate = row
+        result.append(self.evaluate(x, scale, negate))
+    return result
+```
+
+All three calls execute in order. A Host method receiving a whole row can unpack it at the same arity or read a fixed index. Unless another call declares `(2, False)`, the package rejects it. Swapping the two distinct rows' flags changes the allowed combinations even though each column has the same set of values. Multiple legal combinations can share a numerical implementation.
+
 Edits can span public roots. With a stable module inventory, the unified linker can rebuild existing modules together with consumers of their compile-time bindings. The `rebuilt_modules` producer statistic lists the selection. A Host-only projection keeps the complete `code.tcm` unchanged. A private update can contribute zero numerical entries. The published package still requires at least one supported kernel. A change to shared storage, cross-module dispatch or the import scope can still require the full producer.
 
 A unified recipe may pass `wheel_sources=("scene/loader.py",)` for public Python files shipped from the numerical source tree. Use this for modules whose source the recipe reads exclusively for wheel assembly unless they are part of the exported definition closure. The Host wheel tracks their contents. The numerical export tracks file additions and removals, and also tracks contents when the exported definitions include the module. Declare files read directly by build scripts, including dynamic reads of configuration, in `inputs`.
