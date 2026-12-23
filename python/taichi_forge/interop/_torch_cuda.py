@@ -12,6 +12,7 @@ from taichi_forge.lang import _torch_saved, impl
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray
 from taichi_forge.lang.enums import AutodiffMode
 from taichi_forge.lang.matrix import MatrixNdarray, MatrixType, VectorNdarray
+from taichi_forge.lang.util import _reuse_traceback_formatting
 from taichi_forge.types import ndarray_type, primitive_types, template
 from taichi_forge.types.utils import is_signed
 
@@ -362,7 +363,8 @@ def torch_cuda_submission(device=None, inputs=(), *, reads=()):
                 value.record_stream(default)
             # A saved DLPack alias can have its own version counter.
             # Let save hooks watch overlapping declared inputs as well.
-            with _torch_saved._ReadStage(reads) if reads else nullcontext():
+            # Workspace growth can allocate many arrays with common call sites.
+            with _torch_saved._ReadStage(reads) if reads else nullcontext(), _reuse_traceback_formatting():
                 yield caller if switch else None
 
 
