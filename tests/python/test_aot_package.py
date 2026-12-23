@@ -25665,6 +25665,51 @@ def copy_even(source: ti.types.ndarray(ti.f32, 1), output: ti.types.ndarray(ti.f
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_temporary_host_shapes_keep_live_extents(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+@ti.kernel
+def sample(src: ti.types.ndarray(ti.i32, 2), out: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
+    for i in range(out.shape[0]):
+        out[i] = src[i, src.shape[1] - 1] + bias * src.shape[1]
+""", initializer="from .model import sample\n")
+    path = tmp_path / "dynamic"
+    ti.aot.export_package(package, path, arch=[ti.cfg.arch], artifact_format="unified-bc-library")
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, load_package(runtime, path) as code:
+        sample = code.host.sample
+        for step, (rows, width) in enumerate(((7, 4), (3, 11), (7, 4), (2, 1))):
+            src = np.arange(rows * width, dtype=np.int32).reshape(rows, width) + step
+            out = np.empty(rows, dtype=np.int32)
+            with ti.compile_profile() as profile:
+                sample(src, out, step)
+            np.testing.assert_array_equal(out, src[:, -1] + step * width)
+            compiled = any(row["path"].endswith("cpp.compile.kernel")
+                           for row in profile.records(include_python=False))
+            assert compiled == (step == 0)
+        with pytest.raises(ValueError, match="overlapping"):
+            sample(src, src.ravel(), 1)
+        # A persistent input still selects the usual specialized path. Its
+        # changing numerical width must not inherit a stale Host binding.
+        for width in (4, 11):
+            src = np.arange(5 * width, dtype=np.int32).reshape(5, width)
+            out = np.empty(5, dtype=np.int32)
+            with closing(runtime.ndarray("i32", src.shape)) as device:
+                device.from_numpy(src)
+                with ti.compile_profile() as profile:
+                    sample(device, out, 2)
+                assert any(row["path"].endswith("cpp.unified.prepare.compile")
+                           for row in profile.records(include_python=False))
+                np.testing.assert_array_equal(out, src[:, -1] + 2 * width)
+            sample(src, out, -1)
+            np.testing.assert_array_equal(out, src[:, -1] - width)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_host_buffers_preserve_types_and_reject_unproved_aliases(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, HOST_BUFFER_SOURCE, initializer="from . import model\n")
     original = sys.modules["definition_fixture.model"]

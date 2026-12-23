@@ -53,6 +53,14 @@ class HostBuffers:
                     )
             self.pending.append(dict(start=start, end=end, signature=signature, view=view, index=index))
 
+    def stages_all_arrays(self):
+        """Every storage argument is a fresh dense upload for this call."""
+        if not self.pending or self.contract["captures"] or self.contract.get("native_storage"):
+            return False
+        staged = {item["index"] for item in self.pending}
+        return all(index in staged or schema["kind"] in ("value", "compound")
+                   for index, schema in enumerate(self.contract["arguments"]))
+
     def __enter__(self):
         try:
             for item in self.pending:
