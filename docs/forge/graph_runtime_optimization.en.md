@@ -580,6 +580,51 @@ submissions. Use `--rounds 1` for a display every step. Compare construction,
 first step, steady completion and batch tail waits against the handwritten
 alternatives. One recording can still issue several command buffers.
 
+### Keep one flat graph with a large snapshot ring
+
+For example, a traversal can expand a fixed number of guarded levels,
+record a retry, then reuse the reached count for a two-hop display.
+Keep the probes in place even when a slow reader holds several exact
+tickets. With more than four slots, ordinary CUDA and Vulkan JIT graphs
+can replay the remaining commands together on a step without a snapshot.
+The retry still consumes this step's count. A history reader keeps the
+second scan live, as does a caller-owned output. A previous-step reader
+keeps the last definition live across submissions.
+
+This path covers flat kernel sequences with scalar observations, including
+a snapshot before the first write. The same public scalar ndarray can
+be declared again across segments when rank, dtype and gradient contract
+agree. Every use keeps its original argument checks. A device choice,
+an explicit recipe or a provider-owned command retains its own rules.
+
+On Vulkan, a joined flat payload can also record the sampling step.
+Exclusive storage protects a single shared recording. Otherwise the
+first four distinct destinations get one recording each. Later destinations
+use the original segments without evicting a recording or reducing ticket
+capacity. CUDA keeps its existing sampling path. Exact tickets can still
+cause backpressure. A display request with no free slot remains pending.
+
+Set `TI_GRAPH_OBSERVATION_SLOTS=8` before starting each process.
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --samples 96 --modes unrolled_ordered unrolled unrolled_public unrolled_single
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 96 --modes guarded_ordered guarded guarded_single
+```
+
+The `unrolled` and `guarded` pairs maintain separate entries and shared
+state. Their `_single` counterparts keep default exclusive storage.
+Use `_ordered` only on a single ordered stream without other users.
+These examples keep the handwritten expansion or guards. One graph
+removes the second entry and the application switch for display steps.
+Try `--rounds 1` for frequent display or `--off` to suppress it.
+For the queue, add `--history` for a mandatory reader or replace
+`--resume` with `--carry --stream` for fixed-size state.
+
+Compare one mode per fresh process. On one RTX 5090 the CUDA queue's
+median step fell from 145 to 136 µs versus segmented replay, while
+construction and first use raised the 769-step average from 621 to
+643 µs. The pair averaged 696 µs. A short run can favor fewer recordings.
+
 ### Keep a count for the next submission
 
 When a private scalar is read before its first complete definition, the last

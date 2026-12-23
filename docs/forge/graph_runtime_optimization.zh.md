@@ -496,6 +496,40 @@ python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial 
 不能据此推断物理提交次数。用 `--rounds 1` 逐步显示。与手写方案比较时，
 请分别检查构造、首步、稳态完成和批尾等待。一次录制仍可能提交多个命令缓冲。
 
+### 用一张普通图保留更多精确结果
+
+例如，队列按固定上限展开有保护的遍历层，记录重试，再把到达数的存储用于显示
+两跳范围。慢读者持有多份精确票据时，也可以把观测留在原处。超过四槽时，CUDA
+和 Vulkan 的普通 JIT 图在未采样步可以一起回放保留下来的命令。重试仍读取当步
+到达数。保存历史或向应用公开计数器时，两跳扫描也须执行。跨步读者会保留前一步
+的末次定义。
+
+这条路径适用于普通内核和标量观测组成的平直序列，允许在首次写入前观测。跨段重新
+声明同名公开零维数组时，要核对维度、类型和梯度要求。每次调度仍保留原参数检查。
+包含设备分支、显式配方或外部提供方命令的图沿用各自的准入规则。
+
+在 Vulkan 上，未采样命令可合并的普通图还可以录制采样步。独占存储保护一份共享
+录制。没有独占存储时，为前四个不同的快照目标各保留一份录制。后续目标沿用原分段，
+不驱逐已有录制，也不减少可用槽数。CUDA 沿用已有采样路径。逐份保留精确结果仍会
+有背压。槽位已满时，尚未满足的显示请求会保留到以后。
+
+启动进程前设置 `TI_GRAPH_OBSERVATION_SLOTS=8`。
+
+```sh
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --samples 96 --modes unrolled_ordered unrolled unrolled_public unrolled_single
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 96 --modes guarded_ordered guarded guarded_single
+```
+
+`unrolled` 和 `guarded` 分别用两个入口共享状态。带 `_single` 的单图保留默认独占。
+仅在单一有序流且无其他使用者时选择 `_ordered`。例子仍使用手写展开或保护条件。
+应用可以去掉第二个入口和按显示需求切换入口的逻辑。用 `--rounds 1` 逐步显示，
+用 `--off` 停止显示。队列加 `--history` 可保留每步读者，或把 `--resume` 换成
+`--carry --stream` 以固定状态大小。
+
+要比较准备代价，每个进程只运行一种模式。单张 RTX 5090 的 CUDA 队列对照中，
+整步中位数从原分段的 145 降到 136 微秒，计入构建和首步后，769 步均摊从
+621 升至 643 微秒，双图为 696 微秒。短作业仍可能适合较少的录制。
+
 ### 为下一步保留计数
 
 若首次完整覆写私有标量前有读者，它可能需要上次提交的末次写入。入口观测和
