@@ -946,12 +946,12 @@ class _GraphObservationState:
         return True
 
 
-def _with_probe_frame(prepared, slot, spec, *, capture):
+def _with_probe_frame(prepared, slot, declarations, *, capture):
     if "probe" not in slot:
-        bindings, _ = _materialize_graph_internal_bindings(spec._probe_bindings)
+        bindings, _ = _materialize_graph_internal_bindings(declarations)
         flattened = _GraphRunContext()._flatten_runtime_args(bindings)
         slot.update(probe=bindings, probe_frame=flattened,
-                    probe_bytes=_graph_internal_storage_bytes(spec._probe_bindings), probe_captures=0)
+                    probe_bytes=_graph_internal_storage_bytes(declarations), probe_captures=0)
     # Never mutate the canonical arguments of a published BindingVersion.
     frame = prepared.flattened_args
     return replace(
@@ -1017,12 +1017,12 @@ class _GraphObservationArenaLease:
     def probe_available(self):
         return _probe_available(self._state._slot)
 
-    def with_local_probe(self, prepared, spec):
+    def with_local_probe(self, prepared, declarations):
         # Reclamation of this slot already requires completion, including
         # discarded samples. Keep scratch out of the packed readback sources.
         slot = self._state._slot
         self._using_probe = True
-        return _with_probe_frame(prepared, slot, spec, capture=True)
+        return _with_probe_frame(prepared, slot, declarations, capture=True)
 
     def enqueue_tail_readback(self):
         if self._state is not None:
@@ -22275,6 +22275,19 @@ class Graph:
         if bounded_snapshots and isinstance(executable, _GraphExecutable):
             executable.prepare_probe_region()
         self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(self._instance._executable)
+        # Joined CUDA choices already record each capture slot separately.
+        # Keep ordered state (including any previous-step reader) at its
+        # original address. Only the exclusive snapshot outputs can move,
+        # and every one needs its own full-overwrite proof. The idle plan
+        # must already qualify to run without that workspace.
+        self._choice_probes = None
+        if (bounded_snapshots and self._optional_snapshot_workspace and names
+                and isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None
+                and not self._slot_local_probes):
+            exclusive = {name: value for name, value in self._spec._probe_bindings.items()
+                         if value.exclusive_submission}
+            if exclusive and exclusive.keys() <= self._spec._fresh_snapshot_outputs:
+                self._choice_probes = exclusive
         # Keep the capture address stable on straight CUDA replays.
         # An idle replay has its own cache. When one of several writes
         # feeds a current reader, it can borrow fresh scratch independently.
@@ -23203,7 +23216,8 @@ class Graph:
                 # the slot first: if the ring is full, preserve the oldest
                 # result before reusing any address. Only displays may skip.
                 rotate_scratch = automatic_lane and admission is None and wait_mode == "default"
-                rotate_capture = rotate_scratch and self._slot_local_probes
+                choice_capture = self._choice_probes is not None and control_serial is not None
+                rotate_capture = rotate_scratch and (self._slot_local_probes or choice_capture)
                 exact_probe = (
                     (observations is True or shared) and rotate_capture and self._contains_structured_control_value
                 )
@@ -23217,7 +23231,9 @@ class Graph:
                 )
                 # Never replace the canonical fence when using local storage.
                 # A local address stays with its slot across consumer changes.
-                slot_capture = early_slot and observation_lease is not None and self._slot_local_probes
+                slot_capture = early_slot and observation_lease is not None and (
+                    self._slot_local_probes or choice_capture
+                )
                 local_probe = slot_capture and (
                     (not self._reuse_idle_probes or observation_lease.probe_available)
                     if observation_lease.has_probe else not self._instance.exclusive_internal_storage_available
@@ -23287,9 +23303,10 @@ class Graph:
                         binding_version=binding_version,
                     )
                     if borrowed_probe is not None:
-                        prepared = _with_probe_frame(prepared, borrowed_probe, self._spec, capture=False)
+                        prepared = _with_probe_frame(prepared, borrowed_probe, self._spec._probe_bindings, capture=False)
                     elif local_probe:
-                        prepared = observation_lease.with_local_probe(prepared, self._spec)
+                        declarations = self._choice_probes if choice_capture else self._spec._probe_bindings
+                        prepared = observation_lease.with_local_probe(prepared, declarations)
                     elif (
                         observation_lease is not None
                         and workspace_lane is None

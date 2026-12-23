@@ -121,7 +121,20 @@ def consume(counter: S, flag: S, total: S, tag: ti.template()):
     flag[None] = -2
 
 
-def build(*, audit_condition=False, choice=None, extra_arm_checks=0, **options):
+@ti.kernel
+def carry_total(starts: S, total: S, prior: S, seen: S):
+    seen[None] = 0
+    if starts[None] > 1:
+        seen[None] = prior[None]
+    prior[None] = total[None]
+
+
+@ti.kernel
+def display_total(total: S, score: S):
+    score[None] = 2 * total[None]
+
+
+def build(*, audit_condition=False, choice=None, extra_arm_checks=0, mixed=None, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -161,6 +174,14 @@ def build(*, audit_condition=False, choice=None, extra_arm_checks=0, **options):
             builder.switch(decision, arms, selector=flag)
     else:
         builder.dispatch(finish, count, total)
+    if mixed:
+        prior = builder.private_ndarray("prior", ti.i32, (), exclusive_submission=mixed == "exclusive")
+        args["seen"] = ti.ndarray(ti.i32, shape=())
+        seen = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "seen", ti.i32, ndim=0)
+        builder.dispatch(carry_total, starts, total, prior, seen)
+        score = builder.private_ndarray("score", ti.i32, ())
+        builder.dispatch(display_total, total, score)
+        builder.observe(score, seen, name="display")
     builder.observe(count, total)
     return builder.compile(), args
 
@@ -543,18 +564,95 @@ def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):
     graph.close()
 
 
+class BusyWorkspace:
+    waits = 0
+
+    def done(self):
+        return self.waits > 0
+
+    def wait(self):
+        self.waits += 1
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_choice_moves_only_fresh_exclusive_display_output(monkeypatch, choice):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice, mixed="ordered")
+    assert set(graph._choice_probes) == {"score"}
+    bound = graph.bind(args)
+    first = graph.submit(bound)
+    first.wait()
+    instance = graph._instance
+    busy = instance._exclusive_internal_completion = BusyWorkspace()
+    held = [(first, 10, 0)]
+    total = 10
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*args):
+        serial = begin(*args)
+        policy.masked = bool(i % 2)
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    for i in range(16):
+        limit = (0, 2, 8, 10)[i % 4]
+        args["limit"].fill(limit)
+        capture = i % 5 != 2
+        if capture:
+            graph.request_observation()
+        ticket = graph.submit(bound, observations="exact_and_requested" if capture else False)
+        ticket.wait()
+        prior = total
+        total += min(limit, 8) + (20 if limit >= 8 else 10)
+        assert args["seen"][None] == prior and args["total"][None] == total
+        if capture:
+            slot = ticket._observation._slot
+            assert set(slot["probe"]) == {"score"} and slot["probe_bytes"] == 4
+            assert slot["probe"]["score"] is not instance._fixed_runtime_args["score"]
+            assert graph.poll_observations().values["display"] == dict(score=2 * total, seen=prior)
+            held.append((ticket, total, prior))
+    assert instance._exclusive_internal_completion is busy and not busy.waits
+    # Dictionary calls still use canonical scratch and consume its fence.
+    graph.submit(args).wait()
+    assert busy.waits == 1
+    graph.close()
+    for ticket, value, previous in reversed(held):
+        assert ticket.observations()["display"] == dict(score=2 * value, seen=previous)
+
+
+@pytest.mark.parametrize("slots,mixed", [(1, "ordered"), (5, "ordered"), (3, "exclusive")])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_choice_keeps_canonical_fence_for_carried_exclusive_or_unsupported_ring(monkeypatch, slots, mixed):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(slots))
+    graph, args = build(choice="switch", mixed=mixed)
+    assert graph._choice_probes is None
+    bound = graph.bind(args)
+    graph.submit(bound).wait()
+    busy = graph._instance._exclusive_internal_completion = BusyWorkspace()
+    ticket = graph.submit(bound)
+    assert ticket.observations()["display"] == dict(score=40, seen=10)
+    assert busy.waits == 1
+    graph.close()
+
+
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @pytest.mark.parametrize("launched", [False, True])
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("capture,local", [(False, False), (True, False), (True, True)])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked, capture):
+def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launched, masked, capture, local):
     from taichi_forge.graph import _graph
 
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
-    graph, args = build(choice=choice)
+    graph, args = build(choice=choice, mixed="ordered" if local else None)
     bound = graph.bind(args)
+    if local:
+        busy = graph._instance._exclusive_internal_completion = BusyWorkspace()
     args["limit"].fill(3)
     policy = graph._control_policy
     begin = policy.begin
@@ -596,8 +694,13 @@ def test_joined_choice_failure_never_repeats_prefix(monkeypatch, choice, launche
     assert not policy.masked and policy.disabled == (not launched)
     assert args["starts"][None] == 1 and args["checks"][None] == 6
     assert args["total"][None] == 13 and args["flag"][None] == -2
+    if local:
+        assert not busy.waits and graph._instance._observation_arena._slots[0]["probe_bytes"] == 4
     args["limit"].fill(11)
-    assert graph.submit(bound).observations()["observation"] == dict(counter=-1, total=41)
+    recovered = graph.submit(bound).observations()
+    assert recovered["observation"] == dict(counter=-1, total=41)
+    if local:
+        assert recovered["display"] == dict(score=82, seen=13)
     assert args["starts"][None] == 2 and args["checks"][None] == 17
     graph.close()
 
