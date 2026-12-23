@@ -189,10 +189,11 @@ def make_case(a, ops, mode, schedule, steps, storage=None, *, maskable=False):
 class Case:
     def __init__(self, a, mode, ops, schedule, steps):
         self.label = mode
-        # Both controls use the same mask-safe loop. Only adaptive allows
-        # the normal runtime to compare schedules at existing batch waits.
+        # Same mask-safe loop. Isolate the terminal arm trial by allowing
+        # the loop comparison alone at the same batch waits.
         conditional = mode.startswith("conditional_")
-        adaptive = mode.startswith("adaptive_")
+        loop_only = mode.startswith("looponly_")
+        adaptive = loop_only or mode.startswith("adaptive_")
         if conditional or adaptive:
             mode = mode.split("_", 1)[1]
         tail_only = mode.startswith("tail_")
@@ -223,6 +224,8 @@ class Case:
                 self.g, self.bound, self.data = make_case(*params)
         else:
             self.g, self.bound, self.data = make_case(*params)
+        if loop_only and self.g._control_policy is not None:
+            self.g._instance._executable._trial_decision = None
         if mode in ("pair", "guarded_pair", "unrolled"):
             self.idle, self.plain, _ = make_case(*params, storage=self.data)
         self.build_ms = (perf_counter_ns() - start) / 1e6
@@ -266,7 +269,11 @@ class Case:
         host = sum(m.observation_host_readback_bytes for m in memory)
         assert host == stats["delivered"] * 32 == (0 if a.off else a.samples + 1) * 32
         policy = self.g._control_policy
-        comparison = dict(eligible=policy is not None, masked_batches=policy.masked_batches if policy else 0,
+        # Inspect caches only after the last timed wait. A prepared trial
+        # need not be the schedule selected for subsequent batches.
+        arm_trial = any(getattr(n, "_trial_arm_cache", None) is not None for n in self.g._spec.structured_control_nodes)
+        comparison = dict(eligible=policy is not None, arm_trial=arm_trial,
+                          masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
         counters = []
@@ -357,7 +364,7 @@ def main():
                             "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered",
                             "tail_direct", "tail_reuse_ordered", "public", "segmented_public",
                             "conditional_direct", "adaptive_direct", "conditional_reuse_ordered",
-                            "adaptive_reuse_ordered", "conditional_public", "adaptive_public"))
+                            "adaptive_reuse_ordered", "looponly_reuse_ordered", "conditional_public", "adaptive_public"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)

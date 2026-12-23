@@ -46,7 +46,8 @@ class Case:
     def __init__(self, a, label, loads, steps):
         self.label = label
         conditional = label.startswith("conditional_")
-        adaptive = label.startswith("adaptive_")
+        loop_only = label.startswith("looponly_")
+        adaptive = loop_only or label.startswith("adaptive_")
         if conditional or adaptive:
             label = label.split("_", 1)[1]
         tail_only = label.startswith("tail_")
@@ -88,6 +89,8 @@ class Case:
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         else:
             self.g, self.bound, self.data = build(*params, coverage=True, **options)
+        if loop_only and self.g._control_policy is not None:
+            self.g._instance._executable._trial_decision = None
         if label == "late":
             self.g._start_idle_probe = False
         if label.endswith("_wait"):
@@ -130,7 +133,11 @@ class Case:
         assert host == (32 + 4 * a.active_change + 12 * a.entry) * stats["delivered"]
         np.testing.assert_array_equal(self.data["field"].to_numpy(), fields[timed - 1])
         policy = self.g._control_policy
-        comparison = dict(eligible=policy is not None, masked_batches=policy.masked_batches if policy else 0,
+        # Inspect caches only after the last timed wait. A prepared trial
+        # need not be the schedule selected for subsequent batches.
+        arm_trial = any(getattr(n, "_trial_arm_cache", None) is not None for n in self.g._spec.structured_control_nodes)
+        comparison = dict(eligible=policy is not None, arm_trial=arm_trial,
+                          masked_batches=policy.masked_batches if policy else 0,
                           decisions=policy.decisions if policy else 0, disabled=bool(policy and policy.disabled),
                           period=len(policy._pattern) if policy else 0)
         counters = []
@@ -150,7 +157,7 @@ class Case:
                 np.testing.assert_array_equal(self.data["x"].to_numpy(), refs[i % len(refs)][1])
                 count, _, pending = refs[i % len(refs)][0]
                 assert self.data["predicate"][None] == pending
-                if self.label.startswith(("conditional_", "adaptive_")):
+                if self.label.startswith(("conditional_", "adaptive_", "looponly_")):
                     assert self.data["count"][None] == count
                 if self.label in ("public", "segmented_public", "branch_public"):
                     assert self.data["above"][None] == np.count_nonzero(fields[i] > np.float32(DISPLAY_THRESHOLD))
@@ -193,7 +200,8 @@ def main():
                             "ordered", "ordered_high", "guarded_ordered", "hand_ordered",
                             "guarded_wait", "block_wait", "segmented", "segmented_ordered", "idle", "idle_ordered",
                             "tail_direct", "tail_ordered", "public", "segmented_public",
-                            "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered"))
+                            "conditional_direct", "adaptive_direct", "conditional_ordered", "adaptive_ordered",
+                            "looponly_ordered"))
     p.add_argument("--fixed-thresholds", action="store_true", help="Use Graph private scalar thresholds")
     p.add_argument("--active-change", action="store_true", help="Show the change in active count and both ratios")
     p.add_argument("--entry", action="store_true", help="Observe step and cleanup markers before any work")
