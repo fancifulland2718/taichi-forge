@@ -244,6 +244,29 @@ remain available on rejection. Once execution starts, an error can
 leave partial writes. Keep bindings stable throughout the batch and
 order independent work through its last use.
 
+A Torch hook may also save a value **after** the first clear or input
+copy. With `batch_reentrant_reservations`, the batch checks new reservations
+before later kernels and individual clears, including after input packing.
+A read of an already completed output is allowed if no later write overlaps
+it. A native target exported mid-batch can no longer be cleared through
+an unversioned native write. These checks cover boundaries between operations.
+Callers still own ordering inside a Torch operation and writes outside Forge.
+
+Catch `ti.interop.TorchCudaReservedWriteError` (a `RuntimeError`) to identify
+a possible write to a reserved range. A late failure leaves earlier work
+submitted and consumes active deferred inputs. Finish the reader on its
+collecting stream and recreate consumed inputs before any retry. Replay only
+a known restartable operation or restore the affected state first. The
+exception alone cannot tell you how far the batch ran.
+
+Run `python benchmarks/torch_cuda_batch_reentry.py` to compare three ways
+to observe a workspace before its next write. With a protected borrow, the
+example consumes the saved value and resubmits just the blocked final kernel.
+When the save can be redirected, `torch_cuda_saved_group(protect=True,
+snapshot=(value,))` copies overlapping saves and reports `snapshot_bytes`.
+An explicit clone also preserves the gradient. Both copy paths avoid
+resubmission. A snapshot does not redirect a separate fixed workspace alias.
+
 Run `python benchmarks/torch_cuda_mixed_batch.py` to time alternating
 shapes with six native arrays, a Torch input and a Torch output. Compare
 the same command on the default stream and on a separate caller stream.

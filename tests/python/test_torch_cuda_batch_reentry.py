@@ -59,7 +59,7 @@ def test_new_save_between_clear_or_pack_and_kernel_keeps_gradient(native, pack):
 
     hook = _after_first(torch, torch.Tensor.copy_ if pack else torch.Tensor.zero_, save)
     with ti.interop.torch_cuda_saved_group(protect=True) as group, hook:
-        with pytest.raises(RuntimeError, match="reserved"):
+        with pytest.raises(ti.interop.TorchCudaReservedWriteError, match="reserved"):
             launch(commands, pack_inputs=pack)
     assert group.saved_count == 1 and not group.snapshot_bytes
     assert read.closed and visible.eq(3).all()
@@ -92,7 +92,7 @@ def test_new_read_between_zero_targets_orders_partial_failure(pipeline):
     scope = ti.interop.torch_cuda_pipeline() if pipeline else nullcontext()
     with torch.cuda.stream(caller), scope as pipe:
         launch = pipe.launch_batch if pipeline else ti.interop.launch_torch_batch
-        with _after_first(torch, torch.Tensor.zero_, observe), pytest.raises(RuntimeError, match="reserved"):
+        with _after_first(torch, torch.Tensor.zero_, observe), pytest.raises(ti.interop.TorchCudaReservedWriteError, match="reserved"):
             launch([(ti.interop.torch_cuda_zero, (first, second))])
         if pipeline:
             with torch.cuda.stream(other), pipe.access(reads=(first, loans[0])) as (a, b):
@@ -173,9 +173,30 @@ def test_prior_reservation_blocks_later_packing_before_copy(monkeypatch):
     commands = [(ti.interop.torch_cuda_zero, (prefix,)), (copy, (src, dst))]
     with _after_first(torch, torch.Tensor.zero_, observe), monkeypatch.context() as patch:
         patch.setattr(torch.Tensor, "copy_", unexpected)
-        with pytest.raises(RuntimeError, match="reserved"):
+        with pytest.raises(ti.interop.TorchCudaReservedWriteError, match="reserved"):
             ti.interop.launch_torch_batch(commands, pack_inputs=True)
     assert not prefix.count_nonzero() and dst.eq(5).all()
     loans.pop().close()
     assert ti.interop.launch_torch_batch(commands, pack_inputs=True) == src.nbytes
     torch.testing.assert_close(dst, src)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_write_conflict_type_preserves_unrelated_callback_failure():
+    torch = _torch()
+    assert ti.interop.capabilities()["providers"]["torch_cuda"]["batch_reentrant_reservations"]
+    assert issubclass(ti.interop.TorchCudaReservedWriteError, RuntimeError)
+    x = torch.ones(32, device="cuda")
+    loan = ti.interop.defer_torch_cuda_read(x)
+    with pytest.raises(ti.interop.TorchCudaReservedWriteError):
+        ti.interop.torch_cuda_zero(x)
+    loan.close()
+    failure = RuntimeError("reserved by application")
+
+    def fail():
+        raise failure
+
+    with _after_first(torch, torch.Tensor.zero_, fail), pytest.raises(RuntimeError) as error:
+        ti.interop.torch_cuda_zero(x)
+    assert error.value is failure and not isinstance(error.value, ti.interop.TorchCudaReservedWriteError)
+    assert not x.count_nonzero()

@@ -87,6 +87,7 @@ def capabilities():
         "deferred_read_packing": True,
         "deferred_batch_read": True,
         "batch_zero": True,
+        "batch_reentrant_reservations": True,
         "strided_deferred_read": True,
         "declared_access": True,
         "reads_across_stages": True,
@@ -2927,6 +2928,8 @@ def launch_torch_batch(commands, *, pack_inputs=False):
     by earlier operations are checked before subsequent kernels and
     individual clears, including after input packing. A late conflict
     leaves prior work submitted and consumes active deferred reads.
+    Catch TorchCudaReservedWriteError for a possible write to a
+    reserved range. The exception alone does not imply a safe retry.
     Keep all bindings stable through submission.
 
     A deferred read can occupy multiple proven read-only slots in one

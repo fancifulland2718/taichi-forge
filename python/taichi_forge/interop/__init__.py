@@ -47,6 +47,7 @@ from ._vulkan import (
     capabilities as _vulkan_capabilities,
     import_vulkan_external_buffer,
 )
+from taichi_forge.lang._torch_saved import ReservedWriteError as TorchCudaReservedWriteError
 from taichi_forge_runtime.aot import (
     VulkanExternalBufferDescriptor,
     VulkanExternalReadyGate,
@@ -94,6 +95,7 @@ def capabilities():
 
 __all__ = [
     "ReadbackTicket",
+    "TorchCudaReservedWriteError",
     "TorchVulkanBuffer",
     "TorchVulkanView",
     "vulkan_access",
