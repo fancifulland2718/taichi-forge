@@ -1459,17 +1459,16 @@ class _BorrowedResult:
         self.remaining = 1
         self.tails = None
 
-    def fork(self):
-        if self.tails is None:
-            self.versions = tuple(value._version for value in self.fresh)
-            self.tails = {}
-        self.remaining += 1
+    def share(self, guards):
+        # The retirement callback owns the same loan list. Pinning the
+        # companions through all readers also covers allocator lifetime.
+        self.loans.extend(guards)
+        self.fresh = ()
+        self.tails = {}
 
     def prepare(self, current):
         for loan in self.loans:
             loan._resolve()
-        if self.tails is not None and any(v._version != version for v, version in zip(self.fresh, self.versions)):
-            raise RuntimeError("A shared worker result changed version before consumption")
         if self.worker != current.cuda_stream:
             current.wait_event(self.ready)
         for value in self.fresh:
@@ -1683,10 +1682,28 @@ class _CudaRetirements:
         """
         with self._operation():
             self._check_tickets(tickets)
+            keys = tuple(self._tickets[t] for t in tickets)
             copies = tuple(object() for _ in tickets)
-            for ticket, copy in zip(tickets, copies):
-                key = self._tickets[ticket]
-                self._borrowed[key].fork()
+            # A worker allocation becomes shared too. A checked Forge
+            # write need not change a Torch version counter. Reserve every
+            # such span before publishing any additional ticket.
+            guards = {}
+            try:
+                for key in keys:
+                    group = self._borrowed[key]
+                    if group.tails is None and key not in guards:
+                        guards[key] = []
+                        for value in group.fresh:
+                            guards[key].append(_DeferredRead(value.detach()))
+            except BaseException:
+                for loans in guards.values():
+                    for loan in loans:
+                        loan.close()
+                raise
+            for key, loans in guards.items():
+                self._borrowed[key].share(loans)
+            for key, copy in zip(keys, copies):
+                self._borrowed[key].remaining += 1
                 self._tickets[copy] = key
             return copies
 

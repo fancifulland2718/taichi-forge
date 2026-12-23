@@ -184,3 +184,59 @@ def test_fork_bad_batch_and_version_conflict_are_recoverable(which):
             result = value.sum()
         q.drain()
     assert result.item() == 64 and sorted(calls) == [1, 2]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_fork_protects_fresh_results_against_checked_forge_writes():
+    torch = _torch()
+
+    @ti.kernel
+    def overwrite(v: ti.types.ndarray(ti.i32, 1)):
+        for i in v:
+            v[i] = 9
+
+    x = torch.full((32,), 3, device="cuda", dtype=torch.int32)
+    worker, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.torch_cuda_retirements() as q:
+        t = q.final_borrow(worker, lambda v: (v[::2], v + 1), x, cleanup=lambda: None)
+        (u,) = q.fork(t)
+        with q.consume(t) as ((_, companion),):
+            with pytest.raises(RuntimeError, match="reserved"):
+                ti.interop.launch_torch_batch([(overwrite, (companion,))])
+            before = companion.sum()
+        with torch.cuda.stream(reader), q.consume(u) as ((_, companion),):
+            after = companion.sum()
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(companion,)):
+            pytest.fail("consumer completion is unconfirmed")
+        q.drain()
+        # Probe guard removal only. Production consumers must not escape views.
+        ti.interop.launch_torch_batch([(overwrite, (companion,))])
+    assert before.item() == after.item() == 128 and companion.eq(9).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_fork_reservation_failure_does_not_publish_partial_batch(monkeypatch):
+    from taichi_forge.interop import _torch_cuda
+
+    torch = _torch()
+    x, y = torch.ones(64, device="cuda"), torch.ones(32, device="cuda")
+    worker = torch.cuda.Stream()
+    seen = []
+    original = _torch_cuda._DeferredRead._pin
+
+    def pin(loan, value):
+        if seen:
+            raise LookupError("pin")
+        seen.append(value)
+        return original(loan, value)
+
+    with ti.interop.torch_cuda_retirements() as q:
+        a, b = [q.final_borrow(worker, lambda v: (v, v + 1), src, cleanup=lambda: None) for src in (x, y)]
+        with monkeypatch.context() as patch, pytest.raises(LookupError, match="pin"):
+            patch.setattr(_torch_cuda._DeferredRead, "_pin", pin)
+            q.fork(a, b)
+        with ti.interop.torch_cuda_access(writes=tuple(seen)):
+            pass
+        q.discard(a, b)
+        q.drain()
+        assert not q.pending
