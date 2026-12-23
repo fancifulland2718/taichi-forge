@@ -875,7 +875,23 @@ requires a matching recording or a fresh capture. An independent IF may
 reuse the loop predicate after its last read. A SWITCH containing the
 loop in its condition still requires distinct control allocations.
 
-Active snapshots retain the segmented schedule and its slot protection.
+On a sampled step, an admitted joined loop can include the original
+observation packs in the same CUDA graph for rings of one to four slots.
+It records the complete sequence, including producers omitted on idle
+steps. A pack between the loop and the branch stays before the latch.
+Forge counts physical pack dispatches, each of which can read up to four
+values. Each loop schedule retains at most one cache per slot in addition
+to its idle cache. Larger rings, ambiguous bindings and unsupported native
+libraries retain separate submissions. Existing admission, readback and
+overwrite rules protect every slot on both paths.
+
+For a stable published binding, Forge can prepare the idle recording's
+array and scalar arguments once. The binding version owns the converted
+values and their Python owners. Updates prepare another version before
+publication. A slot overlay, borrowed scratch or active observation uses
+the current frame instead. Each submission still checks access rights,
+runtime resources and allocation signatures before replay.
+
 If preparation declines before launch, trials stop and the ordinary route
 executes only the unlaunched work. This covers the whole step for a joined
 recording and just the arms for a separate branch. An exception after
@@ -923,7 +939,10 @@ and enabled (`adaptive_*`). Use `looponly_*` to vary only the loop and
 `separate_*` to include the terminal choice with separate recordings.
 Use `splitchoice_*` to join only the masked loop and keep the conditional
 choice separate. `fullcycle_*` uses that recording with the original
-12-cycle comparison. The projection modes use the same counted sweep.
+12-cycle comparison. Use `idleonly_*` for both joined idle schedules with
+per-call conversion, and `boundidle_*` to add prepared idle arguments.
+Both keep sampled steps segmented. `adaptive_*` enables both improvements.
+The projection modes use the same counted sweep.
 Use `--load-profile short` or `--load-profile long` to change early exits
 with a fixed budget. `reference_sweeps` reports useful iterations for each
 input, excluding inactive work issued by masked or unrolled schedules.
@@ -932,8 +951,11 @@ between zero and six useful sweeps every eight batches at the default
 budget. `reversed` starts the measured batches at full load instead.
 The benchmark checks `comparison.idle_choice` and
 `comparison.joined_conditional` after timing to identify successful
-joined masked and conditional launches. `comparison.arm_trial` also
-covers a separate masked arm cache. These flags do not identify the winner.
+joined masked and conditional launches on idle steps. Separate arm
+caches also count toward `comparison.arm_trial`. The
+`prepared_arguments` flag records successful binding preparation.
+`sampled_conditional_slots` and `sampled_masked_slots` count successful
+slot recordings for each route. These fields do not identify the winner.
 The guarded, unrolled and fused controls change the implementation.
 The default request rotates across eight positions in a batch. This
 takes 16 batches to recognize, then 48 to choose a clear winner or 96
@@ -1015,8 +1037,8 @@ setup and the first step. Compare within a row.
 | Projection | 342 / 288 / 627 | 188 / 97 / 608 | 150 / 101 / 373 | 81 / 78 / 115 |
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered splitchoice_reuse_ordered adaptive_reuse_ordered unrolled_ordered
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered splitchoice_ordered adaptive_ordered guarded_ordered
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered splitchoice_reuse_ordered idleonly_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered splitchoice_ordered idleonly_ordered guarded_ordered
 ```
 
 Both trial modes ran 56 conditional and 136 masked batches. The conditional
@@ -1030,12 +1052,55 @@ on projection, the mean fell from 378 to 364 µs while the worst batch
 average rose from 760 to 941 µs. Keep the fixed route for predictable
 scheduling. The comparison does not guarantee bounded latency.
 
+**Short steps with one rotating request per batch.** On Windows with an
+RTX 5090 and driver 610.88, interleave the modes over 192 eight-step
+batches after the first step. The table shows mean / P50 / P95 in µs per
+step from submission through the last wait and display poll. All three
+trials used 56 conditional and 136 masked batches. The hand-written
+graphs unroll retry or guard each projection sweep.
+
+| Work | Trials off | Idle join | + Prepared arguments | + Sampled join | Hand-written |
+| --- | --- | --- | --- | --- | --- |
+| Retry | 251 / 252 / 268 | 120 / 97 / 186 | 119 / 97 / 185 | 115 / 94 / 174 | 80 / 80 / 84 |
+| Projection | 180 / 178 / 190 | 84 / 68 / 117 | 81 / 66 / 117 | 77 / 67 / 107 | 55 / 54 / 61 |
+
+```bash
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --side 65 --budget 7 --samples 192 --modes conditional_reuse_ordered idleonly_reuse_ordered boundidle_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --size 256 --load-profile short --samples 192 --modes conditional_ordered idleonly_ordered boundidle_ordered adaptive_ordered guarded_ordered
+```
+
+Separate counts on sampled steps fell from seven backend submissions
+to one for retry and from four to one for projection. First capture
+can still wait. In fresh processes, comparing the idle join with both
+changes, known persistent storage grew from 3,600 to 4,584 bytes and
+from 4,844 to 5,932 bytes, excluding driver and host argument storage.
+Including setup over 1,537 steps, the means changed from 379 to 376 µs
+and from 378 to 346 µs. Faster submission can leave more of the batch
+for the final wait.
+
+With `--rounds 1` every step samples and waits. Neither route learned a
+preference. Means fell from 311 to 231 µs and from 242 to 206 µs, but
+the worst projection step rose from 369 to 1,874 µs. With eight steps
+and `--size 1048576 --load-profile reversed --samples 144`, the projection
+mean rose from 177 to 180 µs. Recording sampled steps adds overhead,
+and the effect on completion time depends on the workload.
+
+In a separate diagnostic, hold the joined route fixed after the usual
+policy entry. Interleave fixed conditional, fixed masked, automatic and
+hand-written modes. Short retry averaged 161 / 93 / 113 / 81 µs and
+short projection 198 / 96 / 131 / 80 µs. A fixed masked schedule still
+issued inactive work. With 16,777,216 items, a budget of 12 and only two
+useful sweeps across seven inputs, projection averaged 691 / 582 / 620 /
+622 µs over 112 batches. The slowest automatic batch averaged 1,113 µs
+per step. These measurements isolate the cost of switching routes on this
+machine. They do not establish a universal cutoff for early exit.
+
 Start with the binding if you want the comparison. On an eligible first
 capture, both schedules share one gated kernel registration for each
 condition and body kernel. The conditional graph holds the gate open.
 The masked graph keeps it open for the initial check and uses the device
 predicate for each iteration. The two schedules still have separate
-recordings. Preparation starts on the first submission, even for jobs
+recordings. Kernel preparation starts on the first submission, even for jobs
 that end before a comparison. Short jobs may finish sooner on a fixed
 route.
 

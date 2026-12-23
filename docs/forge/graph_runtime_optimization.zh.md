@@ -983,7 +983,17 @@ i32 选择器必须与实际绑定指向同一分配中偏移为零的四个字�
 匹配的录制或重新录制。独立 IF 可在循环谓词最后一次读取后复用它。
 若循环处于 SWITCH 条件内，两者的控制存储仍须分开。
 
-采样步保留分段调度和槽位保护。准备返回未发射时，停止试选，普通路径只执行
+采样步使用一至四槽时，符合合并条件的循环可以把原有快照打包一起录入 CUDA 图。
+使用完整计算序列，保留未采样时可省去的生产者。循环和分支之间的快照仍在锁存前打包。
+每个物理命令最多读取四个值，确定分支位置时按物理命令计数。每种循环除未采样缓存外，
+每槽最多一份缓存。更大的环形缓冲、绑定有歧义或原生库不支持时继续分段提交。
+两种路径沿用原有槽位准入、读回和覆盖规则。
+
+稳定绑定可以在发布时一次转换未采样录制所需的数组和标量，转换结果和原对象由绑定版本持有。
+更新时先准备新版本再发布。替换槽位、借用临时存储或实际采样时，仍使用当次参数。
+每次回放仍检查访问权、运行时资源和分配签名。
+
+准备返回未发射时，停止试选，普通路径只执行
 尚未发射的部分。合并录制对应整步，单独录制的分支只剩分支体。发射后抛错
 直接向上传递，不重放。
 
@@ -1011,13 +1021,17 @@ i32 选择器必须与实际绑定指向同一分配中偏移为零的四个字�
 以下两组基准在同一份允许掩码的循环上关闭（`conditional_*`）或允许（`adaptive_*`）
 试选。用 `looponly_*` 单独试选循环，用 `separate_*` 同时试选末端分支并保留分段录制。
 用 `splitchoice_*` 仅合并掩码循环，条件循环仍与末端选择分段。`fullcycle_*` 保留这种
-录制方式，沿用原 12 周期比较。投影各模式使用同一带计数器的扫描。
+录制方式，沿用原 12 周期比较。`idleonly_*` 合并两种循环的未采样步，逐次转换参数。
+`boundidle_*` 在此基础上预先转换稳定绑定。两者的采样步均分段。
+`adaptive_*` 同时启用参数复用与采样合并。投影各模式使用同一带计数器的扫描。
 用 `--load-profile short` 或 `--load-profile long` 在相同预算下改变提前退出
 比例。`reference_sweeps` 列出各输入所需轮数，不含掩码或展开路径上的空跑。
 使用默认轮次预算和八位置轮转时，`--load-profile alternating` 每八批在零轮与六轮间切换。
 `reversed` 将计时批次的第一组改成满载。计时后检查 `comparison.idle_choice` 和
-`comparison.joined_conditional`，分别表示掩码循环和条件循环成功发射过合并图。
-`comparison.arm_trial` 还涵盖分段掩码分支缓存的创建。这些标记都不能判定最终选择。
+`comparison.joined_conditional`，分别表示掩码循环和条件循环成功发射过未采样合并图。
+`comparison.arm_trial` 还涵盖分段掩码分支缓存的创建。
+`prepared_arguments` 表示绑定已完成参数准备。`sampled_conditional_slots` 和
+`sampled_masked_slots` 分别统计两种循环成功录制的采样槽数。这些标记都不能判定最终选择。
 手写保护、展开和融合对照改变了实现。
 默认每批轮换一次请求位置。覆盖八个位置需要 16 批确认周期，之后再用 48 批
 即可提前选择，完整比较需要 96 批。复核最快需要 32 批。
@@ -1084,8 +1098,8 @@ python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial 
 | 投影 | 342 / 288 / 627 | 188 / 97 / 608 | 150 / 101 / 373 | 81 / 78 / 115 |
 
 ```bash
-python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered splitchoice_reuse_ordered adaptive_reuse_ordered unrolled_ordered
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered splitchoice_ordered adaptive_ordered guarded_ordered
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --samples 192 --modes conditional_reuse_ordered splitchoice_reuse_ordered idleonly_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --samples 192 --modes conditional_ordered splitchoice_ordered idleonly_ordered guarded_ordered
 ```
 
 两种试选均执行 56 批条件循环和 136 批掩码循环。合并条件循环后，均值和 P95 降低，
@@ -1095,6 +1109,39 @@ python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial 
 投影改用 `--load-profile alternating --size 4194304 --samples 240` 时，均值从 378
 降至 364 微秒，最慢一批均摊却从 760 升至 941 微秒。需要可预测的调度时保留固定路径，
 试选无法保证延迟上界。
+
+**短任务，每批轮转请求一次。** Windows、RTX 5090、驱动 610.88。首步后各模式交错
+运行 192 批，每批八步。从提交到等完末张票据并轮询显示，按批均摊到每步。
+表中为均值 / P50 / P95，单位微秒。三种试选均执行 56 批条件循环和 136 批掩码
+循环。手写单图分别展开重试和逐轮保护投影扫描。
+
+| 任务 | 关闭试选 | 合并未采样步 | 再预备参数 | 再合并采样步 | 手写单图 |
+| --- | --- | --- | --- | --- | --- |
+| 重试 | 251 / 252 / 268 | 120 / 97 / 186 | 119 / 97 / 185 | 115 / 94 / 174 | 80 / 80 / 84 |
+| 投影 | 180 / 178 / 190 | 84 / 68 / 117 | 81 / 66 / 117 | 77 / 67 / 107 | 55 / 54 / 61 |
+
+```bash
+python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --side 65 --budget 7 --samples 192 --modes conditional_reuse_ordered idleonly_reuse_ordered boundidle_reuse_ordered adaptive_reuse_ordered unrolled_ordered
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --fixed-thresholds --size 256 --load-profile short --samples 192 --modes conditional_ordered idleonly_ordered boundidle_ordered adaptive_ordered guarded_ordered
+```
+
+独立计数显示，采样步的后端提交次数在重试中从 7 次降至 1 次，在投影中从 4 次
+降至 1 次。首次录制仍可能等待。各模式单独启动进程，从仅合并未采样步到两项
+改动都开启，已知常驻分别从 3600 增至 4584 字节、4844 增至 5932 字节，未计
+驱动和主机参数存储。计入准备后按 1537 步均摊，分别从 379 降至 376 微秒、
+378 降至 346 微秒。提交提前返回，批末等待可能随之增加。
+
+用 `--rounds 1` 逐步采样并等待，两种配置都未作出调度选择。均值分别从 311
+降至 231 微秒、242 降至 206 微秒，投影最慢一步却从 369 升至 1874 微秒。
+恢复每批八步，投影改用 `--size 1048576 --load-profile reversed --samples 144`，
+均值从 177 升至 180 微秒。合并采样步需要额外录制，整步收益取决于负荷。
+
+另做独立诊断，在原有试选入口之后固定合并图的执行方式。按固定条件、固定掩码、
+自动试选和手写单图的顺序，交错运行，短队列均值 161 / 93 / 113 / 81 微秒，
+短投影 198 / 96 / 131 / 80 微秒。固定掩码仍会发出空跑工作。投影扩大到
+16777216 项，上界 12 轮，七个输入合计只需两轮，112 批均值为
+691 / 582 / 620 / 622 微秒，自动试选最慢一批均摊 1113 微秒。
+这组诊断只反映本机切换调度的代价，无法据此决定普遍适用的提前退出阈值。
 
 CUDA 循环和末端分支已能合并录制，且观测位置按周期轮转时，以完整周期为单位。
 两条路径各预热一周期，再依次运行掩码、条件、条件、掩码。这样两条路径都覆盖
@@ -1127,7 +1174,7 @@ python benchmarks/graph_projected_solve_bench.py --rotate-display --rounds 9 --s
 
 希望自动比较时，从第一次提交就使用绑定。首次录制符合条件时，两条路径共享条件和
 循环体内核的门控版本。条件图始终打开门控。掩码图首次检查时打开门控，此后每轮
-使用设备谓词。两条路径分别缓存录制结果。准备工作从首次提交就开始，即便作业
+使用设备谓词。两条路径分别缓存录制结果。内核准备从首次提交就开始，即便作业
 在比较前已经结束也会承担这部分开销。短作业可能用固定路径更快。
 
 若先用字典录制了普通区域，这份 Graph 后续改用绑定仍走条件图，避免在中途再编译
