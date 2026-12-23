@@ -160,12 +160,14 @@ def _streams():
 
 
 @contextmanager
-def torch_cuda_warp_stream():
+def torch_cuda_warp_stream(*, expected=None):
     """Bind implicit Warp launches to the current Torch stream for this scope.
 
     Initialize Warp first. Only the same primary CUDA device is supported.
     Yield the active Warp stream, restoring the previous device and stream
-    on exit. No synchronization or ownership transfer is implied. Use inside
+    on exit. For a stream-bound plan pass its live Warp stream as expected
+    to require the same stream on entry, including backward or reuse.
+    No synchronization or ownership transfer is implied. Use inside
     an ordered access, worker or reader scope and submit all work there.
     Serialize independent changes to Warp's device and stream externally.
     """
@@ -186,6 +188,11 @@ def torch_cuda_warp_stream():
             or UUID(str(target.uuid).removeprefix("GPU-")) != UUID(bytes=current_cuda_device_uuid())
         ):
             raise RuntimeError("Warp must use the Forge primary CUDA device")
+        if expected is not None:
+            if not isinstance(expected, wp.Stream):
+                raise TypeError("Expected a live Warp stream for a stream-bound plan")
+            if expected.device is not target or (expected.cuda_stream or 0) != current.cuda_stream:
+                raise RuntimeError("Warp plan requires its original device and CUDA stream")
         if target.is_capturing:
             raise RuntimeError("Warp stream scopes do not support graph capture")
         # Other modules may have changed Warp since an earlier submission.
@@ -195,7 +202,7 @@ def torch_cuda_warp_stream():
             stream = previous
             try:
                 if (previous.cuda_stream or 0) != current.cuda_stream:
-                    stream = wp.stream_from_torch(current)
+                    stream = expected if expected is not None else wp.stream_from_torch(current)
                     wp.set_stream(stream, device=target, sync=False)
                 yield stream
             finally:

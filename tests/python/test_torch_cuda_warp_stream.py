@@ -125,3 +125,49 @@ def test_implicit_warp_launch_inside_late_reader():
                     ti.interop.torch_cuda_zero(x)
         assert output.join().eq(6).all()
         assert x.eq(9).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_stream_bound_warp_plan_rejects_another_reader_before_submit():
+    torch, wp, device = _providers()
+    reader, wrong, worker = [torch.cuda.Stream() for _ in range(3)]
+    planned = wp.stream_from_torch(reader)
+    previous = wp.get_stream(device)
+    x = torch.ones(128, device="cuda")
+    calls = []
+
+    def run(v):
+        with ti.interop.torch_cuda_warp_stream(expected=planned) as actual:
+            calls.append(actual)
+            return v.sum()
+
+    with ti.interop.torch_cuda_retirements() as q:
+        t = q.final_borrow(worker, lambda v: v, x, cleanup=x.zero_)
+        with q.readers(t) as readers:
+            with pytest.raises(RuntimeError, match="original device"):
+                readers.call(wrong, run)
+            assert not calls and wp.get_stream(device) is previous
+            result = readers.call(reader, run)
+    assert result.join().item() == 128 and calls == [planned]
+    with pytest.raises(TypeError, match="live Warp stream"), ti.interop.torch_cuda_warp_stream(expected=reader):
+        pytest.fail("unchecked stream")
+    assert wp.get_stream(device) is previous
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_stream_binding_rolls_back_after_partial_external_entry(monkeypatch):
+    torch, wp, device = _providers()
+    previous = wp.get_stream(device)
+    other = torch.cuda.Stream()
+    original = wp.set_stream
+
+    def fail(stream, device, sync):
+        original(stream, device=device, sync=sync)
+        if stream is not previous:
+            raise LookupError("partial bind")
+
+    with monkeypatch.context() as patch, torch.cuda.stream(other):
+        patch.setattr(wp, "set_stream", fail)
+        with pytest.raises(LookupError, match="partial bind"), ti.interop.torch_cuda_warp_stream():
+            pytest.fail("entry failed")
+    assert wp.get_stream(device) is previous
