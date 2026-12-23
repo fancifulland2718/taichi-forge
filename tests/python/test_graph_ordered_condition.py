@@ -742,7 +742,9 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, requir
 
 @pytest.mark.parametrize("route", ["lanes", "redeclare", "nonexclusive"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
-def test_branch_capture_uses_only_its_own_workspace(route):
+def test_branch_capture_uses_only_its_own_workspace(monkeypatch, route):
+    # A large ring still needs an exclusive frame to share one cache.
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "5")
     @ti.kernel
     def choose(x: S, flag: S):
         flag[None] = int(x[None] > 0)
@@ -783,4 +785,70 @@ def test_branch_capture_uses_only_its_own_workspace(route):
         assert caches[0] is not caches[1]
     g.close()
     for t, expected in reversed(held):
+        assert t.observations() == expected
+
+
+@pytest.mark.parametrize("capacity", [1, 2, 4, 5])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_ordered_condition_slots_keep_the_same_carried_value(monkeypatch, capacity):
+    @ti.kernel
+    def choose(x: S, flag: S):
+        flag[None] = int(x[None] > 0)
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", str(capacity))
+    b = ti.graph.GraphBuilder()
+    x, flag, result = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0)
+                       for k in ("x", "flag", "result")]
+    saved = b.private_ndarray("saved", ti.i32, (), exclusive_submission=False)
+    cond, yes = b.create_sequential(), b.create_sequential()
+    cond.dispatch(choose, x, flag)
+    yes.dispatch(use_old_flag, saved, result)
+    b.if_then_else(cond, yes, predicate=flag)
+    b.dispatch(square_score, x, saved)
+    b.observe(result, saved, name="before")
+    b.dispatch(advance, result)
+    b.observe(result, saved, name="after")
+    g = b.compile()
+    tail = g._instance._executable._capture_tail
+    assert (tail is not None) == (capacity <= 4)
+    storage = g._instance._fixed_runtime_args["saved"]
+    frames = []
+    tickets = []
+    previous = 0
+    # One ordered stream, no private storage handoff. Keep every ticket
+    # alive while crossing the ring twice and changing public bindings.
+    for i in range(2 * capacity + 5):
+        data = {k: ti.ndarray(ti.i32, shape=()) for k in ("x", "flag", "result")}
+        data["x"].fill(i)
+        data["result"].fill(10 + i)
+        frames.append(data)
+    for i, data in enumerate(frames):
+        sample = i != capacity
+        if i == capacity:
+            assert g.request_observation()
+            with pytest.raises(RuntimeError, match="Missing graph runtime arguments"):
+                g.submit({}, observations="requested")
+            assert g.latest_observation_stats()["request_pending"]
+        t = g.submit(data, observations=True if sample else "requested")
+        first = 10 + i + previous
+        previous = i * i
+        if sample:
+            tickets.append((t, dict(before=dict(result=first, saved=previous),
+                                    after=dict(result=first - 1, saved=previous))))
+        else:
+            assert g.latest_observation_stats()["request_pending"]
+            assert g._instance._executable.last_idle_tail
+    t.wait()
+    assert g._instance._fixed_runtime_args["saved"] is storage and storage[None] == previous
+    assert not g.execution_stats().memory.internal_storage_waits
+    if tail is not None:
+        caches = tuple(tail.slot_caches.values())
+        assert len(caches) == len(set(map(id, caches))) == capacity
+        stats = tail.snapshot_graph_stats
+        # Two payload kernels and one pack per observation.
+        assert stats["known_compiled_dispatches"] == 4
+        for key in ("known_persistent_argument_bytes", "known_deferred_host_argument_bytes"):
+            assert stats[key] == sum(c._debug_graph_stats(False)[key] for c in caches)
+    g.close()
+    for t, expected in reversed(tickets):
         assert t.observations() == expected

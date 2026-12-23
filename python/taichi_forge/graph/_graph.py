@@ -6846,15 +6846,21 @@ def _record_snapshot(capture, node, reserved, index):
 
 
 class _OrderedCaptureTail(_CGraphJITExecutable):
-    """Keep packing in source order with one cache per workspace instance."""
+    """Pack in source order with a cache protected by the workspace or snapshot slot."""
 
     @classmethod
-    def try_create(cls, spec):
-        # Only the canonical exclusive path. A rotating probe frame or a
-        # payload with no exclusive lease needs its original cache policy.
+    def try_create(cls, spec, capacity):
         nodes = spec._decision_tail
-        if (not nodes or spec._fresh_snapshot_outputs == spec._probe_bindings.keys()
-                or not any(value.exclusive_submission for value in spec._probe_bindings.values())):
+        if not nodes:
+            return None
+        exclusive = any(value.exclusive_submission for value in spec._probe_bindings.values())
+        # A canonical exclusive frame protects one patchable recording.
+        # Otherwise let each admitted snapshot slot protect its own replay.
+        # Use the same bound as plain replay. Do not rotate private values.
+        if exclusive:
+            if spec._fresh_snapshot_outputs == spec._probe_bindings.keys():
+                return None
+        elif not 1 <= capacity <= 4:
             return None
 
         # The idle proof never inspected omitted commands or packing
@@ -6868,9 +6874,9 @@ class _OrderedCaptureTail(_CGraphJITExecutable):
             for arg in args:
                 if declarations.setdefault(arg.name, arg) is not arg:
                     return None
-        return cls(nodes, set(spec.runtime_arg_names).union(spec.fixed_runtime_args))
+        return cls(nodes, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
 
-    def __init__(self, nodes, reserved):
+    def __init__(self, nodes, reserved, exclusive):
         builder = _new_runtime_graph_builder(())
         self.members = tuple(n for n in nodes if isinstance(n, _CompiledCGraphNode))
         self.snapshots = []
@@ -6883,10 +6889,43 @@ class _OrderedCaptureTail(_CGraphJITExecutable):
                 for dispatch, ir in zip(node.recording_dispatches, effects):
                     _record_backend_dispatch(builder, node.parallel_backend, dispatch, ir)
         super().__init__(builder.compile())
+        self.slot_caches = None if exclusive else {}
 
     def run(self, context, temporaries=None):
         frame = _snapshot_arguments(context.flattened_args(), self.snapshots)
+        if self.slot_caches is not None:
+            self._jit_cache = _snapshot_cache(self.slot_caches, self.snapshots, initial=self._jit_cache)
         self.compiled_graph.jit_run_cached(context.compile_config(), frame, self._jit_cache)
+
+    def invalidate_runtime(self, preserve_executables=False):
+        caches = self.slot_caches.values() if self.slot_caches else (self._jit_cache,)
+        _invalidate_snapshot_caches(caches, preserve_executables)
+
+    def _selected_stats(self, diagnostic):
+        result = super()._selected_stats(diagnostic)
+        for cache in (self.slot_caches or {}).values():
+            if cache is not self._jit_cache:
+                self._include_other_cache(result, cache._debug_graph_stats(diagnostic))
+        return result
+
+
+def _invalidate_snapshot_caches(caches, preserve_executables):
+    for cache in caches:
+        if preserve_executables:
+            cache.retire_snode_tree_runtime_state()
+        else:
+            cache.clear_runtime_state()
+
+
+def _snapshot_cache(caches, snapshots, *, shared=False, initial=None):
+    # All observations of one submission use the same arena slot. Its
+    # buffers have stable identities for the lifetime of this instance.
+    slot = 0 if shared else id(snapshots[0][0]._active_buffers)
+    cache = caches.get(slot)
+    if cache is None:
+        cache = initial if not caches and initial is not None else _ti_core.CompiledGraphJITCache()
+        caches[slot] = cache
+    return cache
 
 
 def _snapshot_arguments(frame, snapshots):
@@ -7023,11 +7062,7 @@ class _ObservationReplay:
         capture = self.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
         if capture:
             frame = _snapshot_arguments(frame, self.snapshots)
-            slot = 0 if self.shared_capture else id(self.snapshots[0][0]._active_buffers)
-            cache = self.capture_caches.get(slot)
-            if cache is None:
-                cache = _ti_core.CompiledGraphJITCache()
-                self.capture_caches[slot] = cache
+            cache = _snapshot_cache(self.capture_caches, self.snapshots, shared=self.shared_capture)
         else:
             cache = self.payload_cache
         self.graphs[capture].jit_run_cached(context.compile_config(), frame, cache)
@@ -7042,11 +7077,7 @@ class _ObservationReplay:
         return (self.payload_cache, *self.capture_caches.values())
 
     def invalidate_runtime(self, preserve_executables=False):
-        for cache in self.caches:
-            if preserve_executables:
-                cache.retire_snode_tree_runtime_state()
-            else:
-                cache.clear_runtime_state()
+        _invalidate_snapshot_caches(self.caches, preserve_executables)
 
     def _stats(self, diagnostic):
         selected = self.selected._debug_graph_stats(diagnostic)
@@ -15355,7 +15386,7 @@ def _device_submission_nodes(nodes):
 
 
 class _GraphExecutable:
-    def __init__(self, spec, fixed_runtime_args=None):
+    def __init__(self, spec, fixed_runtime_args=None, *, observation_capacity=0):
         self.spec = spec
         self.fixed_runtime_args = (
             spec.fixed_runtime_args
@@ -15420,7 +15451,7 @@ class _GraphExecutable:
                 self._idle_steps = self._build_submission_steps(retained)
 
         self.last_capture_tail = False
-        self._capture_tail = tail = _OrderedCaptureTail.try_create(spec)
+        self._capture_tail = tail = _OrderedCaptureTail.try_create(spec, observation_capacity)
         if tail is not None:
             size = len(tail.members) + len(tail.snapshots)
             if self._cuda_submission_regions:
@@ -15739,7 +15770,7 @@ class _GraphInstance:
             self._kind = "native_only"
             self._set_run_impl(self._run_native_only)
         else:
-            self._executable = _GraphExecutable(spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
             self._kind = "dispatch_loop"
             self._set_run_impl(self._run_general)
 
@@ -15844,12 +15875,15 @@ class _GraphInstance:
             "reuses": self._exclusive_internal_reuses,
         }
 
+    def _create_executable(self):
+        return _GraphExecutable(self.spec, self._fixed_runtime_args, observation_capacity=self._observation_arena.capacity)
+
     def run_traced(self, args, trace_recorder):
         if not self.spec.structured_control_nodes:
             self.run(args)
             return
         if self._executable is None:
-            self._executable = _GraphExecutable(self.spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
         self._executable.run(
             args,
             self._temporary_bindings,
@@ -15860,7 +15894,7 @@ class _GraphInstance:
         if not self.spec.supports_native_structured_submission:
             return self.run(args)
         if self._executable is None:
-            self._executable = _GraphExecutable(self.spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
         self._executable.run_for_submission(args, self._temporary_bindings, telemetry)
 
     def bind_temporary_buffers(self, bindings):
