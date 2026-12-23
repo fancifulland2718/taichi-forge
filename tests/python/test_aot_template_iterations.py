@@ -86,11 +86,18 @@ def test_iteration_rows_preserve_correlations_and_order(produce):
             assert (dest.parent / left / member).read_bytes() == (dest.parent / right / member).read_bytes()
 
 
-def test_iteration_row_survives_host_forwarding(produce):
-    helper = """
+UNPACK = """
+    def dispatch(self, x, row):
+        scale, negate = row
+        return self.evaluate(x, scale, negate)
+"""
+
+
+@pytest.mark.parametrize("helper", [UNPACK, """
     def dispatch(self, x, row):
         return self.evaluate(x, row[0], row[1])
-"""
+"""])
+def test_iteration_row_survives_host_forwarding(produce, helper):
     dest, _, _ = produce("schedule", "((2, True), (3, False))",
                          "result.append(self.dispatch(x, row))", helper=helper)
     with Runtime("cpu") as rt, load_package(rt, dest) as package:
@@ -98,6 +105,13 @@ def test_iteration_row_survives_host_forwarding(produce):
         assert model.collect(4) == [-8, 12]
         with pytest.raises(ValueError, match="definition-proven domain"):
             model.dispatch(4, (3, True))
+
+
+@pytest.mark.parametrize("rows", ["((2, True), (3, False, 1))", "((2, True), (x, False))"])
+def test_forwarded_unpack_requires_every_row_to_match(produce, tmp_path, rows):
+    with pytest.raises(ti.aot.PackageExportError, match="unproven template|definition-proven"):
+        produce("invalid", rows, "result.append(self.dispatch(x, row))", helper=UNPACK)
+    assert not (tmp_path / "invalid").exists()
 
 
 @pytest.mark.parametrize("rows,call", [

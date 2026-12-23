@@ -505,6 +505,16 @@ class _FunctionSyntax:
             pending.extend((child, child_region) for child in reversed(list(ast.iter_child_nodes(part))))
 
         self.stores, self.imports, self.aliases, self.reads = {}, {}, {}, {}
+        # Only a direct unpack of an incoming parameter can project a
+        # caller-proven row. Keep its arity and check it in each context.
+        self.row_unpacks = {}
+        for statement in node.body:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.value, ast.Name)):
+                target = statement.targets[0]
+                if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(t, ast.Name) for t in target.elts):
+                    for index, item in enumerate(target.elts):
+                        self.row_unpacks[item.id] = (statement.value.id, index, len(target.elts), statement.end_lineno)
         self.calls, self.writes = [], set()
         self.owner_iterations = {}
         for part in nodes:
@@ -1547,6 +1557,15 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 )
                                 else item
                             )
+                        if name in lexical.row_unpacks and stores.get(name) == 1 and name not in lexical.imports:
+                            parameter, index, width, end = lexical.row_unpacks[name]
+                            if parameter not in stores and getattr(expression, "lineno", 0) > end:
+                                row = arguments.get(parameter)
+                                if isinstance(row, _UnboundInput):
+                                    return row
+                                if (isinstance(row, _FixedTuple) and len(row.items) == width
+                                        and all(isinstance(v, _Literal) for v in row.items)):
+                                    return row.items[index]
                         if name in aliases and stores.get(name) == 1 and name not in visiting:
                             item = value(aliases[name], (*visiting, name), bindings)
                             return (
