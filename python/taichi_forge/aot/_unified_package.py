@@ -799,14 +799,26 @@ def _packed_root_recovery(bodies, files):
 def _retry_writer(directory, workspace, cache, compilation, log, *, interval=300):
     """Bound lost work on a cold worker exit without publishing a partial build."""
     deadline = time.monotonic() + interval
+    previous = cache.previous.get("captures", {})
+    retained = 0
+    if isinstance(previous, dict):
+        retained = sum(len(rows) for rows in previous.values() if isinstance(rows, dict))
 
     def save(*, force=False):
-        nonlocal deadline
+        nonlocal deadline, retained
         if not cache.captures or (not force and time.monotonic() < deadline):
+            return
+        # Recovery also walks the full declaration set. Avoid replacing a
+        # later checkpoint with an earlier prefix on a second interruption.
+        # An explicit export error still records the current failing frontier.
+        count = sum(map(len, cache.captures.values()))
+        if not force and count <= retained:
+            deadline = time.monotonic() + min(interval, 10)
             return
         started = time.monotonic()
         try:
             _save_retry(directory, workspace, cache, compilation.module._aot_builder)
+            retained = count
             if log:
                 log.write(f"saved retry captures in {time.monotonic() - started:.3f}s")
         except Exception as error:

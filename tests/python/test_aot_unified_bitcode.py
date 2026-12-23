@@ -2339,6 +2339,26 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             edited_digest = record["tcm_sha256"]
 
 
+def test_periodic_retry_keeps_later_candidates_during_recovery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taichi_forge.aot import _unified_package as producer
+
+    cache = SimpleNamespace(previous={"captures": {"a": {"x": {}, "y": {}}}}, captures={"a": {"x": {}}})
+    compilation = SimpleNamespace(module=SimpleNamespace(_aot_builder=None))
+    writes = []
+    monkeypatch.setattr(producer, "_save_retry", lambda *args: writes.append(tuple(cache.captures)))
+    save = producer._retry_writer(tmp_path, tmp_path, cache, compilation, None, interval=0)
+    save()
+    cache.captures["a"]["y"] = {}
+    save()
+    assert not writes
+    cache.captures["b"] = {"z": {}}
+    save()
+    assert writes == [("a", "b")]
+    save(force=True)
+    assert len(writes) == 2
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_interrupted_cold_export_only_recovers_completed_captures(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
