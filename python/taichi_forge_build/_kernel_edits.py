@@ -6,7 +6,7 @@ import io
 import tokenize
 from collections import Counter
 
-from ._scalar_ops import bound_literals
+from ._scalar_ops import bound_literals, scalar_suffix
 
 
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
@@ -197,8 +197,12 @@ def _stable_modules(statements, imports, definitions=()):
     for node in ast.walk(ast.Module(body=statements, type_ignores=[])):
         if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
             stable.discard(node.id)
-        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name):
-            stable.discard(node.value.id)
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            root = node.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name):
+                stable.discard(root.id)
         elif isinstance(node, ast.arg):
             stable.discard(node.arg)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler)):
@@ -341,10 +345,38 @@ def formula_calls(fn, formulas, module):
     return calls
 
 
+def _packed_values(call, module):
+    """Keep the constructor and every lane separate in the enclosing outline."""
+    if not isinstance(call, ast.Call) or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    fn = call.func
+    if not (isinstance(fn, ast.Attribute) and fn.attr in ("vec2", "vec3", "vec4")
+            and len(call.args) == int(fn.attr[-1])
+            and isinstance(fn.value, ast.Attribute) and fn.value.attr == "math"
+            and isinstance(fn.value.value, ast.Name) and fn.value.value.id == module):
+        return None
+    projected = copy.copy(call)
+    projected.args = []
+    for arg in call.args:
+        while scalar_suffix(arg):
+            arg = arg.left
+        projected.args.append(arg)
+    return projected
+
+
 def _kernel_source_inputs(node, static_owner, guards, bound_module):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
     # addressing in the edited root, then compare its actual binding at link.
+    if (bound_module and isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)):
+        # Only a direct value assignment can elide a coefficient. Nested
+        # calls, indices, masks and scheduling arguments stay exact.
+        packed = _packed_values(node.value, bound_module)
+        if packed is not None:
+            yield from _kernel_source_inputs(node.targets[0], static_owner, guards, bound_module)
+            yield packed
+            return
     if isinstance(node, ast.If) and static_owner:
         dsl, owner = static_owner
         test = node.test

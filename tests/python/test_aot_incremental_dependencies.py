@@ -1306,3 +1306,91 @@ class Model:
     for name in ("code.tcm", "package.json"):
         for label in ("step", "restore"):
             assert (tmp_path / label / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()
+
+
+def test_vector_store_keeps_nested_calls_lanes_and_guards():
+    from taichi_forge_build._kernel_edits import source_bodies
+
+    def inputs(expr, extra=""):
+        text = f"""import taichi_forge as ti
+{extra}
+class Output:
+    @ti.kernel
+    def store(self, value: ti.i32):
+        self.data[None] = {expr}
+"""
+        outline, bodies = source_bodies(text.encode(), syntax=[])
+        return outline, bodies["Output.store"]
+
+    pack = "ti.math.vec2(ti.cast(value, ti.f32), self.bias[None])"
+    scaled = pack.replace("ti.f32)", "ti.f32) * 2.0")
+    outline, body = inputs(pack)
+    assert inputs(scaled)[0] == outline
+    assert inputs(scaled)[1] != body
+    for other in (pack.replace("value,", "value * 2,"),
+                  pack.replace("self.bias", "self.offset"),
+                  pack.replace("ti.f32", "ti.f64"),
+                  "ti.math.vec2(self.bias[None], ti.cast(value, ti.f32))"):
+        assert inputs(other)[0] != outline
+    for extra in ("ti = plugin", "ti.math = plugin", "ti.math.vec2 = plugin", "def shadow(ti): pass", "from plugin import *"):
+        assert inputs(pack, extra)[0] != inputs(scaled, extra)[0]
+    for wrapper in ("ti.static({})", "plugin({})"):
+        assert inputs(wrapper.format(pack))[0] != inputs(wrapper.format(scaled))[0]
+
+
+def test_vector_store_changes_only_one_template_body(tmp_path, monkeypatch):
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "vector_output.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    original = """import taichi_forge as ti
+@ti.data_oriented
+class Output:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def clear(self):
+        self.bias[None] = 0
+
+    @ti.kernel
+    def store(self, x: ti.i32, out: ti.types.ndarray(ti.math.vec2, 1), extra: ti.template()):
+        if ti.static(extra):
+            out[0] = ti.math.vec2(self.bias[None], ti.cast(x, ti.f32))
+        else:
+            out[0] = ti.math.vec2(x, self.bias[None])
+
+    def write(self, x, main, details):
+        self.store(x, main, False)
+        self.store(x, details, True)
+"""
+    scaled = original.replace("ti.f32))", "ti.f32) * 2.0)")
+    cache = tmp_path / "cache"
+    for tag, text, factor in (("first", original, 1), ("change", scaled, 2),
+                              ("back", original, 1), ("clean", scaled, 2)):
+        if tag == "clean":
+            cache = tmp_path / "clean-cache"
+        path.write_text(text, encoding="utf8")
+        output = tmp_path / tag
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", build_cache=cache, source_root=src)
+        finally:
+            sys.modules.pop(path.stem, None)
+        if tag in ("change", "back"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernel"] == "vector_output.Output.store"
+            assert stats["unified_capture_restores"] == stats["unified_root_emissions"] == 1
+        with Runtime("cpu") as rt, load_package(rt, output) as pkg:
+            main, details = (np.empty((1, 2), dtype="f") for _ in range(2))
+            pkg.host.Output().write(3, main, details)
+            np.testing.assert_array_equal(main, [[3, 0]])
+            np.testing.assert_array_equal(details, [[0, 3 * factor]])
+    for member in ("code.tcm", "package.json"):
+        for left, right in (("first", "back"), ("change", "clean")):
+            assert (tmp_path / left / member).read_bytes() == (tmp_path / right / member).read_bytes()

@@ -4,7 +4,7 @@ import ast
 import __future__
 from types import CodeType, ModuleType
 
-from taichi_forge_build._scalar_ops import bound_literals
+from taichi_forge_build._scalar_ops import ARITHMETIC_SUFFIXES, bound_literals, scalar_suffix
 
 from taichi_forge.lang._build_cache import value_digest
 from ._component import _code_definition, _digest, _definition
@@ -97,8 +97,6 @@ def inactive_operands(definition, arms, memo):
 class _SkippedArithmetic(ast.NodeTransformer):
     """Record or restore trailing scalar operations in skipped expressions."""
 
-    operators = {"Add": ast.Add, "Sub": ast.Sub, "Mult": ast.Mult}
-
     def __init__(self, previous=None):
         self.position = 0
         self.layers = []
@@ -109,8 +107,7 @@ class _SkippedArithmetic(ast.NodeTransformer):
         # removing (x + 3) * 4 leaves the slot of x and its peers stable.
         slot = self.position
         self.position += 1
-        while (isinstance(node, ast.BinOp) and type(node.op).__name__ in self.operators
-               and isinstance(node.right, ast.Constant) and type(node.right.value) in (int, float)):
+        while scalar_suffix(node):
             if self.previous is None:
                 self.layers.append((slot, type(node.op).__name__, node.right.value))
             node = node.left
@@ -120,7 +117,7 @@ class _SkippedArithmetic(ast.NodeTransformer):
             return node
         node = self.generic_visit(node)
         for op, value in reversed(self.previous.get(slot, ())):
-            node = ast.copy_location(ast.BinOp(node, self.operators[op](), ast.Constant(value)), node)
+            node = ast.copy_location(ast.BinOp(node, ARITHMETIC_SUFFIXES[op](), ast.Constant(value)), node)
         return node
 
     def apply(self, body):
