@@ -8,7 +8,8 @@ display, predicated recording and a hand-unrolled pair on the same workload.
 With --resume the next step continues an eligible queue on device before
 advancing the seed cursor. The ordered modes keep the cursor and reached
 count on one ordered stream, leaving a separate band counter exclusive.
-With --carry the seed decision reads the previous reached count directly.
+The segmented controls keep identical scans and record the runs after
+the retry decision separately. With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
 uses a second counter. Pair shares the state across two graph entries.
 Add --stream to omit the terminal audit log too, for fixed-size storage.
@@ -147,12 +148,19 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 
 class Case:
     def __init__(self, a, mode, ops, schedule, steps):
+        self.label = mode
+        segmented = mode in ("segmented", "segmented_ordered")
+        if segmented:
+            mode = "direct" if mode == "segmented" else "ordered"
         self.mode = mode
         self.idle = None
         self.costs = []
         params = (a, ops, mode, schedule, steps)
         start = perf_counter_ns()
-        if mode == "retained":
+        if segmented:
+            with patch.object(_graph, "_decision_tail_nodes", return_value=()):
+                self.g, self.bound, self.data = make_case(*params)
+        elif mode == "retained":
             with patch.object(_graph, "_optional_control_segments", return_value={}):
                 self.g, self.bound, self.data = make_case(*params)
         else:
@@ -237,7 +245,9 @@ class Case:
         skips = sum(s.get("snapshot_producer_skips", 0) for s in graphs[-1]._graph_stats if isinstance(s, dict))
         submit, tail, poll, whole = np.array(self.costs[1:]).T / 1000
         first = self.costs[0][-1] / 1000
-        print(json.dumps(dict(config=vars(a), label=self.mode, build_ms=self.build_ms, first_us=first,
+        capture = getattr(self.g._instance._executable, "_capture_tail", None)
+        print(json.dumps(dict(config=vars(a), label=self.label, build_ms=self.build_ms, first_us=first,
+                              joined=len(graphs[-1]._spec._idle_tail[0]), capture_runs=len(capture.members) if capture else 0,
                               submit_us=float(np.median(submit)), tail_us=float(np.median(tail)),
                               poll_us=float(np.median(poll)), p50_us=float(np.median(whole)),
                               p95_us=float(np.percentile(whole, 95)), host=host, counters=counters,
@@ -271,7 +281,7 @@ def main():
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
-                            "guarded_pair", "unrolled", "block"))
+                            "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)

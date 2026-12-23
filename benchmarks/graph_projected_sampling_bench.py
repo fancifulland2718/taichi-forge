@@ -59,7 +59,7 @@ class Case:
                        ordered_counts=ordered.get(label), trial=a.trial)
         start = perf_counter_ns()
         if label in ("segmented", "segmented_ordered"):
-            with patch.object(_graph, "_ordered_idle_tail", return_value=((), None)):
+            with patch.object(_graph, "_decision_tail_nodes", return_value=()):
                 self.g, self.bound, self.data = build(*params, coverage=True, **options)
         elif label in ("idle", "idle_ordered"):
             with patch.object(_graph._OrderedCaptureTail, "try_create", return_value=None):

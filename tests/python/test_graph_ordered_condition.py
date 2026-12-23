@@ -632,8 +632,13 @@ def test_only_external_dispatches_are_snapshots():
 
 @pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize("capacity", [1, 3, 5])
+@pytest.mark.parametrize("required", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
-def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
+def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity, required):
+    @ti.kernel
+    def select_remaining(x: S, flag: S):
+        flag[None] = int(x[None] > 0)
+
     @ti.kernel
     def remember(value: S, offset: ti.i32, prior: S):
         prior[None] = value[None] + offset
@@ -651,23 +656,30 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
     cond, check, body, yes = [b.create_sequential() for _ in range(4)]
     check.dispatch(evaluate_active, x, pred, checks, status)
     body.dispatch(advance, x)
-    cond.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
-                    carried_state=(x,), max_iterations=2)
+    parent = b if required else cond
+    parent.while_loop(check, body, predicate=pred, status=status, control_inputs=(x, checks),
+                      carried_state=(x,), max_iterations=2)
+    flag = x
+    if required:
+        flag = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "flag", ti.i32, ndim=0)
+        cond.dispatch(select_remaining, x, flag)
     yes.dispatch(use_old_flag, prior, result)
-    b.if_then_else(cond, yes, predicate=x)
+    b.if_then_else(cond, yes, predicate=flag)
     b.dispatch(square_score, result, display)
     b.dispatch(remember, result, offset, prior)
     b.observe(display, prior, name="saved")
+    if required:
+        b.dispatch(use_old_flag, display, result)
     b.dispatch(use_old_flag, prior, result)
     b.observe(result, name="sum")
     b.dispatch(advance, other)
     b.observe(result, other, name="end")
     g = b.compile()
     members, tail = g._spec._idle_tail
-    assert len(members) == 3 and tail.dispatch_count == 3
+    assert len(members) == 3 and tail.dispatch_count == (5 if required else 3)
     assert tail.fixed_runtime_args["prior"] is g._spec.fixed_runtime_args["prior"]
     assert tail.fixed_runtime_args["offset"] == 9
-    assert g._optional_snapshot_workspace == ordered
+    assert g._optional_snapshot_workspace == (ordered and not required)
     executable = g._instance._executable
     capture_tail = executable._capture_tail
     assert len(capture_tail.members) == 3 and len(capture_tail.snapshots) == 3
@@ -677,6 +689,8 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
     held = []
     for i, value in enumerate((5, 0, 1, 4, 3, 0, 5, 2, 6, 1, 7)):
         data = frame(value)
+        if required:
+            data["flag"] = ti.ndarray(ti.i32, shape=())
         data["result"] = ti.ndarray(ti.i32, shape=())
         data["result"].fill(i)
         if i % 2:
@@ -696,7 +710,7 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
         t.wait()
         first = i + (previous if value > 2 else 0)
         previous = first + 9
-        combined = first + previous
+        combined = first + previous + (first ** 2 if required else 0)
         final = combined - i % 2
         other_value = final if i % 2 else -1
         assert live[None] == previous and data["result"][None] == final and data["other"][None] == other_value
@@ -707,7 +721,7 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
         if sampled:
             stats = [g._instance._segment_stats(n, False) for n in capture_tail.members]
             assert all(not s["diagnostics_counters_complete"] for s in stats)
-            assert stats[0]["known_compiled_dispatches"] == 7
+            assert stats[0]["known_compiled_dispatches"] == 7 + required
             assert not any(s["known_compiled_dispatches"] for s in stats[1:])
         if mode is True:
             held.append((t, expected))
@@ -717,7 +731,56 @@ def test_ordered_tail_uses_the_live_frame(monkeypatch, ordered, capacity):
             assert t.telemetry().regions[0].logical_iterations == 2
             assert not g._instance._executable.last_skipped
         else:
-            assert sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict)) == 1
+            assert executable.last_idle_tail
+            omitted = sum(s.get("snapshot_producer_skips", 0) for s in g._graph_stats if isinstance(s, dict))
+            assert omitted == int(not required)
+            assert bool(executable.last_skipped) == (not required)
+    g.close()
+    for t, expected in reversed(held):
+        assert t.observations() == expected
+
+
+@pytest.mark.parametrize("route", ["lanes", "redeclare", "nonexclusive"])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_branch_capture_uses_only_its_own_workspace(route):
+    @ti.kernel
+    def choose(x: S, flag: S):
+        flag[None] = int(x[None] > 0)
+
+    b = ti.graph.GraphBuilder()
+    names = ("x", "flag", "__ti_snapshot_0_destination_0")
+    x, flag, result = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.i32, ndim=0) for n in names]
+    saved = b.private_ndarray("saved", ti.i32, (), exclusive_submission=route != "nonexclusive")
+    cond, yes = b.create_sequential(), b.create_sequential()
+    cond.dispatch(choose, x, flag)
+    yes.dispatch(use_old_flag, saved, result)
+    b.if_then_else(cond, yes, predicate=flag)
+    b.dispatch(square_score, result, saved)
+    observed = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, names[2], ti.i32, ndim=0) if route == "redeclare" else result
+    b.observe(observed, saved, name="before")
+    b.dispatch(advance, result)
+    b.observe(result, name="after")
+    lanes = 2 if route == "lanes" else 1
+    g = b.compile(workspace_lanes=lanes)
+    assert bool(g._instance._executable._capture_tail) == (lanes == 2)
+    values = [0] * lanes
+    held = []
+    for i in range(lanes * 4):
+        lane = i % lanes
+        data = {n: ti.ndarray(ti.i32, shape=()) for n in names}
+        data["x"].fill(int(i >= lanes))
+        data[names[2]].fill(lane + 1)
+        first = values[lane] + lane + 1
+        values[lane] = first ** 2
+        sample = i // lanes != 1
+        t = g.submit(data, observations=sample, workspace_lane=lane)
+        t.wait()
+        assert data[names[2]][None] == first - 1
+        if sample:
+            held.append((t, {"before": {names[2]: first, "saved": first ** 2}, "after": {names[2]: first - 1}}))
+    if lanes == 2:
+        caches = [instance._executable._capture_tail._jit_cache for instance in g._workspace_pool.instances]
+        assert caches[0] is not caches[1]
     g.close()
     for t, expected in reversed(held):
         assert t.observations() == expected
