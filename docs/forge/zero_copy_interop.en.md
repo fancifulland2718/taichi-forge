@@ -231,6 +231,19 @@ byte counts, Forge allocation references and element counts, and scalars
 are bound again. Without the corresponding native binder, the batch falls
 back to binding each argument individually.
 
+The Python layout also remembers the most recent native element type
+and rank per slot. It holds no user buffers. The device index comes
+from the UUID match. Every submission queries the current streams and
+checks the actual arrays, including replacements with the same shape.
+
+A later argument or a stream handoff can run Python after the first
+kernel was bound. If it adds a reservation, Forge checks the original
+slots again before running any command. For example, a new read of the
+last output can block the batch before an earlier clear. Pending reads
+remain available on rejection. Once execution starts, an error can
+leave partial writes. Keep bindings stable throughout the batch and
+order independent work through its last use.
+
 ### One stream handoff for a mixed batch
 
 Use `ti.interop.torch_cuda_device()` after CUDA initialization to find the

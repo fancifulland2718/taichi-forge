@@ -711,3 +711,40 @@ def test_handoff_new_save_replaces_unrelated_loan_without_growing_count(monkeypa
         assert grad.eq(3).all()
         launch([(add, (x, y))])
         assert y.eq(4).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_specialization_rechecks_rank_dtype_and_live_storage():
+    torch = _torch()
+
+    @ti.kernel
+    def shift(src: ti.types.ndarray(), dst: ti.types.ndarray()):
+        for i in ti.grouped(src):
+            dst[i] = src[i] + 1
+
+    launch = ti.interop.launch_torch_batch
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for i, (dtype, shape) in enumerate(
+        [(ti.f32, (16,)), (ti.f32, (32,)), (ti.f32, (4, 4)), (ti.i32, (4, 4)), (ti.f32, (16,))]
+    ):
+        with torch.cuda.stream(streams[i % 2]):
+            src = ti.ndarray(dtype, shape)
+            dst = ti.ndarray(dtype, shape)
+            src.fill(i)
+            launch([(shift, (src, dst))])
+            view = ti.interop.torch_cuda_view(dst)
+            assert view.eq(i + 1).all()
+            with ti.interop.torch_cuda_access(reads=(view,)):
+                with pytest.raises(RuntimeError, match="reserved"):
+                    launch([(shift, (src, dst))])
+            out = torch.empty_like(view)
+            launch([(shift, (dst, out))])
+            assert out.eq(i + 2).all()
+            src._graph_runtime_affine_exemplar = True
+            with pytest.raises(TypeError, match="dense Forge"):
+                launch([(shift, (src, dst))])
+            src._graph_runtime_affine_exemplar = False
+            old = weakref.ref(src)
+            del src
+            gc.collect()
+            assert old() is None

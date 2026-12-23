@@ -582,7 +582,7 @@ class SavedValues:
             raise RuntimeError("Finish the workers before consuming their saved group")
         if not self.saved_count and not self._fixed_reads:
             raise RuntimeError("No CUDA saves collected from torch_cuda_saved_values")
-        if self._owner != (get_ident(), torch.cuda.current_stream(self._device).cuda_stream):
+        if self._owner != (get_ident(), torch.cuda.current_stream(self._device.index).cuda_stream):
             raise RuntimeError("Consume the saved group on the collecting thread and CUDA stream")
 
     @contextmanager
@@ -685,7 +685,7 @@ class SavedValues:
         groups = getattr(_collectors, "stack", ())
         worker_save = False
         if groups:
-            owner = (get_ident(), torch.cuda.current_stream(self._device).cuda_stream)
+            owner = (get_ident(), torch.cuda.current_stream(self._device.index).cuda_stream)
             for group in groups:
                 worker_save |= group._worker_owner is not None
                 group._check_forward(self._device, owner)

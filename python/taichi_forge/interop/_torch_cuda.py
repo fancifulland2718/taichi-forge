@@ -164,7 +164,10 @@ def _streams():
         raise RuntimeError(f"Set the current Torch device to the Forge device {device}")
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Torch CUDA borrowing does not support CUDA Graph capture")
-    return runtime.prog, device, torch.cuda.current_stream(device), torch.cuda.default_stream(device)
+    # The UUID match already resolved the index. Avoid re-parsing a
+    # torch.device for each query, but always fetch the actual streams.
+    index = device.index
+    return runtime.prog, device, torch.cuda.current_stream(index), torch.cuda.default_stream(index)
 
 
 def _check_warp_device(requested, device):
@@ -2687,6 +2690,10 @@ class _Layout:
         self.scalars = []
         self.templates = []
         self.keys = {}
+        # Last native element type and logical rank per argument. A
+        # DataType is immutable and owns no user allocation. Keep the
+        # mapper conversion on misses, including unhashable types.
+        self.native_keys = [None] * len(kernel.arguments)
         for index, param in enumerate(kernel.arguments):
             anno = param.annotation
             slot = (index - len(self.templates),)
@@ -2754,7 +2761,15 @@ class _Layout:
             elif isinstance(value, _DENSE_ARRAYS):
                 bind = self.bind_mixed
                 _check_dense(value)
-                signature.append((kernel.mapper._make_cache_key(value.element_type), len(value.shape)))
+                element, rank = value.element_type, len(value.shape)
+                cached = self.native_keys[index]
+                if cached is not None and cached[0] is element and cached[1] == rank:
+                    signature.append(cached[2])
+                else:
+                    key = (kernel.mapper._make_cache_key(element), rank)
+                    if type(element) is _ti_core.DataType:
+                        self.native_keys[index] = (element, rank, key)
+                    signature.append(key)
                 bindings.append((slot, value, None))
             else:
                 raise TypeError(f"Expected a Torch tensor or Forge ndarray at argument {index}")
