@@ -337,8 +337,20 @@ def test_large_ring_preserves_last_reader_without_packing_idle_steps(monkeypatch
         return dict(entry=dict(current=prior if i > 1 else -1),
                     first=dict(total=first), second=dict(total=10 * i, current=first))
 
-    held = [g.submit(bound) for _ in range(7)]
+    executable = g._instance._executable
+    packed = ti.lang.impl.current_cfg().arch == ti.vulkan
+    assert bool(executable.captures) == packed
+    held = []
+    for i in range(7):
+        held.append(g.submit(bound))
+        assert executable.last_capture == (packed and (state == "exclusive" or i < 4))
     held[-1].wait()
+    if packed:
+        caches = executable.captures[0].slot_caches
+        if state == "exclusive":
+            assert caches is None
+        else:
+            assert len(caches) == len(set(map(id, caches.values()))) == 4
     assert g.request_observation()
     with pytest.raises((ValueError, RuntimeError, KeyError), match="current"):
         g.submit({k: v for k, v in data.items() if k != "current"}, observations="requested")
@@ -353,7 +365,8 @@ def test_large_ring_preserves_last_reader_without_packing_idle_steps(monkeypatch
     assert held[3].observations() == expected(4)
     g.submit(bound, observations="requested").wait()
     assert g.poll_observations().values == expected(15)
-    assert not g._instance._executable.last_idle_tail
+    assert executable.last_capture == packed
+    assert not executable.last_idle_tail
     assert not g.latest_observation_stats()["request_pending"]
     assert all(v == 30 for v in data["x"].to_numpy())
     assert g.execution_stats().memory.observation_arena_slots == 7

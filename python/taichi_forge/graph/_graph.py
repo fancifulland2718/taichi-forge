@@ -6923,10 +6923,13 @@ class _OrderedCapture(_CGraphJITExecutable):
         # A canonical exclusive frame protects one patchable recording.
         # Otherwise let each admitted snapshot slot protect its own replay.
         # Use the same bound as plain replay. Do not rotate private values.
-        if exclusive:
-            if spec._fresh_snapshot_outputs == spec._probe_bindings.keys():
+        if spec.structured_control_count:
+            if exclusive:
+                if spec._fresh_snapshot_outputs == spec._probe_bindings.keys():
+                    return None
+            elif not 1 <= capacity <= 4:
                 return None
-        elif not 1 <= capacity <= 4:
+        elif capacity <= 4 or impl.current_cfg().arch != _ti_core.Arch.vulkan:
             return None
 
         # The idle proof never inspected omitted commands or packing
@@ -6938,7 +6941,7 @@ class _OrderedCapture(_CGraphJITExecutable):
             else:
                 args = (arg for dispatch in node.recording_dispatches for arg in dispatch.args)
             for arg in args:
-                if declarations.setdefault(arg.name, arg) is not arg:
+                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg):
                     return None
         return cls(nodes, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
 
@@ -6956,6 +6959,14 @@ class _OrderedCapture(_CGraphJITExecutable):
                     _record_backend_dispatch(builder, node.parallel_backend, dispatch, ir)
         super().__init__(builder.compile())
         self.slot_caches = None if exclusive else {}
+
+    def accepts_slot(self):
+        # Never evict or rebind a recording whose slot may still be held.
+        # Other slots keep their original segmented submission.
+        buffers = self.snapshots[0][0]._active_buffers
+        return buffers is not None and buffers is not _SKIP_OBSERVATION and (
+            self.slot_caches is None or len(self.slot_caches) < 4 or id(buffers) in self.slot_caches
+        )
 
     def run(self, context, temporaries=None):
         frame = _snapshot_arguments(context.flattened_args(), self.snapshots)
@@ -15568,6 +15579,13 @@ class _GraphExecutable:
         self.last_capture = False
         self.captures = []
         self.capture_by_node = {}
+        if self._plain_idle and tail is not None:
+            # Large rings never rotate the private frame. Exclusive
+            # storage protects a shared recording even on later slots.
+            capture = _OrderedCapture.try_create(spec, spec.nodes, observation_capacity)
+            if capture is not None:
+                self.captures.append(capture)
+                self.capture_by_node.update(dict.fromkeys(capture.members, capture))
         if spec._decision_runs:
             # Plan after lowering. Never take a prefix or suffix away from
             # an existing CUDA loop recording, or cross a control boundary.
@@ -15705,15 +15723,18 @@ class _GraphExecutable:
                 reuse_publications=prepared.reuse_publications,
             )
         try:
-            # A large ring still packs each admitted observation in place.
-            # Its idle recording never receives a destination or a slot.
+            # Select before launching any work. The idle recording never
+            # receives a destination, even when all slots are held.
             idle = bool(self._plain_idle) and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
-            for node in self._plain_idle if idle else self.spec.nodes:
+            nodes = self._plain_idle if idle else self.spec.nodes
+            if not idle and self._plain_idle and self.captures and self.captures[0].accepts_slot():
+                nodes = self.captures
+            for node in nodes:
                 node.run(context, temporaries)
             self.last_skipped = self._optional_segments if idle else ()
             self.last_regions = ()
             self.last_snapshot_skipped = idle
-            self.last_capture = False
+            self.last_capture = nodes is self.captures
             self.last_idle_tail = idle and self.spec._idle_tail[1] is not None
         finally:
             if context is not None:
