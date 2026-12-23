@@ -577,6 +577,34 @@ class BusyWorkspace:
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_sampled_choice_native_rejection_keeps_unread_packet(monkeypatch, choice):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "1")
+    graph, args = build(choice=choice, mixed="ordered")
+    bound = graph.bind(args)
+    first = graph.submit(bound, observations="latest")
+    first.wait()
+    assert graph.request_observation()
+    before = graph.latest_observation_stats()
+    # A dispatch argument can be checked only by the native entry.
+    wrong = ti.ndarray(ti.f32, shape=())
+    wrong.fill(-9.0)
+    bound.update(seen=wrong)
+    with pytest.raises(RuntimeError, match="dtype"):
+        graph.submit(bound, observations="requested")
+    assert graph.latest_observation_stats() == before
+    assert args["starts"][None] == 1 and wrong[None] == -9.0
+    assert graph.execution_stats().memory.observation_host_readback_bytes == 0
+    sample = graph.poll_observations()
+    assert sample.sequence == first.sequence and sample.values["display"] == dict(score=20, seen=0)
+    bound.update(seen=args["seen"])
+    graph.submit(bound, observations="requested").wait()
+    assert graph.poll_observations().values["display"] == dict(score=40, seen=10)
+    graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_sampled_arguments_follow_binding_slot_and_first_local_write(monkeypatch, choice):
     from taichi_forge.graph import _graph
 

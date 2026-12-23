@@ -981,13 +981,18 @@ class _GraphObservationArenaLease:
         self.bindings = state.bindings
         self._using_probe = False
 
-    def commit_replacement(self):
+    def before_launch(self):
+        # Host-visible packs can overwrite the old display in the graph.
+        # A completed CUDA tail copy has separate pinned bytes. Its device
+        # sources can change without invalidating the last readable packet.
+        if self._previous is not None and not self._previous._tail_readback_attached:
+            self._commit_replacement()
+
+    def _commit_replacement(self):
+        # The lifecycle lock excludes another submit or poll. Until the
+        # first possible write to the packet, cancellation can leave the
+        # old owner installed. Never roll back a possibly partial write.
         previous = self._previous
-        if previous is None:
-            return
-        # Preparation only needs addresses. Until the first possible write,
-        # the old packet still owns the slot, so cancelling the uninstalled
-        # state cannot release it. Never restore bytes after a launch error.
         with previous._lock, previous._arena._lock:
             if previous._released or previous._slot["state"] is not previous:
                 raise TaichiRuntimeError("Graph display slot changed before submission")
@@ -1026,6 +1031,8 @@ class _GraphObservationArenaLease:
 
     def enqueue_tail_readback(self):
         if self._state is not None:
+            if self._previous is not None:
+                self._commit_replacement()
             self._state.enqueue_tail_readback()
 
     def materialize(self):
@@ -23372,7 +23379,7 @@ class Graph:
                     )
                     runtime.prog._record_runtime_graph_submission()
                     if latest and observation_lease is not None:
-                        observation_lease.commit_replacement()
+                        observation_lease.before_launch()
                     telemetry_recorder = (
                         telemetry_lease.recorder
                         if telemetry_lease is not None
