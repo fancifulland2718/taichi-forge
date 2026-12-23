@@ -274,3 +274,31 @@ def test_projection_feedback_reorders_free_slots_only(monkeypatch, capacity):
     np.testing.assert_array_equal(data["field"].to_numpy(), field)
     np.testing.assert_array_equal(data["loads"].to_numpy(), final)
     graph.close()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_projection_domains_keep_independent_feedback(monkeypatch):
+    bench = feedback_bench(monkeypatch)
+    import graph_projected_domains_bench as domains
+
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    sizes = (1, 64, 513)
+    steps = 27
+    loads = [np.roll(np.array([1, 0, -4, 4096, 32, 8, 0.25], np.float32), i) for i in range(3)]
+    expected = [bench.trajectory(n, steps, initial, trial=False) for n, initial in zip(sizes, loads)]
+    # Without neighbors the singleton converges within budget for every valid load.
+    assert expected[0][2][1] == 0
+    assert all(min(events) > 0 for _, _, events, _, _ in expected[1:])
+    case = domains.Ensemble("direct", sizes, loads, steps)
+    graph, = case.graphs
+    for step in range(steps):
+        order = [(step + i) % 3 for i in range(3)]
+        case.advance(step, order, 1 if step < 18 else 2, expected)
+        if step < 18:
+            slots = graph._instance._observation_arena._slots
+            assert len(slots) == 3
+            for slot, (_, binding) in zip(slots, case.bindings):
+                assert slot["capture_version"]() is binding._version
+    row = case.report(expected)
+    assert row["packets"] == 18 * 3 + 5 * 2 + 4
+    assert row["slots"] == 3

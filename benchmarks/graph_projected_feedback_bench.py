@@ -57,7 +57,7 @@ def update_batch(loads: ti.types.ndarray(ti.f32, ndim=1), first: ti.i32, count: 
             loads[lane] = value * 0.25
 
 
-def trajectory(size, steps, initial, *, decisions=False):
+def trajectory(size, steps, initial, *, decisions=False, trial=True):
     # The oracle can know future loads. The graph only receives the initial array.
     loads = initial.copy()
     solutions = {}
@@ -77,16 +77,20 @@ def trajectory(size, steps, initial, *, decisions=False):
         counts.append(total if rejected else -1)
         high = int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD)))
         current = int(np.count_nonzero(x > np.float32(THRESHOLD)))
-        trial = 10000 * high // max(1, current)
+        prior_active, prior_share = active, share
+        candidate = 10000 * high // max(1, current)
         if not rejected:
-            previous, total, active, share = x, high, current, trial
+            previous, total, active, share = x, high, current, candidate
         snapshots.append(dict(
             entry=dict(step=i, version=-3, sample=-2.0),
-            trial=dict(step=i, share=trial),
-            after=dict(step=i, share=share, delta=active - current),
+            after=dict(step=i, share=share, delta=active - (current if trial else prior_active)),
             read=dict(step=i, version=-rejected if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
             done=dict(step=i + 1),
         ))
+        if trial:
+            snapshots[-1]["trial"] = dict(step=i, share=candidate)
+        else:
+            snapshots[-1]["before"] = dict(step=i, share=prior_share)
         if decisions:
             snapshots[-1]["done"]["decisions"] = sum(
                 1 << age for age, item in enumerate(reversed(snapshots[-31:]))
