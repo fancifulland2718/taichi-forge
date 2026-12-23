@@ -1,0 +1,113 @@
+"""Loop-local template choices in ordinary definition packages."""
+
+import importlib
+import json
+import sys
+
+import pytest
+import taichi_forge as ti
+from taichi_forge_runtime.aot import Runtime, load_package
+
+
+MODEL = """import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def evaluate(self, x: ti.i32, scale: ti.template(), negate: ti.template()) -> ti.i32:
+        y = (x + self.bias[None]) * scale
+        if ti.static(negate):
+            y = -y
+        return y
+
+    def collect(self, x):
+        result = []
+        for row in ROWS:
+            CALL
+        return result
+"""
+
+
+@pytest.fixture
+def produce(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    path = src / "scheduled.py"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+
+    def build(label, rows, call, *, helper="", fresh=False):
+        path.write_text(MODEL.replace("ROWS", rows).replace("CALL", call) + helper, encoding="utf8")
+        cache = tmp_path / ("other" if fresh else "cache")
+        dest = tmp_path / label
+        try:
+            data = ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu],
+                                         artifact_format="unified-bc-library", source_root=src, build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        return dest, data["base"], json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+
+    return build
+
+
+def test_iteration_rows_preserve_correlations_and_order(produce):
+    call = """scale, negate = row
+            gain = scale
+            selected = (gain, negate)
+            result.append(self.evaluate(x, selected[0], selected[1]))"""
+    first = ((2, True), (3, False), (2, True))
+    second = ((3, False), (2, True), (2, False))
+    for label, rows, hits, emitted in (
+        ("first", first, 0, 2),
+        ("more", second, 2, 1),
+        ("back", first, 2, 0),
+        ("clean", second, 0, 3),
+    ):
+        dest, base, stats = produce(label, repr(rows), call, fresh=label == "clean")
+        cases = base["function_entries"]["scheduled.Model.evaluate"]["owners"]["scheduled.Model"]
+        assert len(cases) == len(set(rows))
+        if label in ("more", "back"):
+            assert stats["rebuilt_public_root"] == "scheduled"
+        assert stats["unified_capture_restores"] == hits
+        assert stats["unified_root_emissions"] == emitted
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            for x in (1, 7):
+                assert model.collect(x) == [x * (-s if n else s) for s, n in rows]
+            for scale, flag in {(2, True), (3, True), (2, False), (3, False)} - set(rows):
+                with pytest.raises(ValueError, match="definition-proven domain"):
+                    model.evaluate(3, scale, flag)
+    for member in ("code.tcm", "package.json"):
+        for left, right in (("more", "clean"), ("first", "back")):
+            assert (dest.parent / left / member).read_bytes() == (dest.parent / right / member).read_bytes()
+
+
+def test_iteration_row_survives_host_forwarding(produce):
+    helper = """
+    def dispatch(self, x, row):
+        return self.evaluate(x, row[0], row[1])
+"""
+    dest, _, _ = produce("schedule", "((2, True), (3, False))",
+                         "result.append(self.dispatch(x, row))", helper=helper)
+    with Runtime("cpu") as rt, load_package(rt, dest) as package:
+        model = package.host.Model()
+        assert model.collect(4) == [-8, 12]
+        with pytest.raises(ValueError, match="definition-proven domain"):
+            model.dispatch(4, (3, True))
+
+
+@pytest.mark.parametrize("rows,call", [
+    ("((2, True), (3, False))", "result.append(self.evaluate(x, row[x], row[1]))"),
+    ("((2, True), (3, False))", "result.append(self.evaluate(x, row[2], row[1]))"),
+    ("((2, True), (3, False))", "gain = row[0]\n            gain = x\n            result.append(self.evaluate(x, gain, row[1]))"),
+    ("((2, True), (x, False))", "result.append(self.evaluate(x, row[0], row[1]))"),
+    ("([2, True], [3, False])", "result.append(self.evaluate(x, row[0], row[1]))"),
+])
+def test_unproven_iteration_does_not_publish_a_partial_domain(produce, tmp_path, rows, call):
+    with pytest.raises(ti.aot.PackageExportError, match="unproven template|definition-proven"):
+        produce("invalid", rows, call)
+    assert not (tmp_path / "invalid").exists()
