@@ -59,33 +59,40 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
         torch.cuda.reset_peak_memory_stats()
         outputs = []
         start = perf_counter_ns()
-        cap = limit if mode in ("bounded", "bounded-deferred", "direct") else None
+        cap = limit if mode in ("bounded", "bounded-deferred", "direct", "scoped") else None
         with ti.interop.torch_cuda_retirements(limit=1, command_limit=cap) as queue:
             last = queue.final_borrow(worker, lambda x: x[1::2], owner, cleanup=source.zero_)
-            for _ in range(16):
-                tokens = []
-                for _ in range(4):
-                    (t,) = queue.fork(last)
-                    if mode == "direct":
-                        tokens.append(t)
-                        continue
-                    with queue.readers(t) as readers:
-                        if mode in ("deferred", "bounded-deferred"):
-                            tokens.append(readers.defer_call(run_now))
+            if mode == "scoped":
+                with queue.readers(last) as readers:
+                    for _ in range(64):
+                        outputs.append(readers.submit_read(late, run_now, last).join())
+                    peak = torch.cuda.max_memory_allocated() - base
+                    tail = readers.call(late, torch.sum)
+            else:
+                for _ in range(16):
+                    tokens = []
+                    for _ in range(4):
+                        (t,) = queue.fork(last)
+                        if mode == "direct":
+                            tokens.append(t)
+                            continue
+                        with queue.readers(t) as readers:
+                            if mode in ("deferred", "bounded-deferred"):
+                                tokens.append(readers.defer_call(run_now))
+                            else:
+                                tokens.append(readers.prepare(prep, plan))
+                    for token in reversed(tokens):
+                        if mode == "direct":
+                            result = queue.submit_read(late, run_now, token)
                         else:
-                            tokens.append(readers.prepare(prep, plan))
-                for token in reversed(tokens):
-                    if mode == "direct":
-                        result = queue.submit_read(late, run_now, token)
-                    else:
-                        result = queue.submit(token, stream=late)
-                    outputs.append(result.join())
-                if mode in ("collect", "deferred"):
-                    retired = queue.collect()
-                    assert retired == 0 and queue.pending == 1
-            peak = torch.cuda.max_memory_allocated() - base
-            with queue.readers(last) as readers:
-                tail = readers.call(late, torch.sum)
+                            result = queue.submit(token, stream=late)
+                        outputs.append(result.join())
+                    if mode in ("collect", "deferred"):
+                        retired = queue.collect()
+                        assert retired == 0 and queue.pending == 1
+                peak = torch.cuda.max_memory_allocated() - base
+                with queue.readers(last) as readers:
+                    tail = readers.call(late, torch.sum)
         caller.synchronize()
         elapsed = (perf_counter_ns() - start) / 1e6
         assert tail.join().item() == 2 * n
@@ -93,13 +100,13 @@ def run_shared(owner, source, streams, n, reverse, limit, cycles):
         assert source.count_nonzero().item() == 0
         return elapsed, peak, queue.command_waits
 
-    modes = ["retain", "collect", "bounded", "deferred", "bounded-deferred", "direct"]
+    modes = ["retain", "collect", "bounded", "deferred", "bounded-deferred", "direct", "scoped"]
     if reverse:
         modes.reverse()
     samples = {mode: [] for mode in modes}
     for mode in modes:
         measure(mode)
-    for i in range(12):
+    for i in range(2 * len(modes)):
         offset = i % len(modes)
         for mode in modes[offset:] + modes[:offset]:
             samples[mode].append(measure(mode))

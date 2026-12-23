@@ -1215,7 +1215,7 @@ assert src.count_nonzero().item() == 0
 
 - Builders, open calls and spent calls awaiting collection count toward
   `pending_commands`. A call on several publications counts once.
-  Scoped reads such as `readers.call` and independent results held by your
+  Unbounded reads such as `readers.call` and independent results held by your
   code are outside this limit. Bound buffer sizes and retained results separately.
 - At capacity, registration polls completed commands without invoking
   input cleanup. If needed it waits **on the host** for one spent call,
@@ -1280,6 +1280,59 @@ assert src.count_nonzero().item() == 0 and bias.count_nonzero().item() == 0
   `bounded-deferred` and `direct` with the same four-command limit.
   Only the former reserves the command slots before dispatch. Both keep
   the input tickets alive while waiting to submit.
+
+### Submit bounded reads of part of a batch
+
+After inspecting a batch, use `readers.submit_read(stream, operation, *tickets)`
+to choose inputs for a command inside the same scope. Check the Torch CUDA
+capability `retirement_scoped_submit_read`. For example, compute a summary
+of the batch, then use the layout to choose which input to inspect further.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, main, side = [torch.cuda.Stream(device=device) for _ in range(3)]
+x = torch.arange(16, device=device, dtype=torch.float32)
+y = torch.ones(8, device=device)
+
+with ti.interop.torch_cuda_retirements(limit=2, command_limit=1) as queue:
+    a = queue.final_borrow(worker, lambda v: v[1::2], x, cleanup=x.zero_)
+    b = queue.final_borrow(worker, lambda v: v, y, cleanup=y.zero_)
+    with queue.readers(a, b) as readers:
+        with readers.on(main) as (left, right):
+            total = (left + right).sum()
+            source = a if left.stride(0) > 1 else b
+        peak = readers.submit_read(side, torch.amax, source)
+        delta = readers.submit_read(side, torch.sub, b, a)
+
+assert total.item() == 72 and peak.join().item() == 15
+assert delta.join().sum().item() == -56
+assert not x.count_nonzero() and not y.count_nonzero()
+```
+
+- Entry to `queue.readers` spends the tickets. Within that scope use one or
+  more of those original ticket identities as selectors, in argument order.
+  A selector may recur in another call, even after a failed submission.
+  Do not repeat it within one call. A ticket from a fork outside this set
+  is ineligible. To schedule work after scope exit, keep a separate ticket
+  with `fork` or use a deferred command.
+- Only selected producers supply dependencies. After a successful handoff,
+  the same stream reuses those dependencies within this scope. An interrupted
+  set of waits is retried together. A later visit rechecks versions. A read
+  does not inherit data produced by another reader. Use only the selected
+  inputs, even if a closure can see other views. Follow the same stream,
+  read-only and fresh output rules as `queue.submit_read`. Join or adopt each
+  successful result once.
+- This uses one queue command slot until completion, even for several
+  inputs. Admission may wait on the host. An executing callback still
+  holds its slot during nested dispatch. Use `readers.call` for a whole
+  batch when you manage command resources yourself.
+- There is no rollback of submitted work. A failing callback can leave
+  reads in flight and effects visible. The queue retains their fences.
+  Repeat only operations safe to run again. Leaving the scope requires
+  no discard of selectors.
+- Compare `scoped` and `direct` in `python benchmarks/torch_cuda_prepared_call.py --shared --native`.
+  Both limit commands. The scoped version keeps one input open through
+  all 64 reads and the last sum.
 
 ### Share a fresh result with independent consumers
 

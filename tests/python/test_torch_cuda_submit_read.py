@@ -205,7 +205,8 @@ def test_scoped_submit_selects_workers_in_argument_order(monkeypatch):
                 assert waits == [(other, second), (r, first), (r, second)]
                 with readers.on(other):
                     pass
-                assert (other, first) in waits
+                # Extending an existing subset must add only the missing edge.
+                assert waits == [(other, second), (r, first), (r, second), (other, first)]
             for wrong in ((), (unused,), (object(),), (a, a)):
                 with pytest.raises(ValueError):
                     readers.submit_read(r, torch.sum, *wrong)
@@ -340,3 +341,29 @@ def test_scoped_admission_rechecks_capacity_after_reentrant_wait(monkeypatch, pr
             assert not invoked and q.pending_commands == 1
         result = q.submit(saved.pop(), stream=w)
     assert result.join().item() == 8 and not x.count_nonzero()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scoped_reader_only_fences_selected_owners(monkeypatch):
+    torch = _torch()
+    w, r = torch.cuda.Stream(), torch.cuda.Stream()
+    x, y = [torch.ones(8, device="cuda") for _ in range(2)]
+    record, query = torch.cuda.Stream.record_event, torch.cuda.Event.query
+    marks, closed = [], []
+
+    def capture(stream):
+        marks.append(record(stream))
+        return marks[-1]
+
+    with ti.interop.torch_cuda_retirements(limit=2, command_limit=1) as q:
+        a = q.final_borrow(w, lambda v: v, x, cleanup=lambda: closed.append("x"))
+        b = q.final_borrow(w, lambda v: v, y, cleanup=lambda: closed.append("y"))
+        w.synchronize()
+        with q.readers(a, b) as readers, monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "record_event", capture)
+            result = readers.submit_read(r, torch.sum, b)
+        assert len(marks) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "query", lambda e: False if e is marks[0] else query(e))
+            assert q.collect() == 1 and closed == ["x"] and q.pending_commands == 1
+    assert closed == ["x", "y"] and result.join().item() == 8

@@ -1681,10 +1681,11 @@ class _BorrowedReaders:
         self._queue = queue
         self._groups = groups
         self._results = tuple(groups[key].payload for key in keys)
-        self._ready = set()
+        self._ready = {}
 
     def _close(self):
         self._queue = self._keys = self._groups = self._results = None
+        self._ready.clear()
 
     def on(self, stream=None):
         """Read on the given CUDA stream, or the current one at entry.
@@ -1806,6 +1807,14 @@ class _BorrowedReaders:
             raise RuntimeError("Use readers inside their original scope, thread and runtime")
         return queue
 
+    def _prepare(self, groups, stream):
+        # Recheck versions for every visit. Extend readiness only when
+        # all dependencies of this selection have been established.
+        known = self._ready.setdefault(stream.cuda_stream, set())
+        for key, group in groups.items():
+            group.prepare(stream, ordered=key in known)
+        known.update(groups)
+
     @contextmanager
     def _on(self, stream, *, publish=False, preparing=False):
         import torch
@@ -1821,12 +1830,7 @@ class _BorrowedReaders:
                 raise RuntimeError("CUDA retirements do not support graph capture")
             if preparing:
                 queue._make_command_room()
-            # The publication set cannot change during dispatch. Version
-            # checks still apply on every visit, even on a returning stream.
-            known = stream.cuda_stream in self._ready
-            for group in self._groups.values():
-                group.prepare(stream, ordered=known)
-            self._ready.add(stream.cuda_stream)
+            self._prepare(self._groups, stream)
             ticket = _FinalResult(stream, queue._thread, queue._generation) if publish else None
             with queue._reader_scope(self._groups, stream, ticket):
                 yield (self._results, ticket) if publish else self._results
@@ -2269,10 +2273,11 @@ class _CudaRetirements:
                     self._share(groups)
             if ready is not None and stream.cuda_stream != ready._stream:
                 stream.wait_event(ready._event)
-            ordered = ready is not None or (scope is not None and stream.cuda_stream in scope._ready)
-            for group in groups.values():
-                group.prepare(stream, ordered=ordered)
-            if scope is not None:
+            if scope is None:
+                for group in groups.values():
+                    group.prepare(stream, ordered=ready is not None)
+            else:
+                scope._prepare(groups, stream)
                 # A wait or metadata check can reenter this scope.
                 self._make_command_room()
             ticket = _FinalResult(stream, self._thread, self._generation)
