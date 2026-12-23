@@ -82,11 +82,17 @@ def _entry_records(entry):
             yield ("contract", name), value
 
 
-_ENTRY_ROWS_FORMAT = "component_entry_records_v3"
+_BINDING_ROWS_FORMAT = "component_entry_records_v3"
+_ENTRY_ROWS_FORMAT = "component_entry_records_v4"
 # Paths and effects are facts, not names to be resolved again on the host.
 # Dict keys belong to the row. List order and multiplicity belong to the entry.
-_ROW_FIELDS = {"captures": list, "access_paths": dict, "members": dict, "dense_access": list,
-               "method_paths": list, "resource_conditions": list, "constants": list, "static": list}
+_BINDING_FIELDS = {
+    "captures": list, "access_paths": dict, "members": dict, "dense_access": list,
+    "method_paths": list, "resource_conditions": list, "constants": list, "static": list,
+}
+# Two different ordered source lists often share almost all their rows.
+# A v3 page indexed bindings only, leaving source lists as ordinary values.
+_ROW_FIELDS = {**_BINDING_FIELDS, "methods": list, "functions": list}
 # An entry wider than a normal page used to evict its neighbours and
 # become a singleton that could never share any rows. Keep independent
 # size classes so small readers never have to fetch a wide dictionary.
@@ -178,7 +184,8 @@ def _expand_entry_rows(document, read_bytes, cache):
         raise ValueError("Invalid entry row contract")
     contract = dict(entry["contract"])
     seen = set()
-    for key, kind in _ROW_FIELDS.items():
+    fields = _BINDING_FIELDS if document["storage_format"] == _BINDING_ROWS_FORMAT else _ROW_FIELDS
+    for key, kind in fields.items():
         slots = contract.get(key)
         if not slots:
             continue
@@ -287,7 +294,10 @@ def encode_entry_documents(entries, *, imports=None):
         references = []
         contract = dict(entry.get("contract", {}))
         groups = None
+        columns = pages[name][1] if name in pages else {}
         for path, value in _entry_records(entry):
+            if len(path) == 2 and path[1] in columns:
+                continue
             if len(path) == 3 and not isinstance(value, str):
                 continue
             if type(value) is str and value in layouts:
@@ -330,7 +340,7 @@ def encode_entry_documents(entries, *, imports=None):
     return documents
 
 
-def reuse_entry_rows(raw, previous, read_bytes, retained, cache):
+def reuse_entry_rows(raw, previous, read_bytes, retained, cache, read_current):
     """Keep an already live dictionary when a one-entry rebuild loses its neighbours.
 
     The current compiler supplies the entire new document and digest. Only
@@ -350,7 +360,23 @@ def reuse_entry_rows(raw, previous, read_bytes, retained, cache):
     contract = entry["contract"]
     slots = prior["entry_contract"]["contract"]
     replacement = dict(contract)
+    references, verified = [], set()
+    for path, digest in document.get("references", ()):
+        # A standalone rebuild may store the same ordered source list as
+        # one section. Verify its complete payload before replacing that edge.
+        if path in (["contract", "methods"], ["contract", "functions"]):
+            key = path[1]
+            payload = read_current(_record_file(digest))
+            if (key in verified or key not in contract or contract[key] is not None or not expanded.get(key)
+                    or sha256(payload).hexdigest() != digest or payload != _json_bytes(expanded[key])):
+                return raw
+            replacement[key] = slots[key]
+            verified.add(key)
+        else:
+            references.append([path, digest])
     for key in _ROW_FIELDS:
+        if key in verified:
+            continue
         if contract.get(key) or expanded.get(key):
             if key not in contract or key not in expanded or _json_bytes(contract[key]) != _json_bytes(expanded[key]):
                 return raw
@@ -358,7 +384,7 @@ def reuse_entry_rows(raw, previous, read_bytes, retained, cache):
     digest = document["sha256"] if "storage_format" in document else sha256(_json_bytes(entry)).hexdigest()
     packed = _json_bytes(dict(storage_format=_ENTRY_ROWS_FORMAT, sha256=digest,
                               entry_contract=dict(entry, contract=replacement),
-                              references=[reference, *document.get("references", ())]))
+                              references=[reference, *references]))
     return packed if len(packed) < len(raw) else raw
 
 
@@ -372,7 +398,7 @@ def _entry_record_type(path):
 
 def decode_entry_document(document, read_bytes, *, row_cache=None):
     """Restore the ordinary entry capture before cold preparation/admission."""
-    if isinstance(document, dict) and document.get("storage_format") == _ENTRY_ROWS_FORMAT:
+    if isinstance(document, dict) and document.get("storage_format") in (_ENTRY_ROWS_FORMAT, _BINDING_ROWS_FORMAT):
         document = _expand_entry_rows(document, read_bytes, row_cache)
     if isinstance(document, dict) and document.get("storage_format") == _ENTRY_SECTIONS_FORMAT:
         return _decode_document(document, read_bytes, _ENTRY_SECTIONS_FORMAT, "entry_contract", "component_contracts",

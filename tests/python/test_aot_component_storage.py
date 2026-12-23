@@ -322,7 +322,7 @@ def test_entry_rows_share_only_exact_facts_and_keep_slot_order():
     cache = {}
     for name, expected in originals.items():
         doc = json.loads(docs[name])
-        assert doc["storage_format"] == "component_entry_records_v3"
+        assert doc["storage_format"] == "component_entry_records_v4"
         actual = decode_entry_document(doc, docs.__getitem__, row_cache=cache)
         assert actual == expected
         actual["contract"]["captures"][0][1].clear()
@@ -344,6 +344,57 @@ def test_entry_rows_share_only_exact_facts_and_keep_slot_order():
         decode_entry_document(doc, {}.__getitem__, row_cache=cache)
 
 
+def test_source_lists_share_exact_rows_and_relink_whole_sections():
+    from taichi_forge_runtime.aot._component_storage import reuse_entry_rows
+
+    sources = [[f"name{i}", ["module", f"fn{i}", "d" * 64]] for i in range(50)]
+    captures = [[f"slot{i}", ["field", "i32", "owner" * 10]] for i in range(60)]
+    entries = {
+        name: dict(entry=name, contract=dict(captures=captures, methods=sources + [sources[i]],
+                                            functions=list(reversed(sources)) + [sources[i]]))
+        for i, name in enumerate("abcd")
+    }
+    imports = {}
+    docs = encode_entry_documents(entries, imports=imports)
+    page, = imports["a"]
+    assert all(v == {page} for v in imports.values())
+    assert set(docs) == set(entries) | {page}
+    for i, (name, entry) in enumerate(entries.items()):
+        doc = json.loads(docs[name])
+        result = decode_entry_document(doc, docs.__getitem__)
+        assert result == entry
+        result["contract"]["methods"][-1][1].clear()
+        assert result["contract"]["methods"][i] == sources[i]
+        assert result["contract"]["functions"] == entry["contract"]["functions"]
+
+    current = encode_entry_documents({"a": entries["a"]}, imports={})
+    raw = current["a"]
+    assert len(json.loads(raw)["references"]) == 2
+    live = imports["b"]
+    assert reuse_entry_rows(raw, docs["a"], docs.__getitem__, live, {}, current.__getitem__) == docs["a"]
+    assert reuse_entry_rows(raw, docs["a"], docs.__getitem__, live, {}, lambda _: b"[]") == raw
+    changed = deepcopy(entries["a"])
+    changed["contract"]["functions"][0][1][0] = "different_module"
+    rebuilt = encode_entry_documents({"a": changed}, imports={})
+    updated = rebuilt["a"]
+    assert reuse_entry_rows(updated, docs["a"], docs.__getitem__, live, {}, rebuilt.__getitem__) == updated
+
+
+def test_binding_only_page_preserves_inline_source_values():
+    from hashlib import sha256
+    from taichi_forge_runtime.aot import _component_storage as storage
+
+    common = [["slot", [str(i) * 80]] for i in range(60)]
+    entries = {name: dict(entry=name, contract=dict(captures=common)) for name in "abc"}
+    docs = encode_entry_documents(entries, imports={})
+    doc = json.loads(docs["a"])
+    doc["storage_format"] = "component_entry_records_v3"
+    methods = [["reset", ["module", "reset", "d" * 64]]]
+    doc["entry_contract"]["contract"]["methods"] = entries["a"]["contract"]["methods"] = methods
+    doc["sha256"] = sha256(storage._json_bytes(entries["a"])).hexdigest()
+    assert decode_entry_document(doc, docs.__getitem__) == entries["a"]
+
+
 def test_incremental_dictionary_requires_live_exact_rows():
     from taichi_forge_runtime.aot._component_storage import reuse_entry_rows
 
@@ -358,7 +409,7 @@ def test_incremental_dictionary_requires_live_exact_rows():
 
     def project(entry, pages):
         raw = encode_entry_documents({"new": entry}, imports={})["new"]
-        packed = reuse_entry_rows(raw, docs["a"], docs.__getitem__, pages, {})
+        packed = reuse_entry_rows(raw, docs["a"], docs.__getitem__, pages, {}, docs.__getitem__)
         assert decode_entry_document(json.loads(packed), docs.__getitem__) == entry
         return packed != raw
 

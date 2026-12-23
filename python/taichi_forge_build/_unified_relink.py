@@ -433,7 +433,8 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             raw = part.entry_document(name)
             previous = predecessors.get(name, name)
             if len(raw) >= 1024 and previous in prior and not prior[previous].isdisjoint(required_records):
-                raw = reuse_entry_rows(raw, old.entry_document(previous), old.read, required_records, row_cache)
+                raw = reuse_entry_rows(raw, old.entry_document(previous), old.read, required_records, row_cache,
+                                       part.read)
             contract_imports[name] = _entry_records(raw)
             required_records.update(contract_imports[name])
             return raw
