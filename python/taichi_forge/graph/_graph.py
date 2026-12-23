@@ -6548,7 +6548,7 @@ def _fixed_snapshot_parameter(arg, fixed):
     return type(value) is float and dtype == "f32" and abs(value) <= float(np.finfo(np.float32).max)
 
 
-def _snapshot_only_dispatches(spec, *, fresh=None, omitted=()):
+def _snapshot_only_dispatches(spec, *, fresh=None, omitted=(), indirect=False):
     """Return elidable producers and separately mark fresh private storage.
 
     Only snapshot dependencies are candidates for elision. A mandatory
@@ -6717,7 +6717,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None, omitted=()):
             # admitted recording. Vulkan also supports unsampled inputs.
             rotate = (
                 not sole_use and fresh is not None
-                and (vulkan_control or (sampled and sampled_control))
+                and (vulkan_control or (sampled and (sampled_control or indirect)))
                 and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
             )
             indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
@@ -7285,7 +7285,7 @@ def _indirect_snapshot_producers(spec, omitted):
                         or any(effect.resource in frame for effect in ir.effects)):
                     return set()
     spec._probe_bindings = frame
-    return _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, omitted=omitted)
+    return _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, omitted=omitted, indirect=True)
 
 
 class _ObservationReplay:
@@ -7316,7 +7316,7 @@ class _ObservationReplay:
                 }
             skip = _indirect_snapshot_producers(spec, omit)
             replay = cls(spec, skip, False)
-            replay.indirect_probes = bool(skip)
+            replay.indirect_probes = bool(spec._fresh_snapshot_outputs)
             if omit:
                 replay._published = cls(spec, skip, False, omit=omit)
             return replay
@@ -22432,16 +22432,15 @@ class Graph:
             if self._workspace_lane_capacity == 1 and self._qualified_fusion_selector is None
             else None
         )
+        indirect_probes = isinstance(replay, _ObservationReplay) and replay.indirect_probes
         automatic_snapshots = (
             self._workspace_lane_capacity == 1
             and self._workspace_saturation == "wait"
             and self._qualified_fusion_selector is None
             and not self._spec.exclusive_provider_submission
-            # An indirect replay with proven idle producers keeps its
-            # immutable provider owners and nonexclusive launch packets
-            # on every step. Only the private probe frame can be absent.
-            and (not self._spec.lifetime_leases
-                 or (isinstance(replay, _ObservationReplay) and replay.indirect_probes))
+            # Keep provider owners and nonexclusive launch packets on
+            # every step. Only the proven private probe frame can move.
+            and (not self._spec.lifetime_leases or indirect_probes)
         )
         executable = self._instance._executable
         arena = self._instance._observation_arena
@@ -22474,7 +22473,7 @@ class Graph:
         repeated_replay = isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase
         eligible_probes = (
             bounded_snapshots
-            and (empty_payload_frame or self._contains_structured_control_value or repeated_replay)
+            and (empty_payload_frame or self._contains_structured_control_value or repeated_replay or indirect_probes)
             and self._instance._exclusive_internal_storage
             and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
         )
@@ -22496,6 +22495,7 @@ class Graph:
                          if value.exclusive_submission}
             if exclusive and exclusive.keys() <= self._spec._fresh_snapshot_outputs:
                 self._choice_probes = exclusive
+        self._rotate_indirect_probes = indirect_probes and self._slot_local_probes
         # Keep the capture address stable on straight CUDA replays.
         # An idle replay has its own cache. When one of several writes
         # feeds a current reader, it can borrow fresh scratch independently.
@@ -22506,7 +22506,7 @@ class Graph:
         # A repeated count can still need one definition on idle steps
         # even when a hand schedule has no explicit control nodes.
         self._start_idle_probe = self._reuse_idle_probes and (
-            self._spec._has_optional_phase
+            self._spec._has_optional_phase or self._rotate_indirect_probes
             or any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
         )
         if self._cuda_concurrent_workspace_pair:
@@ -23419,15 +23419,16 @@ class Graph:
                 idle = display_idle and not shared
                 automatic_lane = workspace_lane is None and not telemetry_enabled
                 optional_workspace = automatic_lane and self._optional_snapshot_workspace
-                # Lossless rotation is qualified for structured control.
-                # Straight replay keeps its canonical exact lease. Acquire
+                # Ordered indirect worklists can also use fresh scalar
+                # frames. Packet addresses never rotate with them. Acquire
                 # the slot first: if the ring is full, preserve the oldest
                 # result before reusing any address. Only displays may skip.
                 rotate_scratch = automatic_lane and admission is None and wait_mode == "default"
                 choice_capture = self._choice_probes is not None and control_serial is not None
                 rotate_capture = rotate_scratch and (self._slot_local_probes or choice_capture)
                 exact_probe = (
-                    (observations is True or shared) and rotate_capture and self._contains_structured_control_value
+                    (observations is True or shared) and rotate_capture
+                    and (self._contains_structured_control_value or self._rotate_indirect_probes)
                 )
                 # A captured frame can own fresh scratch through the last
                 # current-step read. Mandatory producers also run on idle.

@@ -2359,6 +2359,18 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
     graph = builder.compile()
     assert graph._instance._kind == "observation_replay"
     assert graph._optional_snapshot_workspace == (consumer == "display")
+    assert graph._slot_local_probes == (consumer in ("display", "required"))
+
+    class Pending:
+        waited = False
+
+        def done(self):
+            return self.waited
+
+        def wait(self):
+            self.waited = True
+
+    pending = Pending()
     counts = (0, 70, 3, 32, 65, 1, 64, 33, 5)
     args = work.runtime_arguments("front", include_capacity=True)
     args["hits"] = ti.ndarray(ti.i32, shape=capacity)
@@ -2379,8 +2391,21 @@ def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, cons
         base = (expected[-1] if expected else 0) if consumer == "accumulate" else 100 * (i + 1)
         expected.append(base + value)
         capture = i in (2, 3, 5, 7, 8)
+        if i == 2:
+            # Deterministically exercise contention without relying on GPU
+            # speed. Drain real work before installing a pending lease.
+            ticket.wait()
+            graph._instance._exclusive_internal_completion = pending
         fence = graph._instance._exclusive_internal_completion
         ticket = graph.submit(args, observations=capture, workspace_lane=0 if i == 6 else None)
+        if i == 2:
+            assert pending.waited == (consumer in ("previous", "accumulate"))
+        if i == 3:
+            ticket.wait()  # Idle readers can now borrow completed scratch.
+        if i == 4 and consumer == "required":
+            assert not pending.waited
+        if i == 6:
+            assert pending.waited  # An explicit lane retains its original fence.
         if capture:
             held.append((ticket, i))
         elif consumer == "display" and i != 6:
