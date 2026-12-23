@@ -66,6 +66,7 @@ def capabilities():
         "saved_workspace_prepare_backward": True,
         "retirements": True,
         "retirement_final_read": True,
+        "retirement_final_call": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -264,29 +265,35 @@ def torch_cuda_call(operation, *inputs, device=None, reads=()):
     declared = inputs + reads
     with torch_cuda_submission(device, inputs, reads=reads) as caller:
         result = operation(*inputs)
-        outputs = result if isinstance(result, tuple) else (result,)
-        values = tuple(value for value in outputs if value is not None)
-        if not values:
-            raise ValueError("Return at least one fresh CUDA tensor")
         bound = caller.device if caller is not None else torch_cuda_device()
-        sources = tuple(_storage_bounds(t) for t in declared if t is not None)
-        for value in values:
-            if not isinstance(value, torch.Tensor) or value.device != bound:
-                raise TypeError(f"Expected a Torch tensor on {bound} or a flat tuple of results")
-            if value.layout != torch.strided or value.is_nested or not value.untyped_storage().resizable():
-                raise ValueError("Submission results require dense Torch-owned storage")
-            bounds = _storage_bounds(value)
-            if _torch_saved._overlaps(bounds, sources) or (
-                bounds[0] == bounds[1]
-                and any(t is not None and t.untyped_storage() is value.untyped_storage() for t in declared)
-            ):
-                raise ValueError("Submission results require fresh storage, not input aliases")
-            if _torch_saved._live:
-                _torch_saved.check(bounds, reader=True)
+        values = _submission_outputs(result, declared, bound, torch)
         if caller is not None:
             for value in values:
                 value.record_stream(caller)
         return result
+
+
+def _submission_outputs(result, declared, bound, torch):
+    """Validate the entire result, including empty aliases, before publishing."""
+    outputs = result if isinstance(result, tuple) else (result,)
+    values = tuple(value for value in outputs if value is not None)
+    if not values:
+        raise ValueError("Return at least one fresh CUDA tensor")
+    sources = tuple(_storage_bounds(t) for t in declared if t is not None)
+    for value in values:
+        if not isinstance(value, torch.Tensor) or value.device != bound:
+            raise TypeError(f"Expected a Torch tensor on {bound} or a flat tuple of results")
+        if value.layout != torch.strided or value.is_nested or not value.untyped_storage().resizable():
+            raise ValueError("Submission results require dense Torch-owned storage")
+        bounds = _storage_bounds(value)
+        if _torch_saved._overlaps(bounds, sources) or (
+            bounds[0] == bounds[1]
+            and any(t is not None and t.untyped_storage() is value.untyped_storage() for t in declared)
+        ):
+            raise ValueError("Submission results require fresh storage, not input aliases")
+        if _torch_saved._live:
+            _torch_saved.check(bounds, reader=True)
+    return values
 
 
 def _forge_destinations(out, scope):
@@ -1405,6 +1412,39 @@ def _snapshot_buffers(snapshot, prog, device, torch, *, allow_views=False):
     return tuple(tensor.detach() for tensor in buffers)
 
 
+class _FinalResult:
+    """One device handoff, independent of the retired owner's lifetime."""
+
+    def __init__(self, stream, thread, generation):
+        self._stream = stream.cuda_stream
+        self._thread = thread
+        self._generation = generation
+        self._busy = False
+
+    def join(self):
+        """Order the current CUDA stream after production and return the result once.
+
+        This does not wait on the host, drain cleanup or release the input
+        loan. A failed handoff can be retried on the submitting thread.
+        """
+        if self._thread != get_ident() or self._generation != impl.runtime_generation():
+            raise RuntimeError("Join a final result on its submitting thread and runtime")
+        if self._event is None or self._busy:
+            raise RuntimeError("Final result is already joined or being joined")
+        self._busy = True
+        try:
+            _, _, current, _ = _streams()
+            if current.cuda_stream != self._stream:
+                current.wait_event(self._event)
+            for value in self._values:
+                value.record_stream(current)
+            result = self._result
+            self._event = self._values = self._result = None
+            return result
+        finally:
+            self._busy = False
+
+
 class _CudaRetirements:
     """Host cleanup for independent owners after their last CUDA reads."""
 
@@ -1500,7 +1540,6 @@ class _CudaRetirements:
         if self.pending >= self._limit and not self._collect():
             self._release(next(iter(self._pending)), wait=True, capacity=True)
 
-    @contextmanager
     def final_read(self, stream, cleanup, *, reads):
         """Submit one final read on a worker and retire its independent owner.
 
@@ -1515,6 +1554,34 @@ class _CudaRetirements:
         partial submission cannot be drained, retry queue.drain() before
         reuse. That retry releases the guards without invoking cleanup.
         """
+        return self._final_read(stream, cleanup, reads)
+
+    def final_call(self, stream, operation, *reads, cleanup):
+        """Retire inputs as in final_read and return a ticket for fresh results.
+
+        The operation receives read-only aliases on the worker. Return a
+        fresh detached Torch CUDA tensor or a flat tuple with optional None
+        entries. Use only worker allocations. Do not retain inputs or results.
+        Call ticket.join() once on the consuming stream, on this thread,
+        before or after collection. It shares the retirement event.
+        """
+        import torch
+
+        if not callable(operation):
+            raise TypeError("Expected a callable final operation")
+        with self._final_read(stream, cleanup, reads, publish=True) as (inputs, ticket):
+            # Check against the original allocations even if an operation
+            # rebinds an input wrapper before returning.
+            originals = tuple(value.detach() for value in inputs)
+            result = operation(*inputs)
+            values = _submission_outputs(result, originals, self._device, torch)
+            if any(value.requires_grad for value in values):
+                raise ValueError("Final results must be detached")
+            ticket._result, ticket._values = result, values
+        return ticket
+
+    @contextmanager
+    def _final_read(self, stream, cleanup, reads, *, publish=False):
         import torch
 
         if not callable(cleanup):
@@ -1564,10 +1631,14 @@ class _CudaRetirements:
                     # wrapper is dropped or rebound. The loans pin storage
                     # until completion without an allocator handoff.
                     inputs = tuple(loan._resolve().detach() for loan in loans)
+                    if publish:
+                        ticket = _FinalResult(stream, self._thread, self._generation)
                     with _torch_saved._ReadStage(inputs):
                         started = True
-                        yield inputs
+                        yield (inputs, ticket) if publish else inputs
                     event = stream.record_event()
+                    if publish:
+                        ticket._event = event
             self._pending[key] = (event,), retire
         except BaseException as error:
             if started:
