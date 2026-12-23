@@ -190,6 +190,29 @@ import my_engine
 ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 ```
 
+## 从模型调用确定模板实参
+
+假设模型方法 `read(self, x: ti.i32, policy: ti.template(), diagnostics: ti.template())`
+读取模型的字段，包内的 Host 方法只通过下面两处调用它。
+
+```python
+def report(self, x):
+    return self.read(x, 1, True)
+
+def step(self, x):
+    return self.read(x, 3, False)
+```
+
+统一包从这两处调用得到 `(1, True)` 和 `(3, False)`。无需在导出脚本里再列一遍选项。
+`x` 每次调用都可变。两个模板实参按组合匹配，因此在这个包中直接调用
+`model.read(x, 3, True)` 会被拒绝。若需要这个组合，请在模型里写出相应的实际调用。
+
+增量构建时，若只修改 `if ti.static(diagnostics)` 内的乘法系数，
+且源码、绑定和捕获记录能证明 `step` 始终跳过该分支，就可以恢复它的捕获。
+改变条件本身需要重新检查。这个例子依赖模型定义中的调用关系。
+单独运行几次 JIT 或给 `Module.add_kernel` 传入 `template_args`，都不会为
+`export_package` 声明自由函数的开放模板范围。
+
 ## 模型输入与资源
 
 若标量只约束使用它的内核，可声明

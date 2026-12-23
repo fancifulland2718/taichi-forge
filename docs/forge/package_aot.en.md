@@ -235,6 +235,33 @@ import my_engine
 ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 ```
 
+## Template arguments from model calls
+
+Suppose a model kernel `read(self, x: ti.i32, policy: ti.template(), diagnostics: ti.template())`
+reads a field on the model. Its only calls in the package come from these Host methods.
+
+```python
+def report(self, x):
+    return self.read(x, 1, True)
+
+def step(self, x):
+    return self.read(x, 3, False)
+```
+
+The unified package gets the pairs `(1, True)` and `(3, False)` directly from
+these calls. The export script needs no separate list of choices. The value
+of `x` can vary on each call. The package checks the template arguments as a
+pair, so it rejects `model.read(x, 3, True)`. To use that pair, include the
+corresponding call in the model.
+
+If only a multiplier inside `if ti.static(diagnostics)` changes, an
+incremental build can restore the capture for `step` when the source,
+bindings and capture records prove that it always skips that branch.
+Editing the condition requires a fresh check. This example relies on
+calls in the model definition. Running JIT examples or passing
+`template_args` to `Module.add_kernel` does not declare a free function's
+open template domain for `export_package`.
+
 ## Model inputs and resources
 
 Use `scope.value("mask", ti.u32, affects_plan=True, kernel_only=True)` for a
