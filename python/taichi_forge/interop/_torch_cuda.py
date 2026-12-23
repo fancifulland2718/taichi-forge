@@ -67,6 +67,7 @@ def capabilities():
         "retirements": True,
         "retirement_final_read": True,
         "retirement_final_call": True,
+        "retirement_final_borrow": True,
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
@@ -1456,6 +1457,7 @@ class _CudaRetirements:
         self._thread = get_ident()
         self._limit = limit
         self._pending = {}
+        self._borrowed = {}
         self._busy = False
         self._closed = False
         self._capacity_waits = 0
@@ -1495,6 +1497,10 @@ class _CudaRetirements:
             self._busy = False
 
     def _release(self, key, *, wait=False, capacity=False):
+        if key in self._borrowed:
+            if wait:
+                raise RuntimeError("Consume or discard borrowed results before draining the queue")
+            return
         events, cleanup = self._pending[key]
         for event in events:
             if not event.query():
@@ -1538,7 +1544,11 @@ class _CudaRetirements:
 
     def _make_room(self):
         if self.pending >= self._limit and not self._collect():
-            self._release(next(iter(self._pending)), wait=True, capacity=True)
+            for key in self._pending:
+                if key not in self._borrowed:
+                    self._release(key, wait=True, capacity=True)
+                    return
+            raise RuntimeError("Queue full of borrowed results. Consume or discard before submitting")
 
     def final_read(self, stream, cleanup, *, reads):
         """Submit one final read on a worker and retire its independent owner.
@@ -1580,8 +1590,108 @@ class _CudaRetirements:
             ticket._result, ticket._values = result, values
         return ticket
 
+    def final_borrow(self, stream, operation, *reads, cleanup):
+        """Retire inputs only after a later consumer of their views.
+
+        Submit as in final_call, but return at least one detached view
+        covered by a declared input. Fresh worker results and None may
+        accompany it. Do not retain inputs or outputs outside the operation.
+        Pass the opaque ticket to consume() or discard() on this queue.
+        """
+        import torch
+
+        if not callable(operation):
+            raise TypeError("Expected a callable final operation")
+        with self._final_read(stream, cleanup, reads, borrow=True) as (inputs, key, loans):
+            sources = tuple(value.detach() for value in inputs)
+            result = operation(*inputs)
+            multiple = isinstance(result, tuple)
+            outputs = result if multiple else (result,)
+            views, fresh = [], []
+            borrowed = False
+            for value in outputs:
+                if value is None:
+                    views.append(None)
+                    continue
+                _check_deferred(value, self._device, torch, True)
+                if value.numel() and any(_covers_result(source, value) for source in sources):
+                    borrowed = True
+                else:
+                    _submission_outputs(value, sources, self._device, torch)
+                    fresh.append(value)
+                views.append(value.detach())
+            if not borrowed:
+                raise ValueError("Return a nonempty input view or use final_call for fresh results")
+            for loan in loans:
+                loan._resolve()
+            payload = tuple(views) if multiple else views[0]
+        (ready,), _ = self._pending[key]
+        self._borrowed[key] = stream.cuda_stream, ready, loans, payload, fresh
+        return key
+
+    def _check_tickets(self, tickets):
+        if not tickets or any(type(key) is not object or key not in self._borrowed for key in tickets):
+            raise ValueError("Expected outstanding borrowed tickets from this queue")
+        if len(set(tickets)) != len(tickets):
+            raise ValueError("Duplicate borrowed ticket")
+
+    def discard(self, *tickets):
+        """Cancel unconsumed results. Cleanup still waits for their workers."""
+        with self._operation():
+            self._check_tickets(tickets)
+            for key in tickets:
+                del self._borrowed[key]
+
     @contextmanager
-    def _final_read(self, stream, cleanup, reads, *, publish=False):
+    def consume(self, *tickets):
+        """Expose borrowed results for one read-only batch on the current stream.
+
+        Yield a tuple in ticket order. Do not retain, mutate or save the
+        views, or enqueue work that does not return to this stream.
+        Before entry a failed handoff can be retried. Once entered, even
+        partial submission retires the entire batch after this stream.
+        """
+        import torch
+
+        with self._operation() as current:
+            self._check_tickets(tickets)
+            with torch.cuda.stream(current):
+                results = []
+                for key in tickets:
+                    worker, ready, loans, payload, fresh = self._borrowed[key]
+                    for loan in loans:
+                        loan._resolve()
+                    if worker != current.cuda_stream:
+                        current.wait_event(ready)
+                    for value in fresh:
+                        value.record_stream(current)
+                    results.append(payload)
+
+                # Install a conservative fence before exposing any input.
+                # If marking the prefix fails, drain can still wait for the
+                # entire actual consumer stream. Never revert to worker-only.
+                for key in tickets:
+                    del self._borrowed[key]
+                    self._pending[key] = (current,), self._pending[key][1]
+
+                def seal():
+                    event = current.record_event()
+                    for key in tickets:
+                        self._pending[key] = (event,), self._pending[key][1]
+
+                try:
+                    yield tuple(results)
+                except BaseException as error:
+                    try:
+                        seal()
+                    except BaseException as marker_error:
+                        raise error from marker_error
+                    raise
+                else:
+                    seal()
+
+    @contextmanager
+    def _final_read(self, stream, cleanup, reads, *, publish=False, borrow=False):
         import torch
 
         if not callable(cleanup):
@@ -1635,7 +1745,10 @@ class _CudaRetirements:
                         ticket = _FinalResult(stream, self._thread, self._generation)
                     with _torch_saved._ReadStage(inputs):
                         started = True
-                        yield (inputs, ticket) if publish else inputs
+                        if borrow:
+                            yield inputs, key, loans
+                        else:
+                            yield (inputs, ticket) if publish else inputs
                     event = stream.record_event()
                     if publish:
                         ticket._event = event
@@ -1698,14 +1811,18 @@ def torch_cuda_retirements(*, limit=8):
     Never use this as a substitute for releasing graph references, holding
     saved values for backward, or declaring dependencies before reuse.
 
-    Exit drains accepted callbacks even on error. Failed event checks keep
-    the owner pending for a drain retry. Cleanup failures propagate once.
+    Open final_borrow tickets count against capacity. Consume or discard
+    them before drain. Exit discards unconsumed tickets and drains accepted
+    callbacks even on error. Failed event checks keep the owner pending
+    for a drain retry. Cleanup failures propagate once.
     """
     queue = _CudaRetirements(limit)
     try:
         yield queue
     finally:
         queue._closed = True
+        # No view escaped from tickets that were never consumed.
+        queue._borrowed.clear()
         if queue.pending:
             queue.drain()
 
