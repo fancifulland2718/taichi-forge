@@ -2,6 +2,7 @@
 
 import gc
 import weakref
+from contextlib import nullcontext
 
 import pytest
 
@@ -181,3 +182,39 @@ def test_capture_registration_failure_exits_and_retries(monkeypatch):
         with ti.interop.torch_cuda_access(writes=(x, y)):
             y.fill_(3)
         assert ti.interop.torch_cuda_call(lambda: x + y, reads=(x, y)).eq(4).all()
+
+
+@pytest.mark.parametrize("protect", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_native_cotangent_with_unused_output_and_saved_input(protect):
+    torch = _torch()
+
+    class Pair(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            ctx.set_materialize_grads(False)
+            ctx.state = ti.interop.torch_cuda_save_workspace(ctx, object(), x)
+            return x.square(), x * 3
+
+        @staticmethod
+        def backward(ctx, dy, unused):
+            _, (saved,) = ctx.state.unpack(ctx)
+            assert unused is None
+            assert dy.untyped_storage() is expected_storage and dy.stride() == (2,)
+            return ti.interop.torch_cuda_call(lambda: dy * saved * 2, reads=(saved, dy, unused))
+
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(caller):
+        x = torch.arange(16, device="cuda", dtype=torch.float32, requires_grad=True)
+        with ti.interop.torch_cuda_saved_group(protect=True) if protect else nullcontext() as group:
+            y, sibling = Pair.apply(x)
+    for retain, scale in [(True, 2), (False, 5)]:
+        grad = ti.interop.torch_cuda_view(ti.ndarray(ti.f32, 32))[1::2]
+        grad.fill_(scale)
+        expected_storage = grad.untyped_storage()
+        caller.wait_stream(torch.cuda.default_stream())
+        with torch.cuda.stream(caller):
+            with group.consume() if protect else nullcontext():
+                (dx,) = torch.autograd.grad(y, x, grad, retain_graph=retain)
+            torch.testing.assert_close(dx, x * (2 * scale))
+    assert sibling.shape == x.shape
