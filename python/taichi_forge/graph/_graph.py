@@ -21,7 +21,7 @@ from taichi_forge._contracts import (
     STRUCTURED_CONTROL_SCHEMA_VERSION,
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
-from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy
+from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy, _RotatingChoicePolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
 from taichi_forge.lang import enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
@@ -15543,7 +15543,7 @@ def _decision_loop_regions(spec, executable):
     return tuple(regions), decision
 
 
-def _masked_idle_choice(spec, executable, decision, branch, policy):
+def _masked_idle_choice(spec, executable, decision, branch):
     """Join only the already admitted unsampled route, in source order."""
     if (
         not hasattr(_ti_core.CompiledGraphJITCache, "_for_masked_loop_choice")
@@ -15590,7 +15590,6 @@ def _masked_idle_choice(spec, executable, decision, branch, policy):
     arm_index = nodes.index(branch._native_branches)
     before_arms = sum(n.dispatch_count for n in nodes[index + 1:arm_index])
     joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=True)
-    joined.policy = policy
     joined.terminal = branch
     joined.choice_layout = (
         selector, before_arms, branch._native_branch_dispatch_counts,
@@ -15633,12 +15632,10 @@ def _control_policy_for_submission(spec, executable):
         or "cuda_masked_bounded_graph" not in _cuda_structured_control_routes()
     ):
         return None
-    region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
     if decision_regions:
+        policy = _ObservedControlPolicy
         # A single trial covers the full step. Only add ordinary, already
         # admitted arms that still fit the bounded dispatch budget.
-        for route in decision_regions:
-            route.policy = region.policy
         branch = decision.branch if isinstance(decision, _BranchArms) else decision
         if (
             branch._cuda_control_lowering == "cuda_conditional_graph"
@@ -15648,9 +15645,18 @@ def _control_policy_for_submission(spec, executable):
             and control.max_iterations * control.dispatch_count + sum(branch._native_branch_dispatch_counts) <= 64
         ):
             executable._trial_decision = decision
-            executable._decision_policy = region.policy
-            executable._masked_idle_region = _masked_idle_choice(spec, executable, decision, branch, region.policy)
-        return region.policy
+            joined = _masked_idle_choice(spec, executable, decision, branch)
+            if joined is not None:
+                executable._masked_idle_region = joined
+                decision_regions = (*decision_regions, joined)
+                policy = _RotatingChoicePolicy
+        shared = policy()
+        for route in decision_regions:
+            route.policy = shared
+        if executable._trial_decision is not None:
+            executable._decision_policy = shared
+        return shared
+    region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
     if spec.observation_count == 1:
         # The snapshot copy is an ordering boundary only while active. Keep
         # every other dispatch in source order unless already proven optional

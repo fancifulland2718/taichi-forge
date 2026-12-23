@@ -93,3 +93,42 @@ class _ObservedControlPolicy(ControlPolicy):
 
     def _expire(self):
         self._restart(self._pattern)
+
+
+class _RotatingChoicePolicy(_ObservedControlPolicy):
+    """Bound trial cost when one sample spans several waited batches."""
+
+    # After the first use of each recording, compare M C C M. A warm
+    # review uses C M M C. Both sample early and late in the comparison
+    # and both see each parity of a workload alternating across cycles.
+    _balanced = (False, True, True, False, False, True) * 2
+
+    def _restart(self, pattern=()):
+        super()._restart(pattern)
+        self._order = self._balanced if len(pattern) > 1 else ControlPolicy._order
+        self._review = False
+
+    def _expire(self):
+        if len(self._pattern) <= 1:
+            return super()._expire()
+        # The same binding, consumer positions and capture masks are still
+        # required. Re-measure both routes before renewing the previous winner.
+        self._samples.clear()
+        self._slow = 0
+        self._review = True
+
+    def _early_decision(self):
+        if len(self._pattern) <= 1 or len(self._samples) != (4 if self._review else 6):
+            return
+        conditional, masked = self._ordered_costs(skip=0 if self._review else 1)
+        # At least four real waits per route. Require the slower winning
+        # cycle to beat even the faster losing cycle by more than 20%.
+        # Noise and reversals keep the full twelve-cycle comparison.
+        if masked[-1] < 0.8 * conditional[0]:
+            selected = True
+        elif conditional[-1] < 0.8 * masked[0]:
+            selected = False
+        else:
+            return
+        if not self._review or self.selected == selected:
+            self._decide(sum(conditional) / 2, sum(masked) / 2, selected)

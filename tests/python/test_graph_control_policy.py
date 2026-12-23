@@ -311,6 +311,8 @@ def test_terminal_choice_trial_counts_all_arms(choice):
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
+    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+
     require_routes()
     graph, args = build(choice=choice)
     policy = graph._control_policy
@@ -318,6 +320,8 @@ def test_masked_idle_choice_rebinds_latched_selector(monkeypatch, choice):
     executable = graph._instance._executable
     joined = executable._masked_idle_region
     assert joined is not None and joined.terminal is not None
+    assert isinstance(policy, _RotatingChoicePolicy)
+    assert policy is joined.policy is executable._decision_policy
 
     def trial(*a):
         serial = begin(*a)
@@ -903,6 +907,65 @@ def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(p
     assert not p._samples and not p.costs and not p._cycle_steps
     submit(0, slow=True)
     assert not p._recent and not p._pattern
+
+
+@pytest.mark.parametrize("period", [2, 3, 5, 8])
+@pytest.mark.parametrize("winner", [False, True])
+def test_joined_choice_compares_complete_rotations_and_reviews_both(period, winner):
+    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+
+    policy, binding = _RotatingChoicePolicy(), Binding()
+
+    def cycle(*, cold=False, reverse=False):
+        costs = (50, 100) if winner != reverse else (100, 50)
+        if cold:
+            costs = (9000, 8000)
+        routes = [window(policy, binding, *costs, capture=i) for i in range(period)]
+        assert len(set(routes)) == 1
+        return routes[0]
+
+    assert not cycle() and not cycle()
+    assert not policy._samples and len(policy._pattern) == period
+    assert [cycle(cold=i < 2) for i in range(6)] == [False, True, True, False, False, True]
+    assert policy.selected == winner and policy.decisions == 1
+    assert policy.costs == ((100, 50) if winner else (50, 100))
+    for _ in range(48 // period):
+        assert cycle() == winner
+    assert [cycle() for _ in range(4)] == [False, True, True, False]
+    assert policy.selected == winner and policy.decisions == 2
+    for _ in range(48 // period):
+        assert cycle() == winner
+    for _ in range(11):
+        cycle(reverse=True)
+        assert policy.decisions == 2
+    cycle(reverse=True)
+    assert policy.decisions == 3 and policy.selected != winner
+
+
+def test_joined_choice_rejects_parity_bias_missed_capture_and_binding_change():
+    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+
+    policy, binding = _RotatingChoicePolicy(), Binding()
+    for i in range(12):
+        window(policy, binding)
+    assert policy._order == ControlPolicy._order and policy.selected
+    policy.interrupt()
+    for i in range(14):
+        cost = 50 if i % 2 else 200
+        for position in range(4):
+            window(policy, binding, cost, cost, capture=position)
+        if i == 7:
+            assert not policy.costs
+    assert not policy.selected and policy.decisions == 2
+    for i in range(48):
+        window(policy, binding, conditional_ns=50, capture=i % 4)
+    for i in range(5):
+        window(policy, binding, capture=i % 4)
+    assert policy.masked
+    window(policy, binding, capture=-1)
+    assert not policy._samples and not policy.costs and not policy._cycle_steps
+    assert not window(policy, Binding())
+    assert policy._order == ControlPolicy._order and not policy.selected
 
 
 def test_rotating_display_needs_two_full_matches_and_forgets_old_positions():
