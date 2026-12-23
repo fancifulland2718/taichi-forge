@@ -5,6 +5,27 @@ from taichi_forge.graph import _graph as graph_impl
 from tests import test_utils
 
 
+def test_partial_graph_instance_retires_storage_before_observation_setup(monkeypatch):
+    retired = []
+    failure = ValueError("storage binding rejected")
+
+    class Owner:
+        def close(self):
+            retired.append(self)
+
+    owner = Owner()
+
+    def fail_binding(instance, spec, key):
+        instance._storage_owners = (owner,)
+        raise failure
+
+    monkeypatch.setattr(graph_impl._GraphInstance, "_initialize", fail_binding)
+    with pytest.raises(ValueError) as caught:
+        graph_impl._GraphInstance(None, None)
+    assert caught.value is failure
+    assert retired == [owner]
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_observation_dense_scalar_bindings_are_cold_and_snapshots_are_independent(
     monkeypatch,

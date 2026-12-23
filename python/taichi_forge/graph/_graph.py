@@ -16089,8 +16089,11 @@ def _shared_segment_stats(node, stats, recording, owner, diagnostic):
 
 class _GraphInstance:
     def __init__(self, spec, key):
+        # Rollback can run as early as storage validation or binding.
         self._storage_owners = ()
         self._backend_executable = None
+        self._executable = None
+        self._observation_arena = None
         try:
             self._initialize(spec, key)
         except BaseException as construction_error:
@@ -16128,7 +16131,6 @@ class _GraphInstance:
         self._exclusive_internal_reserved = False
         self._exclusive_internal_waits = 0
         self._exclusive_internal_reuses = 0
-        self._executable = None
         self._native_nodes = None
         self._run_context = None
         arena_type = (
@@ -16381,7 +16383,7 @@ class _GraphInstance:
 
     def invalidate_runtime(self, preserve_executables=False):
         try:
-            if not preserve_executables:
+            if not preserve_executables and self._observation_arena is not None:
                 self._observation_arena.retire_latest()
             if self._executable is not None:
                 for capture in self._executable.captures:
