@@ -121,7 +121,7 @@ def consume(counter: S, flag: S, total: S, tag: ti.template()):
     flag[None] = -2
 
 
-def build(*, audit_condition=False, choice=None, **options):
+def build(*, audit_condition=False, choice=None, extra_arm_checks=0, **options):
     builder = ti.graph.GraphBuilder()
     names = ("counter", "starts", "limit", "predicate", "checks", "total")
     args = {name: ti.ndarray(ti.i32, shape=()) for name in names}
@@ -152,6 +152,8 @@ def build(*, audit_condition=False, choice=None, **options):
         decision.dispatch(audit, checks)
         arms = [builder.create_sequential() for _ in range(2)]
         for arm, tag in zip(arms, (10, 20)):
+            for _ in range(extra_arm_checks):
+                arm.dispatch(audit, checks)
             arm.dispatch(consume, count, flag, total, template_args=dict(tag=tag))
         if choice == "if":
             builder.if_then_else(decision, arms[1], predicate=flag, else_region=arms[0])
@@ -207,7 +209,7 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
 
     def trial(*a):
         serial = begin(*a)
-        policy.masked = True
+        policy.masked = i not in (1, 6)
         return serial
 
     monkeypatch.setattr(policy, "begin", trial)
@@ -231,19 +233,86 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
         assert args["predicate"][None] == int(limit > 8)
         assert args["total"][None] == total
         steps = graph._instance._executable.last_regions
-        assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i != 5]
+        assert [r.last_masked for r in steps if getattr(r, "policy", None) is policy] == [i not in (1, 5, 6)]
     assert not policy.disabled
     branch = next(n for n in graph._spec.structured_control_nodes if hasattr(n, "_trial_arm_cache"))
     assert branch._trial_arm_cache is not branch._native_jit_cache
     assert branch._trial_arm_cache._debug_graph_stats(False)["last_path"].startswith("cuda_masked_")
-    assert len(branch.snapshot_graph_stats) == 5  # Two caches, condition, two arms.
+    baseline = branch._trial_baseline_cache
+    assert baseline is not branch._native_jit_cache and baseline is not branch._trial_arm_cache
+    assert baseline._debug_graph_stats(False)["last_path"] == "cuda_exact_replay"
+    assert branch._native_jit_cache._debug_graph_stats(False)["last_path"] == "cuda_capture"
+    assert len(branch.snapshot_graph_stats) == 6  # Three caches, condition, two arms.
     graph.close()
 
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
-@pytest.mark.parametrize("launched", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, choice, launched):
+def test_terminal_choice_rebinds_selector_and_reads_held_versions(monkeypatch, choice):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice)
+    policy = graph._control_policy
+    begin = policy.begin
+
+    def trial(*a):
+        serial = begin(*a)
+        policy.masked = masked
+        return serial
+
+    monkeypatch.setattr(policy, "begin", trial)
+    # More destinations than the native two-slot replay cache. Revisit
+    # each binding after both schedules have patched its argument packets.
+    bindings = []
+    totals = [0] * 4
+    for limit in (0, 8, 2, 11):
+        arrays = {key: ti.ndarray(ti.i32, shape=()) for key in ("flag", "total", "limit")}
+        arrays["total"].fill(0)
+        arrays["limit"].fill(limit)
+        bindings.append((graph.bind(dict(args, **arrays)), arrays, min(8, limit)))
+    held = []
+    checks = 0
+    for step in range(48):
+        index = (step // 2) % len(bindings)
+        bound, _, count = bindings[index]
+        masked = bool(step % 2)
+        ticket = graph.submit(bound)
+        checks += count + 3
+        totals[index] += count + (20 if count == 8 else 10)
+        expected = {"observation": dict(counter=-1, total=totals[index])}
+        if choice == "if":
+            expected["before"] = dict(counter=count, checks=checks - 2)
+        held.append((ticket, expected))
+    ticket.wait()
+    assert args["starts"][None] == len(held) and args["checks"][None] == checks
+    for (_, arrays, _), total in zip(bindings, totals):
+        assert arrays["total"][None] == total and arrays["flag"][None] == -2
+    assert graph.execution_stats().memory.observation_arena_slots == 3
+    graph.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_terminal_choice_trial_counts_all_arms(choice):
+    require_routes()
+    # Sixteen iterations of three dispatches leave sixteen for both arms.
+    for extra in (7, 8):
+        graph, args = build(choice=choice, max_iterations=16, audit_condition=True, extra_arm_checks=extra)
+        assert graph._control_policy is not None
+        assert (graph._instance._executable._trial_decision is not None) == (extra == 7)
+        graph.submit(graph.bind(args)).wait()
+        assert args["checks"][None] == 5 + 2 * extra
+        assert args["total"][None] == 10
+        graph.close()
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@pytest.mark.parametrize("launched", [False, True])
+@pytest.mark.parametrize("trial_mask", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, choice, launched, trial_mask):
     from taichi_forge.graph import _graph
 
     require_routes()
@@ -252,24 +321,25 @@ def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, cho
     args["limit"].fill(3)
     policy = graph._control_policy
     begin = policy.begin
-    submit = _graph._try_masked_arms
+    submit = _graph._try_trial_arms
     attempts = []
 
     def trial(*a):
         serial = begin(*a)
-        policy.masked = True
+        policy.masked = trial_mask
         return serial
 
-    def fail(branch, context):
+    def fail(branch, context, masked):
+        assert masked == trial_mask
         attempts.append(branch)
         if not launched:
             return False
-        assert submit(branch, context)
+        assert submit(branch, context, masked)
         raise RuntimeError("after arm launch")
 
     with monkeypatch.context() as patch:
         patch.setattr(policy, "begin", trial)
-        patch.setattr(_graph, "_try_masked_arms", fail)
+        patch.setattr(_graph, "_try_trial_arms", fail)
         if launched:
             with pytest.raises(RuntimeError, match="after arm launch"):
                 graph.submit(bound, observations=False)

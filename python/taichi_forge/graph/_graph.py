@@ -10132,23 +10132,35 @@ def _branch_report_source(node, runtime_args, selector):
 
 def _branch_caches(branch):
     yield branch._native_jit_cache
+    if branch._trial_baseline_cache is not None:
+        yield branch._trial_baseline_cache
     if branch._trial_arm_cache is not None:
         yield branch._trial_arm_cache
 
 
-def _try_masked_arms(branch, context):
+def _try_trial_arms(branch, context, masked):
     # Use the existing device latch. An arm may overwrite its own selector.
     is_if = isinstance(branch, _CompiledIfGraphNode)
     selector = context.runtime_args()[branch.predicate if is_if else branch.selector]
     array = getattr(selector, "arr", None)
     if array is None:
         return False
-    if branch._trial_arm_cache is None:
-        branch._trial_arm_cache = _ti_core.CompiledGraphJITCache()
     arms = branch._native_branches
-    return arms.compiled_graph.jit_run_conditional_cuda_masked_cached(
+    if masked:
+        if branch._trial_arm_cache is None:
+            branch._trial_arm_cache = _ti_core.CompiledGraphJITCache()
+        cache = branch._trial_arm_cache
+        submit = arms.compiled_graph.jit_run_conditional_cuda_masked_cached
+    else:
+        # The baseline shares registrations, never an executable or a
+        # selector latch. Dictionary calls keep their original cache.
+        if branch._trial_baseline_cache is None:
+            branch._trial_baseline_cache = _ti_core.CompiledGraphJITCache._for_adaptive_arms()
+        cache = branch._trial_baseline_cache
+        submit = arms.compiled_graph.jit_run_conditional_cuda_cached
+    return submit(
         context.compile_config(), context.flattened_args(arms.recording_runtime_arg_names),
-        branch._trial_arm_cache, array, branch._native_branch_dispatch_counts,
+        cache, array, branch._native_branch_dispatch_counts,
         0 if is_if else 2, -1 if is_if else branch._native_default_branch,
     )
 
@@ -10160,7 +10172,7 @@ def _submit_trial_decision(step, policy, context):
         branch = step
         branch._condition.run(context)
     branch._last_report = branch._pending_report = None
-    if not _try_masked_arms(branch, context):
+    if not _try_trial_arms(branch, context, policy.masked):
         # False means no arm launched. Never repeat the condition, or
         # catch an exception from a potentially submitted branch.
         policy.interrupt(disable=True)
@@ -10286,7 +10298,7 @@ class _CompiledIfGraphNode:
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
-        self._trial_arm_cache = None
+        self._trial_baseline_cache = self._trial_arm_cache = None
         nodes = tuple(
             node for node in (self._condition, self._then, self._else) if node
         )
@@ -10734,7 +10746,7 @@ class _CompiledSwitchGraphNode:
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
-        self._trial_arm_cache = None
+        self._trial_baseline_cache = self._trial_arm_cache = None
         nodes = (self._condition, *self._branches)
         if self._default is not None:
             nodes = (*nodes, self._default)
@@ -15563,6 +15575,7 @@ def _control_policy_for_submission(spec, executable):
         if (
             branch._cuda_control_lowering == "cuda_conditional_graph"
             and branch.supports_native_submission
+            and hasattr(_ti_core.CompiledGraphJITCache, "_for_adaptive_arms")
             and _plain_snapshot_segment(branch._native_branches)
             and control.max_iterations * control.dispatch_count + sum(branch._native_branch_dispatch_counts) <= 64
         ):
@@ -15951,7 +15964,7 @@ class _GraphExecutable:
                     self._probe_region.run(context, temporaries, probe_slot=probe_slot)
                 else:
                     for node in regions:
-                        if node is self._trial_decision and self._decision_policy.masked:
+                        if node is self._trial_decision and self._decision_policy.active:
                             _submit_trial_decision(node, self._decision_policy, context)
                         elif _is_structured_control_node(node):
                             node.run_for_submission(context, temporaries)

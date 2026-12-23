@@ -7067,6 +7067,11 @@ void export_lang(py::module &m) {
   py::class_<aot::CompiledGraphJITCache>(m, "CompiledGraphJITCache",
                                       py::release_gil_before_calling_cpp_dtor())
       .def(py::init<>())
+      .def_static("_for_adaptive_arms", [] {
+        auto cache = std::make_unique<aot::CompiledGraphJITCache>();
+        cache->share_cuda_arm_kernels = true;
+        return cache;
+      })
       .def("clear_runtime_state",
            &aot::CompiledGraphJITCache::clear_runtime_state,
            py::call_guard<py::gil_scoped_release>())

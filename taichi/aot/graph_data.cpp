@@ -2997,7 +2997,7 @@ bool try_run_cuda_graph(const CompiledGraph &graph,
 // compiler-gated variant: inactive work reaches the device but returns before
 // any payload side effect. This matches Vulkan's bounded masking semantics
 // without a selector readback or per-iteration host submission.
-// Use one registration per loop kernel across the two adaptive schedules.
+// Use one registration per kernel across the two adaptive schedules.
 // Allocate before capture on the existing preparation stream. Its normal
 // pre-capture synchronization also orders this one-time initialization.
 void prepare_open_gate(CompiledGraphCudaState &state, void *stream) {
@@ -5286,6 +5286,13 @@ bool try_run_cuda_conditional_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
+  // The conditional node still selects the arm. Keep its device gate
+  // open so the first masked trial can reuse the same registrations.
+  const bool shared = cache.share_cuda_arm_kernels &&
+                      graph.cuda_expanded_control_eligible();
+  if (shared) {
+    prepare_open_gate(*state, capture_stream);
+  }
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
     const auto &dispatch = graph.dispatches[i];
     if (dispatch.cuda_capture_command) {
@@ -5305,8 +5312,10 @@ bool try_run_cuda_conditional_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    auto handle = launcher->register_llvm_kernel(
-        llvm_ckd, cache.kernels[i].execution_handle->registration());
+    const auto &registration = cache.kernels[i].execution_handle->registration();
+    auto handle = shared
+                      ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
+                      : launcher->register_llvm_kernel(llvm_ckd, registration);
     auto launch_ctx = dispatch.make_launch_context();
     launch_ctx.append_dispatch_label(dispatch.dispatch_label);
     graph.init_runtime_context(dispatch, args, launch_ctx);
@@ -5315,8 +5324,13 @@ bool try_run_cuda_conditional_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    if (!launcher->prepare_cuda_graph_launch(
-            handle, launch_ctx, capture_packet.packet, capture_stream)) {
+    const bool prepared =
+        shared ? launcher->prepare_cuda_graph_gated_launch(
+                     handle, launch_ctx, capture_packet.packet,
+                     state->open_gate, 1u, capture_stream)
+               : launcher->prepare_cuda_graph_launch(
+                     handle, launch_ctx, capture_packet.packet, capture_stream);
+    if (!prepared) {
       driver.stream_synchronize(capture_stream);
       return structural_fallback();
     }
