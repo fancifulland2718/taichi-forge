@@ -859,6 +859,60 @@ The hub control uses extra streams to manually join both readers without
 routing the second through the first. The default workload includes an
 existing backlog on the first stream.
 
+### Choose additional readers during dispatch
+
+Use `queue.readers(*tickets)` when one module needs to inspect a batch
+before deciding how many other streams should read it. Check the Torch
+CUDA capabilities `retirement_readers` and, for fresh output handoff,
+`retirement_reader_call`. Keep `consume` for a single stream and `fork`
+for separate modules whose read scopes can outlive this dispatch.
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, main, side = [torch.cuda.Stream(device=device) for _ in range(3)]
+data = torch.arange(8, device=device, dtype=torch.int32)
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: (x[1::2], x.max()), data, cleanup=data.zero_)
+    with queue.readers(ticket) as readers, readers.on(main) as ((part, peak),):
+        if part.stride(0) > 1:
+            pending = readers.call(side, lambda pair: pair[0].sum())
+            first = peak * 2
+            score = first + pending.join()
+        else:
+            score = peak * 2 + part.sum()
+        del part, peak
+assert score.item() == 30
+```
+
+- Entry spends the tickets and protects the input and fresh worker
+  results. With no reads this acts like discarding those tickets. Other
+  tickets from an earlier fork remain valid. Finish every nested scope
+  before leaving `readers`. Do not reenter the queue during dispatch.
+- Each `readers.on(stream)` yields the same read-only batch in ticket
+  order. Omitting the stream selects the current stream at entry.
+  The first visit on each stream waits for the original workers as
+  needed. Nested readers are independent. They receive no ordering
+  from a parent or sibling for any new data it produces. Declare every
+  reader and keep external stream owners alive through cleanup and recovery.
+  Use the submitting thread and the current Forge CUDA device. A raw
+  handle cannot establish the device. Graph capture is unsupported.
+- `readers.call(stream, operation)` passes one positional argument per
+  ticket. Return a detached tensor allocated on this stream or a flat
+  tuple of such tensors with optional `None` entries. Input aliases,
+  including aliases of worker outputs, are rejected. Join once on the
+  actual consumer stream, even after cleanup. This uses the same event
+  as retirement. A subsequent read on the same stream cannot extend that
+  join. Explicitly clone a value inside its scope to keep it independently.
+- Never retain, modify or save borrowed results for backward. A version
+  check cannot discover hidden work. Reader failure can leave work in
+  flight. Collection still waits for the last recorded use on each stream.
+  If recording fails, the queue tracks the whole affected stream. Retry
+  a failed drain before reusing storage.
+
+Run `python benchmarks/torch_cuda_retirement_readers.py` with and without
+`--cycles 0` to compare a single stream, explicit result transfer and
+a shared completion event. Use `--reverse` to reverse the starting order.
+
 ### Keeping an opaque workspace until the last backward
 
 Check `saved_workspace` in the Torch CUDA provider capabilities. A custom

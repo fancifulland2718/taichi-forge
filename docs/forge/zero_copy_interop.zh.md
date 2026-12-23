@@ -522,6 +522,34 @@ assert loss.item() == 3591 and intensity.item() == 1
 
 运行 `python benchmarks/torch_cuda_retirement_fork.py`，再加 `--cycles 0` 复测。基准对照独立的 Torch 与 Forge 读者，以及手工通过第一条流归并第二个读者的单作用域做法。另设 hub 对照，使用额外的流手工归并两个读者，避免第二个读者绕经第一条流。默认负载包含第一条流已有的排队工作。
 
+### 在分派过程中确定额外读者
+
+模块需要先检查批次再决定增加哪些读者时，使用 `queue.readers(*tickets)`。检查 Torch CUDA 的 `retirement_readers` 能力。交回独立结果还需 `retirement_reader_call`。单流可继续用 `consume`。若其他模块要在本次分派结束后才读取，可提前用 `fork` 分票。
+
+```python
+device = ti.interop.torch_cuda_device()
+worker, main, side = [torch.cuda.Stream(device=device) for _ in range(3)]
+data = torch.arange(8, device=device, dtype=torch.int32)
+with ti.interop.torch_cuda_retirements(limit=1) as queue:
+    ticket = queue.final_borrow(worker, lambda x: (x[1::2], x.max()), data, cleanup=data.zero_)
+    with queue.readers(ticket) as readers, readers.on(main) as ((part, peak),):
+        if part.stride(0) > 1:
+            pending = readers.call(side, lambda pair: pair[0].sum())
+            first = peak * 2
+            score = first + pending.join()
+        else:
+            score = peak * 2 + part.sum()
+        del part, peak
+assert score.item() == 30
+```
+
+- 进入外层作用域时消耗传入的票据，保护输入及工作流新分配的结果。没有读者时相当于丢弃这些票据。此前分出的其他票据仍有效。离开前结束所有内层作用域，期间不要重入队列。
+- 每次 `readers.on(stream)` 都按票据顺序给出同一批只读结果。省略流时按进入内层作用域时的当前流选择。首次访问时各流按需等待原工作流。嵌套读者彼此独立，父级或同级产生的新数据需要另外交接。须声明每个读者，并保持外部流的所有者存活至清理或恢复完成。仅限提交线程、当前 Forge CUDA 设备，不支持图捕获。裸句柄不能证明设备归属。
+- `readers.call(stream, operation)` 按票据顺序传入位置参数，每张票据一个。返回在该流新分配且脱离梯度图的张量，或由这些张量和可选 `None` 组成的扁平元组。拒绝输入别名，包括工作流结果的别名。在实际消费流上调用一次 `join()`，原存储清理后仍可交接。它与退役复用同一事件，同流的后续读取不会延长这次等待。需要独立保留原值时，在读取作用域内显式克隆。
+- 借用结果不能带出、修改或保存供反向使用。版本检查无法发现隐藏的工作。读者报错时可能已有部分工作提交，清理仍等每条流的末次使用。记录失败时跟踪相应整条流，排空失败须重试成功再复用。
+
+运行 `python benchmarks/torch_cuda_retirement_readers.py`，再加 `--cycles 0` 复测，对比单流、显式回传和复用完成事件。加 `--reverse` 反转起始顺序。
+
 ### 让自定义算子的工作区随反向保存值释放
 
 查询 Torch CUDA 提供方的 `saved_workspace`。自定义 `torch.autograd.Function` 每次前向可能借用一个计划或原生工作槽。将强引用直接放在 `ctx` 上，会让保留的损失张量继续占用槽位。在第一次反向时交还，又会破坏保留图上的重复求导。可以把工作区的租约交给 Torch 的保存机制管理。下面用调用期间保持不变的权重演示。
