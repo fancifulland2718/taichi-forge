@@ -655,6 +655,78 @@ Run `python benchmarks/torch_cuda_save_workspace.py` with and without
 Pool bytes measure the logical capacity of the arrays, excluding allocator
 overhead. An idle slot is still allocated.
 
+### Using replacement snapshots in a workspace backward
+
+Replacing an autograd save cannot redirect a second alias held by the
+workspace. Keep plans and private scratch in the workspace. Save the
+inputs through `torch_cuda_save_workspace` and use its handle's `call`
+method for a mixed submission. Check the `saved_workspace_call` capability.
+
+Here the decision to overwrite comes after forward. Both backward passes
+must still see the original values.
+
+```python
+from types import SimpleNamespace
+
+
+def adjoint(plan, saved, dy):
+    (value,) = saved
+    return dy * value * (2 * plan.weight)
+
+
+class WeightedSquare(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, plan):
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, x)
+        return x.square() * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        return ctx.state.call(ctx, adjoint, dy), None
+
+
+x = torch.ones(8, device=ti.interop.torch_cuda_device(), requires_grad=True)
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    y = WeightedSquare.apply(x, SimpleNamespace(weight=3.0))
+with ti.interop.torch_cuda_pipeline() as pipe:
+    copied = pipe.snapshot_saved([group], before_writing=(x,))
+    assert copied == x.nbytes
+with ti.interop.torch_cuda_access(writes=(x,)):
+    x.detach().zero_()
+for retain in (True, False):
+    with group.consume():
+        (dx,) = torch.autograd.grad(y.sum(), x, retain_graph=retain)
+    torch.testing.assert_close(dx, torch.full_like(x, 6.0))
+```
+
+- Each `handle.call(ctx, operation, *gradients)` unpacks again and invokes
+  `operation(workspace, saved, *gradients)`. The saved tuple and incoming
+  gradients share the read checks, stream handoff and fresh result rules
+  of `torch_cuda_call`. Missing entries stay `None`. Results must not alias
+  input storage. Current native CUDA views can participate as reads.
+  Individual kernels still enforce their layout requirements.
+- The call itself makes no input copies. This example requests an explicit
+  copy through `snapshot_saved` before the first unpack. Read from `saved`
+  and discard those bindings after each backward. The handle cannot
+  redirect pointers or references held separately. Use `group.workspace()`
+  before forward if the operator must retain separate aliases.
+- With `on_error=quarantine`, a submission, result check or return failure
+  after successful unpack calls `quarantine(workspace)` and propagates the
+  original exception. Mark a slot unfit for reuse. Do not release it there,
+  since the graph may retry. Unpack failure does not invoke the callback.
+
+If forward uses only Torch, the very first Forge kernel may run on an
+autograd worker. After declaring fields, pass `prepare_backward=True` to
+`torch_cuda_save_workspace` on the thread that initialized Forge. This
+finalizes pending field layouts as a first launch would. It does not
+precompile or run the adjoint. Keep layouts stable until backward.
+The default remains lazy. Check `saved_workspace_prepare_backward`.
+The benchmark below exercises this cold start before timing warm steps.
+
+Run `python benchmarks/torch_cuda_workspace_call.py` with and without
+`--native` and `--reverse` to compare preemptive cloning with late snapshots
+using manual unpack or the handle. Times include both backward passes.
+
 ### Letting Torch consume a Forge result
 
 With the same tensors and stream, import managed views once and enqueue all

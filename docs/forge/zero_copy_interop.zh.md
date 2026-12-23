@@ -407,6 +407,54 @@ for retain in (True, False):
 
 运行 `python benchmarks/torch_cuda_save_workspace.py`，分别加上或去掉 `--protect`，对照原生工作槽、重复反向及保留损失时的开销。池容量只统计数组逻辑字节，未计分配器开销。空闲槽仍占用分配。
 
+### 在反向中使用快照替换后的输入
+
+如果工作区单独保存了原始输入的别名，替换 Torch 保存值后，反向仍可能通过该别名读到新数据。让工作区只持有计划或专用临时存储，把反向所需的输入交给 `torch_cuda_save_workspace`。通过句柄的 `call` 进入混合提交，能力项为 `saved_workspace_call`。
+
+下例在前向之后才决定覆盖输入。两次反向都应读到覆盖前的值。
+
+```python
+from types import SimpleNamespace
+
+
+def adjoint(plan, saved, dy):
+    (value,) = saved
+    return dy * value * (2 * plan.weight)
+
+
+class WeightedSquare(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, plan):
+        ctx.state = ti.interop.torch_cuda_save_workspace(ctx, plan, x)
+        return x.square() * plan.weight
+
+    @staticmethod
+    def backward(ctx, dy):
+        return ctx.state.call(ctx, adjoint, dy), None
+
+
+x = torch.ones(8, device=ti.interop.torch_cuda_device(), requires_grad=True)
+with ti.interop.torch_cuda_saved_group(protect=True) as group:
+    y = WeightedSquare.apply(x, SimpleNamespace(weight=3.0))
+with ti.interop.torch_cuda_pipeline() as pipe:
+    copied = pipe.snapshot_saved([group], before_writing=(x,))
+    assert copied == x.nbytes
+with ti.interop.torch_cuda_access(writes=(x,)):
+    x.detach().zero_()
+for retain in (True, False):
+    with group.consume():
+        (dx,) = torch.autograd.grad(y.sum(), x, retain_graph=retain)
+    torch.testing.assert_close(dx, torch.full_like(x, 6.0))
+```
+
+- 每次 `handle.call(ctx, operation, *gradients)` 重新解包并调用 `operation(workspace, saved, *gradients)`。保存元组及上游梯度共用 `torch_cuda_call` 的读取检查、流交接和新结果要求，保留 `None`。返回值不能与输入共用存储。按需传入本代原生 CUDA 视图，但仍须满足实际内核的布局限制。
+- `call` 本身不复制输入。例中的复制由首次解包前的 `snapshot_saved` 显式发起。必须在读取时使用 `saved`，不要把它缓存到下一次反向。接口无法重定向工作区中另存的指针或引用。不能消除这类引用时，继续在前向前使用 `group.workspace()` 保护它们。
+- 可传入 `on_error=quarantine`。解包成功后若提交、结果检查或交回失败，系统调用 `quarantine(workspace)`，再抛原异常。该回调适合标记槽位不可复用。计算图可能还会重试，不能在此提前释放槽位。解包本身失败时不会调用回调。
+
+纯 Torch 前向可能使首个 Forge 内核在反向工作线程上运行。完成字段声明后，在初始化 Forge 的线程上向 `torch_cuda_save_workspace` 传入 `prepare_backward=True`，按首次启动的规则完成待处理的字段布局。此操作不会预编译或执行反向内核。反向结束前保持布局不变。默认仍为延迟初始化，能力项为 `saved_workspace_prepare_backward`。下方基准先验证冷启动，再测预热后的整步耗时。
+
+运行 `python benchmarks/torch_cuda_workspace_call.py`，分别加上或去掉 `--native` 和 `--reverse`。对比提前克隆、按需快照加手工解包以及按需快照加句柄调用的复制量和两次反向总成本。
+
 ### 反向还要读取前向之后才生成的数据
 
 如果标签或上游梯度由 Forge 在前向之后生成，可以用 `saves.consume(reads=(late,))` 把它和保存值放在同一次交接里。沿用上文的 `stream`，下例在反向提交后立即复用梯度输入。
