@@ -6548,7 +6548,7 @@ def _fixed_snapshot_parameter(arg, fixed):
     return type(value) is float and dtype == "f32" and abs(value) <= float(np.finfo(np.float32).max)
 
 
-def _snapshot_only_dispatches(spec, *, fresh=None):
+def _snapshot_only_dispatches(spec, *, fresh=None, omitted=()):
     """Return elidable producers and separately mark fresh private storage.
 
     Only snapshot dependencies are candidates for elision. A mandatory
@@ -6731,7 +6731,9 @@ def _snapshot_only_dispatches(spec, *, fresh=None):
                 if arg.name in private and arg.name not in outputs:
                     uses[arg.name] -= 1
                     needed_by_snapshot.add(arg.name)
-        else:
+        elif key not in omitted:
+            # A guarded publication can remove this prepare. It cannot
+            # vouch for validation of an idle probe's public inputs.
             retained.update(id(arg) for arg in dispatch.args)
 
     # Check public input validation against the final mandatory commands,
@@ -7255,7 +7257,35 @@ def _ordered_indirect_observations(spec, capacity):
         type(value) is _GraphInternalNdarraySpec and value.dtype == u32 and value.shape in ((3,), (4,))
         and not value.exclusive_submission and not value.shape_bindings
         for value in (spec.fixed_runtime_args.get(key) for key in packets)
-    ) and all(key in packets or type(value) is int for key, value in spec.fixed_runtime_args.items())
+    ) and all(
+        key in packets or type(value) is int or (isinstance(value, GraphOwnedNdarray) and not value.shape_bindings)
+        for key, value in spec.fixed_runtime_args.items()
+    )
+
+
+def _indirect_snapshot_producers(spec, omitted):
+    """Separate private observations from the ordered launch packets."""
+    frame = {k: v for k, v in spec.fixed_runtime_args.items() if isinstance(v, GraphOwnedNdarray)}
+    if (not frame or spec.native_execution_observer_leases
+            or spec.binding_plan.static_fast_path_blockers != ("lane_fixed_bindings",)):
+        return set()
+    # Only ordinary kernels may touch the private frame. Provider commands
+    # and indirect dispatches (possibly zero work) are never definitions
+    # or optional consumers. Keep their argument checks and packet storage.
+    for node in spec.nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        for command, ir in zip(node.recording_dispatches, effects):
+            if not isinstance(ir, (DispatchNode, NativeCallNode)):
+                return set()
+            if (not isinstance(ir, DispatchNode) or ir.bounded_domain is not None or ir.synchronization
+                    or command.dispatch_packet is not None or id(command) in omitted):
+                if (any(arg.name in frame for arg in command.args)
+                        or any(effect.resource in frame for effect in ir.effects)):
+                    return set()
+    spec._probe_bindings = frame
+    return _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, omitted=omitted)
 
 
 class _ObservationReplay:
@@ -7273,7 +7303,7 @@ class _ObservationReplay:
         # The indirect replay validates every command and records each pack
         # in place, including any before the first payload dispatch.
         if _ordered_indirect_observations(spec, capacity):
-            replay = cls(spec, set(), False)
+            omit = set()
             if spec.publication_guard is not None:
                 # A successful frame-wide guard certifies precisely the
                 # prepares omitted by the original mixed regions. Preserve
@@ -7284,7 +7314,11 @@ class _ObservationReplay:
                     if isinstance(node, _CompiledCGraphNode) and node.publication_variant is not None
                     for index in node.publication_variant.skipped_indices
                 }
-                replay._published = cls(spec, set(), False, omit=omit)
+            skip = _indirect_snapshot_producers(spec, omit)
+            replay = cls(spec, skip, False)
+            replay.indirect_probes = bool(skip)
+            if omit:
+                replay._published = cls(spec, skip, False, omit=omit)
             return replay
         if isinstance(spec.nodes[0], _CompiledObservationGraphNode):
             # The remaining entry path requires a plain payload. An
@@ -7318,6 +7352,7 @@ class _ObservationReplay:
 
     def __init__(self, spec, skip, shared_capture, *, omit=()):
         self._published = None
+        self.indirect_probes = False
         self._publication_skips = len(omit)
         self._reused_publication = False
         self.capturing = False
@@ -22402,7 +22437,11 @@ class Graph:
             and self._workspace_saturation == "wait"
             and self._qualified_fusion_selector is None
             and not self._spec.exclusive_provider_submission
-            and not self._spec.lifetime_leases
+            # An indirect replay with proven idle producers keeps its
+            # immutable provider owners and nonexclusive launch packets
+            # on every step. Only the private probe frame can be absent.
+            and (not self._spec.lifetime_leases
+                 or (isinstance(replay, _ObservationReplay) and replay.indirect_probes))
         )
         executable = self._instance._executable
         arena = self._instance._observation_arena

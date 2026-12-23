@@ -2304,3 +2304,97 @@ def test_vulkan_entry_observes_prior_generation_across_guarded_publications(monk
     graph.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("consumer", ["display", "required", "previous", "accumulate"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_publication_tracks_private_observation_readers(monkeypatch, consumer):
+    monkeypatch.setenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", "auto")
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    capacity = 65
+    scalar = ti.types.ndarray(ti.i32, ndim=0)
+    vector = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.kernel
+    def write(side: vector):
+        side[0] = 0
+
+    @ti.kernel
+    def visit(state: vector, hits: vector):
+        ti.loop_config(block_dim=32)
+        for i in range(capacity):
+            if i < ti.device_extent_count(state):
+                hits[i] += 1
+
+    @ti.kernel
+    def summarize(accepted: scalar, generation: scalar, meter: scalar):
+        if ti.static(consumer == "accumulate"):
+            if generation[None] == 1:
+                meter[None] = 0
+            meter[None] += accepted[None]
+        else:
+            meter[None] = 100 * generation[None] + accepted[None]
+
+    @ti.kernel
+    def record(meter: scalar, log: vector, generation: scalar):
+        log[generation[None] - 1] = meter[None]
+
+    work = ti.algorithms.DeviceWorklist(capacity, ti.i32)
+    ports = work.graph_args("front")
+    builder = ti.graph.GraphBuilder()
+    meter = builder.private_ndarray("meter", ti.i32, ())
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
+    side, hits, log = (ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=1) for k in ("side", "hits", "log"))
+    if consumer == "previous":
+        builder.observe(meter, name="previous")
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).prepare_next())
+    builder.dispatch(_append_range, *ports.append_arguments(), count)
+    builder.append_native(ti.algorithms.DeviceWorklistSequence(ports).finalize_next())
+    builder.dispatch(write, side)
+    builder.dispatch_bounded(visit, ports.next_extent, hits, extent=ports.next_extent, capacity=capacity, block_dim=32)
+    builder.dispatch(summarize, ports.accepted, ports.generation, meter)
+    builder.observe(meter, ports.generation, name="current")
+    if consumer == "required":
+        builder.dispatch(record, meter, log, ports.generation)
+    graph = builder.compile()
+    assert graph._instance._kind == "observation_replay"
+    assert graph._optional_snapshot_workspace == (consumer == "display")
+    counts = (0, 70, 3, 32, 65, 1, 64, 33, 5)
+    args = work.runtime_arguments("front", include_capacity=True)
+    args["hits"] = ti.ndarray(ti.i32, shape=capacity)
+    args["hits"].fill(0)
+    if consumer == "required":
+        args["log"] = ti.ndarray(ti.i32, shape=len(counts))
+    independent = ti.ndarray(ti.i32, shape=2)
+    view = ti.experimental.ndarray_view(work.next_extent.state)
+    expected = []
+    visits = np.zeros(capacity, dtype=np.int32)
+    held = []
+    for i, n in enumerate(counts):
+        alias = i in (1, 3, 7)
+        args.update(count=n, side=view if alias else independent)
+        value = min(capacity, n)
+        if not alias:
+            visits[:value] += 1
+        base = (expected[-1] if expected else 0) if consumer == "accumulate" else 100 * (i + 1)
+        expected.append(base + value)
+        capture = i in (2, 3, 5, 7, 8)
+        fence = graph._instance._exclusive_internal_completion
+        ticket = graph.submit(args, observations=capture, workspace_lane=0 if i == 6 else None)
+        if capture:
+            held.append((ticket, i))
+        elif consumer == "display" and i != 6:
+            assert graph._instance._exclusive_internal_completion is fence
+        stats = graph._graph_stats[0]
+        assert stats.get("publication_prepare_skips", 0) == int(not alias)
+        assert stats["snapshot_producer_skips"] == int(not capture and consumer == "display")
+    ticket.wait()
+    np.testing.assert_array_equal(args["hits"].to_numpy(), visits)
+    if consumer == "required":
+        np.testing.assert_array_equal(args["log"].to_numpy(), expected)
+    graph.close()
+    for ticket, i in reversed(held):
+        values = ticket.observations()
+        assert values["current"] == {"meter": expected[i], ports.generation.name: i + 1}
+        if consumer == "previous":
+            assert values["previous"] == {"meter": expected[i - 1]}
