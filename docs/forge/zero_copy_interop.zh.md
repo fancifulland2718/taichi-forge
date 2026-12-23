@@ -232,7 +232,7 @@ with torch.cuda.stream(torch.cuda.Stream(device=device)):
 
 - 以位置参数传入 Torch 自有的只读 CUDA 张量，函数收到原始参数。返回单张量或至少包含一个张量的扁平元组。未使用的梯度可在输入和返回元组中填 `None`。允许带步长的稠密张量。新结果的多个视图可以共用一块分配。拒绝输入别名、外部存储和嵌套返回值。Forge 能核对声明的输入，无法识别所有隐藏别名。私有缓冲区应留在内部，只返回新结果。内核仍单独检查绑定，不会自动整理布局、跨设备传输或录制 Graph。
 - 若需要自定义返回结构，使用 `with ti.interop.torch_cuda_submission(device, inputs=(x,)) as caller:`。当 `caller` 非空时，退出前对每个要交回的 Torch 结果执行 `result.record_stream(caller)`。这个底层作用域不检查输出。两种形式都会阻止受检查的写入覆盖已声明的输入，直到交回依赖。Forge 保存钩子也会检查与保存值重叠的已声明输入版本，包括通过 DLPack 别名保存的值。需要提前覆盖时使用显式快照。
-- 自动登记只保护结果在原调用流上的分配器寿命。若再交给另一条流，可用 `workers.apply`，也可自行排序并登记新流。函数内部发出的其他流工作应在函数退出前汇合，异常时也一样。保存值及共享工作区仍需单独保护。受保护的保存组须在同一条流上收集和消费。对于函数内部的保存，在函数内建立组，再在后续调用的默认流上消费。流水线中仍需在外层阶段声明共享数据的读写。
+- 自动登记只保护结果在原调用流上的分配器寿命。若再交给另一条流，可用 `workers.apply`，也可自行排序并登记新流。函数内部发出的其他流工作应在函数退出前汇合，异常时也一样。保存值及共享工作区仍需单独保护。对于函数内部的保存，在函数内建立组。可在该默认流上使用 `consume()`，或从请求流通过 `group.call_backward()` 获取新梯度。流水线中仍需在外层阶段声明共享数据的读写，并用 `consume()` 消费。
 - 部分提交后抛错也会交回依赖。若交回失败，先同步发出工作的流再抛出异常。工作组未能记录事件时同步相应工作流，最终汇合失败时等待覆盖原生存储及调用方工作的已记录事件。这些异常恢复等待需要 CUDA 上下文仍能完成工作，已写入的内容不会回滚。
 
 运行 `python benchmarks/torch_cuda_submission.py`，分别加 `--depth 1` 和 `--depth 6`，再用 `--reverse` 反向复测。用 `--default` 测量调用流已是默认流时的代价。
@@ -1345,10 +1345,37 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
 
 - 默认只收集作用域内通过 Forge 保存钩子实际保存的 CUDA 值。未保护的运算、进入组之前的保存和其他线程的保存不会自动加入。`consume()` 要求组中收集过 CUDA 保存值或仍有工作区标记持有 `fixed_reads`。后者的保存计数可以为零。已有部分记录时，组无法判断是否还有遗漏。
 - 组跟踪仍存活的记录，不延长计算图寿命。嵌套组共享记录，每组的计数包含其范围内的快照，重复统计不代表再次复制。模块可以自行指定 `snapshot`。即使丢弃输出或前向中途抛错，也按实际保留的记录保护。
-- 在同一线程、设备和流上建立组并消费。每次反向都进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
+- 直接消费时，每次反向都在收集保存值的线程、设备和流上进入 `group.consume()`。晚到输入可用 `group.consume(pipeline=pipe, reads=(late,))`。返回依赖覆盖该组全部存活记录，可能包含本次损失没有用到的分支。需要缩小范围时可分组或用 `also` 明列。默认流水线拒绝非连续保存值。可选用 `allow_strided=True` 或在流水线外直接交接。
 - 组不安排不同流之间的梯度累积。两条流同时持有引用同一叶节点的计算图时，Torch 可能增加同步。已知最后使用者且能保证原值不被提前覆盖时，可继续直接借用。
 
 用 `python benchmarks/torch_cuda_joint_backward.py --alternate` 在隔步加入第三个分支的条件下比较手工排序、列出保存记录和按组收集。
+
+#### 从另一条流请求梯度
+
+前向完成后才由调度方提供上游梯度时，可在调度流调用 `group.call_backward(operation, *reads)`。Forge 在收集保存值的流上运行回调，并将完成依赖交回请求流。可查询 Torch CUDA 能力字段 `saved_group_call_backward`。
+
+```python
+collector = torch.cuda.Stream()
+coordinator = torch.cuda.Stream()
+with torch.cuda.stream(collector):
+    w = torch.ones(16, device="cuda", requires_grad=True)
+    x = torch.full_like(w, 3.0)
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        y = w * x
+
+with torch.cuda.stream(coordinator):
+    late = torch.full((32,), 2.0, device="cuda")[::2]
+    (dw,) = group.call_backward(lambda dy: torch.autograd.grad(y, w, dy), late)
+    ti.interop.torch_cuda_zero(late)
+    torch.testing.assert_close(dw, torch.full_like(dw, 6.0))
+```
+
+- 保持收集时的线程、设备和运行时代次，确保外部流的所有者仍然存活。用 `also=(other_group,)` 合并在同一条流上收集的组。不同收集流分别调用。先结束前向工作流的提交。共享叶节点时 Torch 可能增加同步。
+- 晚到的只读输入须在请求流或 Forge 默认流就绪。支持 Torch 自有存储、当前代次的标准 Forge 导出、可导出的稠密 Forge 数组及这些数据的待消费读凭据。回调按顺序收到解析后的张量，保留布局，不做打包。独立流上的操作须在回调返回或抛错前接回收集流。只切流无法保证写入顺序。
+- 返回独立新分配且已分离的 Torch CUDA 张量，或含此类张量和可选 `None` 的一层元组。接口检查结果与存活的保存值、工作区固定输入及声明输入的别名关系，跨流时为请求流登记结果。调用方仍须排除隐藏别名。有些导数会直接返回上游梯度，需要独立存储时显式克隆。若保留别名、写入已有缓冲区或使用流水线，在收集流上用 `consume()`。
+- 两条返回依赖都在读保护内提交。进入前失败保留待读凭据。进入后即使结果校验失败也会消耗凭据，此时反向可能已释放计算图。返回等待失败时，恢复可能需要同步收集流。
+
+运行 `python benchmarks/torch_cuda_group_call.py` 可比较两种交接方式的整步代价，一种手工等待和登记，另一种调用 `call_backward`。示例包含两次受保护前向及逆序反向。
 
 #### 由调度方选择提前复用的存储
 

@@ -332,10 +332,10 @@ with torch.cuda.stream(torch.cuda.Stream(device=device)):
   To hand a result to another stream, use `workers.apply` or order the
   work and register that stream too. Join side work inside the operation
   on all exits. Protect saved values and shared workspaces separately.
-  Collect and consume a protected group on the same stream. For saves
-  made inside the operation, create the group there and consume it inside
-  a subsequent call on that default stream. In a pipeline, declare shared
-  accesses on the enclosing stage as usual.
+  For saves made inside the operation, create the group there. Use
+  `consume()` on that default stream or request fresh gradients from the
+  caller with `group.call_backward()`. In a pipeline, declare shared
+  accesses on the enclosing stage and use `consume()` there.
 - Exceptions after partial work still return a dependency. If a return
   fails, the handoff synchronizes the issuing stream before propagating
   the error. A worker group that cannot record an event drains that worker.
@@ -2906,8 +2906,8 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
   after a partial forward or discarded output. Modules can choose local
   snapshots. Nested groups count shared snapshots independently without
   making another copy.
-- Open the group and consume on one thread, device and stream. Enter
-  `group.consume()` for each backward. Use
+- For direct consumption enter `group.consume()` on the collecting
+  thread, device and stream for each backward. Use
   `group.consume(pipeline=pipe, reads=(late,))` for a staged read with late
   inputs. This orders all surviving saves in the group, even branches the
   loss does not use. Use smaller groups or explicit `also` lists for tighter
@@ -2920,6 +2920,54 @@ torch.testing.assert_close(dw, torch.full_like(dw, 10))
 Run `python benchmarks/torch_cuda_joint_backward.py --alternate` to compare
 manual ordering, explicit lists and group collection with a third branch
 on alternating steps.
+
+#### Requesting gradients from another stream
+
+When a coordinator supplies the cotangent after forward, use
+`group.call_backward(operation, *reads)` on that coordinator. Forge runs
+the callback on the collecting stream and orders the result back to the
+requesting stream. Check `saved_group_call_backward` in Torch CUDA capabilities.
+
+```python
+collector = torch.cuda.Stream()
+coordinator = torch.cuda.Stream()
+with torch.cuda.stream(collector):
+    w = torch.ones(16, device="cuda", requires_grad=True)
+    x = torch.full_like(w, 3.0)
+    with ti.interop.torch_cuda_saved_group(protect=True) as group:
+        y = w * x
+
+with torch.cuda.stream(coordinator):
+    late = torch.full((32,), 2.0, device="cuda")[::2]
+    (dw,) = group.call_backward(lambda dy: torch.autograd.grad(y, w, dy), late)
+    ti.interop.torch_cuda_zero(late)
+    torch.testing.assert_close(dw, torch.full_like(dw, 6.0))
+```
+
+- Stay on the collecting thread, device and runtime. Keep external stream
+  owners alive. Use `also=(other_group,)` for groups collected on the same
+  stream. Issue separate calls for different collectors. Finish all worker
+  forwards first. Shared leaves may introduce additional Torch synchronization.
+- Provide ready read-only inputs on the requesting or Forge default stream.
+  Pass Torch allocations, current canonical Forge exports, eligible dense
+  Forge arrays or pending reads of those values. The callback gets resolved
+  tensors in order, with no packing. Join all other work to the collector
+  before returning or raising. A stream switch alone does not order writes.
+- Return a fresh detached Torch CUDA tensor or a flat tuple with optional
+  `None` entries. The group checks against live saves, fixed workspace
+  operands and declared inputs, and registers results on a different caller
+  stream. Avoid hidden aliases. A derivative can return its cotangent
+  unchanged. Use an explicit clone if independent storage is needed, or
+  keep `consume()` on the collecting stream for aliases, existing outputs
+  and pipelines.
+- Both return dependencies stay inside the read guards. An entry failure
+  leaves pending inputs available. Once entered, failure spends them even
+  if result validation fails. Backward may already have released the graph.
+  A failed return wait can require synchronizing the collector for recovery.
+
+Run `python benchmarks/torch_cuda_group_call.py` to compare `call_backward`
+with manual waits and registration. Both paths consume two protected
+forwards in reverse order.
 
 #### Letting the caller select early reuse
 
