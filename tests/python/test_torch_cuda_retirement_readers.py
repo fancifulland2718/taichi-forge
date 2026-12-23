@@ -234,8 +234,12 @@ def test_reader_call_returns_once_after_retirement_using_the_reader_event(monkey
         assert waits == [marks[0]] and registered == [consumer, consumer]
         with pytest.raises(RuntimeError, match="already joined"):
             result.join()
+        # Queue drain preceded this new work. Read the scalar on its
+        # actual consumer, even if another stream is current afterwards.
+        torch.cuda._sleep(500000)
         answer = values.sum() + scalar
-    assert missing is None and answer.item() == 641 and other.item() == 640
+        assert missing is None and answer.item() == 641
+    assert other.item() == 640
 
 
 @pytest.mark.parametrize("bad", ["borrow", "companion", "hidden", "grad", "foreign", "empty", "raise"])
