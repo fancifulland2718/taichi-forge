@@ -7,6 +7,7 @@ from threading import Thread
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.lang import impl
 from tests import test_utils
 
 
@@ -190,3 +191,94 @@ def test_final_call_no_owner_retained_by_result_and_thread_check():
     thread.start()
     thread.join()
     assert errors == [RuntimeError] and ticket.join().eq(1).all()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_final_call_discard_and_release_after_join():
+    torch = _torch()
+    worker, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+    inputs = [torch.full((16384,), i, device="cuda", dtype=torch.int32) for i in range(8)]
+    sums, closed = [], []
+
+    def calculate(value):
+        torch.cuda._sleep(500000)
+        return value + 1
+
+    with ti.interop.torch_cuda_retirements(limit=2) as queue:
+        for i, x in enumerate(inputs):
+            ticket = queue.final_call(worker, calculate, x, cleanup=lambda i=i: closed.append(i))
+            if i % 2:
+                with torch.cuda.stream(consumer):
+                    result = ticket.join()
+                    torch.cuda._sleep(2000000)
+                    sums.append(result.sum())
+                    del result
+            del ticket
+            # Pressure the allocation stream after dropping every wrapper.
+            with torch.cuda.stream(worker):
+                for _ in range(4):
+                    torch.empty_like(x).fill_(-1)
+    consumer.synchronize()
+    assert sorted(closed) == list(range(8))
+    assert [s.item() for s in sums] == [i * 16384 for i in (2, 4, 6, 8)]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_final_call_join_checks_capture_generation_and_reentry(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    x = torch.ones(8, device="cuda")
+    with ti.interop.torch_cuda_retirements() as queue:
+        ticket = queue.final_call(worker, torch.square, x, cleanup=lambda: None)
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="capture"):
+        patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        ticket.join()
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="runtime"):
+        patch.setattr(impl, "runtime_generation", lambda: -1)
+        ticket.join()
+
+    record = torch.Tensor.record_stream
+    attempts = []
+
+    def reenter(value, stream):
+        with pytest.raises(RuntimeError, match="being joined"):
+            ticket.join()
+        attempts.append(stream)
+        record(value, stream)
+
+    monkeypatch.setattr(torch.Tensor, "record_stream", reenter)
+    assert ticket.join().eq(1).all()
+    assert attempts == [torch.cuda.current_stream()]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_final_call_missing_event_and_failed_drain_do_not_publish(monkeypatch):
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    record = torch.cuda.Stream.record_event
+    closed = []
+    x = torch.ones(64, device="cuda")
+
+    def fail_marker(stream):
+        if stream == worker:
+            raise LookupError("marker")
+        return record(stream)
+
+    def fail_wait(stream):
+        assert stream == worker
+        raise RuntimeError("cannot drain")
+
+    with ti.interop.torch_cuda_retirements(limit=1) as queue:
+        with monkeypatch.context() as patch, pytest.raises(LookupError, match="marker") as error:
+            patch.setattr(torch.cuda.Stream, "record_event", fail_marker)
+            patch.setattr(torch.cuda.Stream, "synchronize", fail_wait)
+            queue.final_call(worker, torch.square, x, cleanup=lambda: closed.append(1))
+        assert isinstance(error.value.__cause__, RuntimeError) and queue.pending == 1
+        with pytest.raises(RuntimeError, match="reserved"), ti.interop.torch_cuda_access(writes=(x,)):
+            pytest.fail("the failed operation still has an outstanding read")
+        queue.drain()
+        assert not queue.pending and not closed
+        with ti.interop.torch_cuda_access(writes=(x,)):
+            x.fill_(3)
+        ticket = queue.final_call(worker, torch.square, x, cleanup=lambda: closed.append(2))
+    assert ticket.join().eq(9).all() and closed == [2]
