@@ -184,10 +184,10 @@ def _source_digest(raw):
     return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
-def kernel_bindings(tree):
+def kernel_bindings(tree, binding="entry"):
     return {n.targets[0].id: n.value.args[0].value for n in tree if isinstance(n, ast.Assign)
             and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
-            and _attribute(n.value.func, "_forge_package_runtime", "entry") and len(n.value.args) == 1
+            and _attribute(n.value.func, "_forge_package_runtime", binding) and len(n.value.args) == 1
             and isinstance(n.value.args[0], ast.Constant)}
 
 
@@ -313,6 +313,83 @@ def _project_dimensions(source, host, fn, prior, filename, previous):
     return True
 
 
+def _method_value_ports(source, host, reader, module, owner, method):
+    """Prove scalar positions using both source parameters and published value ports."""
+    identity = f"{module}.{owner}"
+    target = f"{identity}.{method}"
+    resources = reader.section("resources")
+    owners = resources["owners"]
+    if (identity not in owners or module in reader.section("host").get("host_contexts", {})
+            or any(row["definition"].rpartition(".")[0] == module for row in resources.get("declaration_factories", ()))):
+        return set()
+    if len(owners) > 1:
+        # An inherited Host body may call a different override. Accept a
+        # separate leaf model only when no other module imports it and no
+        # other receiver in the module can inherit or supply the method.
+        deps = reader.build_metadata()["dependencies"]
+        if (deps["dynamic_import_sites"] or deps["wildcard_import_sites"] or deps["unresolved_local_imports"]
+                or any(e["module"] == module and e["importer"] for e in deps["import_edges"])
+                or any(name != identity and name.rpartition(".")[0] == module for name in owners)
+                or any(isinstance(n, ast.ClassDef) and (n.bases or n.keywords) for n in ast.walk(source))):
+            return set()
+    classes = [n for n in host.body if isinstance(n, ast.ClassDef) and n.name == owner]
+    declarations = [n for name, n in _definitions(source.body) if name == f"{owner}.{method}"]
+    if len(classes) != 1 or len(declarations) != 1:
+        return set()
+    kernel, = declarations
+    args = kernel.args
+    if (len(kernel.decorator_list) != 1 or not _attribute(kernel.decorator_list[0], "ti", "kernel")
+            or args.vararg or args.kwarg or args.kwonlyargs):
+        return set()
+    parameters = [*args.posonlyargs, *args.args]
+    names = [p.arg for p in parameters]
+    body = classes[0].body
+    templates = ()
+    symbol = kernel_bindings(body).get(method)
+    if symbol:
+        symbols = {symbol}
+    elif kernel_bindings(body, "method_entry").get(method) == target:
+        family = reader.section("selection")["function_entries"][target]
+        if (not names or family["parameters"] != names or family["receiver"] != names[0]
+                or set(family["owners"]) != {identity}):
+            return set()
+        templates = family["templates"]
+        symbols = {case["symbol"] for case in family["owners"][identity]}
+        if not symbols:
+            return set()
+    else:
+        return set()
+    # Template slots can disappear and shift positional ABI indices. Match
+    # every distinct implementation by parameter name before projecting.
+    ports = {p.arg: p.annotation.attr for p in parameters[1:]
+             if p.arg not in templates and isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
+             and _attribute(p.annotation, "ti", p.annotation.attr)}
+    if not ports:
+        return set()
+    # Only the selected interfaces are needed. No admission recipes,
+    # unrelated capture lists or numerical units are materialized here.
+    for entry in reader._entries(symbols, shared=True).values():
+        if entry["definition"] != target:
+            return set()
+        actual = {a["name"]: a.get("dtype") for a in entry["arguments"]
+                  if a["kind"] == "value" and not a.get("element_shape")}
+        ports = {name: dtype for name, dtype in ports.items() if actual.get(name) == dtype}
+    return set(ports) | {i for i, name in enumerate(names[1:]) if name in ports}
+
+
+def _changed_scalars(old, new):
+    if any(isinstance(a, ast.Starred) for a in new.args) or any(k.arg is None for k in new.keywords):
+        return
+    pairs = list(enumerate(zip(old.args, new.args)))
+    pairs.extend((a.arg, (a.value, b.value)) for a, b in zip(old.keywords, new.keywords) if a.arg == b.arg)
+    for position, (left, right) in pairs:
+        if (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)
+                and type(left.value) is type(right.value) and type(right.value) in (int, float)
+                and (type(right.value) is int or math.isfinite(left.value) and math.isfinite(right.value))
+                and left.value != right.value):
+            yield position, left, right
+
+
 def projected_kernel_calls(raw, previous, filename, old_syntax):
     """Change only ordinary Host dispatch to entries already present in the published library."""
     source = ast.parse(raw)
@@ -343,6 +420,8 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
             external[module] = kernel_bindings(ast.parse(file.read_bytes()).body) if file.is_file() else {}
         return external[module].get(member)
 
+    ports = {}
+    reader = None
     published = dict(_definitions(host.body))
     names = Counter(name for name, _ in _definitions(source.body))
     import_edges = None
@@ -434,15 +513,28 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
                 # supplied by this very Host call during Produce.
                 if not all((direct(expr) or "").startswith("definition_") for expr in (old.func, new.func)):
                     break
-                replacements.append((old, new, old.func, new.func))
+                replacements.append((old, new, "func", old.func, new.func))
+            elif ("." in name and not fn.name.startswith("__") and params and params[0].arg not in assigned
+                  and isinstance(new.func, ast.Attribute) and _attribute(new.func, params[0].arg, new.func.attr)):
+                for position, left, right in _changed_scalars(old, new):
+                    key = (name.partition(".")[0], new.func.attr)
+                    if key not in ports:
+                        if reader is None:
+                            from ._indexed import IndexedLibrary
+
+                            reader = IndexedLibrary(previous)
+                        module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
+                        ports[key] = _method_value_ports(source, host, reader, module, *key)
+                    if position in ports[key]:
+                        replacements.append((left, right, "value", left.value, right.value))
         else:
             if replacements:
-                for old, new, original, _ in replacements:
-                    new.func = original
+                for old, new, attr, original, _ in replacements:
+                    setattr(new, attr, original)
                 if ast.dump(prior) != ast.dump(fn):
                     return None
-                for old, _, _, current in replacements:
-                    old.func = current
+                for old, _, attr, _, current in replacements:
+                    setattr(old, attr, current)
                 changed = True
     if changed and hashlib.sha256(ast.dump(source).encode()).hexdigest() == old_syntax:
         return (ast.unparse(host) + "\n").encode()

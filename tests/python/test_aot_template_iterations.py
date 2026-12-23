@@ -2,8 +2,10 @@
 
 import importlib
 import json
+from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 import taichi_forge as ti
@@ -103,6 +105,143 @@ def test_legal_rows_and_live_scalar_implementations_are_independent(produce):
     for member in ("code.tcm", "package.json"):
         for left, right in (("active", "clean"), ("initial", "back")):
             assert (root / left / member).read_bytes() == (root / right / member).read_bytes()
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+def test_method_value_edits_skip_declaration_discovery(produce, monkeypatch, keyword):
+    # The template preceding x is absent from the numerical ABI.
+    source = MODEL.replace("x: ti.i32, scale: ti.template()", "scale: ti.template(), x: ti.i32")
+    rows = ((2, True), (3, False))
+    for label, x, choices, host_only in (
+        ("base", 5, rows, False),
+        ("value", 7, rows, True),
+        ("back", 5, rows, True),
+        ("mixed", 7, (*rows, (2, False)), False),
+        ("clean", 7, rows, False),
+    ):
+        arguments = f"row[0], {x}, row[1]" if not keyword else f"row[0], negate=row[1], x={x}"
+        with monkeypatch.context() as scoped:
+            if host_only:
+                scoped.setattr(subprocess, "Popen", _no_worker)
+            dest, _, stats = produce(label, repr(choices), f"result.append(self.evaluate({arguments}))",
+                                     fresh=label == "clean", source=source, restore=label == "back")
+        if host_only:
+            assert (dest / "code.tcm").read_bytes() == (dest.parent / "base/code.tcm").read_bytes()
+        if label == "value":
+            assert stats["compiled_definitions"] == []
+            assert stats["unified_root_emissions"] == 0
+        if label == "mixed":
+            assert stats["rebuilt_public_root"] == "scheduled"
+            assert stats["unified_root_emissions"] == 1
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model()
+            assert model.collect(0) == [x * (-s if n else s) for s, n in choices]
+            with pytest.raises(ValueError, match="definition-proven domain"):
+                model.evaluate(3, x, True)
+    for member in ("code.tcm", "package.json", "host/scheduled.py"):
+        for left, right in (("value", "clean"), ("back", "base")):
+            assert (dest.parent / left / member).read_bytes() == (dest.parent / right / member).read_bytes()
+
+
+def test_value_edits_in_independent_model_modules(tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    package = src / "independent_values"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    monkeypatch.syspath_prepend(str(src))
+    ordinary = MODEL.split("    @ti.kernel")[0] + """    @ti.kernel
+    def add(self, x: ti.i32) -> ti.i32:
+        return self.bias[None] + x
+
+    def read(self):
+        return self.add(VALUE)
+"""
+    group = MODEL.replace("ROWS", "((2, True), (3, False))").replace(
+        "CALL", "result.append(self.evaluate(VALUE, row[0], row[1]))")
+    for label, x, y in (("base", 2, 3), ("one", 7, 3), ("both", 2, 8), ("clean", 2, 8)):
+        (package / "plain.py").write_text(ordinary.replace("VALUE", str(x)), encoding="utf8")
+        (package / "group.py").write_text(group.replace("VALUE", str(y)), encoding="utf8")
+        try:
+            with monkeypatch.context() as scoped:
+                if label in ("one", "both"):
+                    scoped.setattr(subprocess, "Popen", _no_worker)
+                ti.aot.export_package(importlib.import_module(package.name), tmp_path / label, arch=[ti.cpu],
+                                      artifact_format="unified-bc-library", source_root=src,
+                                      build_cache=tmp_path / ("other" if label == "clean" else "cache"))
+        finally:
+            for name in (package.name, package.name + ".plain", package.name + ".group"):
+                sys.modules.pop(name, None)
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / label) as loaded:
+            assert loaded.module("independent_values.plain").Model().read() == x
+            assert loaded.module("independent_values.group").Model().collect(0) == [-2 * y, 3 * y]
+    for member in ("code.tcm", "package.json"):
+        assert (tmp_path / "both" / member).read_bytes() == (tmp_path / "clean" / member).read_bytes()
+
+
+def test_method_value_projection_requires_an_unambiguous_abi(tmp_path, monkeypatch):
+    import ast
+    import hashlib
+    from taichi_forge_build._host_arguments import projected_kernel_calls
+    from taichi_forge_build._indexed import IndexedLibrary, write_index
+    method = """
+    def run(self):
+        return self.apply(True, 3)
+"""
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    @ti.kernel
+    def apply(self, sign: ti.template(), x: ti.i32) -> ti.i32:
+        return x
+""" + method
+    declaration = "class Model:\n    apply = _forge_package_runtime.method_entry('m.Model.apply')\n" + method
+    family = dict(receiver="self", parameters=["self", "sign", "x"], templates=["self", "sign"],
+                  owners={"m.Model": [{"symbol": "a"}, {"symbol": "b"}]})
+    deps = dict(dynamic_import_sites=[], wildcard_import_sites=[], unresolved_local_imports=[], import_edges=[])
+    entries = {key: dict(symbol=key, definition="m.Model.apply", arguments=[dict(name="x", kind="value", dtype="i32")])
+               for key in ("a", "b")}
+    base = dict(module_roots=["m"], owners={"m.Model": {}, "other.Unrelated": {}}, dependencies=deps, entries=entries,
+                function_entries={"m.Model.apply": family})
+    digest = hashlib.sha256(ast.dump(ast.parse(source)).encode()).hexdigest()
+
+    read = IndexedLibrary.section
+
+    def selected(reader, name):
+        assert name != "rules"
+        return read(reader, name)
+
+    monkeypatch.setattr(IndexedLibrary, "section", selected)
+
+    def project(args="True, 7"):
+        with TemporaryDirectory(dir=tmp_path) as directory:
+            package = Path(directory)
+            (package / "host").mkdir()
+            (package / "host/m.py").write_text(declaration, encoding="utf8")
+            write_index(package, base, ["x64"], {}, "0" * 64)
+            updated = source.replace("True, 3", args).encode()
+            return projected_kernel_calls(updated, package, "m.py", digest)
+
+    assert b"self.apply(True, 7)" in project()
+    for args in ("False, 7", "True, 7.0", "True, 1 + 6", "True, 7, 1", "True, *args"):
+        assert project(args) is None
+    entries["b"]["arguments"][0]["dtype"] = "f32"
+    assert project() is None
+    entries["b"]["arguments"][0]["dtype"] = "i32"
+    entries["b"]["arguments"][0]["element_shape"] = [2]
+    assert project() is None
+    del entries["b"]["arguments"][0]["element_shape"]
+    entries["b"]["definition"] = "m.Model.other"
+    assert project() is None
+    entries["b"]["definition"] = "m.Model.apply"
+    family["templates"].append("x")
+    assert project() is None
+    family["templates"].pop()
+    for key in ("dynamic_import_sites", "wildcard_import_sites", "unresolved_local_imports", "import_edges"):
+        deps[key].append({"module": "m", "importer": "other"})
+        assert project() is None
+        deps[key].clear()
+    base["owners"]["m.Derived"] = {}
+    assert project() is None
 
 
 def test_iteration_rows_preserve_correlations_and_order(produce):
