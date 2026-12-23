@@ -142,6 +142,7 @@ def _worker(request):
     directory = Path(request["directory"]) / "portable"
     directory.mkdir()
     options = request["options"].copy()
+    named = options.pop("_named_exports", None)
     for name in ("default_fp", "default_ip"):
         if name in options:
             options[name] = getattr(ti, options[name])
@@ -178,6 +179,10 @@ def _worker(request):
                 del inputs
                 roots = family_roots
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+        if named is not None:
+            from ._named_exports import project_inputs
+
+            project_inputs(inputs, named)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         assets = {} if replay else shader_assets(files, modules, syntax)
         cache = previous = retry_directory = None

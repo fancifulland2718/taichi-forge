@@ -212,8 +212,20 @@ class FrozenBuildCache:
         if self.context == self.recipe_context:
             self._declared_key = self.key
         worker_path = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
-        self.context = self._unified_recipe_context() + _encoded(
-            ["unified-bc-library", roots, targets, capabilities, options, worker_path, build_environment()])
+        recipe = self._unified_recipe_context()
+        environment = build_environment()
+
+        def context(settings):
+            return recipe + _encoded(
+                ["unified-bc-library", roots, targets, capabilities, settings, worker_path, environment])
+
+        self.context = context(options)
+        self._named_exports = options.get("_named_exports") if options else None
+        self._prior_named_context = None
+        prior = self.last.get("named_exports")
+        if (self._named_exports and isinstance(prior, list) and len(prior) == 2
+                and prior[0] == self._named_exports[0]):
+            self._prior_named_context = context(dict(options, _named_exports=prior))
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
@@ -520,6 +532,15 @@ class FrozenBuildCache:
         if not self.kernel_root or not self.snapshot_files or not previous.is_dir():
             return None
         base = json.loads((previous / "package.json").read_bytes())["base"]
+        # Isolate a binding change only if substituting the prior request
+        # recreates the full key with today's sources, tools and options.
+        prior = getattr(self, "_prior_named_context", None)
+        if (prior and self.key and self.key != self.last.get("key")
+                and base.get("discovery") == "named_numerical_exports"
+                and base["module_roots"] == [self._named_exports[0]]
+                and self._key(self.snapshot_files, prior) == self.last.get("key")
+                and self.is_recorded_output(previous)):
+            return self._named_exports[0]
         report = base["dependencies"]
         resolved, current = self.snapshot_files[str(self.kernel_root)]
         prior = current.copy()
@@ -826,6 +847,8 @@ class FrozenBuildCache:
                 if self._declared_key is not None:
                     self._declared_key = self._key(self.snapshot_files, self.recipe_context)
             record = dict(version=_RECORD_VERSION, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            if getattr(self, "_named_exports", None):
+                record["named_exports"] = self._named_exports
             if self._wheel_only:
                 record["wheel_only"] = sorted(self._wheel_only)
             if self._declared_key is not None:

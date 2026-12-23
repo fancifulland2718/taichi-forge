@@ -288,7 +288,10 @@ def rebuild(work, request, recovery, *, isolated=False):
         functions = old.manifest.get("function_entries", {})
         # A free template kernel can dispatch through its receiver just like
         # a method. Its published calls identify the concrete owners to rebuild.
-        dispatch = bool(helpers) or any(
+        # A single numerical definition can supply several release names.
+        # Match their typed captures, even with no receiver dispatch table.
+        named = old.manifest.get("discovery") == "named_numerical_exports"
+        dispatch = named or bool(helpers) or any(
             name in functions or "." in name[len(names[name]) + 1:] for name in kernels
         )
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
@@ -459,7 +462,7 @@ def rebuild(work, request, recovery, *, isolated=False):
                 modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
                                                  for owner in functions[name]["owners"]})
         formula = helpers[0] if sealed and bound_edit else None
-        if ((formula or kernels and not helpers) and not (structural or family_root or added_kernels or selected_templates)
+        if ((formula or kernels and not helpers) and not (named or structural or family_root or added_kernels or selected_templates)
                 and request.get("body_only") and not request.get("method_family_edits")
                 and selection.keys() <= {"host_query_builds", "edited_helper"}
                 and set(actions).isdisjoint(old.manifest["closure_entries"])):

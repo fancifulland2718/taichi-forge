@@ -1438,12 +1438,17 @@ def _host_projection(
                     [],
                 )
                 return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
-            descriptor = ast.Call(
-                ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
-                [entry_symbol(definition["name"])],
-                [],
-            )
-            return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
+            def bind(local, key):
+                descriptor = ast.Call(
+                    ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
+                    [entry_symbol(key)],
+                    [],
+                )
+                return ast.copy_location(ast.Assign([ast.Name(local, ast.Store())], descriptor), node)
+
+            if "named_requests" in definition:
+                return [bind(key, key) for key in definition["named_requests"]]
+            return bind(node.name, definition["name"])
 
         def visit_Attribute(self, node):
             role = qualified_kind(node, kind)
@@ -1980,9 +1985,19 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
     for name, path, relative, text in source_files:
         imported = imported_modules[name]
         try:
+            tree = syntax.pop(name, None)
+            named = getattr(tree, "_named_exports", None)
             tree, kind, owners, definitions = _analyze(name, text, vars(imported), None if portable else target_arch.name,
-                                                      defer_owners=True, build_cache=build_cache,
-                                                      tree=syntax.pop(name, None))
+                                                      defer_owners=True, build_cache=build_cache if named is None else None,
+                                                      tree=tree)
+            if named is not None:
+                # The independent numerical library has no application Host body.
+                tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+                kernels = {d["name"]: d for d in definitions if d["kind"] == "kernel" and not d["error_interface"]}
+                if kernels.keys() != named.keys():
+                    raise PackageExportError(f"{name}: named selection requires ordinary free kernels")
+                for target, requests in named.items():
+                    kernels[target].update(named_requests=requests, function_templates=tuple(next(iter(requests.values()))))
         except PackageExportError as error:
             failures.append(str(error))
             continue
@@ -2348,7 +2363,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         target_capabilities=list(caps or ()),
         module_root=package.__name__,
         module_roots=[item.__name__ for item in packages],
-        discovery="all_decorated_definitions",
+        discovery=("named_numerical_exports" if any(hasattr(row[4], "_named_exports") for row in sources)
+                   else "all_decorated_definitions"),
         entries={},
         entry_families={},
         closure_entries={},
@@ -2498,6 +2514,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             if definition.get("free_template"):
                 if definition.get("inherited"):
                     inherited_templates.add((definition["owner"], definition["function_identity"]))
+                continue
+            if "named_requests" in definition:
+                for key, args in definition["named_requests"].items():
+                    compiled_definitions.append(dict(definition, name=key, bound_values=args,
+                                                     function_identity=name + "." + definition["name"]))
                 continue
             variants = input_families.get(definition["owner"])
             if variants:
@@ -2879,6 +2900,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             object_key = None
             if (cache is not None and owner_name is None and definition["kind"] == "kernel"
                     and "function_kernel" not in definition and "closure_kernel" not in definition
+                    and "bound_values" not in definition
                     and (kernel.func.__module__, kernel.func.__qualname__) == (name, definition["name"])):
                 object_key = cache.scalar_object_key(kernel)
                 if object_key:
@@ -2891,27 +2913,20 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             compilation.entry_scopes.clear()
             kernel = entry._primal
             compilation.object_kernel = kernel if object_key else None
-            arguments = (
-                [
-                    argument
-                    for argument in kernel.arguments
-                    if argument.name
-                    not in {
-                        definition["function_receiver"],
-                        *definition["function_templates"],
-                        *definition["function_resources"],
-                        *definition["function_owner_inputs"],
-                        *definition["function_field_inputs"],
-                    }
-                ]
-                if "function_kernel" in definition
-                else (
-                    kernel.arguments[1:]
-                    if owner is not None
-                    and ("closure_kernel" not in definition or definition.get("closure_template_owner"))
-                    else kernel.arguments
-                )
-            )
+            arguments = kernel.arguments
+            if "function_kernel" in definition:
+                bound = {
+                    definition["function_receiver"],
+                    *definition["function_templates"],
+                    *definition["function_resources"],
+                    *definition["function_owner_inputs"],
+                    *definition["function_field_inputs"],
+                }
+                arguments = [arg for arg in arguments if arg.name not in bound]
+            elif "bound_values" in definition:
+                arguments = [arg for arg in arguments if arg.name not in definition["bound_values"]]
+            elif owner is not None and ("closure_kernel" not in definition or definition.get("closure_template_owner")):
+                arguments = arguments[1:]
             values, argument_schema = [], []
             for argument in arguments:
                 annotation = argument.annotation
@@ -2970,7 +2985,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
             def template_arguments(receiver):
                 if "function_kernel" not in definition:
-                    return None
+                    return definition.get("bound_values")
                 return {
                     **({key: getattr(receiver, "_arg_" + key) for key in definition["function_owner_inputs"]}
                        if definition["function_owner_inputs"] else {definition["function_receiver"]: receiver}),
