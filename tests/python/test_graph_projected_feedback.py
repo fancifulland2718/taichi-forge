@@ -88,9 +88,10 @@ def test_projection_feedback_wraps_with_an_unread_display(monkeypatch, mode):
         assert ticket.observations() == expected[index]
 
 
+@pytest.mark.parametrize("mode", ["ordered", "guarded_ordered"])
 @pytest.mark.parametrize("metric", ["share", "delta"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypatch, metric):
+def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypatch, metric, mode):
     class Pending:
         waited = False
 
@@ -109,7 +110,7 @@ def test_projection_feedback_keeps_rejection_state_across_scratch_slots(monkeypa
                               metric=metric, device_feedback=True)
     expected, counts, events, field, final = bench.trajectory(options.size, steps, loads)
     assert min(events) > 0 and any(n > 0 for n in counts)
-    case = bench.Case(options, "ordered", loads, steps)
+    case = bench.Case(options, mode, loads, steps)
     graph, data = case.g, case.data
     assert graph._slot_local_probes and graph._reuse_idle_probes
     assert set(graph._rotating_probes) == {"share", "delta"}
