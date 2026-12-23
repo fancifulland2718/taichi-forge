@@ -532,10 +532,9 @@ For the same single-producer setup with a retry log, `reuse_ordered`
 uses the reached counter again after the retry decision. The next step
 reads the log, so the two-hop count can overwrite the reached count.
 Both observations still capture the value at their own position. With
-`--history`, this avoids a separate exclusive write on every step. It
-also gives up the combined capture recording because the private frame
-has no exclusive binding. Compare with `guarded_reuse_ordered` for a
-handwritten conditional write. These are explicit benchmark choices.
+`--history`, this avoids a separate exclusive write on every step.
+Compare with `guarded_reuse_ordered` for a handwritten conditional write.
+These are explicit benchmark choices.
 
 ### Record a display and cleanup after a device decision
 
@@ -546,21 +545,36 @@ packs after a top-level IF or switch together. Packing still reads the
 value before cleanup. The decision, its arms and any preceding loop stay
 in place. A required history keeps its scan even without a display request.
 
-On unsampled steps, at least two remaining segments can share a recording.
-On sampled steps, packing can share a recording with one or more segments
-on a nonrotating private frame with an exclusive binding. Each workspace
-instance owns its capture cache. Keep the same argument declaration for
-each name. Redeclarations can prevent joining. Telemetry and synchronous
-`run()` retain the original segments. Joining alone never permits skipping
-a producer, rotating storage or bypassing a workspace wait.
+On unsampled steps, the final recording needs at least two remaining
+segments. On sampled steps, Vulkan can also record ordinary kernels and
+packs before or between decisions. Each run ends at a control boundary.
+CUDA keeps the final run only. In the tested solves, a separate recording
+before the loop reduced submission time but increased completion time.
+
+Each workspace instance owns its recordings. A nonrotating private frame
+with an exclusive binding can protect a single cache per run. With no
+exclusive binding, each admitted snapshot slot gets its own cache on
+first use, for up to four slots. Larger nonexclusive rings retain separate
+segments on sampled steps. Only the packing destinations change with the
+slot. Carried counts stay at the same address.
+
+The `public` cases expose the counter to the application. Even an unsampled
+step must leave its final value available. For example, with a retry log the
+frontier records the reached count before the two-hop scan overwrites it.
+Keep the same argument declaration for each name. Redeclarations can prevent
+joining. Telemetry and synchronous `run()` retain the original segments.
+Joining alone never permits skipping a producer, rotating storage or
+bypassing a workspace wait.
 
 ```sh
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
-python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered reuse_ordered pair guarded_reuse_ordered guarded_pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --reader accepted --joint --active-change --fixed-thresholds --rounds 1 --modes segmented tail_direct direct ordered pair guarded_ordered fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented_reuse_ordered tail_reuse_ordered reuse_ordered public pair guarded_reuse_ordered guarded_pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --modes segmented_public public idle_ordered ordered pair guarded
 ```
 
-Compare `segmented` and `direct` with the same producer checks. The solve's
-`idle` joins only unsampled work. `joined` and `capture_runs` count original
+Compare `segmented` and `direct` with the same producer checks. The
+`tail_` cases combine only the final run and the solve's `idle_ordered`
+joins only unsampled work. `joined` and `capture_runs` count original
 kernel segments in the respective recordings. They do not count physical
 submissions. Use `--rounds 1` for a display every step. Compare construction,
 first step, steady completion and batch tail waits against the handwritten

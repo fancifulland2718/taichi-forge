@@ -461,8 +461,8 @@ python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes spl
 同样满足上述单提交者前提且保留重试记录时，`reuse_ordered` 在重试决策后
 复用到达计数器。下一步读重试记录，所以两跳计数可以覆盖到达计数。
 两次观测仍分别取得各自位置的值。加 `--history` 时，这样可以免去每步对
-独立独占计数器的写入。此时私有工作区没有独占绑定，采样步也就不能合并
-录制。可用 `guarded_reuse_ordered` 对比手写条件写入。这些选择都由基准显式指定。
+独立独占计数器的写入。可用 `guarded_reuse_ordered` 对比手写条件写入。
+这些选择都由基准显式指定。
 
 ### 在设备决策后一起录制显示与清理
 
@@ -471,19 +471,28 @@ CUDA 和 Vulkan JIT 提交可将顶层 IF 或 switch 后最后一串普通 kerne
 与快照打包一起录制。打包仍在清理前读取原值。决策、各分支和前面的循环
 都留在原位。即使没有显示请求，逐步写入历史需要的扫描也会保留。
 
-未采样步可一起录制至少两个保留段。采样步使用不轮换且含独占绑定的私有
-工作区时，可将一个或多个计算段与打包一起录制。每个工作区实例独立缓存
-采样录制结果。同一名称请复用同一参数声明，重新声明可能阻止合并。
-遥测和同步 `run()` 保留原有分段。仅凭合并不能省略生产者、轮换存储
-或跳过工作区等待。
+未采样步的末段合并需要至少两个保留段。采样步中，Vulkan 也可以在决策前
+或两次决策之间合并普通计算和打包，遇到控制边界就停止。CUDA 只合并末段。
+在受测求解中，于循环前单独合并缩短了提交时间，却延长了整步完成时间。
+
+每个工作区实例独立缓存录制结果。私有工作区不轮换且含独占绑定时，每组命令
+可以共用一份缓存。没有独占绑定且容量不超过四槽时，首次使用每个获准的
+快照槽才为其分配缓存。更大的非独占环在采样步保留原分段。槽位变化只改变
+打包目标，跨步保留的计数仍在原地址。
+
+`public` 让应用持有计数器，未采样步仍须留下最终值。例如保留重试记录时，
+队列先记录到达数，再用两跳数覆盖它。同一名称请复用同一参数声明，
+重新声明可能阻止合并。遥测和同步 `run()` 保留原有分段。仅凭合并不能省略
+生产者、轮换存储或跳过工作区等待。
 
 ```sh
-python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
-python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered reuse_ordered pair guarded_reuse_ordered guarded_pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch vulkan --entry --reader accepted --joint --active-change --fixed-thresholds --rounds 1 --modes segmented tail_direct direct ordered pair guarded_ordered fused
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented_reuse_ordered tail_reuse_ordered reuse_ordered public pair guarded_reuse_ordered guarded_pair unrolled
+python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --modes segmented_public public idle_ordered ordered pair guarded
 ```
 
-`segmented` 与 `direct` 使用相同的生产者检查。求解基准的 `idle` 只合并
-未采样步。`joined` 和 `capture_runs` 分别统计两种录制包含的原始计算段数，
+`segmented` 与 `direct` 使用相同的生产者检查。`tail_` 各组仅合并末段。
+求解基准的 `idle_ordered` 只合并未采样步。`joined` 和 `capture_runs` 分别统计两种录制包含的原始计算段数，
 不能据此推断物理提交次数。用 `--rounds 1` 逐步显示。与手写方案比较时，
 请分别检查构造、首步、稳态完成和批尾等待。一次录制仍可能提交多个命令缓冲。
 
