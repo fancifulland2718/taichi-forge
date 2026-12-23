@@ -68,6 +68,7 @@ def capabilities():
         "deferred_read": True,
         "deferred_read_fanout": True,
         "deferred_read_snapshot": True,
+        "deferred_read_packing": True,
         "deferred_batch_read": True,
         "strided_deferred_read": True,
         "declared_access": True,
@@ -959,7 +960,7 @@ def _native_source(value):
     return isinstance(value, _DENSE_ARRAYS) or (isinstance(value, _DeferredRead) and value._native)
 
 
-def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=None):
+def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=None, pack=False):
     """Reserve CUDA data for one later read stage on the submitting thread.
 
     Pass the handle to torch_cuda_access, a pipeline read, consume(reads=...),
@@ -977,11 +978,18 @@ def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=N
     A copy is a read stage: between pipeline stages pass pipeline=pipe,
     otherwise provide ready input on the current stream. Check snapshot_bytes
     on the returned handle. Existing reservations keep their original storage.
+
+    With pack=True accept strided inputs and take one compact snapshot
+    if noncontiguous or selected by snapshot. Compact inputs otherwise
+    remain borrowed. Fork the returned read to share the prepared value.
+    This is a point-in-time copy, never refreshed from the source.
     """
     import torch
 
     if type(allow_strided) is not bool:
         raise TypeError("allow_strided must be a bool")
+    if type(pack) is not bool:
+        raise TypeError("pack must be a bool")
     prog, device, _, _ = _streams()
     targets = ()
     if not isinstance(snapshot, tuple) or snapshot:
@@ -996,17 +1004,24 @@ def defer_torch_cuda_read(value, *, allow_strided=False, snapshot=(), pipeline=N
         value = _export(value, prog, device, torch)
     elif isinstance(value, _DeferredRead):
         value = value._resolve()
-    _check_deferred(value, device, torch, allow_strided)
+    _check_deferred(value, device, torch, allow_strided or pack)
     tensor = value if exported else value.detach()
-    if targets and _torch_saved._overlaps(_torch_saved.span(tensor), map(_torch_saved.span, targets)):
+    if (pack and not tensor.is_contiguous()) or (
+        targets and _torch_saved._overlaps(_torch_saved.span(tensor), map(_torch_saved.span, targets))
+    ):
         # Read the resolved view, not the handle. The original reader can
         # still be outstanding when this independent snapshot is consumed.
+        # A normal clone preserves dense transposes. Choose the final
+        # format here so packing a selected view never needs a second copy.
+        def copy(source):
+            return source.clone(memory_format=torch.contiguous_format) if pack else source.clone()
+
         with torch.inference_mode(False):
             if pipeline is None:
                 with torch_cuda_access(reads=(tensor,)):
-                    result = tensor.clone()
+                    result = copy(tensor)
             else:
-                result = pipeline.apply(torch.clone, tensor)
+                result = pipeline.apply(copy, tensor)
         return _DeferredRead(result, copied=True)
     return _DeferredRead(tensor, native=native)
 
