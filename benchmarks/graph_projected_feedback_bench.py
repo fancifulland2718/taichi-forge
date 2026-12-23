@@ -1,11 +1,11 @@
-"""Use each exact projection outcome to set the next load on the host.
+"""Drive rotating projection loads from their exact completed choices.
 
-Double the load up to 4096 on acceptance and quarter it on rejection.
-The cap keeps long runs finite even if every solve converges. The host owns
-one f32 input, so filling it and writing element zero have identical scope.
-Compare the writers in separate runs. Each timed step includes submission,
-exact readback, feedback and display polling. The final step has no successor.
-Use one mode per process for setup and first use, multiple for interleaving.
+Each step consumes one load and shares the previously published field.
+Only that load can change before its next use. Acceptances double it up
+to 4096, rejections quarter it. No write follows the last use of a load.
+The host can defer feedback through at most one traversal of the inputs.
+Compare writers in separate runs. A display shares the final exact packet
+of every batch. Use one mode per process for setup and first use.
 """
 
 import argparse
@@ -21,15 +21,22 @@ from graph_projected_sampling_bench import Case
 from graph_projected_solve_bench import DISPLAY_THRESHOLD, THRESHOLD, reference
 
 
-def trajectory(size, steps):
-    # The oracle can know future loads. The graph only receives one value.
-    load = 1.0
+@ti.kernel
+def write_load(loads: ti.types.ndarray(ti.f32, ndim=1), index: ti.i32, value: ti.f32):
+    loads[index] = value
+
+
+def trajectory(size, steps, initial):
+    # The oracle can know future loads. The graph only receives the initial array.
+    loads = initial.copy()
     solutions = {}
     previous = np.full(size, -9, np.float32)
     total = active = share = 0
     events = [0, 0, 0]
     snapshots, counts = [], []
     for i in range(steps):
+        lane = i % len(loads)
+        load = float(loads[lane])
         if load not in solutions:
             solutions[load] = reference(load, size, 6)
         (_, _, rejected), x = solutions[load]
@@ -47,66 +54,87 @@ def trajectory(size, steps):
             read=dict(step=i, version=-1 if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
             done=dict(step=i + 1),
         ))
-        load = load / 4 if rejected else min(4096.0, load * 2)
-    return snapshots, counts, events, previous
+        if i + len(loads) < steps:
+            loads[lane] = load / 4 if rejected else min(4096.0, load * 2)
+    return snapshots, counts, events, previous, loads
 
 
-def advance(case, i, writer, last):
+def update_inputs(case, first, packets, steps, writer):
+    # All graph uses of this array in the batch have completed. A kernel
+    # write is ordered before the next solve on this same device stream.
+    for i, packet in enumerate(packets, first):
+        if i + len(case.loads) >= steps:
+            break
+        lane = i % len(case.loads)
+        if packet["read"]["version"] == i:
+            case.loads[lane] = min(4096.0, 2 * case.loads[lane])
+        else:
+            case.loads[lane] *= 0.25
+        if writer == "kernel":
+            write_load(case.data["loads"], lane, case.loads[lane])
+        elif writer == "index":
+            case.data["loads"][lane] = case.loads[lane]
+        else:
+            case.data["loads"].fill(case.loads[lane])
+
+
+def advance(case, first, count, steps, writer, expected):
     start = perf_counter_ns()
+    tickets = [case.g.submit(case.bound) for _ in range(count - 1)]
     if not case.g.request_observation():
         raise AssertionError("pending display request")
-    ticket = case.g.submit(case.bound, observations="exact_and_requested")
+    last = case.g.submit(case.bound, observations="exact_and_requested")
     submitted = perf_counter_ns()
-    current = ticket.observations()
+    # Wait on the tail first. Older tickets must still yield their own values.
+    tail = last.observations()
+    packets = [t.observations() for t in tickets] + [tail]
     ready = perf_counter_ns()
-    if not last:
-        if current["read"]["version"] == i:
-            case.load = min(4096.0, 2 * case.load)
-        else:
-            case.load *= 0.25
-        if writer == "fill":
-            case.data["loads"].fill(case.load)
-        else:
-            case.data["loads"][0] = case.load
+    update_inputs(case, first, packets, steps, writer)
     updated = perf_counter_ns()
     display = case.g.poll_observations()
     end = perf_counter_ns()
     case.costs.append((submitted - start, ready - submitted, updated - ready, end - updated, end - start))
-    assert display.values == current
-    return current
+    assert display.values == tail
+    assert packets == expected[first:first + count]
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
-    p.add_argument("--writer", choices=("fill", "index"), default="fill")
+    p.add_argument("--writer", choices=("fill", "index", "kernel"), default="fill")
     p.add_argument("--size", type=int, default=4096)
     p.add_argument("--samples", type=int, default=240)
+    p.add_argument("--lanes", type=int, default=1, help="Number of rotating load values")
+    p.add_argument("--rounds", type=int, default=1, help="Steps per measured batch")
     modes = ("batchonly_ordered", "adaptive_ordered", "guarded_ordered")
     p.add_argument("--modes", nargs="+", choices=modes, default=modes)
     a = p.parse_args()
     if a.samples < 2 or a.size < 2 or a.size % 2 or a.size > np.iinfo(np.int32).max // 10000:
         p.error("use at least two samples and a positive even size with i32 basis points")
+    if a.writer == "fill" and a.lanes != 1:
+        p.error("fill replaces the whole input and requires exactly one load")
+    if not 1 <= a.rounds <= a.lanes:
+        p.error("host feedback must arrive before the next use of each load")
     ti.init(arch=getattr(ti, a.arch), enable_fallback=False, offline_cache=False)
-    steps = a.samples + 1
-    expected, counts, events, field = trajectory(a.size, steps)
+    steps = a.samples * a.rounds + 1
+    initial = np.resize(np.array([1, 4096, 0.25, 32, 0, 0.5, 128], np.float32), a.lanes)
+    expected, counts, events, field, final = trajectory(a.size, steps, initial)
     options = SimpleNamespace(size=a.size, budget=6, reader="rejected", entry=True, trial=True,
                               fixed_thresholds=True, joint=True, ratio=True, active_change=True)
     cases = []
     for mode in a.modes:
-        case = Case(options, mode, np.array([1], np.float32), steps)
-        case.load = 1.0
-        result = advance(case, 0, a.writer, False)
-        assert result == expected[0]
+        case = Case(options, mode, initial, steps)
+        case.loads = initial.tolist()
+        advance(case, 0, 1, steps, a.writer, expected)
         cases.append(case)
     rng = random.Random(23057)
-    for i in range(1, steps):
+    for i in range(1, steps, a.rounds):
         for case in rng.sample(cases, len(cases)):
-            result = advance(case, i, a.writer, i == steps - 1)
-            assert result == expected[i]
+            advance(case, i, a.rounds, steps, a.writer, expected)
 
     for case in cases:
         d = case.data
+        np.testing.assert_array_equal(d["loads"].to_numpy(), final)
         np.testing.assert_array_equal(d["counts"].to_numpy(), counts)
         np.testing.assert_array_equal(d["field"].to_numpy(), field)
         np.testing.assert_array_equal(d["events"].to_numpy(), events)
@@ -114,19 +142,20 @@ def main():
         np.testing.assert_array_equal(d["readings"].to_numpy(), [item["read"]["sample"] for item in expected])
         assert d["step"][None] == steps and d["version"][None] == -3 and d["sample"][None] == -2
         stats = case.g.latest_observation_stats()
-        assert stats["delivered"] == steps and not (stats["pending"] or stats["request_pending"])
+        assert stats["delivered"] == a.samples + 1 and not (stats["pending"] or stats["request_pending"])
         memory = case.g.execution_stats().memory
         assert memory.observation_host_readback_bytes == 48 * steps
-        submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / 1000
+        submit, exact, update, poll, whole = np.asarray(case.costs[1:]).T / (1000 * a.rounds)
+        active_batches = max(0, a.samples - a.lanes // a.rounds)
         first = case.costs[0][-1] / 1000
         print(json.dumps(dict(
             config=vars(a), label=case.label, events=events, comparison=loop_comparison(case.g, case.bound),
             host=memory.observation_host_readback_bytes, build_ms=case.build_ms, first_us=first,
             median_submit_us=float(np.median(submit)), median_exact_us=float(np.median(exact)),
-            median_update_us=float(np.median(update[:-1])), median_poll_us=float(np.median(poll)),
+            median_update_us=float(np.median(update[:active_batches])) if active_batches else 0.0, median_poll_us=float(np.median(poll)),
             mean_us=float(whole.mean()), p50_us=float(np.median(whole)),
             p95_us=float(np.percentile(whole, 95)), worst_us=float(whole.max()),
-            inclusive_us=(case.build_ms * 1000 + first + whole.sum()) / steps,
+            inclusive_us=(case.build_ms * 1000 + first + whole.sum() * a.rounds) / steps,
         )))
         case.g.close()
 
