@@ -2150,9 +2150,15 @@ class entry:
                         del cache[self]
                         if not cache:
                             _unregister_call_cache(package, cache)
+                # An unowned unified entry with only temporary Host uploads
+                # has no model constants or persistent layout to prepare.
+                # Read extents from this invocation, as in the JIT launch.
+                # Mixed resources and captured policy keep their normal path.
+                if (specialize and owner is None and not constant_args
+                        and package._manifest.get("artifact_format") == "unified-bc-library"
+                        and buffers.stages_all_arrays()):
+                    return call.run()
                 if specialize:
-                    # Host transfers still happen for every invocation, using
-                    # the same specialization without a disposable fixed frame.
                     return call._run_specialized(constant_args)
                 return call.run()
         finally:
