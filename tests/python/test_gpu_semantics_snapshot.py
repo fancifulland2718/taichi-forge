@@ -164,7 +164,10 @@ def test_model_shared_memory_is_not_reported_as_zero_before_binding():
         assert fact.availability == _GpuAvailability.UNKNOWN
 
 
-def test_resident_snapshot_preserves_proven_affine_stencil_footprints():
+@pytest.mark.parametrize(
+    "offsets, anchor", [((0,), 0), ((-1, 0, 1), 0), ((-1, 1), -1)]
+)
+def test_resident_snapshot_preserves_proven_affine_stencil_footprints(offsets, anchor):
     raw = deepcopy(_raw_snapshot("cuda"))
     raw["graph_metadata"]["version"] = 2
     raw["graph_metadata"]["elementwise"] = False
@@ -172,7 +175,7 @@ def test_resident_snapshot_preserves_proven_affine_stencil_footprints():
         "pattern": "stencil",
         "iteration_rank": 1,
         "affine_coefficients": ((1,),),
-        "affine_offsets": (0,),
+        "affine_offsets": offsets,
         "halo": ((-1, 1),),
         "contiguous_axis": -1,
         "reuse_class": "neighbor",
@@ -182,7 +185,7 @@ def test_resident_snapshot_preserves_proven_affine_stencil_footprints():
     footprint = snapshot.program.effects[0].footprint
     assert footprint.pattern.value == "stencil"
     assert footprint.affine_coefficients == ((1,),)
-    assert footprint.affine_offsets == (0,)
+    assert footprint.affine_offsets == (anchor,)
     assert footprint.halo == ((-1, 1),)
     assert footprint.contiguous_axis is None
     assert footprint.reuse_class == "neighbor"
@@ -190,6 +193,20 @@ def test_resident_snapshot_preserves_proven_affine_stencil_footprints():
         _GpuAvailability.UNKNOWN
     )
     assert _loads_gpu_semantics(_dumps_gpu_semantics(snapshot)) == snapshot
+
+
+@pytest.mark.parametrize("pattern", ["stencil", "affine"])
+def test_resident_snapshot_rejects_unexplained_extra_offsets(pattern):
+    raw = deepcopy(_raw_snapshot("cuda"))
+    raw["graph_metadata"]["effects"][0]["footprint"] = {
+        "pattern": pattern,
+        "iteration_rank": 1,
+        "affine_coefficients": ((1,),),
+        "affine_offsets": (-1, 1),
+        "halo": ((-1, 2 if pattern == "stencil" else 1),),
+    }
+    with pytest.raises(ValueError, match="coefficient and offset ranks"):
+        _build_resident_gpu_semantics(raw)
 
 
 def test_tiling_recipes_only_materialize_existing_cuda_launch_controls():

@@ -164,17 +164,30 @@ def _access_footprint(effect, metadata):
     if pattern in (None, _GpuAccessPattern.OPAQUE):
         return None
     contiguous_axis = int(raw.get("contiguous_axis", -1))
+    rank = int(raw["iteration_rank"])
+    coefficients = tuple(
+        tuple(int(value) for value in row) for row in raw["affine_coefficients"]
+    )
+    offsets = tuple(int(value) for value in raw["affine_offsets"])
+    halo = tuple(tuple(int(value) for value in bounds) for bounds in raw["halo"])
+    # Native 1-D stencils list every distinct tap in affine_offsets. The
+    # resident model expects one anchor per axis, as in higher ranks. Keep
+    # the full halo and never invent a center tap for an off-center stencil.
+    if (
+        pattern == _GpuAccessPattern.STENCIL
+        and rank == 1
+        and coefficients == ((1,),)
+        and len(offsets) > 1
+        and offsets == tuple(sorted(set(offsets)))
+        and halo == ((offsets[0], offsets[-1]),)
+    ):
+        offsets = (0,) if 0 in offsets else offsets[:1]
     return _GpuAccessFootprint(
         pattern=pattern,
-        iteration_rank=int(raw["iteration_rank"]),
-        affine_coefficients=tuple(
-            tuple(int(value) for value in row)
-            for row in raw["affine_coefficients"]
-        ),
-        affine_offsets=tuple(int(value) for value in raw["affine_offsets"]),
-        halo=tuple(
-            tuple(int(value) for value in bounds) for bounds in raw["halo"]
-        ),
+        iteration_rank=rank,
+        affine_coefficients=coefficients,
+        affine_offsets=offsets,
+        halo=halo,
         contiguous_axis=(
             None if contiguous_axis < 0 else contiguous_axis
         ),
