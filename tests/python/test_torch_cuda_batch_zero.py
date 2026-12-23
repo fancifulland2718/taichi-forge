@@ -232,3 +232,36 @@ def test_zero_odd_byte_native_and_shared_worker_result():
         with q.consume(u) as ((v, fresh),):
             result = (v + fresh).sum()
     assert result.item() == 72
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_zero_and_kernels_share_registration_only_within_one_batch(monkeypatch):
+    torch = _torch()
+
+    @ti.kernel
+    def add(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            y[i] += x[i]
+
+    x = torch.ones(32, device="cuda", dtype=torch.int32)
+    y = torch.empty_like(x)
+    z = x.detach()
+    calls = []
+    record = torch.Tensor.record_stream
+
+    def track(tensor, stream):
+        calls.append(id(tensor))
+        record(tensor, stream)
+
+    batch = [(ti.interop.torch_cuda_zero, (y,)), (add, (x, y)), (add, (z, y)), (add, (x, y))]
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "record_stream", track)
+        ti.interop.launch_torch_batch(batch)
+        x.add_(1)
+        ti.interop.launch_torch_batch(batch)
+    assert calls == [id(y), id(x), id(z)] * 2 and y.eq(6).all()
+    read = ti.interop.defer_torch_cuda_read(x)
+    with pytest.raises(RuntimeError, match="reserved"):
+        ti.interop.launch_torch_batch([(add, (x, y)), (add, (z, x))])
+    read.close()
+    assert y.eq(6).all()

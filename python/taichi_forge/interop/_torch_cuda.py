@@ -2145,6 +2145,18 @@ def _plan_input_copies(bindings, noncompact, compiled, default, torch, ranges, s
     return tuple(copies.values())
 
 
+def _record_batch_use(value, default, registered):
+    # The materialized commands and resolved deferred reads keep every
+    # wrapper alive through submission. Never reuse a decision across
+    # batches, and never skip slot-specific layout or access checks.
+    if registered is not None:
+        key = id(value)
+        if key in registered:
+            return
+        registered.add(key)
+    value.record_stream(default)
+
+
 class _Layout:
     """Per-Kernel, cleared on reset. Never cache pointers or launch contexts."""
 
@@ -2175,7 +2187,7 @@ class _Layout:
         self.bind = getattr(self.borrowed, "bind", None)
         self.bind_mixed = getattr(self.borrowed, "bind_mixed", None)
 
-    def prepare(self, kernel, args, device, default, torch, ranges, scratch, deferred):
+    def prepare(self, kernel, args, device, default, torch, ranges, scratch, deferred, registered):
         if len(args) != len(kernel.arguments):
             raise TypeError(f"Expected {len(kernel.arguments)} arguments, got {len(args)}")
         signature = []
@@ -2216,7 +2228,7 @@ class _Layout:
                 rank = len(shape) - dims
                 signature.append((value.dtype, rank, shape[rank:]))
                 bindings.append((slot, value, shape[:rank]))
-                value.record_stream(default)
+                _record_batch_use(value, default, registered)
             elif isinstance(value, _DENSE_ARRAYS):
                 bind = self.bind_mixed
                 _check_dense(value)
@@ -2309,7 +2321,7 @@ def torch_cuda_zero(*targets):
     return launch_torch_batch([(torch_cuda_zero, targets)])
 
 
-def _prepare_zero(targets, prog, device, default, torch, ranges):
+def _prepare_zero(targets, prog, device, default, torch, ranges, registered):
     """Prepare every destination before the first write, including mixed batches."""
     native, tensors = [], []
     for target in targets:
@@ -2331,7 +2343,7 @@ def _prepare_zero(targets, prog, device, default, torch, ranges):
                 _check_strided_write(target)
             storage = target.untyped_storage()
             if storage.resizable():
-                target.record_stream(default)
+                _record_batch_use(target, default, registered)
             elif _native_exports.get(storage) != impl.runtime_generation():
                 raise ValueError("Zero targets require Torch storage or a current Forge CUDA export")
             tensors.append(target.detach())
@@ -2405,10 +2417,11 @@ def _launch_batch(commands, pipeline, pack_inputs):
     deferred = {}
     scratch = {} if pack_inputs else None
     ranges = [] if pipeline is not None else None
+    registered = set() if len(prepared) > 1 else None
     clears = []
     for function, args in prepared:
         if function is torch_cuda_zero:
-            targets = _prepare_zero(args, prog, device, default, torch, ranges)
+            targets = _prepare_zero(args, prog, device, default, torch, ranges, registered)
             clears.append(targets)
             pending.append((torch_cuda_zero, targets, ()))
             continue
@@ -2420,7 +2433,7 @@ def _launch_batch(commands, pipeline, pack_inputs):
         layout = kernel._torch_batch_layout
         if layout is None:
             layout = kernel._torch_batch_layout = _Layout(kernel)
-        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch, deferred))
+        pending.append(layout.prepare(kernel, args, device, default, torch, ranges, scratch, deferred, registered))
     if len(pending) != len(clears):
         config, caps = prog.config(), prog.get_device_caps()
     for native, tensors in clears:
