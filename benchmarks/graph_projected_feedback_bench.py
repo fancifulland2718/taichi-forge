@@ -69,6 +69,8 @@ def trajectory(size, steps, initial, *, decisions=False):
         if load not in solutions:
             solutions[load] = reference(load, size, 6)
         (_, _, rejected), x = solutions[load]
+        if load < 0:
+            rejected = 2  # The invalid arm has its own version and event.
         events[rejected] += 1
         counts.append(total if rejected else -1)
         high = int(np.count_nonzero(x > np.float32(DISPLAY_THRESHOLD)))
@@ -80,7 +82,7 @@ def trajectory(size, steps, initial, *, decisions=False):
             entry=dict(step=i, version=-3, sample=-2.0),
             trial=dict(step=i, share=trial),
             after=dict(step=i, share=share, delta=active - current),
-            read=dict(step=i, version=-1 if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
+            read=dict(step=i, version=-rejected if rejected else i, sample=-1.0 if rejected else float(x[i % size])),
             done=dict(step=i + 1),
         ))
         if decisions:
@@ -95,7 +97,7 @@ def trajectory(size, steps, initial, *, decisions=False):
 
 def completed_choices(done, first, count, lanes):
     """Validate the exact interval before mutating any load."""
-    if not 1 <= count <= min(31, lanes) or done["step"] != first + count:
+    if first < 0 or not 1 <= count <= min(31, lanes) or done["step"] != first + count:
         raise ValueError("feedback range does not match the completed decision window")
     word = done["decisions"]
     if not 0 <= word < 1 << 31:
@@ -107,10 +109,14 @@ def update_inputs(case, first, choices, steps, writer):
     # All graph uses of this array in the batch have completed. A kernel
     # write is ordered before the next solve on this same device stream.
     if writer == "batch":
-        active = min(len(choices), steps - first - len(case.loads))
+        loads = case.data["loads"]
+        lanes = loads.shape[0]
+        if not 1 <= len(choices) <= min(lanes, 31):
+            raise ValueError("batch must fit the decision mask and visit each load at most once")
+        active = min(len(choices), steps - first - lanes)
         if active > 0:
             mask = sum(1 << i for i in range(active) if choices[i])
-            update_batch(case.data["loads"], first, active, mask)
+            update_batch(loads, first, active, mask)
         return
     for i, accepted in enumerate(choices, first):
         if i + len(case.loads) >= steps:
@@ -242,7 +248,7 @@ def main():
         if canonical:
             case.label = mode
             case.g._choice_probes = None
-        if config.writer != "device":
+        if config.writer not in ("device", "batch"):
             case.loads = initial.tolist()
         advance(case, 0, 1, steps, config, reference_steps)
         cases.append((case, config, reference_steps))
