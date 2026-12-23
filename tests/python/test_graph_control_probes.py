@@ -1431,7 +1431,7 @@ def test_fixed_snapshot_parameters_survive_control_and_slot_reuse(monkeypatch, r
 
 
 @pytest.mark.parametrize("kind", ["if", "switch", "ordered"])
-@pytest.mark.parametrize("use", ["read", "write", "unknown", "previous", "both",
+@pytest.mark.parametrize("use", ["read", "write", "unknown", "previous", "both", "once", "segmented",
                                  "decision", "condition_write", "condition_unknown",
                                  "carry", "carry_shared", "carry_write", "carry_unknown"])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
@@ -1516,12 +1516,15 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         b.dispatch(measure, x, total)
         b.observe(total, name="first")
     b.dispatch(bump, y)
-    b.dispatch(measure, x, total)
+    if use != "once":
+        b.dispatch(measure, x, total)
     b.observe(total, name="last")
     if use == "both":
         b.dispatch(save, total, port("saved"))
 
     with monkeypatch.context() as patch:
+        if use == "segmented":
+            patch.setattr(_graph, "_vulkan_choice_recording", lambda spec: None)
         if use in ("unknown", "condition_unknown", "carry_unknown"):
             original = _graph._snapshot_dispatch_effects
             missing_name = "choice" if use == "condition_unknown" else "result"
@@ -1533,7 +1536,17 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
 
             patch.setattr(_graph, "_snapshot_dispatch_effects", missing)
         g = b.compile()
-    assert not (g._slot_local_probes or g._reuse_idle_probes or g._optional_snapshot_workspace)
+    rotate = ti.lang.impl.current_cfg().arch == ti.vulkan and use in ("read", "both", "decision", "once")
+    assert g._slot_local_probes == g._reuse_idle_probes == rotate
+    assert not g._optional_snapshot_workspace
+
+    class Busy:
+        def done(self):
+            return False
+
+        def wait(self):
+            raise AssertionError("a read-only arm must follow this step's independent counter")
+
     previous = 23
     g._instance._fixed_runtime_args["total"].fill(previous)
     args["x"].fill(0)
@@ -1553,6 +1566,11 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         capture = i in (0, 3, 5, 8, 10)
         t = g.submit(dict(args, y=args["x"]) if alias else bound, observations=capture)
         t.wait()
+        if rotate and i == 0:
+            # Keep the original fence busy across idle, exact, slot reuse
+            # and a change between aliased and independent public inputs.
+            original = g._instance._exclusive_internal_completion
+            g._instance._exclusive_internal_completion = Busy()
         first = value + 3
         value = first + (3 + depth if alias else 0)
         if carried and alias:
@@ -1568,18 +1586,22 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
         if use == "both":
             assert args["saved"][None] == value
         if capture:
-            record = dict(first=dict(total=first), last=dict(total=value))
+            record = dict(first=dict(total=first), last=dict(total=first if use == "once" else value))
             if use == "previous":
                 record["old"] = dict(total=previous)
             held.append((t, record))
         else:
             skips = g._instance._executable.last_skipped
             omitted = sum(n.dispatch_count - (p.dispatch_count if p else 0) for n, p in dict(skips).items())
-            assert omitted == int(use in ("read", "decision", "carry", "carry_shared"))
+            assert omitted == int(use in ("read", "decision", "segmented", "carry", "carry_shared"))
             if carried:
                 assert g._instance._fixed_runtime_args["total"][None] == value
                 assert "total" not in g._spec._fresh_snapshot_outputs
         previous = value
+    if rotate:
+        assert g.execution_stats().memory.workspace_lane_acquisitions == 1
+        assert g._instance._fixed_runtime_args["total"][None] == 3
+        g._instance._exclusive_internal_completion = original
     g.close()
     for ticket, expected in reversed(held):
         assert ticket.observations() == expected

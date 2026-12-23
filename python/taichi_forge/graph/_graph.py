@@ -6599,6 +6599,7 @@ def _snapshot_only_dispatches(spec, *, fresh=None, omitted=(), replay_readers=Fa
     phases = {name: [] for name in private} if fresh is not None else {}
     selectors = set()
     pinned_inputs = set()
+    arm_inputs = set()
     checked = {}
     uses = {}
     records = []
@@ -6634,9 +6635,14 @@ def _snapshot_only_dispatches(spec, *, fresh=None, omitted=(), replay_readers=Fa
             # separately so an unknown one cannot weaken an existing proof.
             leading = (names & phases.keys()) - first_use.keys()
             carried = _snapshot_control_reads(node, leading) | _snapshot_arm_reads(node, leading)
-            # Separating a later definition does not authorize changing
-            # the address used by a recorded branch arm or a CUDA loop.
-            pinned = carried | arm_reads
+            # The Vulkan gates use only the selector and launch shapes.
+            # A scalar read by the original arms can follow its definition
+            # if the entire choice is recorded with that same frame.
+            pinned = set(carried)
+            if vulkan_control and getattr(node, "_vulkan_branch", None) is not None:
+                arm_inputs.update(arm_reads)
+            else:
+                pinned.update(arm_reads)
             if not vulkan_control:
                 pinned.update(reads)
             pinned_inputs.update(pinned)
@@ -6785,6 +6791,11 @@ def _snapshot_only_dispatches(spec, *, fresh=None, omitted=(), replay_readers=Fa
         for key in skip:
             fresh.update(candidates[key])
         fresh.difference_update(pinned_inputs)
+        # Keep the general proof independent of branch recording. Only
+        # the final Vulkan schedule can certify the uses in gated arms.
+        if arm_inputs:
+            spec._fresh_arm_inputs = fresh & arm_inputs
+            fresh.difference_update(arm_inputs)
     return skip
 
 
@@ -7158,6 +7169,7 @@ class _OrderedCapture(_CGraphJITExecutable):
                                               choice=bool(choice)):
                     return None
         capture = cls(recording, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
+        capture.includes_choice = bool(choice)
         if choice:
             capture.members = tuple(n for n in capture.members if n in spec.nodes)
         return capture
@@ -13887,6 +13899,7 @@ class _GraphSpec:
         self._choice_recording = None
         self._idle_tail = (), None
         self._fresh_snapshot_outputs = set()
+        self._fresh_arm_inputs = set()
         self._has_optional_phase = False
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
@@ -22511,18 +22524,29 @@ class Graph:
         # A previous-step reader pins its source but need not pin a
         # different scalar. Keep all explicitly ordered state at the
         # canonical address, including inputs to this step's decision.
-        if (bounded_snapshots and not empty_payload_frame and self._spec._fresh_snapshot_outputs
+        if (bounded_snapshots and not empty_payload_frame
+                and (self._spec._fresh_snapshot_outputs or self._spec._fresh_arm_inputs)
                 and self._instance._exclusive_internal_storage and not self._slot_local_probes):
             exclusive = {name: value for name, value in self._spec._probe_bindings.items()
                          if value.exclusive_submission}
-            if exclusive and exclusive.keys() <= self._spec._fresh_snapshot_outputs:
+            fresh = self._spec._fresh_snapshot_outputs
+            # In a joined Vulkan choice the payload and capture both
+            # bind the selected arm from this submission's argument map.
+            # Leave the segmented path and control resources untouched.
+            arm_frame = (
+                bool(self._spec._fresh_arm_inputs) and isinstance(executable, _GraphExecutable)
+                and any(capture.includes_choice for capture in executable.captures)
+            )
+            if arm_frame:
+                fresh = fresh | self._spec._fresh_arm_inputs
+            if exclusive and exclusive.keys() <= fresh:
                 if isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None:
                     # Joined CUDA choices already record each capture slot separately.
                     self._choice_probes = exclusive
                 elif (impl.current_cfg().arch == _ti_core.Arch.vulkan
                       and (isinstance(replay, _ObservationReplay) or (
                           isinstance(executable, _GraphExecutable) and self._contains_structured_control_value))
-                      and exclusive.keys() < self._spec._probe_bindings.keys()
+                      and (arm_frame or exclusive.keys() < self._spec._probe_bindings.keys())
                       and not self._optional_snapshot_workspace
                       and exclusive.keys().isdisjoint(self._spec.control_binding_plan.names)):
                     self._rotating_probes = exclusive
