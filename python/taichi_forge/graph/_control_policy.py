@@ -16,6 +16,7 @@ class _ObservedControlPolicy(ControlPolicy):
 
     _match_consumer_positions = True
     _max_period = 8
+    _min_batch = 4
 
     def _reset(self):
         self._recent = []
@@ -27,14 +28,18 @@ class _ObservedControlPolicy(ControlPolicy):
         # few completed descriptions to recognize a new recurring sequence.
         super()._reset()
         self._consumers = bytearray()
-        self._pattern = pattern
+        self._set_pattern(pattern)
         self._position = self._cycle_ns = self._cycle_steps = 0
+
+    def _set_pattern(self, pattern):
+        self._pattern = pattern
+        self._sample = pattern
 
     def _begin_step(self, mode, now):
         # Store a byte per submission, not caller-provided mode objects.
         owner = _CONSUMER_IDS[mode]
         if self._pattern:
-            expected = self._pattern[self._position][0]
+            expected = self._sample[self._position][0]
             if not self._length and owner != expected[0]:
                 self._restart()
             elif self._length >= len(expected) or owner != expected[self._length]:
@@ -46,7 +51,7 @@ class _ObservedControlPolicy(ControlPolicy):
         super()._begin_step(mode, now)
 
     def _window_cost(self, length, entered, finished):
-        if not 4 <= length <= 128 or entered - self._published > 1_000_000:
+        if not self._min_batch <= length <= 128 or entered - self._published > 1_000_000:
             self._reset()
             return None
         # Count actual captures separately from requested ownership. A
@@ -70,8 +75,8 @@ class _ObservedControlPolicy(ControlPolicy):
                     self._restart(tuple(recent[-period:]))
                     return None
         if not self._pattern:
-            self._pattern = (window,)
-        elif self._pattern[self._position] != window:
+            self._set_pattern((window,))
+        elif self._sample[self._position] != window:
             self._restart()
             return None
 
@@ -79,7 +84,7 @@ class _ObservedControlPolicy(ControlPolicy):
         self._cycle_ns += finished - self._start
         self._cycle_steps += length
         self._position += 1
-        if self._position < len(self._pattern):
+        if self._position < len(self._sample):
             return None
         # Weight each submitted step equally and exclude application time
         # between waits. One route covers every window in this measurement.
@@ -89,7 +94,7 @@ class _ObservedControlPolicy(ControlPolicy):
 
     def _decide(self, conditional, masked, selected):
         super()._decide(conditional, masked, selected)
-        self._remaining //= len(self._pattern)
+        self._remaining //= len(self._sample)
 
     def _expire(self):
         self._restart(self._pattern)
@@ -103,13 +108,21 @@ class _RotatingChoicePolicy(_ObservedControlPolicy):
     # and both see each parity of a workload alternating across cycles.
     _balanced = (False, True, True, False, False, True) * 2
 
-    def _restart(self, pattern=()):
-        super()._restart(pattern)
-        self._order = self._balanced if len(pattern) > 1 else ControlPolicy._order
+    _min_batch = 1
+
+    def _set_pattern(self, pattern):
+        super()._set_pattern(pattern)
+        # Short waits often feed an immediate reader. Measure whole repeats
+        # spanning at least four real waits, keeping the original period for
+        # cadence matching. Do not time application work between waits.
+        period = len(pattern)
+        if period and any(len(owners) < 4 for owners, _ in pattern):
+            self._sample = pattern * ((4 + period - 1) // period)
+        self._order = self._balanced if len(self._sample) > 1 else ControlPolicy._order
         self._review = False
 
     def _decide(self, conditional, masked, selected):
-        if len(self._pattern) > 1 and len(self._samples) == len(self._balanced):
+        if len(self._sample) > 1 and len(self._samples) == len(self._balanced):
             # After first use, the balanced order gives one route three
             # even and two odd cycles, and the other the reverse. If the
             # two cost ranges are disjoint, pooled medians can compare a
@@ -127,7 +140,7 @@ class _RotatingChoicePolicy(_ObservedControlPolicy):
         super()._decide(conditional, masked, selected)
 
     def _expire(self):
-        if len(self._pattern) <= 1:
+        if len(self._sample) <= 1:
             return super()._expire()
         # The same binding, consumer positions and capture masks are still
         # required. Re-measure both routes before renewing the previous winner.
@@ -136,7 +149,7 @@ class _RotatingChoicePolicy(_ObservedControlPolicy):
         self._review = True
 
     def _early_decision(self):
-        if len(self._pattern) <= 1 or len(self._samples) != (4 if self._review else 6):
+        if len(self._sample) <= 1 or len(self._samples) != (4 if self._review else 6):
             return
         conditional, masked = self._ordered_costs(skip=0 if self._review else 1)
         # At least four real waits per route. Require the slower winning

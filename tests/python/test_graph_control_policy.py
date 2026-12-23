@@ -251,6 +251,47 @@ def test_loop_trial_preserves_terminal_choice_and_last_read(monkeypatch, choice)
 
 @pytest.mark.parametrize("choice", ["if", "switch"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_short_choice_wait_feeds_exact_reader_and_latest_display(monkeypatch, choice):
+    require_routes()
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
+    graph, args = build(choice=choice)
+    bound = graph.bind(args)
+    p = graph._control_policy
+    waited = p.waited
+
+    def measure(serial, entered, finished):
+        # Keep the real wait and both launches. Control only the relative
+        # timings passed to the policy after completion, independent of load.
+        assert p._published <= entered <= finished
+        waited(serial, p._published, p._start + (10_000_000 if p.masked else 20_000_000))
+
+    monkeypatch.setattr(p, "waited", measure)
+    held = []
+    total = checks = 0
+    for step in range(32):
+        limit = (0, 2, 8, 10)[step % 4]
+        args["limit"].fill(limit)
+        assert graph.request_observation()
+        ticket = graph.submit(bound, observations="exact_and_requested")
+        ticket.wait()
+        count = min(limit, 8)
+        total += count + (20 if count == 8 else 10)
+        checks += count + 3
+        expected = {"observation": dict(counter=-1, total=total)}
+        if choice == "if":
+            expected["before"] = dict(counter=count, checks=checks - 2)
+        assert graph.poll_observations().values == expected
+        assert args["flag"][None] == -2 and args["predicate"][None] == int(limit > 8)
+        held.append((ticket, expected))
+    assert p.decisions == 1 and p.selected and p.masked_batches == 20
+    assert args["starts"][None] == 32 and args["checks"][None] == checks
+    graph.close()
+    for ticket, expected in reversed(held):
+        assert ticket.observations() == expected
+
+
+@pytest.mark.parametrize("choice", ["if", "switch"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_terminal_choice_rebinds_selector_and_reads_held_versions(monkeypatch, choice):
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
@@ -1101,6 +1142,71 @@ def test_joined_choice_compares_disjoint_cycle_costs_at_same_parity(long_first, 
         assert policy.decisions == int(i == 13)
     assert policy.selected is expected
     assert window(policy, binding, capture=0) is expected
+
+
+@pytest.mark.parametrize("lengths", [(1,), (2,), (3,), (1, 2), (1, 3, 5), (1, 1, 1, 1, 1)])
+@pytest.mark.parametrize("winner", [False, True])
+def test_joined_choice_keeps_short_waits_and_whole_consumer_cycles(lengths, winner):
+    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+
+    p, binding = _RotatingChoicePolicy(), Binding()
+    tick = 0
+
+    def batch(index, missed=False):
+        nonlocal tick
+        length = lengths[index]
+        for step in range(length):
+            owner = ("exact_and_requested" if index == 0 else "requested") if not step else True
+            serial = p.begin(binding, owner, tick + step * 10)
+            p.published(serial, (index == 0 and not missed) or step > 0, tick + step * 10 + 1)
+        masked = p.masked
+        cost = (50 if masked == winner else 100) + index
+        p.waited(serial, tick + length * 10, tick + length * cost)
+        tick += 10_000_000  # Processing a result must not count against either route.
+        return masked
+
+    period = len(lengths)
+    if period > 1:
+        for index in list(range(period)) * 2:
+            assert not batch(index)
+        assert not p._samples and not p._cycle_steps
+    unit = list(range(period)) * ((4 + period - 1) // period)
+    for route in (False, True, True, False, False, True):
+        assert [batch(i) for i in unit] == [route] * len(unit)
+    assert len(p._pattern) == period and p.decisions == 1 and p.selected == winner
+    assert p._remaining == 48 // len(unit)
+    extra = sum(i * n for i, n in enumerate(lengths)) / sum(lengths)
+    assert p.costs == pytest.approx(tuple((50 if route == winner else 100) + extra for route in (False, True)))
+    for _ in range(p._remaining):
+        assert [batch(i) for i in unit] == [winner] * len(unit)
+    for route in (False, True, True, False):
+        assert [batch(i) for i in unit] == [route] * len(unit)
+    assert p.decisions == 2 and p.selected == winner
+    batch(0, missed=True)
+    assert not p._samples and not p.costs and not p._cycle_steps
+
+
+def test_short_choice_discards_partial_evidence_on_rebind_and_delayed_wait():
+    from taichi_forge.graph._control_policy import _ObservedControlPolicy, _RotatingChoicePolicy
+
+    p, binding = _RotatingChoicePolicy(), Binding()
+    for _ in range(3):
+        assert not window(p, binding, count=1, capture=0)
+    assert p._cycle_steps == 3 and not p._samples
+    binding = Binding()
+    assert not window(p, binding, count=1, capture=0)
+    assert p._cycle_steps == 1 and not p._samples
+    window(p, binding, count=1, capture=0, delay=2_000_000)
+    assert not p._recent and not p._cycle_steps
+    for _ in range(24):
+        window(p, binding, count=2, capture=1)
+    assert p.selected
+    window(p, binding, count=2, capture=0)
+    assert not p.selected and not p._cycle_steps
+    p = _ObservedControlPolicy()
+    for _ in range(48):
+        assert not window(p, binding, count=2)
+    assert not p._recent and not p.decisions
 
 
 def test_joined_choice_rejects_parity_bias_missed_capture_and_binding_change():
