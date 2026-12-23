@@ -88,6 +88,7 @@ def capabilities():
         "deferred_batch_read": True,
         "batch_zero": True,
         "batch_reentrant_reservations": True,
+        "guarded_handoff_registration": True,
         "strided_deferred_read": True,
         "declared_access": True,
         "reads_across_stages": True,
@@ -1460,7 +1461,7 @@ def torch_cuda_access(*tensors, reads=(), writes=(), across_stages=False):
 
 
 @contextmanager
-def _torch_access(tensors, reads, writes, *, backward=False, across_stages=False):
+def _torch_access(tensors, reads, writes, *, saved_inputs=None, across_stages=False):
     import torch
 
     prog, device, current, default = _streams()
@@ -1488,29 +1489,41 @@ def _torch_access(tensors, reads, writes, *, backward=False, across_stages=False
             raise TypeError(f"Expected strided Torch tensors on {device}")
         if not declared and _torch_saved._external_writes:
             _torch_saved.check(_torch_saved.span(tensor), reader=True)
-        tensor.record_stream(current)
-        tensor.record_stream(default)
-    order = _handoff(default, current)
-    if backward:
-        order = _disjoint_order(order, sources, targets, "Backward")
-    if deferred:
-        order = _consume_deferred(order, deferred)
-    if declared and not backward:
-        with _torch_saved.external_access(sources, targets) as spans, order:
-            with _torch_saved._ReadStage(sources, shared=spans if across_stages else None):
-                yield resolved if converted else None
-    elif deferred:
-        with order, _torch_saved._ReadStage(tuple(item.tensor for item in deferred)):
-            yield resolved
+
+    # record_stream itself can dispatch Python. Protect the last
+    # declared operand before registering the first, through return.
+    if not declared:
+        guard = nullcontext()
+    elif saved_inputs is None:
+        guard = _torch_saved.external_access(sources, targets)
     else:
-        with order:
-            yield resolved if converted else None
+        guard = _disjoint_access(sources, targets, "Backward", saved_inputs)
+    with guard as spans:
+        for tensor in resolved:
+            tensor.record_stream(current)
+            tensor.record_stream(default)
+        order = _handoff(default, current)
+        with _consume_deferred(order, deferred) if deferred else order:
+            if declared and saved_inputs is None:
+                with _torch_saved._ReadStage(sources, shared=spans if across_stages else None):
+                    yield resolved if converted else None
+            elif deferred:
+                with _torch_saved._ReadStage(tuple(item.tensor for item in deferred)):
+                    yield resolved
+            else:
+                yield resolved if converted else None
 
 
-@contextmanager
-def _disjoint_order(order, reads, writes, scope):
-    # Check *before* activating any queued input. In particular a late
+def _disjoint_access(reads, writes, scope, saved_inputs=0):
+    # Check before registering or activating any queued input. A late
     # cotangent can alias an existing gradient even without a live save.
+    if not writes:
+        # Forward packs already own these guards. Still reject an
+        # active external writer even when the pack itself is live.
+        if saved_inputs and _torch_saved._external_writes:
+            for tensor in reads[:saved_inputs]:
+                _torch_saved.check(_torch_saved.span(tensor), reader=True)
+        return _torch_saved.external_access(reads[saved_inputs:], ())
     occupied = [_torch_saved.span(tensor) for tensor in reads]
     for tensor in writes:
         if not tensor.is_contiguous() and tensor.numel():
@@ -1519,17 +1532,16 @@ def _disjoint_order(order, reads, writes, scope):
         if _torch_saved._overlaps(bounds, occupied):
             raise BufferError(f"{scope} writes must be disjoint from reads and each other")
         occupied.append(bounds)
-    with _torch_saved.external_access(reads, writes), order:
-        yield
+    return _torch_saved.external_access(reads, writes)
 
 
 @contextmanager
-def _backward_access(tensors, writes, pipeline):
+def _backward_access(tensors, writes, pipeline, saved_inputs):
     if pipeline is None:
-        with _torch_access((), tensors, writes, backward=True) as resolved:
+        with _torch_access((), tensors, writes, saved_inputs=saved_inputs) as resolved:
             yield writes if resolved is None else resolved[len(tensors) :]
     else:
-        with pipeline._access(tensors, writes, disjoint="Backward") as (_, _, resolved):
+        with pipeline._access(tensors, writes, disjoint="Backward", saved_inputs=saved_inputs) as (_, _, resolved):
             yield writes if resolved is None else resolved[len(tensors) :]
 
 
@@ -3579,7 +3591,8 @@ class _TorchCudaPipeline:
                 raise BufferError("Torch CUDA pipeline requires compact tensors")
             if write and tensor.numel():
                 _check_strided_write(tensor)
-        tensor.record_stream(stream)
+        if stream is not None:
+            tensor.record_stream(stream)
         # A fresh producer can initialize the whole allocation and return
         # just a slice. Order future consumers of any sibling view too.
         bounds = _storage_bounds(tensor) if fresh else _torch_saved.span(tensor)
@@ -3601,7 +3614,7 @@ class _TorchCudaPipeline:
                         self._loans[stream.cuda_stream, lo, hi, write] = storage
 
     @contextmanager
-    def _access(self, reads, writes, *, disjoint=None):
+    def _access(self, reads, writes, *, disjoint=None, saved_inputs=0):
         import torch
 
         with self._submission():
@@ -3622,20 +3635,23 @@ class _TorchCudaPipeline:
             ranges = []
             for tensors, write in ((reads, False), (writes, True)):
                 for tensor in tensors:
-                    bounds = self._track(tensor, device, stream, write, ranges, torch)
+                    bounds = self._track(tensor, device, None if disjoint else stream, write, ranges, torch)
                     if (write and _torch_saved._live) or _torch_saved._external_writes:
                         _torch_saved.check(bounds, reader=not write)
-            order = self._stage(stream, ranges)
-            if disjoint:
-                order = _disjoint_order(order, reads, writes, disjoint)
-            with _consume_deferred(order, deferred) if deferred else order:
-                self._pin_foreign(stream, reads, writes)
-                self._active_access = stream, ranges, reads, writes, origins
-                try:
-                    with _torch_saved._ReadStage(reads):
-                        yield device, ranges, reads + writes if converted else None
-                finally:
-                    self._active_access = None
+            guard = _disjoint_access(reads, writes, disjoint, saved_inputs) if disjoint else nullcontext()
+            with guard:
+                if disjoint:
+                    for tensor in reads + writes:
+                        tensor.record_stream(stream)
+                order = self._stage(stream, ranges)
+                with _consume_deferred(order, deferred) if deferred else order:
+                    self._pin_foreign(stream, reads, writes)
+                    self._active_access = stream, ranges, reads, writes, origins
+                    try:
+                        with _torch_saved._ReadStage(reads):
+                            yield device, ranges, reads + writes if converted else None
+                    finally:
+                        self._active_access = None
 
     def snapshot_saved(self, groups, *, before_writing):
         """Copy overlapping CUDA saves after forward, before their first unpack.

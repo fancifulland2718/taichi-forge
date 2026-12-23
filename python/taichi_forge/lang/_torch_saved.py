@@ -596,6 +596,8 @@ class SavedValues:
         merging their lifetimes or changing their snapshot policies.
         Include late inputs such as cotangents in reads for one handoff.
         These are read only during this stage and never snapshotted.
+        The guard covers allocator registration and both stream edges.
+        Use a deferred read if protection must begin before this call.
 
         Declare existing, disjoint gradient buffers in writes before entry.
         With writes, yield their resolved tensors in order. For fresh results
@@ -631,7 +633,6 @@ class SavedValues:
         fixed = ()
         if self._fixed_reads or also:
             fixed = tuple(w for scope in (self, *also) for w in scope._fixed_reads or ())
-        borrowed = []
         previous = getattr(_collectors, "consuming", False)
         _collectors.consuming = True
         try:
@@ -641,33 +642,22 @@ class SavedValues:
             tensors = tuple(entry.tensor for entry in pending) + extra
             saved_inputs = len(tensors)
             tensors += tuple(reads)
-            if writes:
-                # The declared handoff guards both late reads and writes
-                # through the return event, including on partial failure.
-                with _backward_access(tensors, tuple(writes), pipeline) as targets:
-                    yield targets
+            if reads or writes:
+                writes = tuple(writes)
+                # Reserve late operands before even the first allocator
+                # callback. The pinned packs already protect their inputs.
+                with _backward_access(tensors, writes, pipeline, saved_inputs) as targets:
+                    yield targets if writes else None
                 return
             if pipeline is None:
                 handoff = torch_cuda_access(*tensors)
             else:
                 # Without explicit writes only fresh outputs are allowed.
                 handoff = pipeline.access(reads=tensors)
-            with handoff as resolved:
-                if reads:
-                    # Only the late inputs need temporary guards. The forward
-                    # packs may remain live across multiple backward calls.
-                    values = tensors if resolved is None else resolved
-                    for tensor in values[saved_inputs:]:
-                        lo, hi = span(tensor)
-                        if lo < hi:
-                            _live.acquire(lo, hi)
-                            borrowed.append((lo, hi))
+            with handoff:
                 yield
         finally:
             _collectors.consuming = previous
-            for bounds in borrowed:
-                _live.release(*bounds)
-            # An exception traceback may retain this frame.
             del pending, fixed
 
     def _pack(self, value):
