@@ -14300,7 +14300,15 @@ class _GraphSpec:
                 validation_args, build_certificate=True
             )
         elif (
-            self._choice_recording and fixed_binding_fast_path and not blockers
+            fixed_binding_fast_path and not blockers
+            and self._decision_runs and self.structured_control_count == 1
+            and (self._choice_recording or (
+                impl.current_cfg().arch == _ti_core.Arch.cuda
+                and not self.structured_control_roots[0]._has_nested_control
+                and self.structured_control_roots[0].lowering_mode == "auto"
+                and not self.exclusive_provider_submission and self.publication_guard is None
+                and not getattr(self, "_storage_plans", ())
+            ))
             and len(self.control_binding_plan.names) == 1
             and self.control_binding_plan.names[0] in self._probe_bindings
             and self._fresh_snapshot_outputs != self._probe_bindings.keys()

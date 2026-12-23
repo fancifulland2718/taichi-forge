@@ -1000,7 +1000,7 @@ def test_observed_choice_keeps_original_selector_and_slot(monkeypatch, kind, cap
 
 
 @pytest.mark.parametrize("exclusive", [False, True])
-@test_utils.test(arch=ti.vulkan, offline_cache=False, debug=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, debug=False)
 def test_observed_private_choice_certifies_only_complete_bindings(exclusive):
     b = ti.graph.GraphBuilder()
     x, result = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0) for k in ("x", "result")]
@@ -1014,7 +1014,8 @@ def test_observed_private_choice_certifies_only_complete_bindings(exclusive):
     b.observe(result, flag, name="after")
     g = b.compile()
     g._instance._fixed_runtime_args["flag"].fill(-10)
-    assert g._spec._choice_recording
+    vk = ti.lang.impl.current_cfg().arch == ti.vulkan
+    assert bool(g._spec._choice_recording) == vk
     data = {k: ti.ndarray(ti.i32, shape=()) for k in ("x", "result")}
     data["x"].fill(11)
     data["result"].fill(1)
@@ -1028,7 +1029,7 @@ def test_observed_private_choice_certifies_only_complete_bindings(exclusive):
     first = g.submit(bound)
     assert g._instance._executable.last_capture
     g.submit(bound, observations=False).wait()
-    assert g._instance._executable.last_idle_tail
+    assert g._instance._executable.last_idle_tail == vk
     assert data["result"][None] == 9
     x2 = ti.ndarray(ti.i32, shape=())
     x2.fill(12)
