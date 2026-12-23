@@ -528,6 +528,15 @@ completion, overflow or a decision not to retry. The ordered case keeps
 the two-hop count exclusive. Add `--history` to require it on every
 step. Compare whole steps as well as lane acquisitions and waits.
 
+For the same single-producer setup with a retry log, `reuse_ordered`
+uses the reached counter again after the retry decision. The next step
+reads the log, so the two-hop count can overwrite the reached count.
+Both observations still capture the value at their own position. With
+`--history`, this avoids a separate exclusive write on every step. It
+also gives up the combined capture recording because the private frame
+has no exclusive binding. Compare with `guarded_reuse_ordered` for a
+handwritten conditional write. These are explicit benchmark choices.
+
 ### Record a display and cleanup after a device decision
 
 Leave the observation at the point where its inputs are valid. For example,
@@ -547,7 +556,7 @@ a producer, rotating storage or bypassing a workspace wait.
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
-python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered pair guarded_ordered unrolled
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered reuse_ordered pair guarded_reuse_ordered guarded_pair unrolled
 ```
 
 Compare `segmented` and `direct` with the same producer checks. The solve's

@@ -458,6 +458,12 @@ python benchmarks/graph_frontier_retry_bench.py --arch cuda --resume --modes spl
 深度和种子，完成、溢出或决定放弃重试后才由设备推进种子。两跳计数仍独占，
 加 `--history` 可让每步都需要它。比较工作区申请和等待次数时也要比较整步耗时。
 
+同样满足上述单提交者前提且保留重试记录时，`reuse_ordered` 在重试决策后
+复用到达计数器。下一步读重试记录，所以两跳计数可以覆盖到达计数。
+两次观测仍分别取得各自位置的值。加 `--history` 时，这样可以免去每步对
+独立独占计数器的写入。此时私有工作区没有独占绑定，采样步也就不能合并
+录制。可用 `guarded_reuse_ordered` 对比手写条件写入。这些选择都由基准显式指定。
+
 ### 在设备决策后一起录制显示与清理
 
 把观测放在输入仍有效的位置。例如先记录已发布的计数，再清理场。
@@ -473,7 +479,7 @@ CUDA 和 Vulkan JIT 提交可将顶层 IF 或 switch 后最后一串普通 kerne
 
 ```sh
 python benchmarks/graph_projected_sampling_bench.py --arch cuda --entry --trial --reader rejected --joint --active-change --fixed-thresholds --modes segmented idle direct pair guarded fused
-python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered pair guarded_ordered unrolled
+python benchmarks/graph_frontier_retry_bench.py --arch vulkan --resume --history --modes segmented direct ordered reuse_ordered pair guarded_reuse_ordered guarded_pair unrolled
 ```
 
 `segmented` 与 `direct` 使用相同的生产者检查。求解基准的 `idle` 只合并

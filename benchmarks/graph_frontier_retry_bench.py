@@ -7,9 +7,13 @@ Compare a separate counter, forced retention, a second graph without the
 display, predicated recording and a hand-unrolled pair on the same workload.
 With --resume the next step continues an eligible queue on device before
 advancing the seed cursor. The ordered modes keep the cursor and reached
-count on one ordered stream, leaving a separate band counter exclusive.
+count on one ordered stream with no other users. By default the band
+counter is separate and exclusive. The reuse_ordered variants store the
+band in the reached count after the retry decision, even with --history.
 The segmented controls keep identical scans and record the runs after
-the retry decision separately. With --carry the seed decision reads the previous reached count directly.
+the retry decision separately.
+
+With --carry the seed decision reads the previous reached count directly.
 Recompute it last, after the optional band scan on the same scalar. Split
 uses a second counter. Pair shares the state across two graph entries.
 Add --stream to omit the terminal audit log too, for fixed-size storage.
@@ -89,11 +93,15 @@ def near(distance: V, total: S):
             total[None] += 1
 
 
+def separate_band(mode, carry):
+    return mode == "split" or (not carry and mode in ("ordered", "guarded_ordered"))
+
+
 def make_case(a, ops, mode, schedule, steps, storage=None):
     sampled = storage is None
     minimum = (a.side**2 + 7) // 8
 
-    ordered = mode in ("ordered", "guarded_ordered")
+    ordered = mode in ("ordered", "guarded_ordered", "reuse_ordered", "guarded_reuse_ordered")
     paired = mode in ("pair", "guarded_pair", "unrolled")
     log = None
 
@@ -111,7 +119,7 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
     def plan(b, port, generation, distance, depth, total):
         active, status = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=0) for k in ("active", "status")]
         retry = port("retry", steps) if log is None else log
-        if mode in ("guarded", "guarded_ordered", "guarded_pair", "unrolled"):
+        if mode.startswith("guarded") or mode == "unrolled":
             b.dispatch(guarded, active, status, generation, total, retry, template_args=dict(minimum=minimum))
         else:
             flag = port("eligible")
@@ -123,8 +131,7 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 
     def display(b, port, generation, distance, total):
         if sampled or a.history:
-            separate = mode == "split" or (ordered and not a.carry)
-            band = b.private_ndarray("band", ti.i32, ()) if separate else total
+            band = b.private_ndarray("band", ti.i32, ()) if separate_band(mode, a.carry) else total
             b.dispatch(near, distance, band)
             if sampled:
                 b.observe(generation, band, name="near")
@@ -149,9 +156,9 @@ def make_case(a, ops, mode, schedule, steps, storage=None):
 class Case:
     def __init__(self, a, mode, ops, schedule, steps):
         self.label = mode
-        segmented = mode in ("segmented", "segmented_ordered")
+        segmented = mode.startswith("segmented")
         if segmented:
-            mode = "direct" if mode == "segmented" else "ordered"
+            mode = "direct" if mode == "segmented" else mode[len("segmented_"):]
         self.mode = mode
         self.idle = None
         self.costs = []
@@ -197,8 +204,7 @@ class Case:
                 assert values["entry"]["active"] == incoming
             assert values["display"]["generation"] == step
             assert tuple(values["display"][k] for k in ("depth", "active", "status", "total")) == refs[j][0]
-            separate = self.mode == "split" or (not a.carry and self.mode in ("ordered", "guarded_ordered"))
-            key = "band" if separate else "total"
+            key = "band" if separate_band(self.mode, a.carry) else "total"
             assert values["near"] == {"generation": step, key: bands[j]}
 
     def verify(self, a, timed, refs, bands):
@@ -281,7 +287,8 @@ def main():
     p.add_argument("--arch", choices=("cuda", "vulkan"), required=True)
     p.add_argument("--modes", nargs="+", default=["direct"],
                    choices=("direct", "retained", "split", "ordered", "pair", "guarded", "guarded_ordered",
-                            "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered"))
+                            "guarded_pair", "unrolled", "block", "segmented", "segmented_ordered",
+                            "reuse_ordered", "segmented_reuse_ordered", "guarded_reuse_ordered"))
     p.add_argument("--side", type=int, default=128)
     p.add_argument("--budget", type=int, default=16)
     p.add_argument("--samples", type=int, default=64)
@@ -294,6 +301,8 @@ def main():
     a = p.parse_args()
     if a.stream and (not a.carry or a.history):
         p.error("--stream requires --carry without --history")
+    if a.carry and any(mode.endswith("reuse_ordered") for mode in a.modes):
+        p.error("--carry already reuses the count in ordered mode")
     if a.carry and any(mode.startswith("guarded") for mode in a.modes):
         p.error("guarded log writes are inapplicable with --carry")
     if "block" in a.modes and not (a.carry and a.arch == "cuda" and 256 < a.side**2 <= 16384):
