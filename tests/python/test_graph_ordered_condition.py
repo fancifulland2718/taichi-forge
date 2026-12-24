@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.graph import _control
 from taichi_forge.graph import _graph
 from tests import test_utils
 from tests.python.test_graph_predicate_submission import S, advance, evaluate_active, frame
@@ -104,7 +105,7 @@ def test_ordered_condition_consumes_current_terminal(monkeypatch, kind, second, 
     def forbidden(*args, **kwargs):
         pytest.fail("host read of device control")
 
-    monkeypatch.setattr(_graph, "_control_scalar_values", forbidden)
+    monkeypatch.setattr(_control, "_control_scalar_values", forbidden)
     held = []
     for i, value in enumerate((7, 0, 1, 3, 4, 6, 11)):
         args = inputs(value, second)

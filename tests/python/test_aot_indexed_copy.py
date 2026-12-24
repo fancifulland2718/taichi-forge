@@ -11,6 +11,7 @@ import zipfile
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _differentiable
 from tests import test_utils
 from tests.python.aot_scan_probe import CODES, reject
 
@@ -276,7 +277,7 @@ def test_indexed_copy_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
                     raise AssertionError("warm indexed copy must reuse its selected native call")
 
                 with monkeypatch.context() as patch:
-                    patch.setattr(algorithms, "_indexed_copy_definition", no_conversion)
+                    patch.setattr(_differentiable, "_indexed_copy_definition", no_conversion)
                     patch.setattr(NativeOperationBinding, "lower", no_conversion)
                     sequence.run()
                 assert dst.to_numpy().tobytes() == expected.tobytes()

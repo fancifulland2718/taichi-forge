@@ -2,6 +2,7 @@
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _control, _instances, _snapshot_replay
 from tests import test_utils
 
 S = ti.types.ndarray(ti.i32, ndim=0)
@@ -316,9 +317,9 @@ def test_embedded_loop_uses_ordered_children_for_probe_dependencies(reader, monk
     def forbid_host_control(*args, **kwargs):
         pytest.fail("Submitting an embedded device loop must not read its control scalar")
 
-    monkeypatch.setattr(_graph, "_control_scalar_values", forbid_host_control)
+    monkeypatch.setattr(_control, "_control_scalar_values", forbid_host_control)
     with monkeypatch.context() as patch:
-        patch.setattr(_graph, "_compiled_dispatch_ir_nodes", lambda _, fallback: fallback)
+        patch.setattr(_snapshot_replay, "_compiled_dispatch_ir_nodes", lambda _, fallback: fallback)
         assert not _graph._snapshot_only_dispatches(graph._spec)
     bound = graph.bind(args)
     policy = graph._control_policy
@@ -692,7 +693,7 @@ def test_current_reader_keeps_its_producer_after_slot_pressure(monkeypatch):
     args["limit"].fill(7)
     graph.request_observation()
     with monkeypatch.context() as patch:
-        patch.setattr(_graph, "_materialize_graph_internal_bindings", fail)
+        patch.setattr(_instances, "_materialize_graph_internal_bindings", fail)
         with pytest.raises(MemoryError, match="slot allocation failed"):
             graph.submit(bound, observations="requested")
     assert graph.latest_observation_stats()["request_pending"]
@@ -922,7 +923,7 @@ def test_loop_input_requires_proved_reads_after_a_fresh_definition(monkeypatch, 
                     return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
                 return original(node)
 
-            patch.setattr(_graph, "_snapshot_dispatch_effects", missing_effects)
+            patch.setattr(_snapshot_replay, "_snapshot_dispatch_effects", missing_effects)
         graph = builder.compile()
     assert graph._slot_local_probes == (case == "readonly")
     graph._instance._fixed_runtime_args["total"].fill(2)
@@ -1076,7 +1077,7 @@ def test_repeated_private_reductions_preserve_each_reader(monkeypatch, case):
                 return tuple(replace(ir, opaque=True) if any(e.resource == "total" for e in ir.effects) else ir
                              for ir in effects(node))
 
-            patch.setattr(_graph, "_snapshot_dispatch_effects", unknown)
+            patch.setattr(_snapshot_replay, "_snapshot_dispatch_effects", unknown)
         graph = builder.compile()
     can_rotate = ti.lang.impl.current_cfg().arch == ti.vulkan or graph._instance._executable._probe_region is not None
     assert graph._slot_local_probes == (can_rotate and case in ("ends", "middle", "all"))
@@ -1177,7 +1178,7 @@ def test_branch_condition_keeps_only_fresh_readonly_scalars_on_observation_slots
                     return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
                 return original(node)
 
-            patch.setattr(_graph, "_snapshot_dispatch_effects", missing)
+            patch.setattr(_snapshot_replay, "_snapshot_dispatch_effects", missing)
         graph = b.compile()
     assert graph._slot_local_probes == (use == "read")
     assert not graph._optional_snapshot_workspace
@@ -1338,7 +1339,7 @@ def test_repeated_loop_input_keeps_only_the_consumed_definition(monkeypatch, sou
                     return tuple(replace(ir, opaque=True) for ir in commands)
                 return commands
 
-            patch.setattr(_graph, "_snapshot_dispatch_effects", obscure_body)
+            patch.setattr(_snapshot_replay, "_snapshot_dispatch_effects", obscure_body)
         g = b.compile()
     args = {k: ti.ndarray(ti.i32, shape=()) for k in ("counter", "predicate", "result")}
     args["x"] = ti.ndarray(ti.i32, shape=2)
@@ -1524,7 +1525,7 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
 
     with monkeypatch.context() as patch:
         if use == "segmented":
-            patch.setattr(_graph, "_vulkan_choice_recording", lambda spec: None)
+            patch.setattr(_snapshot_replay, "_vulkan_choice_recording", lambda spec: None)
         if use in ("unknown", "condition_unknown", "carry_unknown"):
             original = _graph._snapshot_dispatch_effects
             missing_name = "choice" if use == "condition_unknown" else "result"
@@ -1534,7 +1535,7 @@ def test_branch_arm_keeps_its_own_snapshot_version(monkeypatch, kind, use):
                     return _graph._recording_dispatch_ir_nodes(node, node.dispatch_count)
                 return original(node)
 
-            patch.setattr(_graph, "_snapshot_dispatch_effects", missing)
+            patch.setattr(_snapshot_replay, "_snapshot_dispatch_effects", missing)
         g = b.compile()
     rotate = ti.lang.impl.current_cfg().arch == ti.vulkan and use in ("read", "both", "decision", "once")
     assert g._slot_local_probes == g._reuse_idle_probes == rotate

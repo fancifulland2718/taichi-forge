@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _control
 from tests import test_utils
 
 
@@ -123,7 +124,7 @@ def test_flat_vulkan_array_branch(kind, mode, chain, tmp_path, monkeypatch):
     a = np.arange(513, dtype=np.int32)
     args = {n: ti.ndarray(ti.i32, shape=len(a) if n == "state" else 1) for n in ("goal", "flag", "state")}
     with monkeypatch.context() as patch:
-        patch.setattr(_graph, "_control_scalar_values", no_read)
+        patch.setattr(_control, "_control_scalar_values", no_read)
         args["state"].from_numpy(a)
         bound = graph.bind(args)
         expected = a.copy()

@@ -9,6 +9,7 @@ import sys
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from taichi_forge.graph._native import NativeGraphExecutable, NativeGraphNode
 from tests import test_utils
@@ -75,7 +76,7 @@ def test_tensor_field_sort_cold_warm_parent_bits_and_gradient(tmp_path, case, mo
     def no_host(*args, **kwargs):
         raise AssertionError("Tensor Field export/replay fell back to host sorting")
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", no_host)
+    monkeypatch.setattr(_sort, "_host_stable_sort", no_host)
     sequence = ti.algorithms.primitive_sequence().sort_by_key([keys], values)
     builder = ti.graph.GraphBuilder()
     builder.append_native(sequence)

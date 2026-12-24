@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _dispatch
 from taichi_forge._lib import core as ti_core
 from taichi_forge.graph import _graph as graph_impl
 from taichi_forge.graph._ir import InternalNdarrayRequirement
@@ -142,7 +143,7 @@ def test_vulkan_indirect_dispatch_rejects_capacity_above_device_grid_limit(
 ):
     capacity = 65
     block_dim = 32
-    monkeypatch.setattr(graph_impl, "_vulkan_max_compute_work_group_count_x", lambda: 2)
+    monkeypatch.setattr(_dispatch, "_vulkan_max_compute_work_group_count_x", lambda: 2)
 
     @ti.kernel
     def consume(

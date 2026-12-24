@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from tests import test_utils
 
@@ -22,7 +23,7 @@ def test_mixed_sort_cache_stability_and_rebinding(field_keys, monkeypatch):
     def no_host(*args, **kwargs):
         raise AssertionError("Mixed native sorting downloaded its inputs")
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", no_host)
+    monkeypatch.setattr(_sort, "_host_stable_sort", no_host)
     method = {ti.cpu: "cpu_native", ti.cuda: "cuda_device", ti.vulkan: "vulkan_native_radix_u32"}[
         ti.lang.impl.current_cfg().arch
     ]
@@ -66,7 +67,7 @@ def test_mixed_sort_preserves_explicit_host_and_strided_fallback(monkeypatch):
         calls.append(True)
         return host(*args, **kwargs)
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", observe)
+    monkeypatch.setattr(_sort, "_host_stable_sort", observe)
     for method, descending in (("auto", False), ("host_stable", False), ("auto", True)):
         keys.from_numpy(data)
         sibling.fill(123)

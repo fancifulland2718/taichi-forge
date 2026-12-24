@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from tests import test_utils
 
@@ -24,7 +25,7 @@ def test_explicit_host_mixed_sort_does_not_change_strategy(field_keys, monkeypat
         calls.append(True)
         return host(*args, **kwargs)
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", observe)
+    monkeypatch.setattr(_sort, "_host_stable_sort", observe)
     sequence = ti.algorithms.primitive_sequence().sort(keys, values, method="host_stable")
     builder = ti.graph.GraphBuilder()
     builder.append_native(sequence)

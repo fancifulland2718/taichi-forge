@@ -1,6 +1,7 @@
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _control
 from taichi_forge.graph import _graph as graph_impl
 from taichi_forge.graph._native import ProviderOwnedNdarrayBinding
 from taichi_forge.lang.exception import TaichiRuntimeError
@@ -373,7 +374,7 @@ def test_cuda_auto_branch_latches_before_alias_and_retries(kind, masked, monkeyp
         pytest.fail("unexpected host control or run-only diagnostic")
 
     with monkeypatch.context() as patch:
-        patch.setattr(graph_impl, "_control_scalar_values", forbidden)
+        patch.setattr(_control, "_control_scalar_values", forbidden)
         graph.run(args)
         assert int(args["flag"][None]) == 0
     report, = graph.control_flow_stats()
@@ -381,8 +382,8 @@ def test_cuda_auto_branch_latches_before_alias_and_retries(kind, masked, monkeyp
     assert report.selected_branch == ("then" if kind == "if" else "default")
     assert report.lowering == ("cuda_masked_bounded_graph" if masked else "cuda_conditional_graph")
 
-    monkeypatch.setattr(graph_impl, "_save_cuda_branch_decision", forbidden)
-    monkeypatch.setattr(graph_impl, "_control_scalar_values", forbidden)
+    monkeypatch.setattr(_control, "_save_cuda_branch_decision", forbidden)
+    monkeypatch.setattr(_control, "_control_scalar_values", forbidden)
     assert graph.request_observation()
     with pytest.raises(TaichiRuntimeError, match="requires a scalar ndarray"):
         graph.submit(dict(args, flag=ti.ndarray(ti.i32, shape=2)), observations="exact_and_requested")

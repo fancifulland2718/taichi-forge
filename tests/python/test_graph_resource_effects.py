@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.graph import _dispatch_ir
 from tests import test_utils
 
 
@@ -91,7 +92,7 @@ def test_opaque_ir_metadata_does_not_convert_discarded_effects(monkeypatch):
     def forbidden(*_args):
         raise AssertionError("opaque metadata must retain conservative effects directly")
 
-    monkeypatch.setattr(_graph, "_metadata_resource_effect", forbidden)
+    monkeypatch.setattr(_dispatch_ir, "_metadata_resource_effect", forbidden)
     compiled = SimpleNamespace(_dispatch_ir_metadata=[{
         "available": True, "opaque": True, "effects": [{}],
     }])

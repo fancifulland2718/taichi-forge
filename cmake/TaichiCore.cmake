@@ -33,7 +33,7 @@ if(TI_WITH_RUNTIME_C_API)
     # A prebuilt-runtime shim needs the same borrowing bindings as an in-tree
     # build. The imported runtime supplies their implementation; no C API core
     # is compiled or installed by the shim-only branch below.
-    set_property(SOURCE taichi/python/export_lang.cpp APPEND PROPERTY
+    set_property(SOURCE taichi/python/export_lang_runtime.cpp APPEND PROPERTY
         COMPILE_DEFINITIONS TI_WITH_RUNTIME_C_API)
 endif()
 set(TI_PREBUILT_PYTHON_RUNTIME_DIR ""

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.algorithms import _views
 from tests import test_utils
 from taichi_forge.lang import impl
 from taichi_forge.lang._storage_view import (
@@ -321,7 +322,7 @@ def test_native_plan_hot_replay_does_not_reparse_storage(monkeypatch):
         descriptor_builds += 1
         return original_describe_storage(value)
 
-    monkeypatch.setattr(_algorithms, "describe_storage", count_descriptions)
+    monkeypatch.setattr(_views, "describe_storage", count_descriptions)
     for _ in range(4):
         ti.algorithms.experimental_transform(
             source,

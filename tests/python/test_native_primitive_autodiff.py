@@ -4,6 +4,7 @@ import pytest
 import numpy as np
 
 import taichi_forge as ti
+from taichi_forge.algorithms import _differentiable, _providers
 import taichi_forge.algorithms._algorithms as algorithms
 import taichi_forge.algorithms._autodiff as _autodiff
 from taichi_forge.lang import impl
@@ -348,8 +349,8 @@ def test_gather_vulkan_backward_without_native_f32_scatter_add(monkeypatch, fiel
         calls.append(src.dtype)
         return scatter_add_kernel(src, indices, dst)
 
-    monkeypatch.setattr(algorithms, "_prog_value_available", available)
-    monkeypatch.setattr(algorithms, "_scatter_add_kernel", fallback)
+    monkeypatch.setattr(_providers, "_prog_value_available", available)
+    monkeypatch.setattr(_differentiable, "_scatter_add_kernel", fallback)
     storage = ti.field if field_storage else ti.ndarray
     x, y = [storage(ti.f32, shape=3, needs_grad=True) for _ in range(2)]
     indices = storage(ti.i32, shape=3)
