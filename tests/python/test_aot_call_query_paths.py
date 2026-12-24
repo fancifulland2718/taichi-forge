@@ -8,7 +8,7 @@ from taichi_forge.aot._package_owner_graph import OwnerGraph, _MethodInputPaths
 from taichi_forge_runtime.aot import Runtime, load_package
 
 from tests import test_utils
-from tests.python.aot_package_fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _source_package
 
 
 def test_equal_input_ports_keep_forwarded_fields_and_opaque_reads():

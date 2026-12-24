@@ -3363,7 +3363,7 @@ class Model:
 def test_unified_incremental_restores_model_workspaces(tmp_path, monkeypatch):
     import numpy as np
     from taichi_forge_runtime.aot import load_package
-    from tests.python.aot_package_resources import MODEL_LOCAL_TENSOR_SOURCE
+    from tests.python.aot_package.support.resources import MODEL_LOCAL_TENSOR_SOURCE
 
     path = tmp_path / "workspace_model.py"
     path.write_text(MODEL_LOCAL_TENSOR_SOURCE, encoding="utf8")

@@ -9,7 +9,7 @@ from taichi_forge.tools._compiled_host import decorator_resolver
 from taichi_forge_runtime.aot import Runtime, load_package
 
 from tests import test_utils
-from tests.python.aot_package_fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _source_package
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, vk_api_version="1.3")

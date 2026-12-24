@@ -3,6 +3,7 @@ import atexit
 import os
 import shutil
 import tempfile
+from pathlib import Path
 
 import taichi_forge as ti
 
@@ -14,21 +15,29 @@ def _test_python(args, default_dir="python"):
     test_dir = os.path.join(curr_dir, default_dir)
     pytest_args = []
 
-    # TODO: use pathlib to deal with suffix and stem name manipulation
     if args.files:
         # run individual tests
         for f in args.files:
-            # auto-complete file names
-            if not f.startswith("test_"):
-                f = "test_" + f
-            if not (f.endswith(".py") or f.endswith(".ipynb")):
-                f = f + ".py"
-            file = os.path.join(test_dir, f)
-            has_tests = False
-            if os.path.exists(file):
-                pytest_args.append(file)
-                has_tests = True
-            assert has_tests, f"Test {f} does not exist."
+            # Accept relative paths and preserve short names for grouped tests.
+            directory, name = os.path.split(f)
+            if os.path.isdir(os.path.join(test_dir, f)):
+                pytest_args.append(os.path.join(test_dir, f))
+                continue
+            if not name.startswith("test_"):
+                name = "test_" + name
+            if not name.endswith((".py", ".ipynb")):
+                name += ".py"
+            file = os.path.join(test_dir, directory, name)
+            if not directory and not os.path.exists(file):
+                suite = os.path.join(test_dir, os.path.splitext(name)[0][len("test_"):])
+                if os.path.isdir(suite):
+                    file = suite
+                else:
+                    matches = list(Path(test_dir).rglob(name))
+                    assert len(matches) == 1, f"Expected one test named {name}, found {matches}"
+                    file = str(matches[0])
+            assert os.path.exists(file), f"Test {f} does not exist."
+            pytest_args.append(file)
     else:
         # run all the tests
         pytest_args = [test_dir]
