@@ -217,16 +217,17 @@ or bind model resources.
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and
 shader code within one `code.tcm`. Produce lowers nonrecursive `@ti.real_func`
-calls with values and whole ndarray arguments. A helper can use conditionals,
-serial `range` loops, shape queries, loads, stores and supported atomics.
-Nested calls preserve the caller's descriptor paths. Distinct paths can
-require separate SPIR-V functions even for the same helper.
+calls with values and whole ndarray arguments. Helpers can use conditionals,
+serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
+stores and supported atomics. Nested calls preserve the caller's descriptor
+paths. Distinct paths can require separate SPIR-V functions for one helper.
 
-Package export can turn declared model resources into explicit arguments.
-Ordinary Vulkan JIT still rejects implicit global field access inside a real
-function. Pass an ndarray explicitly or keep that access in the kernel or
-an inline helper. Shared storage and parallel tasks inside these functions
-are outside this subset.
+Ordinary Vulkan JIT can access dense fields inside a real function. Package
+export can turn declared model resources into explicit arguments. Static
+`SharedArray` storage belongs to the calling workgroup and counts against
+the task budget. Every lane must reach workgroup barriers in the same order.
+Keep parallel dispatch in the kernel and model-sized shared allocations
+in its parallel range. Sparse topology mutation is outside this subset.
 
 Produce shares equal ABI and dispatch records, instruction-aligned declarations
 and ordered lists of shader fragments within that package. Each task retains

@@ -523,7 +523,7 @@ class TaskCodegen : public IRVisitor {
     invoke_default_visitor = true;
 
     collect_ray_query_result_masks();
-    collect_resource_usage();
+    collect_resource_usage(task_ir_);
     ir_ = std::make_shared<spirv::IRBuilder>(
         arch_, caps_, params.omit_value_names, params.cas32_add_zero);
   }
@@ -557,6 +557,8 @@ class TaskCodegen : public IRVisitor {
 
   Result run() {
     ir_->init_header();
+    // Helper workgroup allocations are part of the calling task too.
+    task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
     emit_function_units(task_ir_);
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
@@ -564,7 +566,6 @@ class TaskCodegen : public IRVisitor {
     task_attribs_.requested_block_dim = task_ir_->block_dim;
     task_attribs_.source_block_dim_explicit =
         task_ir_->source_block_dim_explicit;
-    task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
 
     if (task_ir_->task_type == OffloadedTaskType::serial) {
       generate_serial_kernel(task_ir_);
@@ -5070,8 +5071,8 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
-  void collect_resource_usage() {
-    const auto ops = irpass::analysis::gather_statements(task_ir_, [&](Stmt *item) {
+  void collect_resource_usage(IRNode *body) {
+    const auto ops = irpass::analysis::gather_statements(body, [&](Stmt *item) {
       if (const auto *atomic = item->cast<AtomicOpStmt>()) {
         const auto *alloca = shared_allocation(atomic->dest);
         const auto *dynamic = atomic->dest->cast<DynamicSharedPtrStmt>();
@@ -6456,18 +6457,27 @@ class TaskCodegen : public IRVisitor {
     }
   }
 
-  // An explicit helper can use the task's declared ndarray operands. The
-  // descriptor path is part of the emitted function key. An allocation or
-  // its contents never enter that key. Check each callee in its own scope.
+  // Field paths use this task's root bindings. Sparse activation and list
+  // mutation need separate task-level tracking, so only admit dense paths.
+  // A forwarded ndarray must still originate in an explicit parameter.
   static bool unsupported_function_op(Stmt *s, const Function &function) {
     auto array = [&](const std::vector<int> &path) {
       return path.size() == 1 && path[0] >= 0 &&
              size_t(path[0]) < function.parameter_list.size() &&
              function.parameter_list[path[0]].ptype == ParameterType::kNdarray;
     };
-    auto external = [&](Stmt *ptr) {
+    auto dense = [](const SNode *node) {
+      return node && (node->type == SNodeType::root ||
+                      node->type == SNodeType::dense ||
+                      node->type == SNodeType::place);
+    };
+    auto addressable = [&](Stmt *ptr) {
       while (auto *component = ptr->cast<MatrixPtrStmt>())
         ptr = component->origin;
+      if (auto *field = ptr->cast<GetChStmt>())
+        return dense(field->output_snode);
+      if (auto *slot = ptr->cast<AllocaStmt>())
+        return slot->is_shared;
       if (auto *address = ptr->cast<ExternalPtrStmt>()) {
         auto *base = address->base_ptr->cast<ArgLoadStmt>();
         return base && array(base->arg_id);
@@ -6480,21 +6490,35 @@ class TaskCodegen : public IRVisitor {
     // caller's offloaded loop index or introduce another parallel task.
     if (auto *index = s->cast<LoopIndexStmt>())
       return !index->loop->is<RangeForStmt>();
-    if (s->is<RangeForStmt>())
-      return false;
+    if (auto *next = s->cast<ContinueStmt>())
+      return !next->scope || !(next->scope->is<RangeForStmt>() ||
+                               next->scope->is<WhileStmt>());
+    if (auto *root = s->cast<GetRootStmt>())
+      return !dense(root->root());
+    if (auto *lookup = s->cast<SNodeLookupStmt>())
+      return !dense(lookup->snode);
+    if (auto *child = s->cast<GetChStmt>())
+      return !dense(child->input_snode) || !dense(child->output_snode);
+    if (auto *op = s->cast<InternalFuncStmt>()) {
+      const auto &name = op->func_name;
+      return op->with_runtime_context ||
+             !(name == "workgroupBarrier" || name == "workgroupMemoryBarrier" ||
+               name == "localInvocationId" || name == "vkGlobalThreadIdx" ||
+               name.rfind("subgroup", 0) == 0);
+    }
     if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
       return !array(shape->arg_id);
     if (s->is<ExternalPtrStmt>())
-      return !external(s);
+      return !addressable(s);
     if (auto *load = s->cast<GlobalLoadStmt>())
-      return !external(load->src);
+      return !addressable(load->src);
     if (auto *store = s->cast<GlobalStoreStmt>())
-      return !external(store->dest);
+      return !addressable(store->dest);
     if (auto *atomic = s->cast<AtomicOpStmt>())
-      return !external(atomic->dest);
-    if (auto *slot = s->cast<AllocaStmt>())
-      return slot->is_shared;
-    return !(s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
+      return !addressable(atomic->dest);
+    return !(s->is<RangeForStmt>() || s->is<WhileStmt>() ||
+             s->is<WhileControlStmt>() || s->is<LinearizeStmt>() ||
+             s->is<AllocaStmt>() || s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
              s->is<BinaryOpStmt>() || s->is<TernaryOpStmt>() ||
              s->is<LocalLoadStmt>() || s->is<LocalStoreStmt>() ||
              s->is<MatrixInitStmt>() || s->is<MatrixPtrStmt>() ||
@@ -6521,9 +6545,12 @@ class TaskCodegen : public IRVisitor {
             });
         TI_ERROR_IF(!unsupported.empty(),
                     "SPIR-V real_func does not support {}. Use ti.func for "
-                    "other control flow, undeclared resources or shared storage.",
+                    "other control flow or resource operations.",
                     unsupported.front()->type());
       }
+      // Decide the physical type before emitting any workgroup load/store.
+      // Every descriptor specialization of this body uses the same decision.
+      collect_resource_usage(function->ir.get());
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
         if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
           auto operand =

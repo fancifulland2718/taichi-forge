@@ -59,19 +59,80 @@ def test_spirv_real_func_matrix_f64():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_resource_diagnostic():
-    x = ti.field(ti.i32, shape=())
+def test_spirv_real_func_dense_field_and_atomic_effects():
+    x = ti.field(ti.i32, shape=64)
+    y = ti.field(ti.i32, shape=64)
+    total = ti.field(ti.i32, shape=())
 
     @ti.real_func
-    def read(a: ti.i32) -> ti.i32:
-        return a + x[None]
+    def read(i: ti.i32) -> ti.i32:
+        return x[i] * 3
+
+    @ti.real_func
+    def update(i: ti.i32):
+        y[i] = read(i)
+        ti.atomic_add(total[None], y[i])
 
     @ti.kernel
-    def run() -> ti.i32:
-        return read(3)
+    def run():
+        for i in range(64):
+            update(i)
 
-    with pytest.raises(RuntimeError, match=r"SPIR-V real_func.*ti.func"):
+    for start in (0, 17):
+        values = np.arange(64, dtype=np.int32) + start
+        x.from_numpy(values)
+        total[None] = 0
         run()
+        np.testing.assert_array_equal(y.to_numpy(), values * 3)
+        assert total[None] == values.sum() * 3
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_while_break_continue():
+    @ti.real_func
+    def scan(n: ti.i32) -> ti.i32:
+        j, s = n, 0
+        while j > 0:
+            j -= 1
+            if j % 2 == 0:
+                continue
+            if j <= 4:
+                break
+            s += j
+        return s
+
+    @ti.kernel
+    def run(dst: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(dst.shape[0]):
+            dst[i] = scan(i)
+
+    values = np.zeros(256, dtype=np.int32)
+    run(values)
+    np.testing.assert_array_equal(values, [sum(range(5, i, 2)) for i in range(256)])
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_workgroup_storage():
+    @ti.real_func
+    def exchange(i: ti.i32) -> ti.i32:
+        a = ti.simt.block.SharedArray(32, ti.i32)
+        lane = ti.simt.block.thread_idx()
+        a[lane] = i
+        ti.simt.block.sync()
+        value = a[31 - lane]
+        ti.simt.block.sync()
+        return value
+
+    @ti.kernel
+    def run(dst: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=32)
+        for i in range(256):
+            dst[i] = exchange(i) + exchange(i + 3)
+
+    values = np.zeros(256, dtype=np.int32)
+    run(values)
+    expected = np.arange(256).reshape(-1, 32)[:, ::-1].flatten()
+    np.testing.assert_array_equal(values, expected * 2 + 3)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

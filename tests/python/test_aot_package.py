@@ -22227,6 +22227,55 @@ def test_package_vulkan_real_function_array_effects(tmp_path, monkeypatch):
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_workgroup_and_control_flow(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def exchange(i: ti.i32) -> ti.i32:
+            a = ti.simt.block.SharedArray(32, ti.i32)
+            lane = ti.simt.block.thread_idx()
+            a[lane] = i
+            ti.simt.block.sync()
+            value = a[31 - lane]
+            ti.simt.block.sync()
+            return value
+
+        @ti.real_func
+        def total(n: ti.i32) -> ti.i32:
+            j, value = n, 0
+            while j > 0:
+                if j <= 2:
+                    break
+                value += j
+                j -= 1
+            return value
+
+        @ti.kernel
+        def run(dst: ti.types.ndarray(ti.i32, ndim=1)):
+            ti.loop_config(block_dim=32)
+            for i in range(128):
+                dst[i] = total(exchange(i)) + exchange(i + 3)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        task, = kernel["tasks_attribs"]
+        # Both calls use the same workgroup storage in the same shader.
+        assert task["static_shared_array_bytes"] == 32 * 4
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        dst = runtime.ndarray("i32", 128)
+        run = library.module("definition_fixture.model").run
+        ids = np.arange(128).reshape(-1, 32)[:, ::-1].flatten()
+        expected = [sum(range(3, i + 1)) + i + 3 for i in ids]
+        for _ in range(2):
+            run(dst)
+            runtime.wait()
+            np.testing.assert_array_equal(np.frombuffer(dst.read(), np.int32), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_values(tmp_path, monkeypatch):
     source = REAL_SOURCE.split("    @ti.real_func")[0].replace("n + sum_to(n - 1)", "n * 2") + """
     @ti.real_func
@@ -24190,19 +24239,13 @@ def test_package_model_tensor_value_copies(tmp_path, monkeypatch, matrix, helper
     # One constructor, chained local copies, two swap snapshots, reassignment.
     assert sum(item["kind"] == "local_tensor_workspace" for item in entries[0]["captures"]) == 6
     expected = package.Model(7, 3)
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        # Deployment turns declared fields into explicit descriptor operands.
-        # Ordinary JIT still sees an implicit global SNode access here.
-        with pytest.raises(RuntimeError, match="SPIR-V real_func.*GetRootStmt"):
-            expected.step(4.0)
-    else:
-        expected.step(4.0)
-        values = 4.0 + np.arange(7)[:, None] + 2 * np.arange(3)[None, :]
-        if matrix:
-            values = values[:, :, None] + 3 * np.arange(2)
-        np.testing.assert_array_equal(expected.values.to_numpy(), values)
-        np.testing.assert_array_equal(expected.output.to_numpy(), 0.0)
-        np.testing.assert_array_equal(expected.result.to_numpy(), 6.0 + np.arange(7) + (3 if matrix else 0))
+    expected.step(4.0)
+    values = 4.0 + np.arange(7)[:, None] + 2 * np.arange(3)[None, :]
+    if matrix:
+        values = values[:, :, None] + 3 * np.arange(2)
+    np.testing.assert_array_equal(expected.values.to_numpy(), values)
+    np.testing.assert_array_equal(expected.output.to_numpy(), 0.0)
+    np.testing.assert_array_equal(expected.result.to_numpy(), 6.0 + np.arange(7) + (3 if matrix else 0))
     probe = tmp_path / "consume_copies.py"
     probe.write_text(textwrap.dedent("""
         import importlib.abc
