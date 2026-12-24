@@ -31,8 +31,8 @@ class RadiusIndex:
         size = 1 << (2 * n - 1).bit_length() if buckets is None else index(buckets)
         if n <= 0 or dim not in (2, 3) or size <= 0 or size & (size - 1) or max(n, size, capacity) >= 2**30:
             raise ValueError("expected positive size, 2D or 3D, and power-of-two bucket count")
-        if capacity < 0 or (capacity and n > 46340):
-            raise ValueError("invalid CSR capacity or worst-case i32 prefix overflow")
+        if capacity < 0:
+            raise ValueError("invalid CSR capacity")
         if not 2.0**-30 <= radius <= 2.0**30:
             raise ValueError("radius outside supported range")
         if not (has_f64() and has_i64()):
@@ -48,7 +48,7 @@ class RadiusIndex:
         self._lanes = 1
         if capacity and dim == 3 and ti.cfg.arch in (ti.cuda, ti.vulkan):
             lanes = 1 << (self.stencil - 1).bit_length()
-            if ti.cfg.max_block_dim <= 0 or lanes <= ti.cfg.max_block_dim:
+            if n * lanes < 2**31 and (ti.cfg.max_block_dim <= 0 or lanes <= ti.cfg.max_block_dim):
                 self._lanes = lanes
         self.radius = float(np.float32(radius))
         self.width = float(2.0 ** np.ceil(np.log2(self.radius)))
@@ -68,6 +68,9 @@ class RadiusIndex:
             self.offset = ti.field(ti.i32, shape=n + 1)
             self.ids = ti.field(ti.i32, shape=capacity)
             self.scan = ti.algorithms.PrefixSumExecutor(n + 1)
+            self._guard_scan = n * n >= 2**31
+            if self._guard_scan:
+                self._edge_count = ti.field(ti.u32, shape=())
         self.status[None] = 1
         self._bound = False
 
@@ -345,6 +348,23 @@ class RadiusIndex:
         if ti.static(write):
             self.cached[None] = 1
 
+    @ti.kernel
+    def _check_counts(self) -> ti.i32:
+        # All row counts are nonnegative and <= n. The first reservation
+        # crossing capacity starts at <= capacity and ends below 2**31.
+        # Latch that crossing even if subsequent u32 additions wrap. Only a
+        # successful total can authorize the i32 scan and the fill.
+        self._edge_count[None] = ti.u32(0)
+        overflow = 0
+        for i in range(self.n):
+            count = ti.cast(self.offset[i + 1], ti.u32)
+            start = ti.atomic_add(self._edge_count[None], count)
+            if start + count > ti.u32(self.capacity):
+                ti.atomic_max(overflow, 1)
+        if overflow and self.status[None] == 0:
+            self.status[None] = 3
+        return self.status[None]
+
     def cache(self, *, radii=None):
         """Publish a complete CSR and return its edge count.
 
@@ -371,6 +391,10 @@ class RadiusIndex:
             self.cached[None] = 0
             self.status[None] = 1
             raise
+        if self._guard_scan:
+            code = self._check_counts()
+            if code:
+                self._error(code)
         self.scan.run(self.offset)
         total = self._check_cache(False)
         if total > self.capacity:

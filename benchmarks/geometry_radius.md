@@ -74,9 +74,12 @@ print(m.cache())          # 6 directed neighbors
   fits signed i64. Differing coordinates or a pair cutoff off the lattice mark
   the batch unresolved. The band never expands the accepted radius.
 * Call `check()` before using a batch. Discard its output on failure.
-  For optional CSR set a positive directed-edge capacity, N ≤ 46340,
-  and call `cache()` after updating. Count, inclusive scan and check the
-  total before filling. In kernels use `lo, hi = m.neighbors(i)` then
+  For optional CSR set a positive edge capacity and call `cache()` after
+  updating. N, bucket count and capacity must each be below 2³⁰.
+  Allocate N+1 i32 offsets and exactly capacity i32 row IDs, plus workspaces.
+  When N² exceeds signed i32, first check actual row counts against capacity
+  on device. Only a bounded total can enter the inclusive scan. Check the
+  final offset before filling. In kernels use `lo, hi = m.neighbors(i)` then
   `j = m.ids[z]` for z in [lo, hi). Call `check(cached=True)` afterwards.
   Rebuilding or moving invalidates these ranges, including for captured
   consumers. A stale read returns empty ranges and records an error.
