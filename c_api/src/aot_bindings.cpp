@@ -304,6 +304,7 @@ void Runtime::retire_resources(bool synchronize) {
       cleanup([&] { get().dealloc_memory(memory.allocation); });
   }
   dense_groups_.clear();
+  dense_layouts_.clear();
   if (failure)
     std::rethrow_exception(failure);
 }

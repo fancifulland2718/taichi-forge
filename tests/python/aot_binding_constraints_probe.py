@@ -70,6 +70,22 @@ def main(mode, arch, artifact):
     with runtime:
         module = runtime.load_module(artifact)
         group = {key: runtime.ndarray("f32", 17) for key in ("x", "y", "z", "w")}
+        # Reuse the decoded document while the original caller is live.
+        # Neither actual storage admission nor addresses may be inherited.
+        with module.prepare_execution("typed_fill", dict(x=group["x"])) as first:
+            with module.prepare_execution("typed_fill", dict(x=group["y"])) as peer:
+                failure(lambda: module.prepare_execution("typed_fill", dict(x=runtime.ndarray("i32", 17))))
+                original = module.execution_plan("typed_fill").to_json()
+                changed = original.replace("1065353216", "1073741824")
+                assert len(original) == len(changed) and changed != original
+                with module.prepare_execution(ExecutionPlan.from_json(changed), dict(x=group["z"])) as other:
+                    first.run()
+                    first.close()
+                    other.run()
+                    peer.run()
+                    near(read(group["x"]), [1] * 17)
+                    near(read(group["y"]), [1] * 17)
+                    near(read(group["z"]), [2] * 17)
         for key in ("x", "z"):
             write(group[key], [2] * 17)
         for bindings in (group, dict(group, z=group["x"]), dict(group, y=group["x"], w=group["z"])):

@@ -43,7 +43,7 @@ class _Model:
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_zero_declaration_is_per_instance_not_snapshot_or_reprepare(tmp_path):
+def test_zero_declaration_is_per_instance_not_snapshot_or_reprepare(tmp_path, monkeypatch):
     model = _Model(3)
     np.testing.assert_array_equal(model.state.to_numpy(), np.zeros((3, 2), np.int32))
     np.testing.assert_array_equal(model.workspace.to_numpy(), np.zeros(3, np.int32))
@@ -72,7 +72,17 @@ def test_zero_declaration_is_per_instance_not_snapshot_or_reprepare(tmp_path):
 
     with Runtime(backend) as runtime, runtime.load_module(artifact) as loaded:
         component = loaded.component("step")
+        from taichi_forge_runtime.aot._runtime import NdArray
+        original = NdArray.write
+        uploads = []
+
+        def observe_upload(array, data):
+            uploads.append(id(array))
+            return original(array, data)
+
+        monkeypatch.setattr(NdArray, "write", observe_upload)
         with component.instantiate(dict(n=11)) as first, component.instantiate(dict(n=17)) as second:
+            assert uploads == [id(first.resource("workspace")), id(second.resource("workspace"))]
             for instance, n, offset in ((first, 11, 5), (second, 17, 50)):
                 np.testing.assert_array_equal(read(instance, "state"), np.zeros(n*2, np.int32))
                 np.testing.assert_array_equal(read(instance, "workspace"), np.zeros(n, np.int32))
@@ -86,7 +96,8 @@ def test_zero_declaration_is_per_instance_not_snapshot_or_reprepare(tmp_path):
             np.testing.assert_array_equal(read(first, "workspace"), np.full(11, 2))
             np.testing.assert_array_equal(read(first, "state").reshape(-1, 2)[:, 0], np.arange(11)+8)
             np.testing.assert_array_equal(read(second, "state").reshape(-1, 2)[:, 0], np.arange(17)+51)
-            first.initialize(zero=["workspace"])
+            first.initialize(zero=["state", "workspace"])
+            np.testing.assert_array_equal(read(first, "state"), np.zeros(22, np.int32))
             first.initialize_state(reset=True)
             advance(first)
             np.testing.assert_array_equal(read(first, "state").reshape(-1, 2)[:, 0], np.arange(11)+6)

@@ -95,6 +95,270 @@ the current executor, excluding independent AOT owners.
 
 Select the backend with `taichi_forge_runtime.aot.Runtime` and load a TCM with `runtime.load_module(path)`. Submit an entry with `module.kernel(name)(*args)` or `module.graph(name)(args_by_name)`. Wait when results are needed and retain resources required by outstanding submissions. Use `runtime.ndarray(dtype, shape)` to allocate a device array. The `write` and `read_into` methods synchronously transfer contiguous host buffers. On CPU and CUDA, `Runtime(arch, debug=True)` enables checks of existing device assertions during development. [Execution domains and completion](cuda_execution_domains.en.md)
 
+### Replacing prepared state and releasing results
+
+Keep the object returned by `module.component(name)` and instantiate it for each
+model. Instances own separate writable storage. A live dense group can share
+compiled layout metadata with a matching schema and dimensions in the same
+runtime. Replacing an address still requires preparing the affected bindings.
+For cold inspection, `contract_sections("configuration", "host_resource_sets")`
+copies the requested top-level keys that are present. Both inspected and loaded
+components also expose `input_sources()` for input provenance.
+
+When several helpers need different fields, pass them a single
+`facts = component.contract_view()`. For example, `facts["target"]` and
+`facts["compilation"]["input_sources"]` leave compiler entries undecoded.
+Both inspected and loaded components and variant families support this
+mapping. Top-level keys and keys under `compilation` are fixed. Iterating
+those keys or testing membership does not decode values. Each view retains
+the serialized snapshot and its own copies of the sections it reads.
+Changes to those copies are visible within that view only. Use a separate
+view for each independent reader and `component.contract` for a complete
+mutable dictionary. A view can outlive the module and grants no access to
+its device resources.
+
+For repeated growth, keep one view per read-only consumer and per
+artifact selection. Use separate views for inspection and for the loaded
+component. For example, if the component publishes input sources and a
+named checkpoint set, resolve their declarations once.
+
+```python
+facts = component.contract_view()
+sources = facts["compilation"]["input_sources"]
+names = tuple(facts["host_resource_sets"]["snapshot"])
+```
+
+Pass these facts to the helpers that bind each new model. Read current
+values and extents from that model and validate its configuration each
+time. Select fresh facts when the selected component changes. The view
+keeps every section it decodes, so release it after extracting a small
+selection if that is all you need. Repeated calls to `input_sources()`
+give independent copies. Use that method when artifact order matters
+during inspection, since inspection views sort keys.
+
+For a synchronous Host checkpoint, use the published selection directly.
+
+```python
+names = component.contract_view()["host_resource_sets"]["snapshot"]
+saved = current.read_resources(names)
+# Later, after retiring the destination's prepared bindings:
+same_layout.initialize(saved)
+```
+
+The example assumes a declared `snapshot` set and identical application
+layouts. Each initialized, owned dense array may appear once, including
+aliases. The result maps the supplied names to independent packed bytes in
+selection order. It can outlive the instance. The application must ensure
+compatible shapes and types before restoring bytes, and order writers
+around the download. For growth, use the checked device copy below.
+
+On standalone CUDA runtimes, eligible multi-array reads and initialization
+uploads share a single wait for prior work. Small batches can combine
+adjacent ranges of one allocation with at most 1 MiB of Host staging.
+Older runtimes and strided members keep the individual transfers.
+A failed upload can leave partial writes. Discard a failed candidate
+before publishing it.
+
+To grow state, initialize a candidate instance first. Choose the values to keep
+according to the application’s rollback rules. In this example both instances
+use the same loaded component and the ordinary ordered queue.
+
+```python
+from contextlib import closing
+
+with candidate.prepare_copy_from(current, ["position", "velocity"]) as transfer:
+    transfer.initialize()
+    ticket = transfer.submit()
+    if ticket is None:
+        raise RuntimeError("State transfer was not submitted")
+    with closing(ticket):
+        ticket.wait()
+```
+
+Submit after the last source update. Publish the candidate after the copy
+succeeds, then retire the old instance. If submission or completion fails,
+keep the old owner and close the candidate. A device failure can still fault
+the runtime. The transfer writes live data and provides no rollback. Closing
+either owner retires the transfer. Existing prepared calls on the other
+instance remain bound. With an independent execution domain, pass the same
+`execution_domain` to both instances’ calls and the transfer.
+
+After publication, a failure in `old.close()` is a cleanup failure. The old
+instance can already have lost some of its storage. Stop further replacements,
+keep the new owner and retain the old instance itself for cleanup. If the
+runtime remains usable and the error is recoverable, retry `old.close()`.
+Only clear the pending owner after success. An outer wrapper that marks
+itself closed before cleanup may skip the unfinished work on a second call.
+Do not reuse old aliases, resubmit a retired call or repeat the migration.
+A completed transfer ticket alone does not prove successful retirement.
+
+An ordinary close can wait for unrelated work even after a successful copy.
+Separate runtime objects can narrow the scope of host transfers but do not
+guarantee independent device teardown. If testing separate processes, give
+each its own runtime and storage. Measure startup, memory, communication and
+completion of both workloads, including cleanup.
+
+For repeated snapshots, keep one prepared copy for each source and
+destination pair while the selected fields and bindings stay fixed. Submit
+each copy again after updating the source. On the ordinary queue, submit
+the consumer before the next overwrite of its destination.
+Wait for the ticket when you need to check completion. Keeping a ticket alone
+does not preserve the bytes of a previous snapshot.
+
+```python
+from contextlib import ExitStack, closing
+
+with ExitStack() as scope:
+    copies = []
+    for dst in (left, right):
+        copy = scope.enter_context(dst.prepare_copy_from(current, ["position"]))
+        copy.initialize()
+        copies.append(copy)
+    for _ in range(frame_count):
+        advance.run()
+        for copy, draw in zip(copies, (draw_left, draw_right)):
+            with closing(copy.submit()) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+Here the two destinations have independent storage. All calls use the same
+ordinary queue. Closing a copy after each frame can also wait for unrelated
+domains. Scope the copies to the lifetime of the pair instead. Replacing one
+destination requires rebinding only its copy and its own consumers. Replacing
+the source requires two new copies. Closing the old source retires both old
+copies. Check the new extents before rebinding. Each live copy retains both
+owners and its recording. Host readback and owner retirement may still wait
+more broadly.
+
+If readers join or leave, the [SnapshotCopies example](../../examples/aot_sdk/snapshot_copies.py)
+can manage the prepared calls for you. Put the example directory on the
+consumer’s import path. The helper uses the existing runtime API and runs
+in one host submission loop. In this example each frame supplies the updated
+source and a mapping from live destinations to their prepared consumers.
+
+```python
+from snapshot_copies import SnapshotCopies
+
+with SnapshotCopies(["position"]) as copies:
+    for source, readers in frames:
+        copies.bind(source, readers)
+        for dst, draw in readers.items():
+            with copies.submit(dst) as ticket:
+                ticket.wait()
+            draw.run()
+```
+
+Pass the complete set of current destinations on each update. Reordering it
+keeps the same calls. New copies are prepared before old ones close, so allow
+space for both during a change. If preparation fails and cleanup succeeds,
+the previous set remains usable while its owners are valid. A cleanup failure
+blocks further submissions. Retry `copies.close()` before dropping the helper.
+
+The helper never closes your instances. Before explicitly retiring bindings
+on an instance that you plan to reuse, remove it from the set or call
+`copies.bind(source, ())` to clear the set. Rebind after reinitialization.
+Closing an owner revokes its calls as usual. Use separate scopes for different
+field selections. Copy only the fields a reader needs, and keep the full
+publication for consumers that need rollback state. Preparing the set does
+not submit any transfers or make several destination writes atomic.
+
+For delayed reads, reserve a fixed set of independent destinations with
+`SnapshotFrames` from the same example. Here both sources fit either
+destination. Each draw reads its destination and writes separate output.
+The second frame is consumed first.
+
+```python
+from snapshot_copies import SnapshotFrames
+
+with SnapshotFrames(["position"], [left, right]) as frames:
+    with frames.capture(source) as first:
+        first.wait()
+        delayed = first.share()
+    with delayed, frames.capture(updated) as second:
+        second.wait()
+        draw[second.destination].run()
+        draw[delayed.destination].run()
+```
+
+Each capture and each `share()` reserves a read of the same selected bytes
+until that reader closes. Close every reader explicitly, including on discard.
+Waiting checks the copy and leaves the reservation intact. Submit the last
+read on the same ordinary queue before closing. This orders the next write
+behind that read, even when the read is still running. Keep a reader until
+the end of any host access. Raw aliases do not reserve storage. Do not write
+through them, retire destinations or use another queue.
+
+When the set is full, `capture` checks at most the oldest released copy and
+returns `None` if no destination is ready. Check for this before entering a
+context when availability is uncertain. `wait=True` can wait for a released
+copy, never for another reader to give up a frame. Source changes can still
+prepare and close calls with the usual costs. Only the copied prefix belongs
+to the new frame. A larger tail may still contain older data. On submission
+or completion failure stop publishing, release readers and close the scope.
+Keep the instances alive for cleanup and discard suspect data. The example
+does not roll back writes or choose which results to drop.
+
+For a large state set, the application can check its publication once per
+loaded component and use the published names directly. Suppose the set
+contains the state to preserve and one demand counter that must keep its
+fresh value. Resolve only that counter by its declared attribute path
+(a sequence of path segments).
+
+```python
+def state_names(component, set_name, demand_path):
+    names = list(component.contract_view()["host_resource_sets"][set_name])
+    names.remove(component.resource_name(demand_path))
+    return tuple(names)
+```
+
+Pass the result as the second argument to `candidate.prepare_copy_from`.
+A missing counter must fail selection before submission. Reuse the selection
+only for the same loaded component, source path and migration policy. Check
+the publication again when any of them changes. Matching names alone cannot
+establish compatibility across variants.
+
+Select each initialized, owned, packed array only once, including aliases.
+The dtype, element shape, rank and trailing extents must match. Only the first
+extent can grow. The initialized tail and unselected arrays remain unchanged.
+Use a stride-aware operation for interleaved members. Borrowed inputs belong
+to their original owners and cannot be migrated through this copy.
+
+Separate CUDA domains can read the same borrowed component Field when
+the compiler proves read-only access and the plans have no explicit array
+or acceleration structure arguments. Order writes with every live reader.
+Closing a call retires its use. Host-only release keeps it until domain
+retirement. Raw aliases remain the caller's responsibility. Host transfers
+still wait for earlier work on the runtime.
+
+On a standalone CUDA runtime with debugging off and independent domains
+in use, a fresh instance can satisfy its first explicit
+`candidate.initialize(zero=[...])` from the allocation's zero fill.
+This requires untouched private, packed Dense members with a verified
+flat layout. Only the named members count as initialized. A later reset
+or a request that also supplies data still writes the requested values.
+
+Close prepared calls to retire their uses. Closing a private Dense instance
+can then wait for ordinary work and its own remaining users without waiting
+for unrelated domains. Exposing storage through `resource()` or `borrow()`,
+or leaving a use pending after `release()`, keeps the wider wait. Order raw
+aliases yourself. Overlap depends on the workload and the device.
+
+Pass `execution_domain=domain` to `module.prepare_workspace_pool` to put
+all slots on one existing ordered domain. Reserve one execution instance per
+slot and call `pool.initialize()` before leasing. If the domain declines a
+submission, `lease.submit()` raises `WorkspaceBusyError`. Retry the same
+lease or return it. Close the pool before closing its domain. Separate pools
+may use different domains. Order any shared writable arguments explicitly.
+
+For `module.prepare_workspace_pool(...)`, completion alone leaves a result
+leased. Use `release()` after consumption or `discard()` to give up the result
+without waiting. An available slot needs no ticket query. With no free slot,
+`acquire()` checks at most one unclaimed discarded submission in queue order,
+even after reverse discard. It raises `WorkspaceBusyError` if none is ready.
+`acquire(wait=True)` can wait for discarded work. A result still held by a
+consumer is never reassigned.
+
 ### Classic graphs and reverse mode in unified bitcode
 
 Use `add_graph()` on a `Module(artifact_format="unified-bitcode-library")`.

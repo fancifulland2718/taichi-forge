@@ -137,7 +137,15 @@ struct PreparedDomainInstance final : RuntimeClient {
   }
 };
 
+// Only the decoded document is independent of buffers, submissions and
+// backend admission. It holds no module, allocation or recording alive.
+struct ParsedExecutionPlan {
+  std::string document;
+  aot::ExecutionPlan plan;
+};
+
 struct PreparedExecution {
+  std::shared_ptr<const ParsedExecutionPlan> parsed;
   AotModule *owner{nullptr};
   std::shared_ptr<ExecutionBindingFamily> family;
   std::vector<TiMemory> memories;
@@ -1049,6 +1057,26 @@ class PreparedExecutionRegistry {
  public:
   explicit PreparedExecutionRegistry(Runtime &runtime) : runtime_(runtime) {
   }
+  std::shared_ptr<const ParsedExecutionPlan> find_plan(
+      AotModule *module, const char *text, std::size_t size) const {
+    // A replacement may be constructed after its predecessor has closed.
+    // Match the entire document, even for equal-size plans of one module.
+    auto matches = [&](const auto &parsed) {
+      return parsed && parsed->document.size() == size &&
+             parsed->document.compare(0, size, text, size) == 0;
+    };
+    if (recent_module_ == module && matches(recent_plan_))
+      return recent_plan_;
+    auto found = modules_.find(module);
+    if (found != modules_.end()) {
+      for (auto handle : found->second) {
+        const auto &parsed = entries_.at(handle)->parsed;
+        if (matches(parsed))
+          return parsed;
+      }
+    }
+    return {};
+  }
   TiPreparedExecution publish(std::unique_ptr<PreparedExecution> execution) {
     prune_released();
     const auto handle =
@@ -1071,6 +1099,19 @@ class PreparedExecutionRegistry {
       remove_dependencies(handle, *entry);
       entries_.erase(handle);
       throw;
+    }
+    // Keep one decoded ordinary kernel plan per runtime across an empty
+    // live set. Auxiliary copies and domain initialization must not displace
+    // it. Publish only after successful binding and dependency registration.
+    if (!entry->domain && entry->parsed && entry->parsed != recent_plan_ &&
+        !entry->parsed->plan.storage_ring) {
+      const auto &ops = entry->parsed->plan.operations;
+      if (std::any_of(ops.begin(), ops.end(), [](const auto &op) {
+            return std::holds_alternative<aot::ExecutionPlan::Kernel>(op);
+          })) {
+        recent_module_ = entry->owner;
+        recent_plan_ = entry->parsed;
+      }
     }
     return handle;
   }
@@ -1224,6 +1265,10 @@ class PreparedExecutionRegistry {
     retire(resources_, resource, synchronize, instances_only);
   }
   void retire_module(AotModule *module) {
+    if (recent_module_ == module) {
+      recent_module_ = nullptr;
+      recent_plan_.reset();
+    }
     retire(modules_, module);
   }
   void clear(bool synchronize) {
@@ -1234,6 +1279,8 @@ class PreparedExecutionRegistry {
     if (synchronize && !entries_.empty() &&
         runtime_.runtime_fault_domain()->backend_calls_safe())
       runtime_.wait();
+    recent_module_ = nullptr;
+    recent_plan_.reset();
     modules_.clear();
     memories_.clear();
     resources_.clear();
@@ -1306,10 +1353,13 @@ class PreparedExecutionRegistry {
     for (auto resource : entry.external_resources)
       remove_edge(resources_, resource, handle);
     entry.owner = nullptr;
+    entry.parsed.reset();
     entry.memories.clear();
     entry.external_resources.clear();
   }
   Runtime &runtime_;
+  AotModule *recent_module_{nullptr};
+  std::shared_ptr<const ParsedExecutionPlan> recent_plan_;
   std::unordered_map<TiPreparedExecution, std::unique_ptr<PreparedExecution>>
       entries_;
   std::unordered_map<AotModule *, std::unordered_set<TiPreparedExecution>>
@@ -1516,25 +1566,30 @@ static TiPreparedExecution prepare_execution_plan_impl(
         "Execution plan module belongs to another runtime");
   using namespace taichi::lang;
   const bool rebinding = bool(family);
-  aot::ExecutionPlan parsed;
+  std::shared_ptr<const capi::ParsedExecutionPlan> parsed;
   if (family) {
     if (family->runtime != &rt || family->module != &mod || family->failed)
       throw MemoryBindingError("Binding family owner is invalid or failed");
-  } else {
+  } else if (!(parsed = rt.prepared_registry().find_plan(
+                   &mod, description, description_size))) {
     try {
-      parsed =
-          aot::ExecutionPlan::parse(std::string(description, description_size));
-      if (domain && parsed.cuda_binding_frames)
+      std::string text(description, description_size);
+      auto decoded = aot::ExecutionPlan::parse(text);
+      if (domain && decoded.cuda_binding_frames)
         throw MemoryBindingError(
             "Independent execution domains require independent bindings");
-      if (parsed.cuda_binding_frames)
+      if (decoded.cuda_binding_frames) {
         family = std::make_shared<capi::ExecutionBindingFamily>(
-            rt, mod, std::move(parsed));
+            rt, mod, std::move(decoded));
+      } else {
+        parsed = std::make_shared<const capi::ParsedExecutionPlan>(
+            capi::ParsedExecutionPlan{std::move(text), std::move(decoded)});
+      }
     } catch (const std::invalid_argument &error) {
       throw MemoryBindingError(error.what());
     }
   }
-  const auto &plan = family ? family->plan : parsed;
+  const auto &plan = family ? family->plan : parsed->plan;
   // External storage is admitted only by recipes which install a complete
   // acquire/work/release epoch. Binding-frame families retain their original
   // exclusion; default CUDA support is checked by FixedExecution before use.
@@ -1636,6 +1691,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
   auto prepared = std::make_unique<capi::PreparedExecution>();
   prepared->owner = &mod;
   prepared->family = family;
+  prepared->parsed = parsed;
   prepared->domain = domain;
   if (snode_instance) {
     prepared->snode_instance = std::dynamic_pointer_cast<capi::SNodeInstance>(
@@ -2014,10 +2070,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
     uint64_t element_bytes;
   };
   auto native_arrays = std::move(resource_bindings.native_arrays);
-  auto storage = [&](const std::string &name, uint64_t offset) {
-    if (const auto native = native_arrays.find(name);
-        native != native_arrays.end() && native->second.strides)
-      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
+  auto array_argument = [&](const std::string &name) -> const TiNdArray & {
     const auto found = arguments.find(name);
     if (found == arguments.end())
       throw MemoryBindingError(
@@ -2025,7 +2078,13 @@ static TiPreparedExecution prepare_execution_plan_impl(
     const auto &arg = *found->second;
     if (arg.type != TI_ARGUMENT_TYPE_NDARRAY)
       throw MemoryBindingError("Execution memory operations require ndarrays");
-    const auto &array = arg.value.ndarray;
+    return arg.value.ndarray;
+  };
+  auto storage = [&](const std::string &name, uint64_t offset) {
+    if (const auto native = native_arrays.find(name);
+        native != native_arrays.end() && native->second.strides)
+      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
+    const auto &array = array_argument(name);
     uint64_t element_bytes = 0;
     uint64_t bytes;
     if (array.elem_type == TI_DATA_TYPE_UNKNOWN) {
@@ -2044,6 +2103,10 @@ static TiPreparedExecution prepare_execution_plan_impl(
       throw MemoryBindingError(
           "Execution memory offset exceeds ndarray extent");
     const auto allocation = rt.get_memory(array.memory, prepared_external_access);
+    // External dense members carry strides on the allocation even before
+    // a native operation or constraint has populated native_arrays.
+    if (allocation.dense_layout)
+      throw MemoryBindingError("Execution memory operation requires packed storage: " + name);
     prepared->memories.push_back(array.memory);
     return Storage{
         allocation.allocation.get_ptr(allocation.byte_offset + offset),
@@ -2053,8 +2116,10 @@ static TiPreparedExecution prepare_execution_plan_impl(
       [&](const std::string &slot) -> const NativeArrayBinding & {
     auto found = native_arrays.find(slot);
     if (found == native_arrays.end()) {
-      storage(slot, 0);
-      const auto &array = arguments.at(slot)->value.ndarray;
+      // Native operands retain their affine mapping. Only raw byte
+      // operations require a single contiguous storage range.
+      const auto &array = array_argument(slot);
+      prepared->memories.push_back(array.memory);
       found =
           native_arrays
               .emplace(slot, capi::bind_native_array(rt, array, prepared_external_access))
@@ -2274,6 +2339,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
   std::function<bool(const std::vector<aot::ExecutionPlan::Operation> &,
                      std::vector<FixedExecution::Operation> &)>
       bind_steps;
+  capi::PlanArrayViews plan_views;
   bool preparing_initialization = true;
   bind_steps = [&](const std::vector<aot::ExecutionPlan::Operation> &sequence,
                    std::vector<FixedExecution::Operation> &operations) {
@@ -2386,6 +2452,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
           throw MemoryBindingError("Execution plan kernel was not exported: " +
                                    kernel->entry);
         std::vector<TiArgument> kernel_args;
+        kernel_args.reserve(kernel->arguments.size());
         std::vector<TiNdArrayBinding> kernel_bindings;
         std::map<uint32_t, std::shared_ptr<NativeResource>> kernel_resources;
         const auto &parameters =
@@ -2424,11 +2491,13 @@ static TiPreparedExecution prepare_execution_plan_impl(
             kernel_bindings.data(),
             kernel->bounded_range && !kernel->bounded_range->cuda,
             kernel_resources, prepared_external_access,
-            prepared->snode_instance ? prepared->snode_instance->kernel_view(kernel->entry) : nullptr);
+            prepared->snode_instance ? prepared->snode_instance->kernel_view(kernel->entry) : nullptr,
+            &plan_views);
         if (!bound)
           return false;
         std::vector<SubmissionParameterPatch> patches;
-        for (std::size_t i = 0; i < kernel->arguments.size(); ++i) {
+        for (std::size_t i = 0;
+             !parameter_slots.empty() && i < kernel->arguments.size(); ++i) {
           const auto &name = kernel->arguments[i];
           const auto slot = parameter_slots.find(name);
           if (slot == parameter_slots.end())
@@ -2480,7 +2549,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
             throw MemoryBindingError("Exact bounded launch backend mismatch");
           const auto &extent = array_binding(range.extent);
           validate_native_array_layout(extent, {{2}, {}, 4, 4, true, "i32"});
-          if (extent.scalar_type != PrimitiveType::i32 || extent.bytes != 8)
+          if (extent.strides || extent.scalar_type != PrimitiveType::i32 || extent.bytes != 8)
             throw MemoryBindingError(
                 "Exact bounded extent requires a packed i32[2]");
           bounded_extent = extent.pointer;
@@ -2505,7 +2574,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
           if (rt.arch != taichi::Arch::vulkan)
             throw MemoryBindingError("Vulkan indirect launch requires Vulkan");
           const auto &packet = array_binding(*kernel->indirect_packet);
-          if (packet.scalar_type != PrimitiveType::u32 || !packet.element_shape.empty() ||
+          if (packet.strides || packet.scalar_type != PrimitiveType::u32 || !packet.element_shape.empty() ||
               packet.shape.size() != 1 || packet.shape[0] < 3 ||
               packet.bytes < 3 * sizeof(std::uint32_t) || packet.pointer.offset % 4)
             throw MemoryBindingError(

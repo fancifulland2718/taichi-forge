@@ -199,12 +199,14 @@ size_t StructType::get_element_offset(const std::vector<int> &indices) const {
     } else {
       auto *struct_type = type_now->as<StructType>();
       const auto &elements = struct_type->elements_;
-      TI_ASSERT(ind < (int)elements.size());
-      // These are existential checks. Sized kernel ABIs normally prove this
-      // at the first pointer or nonzero offset; scanning every sibling for
-      // every argument makes wide captures needlessly quadratic.
-      const bool uses_declared_offsets = std::any_of(
-          elements.begin(), elements.end(), [](const auto &element) {
+      TI_ASSERT(ind >= 0 && ind < (int)elements.size());
+      // A nonzero slot proves this layout is explicit. The first slot
+      // also needs no search: implicit alignment always starts at zero.
+      // Only a later zero can depend on another member (including nested
+      // pointers), so keep the whole-structure test for that case.
+      const bool uses_declared_offsets =
+          ind == 0 || elements[ind].offset != 0 ||
+          std::any_of(elements.begin(), elements.end(), [](const auto &element) {
             return element.offset != 0 || contains_pointer_type(element.type);
           });
       if (uses_declared_offsets) {

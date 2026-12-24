@@ -109,6 +109,18 @@ def test_cold_setup_keeps_host_boundaries_and_independent_instance_state(tmp_pat
             component.inputs(setup="missing")
         with pytest.raises(ValueError, match="not both"):
             component.inputs(initialization=True, setup="unpack")
+        # Inspect each phase before creating either world. Consumer edits
+        # must not affect the cached declarations or either preparation.
+        component.inputs(setup="unpack")["values"]["gain"].clear()
+        assert component.inputs(setup="unpack")["values"]["gain"]
+        assert component.inputs()["arguments"] == {}
+
+        class NoRescan(dict):
+            def items(self):
+                raise AssertionError("revisited unrelated component bindings")
+
+        contract = component._binding_contract
+        contract["bindings"] = NoRescan(contract["bindings"])
         with component.instantiate(dict(n=11)) as first, component.instantiate(dict(n=17)) as second:
             expected = []
             for instance, n, gain, bias in ((first, 11, 5, 7), (second, 17, 13, 19)):
@@ -118,6 +130,8 @@ def test_cold_setup_keeps_host_boundaries_and_independent_instance_state(tmp_pat
                 instance.initialize(dict(seed=seed.tobytes()))
                 # 'later' is intentionally absent. Only this entry's resources
                 # are needed; the final initializer still requires the full state.
+                with pytest.raises(ValueError, match="value/explicit"):
+                    instance.run_setup("unpack", values=dict(bias=bias))
                 instance.run_setup("unpack", values=dict(gain=gain))
                 np.testing.assert_array_equal(read(instance, "response"), (seed + gain) * 2)
                 with pytest.raises(ValueError, match="initialize_state"):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as C
 import json
 import math
+import weakref
 from pathlib import Path
 
 _MAX_EXECUTION_PLAN_VERSION = 29
@@ -249,6 +250,17 @@ class ExecutionPlan:
             raise ValueError("Execution plan requires a nonempty operation array")
         if "initialization" in document and not document["initialization"]:
             raise ValueError("Execution initialization must be a nonempty operation array")
+
+        self.binding_strategy = document.get("binding_strategy")
+        from ._submission_recipe import validate_submission_recipe
+
+        validate_submission_recipe(document.get("submission_recipe"), operations, self.binding_strategy)
+        if self.binding_strategy is not None:
+            for operation in operations:
+                if isinstance(operation, dict) and (
+                    operation.get("kind") in ("branch", "while", "cuda_parallel", "vulkan_parallel") or "launch" in operation
+                ):
+                    raise ValueError("CUDA binding frames require a flat fixed replay sequence")
 
         def validate_flat_kernels(regions):
             if any(item["kind"] != "kernel" or "launch" in item for region in regions for item in region):
@@ -588,20 +600,15 @@ class ExecutionPlan:
                         _name(column["output"])
                         arguments.update((column["values"], column["output"]))
 
-        self.binding_strategy = document.get("binding_strategy")
-        from ._submission_recipe import validate_submission_recipe
-
-        validate_submission_recipe(document.get("submission_recipe"), operations, self.binding_strategy)
-        if self.binding_strategy is not None:
-            for operation in operations:
-                if isinstance(operation, dict) and (
-                    operation.get("kind") in ("branch", "while", "cuda_parallel", "vulkan_parallel") or "launch" in operation
-                ):
-                    raise ValueError("CUDA binding frames require a flat fixed replay sequence")
-        validate_steps(operations)
-        replay = set(arguments)
-        if "initialization" in document:
-            validate_steps(document["initialization"])
+        try:
+            validate_steps(operations)
+            replay = set(arguments)
+            if "initialization" in document:
+                validate_steps(document["initialization"])
+        finally:
+            # Recursive visitor captures the plan through validate_lowering.
+            # Drop its self-reference even when a nested region is rejected.
+            del validate_steps
         self.kernel_entries = tuple(dict.fromkeys(kernels))
         self.argument_names = external_arguments(
             document.get("resources", []), document.get("gradients", {}), arguments
@@ -743,6 +750,27 @@ class ExecutionPlan:
 
         if name not in self.argument_names:
             raise ValueError("Value factory requires a public plan argument")
+        from ._runtime import Module
+
+        if type(module) is Module and type(self) is ExecutionPlan and type(name) is str:
+            # Only actual loaded code and a frozen plan establish this ABI.
+            # Keep neither plan nor user buffers alive through the module.
+            with module._runtime._lock:
+                if not hasattr(module, "_plan_value_layouts"):
+                    module._plan_value_layouts = weakref.WeakKeyDictionary()
+                cache = module._plan_value_layouts
+                spec = cache.get(self, {}).get(name)
+                if spec is None:
+                    spec = self._value_layout(module, name)
+                    cache.setdefault(self, {})[name] = spec
+                else:
+                    module._check()
+        else:
+            spec = self._value_layout(module, name)
+        # Encode and validate each caller's payload outside the lookup lock.
+        return _BoundValue(*spec, value)
+
+    def _value_layout(self, module, name):
         first = None
         signature = None
         for kernel, arguments in self._kernel_argument_uses(module):
@@ -759,7 +787,7 @@ class ExecutionPlan:
                     signature, first = current, (layout, index)
         if first is None:
             raise ValueError("Plan argument has no value kernel use")
-        return _BoundValue(*first, value)
+        return first
 
     def _prepare(self, module, arguments, *, gradients=None, source=None, execution_domain=None,
                  mutable_parameters=(), snode_instance=None):
@@ -824,7 +852,10 @@ class ExecutionPlan:
                 replay_owners.append(snode_instance)
                 persistent_owners.append(snode_instance)
 
-            def bind(name, value):
+            # Fill the final array directly. ctypes retains the encoded names
+            # and pointer payloads on this array through the native call.
+            native = (abi.NamedArgument * len(arguments))()
+            for index, (name, value) in enumerate(arguments.items()):
                 retained = []
                 argument = _argument(runtime, value, retained)
                 if name in self._retained_argument_names:
@@ -835,9 +866,9 @@ class ExecutionPlan:
                     isinstance(value, NativeResource) and name in self._replay_argument_names
                 ):
                     persistent_owners.extend(retained)
-                return abi.NamedArgument(_name(name), argument)
-
-            native = (abi.NamedArgument * len(arguments))(*[bind(name, value) for name, value in arguments.items()])
+                slot = native[index]
+                slot.name = _name(name)
+                slot.argument = argument
             submission_parameters.configure(native)
             bindings = [
                 binding for name, value in arguments.items()

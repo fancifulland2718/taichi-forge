@@ -148,7 +148,7 @@ class _LocalWorkspace:
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_component_local_tensors_are_private_to_prepared_invocations(tmp_path):
+def test_component_local_tensors_are_private_to_prepared_invocations(tmp_path, monkeypatch):
     producer = _LocalWorkspace(7, 3)
     root = Component.from_owner(producer).compile_graph(
         producer.record, initializer=producer.initialize, operations={"twice": producer.record})
@@ -170,6 +170,28 @@ def test_component_local_tensors_are_private_to_prepared_invocations(tmp_path):
             for instance in (first, second):
                 instance.initialize(zero=component.contract["resources"])
                 instance.initialize_state(values=dict(tail=1))
+            from taichi_forge_runtime.aot import ExecutionPlan
+
+            snapshots = []
+            original = ExecutionPlan.with_argument_resources
+
+            def observe(plan, resources):
+                snapshots.append(resources)
+                return original(plan, resources)
+
+            monkeypatch.setattr(ExecutionPlan, "with_argument_resources", observe)
+            with first.prepare(values=dict(bias=9, tail=1)) as previous:
+                with first.prepare(values=dict(bias=2, tail=1)):
+                    assert len(snapshots) == 1
+                with first.prepare(values=dict(bias=2, tail=3)):
+                    assert len(snapshots) == 2
+                with first.prepare(values=dict(bias=2, tail=1)):
+                    assert len(snapshots) == 3
+                # The oldest binding remains usable after both replacements.
+                previous.run()
+                runtime.wait()
+                assert np.frombuffer(first.resource("result").read(), np.int32)[1] != 0
+            first.initialize_state(values=dict(tail=1), reset=True)
             # Separate prepares, even on one instance, own their scratch and
             # scalar snapshots. Closing one binding must not retire the others.
             with first.prepare(values=dict(bias=2, tail=1)) as one, first.prepare(values=dict(bias=7, tail=3)) as newer, \

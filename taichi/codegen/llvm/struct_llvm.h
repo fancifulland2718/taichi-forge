@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_map>
+
 // Codegen for the hierarchical data structure (LLVM)
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 #include "taichi/codegen/llvm/llvm_codegen_utils.h"
@@ -29,7 +31,8 @@ class StructCompilerLLVM : public StructCompiler, public LLVMModuleBuilder {
 
   // Shared layout authority for ordinary Field trees and parameterized dense
   // groups. Does not generate accessors or publish a fixed-tree module.
-  void run_layout(SNode &node);
+  // Only a consumer of the LLVM module needs type stub declarations.
+  void run_layout(SNode &node, bool emit_stubs = true);
 
   llvm::Function *create_function(llvm::FunctionType *ft,
                                   std::string func_name);
@@ -49,6 +52,11 @@ class StructCompilerLLVM : public StructCompiler, public LLVMModuleBuilder {
   static llvm::Type *get_llvm_element_type(llvm::Module *module, SNode *snode);
 
  private:
+  using NodeTypes = std::unordered_map<SNode *, llvm::Type *>;
+  void build_node_type(SNode &snode,
+                       const llvm::DataLayout &layout,
+                       NodeTypes *local_types);
+
   Arch arch_;
   const CompileConfig &config_;
   TaichiLLVMContext *const tlctx_;

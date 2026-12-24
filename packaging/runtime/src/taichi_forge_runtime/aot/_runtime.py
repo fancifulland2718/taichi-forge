@@ -99,8 +99,12 @@ def _shape(value):
     return values
 
 
-def _native_shape(shape):
-    return abi.Shape(len(shape), (abi.UInt * 16)(*shape))
+def _write_native_shape(target, shape):
+    # Shapes are inline integers in a fresh, zeroed descriptor. Assigning
+    # nested ctypes arrays also builds a Python ownership tree for each one.
+    target.dim_count = len(shape)
+    if shape:
+        target.dims[:len(shape)] = shape
 
 
 def _name(value):
@@ -151,6 +155,7 @@ class Runtime:
             raise TypeError("debug must be a boolean")
         self._lock = threading.RLock()
         self._borrower = None
+        self._debug = debug
         self._ndarray_importer = None
         self._dense_view_importer = None
         self._texture_importer = None
@@ -988,12 +993,50 @@ class NdArray:
 
     def _descriptor(self, runtime):
         self._check_binding(runtime)
-        return abi.NdArray(
-            self._memory._handle,
-            _native_shape(self.shape),
-            _native_shape(self.element_shape),
-            self._code,
-        )
+        result = abi.NdArray()
+        result.memory = self._memory._handle
+        _write_native_shape(result.shape, self.shape)
+        _write_native_shape(result.elem_shape, self.element_shape)
+        result.elem_type = self._code
+        return result
+
+    @staticmethod
+    def _try_transfer_batch(runtime, arrays, buffers, *, to_device):
+        """Synchronous component IO under the runtime lock. False means no IO."""
+        count = len(arrays)
+        if count < 2 or count != len(buffers) or runtime.arch != "cuda" or runtime._borrower is not None:
+            return False
+        function = runtime._api.ndarray_batch_transfer(to_device)
+        if function is None:
+            return False
+        descriptors = (abi.NdArray * count)()
+        pointers = (C.c_void_p * count)()
+        sizes = (C.c_uint64 * count)()
+        # Keep buffer exports pinned through the native wait and transfer.
+        views = []
+        for i, (array, buffer) in enumerate(zip(arrays, buffers)):
+            if (type(array) is not NdArray or not isinstance(array.dtype, str)
+                    or not array.nbytes or array._memory._handle is None):
+                return False
+            if to_device and type(buffer) is bytes:
+                if len(buffer) != array.nbytes:
+                    return False
+                pointers[i] = C.cast(buffer, C.c_void_p)
+            else:
+                try:
+                    view = memoryview(buffer)
+                except (ValueError, TypeError, BufferError):
+                    return False
+                if view.readonly or not view.c_contiguous or view.nbytes != array.nbytes:
+                    return False
+                views.append(view)
+                pointers[i] = C.addressof(C.c_char.from_buffer(view))
+            descriptors[i] = array._descriptor(runtime)
+            sizes[i] = array.nbytes
+        if not runtime._api.call(function, runtime._handle, count, descriptors, pointers, sizes):
+            return False
+        runtime._pending.clear()
+        return True
 
     def _transfer(self, buffer, *, to_device):
         view = memoryview(buffer)
@@ -1290,18 +1333,21 @@ class Module(_Resource):
         return plan.prepare(self, arguments, gradients=gradients, execution_domain=execution_domain,
                             mutable_parameters=mutable_parameters, snode_instance=snode_instance)
 
-    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None):
+    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None,
+                               execution_domain=None):
         """Share code while preparing independent resources and result leases.
 
         ``arguments`` are shared external bindings. ``arrays`` maps each private
         binding name to Runtime.ndarray keyword arguments; ``gradients`` maps
         primal binding names to gradient binding names. Private resources in the
-        plan are also rebuilt for each slot. No additional device streams are
-        created and shared external providers retain their existing contracts.
+        plan are also rebuilt for each slot. Optionally use one caller-owned
+        execution_domain for all slots and call pool.initialize() before use.
+        Shared external providers retain their existing contracts.
         """
         from ._workspace import WorkspacePool
 
-        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients)
+        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients,
+                             execution_domain=execution_domain)
 
     def kernel(self, name):
         with self._runtime._lock:

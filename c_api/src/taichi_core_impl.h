@@ -163,6 +163,7 @@ class NativeResourceRegistry;
 struct SubmissionCompletionState;
 struct BoundKernelArguments;
 struct DenseSNodeGroup;
+struct DenseSNodeLayout;
 }  // namespace capi
 
 class Runtime {
@@ -208,6 +209,9 @@ class Runtime {
     std::shared_ptr<taichi::lang::ExternalSynchronizationDomain>
         external_access;
     bool live{true};
+    // Non-owning list of this loan's registered handles under memory_mutex_.
+    // Invalidated shells stay linked until their individual late closes.
+    TiMemory first{TI_NULL_HANDLE};
   };
   struct MemoryAllocation {
     taichi::lang::DeviceAllocation allocation;
@@ -233,7 +237,12 @@ class Runtime {
 
  private:
   mutable std::mutex memory_mutex_;
-  std::unordered_map<TiMemory, MemoryAllocation> memories_;
+  // Links belong to the registry, never to snapshots returned by get_memory.
+  struct RegisteredMemory : MemoryAllocation {
+    TiMemory previous{TI_NULL_HANDLE};
+    TiMemory next{TI_NULL_HANDLE};
+  };
+  std::unordered_map<TiMemory, RegisteredMemory> memories_;
   std::unordered_map<TiKernel, KernelBinding> kernels_;
   std::unordered_map<TiComputeGraph, GraphBinding> graphs_;
   std::unordered_map<TiNdArrayLayout, LayoutBinding> layouts_;
@@ -259,6 +268,10 @@ class Runtime {
 
   explicit Runtime(taichi::Arch arch);
   std::unordered_map<TiMemory, std::shared_ptr<capi::DenseSNodeGroup>> dense_groups_;
+  // Only live groups own compiled layouts. Never share allocations here.
+  std::map<std::pair<std::string, std::string>,
+           std::weak_ptr<const capi::DenseSNodeLayout>>
+      dense_layouts_;
   virtual std::size_t compile_dense_snode_layout(taichi::lang::SNode &root);
   virtual std::pair<taichi::lang::DeviceAllocation, std::shared_ptr<void>>
   allocate_dense_snode_storage(std::size_t size);

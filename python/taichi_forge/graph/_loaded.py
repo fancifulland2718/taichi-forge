@@ -540,7 +540,7 @@ class LoadedComponentExecutable(LoadedPlanExecutable):
     """
 
     def __init__(self, instance, *, values=None, dimensions=None, arguments=None, execution="preserve"):
-        from taichi_forge_runtime.aot._component import ComponentInstance
+        from taichi_forge_runtime.aot._component import Component, ComponentInstance
 
         if not isinstance(instance, ComponentInstance):
             raise TypeError("dispatch_loaded_component requires a loaded component Instance")
@@ -554,7 +554,9 @@ class LoadedComponentExecutable(LoadedPlanExecutable):
             raise TaichiRuntimeError("dispatch_loaded_component requires a Runtime borrowed from the current Program")
         self.module_handle = self.module._handle
         self.validate_graph_lifetime()
-        contract = component.contract
+        # Instance binding only reads the public symbols. Keep custom
+        # component contracts on their original property path.
+        contract = component.contract_view() if type(component) is Component else component.contract
         self.component_name, self.name = contract["name"], contract["execution"]
         self.plan, self.execution = component._replay_plan, execution
         self.digest = hashlib.sha256(self.plan.to_json().encode("utf8")).hexdigest()

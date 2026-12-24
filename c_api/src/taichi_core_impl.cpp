@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <unordered_set>
 #include "argument_binding.h"
 
@@ -19,6 +20,7 @@
 #include "taichi/common/virtual_dir.h"
 #include "taichi/common/utils.h"
 #include "taichi/common/json.h"
+#include "taichi/runtime/native_array_contract.h"
 #include "taichi/runtime/vulkan_execution_domain.h"
 #ifdef TI_WITH_LLVM
 #include "taichi/rhi/cpu/cpu_device.h"
@@ -328,11 +330,17 @@ void Runtime::free_memory(TiMemory devmem) {
     if (found->second.owns_allocation)
       this->get().dealloc_memory(found->second.allocation);
     const auto borrowed = found->second.borrowed;
+    if (borrowed) {
+      const auto &entry = found->second;
+      if (entry.previous)
+        memories_.at(entry.previous).next = entry.next;
+      else
+        borrowed->first = entry.next;
+      if (entry.next)
+        memories_.at(entry.next).previous = entry.previous;
+    }
     memories_.erase(found);
-    if (borrowed && std::none_of(memories_.begin(), memories_.end(),
-                                 [&](const auto &entry) {
-                                   return entry.second.borrowed == borrowed;
-                                 })) {
+    if (borrowed && !borrowed->first) {
       borrowed->live = false;
       released_access = std::move(borrowed->external_access);
       released = std::move(borrowed->owner);
@@ -358,11 +366,21 @@ TiMemory Runtime::register_memory(taichi::lang::DeviceAllocation allocation,
     // machine's exhausted handle space instead of wrapping into a live token.
     const auto handle = reinterpret_cast<TiMemory>(new_handle_token());
     std::lock_guard<std::mutex> lock(memory_mutex_);
+    // Publish links only after insertion succeeds. References to unordered
+    // map elements remain stable across a rehash, unlike iterators.
+    auto *first = borrowed && borrowed->first ? &memories_.at(borrowed->first)
+                                              : nullptr;
     memories_.emplace(
-        handle, MemoryAllocation{
-                    allocation, size, base_offset, storage_owner, byte_offset,
-                    owns_allocation && !storage_owner && !borrowed, false, borrowed,
-                    std::move(dense_layout)});
+        handle, RegisteredMemory{
+                    {allocation, size, base_offset, storage_owner, byte_offset,
+                     owns_allocation && !storage_owner && !borrowed, false,
+                     borrowed, std::move(dense_layout)},
+                    TI_NULL_HANDLE, borrowed ? borrowed->first : TI_NULL_HANDLE});
+    if (borrowed) {
+      if (first)
+        first->previous = handle;
+      borrowed->first = handle;
+    }
     return handle;
   } catch (...) {
     // RHI import paths allocate their own wrapper too. Retire that wrapper;
@@ -405,9 +423,11 @@ void Runtime::retire_borrowed_memory(
   std::vector<TiMemory> handles;
   {
     std::lock_guard<std::mutex> lock(memory_mutex_);
-    for (const auto &[handle, memory] : memories_)
-      if (memory.borrowed == borrowed)
-        handles.push_back(handle);
+    // Snapshot before callbacks: retiring a dependent can itself close
+    // handles. Failed drains leave the remaining list available for retry.
+    for (auto handle = borrowed->first; handle;
+         handle = memories_.at(handle).next)
+      handles.push_back(handle);
   }
   // Do not revoke the generation or release backing ownership on a failed
   // drain. Retrying the original Program retirement remains safe.
@@ -957,6 +977,138 @@ taichi::lang::DevicePtr resolve_memory_slice(Runtime &runtime,
   return allocation.allocation.get_ptr(allocation.byte_offset + slice.offset);
 }
 
+// Merge small adjacent CUDA transfers only within one allocation. Disjoint
+// handles alone do not prove disjoint writes (including imported aliases).
+// If ranges overlap, retain the original ordered batch. Host destinations
+// are scattered in input order, even when their device ranges are reversed.
+std::optional<TiBool> transfer_adjacent(
+    Runtime &runtime,
+    const std::vector<taichi::lang::DevicePtr> &pointers,
+    const std::vector<size_t> &bytes,
+    const void **sources,
+    void **targets) {
+  using namespace taichi::lang;
+  // Bound temporary Host storage. Larger transfers already amortize the
+  // per-copy overhead and go directly through the same synchronous batch.
+  constexpr size_t max_staging = 1024 * 1024;
+  size_t total = 0;
+  for (auto size : bytes) {
+    if (size > max_staging - total)
+      return std::nullopt;
+    total += size;
+  }
+  struct Part {
+    uint64_t address;
+    size_t index;
+  };
+  std::vector<Part> order;
+  order.reserve(bytes.size());
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    const auto range =
+        resolve_native_storage_range(runtime.arch, pointers[i], bytes[i]);
+    order.push_back({range.memory_offset, i});
+  }
+  std::sort(order.begin(), order.end(), [](const Part &a, const Part &b) {
+    return a.address < b.address;
+  });
+  std::vector<DevicePtr> runs;
+  std::vector<size_t> lengths;
+  std::vector<size_t> offsets(bytes.size());
+  size_t cursor = 0;
+  uint64_t end = 0;
+  for (const auto &[address, i] : order) {
+    if (address < end)
+      return std::nullopt;
+    if (!runs.empty() && address == end &&
+        pointers[i].device == runs.back().device &&
+        pointers[i].alloc_id == runs.back().alloc_id &&
+        pointers[i].offset == runs.back().offset + lengths.back()) {
+      lengths.back() += bytes[i];
+    } else {
+      runs.push_back(pointers[i]);
+      lengths.push_back(bytes[i]);
+    }
+    offsets[i] = cursor;
+    cursor += bytes[i];
+    end = address + bytes[i];  // Overflow checked by range resolution.
+  }
+  if (runs.size() == bytes.size())
+    return std::nullopt;
+
+  std::vector<char> staging(total);
+  std::vector<const void *> inputs;
+  std::vector<void *> outputs;
+  cursor = 0;
+  for (auto length : lengths) {
+    if (sources)
+      inputs.push_back(staging.data() + cursor);
+    else
+      outputs.push_back(staging.data() + cursor);
+    cursor += length;
+  }
+  const auto count = static_cast<int>(runs.size());
+  if (sources) {
+    for (size_t i = 0; i < bytes.size(); ++i)
+      std::memcpy(staging.data() + offsets[i], sources[i], bytes[i]);
+    const auto status = check_transfer_result(upload_data(
+        runtime.get(), runs.data(), inputs.data(), lengths.data(), count));
+    return status == RhiResult::success ? TI_TRUE : TI_FALSE;
+  }
+  if (check_transfer_result(readback_data(runtime.get(), runs.data(),
+                                          outputs.data(), lengths.data(),
+                                          count)) != RhiResult::success)
+    return TI_FALSE;
+  for (size_t i = 0; i < bytes.size(); ++i)
+    std::memcpy(targets[i], staging.data() + offsets[i], bytes[i]);
+  return TI_TRUE;
+}
+
+TiBool try_transfer_ndarrays(TiRuntime handle,
+                             uint32_t count,
+                             const TiNdArray *arrays,
+                             const void **sources,
+                             void **targets,
+                             const uint64_t *sizes) {
+  using namespace taichi::lang;
+  TI_CAPI_TRY_CATCH_BEGIN();
+  if (!handle || !arrays || (!sources && !targets) || !sizes || !count ||
+      count > std::numeric_limits<int>::max())
+    throw MemoryBindingError("Invalid Host ndarray transfer batch");
+  auto &runtime = *reinterpret_cast<Runtime *>(handle);
+  if (runtime.arch != taichi::Arch::cuda)
+    return TI_FALSE;
+  std::lock_guard<std::recursive_mutex> lock(runtime.submission_mutex());
+  std::vector<DevicePtr> pointers;
+  std::vector<size_t> bytes;
+  pointers.reserve(count);
+  bytes.reserve(count);
+  // Validate all descriptors against their current owners before any IO.
+  // Resolve each member offset, never widen a transfer to its parent root.
+  for (uint32_t i = 0; i < count; ++i) {
+    if (capi::validated_ndarray_bytes(runtime, arrays[i]) != sizes[i] ||
+        sizes[i] > std::numeric_limits<size_t>::max())
+      throw MemoryBindingError("Host ndarray transfer size differs from its logical shape");
+    const auto memory = runtime.get_memory(arrays[i].memory);
+    if (!sizes[i] || memory.dense_layout)
+      return TI_FALSE;
+    if (!(sources ? sources[i] : targets[i]))
+      throw MemoryBindingError("Host ndarray transfer requires a buffer");
+    pointers.push_back(memory.allocation.get_ptr(memory.byte_offset));
+    bytes.push_back(static_cast<size_t>(sizes[i]));
+  }
+  runtime.wait();
+  if (auto result = transfer_adjacent(runtime, pointers, bytes, sources, targets))
+    return *result;  // Never retry a device error.
+  const auto status = check_transfer_result(
+      sources ? upload_data(runtime.get(), pointers.data(), sources, bytes.data(),
+                            static_cast<int>(count))
+              : readback_data(runtime.get(), pointers.data(), targets,
+                              bytes.data(), static_cast<int>(count)));
+  return status == RhiResult::success ? TI_TRUE : TI_FALSE;
+  TI_CAPI_TRY_CATCH_END();
+  return TI_FALSE;
+}
+
 void transfer_ndarray(Runtime &runtime, const TiNdArray &array, void *host,
                       uint64_t size, bool upload) {
   using namespace taichi::lang;
@@ -1210,6 +1362,22 @@ void ti_copy_ndarray_element_to_host_ext(TiRuntime runtime, void *target,
   transfer_ndarray_element(*reinterpret_cast<Runtime *>(runtime), *array, *index,
                            target, size, false);
   TI_CAPI_TRY_CATCH_END();
+}
+
+TiBool ti_try_copy_ndarrays_from_host_ext(TiRuntime runtime,
+                                          uint32_t count,
+                                          const TiNdArray *arrays,
+                                          const void **sources,
+                                          const uint64_t *sizes) {
+  return try_transfer_ndarrays(runtime, count, arrays, sources, nullptr, sizes);
+}
+
+TiBool ti_try_copy_ndarrays_to_host_ext(TiRuntime runtime,
+                                        uint32_t count,
+                                        const TiNdArray *arrays,
+                                        void **targets,
+                                        const uint64_t *sizes) {
+  return try_transfer_ndarrays(runtime, count, arrays, nullptr, targets, sizes);
 }
 
 void ti_copy_ndarray_from_host_ext(TiRuntime runtime, const TiNdArray *array,
