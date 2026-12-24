@@ -343,6 +343,12 @@ TiImage ti_import_vulkan_image(TiRuntime runtime,
   const auto &size = interop_info->extent;
   TI_CAPI_INVALID_ARGUMENT_RV(!size.width || !size.height || !size.depth ||
                               !interop_info->array_layer_count || !interop_info->mip_level_count);
+  TI_CAPI_INVALID_ARGUMENT_RV(interop_info->mip_level_count > 32 ||
+      !(std::max({size.width, size.height, size.depth}) >> (interop_info->mip_level_count - 1)));
+  TI_CAPI_INVALID_ARGUMENT_RV(
+      (interop_info->image_type == VK_IMAGE_TYPE_1D && size.height != 1) ||
+      (interop_info->image_type != VK_IMAGE_TYPE_3D && size.depth != 1) ||
+      (interop_info->image_type == VK_IMAGE_TYPE_3D && interop_info->array_layer_count != 1));
   TI_CAPI_NOT_SUPPORTED_IF_RV(interop_info->sample_count != VK_SAMPLE_COUNT_1_BIT);
   auto [status, format] = taichi::lang::vulkan::buffer_format_vk_to_ti(interop_info->format);
   TI_CAPI_NOT_SUPPORTED_IF_RV(status != taichi::lang::RhiResult::success);

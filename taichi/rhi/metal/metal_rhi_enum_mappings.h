@@ -223,8 +223,7 @@ BufferFormat mtl2format(MTLPixelFormat format) {
   };
   auto it = std::find_if(map.begin(), map.end(),
                          [&format](auto &&p) { return p.second == format; });
-  RHI_ASSERT(it != map.end());
-  return it->first;
+  return it == map.end() ? BufferFormat::unknown : it->first;
 }
 MTLTextureType dimension2mtl(ImageDimension dimension) {
   static const std::map<ImageDimension, MTLTextureType> map = {

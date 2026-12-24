@@ -984,7 +984,15 @@ TiImage ti_allocate_image(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL_RV(runtime);
   TI_CAPI_ARGUMENT_NULL_RV(allocate_info);
 
-  TI_CAPI_NOT_SUPPORTED_IF_RV(allocate_info->mip_level_count > 1);
+  const auto &extent = allocate_info->extent;
+  TI_CAPI_INVALID_ARGUMENT_RV(!extent.width || !extent.height || !extent.depth ||
+                              !extent.array_layer_count || !allocate_info->mip_level_count);
+  const auto max_extent = std::max({extent.width, extent.height, extent.depth});
+  TI_CAPI_INVALID_ARGUMENT_RV(allocate_info->mip_level_count > 32 ||
+                              !(max_extent >> (allocate_info->mip_level_count - 1)));
+  TI_CAPI_INVALID_ARGUMENT_RV(allocate_info->format == TI_FORMAT_UNKNOWN ||
+      (allocate_info->dimension == TI_IMAGE_DIMENSION_1D && extent.height != 1) ||
+      (allocate_info->dimension != TI_IMAGE_DIMENSION_3D && extent.depth != 1));
   TI_CAPI_NOT_SUPPORTED_IF_RV(allocate_info->extent.array_layer_count > 1);
 
   taichi::lang::ImageAllocUsage usage{};
@@ -1023,6 +1031,8 @@ TiImage ti_allocate_image(TiRuntime runtime,
   }
 
   taichi::lang::ImageParams params{};
+  TI_CAPI_NOT_SUPPORTED_IF_RV(allocate_info->dimension > TI_IMAGE_DIMENSION_3D);
+  params.mip_levels = allocate_info->mip_level_count;
   params.x = allocate_info->extent.width;
   params.y = allocate_info->extent.height;
   params.z = allocate_info->extent.depth;
@@ -1582,7 +1592,49 @@ void ti_copy_image_device_to_device(TiRuntime runtime,
   auto &dst = runtime2->resolve_image(dst_image->image);
   auto &src = runtime2->resolve_image(src_image->image);
 
+  if (!dst.transfer_dst || !src.transfer_src ||
+      src.format == TI_FORMAT_UNKNOWN || src.format == TI_FORMAT_DEPTH24STENCIL8 ||
+      (runtime2->arch != taichi::Arch::vulkan && runtime2->arch != taichi::Arch::metal)) {
+    ti_set_last_error(TI_ERROR_NOT_SUPPORTED, "Unsupported image copy usage or aspect");
+    return;
+  }
+  TI_CAPI_INVALID_ARGUMENT(src.format != dst.format);
+  // Whole-image layout tracking cannot represent simultaneous transfer source
+  // and destination layouts, including two imported aliases of one image.
+  if (src.storage == dst.storage) {
+    ti_set_last_error(TI_ERROR_NOT_SUPPORTED, "Same-storage image copy");
+    return;
+  }
+  auto valid = [](const Runtime::ImageRecord &record, const TiImageSlice &slice) {
+    const auto level = slice.mip_level;
+    if (level >= record.levels || level >= 32)
+      return false;
+    auto fits = [](uint32_t start, uint32_t count, uint32_t limit) {
+      return count && start <= limit && count <= limit - start;
+    };
+    auto axis = [&](uint32_t start, uint32_t length, uint32_t size) {
+      return start <= INT32_MAX && fits(start, length, std::max(1u, size >> level));
+    };
+    return axis(slice.offset.x, slice.extent.width, record.extent.width) &&
+           axis(slice.offset.y, slice.extent.height, record.extent.height) &&
+           axis(slice.offset.z, slice.extent.depth, record.extent.depth) &&
+           fits(slice.offset.array_layer_offset, slice.extent.array_layer_count,
+                record.extent.array_layer_count);
+  };
+  TI_CAPI_INVALID_ARGUMENT(!valid(src, *src_image) || !valid(dst, *dst_image));
+
   taichi::lang::ImageCopyParams params{};
+  params.source_offset = {int32_t(src_image->offset.x), int32_t(src_image->offset.y),
+                          int32_t(src_image->offset.z)};
+  params.destination_offset = {int32_t(dst_image->offset.x), int32_t(dst_image->offset.y),
+                               int32_t(dst_image->offset.z)};
+  params.source_mip_level = src_image->mip_level;
+  params.destination_mip_level = dst_image->mip_level;
+  params.source_base_layer = src_image->offset.array_layer_offset;
+  params.destination_base_layer = dst_image->offset.array_layer_offset;
+  params.layer_count = dst_image->extent.array_layer_count;
+  params.image_aspect_flag =
+      (src.format == TI_FORMAT_DEPTH16 || src.format == TI_FORMAT_DEPTH32F) ? 2u : 1u;
   params.width = dst_image->extent.width;
   params.height = dst_image->extent.height;
   params.depth = dst_image->extent.depth;

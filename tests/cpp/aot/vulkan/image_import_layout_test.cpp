@@ -58,13 +58,16 @@ class ImportCalls {
   explicit ImportCalls(taichi::lang::vulkan::VulkanDevice &device)
       : table_(const_cast<VolkDeviceTable &>(device.vk_device().functions())),
         barrier_(table_.vkCmdPipelineBarrier),
+        copy_(table_.vkCmdCopyImage),
         create_view_(table_.vkCreateImageView) {
     EXPECT_EQ(active_, nullptr);
     active_ = this;
+    table_.vkCmdCopyImage = copy_image;
     table_.vkCmdPipelineBarrier = barrier;
     table_.vkCreateImageView = create_view;
   }
   ~ImportCalls() {
+    table_.vkCmdCopyImage = copy_;
     table_.vkCmdPipelineBarrier = barrier_;
     table_.vkCreateImageView = create_view_;
     active_ = nullptr;
@@ -74,8 +77,15 @@ class ImportCalls {
   VkImageLayout first_new{VK_IMAGE_LAYOUT_UNDEFINED};
   uint32_t image_barriers{0};
   uint32_t view_creations{0};
+  uint32_t copies{0};
 
  private:
+  static VKAPI_ATTR void VKAPI_CALL copy_image(
+      VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
+      VkImage dst, VkImageLayout dst_layout, uint32_t n, const VkImageCopy *regions) {
+    ++active_->copies;
+    active_->copy_(cmd, src, src_layout, dst, dst_layout, n, regions);
+  }
   static VKAPI_ATTR void VKAPI_CALL barrier(
       VkCommandBuffer commands,
       VkPipelineStageFlags source,
@@ -110,6 +120,7 @@ class ImportCalls {
   }
   VolkDeviceTable &table_;
   PFN_vkCmdPipelineBarrier barrier_;
+  PFN_vkCmdCopyImage copy_;
   PFN_vkCreateImageView create_view_;
   inline static thread_local ImportCalls *active_{nullptr};
 };
@@ -144,6 +155,125 @@ TEST_F(CapiTest, VulkanImageImportRejectsLayoutBeforeCreatingView) {
                      TI_FORMAT_RGBA8, true);
   ASSERT_TAICHI_SUCCESS();
   EXPECT_EQ(calls.view_creations, 1u);
+}
+
+TEST_F(CapiTest, VulkanImageSliceBoundsAndPixels) {
+  using namespace taichi::lang;
+  if (!ti::is_arch_available(TI_ARCH_VULKAN)) GTEST_SKIP();
+  ti::Runtime runtime(TI_ARCH_VULKAN);
+  auto &rt = *reinterpret_cast<Runtime *>(runtime.runtime());
+  auto &device = static_cast<vulkan::VulkanDevice &>(rt.get());
+  auto *stream = device.get_compute_stream();
+  auto owner = runtime.allocate_texture2d(8, 8, TI_FORMAT_RGBA8, TI_NULL_HANDLE);
+  auto native = std::get<0>(device.get_vk_image(devimg2devalloc(rt, owner.image())));
+  VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  create.imageType = VK_IMAGE_TYPE_2D;
+  create.extent = {8, 8, 1};
+  create.format = VK_FORMAT_R8G8B8A8_UNORM;
+  create.mipLevels = 2;
+  create.arrayLayers = 3;
+  create.samples = VK_SAMPLE_COUNT_1_BIT;
+  create.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT;
+  VmaAllocationCreateInfo alloc{};
+  alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+  auto make = [&] {
+    return vkapi::create_image(device.vk_device(), native->allocator, &create, &alloc);
+  };
+  auto a = make(), b = make();
+  auto wrap = [&](VkImage image) {
+    TiVulkanImageInteropInfo info{};
+    info.image = image;
+    info.image_type = create.imageType;
+    info.format = create.format;
+    info.extent = create.extent;
+    info.mip_level_count = create.mipLevels;
+    info.array_layer_count = create.arrayLayers;
+    info.sample_count = create.samples;
+    info.usage = create.usage;
+    return ti_import_vulkan_image(runtime, &info, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                  VK_IMAGE_LAYOUT_UNDEFINED);
+  };
+  auto src = wrap(a->image), dst = wrap(b->image);
+  ASSERT_NE(src, nullptr);
+  ASSERT_NE(dst, nullptr);
+  auto source = devimg2devalloc(rt, src);
+  auto target = devimg2devalloc(rt, dst);
+  std::array<uint32_t, 48> pixels{}, actual{};
+  for (size_t i = 0; i < pixels.size(); ++i)
+    pixels[i] = uint32_t(i + 1);
+  size_t bytes = sizeof(pixels);
+  auto [buffer, result] = device.allocate_memory_unique(
+      {bytes, false, false, false, AllocUsage::Storage});
+  ASSERT_EQ(result, RhiResult::success);
+  auto ptr = buffer->get_ptr();
+  BufferImageCopyParams copy;
+  copy.buffer_row_length = copy.buffer_image_height = 4;
+  copy.image_mip_level = 1;
+  copy.image_extent = {4, 4, 1};
+  copy.image_layer_count = 3;
+  auto seed = [&](DeviceAllocation image, const void *data) {
+    ASSERT_EQ(device.upload_data(&ptr, &data, &bytes, 1), RhiResult::success);
+    auto [cmd, ok] = stream->new_command_list_unique();
+    ASSERT_EQ(ok, RhiResult::success);
+    cmd->buffer_barrier(ptr);
+    cmd->image_transition(image, ImageLayout::undefined, ImageLayout::transfer_dst);
+    cmd->buffer_to_image(image, ptr, ImageLayout::transfer_dst, copy);
+    stream->submit_synced(cmd.get());
+  };
+  seed(source, pixels.data());
+  seed(target, actual.data());
+  ti_track_image_ext(runtime, src, TI_IMAGE_LAYOUT_TRANSFER_DST);
+  ti_track_image_ext(runtime, dst, TI_IMAGE_LAYOUT_TRANSFER_DST);
+  TiImageSlice from{src, {1, 1, 0, 0}, {2, 2, 1, 2}, 1};
+  TiImageSlice to{dst, {2, 2, 0, 1}, {2, 2, 1, 2}, 1};
+  ImportCalls calls(device);
+  calls.observed_image = b->image;
+  for (int i = 0; i < 8; ++i) {
+    auto x = from, y = to;
+    switch (i) {
+      case 0: x.offset.x = UINT32_MAX; break;
+      case 1: y.offset.y = 3; break;
+      case 2: x.offset.z = 1; break;
+      case 3: y.mip_level = 32; break;
+      case 4: x.extent.width = y.extent.width = 0; break;
+      case 5: y.offset.array_layer_offset = UINT32_MAX; break;
+      case 6: x.extent.array_layer_count = y.extent.array_layer_count = 0; break;
+      case 7: y.extent.depth = 2; break;
+    }
+    ti_copy_image_device_to_device(runtime, &y, &x);
+    EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  }
+  ti_copy_image_device_to_device(runtime, &to, &to);
+  EXPECT_TAICHI_ERROR(TI_ERROR_NOT_SUPPORTED);
+  auto other = runtime.allocate_texture2d(8, 8, TI_FORMAT_R32F, TI_NULL_HANDLE);
+  TiImageSlice different{other.image(), {0, 0, 0, 0}, {2, 2, 1, 1}, 0};
+  auto single = to;
+  single.extent.array_layer_count = 1;
+  ti_copy_image_device_to_device(runtime, &single, &different);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  EXPECT_EQ(calls.copies, 0u);
+  EXPECT_EQ(calls.image_barriers, 0u);
+  EXPECT_FALSE(rt.resolve_image(dst).pending);
+  ti_copy_image_device_to_device(runtime, &to, &from);
+  ti_free_image(runtime, src);
+  runtime.wait();
+  ASSERT_TAICHI_SUCCESS();
+  EXPECT_EQ(calls.copies, 1u);
+  EXPECT_EQ(calls.first_old, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  auto [cmd, ok] = stream->new_command_list_unique();
+  ASSERT_EQ(ok, RhiResult::success);
+  cmd->image_to_buffer(ptr, target, ImageLayout::transfer_src, copy);
+  cmd->buffer_barrier(ptr);
+  stream->submit_synced(cmd.get());
+  void *output = actual.data();
+  ASSERT_EQ(device.readback_data(&ptr, &output, &bytes), RhiResult::success);
+  for (int i = 0; i < 48; ++i) {
+    const bool touched = i >= 16 && (i % 16) >= 8 && i % 4 >= 2;
+    EXPECT_EQ(actual[i], touched ? pixels[i - 21] : 0u) << i;
+  }
+  ti_free_image(runtime, dst);
+  ASSERT_TAICHI_SUCCESS();
 }
 
 TEST_F(CapiTest, VulkanImageLifetime) {

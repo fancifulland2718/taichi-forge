@@ -1288,6 +1288,7 @@ DeviceAllocation MetalDevice::create_image(const ImageParams &params) {
   desc.height = params.y;
   desc.depth = params.z;
   desc.arrayLength = 1;
+  desc.mipmapLevelCount = params.mip_levels;
   desc.pixelFormat = format2mtl(params.format);
   desc.textureType = dimension2mtl(params.dimension);
   desc.usage = usage2mtl(params.usage);
@@ -1296,6 +1297,8 @@ DeviceAllocation MetalDevice::create_image(const ImageParams &params) {
 
   [desc release];
 
+  if (!mtl_texture)
+    throw std::runtime_error("Metal texture allocation failed");
   MetalImage &alloc = image_allocs_.acquire(mtl_texture);
 
   DeviceAllocation out{};

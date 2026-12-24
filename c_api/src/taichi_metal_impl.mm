@@ -106,8 +106,11 @@ TiImage ti_import_metal_image(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL_RV(interop_info->texture);
   std::lock_guard<std::recursive_mutex> lock(runtime2.submission_mutex());
   auto texture = (MTLTexture_id)interop_info->texture;
-  TI_CAPI_NOT_SUPPORTED_IF_RV(texture.sampleCount != 1);
+  TI_CAPI_INVALID_ARGUMENT_RV(texture.device != runtime2.get_mtl().mtl_device());
+  TI_CAPI_NOT_SUPPORTED_IF_RV(texture.sampleCount != 1 || texture.parentTexture ||
+      texture.textureType == MTLTextureTypeCube || texture.textureType == MTLTextureTypeCubeArray);
   auto format = taichi::lang::metal::mtl2format(texture.pixelFormat);
+  TI_CAPI_NOT_SUPPORTED_IF_RV(format == taichi::lang::BufferFormat::unknown);
   auto allocation = runtime2.get_mtl().import_mtl_texture(texture);
   try {
     runtime2.track_image(allocation, taichi::lang::ImageLayout::undefined);
