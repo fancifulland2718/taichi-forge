@@ -5092,7 +5092,7 @@ def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
                 np.testing.assert_array_equal(values.to_numpy(), expected)
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
     from contextlib import closing
 
@@ -5129,8 +5129,10 @@ def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
     module.add_kernel(step)
     archive = tmp_path / "guarded.tcm"
     module.archive(str(archive))
+    cpu = ti.cfg.arch == ti.cpu
+    arch = ti.cfg.arch.name
     ti.reset()
-    with Runtime("cpu") as runtime, runtime.load_module(archive) as loaded:
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
         kernel = loaded.kernel("step")
         with closing(runtime.ndarray("i32", (24,))) as x:
             inlines = []
@@ -5149,13 +5151,16 @@ def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
                 def calls(name):
                     return sum(int(row["calls"]) for row in records if row["path"].endswith(name))
 
-                assert calls("cpp.unified.prepare.compile") == int(epoch in (0, 3, 4))
-                assert calls("check_forwarded_scalar") == int(epoch in (1, 4))
+                if cpu:
+                    assert calls("cpp.unified.prepare.compile") == int(epoch in (0, 3, 4))
+                    assert calls("check_forwarded_scalar") == int(epoch in (1, 4))
                 inlines.append(calls("cpp.unified.prepare.inline_helper"))
-            # The reuse proof sees the same disabled branch as the first
-            # compilation. It must not expand the extra, effectful callee.
-            assert inlines[0] == inlines[1] < inlines[3]
-            assert inlines[2] == 0
+            # Only the active path should inline the large effectful callee.
+            assert 0 < inlines[0] < inlines[3]
+            if cpu:
+                # The CPU reuse proof observes the same disabled branch.
+                assert inlines[0] == inlines[1]
+                assert inlines[2] == 0
 
 
 @pytest.mark.parametrize("writes", [False, True])
@@ -5300,7 +5305,7 @@ def test_unified_inlined_frame_keeps_values_and_descriptor_identity(tmp_path):
                 np.testing.assert_array_equal(y.to_numpy(), b if alias else first)
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_bound_predicates_keep_runtime_inputs_and_loop_state(tmp_path):
     from contextlib import closing
 

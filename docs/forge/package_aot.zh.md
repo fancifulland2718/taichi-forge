@@ -140,6 +140,8 @@ with ExecutionSession(mode="aot", arch="x64", package_paths=["dist/small-engine"
 
 统一库只把内核实际读取的数组维度和显式选定、受支持的整数标量用于代码特化。Vulkan 按特化后各个任务读取的布局值复用代码。例如，固定分支后，改变已裁剪分支中数组的行宽可以沿用已有代码。仍需绑定完整签名，各实例的存储和图资源保持独立。
 
+启用 `fast_math` 时，CUDA 和 Vulkan 的 Prepare 可以先用已绑定的整数判断分支，再内联其中的大型辅助函数。例如，固定开关关闭某个计算步骤后，Prepare 仍会校验依赖，但可以跳过展开这段计算。开关若由运行时传入，两个分支都必须可用。提前裁剪可能影响设备优化后的浮点舍入。严格浮点和精确乘积路径保留原有内联顺序。
+
 独立 Runtime 在 Vulkan 上默认使用 Forge 离线缓存。运行前可用 `TI_OFFLINE_CACHE_FILE_PATH` 指定本机缓存目录，或用 `TI_OFFLINE_CACHE=0` 关闭。借用 Runtime 时沿用已初始化的 Program 设置。只有具备持久身份的内核能跨进程复用设备代码。更换数组、重新绑定偏移或重建图时仍会准备当前实例。
 
 独立 CPU 和 CUDA Runtime 默认只在进程内复用 Forge 编译结果。需要跨进程复用时，在创建运行时前同时设置 `TI_OFFLINE_CACHE=1` 和 `TI_OFFLINE_CACHE_FILE_PATH`，为每个应用指定独立、可信且可写的本机目录。可删除该目录后从交付包重新准备。该目录包含可执行的编译结果，完整性摘要只用于检测损坏和错放，不能认证写入者。

@@ -1250,7 +1250,7 @@ class UnifiedModule final : public aot::Module {
     if (arch() == Arch::cuda) {
       auto &device = CUDAContext::get_instance();
       return fmt::format(
-          "forge-unified-cuda-v1/{}/{}/{}/{}/{}/{}/{}/",
+          "forge-unified-cuda-v2/{}/{}/{}/{}/{}/{}/{}/",
           taichi::get_version_string(), taichi::get_commit_hash(),
           taichi::get_forge_native_abi_revision(),
           taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,

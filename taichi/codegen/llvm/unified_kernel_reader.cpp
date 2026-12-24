@@ -556,9 +556,10 @@ void expand_bound_calls(
   }
 }
 
-// Sharing can hide a use of the probed scalar. Postpone large callees
-// in both CPU paths, but inline every surviving call for the proof.
-enum class CpuCalls { eager, defer, share };
+// Defer large descendants until their callers expose bound guards. Only
+// CPU code generation can retain a separate function. Scalar reuse probes
+// must still inline every surviving call to see all uses of the scalar.
+enum class HelperCalls { eager, defer, share_cpu };
 
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
@@ -568,7 +569,7 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const DeviceCapabilityConfig &caps,
                     const std::map<std::string, std::string> &bindings,
                     UnifiedArgumentReads *summary = nullptr,
-                    CpuCalls cpu_calls = CpuCalls::eager) {
+                    HelperCalls policy = HelperCalls::eager) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
   std::unordered_set<llvm::Function *> shared, deferred;
   ReadTable summaries;
@@ -635,12 +636,12 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
-        if (cpu_calls == CpuCalls::share && shareable_cpu_body(*target))
+        if (policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
           shared.insert(target);
       }
       if (summary || shared.count(target))
         continue;
-      if (cpu_calls != CpuCalls::eager && &fn != &entry &&
+      if (policy != HelperCalls::eager && &fn != &entry &&
           target->getInstructionCount() >= min_body_instructions)
         deferred.insert(target);
       else
@@ -2183,7 +2184,7 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   // the resulting shader. SNode IDs alone are not persistent layout keys.
   if (arch == Arch::vulkan && storage.empty()) {
     kernel->set_persistent_ir_identity(fmt::format(
-        "forge-unified-vulkan-v2/{}/{}/{}/{}/{}", get_version_string(),
+        "forge-unified-vulkan-v3/{}/{}/{}/{}/{}", get_version_string(),
         get_commit_hash(), get_forge_native_abi_revision(), LLVM_VERSION_STRING,
         kernel->get_name()));
   }
@@ -2229,17 +2230,24 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
   const auto &options = signature.description;
-  const bool defer_cpu =
-      arch_is_cpu(arch) && !constant_int_args.empty() &&
-      !reverse && storage.empty() && absent_inputs.empty() &&
-      options.obj.inner.count("debug") && !bool(options["debug"]) &&
-      options.obj.inner.count("llvm_opt_level") &&
-      int(options["llvm_opt_level"]) > 0;
-  auto cpu_calls = CpuCalls::eager;
-  if (defer_cpu)
-    cpu_calls = needs_bound_device ? CpuCalls::defer : CpuCalls::share;
+  const bool bound = !constant_int_args.empty() && !reverse &&
+                     storage.empty() && absent_inputs.empty() &&
+                     options.obj.inner.count("debug") && !bool(options["debug"]);
+  const bool defer_cpu = bound && arch_is_cpu(arch) &&
+                         options.obj.inner.count("llvm_opt_level") &&
+                         int(options["llvm_opt_level"]) > 0;
+  auto calls = HelperCalls::eager;
+  if (defer_cpu) {
+    calls = needs_bound_device ? HelperCalls::defer : HelperCalls::share_cpu;
+  } else if (bound && (arch == Arch::cuda || arch == Arch::vulkan) &&
+             products == ExactProductMode::off &&
+             options.obj.inner.count("fast_math") && bool(options["fast_math"])) {
+    // Earlier branch removal can change rounding after device optimization.
+    // Leave strict floating-point and exact-product lowering unchanged.
+    calls = HelperCalls::defer;
+  }
   import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
-                 nullptr, cpu_calls);
+                 nullptr, calls);
   // CPU literal calls and scalar reuse probes inline their frames even
   // when sharing is disabled. Resolve their predicates before checking
   // device-only operations or the live uses of an unfixed argument.
