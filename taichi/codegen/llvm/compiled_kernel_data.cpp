@@ -243,6 +243,8 @@ CompiledKernelData::Err CompiledKernelData::load_impl(
       return Err::kCompiledKernelDataBroken;
     }
   }
+  if (file.src_code().empty())
+    return Err::kParseSrcCodeFailed;
   const llvm::MemoryBufferRef buffer(file.src_code(), "<string>");
   auto context = std::make_shared<llvm::LLVMContext>();
   auto ret = decode_llvm_module(buffer, *context,

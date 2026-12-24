@@ -13,6 +13,7 @@
 #include "taichi/codegen/compiled_kernel_data.h"
 #include "taichi/compilation_manager/inproc_disk_mirror.h"
 #include "taichi/util/offline_cache.h"
+#include "taichi/compilation_manager/private_cache.h"
 
 namespace taichi::lang {
 
@@ -151,7 +152,7 @@ void KernelCompilationManager::ensure_metadata_loaded_locked(Arch arch) {
 
   auto filepath = join_path(config_.offline_cache_path, metadata_filename_);
   auto lock_path = join_path(config_.offline_cache_path, metadata_lock_name_);
-  if (path_exists(filepath)) {
+  if (path_exists(filepath) && private_cache::admissible(filepath)) {
     if (offline_cache::lock_metadata_file(lock_path)) {
       auto _ = offline_cache::make_metadata_unlocker(lock_path);
       offline_cache::load_metadata_with_checking(cached_data_, filepath);
@@ -221,7 +222,7 @@ KernelCompilationManager::load_or_compile_execution_handle(
   std::size_t persisted_size = 0;
   try {
     if (disk_candidate) {
-      compiled = load_ckd(kernel_key, compile_config.arch);
+      compiled = load_ckd(kernel_key, compile_config.arch, &persisted_size);
       if (compiled) {
         from_disk = true;
         record_if_enabled(executable_lifecycle_telemetry_.enabled,
@@ -248,14 +249,6 @@ KernelCompilationManager::load_or_compile_execution_handle(
     logical_kernel_key =
         make_kernel_semantic_key(compile_config, caps, kernel_def);
     if (disk_candidate) {
-      if (from_disk) {
-        std::error_code error;
-        const auto size = std::filesystem::file_size(
-            std::filesystem::u8path(make_filename(kernel_key)), error);
-        if (!error) {
-          persisted_size = size;
-        }
-      }
       if (persisted_size == 0) {
         // Serialize only the new artifact, outside cache_mutex_. Do not
         // rewrite the growing metadata index after every kernel (O(N^2)).
@@ -370,10 +363,14 @@ void KernelCompilationManager::dump() {
     return;
   }
 
-  taichi::create_directories(config_.offline_cache_path);
   auto filepath = join_path(config_.offline_cache_path, metadata_filename_);
   auto lock_path = join_path(config_.offline_cache_path, metadata_lock_name_);
 
+  if (!private_cache::admissible(filepath, true)) {
+    caching_kernels_.clear();
+    updated_data_.clear();
+    return;
+  }
   if (!offline_cache::lock_metadata_file(lock_path)) {
     TI_WARN("Offline-cache metadata lock {} is busy; skipping metadata dump "
             "to {}.",
@@ -774,7 +771,9 @@ void KernelCompilationManager::clean_offline_cache(
     config.metadata_lock_name = metadata_lock_name(arch);
   }
   config.debugging_metadata_filename = "";
-  CacheCleaner::run(config);
+  const auto metadata = join_path(config.path, config.metadata_filename);
+  if (path_exists(metadata) && private_cache::admissible(metadata))
+    CacheCleaner::run(config);
 }
 
 std::string KernelCompilationManager::make_filename(
@@ -943,7 +942,7 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_build_object(
 
 std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     const std::string &kernel_key,
-    Arch arch) {
+    Arch arch, std::size_t *size) {
   // P1.b — try the in-process bytes mirror first. On a hit we skip the
   // file open + read entirely; on a miss we fall through to disk and
   // populate the mirror with the bytes we just read so that the *next*
@@ -968,6 +967,8 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
   if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
     std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
     if (auto ckd = deserialize_from(iss)) {
+      if (size)
+        *size = cached_bytes->size();
       return ckd;
     }
     // If the mirrored bytes are somehow corrupt, fall through to disk —
@@ -976,15 +977,12 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
   }
 
   const auto filename = make_filename(kernel_key);
-  std::ifstream ifs(filename, std::ios::in | std::ios::binary);
-  if (!ifs.is_open()) {
+  const auto path = std::filesystem::u8path(filename);
+  std::string bytes;
+  if (!private_cache::directory(path.parent_path()) ||
+      !private_cache::inspect(path, false, false, &bytes) ||
+      !private_cache::local_record(path, bytes, false))
     return nullptr;
-  }
-  // Read the whole file into a string so we can (a) deserialize from it
-  // and (b) stash it into the mirror without re-reading from disk.
-  std::string bytes{std::istreambuf_iterator<char>(ifs),
-                    std::istreambuf_iterator<char>()};
-  ifs.close();
 
   std::istringstream iss(bytes, std::ios::in | std::ios::binary);
   auto ckd = deserialize_from(iss);
@@ -992,6 +990,8 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     TI_DEBUG("Load cache file {} failed or is corrupt", filename);
     return nullptr;
   }
+  if (size)
+    *size = bytes.size();
   // Only cache well-formed bytes so that mirror hits are always valid.
   InprocDiskMirror::put(kernel_key, std::move(bytes));
   return ckd;
@@ -1010,11 +1010,9 @@ std::size_t persist_kernel(const std::string &filename,
   auto bytes = stream.str();
   const auto destination = std::filesystem::u8path(filename);
   std::error_code error;
-  std::filesystem::create_directories(destination.parent_path(), error);
-  if (error) {
-    TI_WARN("Cannot create offline-cache directory: {}", error.message());
+  if (!private_cache::admissible(filename, true) ||
+      !private_cache::local_record(destination, bytes, true))
     return 0;
-  }
   static std::atomic<std::uint64_t> sequence{0};
   std::string temporary;
   do {
@@ -1031,6 +1029,8 @@ std::size_t persist_kernel(const std::string &filename,
     std::filesystem::remove(std::filesystem::u8path(temporary), ignored);
   });
   {
+    if (!private_cache::inspect(std::filesystem::u8path(temporary), false, false))
+      return 0;
     std::ofstream file(std::filesystem::u8path(temporary),
                         std::ios::out | std::ios::binary | std::ios::trunc);
     file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));

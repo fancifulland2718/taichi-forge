@@ -195,3 +195,13 @@ Forge 进程仍在运行时不要手动删除 lock 文件。`ti cache clean -p <
 - 缓存复用不是任意源码小改的增量编译器。如果代码改动改变 IR、specialization、dtype、shape、layout 或后端配置，受影响编译产物必须重建。
 - 后端 native library 和 shader artifact 属于后端 cache 层，不属于前端 parse 层。
 - 安全复用不能引入运行时性能亏损或旧语义。
+
+## 本机缓存信任边界
+
+使用当前账户私有的目录。Forge 检查目录和文件的归属、写权限及 Windows DACL，
+拒绝链接，并在解码前核对已打开的文件。正常加载和无索引恢复均要求独立的本机编译记录，
+位置为 `%LOCALAPPDATA%/.taichi-forge-local-builds` 或 `$HOME/.taichi-forge-local-builds`。
+记录绑定绝对路径、后端、格式版本、键、LLVM 版本、长度和内容。请保持此目录私有，
+勿随缓存恢复或分发。清除此目录后会重新编译。索引及同目录摘要无法证明来源。
+目前没有外部签名信任链，共享和外部导入条目不予采用。路径不可信时从源码编译，
+且不写回该目录。进程内复用无需再次检查文件系统。

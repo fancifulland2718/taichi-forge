@@ -121,5 +121,47 @@ def test_effective_cache_path_and_disabled_cache(tmp_path, monkeypatch):
     assert not Path(explicit_path).exists()
 
 
+def test_private_cache_origin_and_link_rejection(tmp_path):
+    import shutil
+
+    cache = tmp_path / "local"
+    result = tmp_path / "stats.json"
+    env = dict(os.environ, TI_OFFLINE_CACHE="1", TI_INPROC_DISK_MIRROR_MB="0")
+
+    def run(directory, hit):
+        subprocess.run([sys.executable, __file__, str(directory), "cpu", "reset", str(result)],
+                       env=env, check=True, timeout=90, capture_output=True)
+        stats = json.loads(result.read_text())
+        assert (stats["disk_loads"], stats["compiler_invocations"]) == (int(hit), int(not hit))
+
+    run(cache, False)
+    run(cache, True)
+    artifact, = cache.glob("*.tic")
+    restored = tmp_path / "restored"
+    shutil.copytree(cache, restored)
+    run(restored, False)
+    run(restored, True)
+    link = tmp_path / "second-name"
+    os.link(artifact, link)
+    run(cache, False)
+    assert os.path.samefile(artifact, link)
+    link.unlink()
+    run(cache, True)
+    if os.name == "nt":
+        subprocess.run(["icacls", str(cache), "/grant", "*S-1-1-0:(M)"], check=True)
+    else:
+        cache.chmod(0o777)
+    try:
+        before = {f.name: f.stat().st_mtime_ns for f in cache.iterdir()}
+        run(cache, False)
+        assert before == {f.name: f.stat().st_mtime_ns for f in cache.iterdir()}
+    finally:
+        if os.name == "nt":
+            subprocess.run(["icacls", str(cache), "/remove:g", "*S-1-1-0"], check=True)
+        else:
+            cache.chmod(0o700)
+    run(cache, True)
+
+
 if __name__ == '__main__':
     child(*sys.argv[1:])

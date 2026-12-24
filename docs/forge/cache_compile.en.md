@@ -261,3 +261,17 @@ recovery requirement.
 - Backend-specific native libraries and shader artifacts are part of the backend
   cache layer, not the frontend parse layer.
 - Safe reuse must not introduce runtime performance loss or stale semantics.
+
+## Local cache trust
+
+Use a private directory owned by your account. Forge checks owner and write
+permissions (including Windows DACLs), rejects links and checks the opened
+artifact before decoding it. Normal loads and recovery without an index
+require a separate compiler receipt in `%LOCALAPPDATA%/.taichi-forge-local-builds`
+or `$HOME/.taichi-forge-local-builds`. The receipt binds the absolute path,
+backend, schema, key, LLVM version, length and contents. Keep this directory
+private and local. Do not restore or distribute it. Removing it causes cold
+recompilation. Neither the index nor a checksum shipped beside a cache is
+trusted provenance. No external signature authority is configured, so shared
+or imported entries are unsupported. An unsafe cache path falls back to
+compilation without writing there. In-process reuse needs no filesystem check.

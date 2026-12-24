@@ -209,7 +209,7 @@ class KernelCompilationManager final {
       std::unique_ptr<CompiledKernelData> compiled);
 
   std::unique_ptr<CompiledKernelData> load_ckd(const std::string &kernel_key,
-                                               Arch arch);
+                                               Arch arch, std::size_t *size = nullptr);
 
   static CacheData::CacheMode get_cache_mode(bool offline_cache,
                                              const Kernel &kernel_def);
