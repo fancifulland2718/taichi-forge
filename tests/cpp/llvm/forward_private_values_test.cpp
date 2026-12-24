@@ -340,6 +340,7 @@ TEST(ForwardPrivateValues, RejectsPartialOrObservableVectorPromotion) {
       store <2 x i32> zeroinitializer, ptr %atomic
       store <2 x i32> zeroinitializer, ptr %partial
       %d = getelementptr i32, ptr %dynamic, i32 %i
+      store i32 %i, ptr %d
       %u = load i32, ptr %dynamic
       %v = load i32, ptr %d
       %p = getelementptr i32, ptr %escaped, i32 1
@@ -738,6 +739,145 @@ TEST(ForwardPrivateValues, ExcludesLoopCarriedAndVisibleMerges) {
   publish_private_joins(fn);
   EXPECT_EQ(fn.getInstructionCount(), count);
   EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
+TEST(ForwardPrivateValues, CompactsFallthroughWithoutMovingGuardedEffects) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @choose(i1 %cond, ptr %p) {
+    entry:
+      br label %test
+    test:
+      br i1 %cond, label %read, label %empty
+    read:
+      %x = load i32, ptr %p
+      br label %update
+    update:
+      %y = add i32 %x, 1
+      store i32 %y, ptr %p
+      br label %join
+    empty:
+      br label %join
+    join:
+      %v = phi i32 [ %y, %update ], [ 7, %empty ]
+      ret i32 %v
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("choose");
+  compact_private_paths(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  ASSERT_EQ(fn.size(), 3u);
+  auto &head = fn.getEntryBlock();
+  EXPECT_EQ(head.size(), 1u);
+  auto *taken = head.getTerminator()->getSuccessor(0);
+  EXPECT_TRUE(llvm::isa<llvm::LoadInst>(taken->front()));
+  EXPECT_EQ(head.getTerminator()->getSuccessor(1), &fn.back());
+  auto *v = llvm::cast<llvm::PHINode>(&fn.back().front());
+  EXPECT_EQ(v->getIncomingValueForBlock(&head),
+            llvm::ConstantInt::get(v->getType(), 7));
+  EXPECT_TRUE(llvm::isa<llvm::BinaryOperator>(v->getIncomingValueForBlock(taken)));
+}
+
+TEST(ForwardPrivateValues, KeepsRangeStateAndForwardsOnlyInsideAnArm) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @sum(i1 %enabled, i32 %n) {
+    entry:
+      %acc = alloca i32
+      store i32 0, ptr %acc
+      br label %range
+    range:
+      %i = phi i32 [0, %entry], [%next, %latch]
+      %more = icmp slt i32 %i, %n
+      br i1 %more, label %body, label %exit, !forge.range !0
+    body:
+      %old = load i32, ptr %acc
+      %base = add i32 %old, %i
+      store i32 %base, ptr %acc
+      br i1 %enabled, label %add, label %latch
+    add:
+      %copy = load i32, ptr %acc
+      %inc = add i32 %copy, 1
+      store i32 %inc, ptr %acc
+      br label %latch
+    latch:
+      %next = add i32 %i, 1
+      br label %range
+    exit:
+      %answer = load i32, ptr %acc
+      ret i32 %answer
+    }
+    !0 = !{}
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("sum");
+  simplify_private_paths(fn);
+  compact_private_paths(fn);
+  publish_private_joins(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto *head = fn.getEntryBlock().getTerminator()->getSuccessor(0);
+  EXPECT_TRUE(head->getTerminator()->getMetadata("forge.range"));
+  EXPECT_EQ(head->size(), 3u);
+  auto *body = head->getTerminator()->getSuccessor(0);
+  auto *add = body->getTerminator()->getSuccessor(0);
+  EXPECT_EQ(add->front().getOperand(0)->getName(), "base");
+  EXPECT_TRUE(llvm::isa<llvm::LoadInst>(body->front()));
+  EXPECT_TRUE(llvm::isa<llvm::LoadInst>(fn.back().front()));
+}
+
+TEST(ForwardPrivateValues, DropsUnusedDynamicAddressWithPrivateVector) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @unused(i32 %i, i32 %x) {
+      %v = alloca <2 x i32>
+      %pair = insertelement <2 x i32> zeroinitializer, i32 %x, i32 1
+      store <2 x i32> %pair, ptr %v
+      %unused = getelementptr i32, ptr %v, i32 %i
+      %q = getelementptr i32, ptr %v, i32 1
+      %fixed = load i32, ptr %q
+      ret i32 %fixed
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("unused");
+  forward_private_vector_lanes(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  ASSERT_EQ(fn.front().size(), 1u);
+  EXPECT_EQ(fn.front().getTerminator()->getOperand(0), fn.getArg(1));
+}
+
+TEST(ForwardPrivateValues, ForwardsStaticLanesBesideReadOnlyDynamicIndexing) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @mixed(i32 %i, i32 %x) {
+      %v = alloca <2 x i32>
+      %pair = insertelement <2 x i32> zeroinitializer, i32 %x, i32 1
+      store <2 x i32> %pair, ptr %v
+      %p = getelementptr i32, ptr %v, i32 %i
+      %dynamic = load i32, ptr %p
+      %q = getelementptr i32, ptr %v, i32 1
+      %fixed = load i32, ptr %q
+      %sum = add i32 %fixed, %dynamic
+      ret i32 %sum
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("mixed");
+  forward_private_vector_lanes(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto *sum = llvm::cast<llvm::BinaryOperator>(
+      fn.back().getTerminator()->getOperand(0));
+  EXPECT_EQ(sum->getOperand(0), fn.getArg(1));
+  auto *load = llvm::dyn_cast<llvm::LoadInst>(sum->getOperand(1));
+  ASSERT_NE(load, nullptr);
+  auto *gep = llvm::cast<llvm::GetElementPtrInst>(load->getPointerOperand());
+  EXPECT_EQ(gep->getOperand(1), fn.getArg(0));
+  EXPECT_TRUE(llvm::isa<llvm::AllocaInst>(gep->getPointerOperand()));
 }
 
 }  // namespace taichi::lang::LLVM

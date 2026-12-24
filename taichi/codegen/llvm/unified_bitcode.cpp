@@ -143,8 +143,9 @@ void simplify_private_computations(llvm::Module &module) {
   // Publish the same private value once, before any caller imports this
   // function. Keep floating point operations opaque until forwarding ends.
   forward_private_values(entry);
-  forward_private_vector_lanes(entry);
   simplify_private_paths(entry);
+  compact_private_paths(entry);
+  forward_private_vector_lanes(entry);
   publish_private_joins(entry);
   // Forwarding exposes constants and duplicate expressions. Reuse the
   // protected pipeline before restoring FP operations and device accesses.
