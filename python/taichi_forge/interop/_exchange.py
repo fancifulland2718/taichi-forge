@@ -5,6 +5,7 @@ from collections import deque, namedtuple
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from keyword import iskeyword
 from threading import get_ident
 from types import SimpleNamespace
@@ -176,6 +177,78 @@ def _record(event, stream):
     except BaseException:
         stream.synchronize()
         raise
+
+
+class _DomainStep:
+    """Each accepted submission advances physics by exactly one step."""
+
+    def __init__(self, exchange, execution):
+        from taichi_forge.graph._execution_domain import GraphExecution
+        from taichi_forge_runtime.aot import PreparedCall
+
+        if not isinstance(execution, (GraphExecution, PreparedCall)):
+            raise TypeError("Expected a prepared Graph or AOT execution")
+        call = execution._prepared if isinstance(execution, GraphExecution) else execution
+        domain = call._execution_domain
+        if (
+            domain is None
+            or domain.backend != "cuda"
+            or getattr(call._runtime, "_frontend_program", None) is not impl.get_runtime().prog
+            or domain._runtime is not call._runtime
+        ):
+            raise ValueError("Expected a CUDA execution domain borrowed from this Program")
+        if call._submission_parameters.names or call._return_layout is not None:
+            raise ValueError("Expected a fixed physics step without return values")
+        self.exchange = exchange
+        self.domain = domain
+        self.call = call
+        self.submit = execution.submit
+        info = self._live()
+        execution.initialize()
+        self.stream = exchange._cuda.ExternalStream(info["stream"], device=exchange._device)
+        self.before = exchange._cuda.Event()
+        self.after = exchange._cuda.Event()
+
+    def _live(self):
+        # An unrelated Field loan on this domain can also retire the stream.
+        self.call._check()
+        info = self.domain.info
+        if not info["accepting"] or not info["stream"]:
+            raise RuntimeError("Physics execution domain is retired or stopped")
+        return info
+
+    def _submit_steps(self, count):
+        link = self.exchange
+        info = self._live()
+        # A busy retry must not grow a queue of redundant stream waits.
+        if info["pending"] == info["capacity"] and not self.domain.collect():
+            return False
+
+        self.before.record(link._owner)
+        self.stream.wait_event(self.before)
+        try:
+            for _ in range(count):
+                link._retrying = True
+                ticket = self.submit()
+                if ticket is None:
+                    return False
+                # Admission is irrevocable, even if a later ticket fails.
+                link._accept()
+                ticket.close()
+            return True
+        except BaseException:
+            # A failed native submission can already have enqueued work.
+            # Never offer to replay an indeterminate prefix.
+            link._failed = True
+            raise
+        finally:
+            try:
+                self.after.record(self.stream)
+                link._owner.wait_event(self.after)
+            except BaseException:
+                link._failed = True
+                self.stream.synchronize()
+                raise
 
 
 class _ForgeReader:
@@ -397,8 +470,9 @@ class TorchCudaExchange:
     or pass reset_at(tick) and reset(worlds) to schedule application resets
     once per accepted boundary before sampling or applying a due command.
 
-    Run physics on the Forge default stream. Borrowed views stay in their
-    declared stream and scope, without autograd. Close before storage teardown.
+    Run ordinary physics on the Forge default stream. Bind independent
+    physics with prepare_step(). Borrowed views stay in their declared
+    stream and scope, without autograd. Close before storage teardown.
     """
 
     def __init__(
@@ -486,6 +560,7 @@ class TorchCudaExchange:
         self._reset_at = reset_at
         self._reset = reset
         self._reset_tick = -1
+        self._failed = False
         self._retrying = False
         self._generation = (0,) * len(self.worlds)
         self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
@@ -542,6 +617,8 @@ class TorchCudaExchange:
         if self._in_callback:
             raise RuntimeError("Exchange in physics step, command, reset or result scope")
         if not releasing:
+            if self._failed:
+                raise RuntimeError("Independent physics failed. Retire this exchange")
             self._check_storage()
         if self._cuda.current_device() != self._device.index or self._cuda.is_current_stream_capturing():
             raise RuntimeError("Expected the exchange device outside CUDA Graph capture")
@@ -767,6 +844,41 @@ class TorchCudaExchange:
 
         return control
 
+    def prepare_step(self, execution):
+        """Bind and initialize a borrowed CUDA execution for advance or prepare_cycle.
+
+        Use only when each admitted submission unconditionally accepts one
+        physics step. A full domain returns False without accepting that step.
+        The caller retains the execution and domain and serializes all use and
+        teardown with this exchange. Close the exchange first.
+        """
+        self._check()
+        if not hasattr(core, "_borrow_aot_runtime"):
+            raise RuntimeError("Independent physics requires a split runtime built with the C API")
+        if self._writing or self._cuda.current_stream() != self._owner:
+            raise RuntimeError("Prepare independent physics on the Forge default stream outside a write")
+        return _DomainStep(self, execution)
+
+    def _check_step(self, step):
+        if isinstance(step, _DomainStep):
+            if step.exchange is not self:
+                raise ValueError("Prepared physics belongs to another exchange")
+            return
+        # A raw submit returns None when busy, which would mean success for
+        # an ordinary callback. A raw run omits both stream dependencies.
+        target = step.func if isinstance(step, partial) else step
+        target = getattr(target, "__self__", target)
+        if hasattr(core, "_borrow_aot_runtime") and (
+            hasattr(target, "_prepared") or hasattr(target, "_execution_domain")
+        ):
+            from taichi_forge.graph._execution_domain import GraphExecution
+            from taichi_forge_runtime.aot import PreparedCall
+
+            if isinstance(target, (GraphExecution, PreparedCall)):
+                raise TypeError("Bind independent physics with prepare_step()")
+        if not callable(step):
+            raise TypeError("Expected a physics step")
+
     def prepare_cycle(self, policy, stream, step, *, readers=(), after_readers=None, summary_every=1):
         """Bind a policy, optional readers and step, returning one period per call.
 
@@ -779,10 +891,12 @@ class TorchCudaExchange:
         control = self.controller(
             policy, stream, readers=readers, after_readers=after_readers, summary_every=summary_every
         )
-        if not callable(step):
-            raise TypeError("Expected a physics step")
+        self._check_step(step)
 
         def cycle():
+            if isinstance(step, _DomainStep):
+                self._check()
+                step._live()
             if self.due:
                 control()
             else:
@@ -1021,15 +1135,18 @@ class TorchCudaExchange:
         self._applied = True
 
     def advance(self, step):
-        """Apply once and call physics. A rejection or exception leaves the tick unchanged."""
+        """Apply once and call physics. Only acceptance advances the tick."""
         self._check()
-        return self._advance(step, checked=True)
+        self._check_step(step)
+        if isinstance(step, _DomainStep):
+            step._live()
+        return self._advance(step, single=True)
 
-    def _advance(self, step, *, checked=False):
+    def _advance(self, step, *, single=False):
         if self._writing or self.due:
             raise RuntimeError("Complete the sample or write first")
         consume = not self._applied and self.tick >= self._delay and (self.tick - self._delay) % self._period == 0
-        if not checked:
+        if not single:
             if consume:
                 self._check()
             else:
@@ -1045,6 +1162,17 @@ class TorchCudaExchange:
                 self._check_storage()
         self._retrying = self._in_callback = True
         try:
+            if isinstance(step, _DomainStep):
+                count = 1
+                if not single and self._reset_at is None:
+                    # One pair of events covers consecutive submissions only
+                    # until the next sample, due command or application hook.
+                    count = self._period - self.tick % self._period
+                    if self.tick < self._delay:
+                        count = min(count, self._delay - self.tick)
+                    else:
+                        count = min(count, self._period - (self.tick - self._delay) % self._period)
+                return step._submit_steps(count)
             result = step()
             if result is not None and type(result) is not bool:
                 raise TypeError("Physics step must return None or a bool")
@@ -1052,9 +1180,12 @@ class TorchCudaExchange:
                 return False
         finally:
             self._in_callback = False
+        self._accept()
+        return True
+
+    def _accept(self):
         self._tick += 1
         self._sampled = self._applied = self._retrying = False
-        return True
 
     def _join_uses(self, stream):
         if self._writing or any(slot.busy for slot in self._output.slots):
