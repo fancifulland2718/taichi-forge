@@ -73,10 +73,37 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 `advance(step)`。所有读者提交完毕后用 `close()` 归还帧。满槽抛出 `BufferError` 并保留观测。
 禁止保存、变形、重新绑定借用视图，禁止修改观测、记录梯度或在未声明的流上使用它们。
 
-使用同一主机线程与同一 CUDA 设备，运行时重置前关闭交换。默认使用预绑定的 JIT Graph，
-`graph=False` 使用普通 Kernel。本接口不支持 AOT 计划、Vulkan 和 CUDA Graph 捕获。
-运行 `python benchmarks/torch_cuda_exchange.py` 可按相同完成边界对照同步 Host、设备串行、
-手写事件与预绑定周期。
+使用同一主机线程与同一 CUDA 设备，运行时重置前关闭交换。传输默认使用预绑定的 JIT Graph，
+`graph=False` 使用普通 Kernel。两者都可配合[独立 CUDA 物理执行域](#在独立-cuda-执行域中推进物理)，
+包括同一 Program 上准备好的 AOT 计划。仍不支持 Vulkan 和外部 CUDA Graph 捕获。
+
+### 如何测量控制周期
+
+在相同工作量和相同延迟下对照同步 Host、设备串行、手写事件和自动交换。
+下例使用三个读者，每周期汇总一次。加 `--reverse` 可反转路径次序复测。
+
+```sh
+python benchmarks/torch_cuda_exchange.py --aos --resets --periods 96 --windows 11 --map-size 768 --extra-reader --forge-reader --summary-every 1 --domain-capacity 32 --diagnose
+```
+
+省略 `--domain-capacity` 即使用普通物理。正容量要求配套的分离运行时，对所有对照路径生效。
+队列拒收时先重试尚未提交的物理步，完成后才计入周期。重试次数受轮询速度影响，不能换算成等待时长。
+
+- `single` 从周期入口计到物理、读者和到期汇总都完成，每周期排空一次。单周期 P95、P99
+  应从这组墙钟样本计算。`single-drain` 是其中末次排空的用时。提交和应用调用中也可能有等待。
+- `window-mean` 将每个连续窗口的墙钟时间连同最后排空除以周期数，分位数描述各窗口的均值。
+  `window-final-drain` 单列每窗最后一次排空的完整用时。吞吐按总周期数除以窗口总用时计算。
+- `--diagnose` 在正式计时前独立运行，在所属流和参与的读者流记录 CUDA 事件。
+  每周期取最晚的完成标记，相邻标记之差表示持续运行时的产出间隔。
+  事件会增加开销，墙钟计时期间关闭这些标记。
+
+若应用冻结 Field 布局，请在冻结前为统计读者单独分配形状为 `(len(worlds), 4)` 的
+标量 f32 Field 并保持其存活。调用基准时传入 `measure(..., forge_reader=True, stats_field=total)`。
+每次运行前基准会清零此输出。独立示例在准备物理前创建 Field。即使数值相同，也应核对存储布局没有增长。
+
+短策略优先测设备串行。应用已有独立读者时，将 `exchange_local` 与 `events_local`、`serial`
+对照。汇总仅依赖当前观测和读者结果时可以提前。需要新物理状态时，请保留步后边界。
+末次排空较短时，提交阶段仍可能耗时更长。应在业务要求的延迟下同时核对整周期延迟和持续吞吐。
 
 ### 重建后复用交换声明
 
@@ -237,8 +264,8 @@ exchange.drain()
 
 运行 `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
 可测试合成复位序列、两个 Torch 读者和一个 Forge 内核。加上 `--summary-every 8`，每八个周期对两项累计结果一起归约。
-用 `window` 对照设备排序的 `exchange_owner`、每次汇总主机等待的 `exchange_drain`、
-手写事件 `events_owner` 和设备串行 `serial`。`one` 列对所有路径逐周期排空。
+用 `window-mean` 对照设备排序的 `exchange_owner`、每次汇总主机等待的 `exchange_drain`、
+手写事件 `events_owner` 和设备串行 `serial`。`single` 列对所有路径逐周期排空。
 请用实际负载对照设备串行路径，
 每次采样都让主机等待可能抵消异步提交的收益。
 

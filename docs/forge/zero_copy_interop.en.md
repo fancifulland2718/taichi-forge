@@ -90,9 +90,52 @@ mutate observations, record gradients, or launch work on undeclared streams.
 
 Use one host thread and one matching CUDA device. Close before runtime reset.
 The default is a bound JIT Graph per transfer. `graph=False` uses ordinary
-kernels. AOT plans, Vulkan and CUDA Graph capture are outside this interface.
-Run `python benchmarks/torch_cuda_exchange.py` to compare synchronized Host,
-resident serial, manual events and the prepared cycle with identical boundaries.
+kernels. Both can drive [independent CUDA physics](#independent-cuda-physics),
+including a prepared AOT plan on the same Program. Vulkan and external CUDA
+Graph capture remain unsupported.
+
+### Measuring a control period
+
+Run the same workload and delay for every path. This example compares Host,
+resident serial, manual events and automatic exchange with three readers
+and one summary per period. Repeat with `--reverse` to change path order.
+
+```sh
+python benchmarks/torch_cuda_exchange.py --aos --resets --periods 96 --windows 11 --map-size 768 --extra-reader --forge-reader --summary-every 1 --domain-capacity 32 --diagnose
+```
+
+Omit `--domain-capacity` for ordinary physics. A positive capacity requires
+a matching split runtime. It applies to **all** compared paths. Queue
+refusals retry the unfinished submission before the period is counted.
+A retry count depends on polling speed and does not measure time spent waiting.
+
+- `single` measures wall time from cycle entry through physics, readers,
+  any due summary and a drain on every period. Use these samples for
+  single-period P95 and P99. `single-drain` is the portion spent in the
+  final drain. Submission and application calls can also block.
+- `window-mean` divides each uninterrupted window, including its last
+  drain, by its period count. Its quantiles describe window means.
+  `window-final-drain` is the full terminal drain per window.
+  Throughput divides total periods by total window time.
+- `--diagnose` adds a separate pass before timing. For each period it
+  records CUDA events on the owner and participating reader streams.
+  The latest marker defines completion. Differences between consecutive
+  completions show output spacing under load. Markers add work and are
+  disabled during wall timing.
+
+For applications that freeze Field storage, allocate a separate scalar
+f32 statistics Field of shape `(len(worlds), 4)` **before** freezing and
+keep it alive. Pass it to the benchmark with
+`measure(..., forge_reader=True, stats_field=total)`. The benchmark clears
+this output between runs. The standalone example creates its Field before preparing physics.
+A successful numerical comparison cannot validate a changed storage layout.
+
+Start with resident serial for a short policy. If independent readers already
+exist, compare `exchange_local` against `events_local` and `serial`. Use the
+early summary only when it depends on the observation and reader results
+alone. For a result that includes the new physics state, keep the post-step
+boundary. A shorter final drain can coincide with longer submission time.
+Check both whole-period latency and sustained throughput at the required delay.
 
 ### Reuse one declaration after a rebuild
 
@@ -294,9 +337,9 @@ It does not prevent subsequent writes or include the consumer in `drain()`.
 Try `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
 for a synthetic reset schedule, two Torch readers and a Forge kernel.
 Add `--summary-every 8` to reduce both totals every eight periods.
-Compare the `window` numbers for `exchange_owner` (ordered on-device) and
+Compare the `window-mean` numbers for `exchange_owner` (ordered on-device) and
 `exchange_drain` (host wait at each summary) against `events_owner` and
-`serial`. The `one` measurement drains every period on all paths.
+`serial`. The `single` measurement drains every period on all paths.
 Compare with resident serial on the actual workload. A host wait at every
 sample can erase the benefit of asynchronous submission.
 
