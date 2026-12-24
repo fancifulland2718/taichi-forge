@@ -1225,8 +1225,17 @@ def test_unified_cpu_nested_helper_keeps_tensor_and_guard_independent(tmp_path):
         for i in range(data.shape[0]):
             data[i] = forward(live + i, mode)
 
+    @ti.kernel
+    def sibling(data: ti.types.ndarray(ti.i32, 1), mode: ti.i32):
+        for i in range(data.shape[0]):
+            data[i] = 2 * forward(i, mode)
+
     producer = ti.aot.Module(artifact_format="unified-bc-library")
     producer.add_kernel(step)
+    producer.add_kernel(sibling)
+    stats = producer._aot_builder._streaming_export_statistics()
+    assert stats["unified_helper_emissions"] == 2
+    assert stats["unified_branch_reuses"] == 1
     path = tmp_path / "nested_guard.tcm"
     producer.archive(str(path))
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
@@ -1237,6 +1246,10 @@ def test_unified_cpu_nested_helper_keeps_tensor_and_guard_independent(tmp_path):
                 with bound.prepare(specialize=True, constant_args=(1,)) as call:
                     call.submit().wait()
                 assert array("i", data.read()).tolist() == [4 * (live + i) + 3 for i in range(7)]
+            bound = module.kernel("sibling").bind(data, Scalar("i32", 0))
+            with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                call.submit().wait()
+            assert array("i", data.read()).tolist() == [8 * i + 6 for i in range(7)]
             # A live zero cannot establish the guard, nor can a previous binding.
             for mode, fixed in ((0, ()), (1, (1,))):
                 bound = kernel.bind(data, Scalar("i32", mode), Scalar("i32", 2))
@@ -3111,6 +3124,64 @@ def direct(x: ti.i32) -> ti.i32:
             assert pkg.host.direct(5) == 5 * sum(expected)
     for member in ("code.tcm", "package.json"):
         assert (tmp_path / "second" / member).read_bytes() == (tmp_path / "clean" / member).read_bytes()
+
+
+def test_unified_reuses_nested_code_without_aliasing_editable_imports(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    path = src / "nested_slots.py"
+    initial = textwrap.dedent("""\
+        import taichi_forge as ti
+        @ti.real_func
+        def left(x: ti.i32) -> ti.i32:
+            return x + 1
+        @ti.real_func
+        def right(x: ti.i32) -> ti.i32:
+            return x + 1
+        @ti.real_func
+        def first(x: ti.i32) -> ti.i32:
+            return left(x) * 2
+        @ti.real_func
+        def second(x: ti.i32) -> ti.i32:
+            return right(x) * 2
+        @ti.kernel
+        def a(x: ti.i32) -> ti.i32:
+            return first(x)
+        @ti.kernel
+        def b(x: ti.i32) -> ti.i32:
+            return second(x) + 3
+        @ti.kernel
+        def c(x: ti.i32) -> ti.i32:
+            return first(x) - second(x)
+        """)
+    left = initial.replace("x + 1", "x + 7", 1)
+    both = left.replace("x + 1", "x + 9")
+    for label, text, expected in (("seed", initial, (10, 13, 0)), ("left", left, (22, 13, 12)),
+                                  ("both", both, (22, 29, -4)), ("clean", both, (22, 29, -4))):
+        cache = tmp_path / ("fresh" if label == "clean" else "cache")
+        output = tmp_path / label
+        path.write_text(text, encoding="utf8")
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
+                                  source_root=src, build_cache=cache, artifact_format="unified-bc-library")
+        finally:
+            sys.modules.pop(path.stem, None)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label == "seed":
+            assert stats["unified_root_emissions"] == 3
+            assert stats["unified_helper_emissions"] == 2
+            assert stats["unified_branch_reuses"] == 3
+        if label in ("left", "both"):
+            # The second edit can relink a caller after the first split.
+            assert stats["unified_root_emissions"] + stats.get("sealed_caller_relinks", 0) == 2
+        if label == "clean":
+            assert stats["unified_helper_emissions"] == 4
+            assert (output / "code.tcm").read_bytes() == (tmp_path / "both/code.tcm").read_bytes()
+        with Runtime("cpu") as runtime, load_package(runtime, output) as package:
+            assert (package.host.a(4), package.host.b(4), package.host.c(4)) == expected
 
 
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):

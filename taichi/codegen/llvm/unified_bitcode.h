@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "taichi/common/platform_macros.h"
@@ -25,9 +26,29 @@ struct UnifiedCallIndex {
   std::map<std::string, std::map<std::string, std::uint64_t>> offsets;
 };
 
+// Per builder, never persisted. A shared implementation has no source names
+// or Function pointers. Its direct imports follow the frontend call slots.
+struct UnifiedHelperCache {
+  struct Unit {
+    std::string digest;
+    std::vector<std::string> imports;
+  };
+  std::unordered_map<std::string, Unit> branches;
+  std::uint64_t emissions{0}, reuses{0};
+};
+
 // Number functions by first occurrence in the live AST. The alias pattern
 // identifies the binding of physical imports independently of Python func_ids.
 struct UnifiedFunctionOrder {
+  struct Body {
+    std::string key;
+    std::vector<Function *> callees;
+  };
+  using Closure = std::unordered_map<Function *, Body>;
+
+  explicit UnifiedFunctionOrder(UnifiedHelperCache &cache) : helpers(cache) {}
+  UnifiedHelperCache &helpers;
+  Closure closure;
   std::vector<std::string> names;
   std::string aliases;
 };
@@ -61,7 +82,8 @@ std::string emit_indexed_unified_bitcode(
     bool simplify,
     std::vector<std::string> *imports,
     const std::function<bool(const std::string &)> &restore_unit,
-    UnifiedCallIndex *calls);
+    UnifiedCallIndex *calls,
+    UnifiedFunctionOrder *order = nullptr);
 
 }  // namespace LLVM
 }  // namespace taichi::lang
