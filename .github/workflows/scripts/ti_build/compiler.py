@@ -8,13 +8,11 @@ import json
 import platform
 import shutil
 import tempfile
-import sys
 import subprocess
 
 # -- third party --
 # -- own --
 from .cmake import cmake_args
-from .dep import download_dep
 from .misc import banner, error, get_cache_home, warn
 from .tinysh import powershell
 
@@ -50,10 +48,11 @@ def setup_clang(as_compiler=True) -> None:
         clang = join(brew_prefix, "opt", "llvm@15", "bin", "clang")
         clangpp = join(brew_prefix, "opt", "llvm@15", "bin", "clang++")
     elif (u.system, u.machine) == ("Windows", "AMD64"):
-        out = get_cache_home() / "clang-14-v2"
-        url = "https://github.com/taichi-dev/taichi_assets/releases/download/llvm15/clang-14.0.6-win-complete.zip"
-        download_dep(url, out, force=True)
-        clang = str(out / "bin" / "clang++.exe").replace("\\", "\\\\")
+        # The legacy asset has no independently published checksum.
+        clang = os.environ.get("CLANG_EXECUTABLE", "")
+        if not Path(clang).is_absolute() or not Path(clang).is_file():
+            raise RuntimeError("Set CLANG_EXECUTABLE to a trusted local clang++.exe")
+        clang = Path(clang).as_posix()
         clangpp = clang
     else:
         raise RuntimeError(f"Unsupported platform: {u.system} {u.machine}")
@@ -179,21 +178,4 @@ def setup_msvc() -> None:
         os.environ.pop("TAICHI_USE_MSBUILD", None)
         return
 
-    # Nothing found — install VS 2026 Build Tools as a last resort.
-    url = "https://aka.ms/vs/18/release/vs_BuildTools.exe"
-    out = Path(r"C:\Program Files (x86)\Microsoft Visual Studio") / "2026" / "BuildTools"
-    download_dep(
-        url,
-        out,
-        elevate=True,
-        args=[
-            "--passive",
-            "--wait",
-            "--norestart",
-            "--includeRecommended",
-            "--add",
-            "Microsoft.VisualStudio.Workload.VCTools",
-        ],
-    )
-    warn("Please restart build.py after Visual Studio Build Tools is installed.")
-    sys.exit(1)
+    raise RuntimeError("Install Visual Studio Build Tools with MSVC before building Forge")

@@ -8,7 +8,6 @@ import platform
 # -- own --
 from .dep import download_dep
 from .misc import banner, get_cache_home, path_prepend
-from .python import path_prepend
 
 
 # -- code --
@@ -21,9 +20,9 @@ _VULKAN_VERSION = os.environ.get("VULKAN_SDK_VERSION", "1.4.304.1")
 @banner("Setup Vulkan {version}")
 def setup_vulkan(version: str = _VULKAN_VERSION):
     u = platform.uname()
-    if u.system == "Linux":
+    if (u.system, u.machine) == ("Linux", "x86_64"):
         url = f"https://sdk.lunarg.com/sdk/download/{version}/linux/vulkansdk-linux-x86_64-{version}.tar.xz"
-        prefix = get_cache_home() / f"vulkan-{version}"
+        prefix = get_cache_home() / f"vulkan-{version}-verified"
         download_dep(url, prefix, strip=1)
         sdk = prefix / "x86_64"
         os.environ["VULKAN_SDK"] = str(sdk)
@@ -37,7 +36,7 @@ def setup_vulkan(version: str = _VULKAN_VERSION):
         # some time around the 1.4 series; the older "vulkansdk-windows-X64-*.exe"
         # naming returns 404 for all versions now.
         url = f"https://sdk.lunarg.com/sdk/download/{version}/windows/VulkanSDK-{version}-Installer.exe"
-        prefix = get_cache_home() / f"vulkan-{version}"
+        prefix = get_cache_home() / f"vulkan-{version}-verified"
         download_dep(
             url,
             prefix,

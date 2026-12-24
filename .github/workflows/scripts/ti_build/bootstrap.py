@@ -2,12 +2,9 @@
 
 # -- stdlib --
 from pathlib import Path
-from types import ModuleType
-from typing import Optional
-import importlib
 import os
 import platform
-import re
+from typing import Optional
 import subprocess
 import sys
 import sysconfig
@@ -58,67 +55,32 @@ def restart():
         os.execl(sys.executable, sys.executable, "-S", *sys.argv)
 
 
-def _try_import(name: str) -> Optional[ModuleType]:
-    try:
-        return importlib.import_module(name)
-    except ModuleNotFoundError:
-        return None
-
-
-def ensure_dependencies(*deps: str):
-    """
-    Automatically install dependencies if they are not installed.
-    """
-
-    pip = _try_import("pip")
-    ensurepip = _try_import("ensurepip")
+def ensure_dependencies():
+    # No package resolver, previous bootstrap directory or unverified installer.
+    import atexit
+    import tempfile
+    import zipfile
+    from .verified import PINS, verified
 
     if not sys.flags.no_site:
-        # First run, restart with no_site
-        if not pip and not ensurepip:
-            print(
-                "!! pip or ensurepip not found, build.py needs at least a functional pip/ensurepip to work.", flush=True
-            )
-            sys.exit(1)
-
         restart()
-
-    # Second run
-    v = sys.version_info
-    bootstrap_root = get_cache_home() / "bootstrap" / f"{v.major}.{v.minor}"
-    bootstrap_root.mkdir(parents=True, exist_ok=True)
-    sys.path.insert(0, str(bootstrap_root))
-
-    try:
-        for dep in deps:
-            dep = re.split(r"[><=]=?", dep)[0]
-            importlib.import_module(dep)
-        return
-    except ModuleNotFoundError:
-        pass
-
-    print("Installing dependencies...", flush=True)
-    py = sys.executable
-    pip_install = ["-m", "pip", "install", "--no-user", f"--target={bootstrap_root}", "-U"]
-
-    if run(py, *pip_install, "pip") == 0:
-        # pip method successful
-        pass
-    elif ensurepip:
-        search_path = sysconfig.get_config_var("WHEEL_PKG_DIR")
-        wheels = list(Path(search_path).glob("**/*.whl"))
-        search_path = ensurepip.__path__[0]
-        wheels.extend(Path(search_path).glob("**/*.whl"))
-        wheels = os.pathsep.join(map(str, wheels))
-        if run(py, "-S", *pip_install, "pip", env={"PYTHONPATH": wheels}):
-            raise Exception("Unable to install pip! (ensurepip method)")
-    else:
-        raise Exception("Unable to install pip!")
-
-    if run(py, "-S", *pip_install, *deps, env={"PYTHONPATH": str(bootstrap_root)}):
-        raise Exception("Unable to install dependencies!")
-
-    restart()
+    machine = platform.machine().lower()
+    platform_tag = {
+        ("Windows", "amd64"): "win_amd64",
+        ("Darwin", "arm64"): "macosx_11_0_arm64",
+        ("Darwin", "x86_64"): "macosx_10_9_x86_64",
+        ("Linux", "x86_64"): "manylinux2010_x86_64",
+        ("Linux", "aarch64"): "manylinux2014_aarch64",
+    }.get((platform.system(), machine))
+    if not platform_tag or sysconfig.get_config_var("Py_GIL_DISABLED"):
+        raise RuntimeError("No reviewed bootstrap wheel for this Python platform")
+    root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    atexit.register(root.cleanup)
+    for selector in ("mslex-", "abi3-" + platform_tag):
+        url, = [url for url in PINS if selector in url and url.endswith(".whl")]
+        with verified(url, get_cache_home() / "deps") as wheel, zipfile.ZipFile(wheel) as archive:
+            archive.extractall(root.name)
+    sys.path.insert(0, root.name)
 
 
 def chdir_to_root():
@@ -207,49 +169,12 @@ def detect_crippled_python():
         sys.exit(1)
 
 
-def windows_enable_long_paths():
-    import winreg
-
-    key = winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\FileSystem")
-    try:
-        enabled = winreg.QueryValueEx(key, "LongPathsEnabled") == (1, 4)
-    except FileNotFoundError:
-        enabled = False
-
-    if not enabled:
-        from .misc import info, warn
-        from .tinysh import Command, sudo
-
-        info("Enabling long paths on Windows")
-        reg = Command("reg.exe")
-        try:
-            with sudo():
-                reg.add(
-                    r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
-                    "/v",
-                    "LongPathsEnabled",
-                    "/t",
-                    "REG_DWORD",
-                    "/d",
-                    "1",
-                    "/f",
-                )
-        except OSError as e:
-            if e.winerror == 1223:
-                warn("Enabling long paths cancelled, you may encounter compile errors later")
-            else:
-                raise
-
-
 def early_init():
     """
     Do early initialization.
     This must be called before any other non-stdlib imports.
     """
     detect_crippled_python()
-    ensure_dependencies("tqdm", "requests", "mslex", "psutil>=5.9.5")
+    ensure_dependencies()
     chdir_to_root()
     monkey_patch_environ()
-
-    if platform.system() == "Windows":
-        windows_enable_long_paths()
