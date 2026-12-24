@@ -45,6 +45,7 @@ __all__ = [
     "BoxIndex",
     "GridRays",
     "MaterialRows",
+    "RadiusIndex",
     "Mesh",
     "MeshBuilder",
     "MeshInstance",

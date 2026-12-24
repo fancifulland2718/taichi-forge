@@ -3,7 +3,7 @@ from fractions import Fraction
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._index.radius import RadiusIndex
+from taichi_forge.geometry import RadiusIndex
 
 from tests import test_utils
 from tests.python.test_geometry import ARCHS
@@ -18,6 +18,111 @@ def pairs(m: ti.template(), out: ti.types.ndarray(ti.i32, 2)):
                 j = m.order[z]
                 if m.accepts(i, j, b.cell):
                     out[i, j] += 1
+
+
+@ti.kernel
+def visible_edges(m: ti.template()) -> ti.i32:
+    count = 0
+    for i in range(m.n):
+        lo, hi = m.neighbors(i)
+        count += hi - lo
+    return count
+
+
+def source_pairs(m):
+    m.check(cached=True)
+    # Take independent copies before the next update reuses the same buffers.
+    offsets, rows = m.offset.to_numpy(), m.ids.to_numpy()
+    group, source = m.group.to_numpy(), m.source.to_numpy()
+    return sorted(
+        (group[i], source[i], source[j])
+        for i in range(m.n)
+        for j in rows[offsets[i] : offsets[i + 1]]
+    )
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_open_ball_motion_rollback_and_short_capacity():
+    x = np.array([[0.25, 0, 0], [1.375, 0, 0]], "f")
+    g, ids = np.zeros(2, "i"), np.array([17, -5], "i")
+    field = ti.Vector.field(3, ti.f32, shape=2)
+    m = RadiusIndex(2, 3, 1, closed=False, capacity=2)
+    m.rebuild(x, g, ids)
+    assert m.cache() == 0
+    saved = []
+    for position in (1.125, 1.25, 1.375, 1.125):
+        x[1, 0] = position
+        field.from_numpy(x)
+        m.move(field)
+        with pytest.raises(ValueError, match="stale"):
+            m.check(cached=True)
+        assert m.cache() == (2 if position < 1.25 else 0)
+        saved.append(source_pairs(m))
+    both = [(0, -5, 17), (0, 17, -5)]
+    assert saved == [both, [], [], both]
+
+    short = RadiusIndex(2, 3, 1, closed=False, capacity=1)
+    x[1, 0] = 1.375
+    short.rebuild(x, g, ids)
+    assert short.cache() == 0
+    short.ids.fill(-7)
+    short.move(field)
+    with pytest.raises(ValueError, match="capacity"):
+        short.cache()
+    assert not short.cached[None] and visible_edges(short) == 0
+    with pytest.raises(ValueError, match="capacity"):
+        short.check(cached=True)
+    assert short.ids[0] == -7
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_unordered_sphere_pairs_reorder_and_failure():
+    x = np.zeros((5, 3), "f")
+    x[:, 0] = [0, 0, 0.75, 0.875, 0]
+    g = np.array([7, 7, 7, 7, -1], "i")
+    ids = np.array([9, -3, 4, 8, 9], "i")
+    r = np.array([0.25, 0.125, 0.5, 0.25, 0.5], "f")
+    field = ti.field(ti.f32, shape=len(x))
+    expected = [(7, -3, 9), (7, 4, 8), (7, 4, 9)]
+    for closed in (True, False):
+        m = RadiusIndex(len(x), 3, 1, unordered=True, closed=closed, buckets=1, capacity=6)
+        for order in (np.arange(5), np.array([4, 2, 1, 3, 0])):
+            m.rebuild(x[order], g[order], ids[order])
+            assert m.cache() == 6
+            candidates = source_pairs(m)
+            field.from_numpy(r[order])
+            assert m.cache(radii=field) == (3 if closed else 2)
+            assert source_pairs(m) == (expected if closed else expected[:2])
+            assert len(set(candidates)) == 6 and all(a < b for _, a, b in candidates)
+        field[0] = 0.75  # Invalid even though this group has no other row.
+        with pytest.raises(ValueError, match="invalid"):
+            m.cache(radii=field)
+        assert visible_edges(m) == 0
+    with pytest.raises(ValueError, match="exclude self"):
+        RadiusIndex(2, 3, 1, unordered=True, include_self=True)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_short_capacity_hides_previously_nonempty_rows():
+    x = np.zeros((4, 2), "f")
+    x[:, 0] = [0, 0.25, 0.5, 1.25]
+    m = RadiusIndex(4, 2, 1, capacity=11)
+    m.rebuild(x, np.zeros(4, "i"), np.arange(4, dtype="i"))
+    assert m.cache() == 10
+    saved = source_pairs(m)
+    field = ti.Vector.field(2, ti.f32, shape=4)
+    x[3, 0] = 1
+    field.from_numpy(x)
+    m.move(field)
+    with pytest.raises(ValueError, match="capacity"):
+        m.cache()
+    assert visible_edges(m) == 0
+    with pytest.raises(ValueError, match="capacity"):
+        m.check()
+    x[3, 0] = 1.25
+    field.from_numpy(x)
+    m.move(field)
+    assert m.cache() == 10 and source_pairs(m) == saved
 
 
 def verify(m, x, g, ids):

@@ -1,6 +1,6 @@
 # Radius queries on moving point sets
 
-This internal prototype indexes **rows of one snapshot**. It supports coincident
+`ti.geometry.RadiusIndex` indexes **rows of one snapshot**. It supports coincident
 environments with separate signed i32 group IDs. A source ID must be unique
 within its group. Reordering rows does not change these identities. There is
 no physical wrapping, minimum image, material classification or visibility test.
@@ -8,7 +8,7 @@ no physical wrapping, minimum image, material classification or visibility test.
 ```python
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry._index.radius import RadiusIndex
+from taichi_forge.geometry import RadiusIndex
 
 ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
 m = RadiusIndex(4, 2, 0.5, capacity=12)
@@ -40,6 +40,18 @@ print(m.cache())          # 6 directed neighbors
   Default queries include the radius endpoint and exclude the center row.
   Set closed=False for strict exclusion at equality, include_self=True to
   include the center. Distinct coincident rows remain separate.
+* With `unordered=True`, only the row with the smaller signed source ID
+  owns each pair. This excludes self and keeps orientation independent of
+  sorting and input order. Identify an endpoint by its group and source,
+  never by a sorted slot. Use `order[z]` to recover the input row from a
+  bucket slot. Cached IDs are already input rows.
+* For spheres choose a cutoff at least twice the largest particle radius.
+  `cache()` gives fixed-cutoff candidates. `cache(radii=r)` instead tests
+  the sum of the two current radii during count and fill. Pass a same-order
+  scalar f32 Field with finite normal values or zero in [0, cutoff/2].
+  Keep it unchanged during the call. Recompute after changing radii.
+  The same endpoint policy applies. Direct `accepts` and `within` retain
+  the fixed cutoff. Each successful cache replaces the previous ranges.
 * Rebuild copies host f32 positions and i32 IDs. After moving points on
   device call `m.move(position_field)` with a same-order vector Field.
   It copies positions and reads one status. A valid directory survives
@@ -59,7 +71,7 @@ print(m.cache())          # 6 directed neighbors
   Within a relative 1e−13 band about r², compare integer squares on
   the cell-width / 2²⁹ lattice. The f32 radius lies on this lattice.
   In this band each scaled difference is at most 2²⁹ plus one, so the sum
-  fits signed i64. Differing endpoint coordinates off the lattice mark
+  fits signed i64. Differing coordinates or a pair cutoff off the lattice mark
   the batch unresolved. The band never expands the accepted radius.
 * Call `check()` before using a batch. Discard its output on failure.
   For optional CSR set a positive directed-edge capacity, N ≤ 46340,

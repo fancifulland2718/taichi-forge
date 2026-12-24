@@ -289,6 +289,7 @@ user_api[ti.geometry] = [
     "MeshBuilder",
     "MeshInstance",
     "MeshMetadata",
+    "RadiusIndex",
     "SurfaceData",
     "SurfaceTopology",
     "TriangleBinding",

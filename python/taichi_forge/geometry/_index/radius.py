@@ -1,4 +1,4 @@
-"""Private fixed-size snapshots for nonperiodic, grouped radius queries."""
+"""Fixed-size snapshots for nonperiodic, grouped radius queries."""
 
 from operator import index
 
@@ -17,13 +17,16 @@ _MASK_BITS = 32  # One u32 per lane, independent of the workgroup width.
 
 @ti.data_oriented
 class RadiusIndex:
-    """Build from host f32 positions. Consume rows inside kernels until the next rebuild.
+    """Build from host f32 positions. Refresh after every coordinate change.
 
     Source IDs are unique within a group. A distinct row at the same position
-    is a neighbor. The center row itself is optional. No minimum-image convention.
+    is a neighbor. By default pairs are directed, closed and exclude self.
+    Set unordered=True for one pair per distinct source, smaller ID first.
+    Rebuild after changing row order or labels. Use move for same-order updates.
+    Check the snapshot before trusting results. No minimum-image convention.
     """
 
-    def __init__(self, n, dim, radius, *, closed=True, include_self=False, buckets=None, capacity=0):
+    def __init__(self, n, dim, radius, *, closed=True, include_self=False, buckets=None, capacity=0, unordered=False):
         n, dim, capacity = index(n), index(dim), index(capacity)
         size = 1 << (2 * n - 1).bit_length() if buckets is None else index(buckets)
         if n <= 0 or dim not in (2, 3) or size <= 0 or size & (size - 1) or max(n, size, capacity) >= 2**30:
@@ -34,6 +37,9 @@ class RadiusIndex:
             raise ValueError("radius outside supported range")
         if not (has_f64() and has_i64()):
             raise RuntimeError("radius comparison requires device f64 and i64 arithmetic")
+        if unordered and include_self:
+            raise ValueError("unordered pairs exclude self")
+        self.unordered = bool(unordered)
         self.method = {ti.cpu: "cpu_native", ti.cuda: "cuda_device", ti.vulkan: "vulkan_native_radix_u32"}[ti.cfg.arch]
         self.n, self.dim, self.capacity = n, dim, capacity
         self.size, self.stencil = size, 3**dim
@@ -189,10 +195,16 @@ class RadiusIndex:
     @ti.func
     def within(self, i, j):
         """Same-group pair predicate, also usable for a brute-force control."""
+        return self._within(i, j, ti.cast(self.radius, ti.f64))
+
+    @ti.func
+    def _within(self, i, j, r):
         yes = 0
-        if self.group[i] == self.group[j] and (ti.static(self.include_self) or i != j):
+        eligible = ti.static(self.include_self) or i != j
+        if ti.static(self.unordered):
+            eligible = self.source[i] < self.source[j]
+        if self.group[i] == self.group[j] and eligible:
             a, b = ti.cast(self.x[i], ti.f64), ti.cast(self.x[j], ti.f64)
-            r = ti.cast(self.radius, ti.f64)
             d = (a - b).norm_sqr()
             if ti.abs(d - r * r) > r * r * 1.0e-13:
                 yes = ti.cast(d < r * r, ti.i32)
@@ -202,12 +214,12 @@ class RadiusIndex:
                 scale = ti.cast(2.0**29 / self.width, ti.f64)
                 limit = ti.cast(r * scale, ti.i64)
                 total = ti.cast(0, ti.i64)
-                valid = 1
+                valid = ti.cast(limit, ti.f64) == r * scale
                 for k in ti.static(range(self.dim)):
                     if a[k] != b[k]:
                         u, v = a[k] * scale, b[k] * scale
                         if ti.floor(u) != u or ti.floor(v) != v:
-                            valid = 0
+                            valid = False
                         diff = ti.cast(u - v, ti.i64)
                         total += diff * diff
                 if valid == 0:
@@ -254,11 +266,17 @@ class RadiusIndex:
                 self._error(code or 4)
 
     @ti.func
-    def _bucket_edges(self, i, bucket, dst, write: ti.template()):
+    def _bucket_edges(self, i, bucket, dst, write: ti.template(), radii: ti.template()):
         count, mask = 0, ti.u32(0)
         for z in range(bucket.begin, bucket.end):
             j = self.order[z]
-            if self.accepts(i, j, bucket.cell):
+            hit = 0
+            if ti.static(radii is None):
+                hit = self.accepts(i, j, bucket.cell)
+            elif self.member(i, j, bucket.cell):
+                r = ti.cast(radii[i], ti.f64) + ti.cast(radii[j], ti.f64)
+                hit = self._within(i, j, r)
+            if hit:
                 if ti.static(write):
                     self.ids[dst + count] = j
                 count += 1
@@ -268,14 +286,23 @@ class RadiusIndex:
         return count, mask
 
     @ti.kernel
-    def _edges(self, write: ti.template()):
+    def _edges(self, write: ti.template(), radii: ti.template()):
         # Do not traverse a poisoned snapshot. Counts remain zero and
         # the report below returns the original error before any fill.
         ready = True
         if ti.static(not write):
-            ready = self.status[None] == 0
             self.cached[None] = 0
             self.offset[0] = 0
+            if ti.static(radii is not None):
+                # Validate even isolated rows. Otherwise a pair outside the
+                # stencil could disappear without ever testing its radii.
+                for i in range(self.n):
+                    r = radii[i]
+                    bits = ti.bit_cast(r, ti.u32) & ti.u32(0x7FFFFFFF)
+                    invalid = bits >= ti.u32(0x7F800000) or (bits != 0 and bits < ti.u32(0x00800000))
+                    if invalid or r < 0 or r > self.radius * 0.5:
+                        ti.atomic_max(self.status[None], 1)
+            ready = self.status[None] == 0
         if ti.static(self._lanes > 1):
             # A full workgroup owns one center. Padding lanes contribute
             # zero so the exclusive prefix preserves the serial slot order.
@@ -285,7 +312,7 @@ class RadiusIndex:
                 bucket = self.bucket(i, slot)
                 count, mask = 0, ti.u32(0)
                 if ready and slot < self.stencil:
-                    count, mask = self._bucket_edges(i, bucket, 0, False)
+                    count, mask = self._bucket_edges(i, bucket, 0, False, radii)
                 prefix, total = ti.algorithms.workgroup_exclusive_sum(count, self._lanes)
                 if ti.static(write):
                     dst = self.offset[i] + prefix
@@ -300,7 +327,7 @@ class RadiusIndex:
                             mask &= prev
                             dst += 1
                     elif count:
-                        self._bucket_edges(i, bucket, dst, True)
+                        self._bucket_edges(i, bucket, dst, True, radii)
                 elif slot == 0:
                     self.offset[i + 1] = total
         else:
@@ -311,31 +338,52 @@ class RadiusIndex:
                 if ready:
                     for slot in range(self.stencil):
                         bucket = self.bucket(i, slot)
-                        hits, _ = self._bucket_edges(i, bucket, dst + count, write)
+                        hits, _ = self._bucket_edges(i, bucket, dst + count, write, radii)
                         count += hits
                 if ti.static(not write):
                     self.offset[i + 1] = count
         if ti.static(write):
             self.cached[None] = 1
 
-    def cache(self):
-        """Optional bounded directed CSR. Publish only a complete generation."""
+    def cache(self, *, radii=None):
+        """Publish a complete CSR and return its edge count.
+
+        By default use the fixed cutoff. For sphere pairs pass a same-order
+        scalar f32 Field with 0 <= radii[i] <= radius/2. The cutoff becomes
+        the sum of the two radii with the same open/closed convention.
+        Serialize writes to the input until completion and recache on change.
+        Direct traversal with accepts() always uses the fixed cutoff.
+        """
         if not self.capacity:
             raise ValueError("CSR disabled")
-        self._edges(False)
+        if radii is not None and (
+            not isinstance(radii, ti.Field)
+            or radii.shape != (self.n,)
+            or radii.dtype != ti.f32
+            or hasattr(radii, "n")
+        ):
+            self.cached[None] = 0
+            self.status[None] = 1
+            raise ValueError("expected one f32 radius per row")
+        try:
+            self._edges(False, radii)
+        except Exception:
+            self.cached[None] = 0
+            self.status[None] = 1
+            raise
         self.scan.run(self.offset)
         total = self._check_cache(False)
         if total > self.capacity:
             self.status[None] = 3
             self._error(3)
-        self._edges(True)
+        self._edges(True, radii)
         return total
 
     @ti.func
     def neighbors(self, i):
         lo, hi = 0, 0
-        if self.cached[None] != 0:
+        if self.cached[None] != 0 and self.status[None] == 0:
             lo, hi = self.offset[i], self.offset[i + 1]
-        else:
+        elif self.status[None] == 0:
             ti.atomic_max(self.status[None], 4)
         return lo, hi
