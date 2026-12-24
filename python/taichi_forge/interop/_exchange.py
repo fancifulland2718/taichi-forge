@@ -394,6 +394,8 @@ class TorchCudaExchange:
                     raise ValueError("Aliased exchange members")
                 used.add(key)
                 self._lifetimes.append(runtime.field_layout_lifetime(field))
+        # One lifetime per layout tree, even for wide SoA/AoS schemas.
+        self._lifetimes = tuple(dict.fromkeys(self._lifetimes))
         self._protected = used
         self._forge_readers = {}
         self._world_count = count
@@ -442,11 +444,22 @@ class TorchCudaExchange:
     def pending(self):
         return len(self._pending)
 
+    def _check_storage(self):
+        # User code can retire a tree between accepted steps of one cycle.
+        # Check cached lifetime tokens without touching retired SNode pointers.
+        if self._epoch != impl.runtime_generation():
+            raise RuntimeError("Exchange belongs to an earlier runtime generation")
+        for token in self._lifetimes:
+            if not token.live:
+                raise RuntimeError("Exchange Field storage retired")
+
     def _check(self, *, releasing=False):
         if self._closed or self._thread != get_ident() or self._epoch != impl.runtime_generation():
             raise RuntimeError("Exchange closed, wrong thread or runtime generation")
-        if self._in_callback or (not releasing and any(not token.live for token in self._lifetimes)):
-            raise RuntimeError("Exchange in physics step, reset or result scope, or Field storage retired")
+        if self._in_callback:
+            raise RuntimeError("Exchange in physics step, command, reset or result scope")
+        if not releasing:
+            self._check_storage()
         if self._cuda.current_device() != self._device.index or self._cuda.is_current_stream_capturing():
             raise RuntimeError("Expected the exchange device outside CUDA Graph capture")
         runtime = impl.get_runtime()
@@ -535,7 +548,10 @@ class TorchCudaExchange:
             if external and stream != policy_stream:
                 stream.wait_event(slot.ready)
             try:
+                self._check_storage()
                 if scope is None:
+                    if any(not token.live for token in callback.lifetimes):
+                        raise RuntimeError("Forge reader Field storage retired")
                     callback(slot)
                 else:
                     with scope:
@@ -661,6 +677,7 @@ class TorchCudaExchange:
                 if readers:
                     self._dispatch_readers(readers, obs, stream)
                 if summarize is not None:
+                    self._check_storage()
                     summarize(obs, command)
             finally:
                 obs.busy = self._writing = False
@@ -826,11 +843,13 @@ class TorchCudaExchange:
             return ()
         _rows(ids, self._world_count)
         generation = self._next_generation(set(ids))
+        self._check_storage()
         with self._cuda.stream(self._owner):
             result = reset(ids)
             if result is False or (isinstance(result, np.bool_) and not result):
                 raise RuntimeError("Application reset rejected")
         self._generation = generation
+        self._check_storage()
         return ids
 
     def _begin_tick(self):
@@ -841,6 +860,7 @@ class TorchCudaExchange:
         self._in_callback = True
         try:
             worlds = self._reset_at(self._tick)
+            self._check_storage()
             if worlds is not None:
                 self._apply_reset(worlds, self._reset)
             self._reset_tick = self._tick
@@ -926,15 +946,20 @@ class TorchCudaExchange:
         if self._writing or self.due:
             raise RuntimeError("Complete the sample or write first")
         consume = not self._applied and self.tick >= self._delay and (self.tick - self._delay) % self._period == 0
-        if consume:
-            if not checked:
+        if not checked:
+            if consume:
                 self._check()
-            if self.tick not in self._pending:
-                raise BlockingIOError("Command not submitted")
+            else:
+                self._check_storage()
+        if consume and self.tick not in self._pending:
+            raise BlockingIOError("Command not submitted")
         if self._reset_at is not None:
             self._begin_tick()
         if consume:
             self._consume()
+            if self._apply is not None:
+                # Preserve the receipt, but do not enter physics after retirement.
+                self._check_storage()
         self._retrying = self._in_callback = True
         try:
             result = step()

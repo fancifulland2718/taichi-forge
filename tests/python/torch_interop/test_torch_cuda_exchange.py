@@ -1547,3 +1547,113 @@ def test_application_command_schema():
             ti.interop.TorchCudaExchange(**dict(opts, commands=spec), apply=lambda ids, cmd: None)
     with pytest.raises(ValueError, match="gather"):
         ti.interop.TorchCudaExchange(**opts, apply=lambda ids, cmd: None, strict_zero_copy=True)
+
+
+def _retirable_state():
+    q = ti.field(ti.f32)
+    u = ti.field(ti.f32)
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.ij, (6, 2)).place(q, u)
+    tree = builder.finalize()
+    q.fill(7)
+    u.fill(0)
+    return q, u, tree
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("delay", [0, 2])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cycle_stops_at_tree_retirement_between_accepted_steps(graph, delay):
+    torch = _torch()
+    q, u, tree = _retirable_state()
+    steps = []
+
+    def step():
+        steps.append(link.tick)
+        if link.tick == 0:
+            tree.destroy()
+
+    with ti.interop.TorchCudaExchange(
+        observations={"q": (q, 2)}, commands={"u": (u, 2)}, worlds=(4, 1), graph=graph, delay=delay
+    ) as link:
+        cycle = link.prepare_cycle(lambda obs, out: out.u.copy_(obs.q), torch.cuda.Stream(), step)
+        with pytest.raises(RuntimeError, match="retired"):
+            cycle()
+        assert steps == [0] and link.tick == 1 and link.submitted == 1
+        assert (link.applied, link.pending) == ((1, 0) if delay == 0 else (0, 1))
+        with pytest.raises(RuntimeError, match="retired"):
+            cycle()
+        link.drain()
+        assert steps == [0]
+
+
+@pytest.mark.parametrize("stage", ["schedule", "reset", "apply", "policy"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_application_retirement_stops_before_next_device_access(stage):
+    torch = _torch()
+    q, _, tree = _retirable_state()
+    calls = []
+
+    def retire(when):
+        calls.append(when)
+        if when == stage:
+            tree.destroy()
+
+    def schedule(tick):
+        retire("schedule")
+        return (1,)
+
+    def reset(ids):
+        retire("reset")
+
+    def decide(obs, cmd):
+        cmd.u.copy_(obs.q)
+        retire("policy")
+
+    def apply(ids, cmd):
+        retire("apply")
+
+    with ti.interop.TorchCudaExchange(
+        observations={"q": (q, 2)},
+        commands={"u": 2},
+        worlds=(4, 1),
+        apply=apply,
+        delay=int(stage == "policy") * 2,
+        reset_at=schedule,
+        reset=reset,
+    ) as link:
+        cycle = link.prepare_cycle(decide, torch.cuda.default_stream(), lambda: pytest.fail("stale physics"))
+        with pytest.raises(RuntimeError, match="retired"):
+            cycle()
+        order = ["schedule", "reset", "policy", "apply"]
+        assert calls == order[: order.index(stage) + 1]
+        assert link.tick == 0 and link.applied == int(stage == "apply")
+        assert link.gather_bytes == (16 if stage in ("policy", "apply") else 0)
+        assert link.generation == (0, int(stage != "schedule"))
+        link.drain()
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_retired_forge_reader_is_not_dispatched_after_policy(graph):
+    torch = _torch()
+    pair, force = _state()
+    total, _, tree = _retirable_state()
+
+    @ti.kernel
+    def save(q: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            total[i, 0] = q[i, 0]
+
+    def policy(obs, cmd):
+        cmd.u.fill_(3.0)
+        tree.destroy()
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), graph=graph) as link:
+        cycle = link.prepare_cycle(policy, torch.cuda.default_stream(), lambda: None, readers=(save,))
+        with pytest.raises(RuntimeError, match="reader Field storage retired"):
+            cycle()
+        assert (link.tick, link.applied, link.pending) == (0, 0, 1)
+        assert cycle()
+        assert link.tick == 4 and link.applied == link.submitted == 1
+        assert force[1, 0] == 3
