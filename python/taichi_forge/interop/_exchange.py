@@ -344,6 +344,8 @@ class TorchCudaExchange:
         self._event_order = itertools.count()
         self._owner_done = self._cuda.Event()
         self._results_done = self._cuda.Event()
+        self._summary_done = self._cuda.Event()
+        self._summary_tail = None
         self._tick = 0
         self._sampled = self._applied = self._closed = self._writing = self._in_callback = False
         self.submitted = self.applied = self.cancelled = 0
@@ -392,6 +394,11 @@ class TorchCudaExchange:
             slot = self._output.slots[0]
             self._output.slots.rotate(-1)
             if not slot.busy:
+                # A sample summary reads mutable reader outputs, not the
+                # solver. Only the next publication needs its return edge.
+                if self._summary_tail is not None:
+                    self._owner.wait_event(self._summary_done)
+                    self._summary_tail = None
                 if self._reset_at is not None:
                     self._begin_tick()
                 _join(slot, self._owner)
@@ -471,7 +478,55 @@ class TorchCudaExchange:
         if error is not None:
             raise error
 
-    def controller(self, policy, stream, *, readers=()):
+    def _prepare_summary(self, readers, policy_stream, after_readers, every):
+        _index(every, "summary_every", 1)
+        if after_readers is None:
+            if every != 1:
+                raise ValueError("summary_every requires after_readers")
+            return None
+        if not isinstance(after_readers, tuple) or len(after_readers) != 2:
+            raise ValueError("Expected an after_readers (stream, callback) pair")
+        stream, callback = after_readers
+        if not callable(callback) or not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
+            raise ValueError("Expected a summary callback and a CUDA stream on the exchange device")
+        scope = self._cuda.stream(stream)
+        external = stream != self._owner
+        # A policy can use the previous summary for feedback. Protect that
+        # read before overwriting the result, even at a short command delay
+        # where the policy has no explicit observation tail.
+        producers = {reader.cuda_stream for reader, _, _ in readers}
+        join_owner = external and (policy_stream == self._owner or self._owner.cuda_stream in producers)
+        join_policy = (
+            self._delay < self._period
+            and policy_stream != self._owner
+            and policy_stream != stream
+            and policy_stream.cuda_stream not in producers
+        )
+
+        def summarize(slot, command):
+            if (self.tick // self._period + 1) % every:
+                return
+            with scope:
+                if self._cuda.is_current_stream_capturing():
+                    raise RuntimeError("Expected a stream outside CUDA Graph capture")
+                if join_owner:
+                    _record(self._owner_done, self._owner)
+                    stream.wait_event(self._owner_done)
+                if join_policy:
+                    stream.wait_event(command.ready)
+                # All declared readers have returned. Their last uses now
+                # precede one summary completion, including on callback error.
+                _join(slot, stream)
+                try:
+                    callback(slot.group, self.tick, self.generation)
+                finally:
+                    if external:
+                        _record(self._summary_done, stream)
+                        self._summary_tail = stream.cuda_stream, (next(self._event_order), self._summary_done)
+
+        return summarize
+
+    def controller(self, policy, stream, *, readers=(), after_readers=None, summary_every=1):
         """Prepare a policy and optional independent readers of its observation.
 
         Each (stream, callback) receives (observation, tick, generation) once
@@ -480,11 +535,20 @@ class TorchCudaExchange:
         separate output Fields. No view may escape. A policy failure allows
         resampling at the same tick. A reader failure leaves the submitted
         command intact. Resume with advance() or the prepared cycle.
+
+        An optional after_readers=(stream, callback) runs after the policy
+        and all declared readers, before the next publication. It receives
+        (observation, tick, generation) every summary_every samples counted
+        from tick zero. Borrow only this observation and application-owned
+        reader results. Physics can still be running when the callback's
+        device work executes. The policy may read the previous summary before
+        it is updated. The application handles missing and reset rows.
         """
         self._check()
         if not callable(policy) or not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
             raise ValueError("Expected a policy and a CUDA stream on the exchange device")
         readers = self._prepare_readers(readers)
+        summarize = self._prepare_summary(readers, stream, after_readers, summary_every)
         lifetimes = tuple(token for _, scope, reader in readers if scope is None for token in reader.lifetimes)
         scope = self._cuda.stream(stream)
         external = stream != self._owner
@@ -525,20 +589,25 @@ class TorchCudaExchange:
                     self._retire(obs, stream)
                 if readers:
                     self._dispatch_readers(readers, obs, stream)
+                if summarize is not None:
+                    summarize(obs, command)
             finally:
                 obs.busy = self._writing = False
 
         return control
 
-    def prepare_cycle(self, policy, stream, step, *, readers=()):
+    def prepare_cycle(self, policy, stream, step, *, readers=(), after_readers=None, summary_every=1):
         """Bind a policy, optional readers and step, returning one period per call.
 
         On rejection, return False immediately. The next call retries that step
         and finishes the remaining period without sampling or applying twice.
-        Readers may still be executing after this call. Use drain() at the
+        As in controller(), after_readers summarizes the sample once, even on
+        retry. Readers may still be executing after this call. Use drain() at the
         completion boundary to include them.
         """
-        control = self.controller(policy, stream, readers=readers)
+        control = self.controller(
+            policy, stream, readers=readers, after_readers=after_readers, summary_every=summary_every
+        )
         if not callable(step):
             raise TypeError("Expected a physics step")
 
@@ -756,6 +825,8 @@ class TorchCudaExchange:
             for handle, tail in slot.tails.items():
                 if handle != self._owner.cuda_stream:
                     include(handle, tail)
+        if self._summary_tail is not None:
+            include(*self._summary_tail)
         for command in self._pending.values():
             if command is not None and not command[0].on_owner:
                 include(*command[0].producer)
@@ -814,6 +885,7 @@ class TorchCudaExchange:
         self._check(releasing=True)
         self._join_uses(self._owner)
         self._owner.synchronize()
+        self._summary_tail = None
         for slot in (*self._output.slots, *self._input.slots):
             if slot.tails:
                 _recycle(slot)

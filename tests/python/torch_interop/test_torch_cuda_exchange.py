@@ -1007,3 +1007,267 @@ def test_result_scope_failed_return_finishes_only_consumer(monkeypatch, failure)
         with link.read_results(owner):
             assert torch.cuda.current_stream() == owner
         assert link.tick == link.submitted == 0
+
+
+@pytest.mark.parametrize("placement", ["owner", "reader", "side"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_sample_summary_precedes_next_update_but_not_physics(monkeypatch, placement):
+    torch = _torch()
+    pair, force = _state()
+    owner = torch.cuda.default_stream()
+    x, y, side = (torch.cuda.Stream() for _ in range(3))
+    target = {"owner": owner, "reader": x, "side": side}[placement]
+    a, b, c = (torch.empty((2, 2), device="cuda") for _ in range(3))
+    snapshots = []
+    attempts, reports, waits = [], [], []
+    wait = torch.cuda.Stream.wait_event
+
+    def track(stream, event):
+        if stream == owner:
+            waits.append(event)
+        return wait(stream, event)
+
+    def observe(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        a.copy_(obs.q)
+
+    def audit(obs, tick, generation):
+        b.fill_(tick)
+
+    def extra(obs, tick, generation):
+        c.fill_(generation[0])
+
+    def result(obs, tick, generation):
+        assert torch.cuda.current_stream() == target
+        reports.append((tick, generation))
+        torch.cuda._sleep(2_000_000)
+        snapshots.append(a + b + c)
+
+    def step():
+        attempts.append(link.tick)
+        if len(attempts) == 3:
+            return False
+        pair.position.fill(link.tick + 1)
+
+    def no_wait(*args):
+        pytest.fail("Unexpected host wait")
+
+    with ti.interop.TorchCudaExchange(
+        **_options(pair, force), period=2, delay=1, reset_at={2: (4,), 6: (1,)}.get, reset=lambda ids: None
+    ) as link:
+        cycle = link.prepare_cycle(
+            lambda obs, cmd: cmd.u.fill_(11),
+            owner,
+            step,
+            readers=((x, observe), (y, audit), (owner, extra)),
+            after_readers=(target, result),
+            summary_every=2,
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", track)
+            patch.setattr(torch.cuda.Stream, "synchronize", no_wait)
+            patch.setattr(torch.cuda.Event, "synchronize", no_wait)
+            patch.setattr(torch.cuda, "synchronize", no_wait)
+            assert cycle()
+            assert not cycle()
+            if target != owner:
+                assert waits == []
+            assert cycle()
+            if target != owner:
+                assert waits == []
+            for _ in range(8):
+                assert cycle()
+        assert (link.tick, link.submitted, link.applied, link.pending) == (20, 10, 10, 0)
+        assert attempts == [0, 1, 2, *range(2, 20)]
+        assert reports == [(2, (1, 0))] + [(t, (1, 1)) for t in (6, 10, 14, 18)]
+        with link.read_results(side):
+            final = snapshots[-1].clone()
+    for (t, _), values in zip(reports, snapshots):
+        np.testing.assert_array_equal(values.cpu(), 2 * t + 1)
+    np.testing.assert_array_equal(final.cpu(), 37)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_sample_summary_errors_and_alternating_controllers():
+    torch = _torch()
+    pair, force = _state()
+    worker, monitor, side = (torch.cuda.Stream() for _ in range(3))
+    total = torch.empty((2, 2), device="cuda")
+    samples, seen = [], []
+
+    def policy(obs, cmd):
+        cmd.u.fill_(7)
+
+    def read(obs, tick, generation):
+        total.fill_(tick)
+        if tick == 0:
+            raise ValueError("reader failed")
+
+    def finish(obs, tick, generation):
+        seen.append(tick)
+        torch.cuda._sleep(3_000_000)
+        samples.append(total.clone())
+        if tick == 1:
+            raise ValueError("summary failed")
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, observation_slots=1) as link:
+        readers = ((monitor, read),)
+        for pair_arg in ((side, None), (object(), finish), (side,), finish):
+            with pytest.raises(ValueError):
+                link.controller(policy, worker, readers=readers, after_readers=pair_arg)
+        with pytest.raises(ValueError):
+            link.controller(policy, worker, readers=readers, summary_every=2)
+        with pytest.raises(ValueError):
+            link.controller(policy, worker, readers=readers, after_readers=(side, finish), summary_every=True)
+        cycle = link.prepare_cycle(policy, worker, lambda: None, readers=readers, after_readers=(side, finish))
+        other = link.prepare_cycle(policy, worker, lambda: None, readers=readers)
+        with pytest.raises(ValueError, match="reader failed"):
+            cycle()
+        assert cycle() and not seen
+        with pytest.raises(ValueError, match="summary failed"):
+            cycle()
+        assert link.tick == 1 and link.pending == 1 and link.submitted == 2
+        assert cycle() and other() and cycle()
+        assert (link.tick, link.applied, link.pending) == (4, 4, 0)
+        assert seen == [1, 3]
+        link.wait_on(monitor)
+        with torch.cuda.stream(monitor):
+            copy = samples[-1].clone()
+        link.drain()
+        assert side.query()
+        assert force[4, 0] == 7
+    monitor.synchronize()
+    for value, tick in zip(samples, seen):
+        np.testing.assert_array_equal(value.cpu(), tick)
+    np.testing.assert_array_equal(copy.cpu(), 3)
+
+
+@pytest.mark.parametrize("placement", ["owner", "external", "shared"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_feedback_reads_previous_summary_before_overwrite(placement):
+    torch = _torch()
+    pair, force = _state()
+    owner = torch.cuda.default_stream()
+    reader, side = torch.cuda.Stream(), torch.cuda.Stream()
+    worker = {"owner": owner, "external": torch.cuda.Stream(), "shared": reader}[placement]
+    feedback = torch.zeros((2, 1), device="cuda")
+    sample = torch.empty_like(feedback)
+    previous = []
+    commands, summaries = [], []
+    attempts = []
+
+    def update(obs, tick, generation):
+        sample.fill_(tick + 1)
+
+    def summarize(obs, tick, generation):
+        feedback.copy_(sample)
+        previous[:] = generation
+        summaries.append(tick)
+
+    def control(obs, cmd):
+        # Use a delayed read so that the next summary could otherwise replace it.
+        torch.cuda._sleep(4_000_000)
+        cmd.u.copy_(feedback)
+        for i, (before, now) in enumerate(zip(previous, link.generation)):
+            if before != now:
+                cmd.u[i].zero_()
+        commands.append(cmd.u.clone())
+
+    def step():
+        attempts.append(link.tick)
+        return len(attempts) != 4
+
+    with ti.interop.TorchCudaExchange(
+        **_options(pair, force), period=2, delay=1, reset_at={3: (4,), 6: (1,)}.get, reset=lambda ids: None
+    ) as link:
+        cycle = link.prepare_cycle(control, worker, step, readers=((reader, update),), after_readers=(side, summarize))
+        assert cycle()
+        assert not cycle()
+        assert cycle()
+        for _ in range(6):
+            assert cycle()
+        assert link.tick == 16 and link.applied == link.submitted == 8 and link.pending == 0
+    assert summaries == list(range(0, 16, 2))
+    np.testing.assert_array_equal(
+        torch.stack(commands).cpu()[:, :, 0], [[0, 0], [1, 1], [0, 3], [5, 0], [7, 7], [9, 9], [11, 11], [13, 13]]
+    )
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_summary_record_error_and_retrying_next_gather(monkeypatch):
+    torch = _torch()
+    pair, force = _state()
+    owner, side, reader = torch.cuda.default_stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    sync, record, wait = torch.cuda.Stream.synchronize, torch.cuda.Event.record, torch.cuda.Stream.wait_event
+    finished, reports = [], []
+
+    def finish(obs, tick, generation):
+        reports.append(tick)
+        torch.cuda._sleep(1_000_000)
+
+    def on_record(event, stream):
+        if stream == side:
+            raise RuntimeError("summary record")
+        return record(event, stream)
+
+    def on_wait(stream, event):
+        if stream == owner:
+            raise RuntimeError("summary wait")
+        return wait(stream, event)
+
+    def on_sync(stream):
+        finished.append(stream)
+        return sync(stream)
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1) as link:
+        cycle = link.prepare_cycle(
+            lambda obs, cmd: cmd.u.fill_(7),
+            owner,
+            lambda: None,
+            readers=((reader, lambda obs, tick, generation: None),),
+            after_readers=(side, finish),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "record", on_record)
+            patch.setattr(torch.cuda.Stream, "synchronize", on_sync)
+            with pytest.raises(RuntimeError, match="summary record"):
+                cycle()
+            assert finished == [side] and side.query()
+        assert link.submitted == 1 and link.applied == 0
+        assert cycle() and cycle()
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", on_wait)
+            with pytest.raises(RuntimeError, match="summary wait"):
+                cycle()
+            assert link.due and link.tick == link.submitted == 2
+        assert cycle()
+        assert reports == [0, 1, 2]
+
+
+@pytest.mark.parametrize("placement", ["owner", "external", "same"])
+@pytest.mark.parametrize("delay", [0, 2])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_after_policy_borrows_frame_until_actual_last_read(placement, delay):
+    torch = _torch()
+    pair, force = _state()
+    monitor = torch.cuda.Stream()
+    policy_stream = {"owner": torch.cuda.default_stream(), "same": monitor, "external": torch.cuda.Stream()}[placement]
+    held = []
+
+    def observe(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        held.append(obs.q.clone())
+
+    with ti.interop.TorchCudaExchange(
+        **_options(pair, force), period=1, delay=delay, observation_slots=1, command_slots=3
+    ) as link:
+        cycle = link.prepare_cycle(
+            lambda obs, cmd: cmd.u.fill_(7), policy_stream, lambda: None, after_readers=(monitor, observe)
+        )
+        for i in range(9):
+            pair.position.fill(i)
+            assert cycle()
+        assert link.applied == 9 - delay and link.pending == delay
+    assert monitor.query() and len(held) == 9
+    for i, obs in enumerate(held):
+        np.testing.assert_array_equal(obs.cpu(), i)
