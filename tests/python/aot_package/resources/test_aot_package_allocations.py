@@ -11,7 +11,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.resources import CONDITIONAL_LAYOUT_SOURCE
 
 
@@ -97,7 +97,7 @@ def test_package_conditional_dense_layouts_share_code_and_native_rules(tmp_path,
     assert sorted(len(family["variants"]) for family in manifest["entry_families"].values()) == [2, 2]
     assert all(len(family["domain"]) == 1 for family in manifest["entry_families"].values())
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        code = [item for item in archive.infolist() if item.filename.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]
+        code = _device_code(archive)
         assert len(code) == 6  # common + two per actual static dependency + public entry
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         instances = []
@@ -411,7 +411,7 @@ def test_package_optional_fields_infer_presence_without_new_declarations(tmp_pat
     assert sorted(len(family["variants"]) for family in families.values()) == [2, 2]
     assert all(len(family["domain"]) == 1 for family in families.values())
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([item for item in archive.infolist() if item.filename.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == 6
+        assert len(_device_code(archive)) == 6
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         for first, second in itertools.product((False, True), repeat=2):
             original, current = package.Model(7, 5, first, second), loaded.host.Model(7, 5, first, second)

@@ -12,7 +12,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import SOURCE, _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, SOURCE, _package_runtime_env, _run_package_probe, _source_package
 
 FIELD_SOURCE = """
 import taichi_forge as ti
@@ -642,10 +642,10 @@ class Model:
         assert base_symbols["definition_fixture.model.Model.step"] == original["symbol"]
         assert base.constructors == 0
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        code = [item for item in archive.infolist() if item.filename.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]
+        code = _device_code(archive)
         # Outlined helper definitions are dependencies shared by entry bodies.
-        entry_code_count = sum(not item.filename.startswith("code_units/") for item in code)
-        assert sum(item.file_size for item in code) > 0
+        entry_code_count = sum(not name.startswith("code_units/") for name in code)
+        assert sum(map(len, code.values())) > 0
     expected = classes.Changed(7, 2.0).values.to_numpy()
     np.testing.assert_array_equal(expected, np.arange(7, dtype=np.float32) * 2 + 11)
     probe = tmp_path / "consume_inheritance.py"

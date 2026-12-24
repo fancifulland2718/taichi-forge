@@ -13,7 +13,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.resources import _resource_context_fixture
 
 CONDITIONAL_CONTEXT_SOURCE = """
@@ -75,7 +75,7 @@ def test_package_conditional_contexts_prepare_only_enabled_native_groups(tmp_pat
         assert set(captures) == {"total", flag, member}
         assert tuple(captures[member]["nullable_boolean"]) == (flag,)
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        kernels = [Path(n).stem for n in archive.namelist() if n.endswith((".ll", ".bc"))]
+        kernels = [Path(n).stem for n in _device_code(archive, (".ll", ".bc"))]
         assert sorted(kernels) == sorted(entries)
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         instances = []

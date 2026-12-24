@@ -13,7 +13,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _source_package
 from tests.python.aot_package.support.resources import RESOURCE_FACTORY_SOURCE, _shader_bytes
 
 
@@ -590,8 +590,7 @@ class Model:
             # writer which in turn reads the same bound field twice.
             assert sorted((len(calls), len(set(calls))) for calls in task_calls) == [(2, 1), (6, 4)]
         else:
-            assert any(b'deferred_adjust_' in archive.read(name)
-                       for name in archive.namelist() if name.endswith('.bc'))
+            assert any(b"deferred_adjust_" in data for data in _device_code(archive, (".bc",)).values())
     device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", 0)) if ti.cfg.arch == ti.vulkan else 0
     with Runtime(ti.cfg.arch.name, device_index=device) as runtime, load_package(runtime, sdk) as code:
         a, b = code.host.Model(5), code.host.Model(11)

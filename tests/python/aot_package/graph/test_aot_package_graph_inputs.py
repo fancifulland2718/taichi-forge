@@ -11,7 +11,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.owners import FREE_RECEIVER_SOURCE
 
 FREE_GRAPH_RECEIVER_SOURCE = (
@@ -240,7 +240,7 @@ def test_package_free_static_input_tuples_share_only_actual_numerical_variants(t
     assert len([item for item in manifest["entries"].values() if item["definition"].endswith(".publish")]) == 3
     with ZipFile(tmp_path / "sdk/code.tcm") as archive:
         # The automatic Field accessor is a distinct required numerical entry.
-        assert len([name for name in archive.namelist() if name.endswith(".bc")]) == len(manifest["entries"]) == 4
+        assert len(_device_code(archive, (".bc",))) == len(manifest["entries"]) == 4
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         a, b = code.host.Model(11), code.host.model.Derived(29)
         a.update(2)

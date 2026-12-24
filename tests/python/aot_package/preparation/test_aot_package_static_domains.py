@@ -14,7 +14,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.resources import _resource_context_fixture
 
 CONSTANT_DOMAIN_SOURCE = """
@@ -482,8 +482,7 @@ def test_package_specializes_only_observed_static_dependencies(tmp_path, monkeyp
                         "plain": set(), "available_without_a_test": set()}
     if ti.cfg.arch != ti.vulkan:
         with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-            bodies = [name for name in archive.namelist()
-                      if name.startswith("definition_") and name.removesuffix(".b4").endswith((".ll", ".bc"))]
+            bodies = [name for name in _device_code(archive, (".ll", ".bc")) if name.startswith("definition_")]
             assert len(bodies) == 4
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         a, b = loaded.host.Model(7, False, False, False, 1), loaded.host.Equivalent(19, True, True, True, 7)

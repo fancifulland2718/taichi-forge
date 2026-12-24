@@ -15,7 +15,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _source_package
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -278,18 +278,8 @@ def separate(x: ti.i32) -> ti.i32:
     with zipfile.ZipFile(cold / 'code.tcm') as before, zipfile.ZipFile(changed / 'code.tcm') as after:
         # A changed neighbour may share a compressed block with the
         # independent object. Compare its actual bytecode, including lanes.
-        from taichi_forge.aot._unified_unit_blocks import unpack_units, verify_unit
-        from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS, block_name
-
         def roots(archive):
-            result = {key[:-3]: archive.read(key) for key in archive.namelist() if key.endswith(".bc") and "/" not in key}
-            if DEVICE_BLOCKS in archive.NameToInfo:
-                for rows in json.loads(archive.read(DEVICE_BLOCKS)):
-                    group = [(digest, size) for digest, size, _ in rows]
-                    units = unpack_units(group, archive.read(block_name(group)))
-                    for digest, _, suffix in rows:
-                        result["definition_" + suffix] = verify_unit(digest, units[digest])
-            return result
+            return {name: data for name, data in _device_code(archive, (".bc",)).items() if "/" not in name}
 
         initial, updated = roots(before), roots(after)
         assert len(initial) == len(updated) == 3
