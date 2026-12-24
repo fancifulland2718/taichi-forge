@@ -2,11 +2,14 @@
 import gc
 from pathlib import Path
 import subprocess
+import zipfile
+import zlib
 
 import numpy as np
 import pytest
 
 from taichi_forge.tools import _executables, image, video
+from taichi_forge_runtime.aot import _archive
 
 
 def test_no_format_service():
@@ -97,3 +100,26 @@ def test_decoded_view(tmp_path, source, requested):
     assert np.all(view == 42)
     with pytest.raises(ValueError):
         image.imread(path, 5)
+
+
+def test_shared_expansion_budget(tmp_path, monkeypatch):
+    data = bytes(4096)
+    path = tmp_path / "test.tcm"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("a", data)
+        archive.writestr("b", b"ok")
+    budget = _archive.Budget(len(data) + 1)
+    with _archive.Archive(path, budget=budget) as archive:
+        assert archive.read("a") == data
+        with pytest.raises(ValueError):
+            archive.read("b")
+    with _archive.Archive(path) as archive:
+        assert archive.read("b") == b"ok"
+    with pytest.raises(ValueError):
+        _archive.Budget(10).decompress(zlib.compress(data))
+    assert _archive.Budget(4096).decompress(zlib.compress(data)) == data
+    for name in ("MAX_MEMBER", "MAX_INPUT", "MAX_TOTAL", "MAX_COUNT"):
+        with monkeypatch.context() as local:
+            local.setattr(_archive, name, 1)
+            with pytest.raises(ValueError):
+                _archive.Archive(path)

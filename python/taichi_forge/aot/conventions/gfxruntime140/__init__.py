@@ -1,5 +1,5 @@
 import json
-import zipfile
+from taichi_forge_runtime.aot._archive import Archive
 from pathlib import Path
 from typing import Any, List
 
@@ -16,7 +16,7 @@ class GfxRuntime140:
     @staticmethod
     def from_module(module_path: str) -> "GfxRuntime140":
         if Path(module_path).is_file():
-            with zipfile.ZipFile(module_path) as z:
+            with Archive(module_path) as z:
                 with z.open("metadata.json") as f:
                     metadata_json = json.load(f)
                 with z.open("graphs.json") as f:

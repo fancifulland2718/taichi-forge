@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import zipfile
+from ._archive import Archive, Budget, MAX_INPUT, read_bytes
 import zlib
 
 from ._component_storage import _unique_record_fields
@@ -312,7 +312,7 @@ class IndexedLibrary:
     def __init__(self, directory, document=None):
         self.directory = Path(directory).resolve(strict=True)
         if document is None:
-            document = _object((self.directory / "package.json").read_bytes())
+            document = _object(read_bytes(self.directory / "package.json"))
         if (document.get("kind") != KIND or type(document.get("version")) is not int
                 or document["version"] not in (1, 2, 3, 4, 5)
                 or not isinstance(document.get("sections"), dict)
@@ -320,6 +320,7 @@ class IndexedLibrary:
             raise ValueError("Unsupported indexed definition library")
         self.document = document
         self._sections = {}
+        self._budget = Budget()
         self._distribution = None
         if document["version"] == 5:
             from ._distribution import validate
@@ -383,7 +384,7 @@ class IndexedLibrary:
         path = (self.directory / "objects" / (key + ".json.z")).resolve(strict=True)
         if self.directory not in path.parents:
             raise ValueError("Library object escapes package")
-        data = path.read_bytes()
+        data = read_bytes(path)
         if digest(data) != key:
             raise ValueError("Changed library section: " + name)
         return data
@@ -397,7 +398,7 @@ class IndexedLibrary:
         path = (self.directory / "catalog.json").resolve(strict=True)
         if self.directory not in path.parents:
             raise ValueError("Catalog escapes package")
-        data = path.read_bytes()
+        data = read_bytes(path)
         if digest(data) != self.document.get("catalog_sha256"):
             raise ValueError("Changed library catalog")
         return inspect_catalog(_object(data))
@@ -492,7 +493,7 @@ class IndexedLibrary:
         if name not in self._sections:
             data = self._read(name)
             try:
-                section = _object(zlib.decompress(data))
+                section = _object(self._budget.decompress(data))
                 if name == "definitions" and self.document["version"] >= 4:
                     from ._library_catalog import unpack
 
@@ -592,7 +593,7 @@ class IndexedLibrary:
             snapshot = self._read("provenance")
 
             def restore(base):
-                _restore_provenance(base, _object(zlib.decompress(snapshot)))
+                _restore_provenance(base, _object(self._budget.decompress(snapshot)))
 
         return manifest, restore
 
@@ -759,12 +760,14 @@ class IndexedLibrary:
         if self.directory not in path.parents:
             raise ValueError("Code archive escapes package")
         check = hashlib.sha256()
+        if path.stat().st_size > MAX_INPUT:
+            raise ValueError("Numerical archive too large")
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
                 check.update(block)
             if check.hexdigest() != self.document["tcm_sha256"]:
                 raise ValueError("Package payload changed: code.tcm")
-            with zipfile.ZipFile(stream) as archive:
+            with Archive(stream, budget=self._budget) as archive:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
                 from ._native_records import NativeIndex

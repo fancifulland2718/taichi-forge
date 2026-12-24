@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 import zipfile
+from ._archive import Archive, Budget, read_bytes
 import zlib
 
 from ._indexed_library import IndexedLibrary, _object, digest, encode
@@ -35,7 +36,7 @@ def _member(directory, name):
 
 
 def _inventory(directory):
-    raw = _member(directory, "package.json").read_bytes()
+    raw = read_bytes(_member(directory, "package.json"))
     lib = IndexedLibrary(directory, _object(raw))
     if lib.document["version"] < 4:
         raise ValueError("Delivery requires indexed library version 4")
@@ -220,7 +221,8 @@ def _code_plan(old, new, literals, base_digest, expected):
             if offset is None:
                 literals.write(chunk)
 
-    with zipfile.ZipFile(old) as prior, zipfile.ZipFile(new) as current:
+    budget = Budget()
+    with Archive(old, budget=budget) as prior, Archive(new, budget=budget) as current:
         previous = record_spans(prior)
         source = _VerifiedBase(prior.fp)
         records = record_spans(current)
@@ -443,6 +445,7 @@ def _restore_ranges(path, base_digest, z, plan, dst, check, *, payload, batched=
             offset, length = span[:2]
             if type(length) is not int or length <= 0:
                 raise ValueError("Invalid update span length")
+            z.budget.reserve(length)
             if offset is None and len(span) == 2:
                 _transfer(literals, dst, length, check=check)
             else:
@@ -465,7 +468,7 @@ def apply_update(previous, update, destination):
     previous = Path(previous).resolve(strict=True)
     destination = _fresh(destination, previous)
     base, before = _inventory(previous)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp, zipfile.ZipFile(update) as z:
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp, Archive(update) as z:
         if len(set(z.namelist())) != len(z.infolist()):
             raise ValueError("Duplicate update member")
         doc = _object(z.read("update.json"))

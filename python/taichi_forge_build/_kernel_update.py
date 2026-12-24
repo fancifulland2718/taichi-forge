@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import shutil
 import sys
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile
+from taichi_forge_runtime.aot._archive import Archive as ZipFile
 
 from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 

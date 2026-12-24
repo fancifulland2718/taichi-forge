@@ -11,7 +11,7 @@ import json
 import marshal
 from pathlib import Path
 from urllib.parse import quote
-from zipfile import ZipFile
+from ._archive import Archive, Budget, read_bytes
 
 from .._static_values import read_static_key, static_key
 from ._component_storage import decode_contract_document
@@ -31,11 +31,15 @@ def _valid_source_path(path, *, indexed=False):
 @contextmanager
 def _document_reader(path, *, module=None):
     path = Path(path).resolve(strict=True)
-    with (nullcontext() if path.is_dir() else ZipFile(path)) as archive:
+    budget = Budget()
+    with (nullcontext() if path.is_dir() else Archive(path, budget=budget, defer_duplicates=True)) as archive:
         if archive is None:
             exists = lambda name: (path / name).is_file()
             size = lambda name: (path / name).stat().st_size
-            load = lambda name: (path / name).read_bytes()
+            def load(name):
+                length = size(name)
+                budget.reserve(length)
+                return read_bytes(path / name, length)
         else:
             counts = Counter(archive.namelist())
             exists = counts.__contains__

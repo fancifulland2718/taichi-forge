@@ -5,6 +5,7 @@ import inspect
 import json
 import shutil
 import zipfile
+from taichi_forge_runtime.aot._archive import Archive
 from collections import defaultdict
 from pathlib import Path
 
@@ -291,7 +292,7 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
             shutil.copytree(p, stage / p.name)
         elif p.name not in ("code.tcm", "package.json"):
             shutil.copyfile(p, stage / p.name)
-    with zipfile.ZipFile(baseline / "code.tcm") as src, zipfile.ZipFile(stage / "code.tcm", "w") as dst:
+    with Archive(baseline / "code.tcm") as src, zipfile.ZipFile(stage / "code.tcm", "w") as dst:
         # A bound method installs its recorded call sites on first edit. Later
         # edits only replace the per-function implementations.
         first_routes = False

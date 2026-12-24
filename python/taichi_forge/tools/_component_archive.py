@@ -9,6 +9,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
+from taichi_forge_runtime.aot._archive import Archive, MAX_INPUT, read_bytes
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from taichi_forge_runtime.aot._component_storage import (
@@ -22,8 +23,8 @@ def share_component_contracts(source, destination, *, shared_execution_plans=Fal
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve() or destination.exists():
         raise ValueError("Use a new destination; the frozen archive must be retained")
-    original = source.read_bytes()
-    with ZipFile(BytesIO(original)) as archive:
+    original = read_bytes(source, MAX_INPUT)
+    with Archive(BytesIO(original)) as archive:
         names = archive.namelist()
         name_set = set(names)
         if len(names) != len(name_set):

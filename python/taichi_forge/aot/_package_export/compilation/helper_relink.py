@@ -4,7 +4,7 @@ import ast
 import hashlib
 import json
 import math
-import zipfile
+from taichi_forge_runtime.aot._archive import Archive
 from collections import defaultdict
 from functools import cached_property
 
@@ -385,7 +385,7 @@ class HelperRelinker:
     def baseline(self):
         from taichi_forge.aot._unified_package import _CompressedMembers
 
-        return _CompressedMembers(self.files.enter_context(zipfile.ZipFile(self.workspace / "baseline.tcm")))
+        return _CompressedMembers(self.files.enter_context(Archive(self.workspace / "baseline.tcm")))
 
     def relocate(self, native, replacements, previous, old_symbol, new_symbol, facts):
         units = [native["unit"], *native["imports"]]

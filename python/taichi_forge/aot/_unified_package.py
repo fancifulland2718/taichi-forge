@@ -17,6 +17,7 @@ import tempfile
 import time
 import warnings
 import zipfile
+from taichi_forge_runtime.aot._archive import Archive, Budget
 import zlib
 
 
@@ -348,9 +349,10 @@ def _worker(request, *, previous_declarations=None):
             rows_digest = write_dependency_rows(directory.parent, dependency_rows)
         del prior_rows, dependency_rows
     retained = None
+    budget = Budget()
     if projection.reused:
         destination = projection.staging / "code.tcm"
-        with zipfile.ZipFile(destination) as archive:
+        with Archive(destination, budget=budget) as archive:
             stored = json.loads(archive.read("value_routes.json")) if "value_routes.json" in archive.namelist() else {}
             selected = (json.loads(archive.read("value_implementations.json")) if stored else {})
             from taichi_forge_runtime.aot._native_records import read_imports
@@ -377,7 +379,7 @@ def _worker(request, *, previous_declarations=None):
         if log:
             log.stage("link and write code.tcm")
         snapshot = directory.parent / "baseline.tcm"
-        prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
+        prior = Archive(snapshot, budget=budget) if snapshot.is_file() else nullcontext(None)
         with prior as source, zipfile.ZipFile(projection.staging / "code.tcm", "w") as archive:
             baseline = _CompressedMembers(source)
             module = directory / "module"
@@ -750,7 +752,7 @@ def _pin_baseline(archive, expected, workspace):
                 digest.update(chunk)
                 target.write(chunk)
         if digest.hexdigest() == expected:
-            with zipfile.ZipFile(snapshot) as previous:
+            with Archive(snapshot) as previous:
                 members = [name for name in previous.namelist() if name.startswith(("code_units/", "records/"))]
                 # A restored caller may import a selected body directly while
                 # an older caller still redirects to it. Never alias an old
@@ -778,7 +780,7 @@ def _packed_root_recovery(bodies, files):
     # records or membership proofs. Helpers still have individual members.
     try:
         path = os.fsdecode((bodies / "baseline-path").read_bytes())
-        archive = files.enter_context(zipfile.ZipFile(path))
+        archive = files.enter_context(Archive(path))
         groups = json.loads(archive.read("unified_llvm.json"))["unit_blocks"]
         packed = {}
         for group in groups:
@@ -857,7 +859,7 @@ def _write_retry(directory, workspace, cache, scratch):
 
     bodies = workspace / "bodies"
     snapshot = workspace / "baseline.tcm"
-    prior = zipfile.ZipFile(snapshot) if snapshot.is_file() else nullcontext(None)
+    prior = Archive(snapshot) if snapshot.is_file() else nullcontext(None)
     path = workspace / "retry.zip"
     with prior as source, zipfile.ZipFile(path, "w") as archive:
         baseline = _CompressedMembers(source)
@@ -889,7 +891,7 @@ def _restore_retry(directory, workspace, cache):
         (workspace / "bodies").mkdir(exist_ok=True)
         if not _pin_baseline(directory / "retry.zip", record["digest"], workspace):
             return False
-        with zipfile.ZipFile(workspace / "baseline.tcm") as archive:
+        with Archive(workspace / "baseline.tcm") as archive:
             data = json.loads(archive.read("captures.json"))
         cache.previous = {key: data[key] for key in ("captures", "layouts", "call_offsets")}
         return True

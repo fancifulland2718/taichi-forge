@@ -22,7 +22,7 @@ import sysconfig
 import tempfile
 import time
 import tokenize
-from zipfile import ZipFile
+from taichi_forge_runtime.aot._archive import Archive as ZipFile
 
 
 def _hash(data):
