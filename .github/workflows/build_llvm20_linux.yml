@@ -1,48 +1,52 @@
-# Builds a stock LLVM 20.1.x distribution on manylinux_2_28 (quay.io
-# image) and uploads the tarball to a GitHub Release. The release asset
-# URL is then wired into the PyPI publish workflow via the
-# `LLVM20_LINUX_URL` repo variable.
 name: Build LLVM 20 for Linux
 
 on:
   workflow_dispatch:
     inputs:
       llvm_tag:
-        description: "LLVM git tag (e.g. llvmorg-20.1.7)"
-        required: true
-        default: "llvmorg-20.1.7"
+        type: choice
+        options: [llvmorg-20.1.7]
+        default: llvmorg-20.1.7
       release_tag:
-        description: "GitHub release tag to create / update"
-        required: true
-        default: "llvm20"
+        type: choice
+        options: [llvm20]
+        default: llvm20
       variant:
-        description: "manylinux_2_28 | manylinux2014"
-        required: true
-        default: "manylinux_2_28"
+        type: choice
+        options: [manylinux_2_28, manylinux2014]
+        default: manylinux_2_28
 
-permissions:
-  contents: write
+permissions: {}
+
+env:
+  ZIP: taichi-llvm-20-${{ inputs.variant }}.zip
+  LLVM_COMMIT: 6146a88f60492b520a36f8f8f3231e15f3cc6082
 
 jobs:
-  build-llvm20-linux:
+  build:
+    if: >-
+      github.repository == 'fancifulland2718/taichi-forge' &&
+      github.ref == 'refs/heads/master' && inputs.llvm_tag == 'llvmorg-20.1.7' &&
+      inputs.release_tag == 'llvm20' && (inputs.variant == 'manylinux2014' || inputs.variant == 'manylinux_2_28')
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     timeout-minutes: 360
     container:
-      image: ${{ github.event.inputs.variant == 'manylinux2014' && 'quay.io/pypa/manylinux2014_x86_64:latest' || 'quay.io/pypa/manylinux_2_28_x86_64:latest' }}
+      image: ${{ inputs.variant == 'manylinux2014' && 'quay.io/pypa/manylinux2014_x86_64@sha256:f3ba30ce0e39cd5ace96fe94e47cb9c4218e99eb1bb51610ae7a13554759d6cd' || 'quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7' }}
     steps:
       - name: Install build deps
-        run: |
-          # cmake, git, and zip are needed.
-          # We use Unix Makefiles instead of Ninja because yum/dnf in manylinux images
-          # ships Ninja 1.10.x which has a known depslog limitation ("multiple outputs
-          # aren't supported") that breaks LLVM 20.  Unix Makefiles + make has no such
-          # restriction and make is always present in every manylinux image.
-          yum install -y cmake git zip || dnf install -y cmake git zip
+        run: yum install -y cmake git zip || dnf install -y cmake git zip
 
-      - name: Clone LLVM
+      - name: Fetch approved LLVM source
+        shell: bash
         run: |
-          git clone --depth 1 --branch "${{ github.event.inputs.llvm_tag }}" \
-            https://github.com/llvm/llvm-project.git llvm-project
+          set -euo pipefail
+          git init llvm-project
+          cd llvm-project
+          git fetch --depth=1 https://github.com/llvm/llvm-project.git "$LLVM_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$LLVM_COMMIT"
 
       - name: Configure LLVM
         run: |
@@ -69,21 +73,61 @@ jobs:
         run: cmake --build build --target install --config Release -- -j$(nproc)
 
       - name: Package zip
-        run: |
-          ZIP="taichi-llvm-20-${{ github.event.inputs.variant }}.zip"
-          cd dist/taichi-llvm-20
-          zip -r "../../$ZIP" .
-          cd ../..
-          sha256sum "$ZIP" | tee "$ZIP.sha256.txt"
+        run: cd dist/taichi-llvm-20 && zip -r "../../$ZIP" .
 
-      - name: Upload release asset
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          tag_name: ${{ github.event.inputs.release_tag }}
-          name: LLVM 20 Linux (${{ github.event.inputs.variant }})
-          files: |
-            taichi-llvm-20-${{ github.event.inputs.variant }}.zip
-            taichi-llvm-20-${{ github.event.inputs.variant }}.zip.sha256.txt
-          draft: false
-          prerelease: false
-          token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+          name: llvm-build
+          path: ${{ env.ZIP }}
+          if-no-files-found: error
+          compression-level: 0
+
+  provenance:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: llvm-build
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          create-storage-record: false
+          subject-path: ${{ env.ZIP }}
+
+  publish:
+    needs: provenance
+    runs-on: ubuntu-24.04
+    # Require reviewers here. Set the environment variable below only after
+    # approving this repo commit. An absent approval always fails closed.
+    environment: llvm-release
+    permissions:
+      actions: read
+      contents: write
+      attestations: read
+    steps:
+      - name: Verify approved source and release the exact signed file
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ vars.LLVM_APPROVED_WORKFLOW_SHA }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = fancifulland2718/taichi-forge
+          test "$GITHUB_REF" = refs/heads/master
+          test -n "$APPROVED" && test "$GITHUB_SHA" = "$APPROVED" || exit 1
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n llvm-build
+          test -f "$ZIP" && test ! -L "$ZIP" || exit 1
+          gh attestation verify "$ZIP" -R "$GITHUB_REPOSITORY" --deny-self-hosted-runners \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build_llvm20_linux.yml" \
+            --signer-digest "$APPROVED" --source-digest "$APPROVED" --source-ref "$GITHUB_REF"
+          sha256sum "$ZIP" > "$ZIP.sha256.txt"
+          if gh release view llvm20 -R "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload llvm20 "$ZIP" "$ZIP.sha256.txt" --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create llvm20 "$ZIP" "$ZIP.sha256.txt" --target "$APPROVED" -R "$GITHUB_REPOSITORY"
+          fi
