@@ -1,7 +1,7 @@
 """Masked trilinear face sampling and its value transpose on a fixed mask.
 
 Run with cpu, cuda or vulkan. Initialize Taichi before calling transfer.
-Append --walls for physical bounds. Each invocation builds fresh rows.
+Append --walls for physical bounds or --moments for centered transfers.
 """
 
 import sys
@@ -44,8 +44,50 @@ def _locate(p, first, h, shape, side, lower, upper, closed, physical: ti.templat
 
 
 @ti.func
+def _face_moments(first, h, base, weights, mass, data, reference, residual):
+    # On each axis there are only two possible positions. Center each
+    # using the mass on the opposite layer. This gives exactly zero for
+    # a lone layer without subtracting nearly equal world coordinates.
+    lower, upper = ti.math.vec3(0), ti.math.vec3(0)
+    second = ti.Matrix.zero(ti.f32, 3, 3)
+    cross = ti.math.vec3(0)
+    if mass > 0:
+        for a in ti.static(range(3)):
+            low, high = 0.0, 0.0
+            for slot in ti.static(range(8)):
+                if ti.static(slot & (4 >> a)):
+                    high += weights[slot]
+                else:
+                    low += weights[slot]
+            if low > 0 and high > 0:
+                x0 = first[a] + ti.max(0.0, ti.cast(base[a], ti.f32) * h[a])
+                x1 = first[a] + ti.max(0.0, ti.cast(base[a] + 1, ti.f32) * h[a])
+                lower[a] = -(high / mass) * (x1 - x0)
+                upper[a] = (low / mass) * (x1 - x0)
+        for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
+            slot = ti.static(4 * i + 2 * j + k)
+            if weights[slot] > 0:
+                alpha = weights[slot] / mass
+                d = ti.select(ti.math.ivec3(i, j, k) == 0, lower, upper)
+                second += alpha * d.outer_product(d)
+                # Preserve small changes about a large common field offset.
+                cross += alpha * d * ((data[slot] - reference) - residual)
+    return ti.Struct(first=cross, second=second, lower=lower, upper=upper)
+
+
+@ti.func
 def sample_face(
-    p, first, h, side, lower, upper, closed, state: ti.template(), values: ti.template(), physical: ti.template() = True
+    p,
+    first,
+    h,
+    side,
+    lower,
+    upper,
+    closed,
+    state: ti.template(),
+    values: ti.template(),
+    physical: ti.template() = True,
+    moments: ti.template() = False,
 ):
     """Build one device row from matching XYZ grids and ordered bounds.
 
@@ -53,6 +95,9 @@ def sample_face(
     state grid determines sample eligibility, including boundary faces.
     Check supported before using value, offset and gradient. Use positive
     edge_mass to select slope components. Scatter before changing inputs.
+    With moments=True, row.moments.second is the normalized central
+    position moment and row.moments.first is the centered position-value
+    moment. Empty rows return zeros for both.
     """
     shape = ti.math.ivec3(state.shape)
     st, admitted, overlap = _locate(p, first, h, shape, side, lower, upper, closed, physical)
@@ -123,7 +168,9 @@ def sample_face(
                 gradient[a] /= mass * st.spacing[a]
             if edge_mass[a] > 0:
                 slope[a] /= edge_mass[a] * st.spacing[a]
+    stats = _face_moments(first, h, st.base, weights, mass, data, reference, residual) if ti.static(moments) else 0
     return ti.Struct(
+        moments=stats,
         valid=st.valid,
         covered=st.covered,
         in_domain=admitted,
@@ -142,16 +189,24 @@ def sample_face(
 
 
 @ti.func
-def scatter_face(row, load, scatter: ti.template(), zero_load: ti.template()):
-    """Add the value transpose into two grids with the original row layout."""
+def scatter_face(row, load, scatter: ti.template(), zero_load: ti.template(), moment_load: ti.template() = None):
+    """Accumulate the value transpose and optionally the first-moment transpose.
+
+    Pass a vec3 moment_load only for rows built with moments=True.
+    """
     if row.supported:
         for a, b, c in ti.static(ti.ndrange(2, 2, 2)):
             slot = ti.static(4 * a + 2 * b + c)
             w = row.weights[slot]
             # Only in-bounds, enabled corners were assigned positive weight.
             if w > 0:
-                idx = row.base + ti.math.ivec3(a, b, c)
-                contribution = (w / row.mass) * load
+                corner = ti.math.ivec3(a, b, c)
+                idx = row.base + corner
+                amplitude = ti.f32(load)
+                if ti.static(moment_load is not None):
+                    d = ti.select(corner == 0, row.moments.lower, row.moments.upper)
+                    amplitude += moment_load.dot(d)
+                contribution = (w / row.mass) * amplitude
                 if (row.fixed & (1 << slot)) != 0:
                     ti.atomic_add(zero_load[idx], contribution)
                 else:
@@ -171,18 +226,21 @@ def _transfer(
     diagnostics: ti.template(),
     state: ti.types.ndarray(ti.i32, 3),
     values: ti.types.ndarray(ti.f32, 3),
-    loads: ti.types.ndarray(ti.f32, 1),
+    loads: ti.types.ndarray(ti.f32),
     base: ti.types.ndarray(ti.math.ivec3, 1),
     flags: ti.types.ndarray(ti.math.ivec3, 2),
     moments: ti.types.ndarray(ti.math.vec4, 1),
     weights: ti.types.ndarray(ti.types.vector(8, ti.f32), 1),
     samples: ti.types.ndarray(ti.math.vec4, 1),
-    edges: ti.types.ndarray(ti.math.vec3, 2),
+    vectors: ti.types.ndarray(ti.math.vec3, 2),
     scatter: ti.types.ndarray(ti.f32, 3),
     zero_load: ti.types.ndarray(ti.f32, 3),
 ):
+    # Scalar loads keep their 1D layout. Only the joint path packs (a, b)
+    # into four columns and writes four more vectors per query.
+    with_moments = ti.static(len(loads.shape) == 2)
     for i in range(points.shape[0]):
-        r = sample_face(points[i], first, spacing, side, lower, upper, closed, state, values, physical)
+        r = sample_face(points[i], first, spacing, side, lower, upper, closed, state, values, physical, with_moments)
         if ti.static(diagnostics):
             base[i] = r.base
             weights[i] = r.weights
@@ -190,12 +248,30 @@ def _transfer(
         flags[i, 1] = r.edge_count
         moments[i] = ti.math.vec4(r.mass, r.offset)
         samples[i] = ti.math.vec4(r.value, r.gradient)
-        edges[i, 0], edges[i, 1] = r.edge_mass, r.slope
-        scatter_face(r, loads[i], scatter, zero_load)
+        vectors[i, 0], vectors[i, 1] = r.edge_mass, r.slope
+        if ti.static(with_moments):
+            vectors[i, 2] = r.moments.first
+            for a in ti.static(range(3)):
+                vectors[i, 3 + a] = r.moments.second[a, :]
+            b = ti.math.vec3(loads[i, 1], loads[i, 2], loads[i, 3])
+            scatter_face(r, loads[i, 0], scatter, zero_load, b)
+        else:
+            scatter_face(r, loads[i], scatter, zero_load)
 
 
 def transfer(
-    points, first, spacing, state, values, loads, *, side=(1, 1, 1), domain=None, closed=None, diagnostics=None
+    points,
+    first,
+    spacing,
+    state,
+    values,
+    loads,
+    *,
+    side=(1, 1, 1),
+    domain=None,
+    closed=None,
+    diagnostics=None,
+    moment_loads=None,
 ):
     """Gather one scalar component and scatter one scalar load per query.
 
@@ -220,6 +296,12 @@ def transfer(
     domain has both sides. slope averages differences only where both ends
     have positive weight. edge_mass sums their transverse weights. Check
     edge_mass > 0 per axis before using slope.
+
+    Supply (N, 3) moment_loads to request first_moment and second_moment
+    and add the first-moment transpose. Pass zero vectors for the original
+    scalar scatter. For normalized weights alpha and world displacements
+    d from the weighted center, each corner receives alpha * (a + b.dot(d))
+    for scalar load a and vector load b. The derivative is unchanged.
     """
     points, first, spacing, values, loads = (
         np.ascontiguousarray(x, np.float32) for x in (points, first, spacing, values, loads)
@@ -228,6 +310,11 @@ def transfer(
     n = len(points)
     if not n or points.shape != (n, 3) or loads.shape != (n,):
         raise ValueError("expected nonempty XYZ points and one scalar load per point")
+    if moment_loads is not None:
+        moment_loads = np.ascontiguousarray(moment_loads, np.float32)
+        if moment_loads.shape != (n, 3):
+            raise ValueError("expected one XYZ first-moment load per point")
+        loads = np.column_stack((loads, moment_loads))
     if any(x.shape != (3,) for x in (first, spacing, side)):
         raise ValueError("expected XYZ first, spacing and side")
     if state.ndim != 3 or min(state.shape) < 2 or state.shape != values.shape:
@@ -256,7 +343,7 @@ def transfer(
     flags = np.empty((n, 2, 3), np.int32)
     moments = np.empty((n, 4), np.float32)
     samples = np.empty((n, 4), np.float32)
-    edges = np.empty((n, 2, 3), np.float32)
+    vectors = np.empty((n, 2 if moment_loads is None else 6, 3), np.float32)
     scatter = np.zeros_like(values)
     zero_load = np.zeros_like(values)
     _transfer(
@@ -277,13 +364,13 @@ def transfer(
         moments,
         weights,
         samples,
-        edges,
+        vectors,
         scatter,
         zero_load,
     )
     if not flags[:, 0, 0].all():
         raise ValueError("invalid trilinear stencil")
-    if not all(np.isfinite(x).all() for x in (moments, samples, edges, scatter, zero_load)):
+    if not all(np.isfinite(x).all() for x in (moments, samples, vectors, scatter, zero_load)):
         raise ValueError("nonfinite transfer")
 
     mass, offset = moments[:, 0], moments[:, 1:]
@@ -315,8 +402,10 @@ def transfer(
         value=samples[:, 0],
         gradient=samples[:, 1:],
         edge_count=flags[:, 1],
-        edge_mass=edges[:, 0],
-        slope=edges[:, 1],
+        edge_mass=vectors[:, 0],
+        slope=vectors[:, 1],
+        first_moment=vectors[:, 2] if moment_loads is not None else None,
+        second_moment=vectors[:, 3:] if moment_loads is not None else None,
         scatter=scatter,
         zero_load=zero_load,
     )
@@ -374,11 +463,34 @@ def run_walls():
         print("W", r.mass, "offset/h", r.offset[:, t] / h[t], "pairs", r.edge_count[:, t])
 
 
+def run_moments():
+    """Remove the high corner of a unit cell and pair both outputs."""
+    xyz = OFFSETS.reshape(2, 2, 2, 3)
+    slope = np.array([2, -1, 3])
+    field = 1 + xyz @ slope
+    state = np.full(field.shape, VALUE, np.int32)
+    state[1, 1, 1] = MISSING
+    a, b = 1.5, np.array([1, -2, 0.25])
+    r = transfer([[0.5] * 3], [0] * 3, [1] * 3, state, field, [a], moment_loads=[b])
+    expected = (14 * np.eye(3) - 2) / 49
+    np.testing.assert_allclose(r.mass, 7 / 8)
+    np.testing.assert_allclose(r.offset, -1 / 14, atol=1e-7)
+    np.testing.assert_allclose(r.second_moment[0], expected, atol=1e-7)
+    np.testing.assert_allclose(r.first_moment[0], expected @ slope, atol=2e-7)
+    work = a * r.value[0] + b @ r.first_moment[0]
+    np.testing.assert_allclose(work, np.vdot(field, r.scatter), atol=5e-7)
+    print("W", r.mass[0], "center offset", r.offset[0])
+    print("second moment", r.second_moment[0], "first moment", r.first_moment[0], sep="\n")
+    print("joint pairing error", work - np.vdot(field, r.scatter))
+
+
 if __name__ == "__main__":
     arch = getattr(ti, sys.argv[1] if len(sys.argv) > 1 else "cpu")
     ti.init(arch=arch, enable_fallback=False, fast_math=False, offline_cache=False)
     assert ti.cfg.arch == arch
-    if "--walls" in sys.argv[2:]:
+    if "--moments" in sys.argv[2:]:
+        run_moments()
+    elif "--walls" in sys.argv[2:]:
         run_walls()
     else:
         run()
