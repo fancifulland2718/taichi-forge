@@ -1657,3 +1657,132 @@ def test_retired_forge_reader_is_not_dispatched_after_policy(graph):
         assert cycle()
         assert link.tick == 4 and link.applied == link.submitted == 1
         assert force[1, 0] == 3
+
+
+def test_cuda_exchange_declaration_is_independent_of_runtime_and_inputs():
+    widths = {"q": 2, "v": 1}
+    worlds = [4, 1]
+    spec = ti.interop.TorchCudaExchangeSpec(observations=widths, commands={"u": 1}, worlds=worlds)
+    worlds.reverse()
+    widths.clear()
+    assert spec.observations == (("q", 2), ("v", 1)) and spec.worlds == (4, 1)
+    with pytest.raises(AttributeError):
+        spec.delay = 1
+    valid = dict(observations={"q": 1}, commands={"u": 2}, worlds=(4, 1))
+    for change in (
+        {"worlds": (1, 1)},
+        {"worlds": (-1,)},
+        {"worlds": (False,)},
+        {"commands": {}},
+        {"commands": {"u": True}},
+        {"period": 0},
+        {"delay": 8},
+        {"observation_slots": 0},
+        {"observations": {"yield": 2}},
+    ):
+        with pytest.raises(ValueError):
+            ti.interop.TorchCudaExchangeSpec(**dict(valid, **change))
+    with pytest.raises(TypeError):
+        ti.interop.TorchCudaExchangeSpec(**dict(valid, commands=[("u", 2)]))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_spec_requires_full_unaliased_live_bindings():
+    _torch()
+    q, u, tree = _retirable_state()
+    spec = ti.interop.TorchCudaExchangeSpec(observations={"q": 2}, commands={"u": 1}, worlds=(0, 1))
+    fields = dict(observations={"q": q}, commands={"u": u})
+    for invalid in (
+        {"commands": {}},
+        {"commands": {"other": u}},
+        {"observations": {"q": q, "v": u}},
+        {"commands": {"u": q}},
+        {"commands": None},
+        {"apply": lambda ids, cmd: None},
+        {"strict_zero_copy": True},
+    ):
+        with pytest.raises(ValueError):
+            spec.bind(**dict(fields, **invalid))
+    for mode in ("prepared", "aot", "vulkan", "auto", None, 1):
+        with pytest.raises(ValueError, match="JIT Graph"):
+            spec.bind(**fields, graph=mode)
+    tree.destroy()
+    with pytest.raises(RuntimeError, match="retired"):
+        spec.bind(**fields)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_spec_binding_keeps_inflight_versions_and_rebinds_by_name():
+    torch = _torch()
+    worker = torch.cuda.Stream()
+    schema = ti.interop.TorchCudaExchangeSpec(observations={"q": 2, "v": 1}, commands={"u": 1}, worlds=(4, 1), delay=2)
+    a, fa = _state(ti.Layout.SOA)
+    b, fb = _state(ti.Layout.AOS)
+    b.speed.fill(5)
+    receipts = []
+
+    def policy(obs, out):
+        assert obs._fields == ("q", "v")
+        torch.add(obs.q[:, :1], obs.v, out=out.u)
+
+    def apply(worlds, cmd):
+        receipts.append((worlds, cmd.u.clone()))
+
+    s1 = {"v": a.speed, "q": a.position}
+    with schema.bind(observations=s1, commands={"u": fa}, graph=False) as left:
+        control = left.controller(policy, worker)
+        control()
+        assert left.advance(lambda: None)
+        left.reset_worlds((4,), lambda ids: None)
+        s1["q"] = b.position
+        with schema.bind(observations={"q": b.position, "v": b.speed}, apply=apply) as right:
+            assert (right.tick, right.generation, right.pending) == (0, (0, 0), 0)
+            cycle = right.prepare_cycle(policy, worker, lambda: None)
+            assert cycle()
+            assert (left.tick, left.generation, left.pending) == (1, (1, 0), 1)
+            assert (fa[1, 0], fa[4, 0]) == (0, 0)
+            assert left.advance(lambda: None)
+            assert not left.advance(lambda: False)
+            assert (fa[1, 0], fa[4, 0]) == (4, 0)
+            assert left.advance(lambda: None)
+            assert left.advance(lambda: None)
+            assert left.applied == 1 and left.pending == 0
+        with pytest.raises(RuntimeError, match="closed"):
+            cycle()
+        control()
+        assert left.advance(lambda: None)
+    assert len(receipts) == 1 and receipts[0][0] == (4, 1)
+    np.testing.assert_array_equal(receipts[0][1].cpu(), [[17], [8]])
+    np.testing.assert_array_equal(fb.to_numpy(), 0)
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_spec_crosses_program_reset_without_reusing_bindings(graph):
+    torch = _torch()
+    schema = ti.interop.TorchCudaExchangeSpec(observations={"q": 2}, commands={"u": 2}, worlds=(4, 1), delay=2)
+    q, u, tree = _retirable_state()
+
+    def policy(obs, cmd):
+        cmd.u.copy_(obs.q)
+
+    with schema.bind(observations={"q": q}, commands={"u": u}, graph=graph) as old:
+        old.reset_worlds([1], lambda ids: None)
+        run = old.prepare_cycle(policy, torch.cuda.Stream(), lambda: None)
+        assert run()
+        assert old.generation == (0, 1) and u[4, 0] == 7
+    ti.reset()
+    ti.init(arch=ti.cuda, enable_fallback=False, offline_cache=False)
+    x, y, new_tree = _retirable_state()
+    x.fill(-3)
+    with pytest.raises(RuntimeError, match="reset"):
+        schema.bind(observations={"q": q}, commands={"u": y})
+    with pytest.raises(RuntimeError, match="reset"):
+        schema.bind(observations={"q": x}, commands={"u": u})
+    with schema.bind(observations={"q": x}, commands={"u": y}, graph=not graph) as fresh:
+        with pytest.raises(RuntimeError, match="closed"):
+            run()
+        assert (fresh.tick, fresh.pending, fresh.generation) == (0, 0, (0, 0))
+        assert fresh.prepare_cycle(policy, torch.cuda.Stream(), lambda: None)()
+        assert fresh.applied == 1 and y[4, 0] == -3 and y[1, 1] == -3 and y[0, 0] == 0
+    new_tree.destroy()

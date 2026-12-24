@@ -2,7 +2,9 @@
 
 import itertools
 from collections import deque, namedtuple
+from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from keyword import iskeyword
 from threading import get_ident
 from types import SimpleNamespace
@@ -22,11 +24,19 @@ def _index(value, name, minimum=0):
     return value
 
 
-def _rows(worlds, count):
-    rows = tuple(worlds)
-    if not rows or any(_index(w, "world") >= count for w in rows) or len(set(rows)) != len(rows):
+def _rows(worlds, count=None):
+    rows = tuple(_index(w, "world") for w in worlds)
+    if not rows or len(set(rows)) != len(rows) or (count is not None and max(rows) >= count):
         raise ValueError("Expected unique in-range world indices")
     return rows
+
+
+def _check_schedule(period, delay, observation_slots, command_slots):
+    _index(period, "period", 1)
+    _index(delay, "delay")
+    _index(observation_slots, "observation_slots", 1)
+    if _index(command_slots, "command_slots", 1) <= delay // period:
+        raise ValueError("Too few command slots for this delay")
 
 
 def _check_name(name):
@@ -297,6 +307,78 @@ class _Frame:
         self.close()
 
 
+def _schema(widths):
+    if not isinstance(widths, Mapping):
+        raise TypeError("Expected a name to width mapping")
+    if not widths:
+        raise ValueError("Expected non-empty exchange members")
+    for name, width in widths.items():
+        _check_name(name)
+        _index(width, "command or observation width", 1)
+    return tuple(widths.items())
+
+
+def _bind_members(schema, fields, name):
+    expected = dict(schema)
+    if not isinstance(fields, Mapping) or fields.keys() != expected.keys():
+        raise ValueError(f"Expected exactly these {name} fields: {tuple(expected)}")
+    return {key: (fields[key], width) for key, width in schema}
+
+
+@dataclass(frozen=True, init=False)
+class TorchCudaExchangeSpec:
+    """Reusable CUDA control declaration, independent of any Program or storage.
+
+    Declare each group as {name: valid_columns}. Bind live Fields by name
+    after materialization. Bindings preserve declaration order, even when
+    the mappings arrive in a different order. They share no slots or state.
+    """
+
+    observations: tuple
+    commands: tuple
+    worlds: tuple
+    period: int
+    delay: int
+    observation_slots: int
+    command_slots: int
+
+    def __init__(self, *, observations, commands, worlds, period=4, delay=0, observation_slots=3, command_slots=2):
+        _check_schedule(period, delay, observation_slots, command_slots)
+        object.__setattr__(self, "observations", _schema(observations))
+        object.__setattr__(self, "commands", _schema(commands))
+        object.__setattr__(self, "worlds", _rows(worlds))
+        object.__setattr__(self, "period", period)
+        object.__setattr__(self, "delay", delay)
+        object.__setattr__(self, "observation_slots", observation_slots)
+        object.__setattr__(self, "command_slots", command_slots)
+
+    def bind(
+        self, *, observations, commands=None, apply=None, graph=True, reset_at=None, reset=None, strict_zero_copy=False
+    ):
+        """Start at tick zero using either command Fields or an application callback.
+
+        Use graph=False for ordinary kernels and True for bound JIT Graphs.
+        Bind a fresh instance after a cold rebuild. Close the previous
+        exchange before teardown. Pending commands never migrate.
+        """
+        if (commands is None) == (apply is None):
+            raise ValueError("Bind either command Fields or apply, exclusively")
+        return TorchCudaExchange(
+            observations=_bind_members(self.observations, observations, "observation"),
+            commands=_bind_members(self.commands, commands, "command") if apply is None else dict(self.commands),
+            worlds=self.worlds,
+            period=self.period,
+            delay=self.delay,
+            observation_slots=self.observation_slots,
+            command_slots=self.command_slots,
+            graph=graph,
+            apply=apply,
+            reset_at=reset_at,
+            reset=reset,
+            strict_zero_copy=strict_zero_copy,
+        )
+
+
 class TorchCudaExchange:
     """Single-host-thread, lossless CUDA exchange at accepted physics boundaries.
 
@@ -349,11 +431,9 @@ class TorchCudaExchange:
             raise RuntimeError("Prepare on the Forge default stream")
         self._thread = get_ident()
         self._epoch = impl.runtime_generation()
-        self._period = _index(period, "period", 1)
-        self._delay = _index(delay, "delay")
-        _index(observation_slots, "observation_slots", 1)
-        if _index(command_slots, "command_slots", 1) <= delay // period:
-            raise ValueError("Too few command slots for this delay")
+        _check_schedule(period, delay, observation_slots, command_slots)
+        self._period = period
+        self._delay = delay
         if not observations or not commands:
             raise ValueError("Expected non-empty observations and commands")
         groups = (observations, commands)
@@ -376,6 +456,8 @@ class TorchCudaExchange:
                 if type(spec) is int:
                     raise TypeError("Width-only commands require an apply callback")
                 field, width = spec
+                if isinstance(field, ScalarField) and field._get_field_members()[0].ptr._snode_retired():
+                    raise RuntimeError("Cannot bind a retired exchange Field")
                 if not isinstance(field, ScalarField) or field.dtype != impl.f32 or len(field.shape) != 2:
                     raise TypeError("Expected 2D scalar f32 Fields")
                 if count is None:

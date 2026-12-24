@@ -42,7 +42,7 @@ from ._torch_cuda import (
     torch_cuda_workers,
     torch_cuda_zero,
 )
-from ._exchange import TorchCudaExchange
+from ._exchange import TorchCudaExchange, TorchCudaExchangeSpec
 from ._vulkan import (
     VulkanExternalAllocation,
     capabilities as _vulkan_capabilities,
@@ -97,6 +97,7 @@ def capabilities():
 __all__ = [
     "ReadbackTicket",
     "TorchCudaExchange",
+    "TorchCudaExchangeSpec",
     "TorchCudaReservedWriteError",
     "TorchVulkanBuffer",
     "TorchVulkanView",
