@@ -3,8 +3,6 @@ from taichi_forge._lib import core as _ti_core
 
 import taichi_forge as ti
 
-import ctypes
-
 
 def cook_image_to_bytes(img):
     """
@@ -88,11 +86,7 @@ def imread(filename, channels=0):
     Returns:
         np.ndarray : An output image loaded from given filename.
     """
-    ptr, resx, resy, comp = _ti_core.imread(filename, channels)
-    img = np.copy(np.ctypeslib.as_array((ctypes.c_uint8 * resx * resy * comp).from_address(ptr))).reshape(
-        resy, resx, comp
-    )
-    _ti_core.imfree(ptr)
+    img = _ti_core.imread_array(filename, channels)
     return img.swapaxes(0, 1)[:, ::-1, :]
 
 

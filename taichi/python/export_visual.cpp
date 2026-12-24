@@ -4,6 +4,7 @@
 *******************************************************************************/
 
 #include "taichi/python/export.h"
+#include <pybind11/numpy.h>
 #include "taichi/util/image_io.h"
 #include "taichi/ui/gui/gui.h"
 
@@ -112,6 +113,17 @@ void export_visual(py::module &m) {
   m.def("imwrite", &imwrite);
   m.def("imread", &imread);
   m.def("imfree", &imfree);
+  m.def("imread_array", [](const std::string &filename, int channels) {
+    const auto image = imread(filename, channels);
+    auto release = [](void *p) { imfree(reinterpret_cast<size_t>(p)); };
+    std::unique_ptr<void, decltype(release)> pixels(
+        reinterpret_cast<void *>(image[0]), release);
+    py::capsule owner(pixels.get(), +release);
+    auto *data = static_cast<uint8_t *>(pixels.release());
+    return py::array_t<uint8_t>(
+        {py::ssize_t(image[2]), py::ssize_t(image[1]), py::ssize_t(image[3])},
+        data, owner);
+  });
 }
 
 }  // namespace taichi

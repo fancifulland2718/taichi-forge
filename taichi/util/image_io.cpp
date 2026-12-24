@@ -1,3 +1,5 @@
+#include <limits>
+#include <memory>
 #include "taichi/common/logging.h"
 #include "taichi/util/image_io.h"
 
@@ -33,16 +35,22 @@ void imwrite(const std::string &filename,
 }
 
 std::vector<size_t> imread(const std::string &filename, int comp) {
-  int resx = 0, resy = 0;
-  void *data = stbi_load(filename.c_str(), &resx, &resy, &comp, comp);
-  if (!data) {
+  if (comp < 0 || comp > 4)
+    throw std::invalid_argument("Expected 0 to 4 image channels");
+  int resx = 0, resy = 0, source = 0;
+  std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> data(
+      stbi_load(filename.c_str(), &resx, &resy, &source, comp),
+      stbi_image_free);
+  if (!data)
     TI_ERROR("Cannot read image file [{}]", filename);
-  }
-  TI_TRACE("loaded image {}: {}x{}x{}", filename, resx, resy, comp);
-
-  std::vector<size_t> ret = {(size_t)data, (size_t)resx, (size_t)resy,
-                             (size_t)comp};
-  return ret;
+  const int channels = comp ? comp : source;
+  if (resx <= 0 || resy <= 0 || source < 1 || source > 4 ||
+      resx > std::numeric_limits<ptrdiff_t>::max() / resy / channels)
+    throw std::length_error("Invalid decoded image dimensions");
+  std::vector<size_t> result{reinterpret_cast<size_t>(data.get()),
+                             size_t(resx), size_t(resy), size_t(channels)};
+  data.release();
+  return result;
 }
 
 void imfree(size_t ptr) {

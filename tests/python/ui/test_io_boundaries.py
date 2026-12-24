@@ -1,11 +1,12 @@
 """Regression tests for local tools and bounded artifact readers."""
+import gc
 from pathlib import Path
 import subprocess
 
 import numpy as np
 import pytest
 
-from taichi_forge.tools import _executables, video
+from taichi_forge.tools import _executables, image, video
 
 
 def test_no_format_service():
@@ -68,3 +69,31 @@ def test_video_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(video, "imwrite", lambda *args: None)
     manager.write_frames([np.zeros((4, 4, 3), np.uint8)] * 16)
     assert checkpoints == [4, 8, 16]
+
+
+@pytest.mark.parametrize("source", range(1, 5))
+@pytest.mark.parametrize("requested", range(5))
+def test_decoded_view(tmp_path, source, requested):
+    from PIL import Image
+
+    gray = np.arange(15, dtype=np.uint8).reshape(3, 5)
+    pixels = np.repeat(gray[:, :, None], source, axis=2)
+    if source in (2, 4):
+        pixels[:, :, -1] = 99
+    path = str(tmp_path / "channels.png")
+    Image.fromarray(pixels if source != 1 else gray).save(path)
+    decoded = image.imread(path, requested)
+    n = requested or source
+    expected = np.repeat(gray[::-1].T[:, :, None], n, axis=2)
+    if n in (2, 4):
+        expected[:, :, -1] = 99 if source in (2, 4) else 255
+    np.testing.assert_array_equal(decoded, expected)
+    assert not decoded.base.flags.owndata
+    view = decoded[1:, ::2, :]
+    del decoded
+    gc.collect()
+    np.testing.assert_array_equal(view, expected[1:, ::2, :])
+    view[:] = 42
+    assert np.all(view == 42)
+    with pytest.raises(ValueError):
+        image.imread(path, 5)
