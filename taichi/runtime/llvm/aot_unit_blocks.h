@@ -66,8 +66,15 @@ class AotUnitBlocks {
     size_t length;
     if (!archive.get_file_size(block.file, length) || length != block.total)
       throw aot::ArtifactLoadError("Invalid LLVM unit block size");
-    std::string bytes(length, '\0');
-    if (archive.load_file(block.file, bytes.data(), length) != length)
+    // Let the archive admit the full expansion before allocating the block.
+    std::string bytes;
+    if (!archive.load_full(block.file, [&](size_t size) -> void * {
+          if (size != length)
+            return nullptr;
+          bytes.resize(size);
+          return bytes.data();
+        }) ||
+        bytes.size() != length)
       throw aot::ArtifactLoadError("Incomplete LLVM unit block");
     std::string result;
     result.reserve(size(loc));
@@ -125,9 +132,15 @@ class DeviceUnitDirectory final : public io::VirtualDir {
   }
 
   bool load_full(const std::string &name, const Allocate &allocate) const override {
-    if (!blocks_.find(name))
+    const auto *loc = blocks_.find(name);
+    if (!loc)
       return source_->load_full(name, allocate);
-    return VirtualDir::load_full(name, allocate);
+    auto bytes = blocks_.read(*source_, *loc);
+    void *dst = allocate(bytes.size());
+    if (!dst)
+      return false;
+    std::memcpy(dst, bytes.data(), bytes.size());
+    return true;
   }
 
   size_t load_file(const std::string &name, void *data, size_t size) const override {

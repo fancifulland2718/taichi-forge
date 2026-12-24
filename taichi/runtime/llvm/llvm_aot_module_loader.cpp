@@ -112,8 +112,14 @@ std::string read_artifact(const io::VirtualDir &directory,
   if (!directory.get_file_size(name, size))
     throw aot::ArtifactLoadError(
         fmt::format("Cannot find AOT artifact {}", name));
-  std::string bytes(size, '\0');
-  if (directory.load_file(name, bytes.data(), size) != size)
+  std::string bytes;
+  if (!directory.load_full(name, [&](size_t length) -> void * {
+        if (length != size)
+          return nullptr;
+        bytes.resize(length);
+        return bytes.data();
+      }) ||
+      bytes.size() != size)
     throw aot::ArtifactLoadError(
         fmt::format("Failed to read AOT artifact {}", name));
   return bytes;
