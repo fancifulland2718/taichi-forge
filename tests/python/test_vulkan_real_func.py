@@ -72,3 +72,68 @@ def test_spirv_real_func_resource_diagnostic():
 
     with pytest.raises(RuntimeError, match=r"SPIR-V real_func.*ti.func"):
         run()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_nested_array_bindings():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def fetch(a: arr, i: ti.i32) -> ti.i32:
+        return a[i] * 3 + a.shape[0]
+
+    @ti.real_func
+    def move(a: arr, b: arr, i: ti.i32, gain: ti.i32):
+        b[i] = fetch(a, i) * gain
+
+    @ti.kernel
+    def run(left: arr, right: arr, x: arr, y: arr, gain: ti.i32):
+        for i in range(x.shape[0]):
+            move(left, x, i, gain)
+            move(right, y, i, gain - 1)
+
+    left, right = np.arange(21, dtype=np.int32), np.arange(25, dtype=np.int32) + 5
+    x, y = np.zeros(17, np.int32), np.zeros(17, np.int32)
+    for a, b, gain in ((left, right, 2), (right, left, 4), (left, left, -1)):
+        run(a, b, x, y, gain)
+        np.testing.assert_array_equal(x, (a[:17] * 3 + len(a)) * gain)
+        np.testing.assert_array_equal(y, (b[:17] * 3 + len(b)) * (gain - 1))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_atomic_array():
+    @ti.real_func
+    def count(hist: ti.types.ndarray(ti.i32, ndim=1), i: ti.i32):
+        ti.atomic_add(hist[i % hist.shape[0]], 1)
+
+    @ti.kernel
+    def run(hist: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(513):
+            count(hist, i)
+
+    hist = np.zeros(8, np.int32)
+    run(hist)
+    np.testing.assert_array_equal(hist, np.bincount(np.arange(513) % 8))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_local_range_and_matrix_argument():
+    arr = ti.types.ndarray(ti.i32, ndim=2)
+
+    @ti.real_func
+    def project(weights: ti.math.ivec2, a: arr, i: ti.i32) -> ti.i32:
+        value = weights[0]
+        for j in range(a.shape[1]):
+            value += a[i, j] * weights[1]
+        return value
+
+    @ti.kernel
+    def run(a: arr, b: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(a.shape[0]):
+            b[i] = project(ti.math.ivec2(7, 3), a, i)
+
+    for cols in (3, 19):
+        a = np.arange(7 * cols, dtype=np.int32).reshape(7, cols)
+        b = np.zeros(7, np.int32)
+        run(a, b)
+        np.testing.assert_array_equal(b, 7 + 3 * a.sum(axis=1))

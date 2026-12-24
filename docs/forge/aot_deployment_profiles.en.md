@@ -202,10 +202,17 @@ applies to CUDA consumption of the shared artifact.
 ## Vulkan device packages
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and
-shader code within one `code.tcm`. Produce lowers value-only `@ti.real_func`
-calls with invocation-local arithmetic and conditionals. Recursion, resource
-arguments and loops in the explicit function body are outside this subset.
-Keep resource access in the calling kernel or use an inline helper.
+shader code within one `code.tcm`. Produce lowers nonrecursive `@ti.real_func`
+calls with values and whole ndarray arguments. A helper can use conditionals,
+serial `range` loops, shape queries, loads, stores and supported atomics.
+Nested calls preserve the caller's descriptor paths. Distinct paths can
+require separate SPIR-V functions even for the same helper.
+
+Package export can turn declared model resources into explicit arguments.
+Ordinary Vulkan JIT still rejects implicit global field access inside a real
+function. Pass an ndarray explicitly or keep that access in the kernel or
+an inline helper. Shared storage and parallel tasks inside these functions
+are outside this subset.
 
 Produce shares equal ABI and dispatch records, instruction-aligned declarations
 and ordered lists of shader fragments within that package. Each task retains

@@ -22159,15 +22159,71 @@ def test_package_rejects_recursive_real_function_hidden_captures(tmp_path, monke
     assert not (tmp_path / "sdk").exists()
 
 
-@pytest.mark.parametrize("recursive", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch, recursive):
-    source = REAL_SOURCE if recursive else REAL_SOURCE.replace("n + sum_to(n - 1)", "n * 2")
-    package = _source_package(tmp_path, monkeypatch, source)
-    diagnostic = "recursive real_func" if recursive else "SPIR-V real_func requires value arguments"
-    with pytest.raises(ti.aot.PackageExportError, match=diagnostic):
+def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, REAL_SOURCE)
+    with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_array_bindings(tmp_path, monkeypatch):
+    source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n * (n + 1) // 2")
+    package = _source_package(tmp_path, monkeypatch, source)
+    result = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        a, b = library.host.Model(7, 2.0), library.host.Model(19, -3.0)
+        a.run()
+        b.run()
+        small, large = np.arange(7), np.arange(19)
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), small * (small + 1))
+        a.gain = 4.0
+        a.run()
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), small * (small + 1) * 2)
+        np.testing.assert_array_equal(np.frombuffer(b.values.read(), np.float32), large * (large + 1) * -1.5)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_array_effects(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def fetch(a: arr, i: ti.i32) -> ti.i32:
+            return a[i] + a.shape[0]
+
+        @ti.real_func
+        def move(src: arr, dst: arr, i: ti.i32):
+            dst[i] = fetch(src, i)
+
+        @ti.kernel
+        def run(left: arr, right: arr, x: arr, y: arr):
+            for i in range(x.shape[0]):
+                move(left, x, i)
+                move(right, y, i)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        effects = kernel["ctx_attribs"]["arr_access"]
+        assert sorted((item["key"], item["value"]) for item in effects) == [
+            ([0], 1), ([1], 1), ([2], 2), ([3], 2)
+        ]
+
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        left, right = runtime.ndarray("i32", 12), runtime.ndarray("i32", 16)
+        left.write(np.arange(12, dtype=np.int32).tobytes())
+        right.write(np.arange(16, dtype=np.int32).tobytes())
+        x, y = runtime.ndarray("i32", 9), runtime.ndarray("i32", 9)
+        for a, b, n, m in ((left, right, 12, 16), (right, left, 16, 12), (left, left, 12, 12)):
+            run(a, b, x, y)
+            runtime.wait()
+            np.testing.assert_array_equal(np.frombuffer(x.read(), np.int32), np.arange(9) + n)
+            np.testing.assert_array_equal(np.frombuffer(y.read(), np.int32), np.arange(9) + m)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
@@ -24116,8 +24172,6 @@ class Model:
 @pytest.mark.parametrize("helper_kind", ["func", "real_func"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_model_tensor_value_copies(tmp_path, monkeypatch, matrix, helper_kind):
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("This real_func reads and writes model resources, outside the SPIR-V value subset")
     source = MODEL_TENSOR_COPY_SOURCE
     if matrix:
         source = source.replace("ti.Vector.field(self.dof,", "ti.Matrix.field(self.dof, 2,")
@@ -24136,13 +24190,19 @@ def test_package_model_tensor_value_copies(tmp_path, monkeypatch, matrix, helper
     # One constructor, chained local copies, two swap snapshots, reassignment.
     assert sum(item["kind"] == "local_tensor_workspace" for item in entries[0]["captures"]) == 6
     expected = package.Model(7, 3)
-    expected.step(4.0)
-    values = 4.0 + np.arange(7)[:, None] + 2 * np.arange(3)[None, :]
-    if matrix:
-        values = values[:, :, None] + 3 * np.arange(2)
-    np.testing.assert_array_equal(expected.values.to_numpy(), values)
-    np.testing.assert_array_equal(expected.output.to_numpy(), 0.0)
-    np.testing.assert_array_equal(expected.result.to_numpy(), 6.0 + np.arange(7) + (3 if matrix else 0))
+    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
+        # Deployment turns declared fields into explicit descriptor operands.
+        # Ordinary JIT still sees an implicit global SNode access here.
+        with pytest.raises(RuntimeError, match="SPIR-V real_func.*GetRootStmt"):
+            expected.step(4.0)
+    else:
+        expected.step(4.0)
+        values = 4.0 + np.arange(7)[:, None] + 2 * np.arange(3)[None, :]
+        if matrix:
+            values = values[:, :, None] + 3 * np.arange(2)
+        np.testing.assert_array_equal(expected.values.to_numpy(), values)
+        np.testing.assert_array_equal(expected.output.to_numpy(), 0.0)
+        np.testing.assert_array_equal(expected.result.to_numpy(), 6.0 + np.arange(7) + (3 if matrix else 0))
     probe = tmp_path / "consume_copies.py"
     probe.write_text(textwrap.dedent("""
         import importlib.abc

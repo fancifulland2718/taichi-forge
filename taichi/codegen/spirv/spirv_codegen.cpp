@@ -16,6 +16,7 @@
 #include <map>
 #include <mutex>
 
+#include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/codegen/codegen_utils.h"
 #include "taichi/analysis/range_for_bounds.h"
 #include "taichi/analysis/range_dispatch.h"
@@ -6431,7 +6432,11 @@ class TaskCodegen : public IRVisitor {
                                           const DescriptorPaths &caller) {
     DescriptorPaths bindings;
     for (const auto &[operand, parameter] : layout.descriptor_operands) {
-      auto *origin = call->args.at(operand)->as<ArgLoadStmt>();
+      auto *origin = call->args.at(operand)->cast<ArgLoadStmt>();
+      const auto &formal = call->func->parameter_list.at(parameter);
+      TI_ERROR_IF(
+          !irpass::analysis::whole_ndarray_argument(formal, origin),
+          "SPIR-V array function arguments require matching whole ndarray bindings");
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
@@ -6451,13 +6456,42 @@ class TaskCodegen : public IRVisitor {
     }
   }
 
-  // Explicit real_func does not carry the frontend's auto-inline proof.
-  // Its arguments must be values, and the only addressable storage in
-  // its lowered body must be invocation-local. Validate each callee when
-  // it is emitted, keeping the caller's helper collection unchanged.
-  static bool nonlocal_value_op(Stmt *s) {
+  // An explicit helper can use the task's declared ndarray operands. The
+  // descriptor path is part of the emitted function key. An allocation or
+  // its contents never enter that key. Check each callee in its own scope.
+  static bool unsupported_function_op(Stmt *s, const Function &function) {
+    auto array = [&](const std::vector<int> &path) {
+      return path.size() == 1 && path[0] >= 0 &&
+             size_t(path[0]) < function.parameter_list.size() &&
+             function.parameter_list[path[0]].ptype == ParameterType::kNdarray;
+    };
+    auto external = [&](Stmt *ptr) {
+      while (auto *component = ptr->cast<MatrixPtrStmt>())
+        ptr = component->origin;
+      if (auto *address = ptr->cast<ExternalPtrStmt>()) {
+        auto *base = address->base_ptr->cast<ArgLoadStmt>();
+        return base && array(base->arg_id);
+      }
+      return false;
+    };
     if (auto *arg = s->cast<ArgLoadStmt>())
-      return arg->is_ptr;
+      return arg->is_ptr && !array(arg->arg_id);
+    // A helper can walk its own serial range. It cannot refer to a
+    // caller's offloaded loop index or introduce another parallel task.
+    if (auto *index = s->cast<LoopIndexStmt>())
+      return !index->loop->is<RangeForStmt>();
+    if (s->is<RangeForStmt>())
+      return false;
+    if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
+      return !array(shape->arg_id);
+    if (s->is<ExternalPtrStmt>())
+      return !external(s);
+    if (auto *load = s->cast<GlobalLoadStmt>())
+      return !external(load->src);
+    if (auto *store = s->cast<GlobalStoreStmt>())
+      return !external(store->dest);
+    if (auto *atomic = s->cast<AtomicOpStmt>())
+      return !external(atomic->dest);
     if (auto *slot = s->cast<AllocaStmt>())
       return slot->is_shared;
     return !(s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
@@ -6476,15 +6510,19 @@ class TaskCodegen : public IRVisitor {
     if (inserted) {
       if (!function->backend_inline()) {
         for (const auto &parameter : function->parameter_list) {
-          TI_ERROR_IF(parameter.ptype != ParameterType::kScalar,
-                      "SPIR-V real_func requires value arguments. "
-                      "Use ti.func for resource parameters.");
+          TI_ERROR_IF(parameter.ptype != ParameterType::kScalar &&
+                          parameter.ptype != ParameterType::kNdarray,
+                      "SPIR-V real_func requires values or whole ndarrays. "
+                      "Use ti.func for other resources.");
         }
-        TI_ERROR_IF(!irpass::analysis::gather_statements(function->ir.get(),
-                                                        nonlocal_value_op)
-                         .empty(),
-                    "SPIR-V real_func supports thread-local arithmetic and "
-                    "conditionals. Use ti.func for resource access or loops.");
+        const auto unsupported = irpass::analysis::gather_statements(
+            function->ir.get(), [&](Stmt *stmt) {
+              return unsupported_function_op(stmt, *function);
+            });
+        TI_ERROR_IF(!unsupported.empty(),
+                    "SPIR-V real_func does not support {}. Use ti.func for "
+                    "other control flow, undeclared resources or shared storage.",
+                    unsupported.front()->type());
       }
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
         if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
