@@ -3278,6 +3278,31 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             edited_digest = record["tcm_sha256"]
 
 
+def test_declarations_stream_identical_json_into_cache_and_retry_archive(tmp_path):
+    from io import BytesIO
+    from taichi_forge.aot import _unified_package as producer
+    from taichi_forge_build._declaration_history import write_declarations
+
+    rows = {"scope": {str(i): {"object": "x" * 32768, "variant": ("字段", i, None)} for i in range(48)}}
+    records = dict(captures=rows, layouts={}, call_offsets={"a": {"b": 3}})
+    expected = producer._bytes(records)
+
+    class Sink(BytesIO):
+        def write(self, chunk):
+            assert len(chunk) < len(expected)
+            return super().write(chunk)
+
+    output = Sink()
+    write_declarations(output, records)
+    assert output.getvalue() == expected
+    path = tmp_path / "retry.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        producer._write_retry_captures(archive, records)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.read("captures.json") == expected
+        assert archive.getinfo("captures.json").compress_type == zipfile.ZIP_DEFLATED
+
+
 def test_periodic_retry_keeps_later_candidates_during_recovery(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from taichi_forge.aot import _unified_package as producer

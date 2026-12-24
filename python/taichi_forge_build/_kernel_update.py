@@ -12,6 +12,7 @@ from taichi_forge_runtime.aot._archive import Archive as ZipFile
 from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 
 from . import _root_update
+from ._declaration_history import write_declarations
 from ._helper_relink import (
     _entry_dependencies, affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper,
 )
@@ -305,11 +306,12 @@ def rebuild(work, request, recovery):
             raise ValueError("Declaration cache record does not belong to the frozen baseline")
         return raw
 
-    declarations = verified_declarations()
     local = work / "cache"
     catalog = local / "unified"
     records = local / "portable/declarations/latest.json"
-    before = json.loads(declarations)
+    # Drop the verified byte buffer before JSON allocates the declaration
+    # graph. Most edits replay in this process and never need a second copy.
+    before = json.loads(verified_declarations().decode("utf8"))
     # Standalone builds do not rewrite the (potentially large) declaration
     # file. Fold their exact definitions into existing observations only.
     for name, digest in state.pop("value_formulas", {}).items():
@@ -429,7 +431,8 @@ def rebuild(work, request, recovery):
                     before.update(key=None, inputs={})
                     _retire_declarations(before, dict.fromkeys(removed))
                     records.parent.mkdir(parents=True)
-                    records.write_bytes(encoded(before))
+                    with records.open("wb") as stream:
+                        write_declarations(stream, before)
                     state.pop("link", None)
                     state.pop("host_queries", None)
                     state.update(tcm_sha256=document["tcm_sha256"],
@@ -606,7 +609,7 @@ def rebuild(work, request, recovery):
                  and (not mixed or single_pass))
 
         def build_selected():
-            nonlocal declarations, fresh
+            nonlocal fresh
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
             numerical_slice["context_imports"] = {
                 name: row for name, row in old.manifest.get("host_contexts", {}).items()
@@ -630,7 +633,6 @@ def rebuild(work, request, recovery):
                     if log:
                         log.write("replay declarations in isolated linker" if replay else
                                   "discover selected declarations in isolated linker")
-                    declarations = None
                     prefix = None
                     if request.get("boundary"):
                         prefix = _producer_roots(source, old.manifest["module_roots"], origins, audit["local_roots"])
@@ -644,8 +646,9 @@ def rebuild(work, request, recovery):
                 raise SliceUnavailable("Source extension requires a fresh application")
             if not records.exists():
                 records.parent.mkdir(parents=True, exist_ok=True)
-                records.write_bytes(declarations if declarations is not None else verified_declarations())
-                declarations = None
+                # A separate producer needs the exact original bytes. Check
+                # the pin again, even if its pathname has not changed.
+                records.write_bytes(verified_declarations())
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
                            numerical_slice=numerical_slice)
@@ -898,7 +901,8 @@ def rebuild(work, request, recovery):
             record.pop("formulas", None)
             record.pop("observed_formulas", None)
     committed = _commit_declarations(before, current, mapping, removed, added)
-    records.write_bytes(encoded(committed))
+    with records.open("wb") as stream:
+        write_declarations(stream, committed)
     excluded = set(partial_state.get("value_exclusions", ()))
     state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", table).items()
                             if (name in table or name in part.first_value_uses) and name not in excluded}

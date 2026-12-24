@@ -331,7 +331,10 @@ def _worker(request, *, previous_declarations=None):
                 root_imports[native["unit"]] = native["imports"]
             else:
                 declarations["uncaptured_imports"] = sorted(native_imports)
-            (directory.parent / "portable-declarations.json").write_bytes(_bytes(declarations))
+            from taichi_forge_build._declaration_history import write_declarations
+
+            with (directory.parent / "portable-declarations.json").open("wb") as stream:
+                write_declarations(stream, declarations)
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.
@@ -866,6 +869,15 @@ def _save_retry(directory, workspace, cache, builder):
         _write_retry(directory, workspace, cache, scratch)
 
 
+def _write_retry_captures(archive, records):
+    from taichi_forge_build._declaration_history import write_declarations
+
+    info = zipfile.ZipInfo("captures.json", date_time=(2000, 12, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with archive.open(info, "w") as stream:
+        write_declarations(stream, records)
+
+
 def _write_retry(directory, workspace, cache, scratch):
     from taichi_forge_build._digests import file_digest
 
@@ -885,8 +897,8 @@ def _write_retry(directory, workspace, cache, scratch):
             for entry in index.read_text(encoding="ascii").split():
                 if not baseline.copy_to(archive, "records/" + entry.rsplit("/", 1)[-1]):
                     return
-        _write_member(archive, "captures.json", _bytes(dict(
-            captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets)))
+        _write_retry_captures(archive, dict(
+            captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets))
     receipt = workspace / "retry.json"
     receipt.write_bytes(_bytes(dict(version=1, context=cache.object_context, digest=file_digest(path))))
     directory.mkdir(parents=True, exist_ok=True)
