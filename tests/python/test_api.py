@@ -310,6 +310,7 @@ user_api[ti.geometry] = [
     "hinge_vjp",
     "interpolate",
     "interpolate_corners",
+    "knn",
     "mesh_local",
     "mesh_patch_idx",
     "morton30",

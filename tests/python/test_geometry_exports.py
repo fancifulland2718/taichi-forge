@@ -31,7 +31,7 @@ def test_numerics_and_geometry_exports():
         assert not hasattr(ti.geometry, name)
     for name in (
         "BoxIndex", "GridRays", "MaterialRows", "RadiusIndex", "TriangleBinding", "bind_triangles",
-        "interpolate", "scatter_add", "perspective", "perspective_jvp",
+        "interpolate", "knn", "scatter_add", "perspective", "perspective_jvp",
         "perspective_vjp", "segment_box_interval", "triangle_plane_coordinates",
     ):
         assert name in ti.geometry.__all__

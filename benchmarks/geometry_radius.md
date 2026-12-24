@@ -117,6 +117,46 @@ population_per_input = counts[v.inverse]
 assert np.array_equal(v.keys[v.inverse, 0], m.group.to_numpy())
 ```
 
+## Exact k nearest neighbors
+
+`ti.geometry.knn(x, groups, sources, k)` accepts the same host point and
+identity arrays as `rebuild`. It is independent of the index, voxel width
+and radius. It queries each input row, excluding only that row. For a
+subset or a different order, pass `query_rows` with input row numbers.
+The search visits **every** member of the same group. A distant neighbor
+or an equal-distance candidate beyond the first k cannot be missed by a
+stencil cutoff. Distances use f64 subtraction, squares and accumulation on
+the stored f32 inputs. Equal computed distances choose the smaller signed
+source ID. Use `fast_math=False` for comparisons across backends.
+
+The result contains read-only host arrays. For query q the first
+`counts[q]` columns in `rows[q]` and `squared_distances[q]` hold input
+row indices and squared distances. Missing columns contain -1 and +inf.
+Mask them before indexing. In particular, -1 can also be a valid *source*
+ID. For the four rows above, an attribute can be gathered in voxel order
+and scattered back as follows.
+
+```python
+groups = np.array([1, 1, 1, 2], "i")
+attribute = np.array([10, 20, 30, 40])
+q = ti.geometry.knn(x, groups, v.sources, 2, query_rows=v.members)
+totals = np.zeros(len(x), dtype=np.int64)
+for slot, row in enumerate(v.members):
+    totals[row] = attribute[q.rows[slot, :q.counts[slot]]].sum()
+assert totals.tolist() == [50, 40, 30, 0]
+```
+
+The default `method="auto"` selects the native kernel for an initialized
+CPU, CUDA or Vulkan backend with f64 support. Otherwise it uses NumPy on
+the host. Inspect `q.method` or require `method="device"` to reject an
+unavailable kernel. `method="host"` always selects NumPy. Kernel errors
+propagate. Both routes allocate O(N + Qk) storage for N points and Q
+queries. The device maintains a sorted prefix of at most k rows per query.
+The host sorts one group's candidates at a time. For a single large group,
+all-row search still examines a quadratic number of pairs. Use small k and
+query subsets to bound the work. Complete radius queries still use
+`RadiusIndex`.
+
 ## Checks and decision boundary
 
 Run `python -m benchmarks.geometry_radius_motion cuda --reps 12` to

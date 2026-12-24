@@ -73,6 +73,7 @@ __all__ = [
     "morton30_numpy",
     "interpolate",
     "interpolate_corners",
+    "knn",
     "perspective",
     "perspective_jvp",
     "perspective_vjp",

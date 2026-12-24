@@ -9,6 +9,7 @@ import taichi_forge as ti
 
 from .._core.capabilities import has_f64, has_i64
 from .._core.topology import _frozen, _inverse
+from .point_rows import point_rows
 
 
 # Per-copy reduction priorities, distinct from published snapshot errors.
@@ -89,17 +90,7 @@ class RadiusIndex:
         self.status[None] = 1
         self.cached[None] = 0
         self._bound = False
-        p, g, s = map(np.asarray, (positions, groups, sources))
-        if p.shape != (self.n, self.dim) or p.dtype != np.float32:
-            raise ValueError("expected f32 position rows")
-        for a in (g, s):
-            if a.shape != (self.n,) or a.dtype != np.int32:
-                raise ValueError("expected i32 group and source vectors")
-        if len(np.unique((g.astype(np.int64) << 32) | s.astype(np.uint32))) != self.n:
-            raise ValueError("duplicate source ID within group")
-        bits = p.view(np.uint32) & 0x7FFFFFFF
-        if np.any((bits != 0) & (bits < 0x00800000)) or not np.isfinite(p).all():
-            raise ValueError("nonfinite or subnormal position")
+        p, g, s = point_rows(positions, groups, sources, shape=(self.n, self.dim))
         cells = np.floor(p.astype(float) / self.width)
         if np.max(abs(cells)) >= 2**29:
             raise ValueError("cell coordinate out of range")
