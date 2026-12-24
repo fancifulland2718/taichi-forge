@@ -1,7 +1,8 @@
 """Masked trilinear face sampling and its value transpose on a fixed mask.
 
 Run with cpu, cuda or vulkan. Initialize Taichi before calling transfer.
-Append --walls for physical bounds or --moments for centered transfers.
+Append --walls for physical bounds, --moments for centered transfers or
+--local for query-specific corner masks.
 """
 
 import sys
@@ -88,6 +89,8 @@ def sample_face(
     values: ti.template(),
     physical: ti.template() = True,
     moments: ti.template() = False,
+    allow_corners: ti.template() = None,
+    query=0,
 ):
     """Build one device row from matching XYZ grids and ordered bounds.
 
@@ -98,6 +101,12 @@ def sample_face(
     With moments=True, row.moments.second is the normalized central
     position moment and row.moments.first is the centered position-value
     moment. Empty rows return zeros for both.
+
+    Optional device function allow_corners(query, base) returns an integer
+    mask for this query and the actual signed base. Bit 4*i + 2*j + k
+    admits offset (i, j, k) in OFFSETS order, subject to bounds and state.
+    Include zero-weight neighbors needed for one-sided derivatives.
+    Derivatives hold the selected mask fixed.
     """
     shape = ti.math.ivec3(state.shape)
     st, admitted, overlap = _locate(p, first, h, shape, side, lower, upper, closed, physical)
@@ -112,6 +121,7 @@ def sample_face(
     edge_count = ti.math.ivec3(0)
     fixed = 0
     if admitted and overlap:
+        allowed = allow_corners(query, st.base) if ti.static(allow_corners is not None) else 0xFF
         for i, j, k in ti.static(ti.ndrange(2, 2, 2)):
             slot = ti.static(4 * i + 2 * j + k)
             # Use grid_corner only for the unit cube. Its storage index
@@ -120,7 +130,7 @@ def sample_face(
             idx = st.base + corner
             basis[slot] = w
             kind = MISSING
-            if idx.min() >= 0 and (idx < shape).all():
+            if (allowed & (1 << slot)) != 0 and idx.min() >= 0 and (idx < shape).all():
                 kind = state[idx]
             if kind != MISSING:
                 known[slot] = 1
@@ -484,11 +494,66 @@ def run_moments():
     print("joint pairing error", work - np.vdot(field, r.scatter))
 
 
+def run_local():
+    """Two overlapping rows on one face grid, each with its own allowed layers."""
+    shape = (9, 8, 8)
+    state = ti.field(ti.i32, shape=shape)
+    values = ti.field(ti.f32, shape=shape)
+    scatter = ti.field(ti.f32, shape=shape)
+    zero_load = ti.field(ti.f32, shape=shape)
+    last_x = ti.field(ti.i32, shape=2)
+    points = ti.field(ti.math.vec3, shape=2)
+    results = ti.field(ti.math.vec3, shape=2)
+
+    @ti.func
+    def allowed(query, base):
+        # Each X layer spans four consecutive slots. The caller chooses
+        # the largest reachable X index separately for each query.
+        end = last_x[query]
+        return ti.select(end < base.x, 0, ti.select(end == base.x, 0x0F, 0xFF))
+
+    @ti.kernel
+    def apply():
+        for i in points:
+            row = sample_face(
+                points[i],
+                ti.math.vec3(0, 0.25, 0.5),
+                ti.math.vec3(0.25, 0.5, 1),
+                ti.math.ivec3(1),
+                ti.math.vec3(0),
+                ti.math.vec3(2, 4, 8),
+                ti.math.ivec2(1, 0),
+                state,
+                values,
+                allow_corners=allowed,
+                query=i,
+            )
+            results[i] = ti.math.vec3(row.base.x, row.mass, row.value)
+            scatter_face(row, 1.0 + i, scatter, zero_load)
+
+    state.fill(VALUE)
+    values.from_numpy(np.where(np.indices(shape)[0] < 4, 4, 100).astype("f"))
+    points[0], points[1] = [0.8125, 2, 4], [0.9375, 2, 4]
+    last_x[0], last_x[1] = 3, 4
+    apply()
+    np.testing.assert_array_equal(results.to_numpy(), [[3, 0.75, 4], [3, 1, 76]])
+    np.testing.assert_array_equal(scatter.to_numpy().sum((1, 2))[3:5], [1.5, 1.5])
+    print("base x, W, mean", results.to_numpy())
+    last_x[0] = 4
+    points[1] = [1.0625, 2, 4]
+    scatter.fill(0)
+    apply()
+    np.testing.assert_array_equal(results.to_numpy(), [[3, 1, 28], [4, 0.75, 100]])
+    print("updated", results.to_numpy())
+
+
 if __name__ == "__main__":
     arch = getattr(ti, sys.argv[1] if len(sys.argv) > 1 else "cpu")
     ti.init(arch=arch, enable_fallback=False, fast_math=False, offline_cache=False)
     assert ti.cfg.arch == arch
-    if "--moments" in sys.argv[2:]:
+    if "--local" in sys.argv[2:]:
+        run_local()
+    elif "--moments" in sys.argv[2:]:
         run_moments()
     elif "--walls" in sys.argv[2:]:
         run_walls()
