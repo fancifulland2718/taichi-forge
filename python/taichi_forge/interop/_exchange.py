@@ -212,7 +212,8 @@ class _ForgeReader:
         # An ndarray_view itself is writable. Verify the actual specialization
         # before permitting concurrent Torch uses of its underlying storage.
         if not effects.get("available") or effects.get("opaque", True) or primal.has_print:
-            raise ValueError("Cannot prove a read-only Forge observation")
+            reason = "print" if primal.has_print else effects.get("blocker") or "incomplete resource effects"
+            raise ValueError(f"Cannot prove a read-only Forge observation for {primal.func.__name__} ({reason})")
         lifetimes = set()
         for effect in effects["effects"]:
             if effect["resource_kind"] == "argument" and effect["access"] == "read":

@@ -1786,3 +1786,69 @@ def test_exchange_spec_crosses_program_reset_without_reusing_bindings(graph):
         assert fresh.prepare_cycle(policy, torch.cuda.Stream(), lambda: None)()
         assert fresh.applied == 1 and y[4, 0] == -3 and y[1, 1] == -3 and y[0, 0] == 0
     new_tree.destroy()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_exchange_spec_does_not_fall_back_on_cpu():
+    pytest.importorskip("torch")
+    spec = ti.interop.TorchCudaExchangeSpec(observations={"q": 2}, commands={"u": 1}, worlds=(1,))
+    pair, force = _state()
+    for graph in (False, True):
+        with pytest.raises(RuntimeError, match="ti.cuda"):
+            spec.bind(observations={"q": pair.position}, commands={"u": force}, graph=graph)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_spec_rechecks_capacity_without_disturbing_live_binding():
+    torch = _torch()
+    spec = ti.interop.TorchCudaExchangeSpec(observations={"q": 2}, commands={"u": 1}, worlds=(4, 1), delay=2)
+    pair, force = _state()
+    small = ti.field(ti.f32, shape=(4, 2))
+    sink = ti.field(ti.f32, shape=(4, 1))
+    narrow = ti.field(ti.f32, shape=(6, 1))
+
+    def send(obs, cmd):
+        cmd.u.copy_(obs.q[:, :1])
+
+    with spec.bind(observations={"q": pair.position}, commands={"u": force}) as link:
+        control = link.controller(send, torch.cuda.Stream())
+        control()
+        assert link.advance(lambda: None)
+        for q, u in ((small, sink), (small, force), (narrow, force)):
+            with pytest.raises(ValueError):
+                spec.bind(observations={"q": q}, commands={"u": u}, graph=False)
+        assert (link.tick, link.submitted, link.pending, link.applied) == (1, 1, 1, 0)
+        assert link.advance(lambda: None)
+        assert force[4, 0] == 0
+        assert link.advance(lambda: None)
+        assert force[4, 0] == 12 and force[1, 0] == 3
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_reader_reports_opaque_access_before_sampling(graph):
+    torch = _torch()
+    spec = ti.interop.TorchCudaExchangeSpec(observations={"q": 2, "v": 2}, commands={"u": 1}, worlds=(5, 1, 3))
+    pair, force = _state()
+    total = ti.field(ti.f32, shape=(3, 2))
+    total.fill(0)
+
+    @ti.kernel
+    def opaque_reader(v: ti.types.ndarray(ti.f32, 2)):
+        for i, j in total:
+            total[i, j] += v[i, j]
+
+    @ti.kernel
+    def explicit_reader(v: ti.types.ndarray(ti.f32, 2)):
+        for i in range(3):
+            for j in ti.static(range(2)):
+                total[i, j] += v[i, j]
+
+    with spec.bind(observations={"v": pair.speed, "q": pair.position}, commands={"u": force}, graph=graph) as link:
+        worker = torch.cuda.Stream()
+        with pytest.raises(ValueError, match="opaque_reader.*top_level_side_effect"):
+            link.controller(pytest.fail, worker, readers=(opaque_reader,))
+        assert link.due and link.submitted == link.gather_bytes == 0
+        cycle = link.prepare_cycle(lambda obs, out: out.u.fill_(3), worker, lambda: None, readers=(explicit_reader,))
+        assert cycle() and link.tick == 4
+    np.testing.assert_array_equal(total.to_numpy(), 1)
