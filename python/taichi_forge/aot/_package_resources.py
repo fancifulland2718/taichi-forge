@@ -548,6 +548,116 @@ def normalize_resource_declarations(module, constructor, kind, fail, namespace):
     _normalize_field_loops(module, constructor, kind, fail, namespace)
 
 
+def _context_dimension_reads(constructor, contexts, operation, stores):
+    """Bind repeated local dim names only inside their own allocation group."""
+    if len(contexts) < 2:
+        return {}
+    from ._package_constants import locally_bound
+
+    assignments, reads = {}, {}
+    for group in ast.walk(constructor):
+        scope = contexts.get(id(group))
+        if scope is None:
+            continue
+        # A with block does not create a Python scope. Require one direct
+        # definition per group and use it only for subsequent allocations
+        # in that same block. Never infer the binding after a conditional.
+        local = {}
+        for statement in group.body:
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                continue
+            receiver, method = operation(statement.value)
+            if receiver != scope:
+                continue
+            target = statement.targets[0]
+            if method == "dim" and isinstance(target, ast.Name) and stores[target.id] > 1:
+                local[target.id] = target
+                assignments.setdefault(target.id, {})[scope] = target
+            elif isinstance(target, ast.Attribute):
+                for node in ast.walk(statement.value):
+                    if isinstance(node, ast.Name) and node.id in local:
+                        reads[node] = local[node.id]
+    proven = {name for name, targets in assignments.items() if len(targets) == stores[name]
+              and not locally_bound(constructor, name, ignore=targets.values())}
+    return {node: target for node, target in reads.items() if node.id in proven}
+
+
+def _choice_predicate(test, constructor, namespace, declarations, earlier):
+    """Read a plain Host predicate without executing it or changing its call."""
+    if not isinstance(test, ast.Call) and not (
+        isinstance(test, ast.BoolOp) and any(isinstance(term, ast.Call) for term in test.values)
+    ):
+        return test
+
+    import inspect
+    from ._package_constants import locally_bound
+    from ._package_factories import factory_source
+
+    def project(call):
+        if not isinstance(call.func, ast.Name) or locally_bound(constructor, call.func.id):
+            return None
+        function = namespace.get(call.func.id)
+        if (
+            not inspect.isfunction(function) or function.__closure__ or call.keywords
+            or function.__qualname__ != function.__name__
+            or "__wrapped__" in vars(function) or "__signature__" in vars(function)
+        ):
+            return None
+        try:
+            _, tree = factory_source(function)
+        except (OSError, TypeError, SyntaxError):
+            return None
+        if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+            return None
+        definition = tree.body[0]
+        args = definition.args
+        params = [arg.arg for arg in (*args.posonlyargs, *args.args)]
+        if (
+            definition.decorator_list or len(definition.body) != 1
+            or not isinstance(definition.body[0], ast.Return) or args.defaults
+            or args.vararg or args.kwarg or args.kwonlyargs or len(params) != len(call.args)
+        ):
+            return None
+        # Python reads ALL arguments before the function can short-circuit.
+        # A single argument can use the enclosing expression's presence proof.
+        # Multiple arguments must each be unconditional direct owner statics.
+        if len(params) > 1:
+            for arg in call.args:
+                if not (isinstance(arg, ast.Attribute) and isinstance(arg.value, ast.Name)
+                        and arg.value.id == "self"):
+                    return None
+                prior = declarations.get(arg.attr, (earlier or {}).get(arg.attr))
+                if not prior or prior.get("conditions"):
+                    return None
+        actual = dict(zip(params, call.args))
+        result = definition.body[0].value
+        terms = result.values if isinstance(result, ast.BoolOp) else (result,)
+        values = []
+        for term in terms:
+            negate = isinstance(term, ast.UnaryOp) and isinstance(term.op, ast.Not)
+            name = term.operand if negate else term
+            if not isinstance(name, ast.Name) or name.id not in actual:
+                return None
+            value = actual.pop(name.id)
+            if not isinstance(value, ast.Attribute):
+                return None
+            values.append(ast.UnaryOp(ast.Not(), value) if negate else value)
+        if actual:
+            return None
+        return ast.BoolOp(result.op, values) if isinstance(result, ast.BoolOp) else values[0]
+
+    if isinstance(test, ast.Call):
+        return project(test) or test
+    values = []
+    for operand in test.values:
+        replacement = project(operand) if isinstance(operand, ast.Call) else None
+        if isinstance(replacement, ast.BoolOp) and type(replacement.op) is type(test.op):
+            values.extend(replacement.values)
+        else:
+            values.append(replacement or operand)
+    return ast.BoolOp(test.op, values)
+
+
 def scope_declarations(
     module,
     constructor,
@@ -939,6 +1049,9 @@ def scope_declarations(
                 if isinstance(root, ast.Name) and stores.get(root.id) == 1 and root.id not in deleted:
                     source_aliases[target.attr] = statement
 
+    context_reads = _context_dimension_reads(constructor, contexts, operation, stores)
+    context_extents = {}
+
     def dimension(node, bindings=None, selection_scope=None):
         """Only the already-declared dimension algebra; no model-value evaluation."""
         bindings = bindings or {}
@@ -962,6 +1075,8 @@ def scope_declarations(
         if isinstance(node, ast.Name):
             if node.id in bindings:
                 return bindings[node.id]
+            if node in context_reads:
+                return context_extents.get(context_reads[node])
             if any(
                 current_conditions.get(key) is not value for key, value in alias_conditions.get(node.id, {}).items()
             ):
@@ -1609,7 +1724,9 @@ def scope_declarations(
             branches.reverse()
         return branches[1], dict(condition=identity, if_true=branches[0], if_false=branches[1])
 
-    def declare_static(scope, call, statement, conditions=None):
+    input_guards = {}
+
+    def declare_static(scope, call, statement, conditions=None, *, prepass=False):
         from ._component import StaticValue, _static_value
 
         def domain_value(expression):
@@ -1675,37 +1792,74 @@ def scope_declarations(
                 # Resolve forwarded owner arguments just as for an ordinary
                 # declaration guard. Keep the original Host expression intact.
                 test = expand_local_type(expr.test, {}, kind)
-                disjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or)
+                invert = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                if invert:
+                    test = test.operand
+                test = _choice_predicate(test, constructor, namespace, declarations, earlier)
                 conjunction = isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And)
-                guards = test.values if disjunction or conjunction else (test,)
-                for guard in guards:
-                    if not (not scope_paths[scope] and isinstance(guard, ast.Attribute)
-                            and isinstance(guard.value, ast.Name) and guard.value.id == "self"
-                            and guard.attr != call.args[0].value):
+                operands = test.values if isinstance(test, ast.BoolOp) else (test,)
+                guards = {}
+                # Python reaches the next operand only after every earlier
+                # operand was true for 'and', or false for 'or'.
+                reached = {}
+                guarded = set()
+                for guard in operands:
+                    negative = isinstance(guard, ast.UnaryOp) and isinstance(guard.op, ast.Not)
+                    if negative:
+                        guard = guard.operand
+                    path = []
+                    while isinstance(guard, ast.Attribute):
+                        path.append(guard.attr)
+                        guard = guard.value
+                    if (scope_paths[scope] or not path or not isinstance(guard, ast.Name)
+                            or guard.id != "self" or path[-1] == call.args[0].value):
                         raise ValueError("Conditional choices require a declared owner boolean")
-                    prior = declarations.get(guard.attr, (earlier or {}).get(guard.attr, {}))
-                    if (prior.get("kind") != "static" or prior.get("conditions")
-                            or any(tag != "bool" for tag, _ in prior["choices"])):
-                        raise ValueError("Conditional choices require an unconditional boolean declaration")
+                    name = ".".join(reversed(path))
+                    if len(path) == 1:
+                        prior = declarations.get(name, (earlier or {}).get(name, {}))
+                        # Conditional declarations are visited in source
+                        # order by the complete pass below.
+                        pending = prepass and not prior and bool(reached)
+                        if not pending and (prior.get("kind") != "static"
+                                or any(reached.get(n) is not v for n, v in prior.get("conditions", {}).items())
+                                or any(tag != "bool" for tag, _ in prior["choices"])):
+                            raise ValueError("Conditional choices require a present boolean declaration")
+                        if pending or prior.get("conditions"):
+                            guarded.add(path[0])
+                    else:
+                        # Keep the evaluation prefix until owner input types
+                        # and their member presence conditions are known.
+                        input_guards[path[-1]] = call
+                        guarded.add(name)
+                    guards[name, negative] = None
+                    reached[name] = conjunction != negative
                 arms = [domain_value(arm) for arm in (expr.orelse, expr.body)]
                 if not all(isinstance(arm, (list, tuple)) and arm and all(type(v) is bool for v in arm)
                            and len(set(arm)) == len(arm) for arm in arms):
                     raise ValueError("Conditional choices require distinct boolean literals in each arm")
+                if any("." in name for name, _ in guards) and set(arms[0]) == set(arms[1]):
+                    raise ValueError("Conditional choices on input paths require distinct domains")
                 choices = tuple(dict.fromkeys((*arms[0], *arms[1])))
-                # Any true disjunct or false conjunct proves the corresponding
-                # arm. Its complement requires *all* guards simultaneously.
-                # Keep that single clause intact, including for a derived flag
-                # whose two arms are opposite singletons.
-                names = tuple(dict.fromkeys(guard.attr for guard in guards))
+                # The all-true conjunction (or all-false disjunction) needs
+                # one joint proof. Each opposite literal proves the other arm.
+                # Keep signs attached to the original axes through qualification.
+                names = tuple(name for name, _ in guards)
                 excluded_pairs, excluded_groups = [], []
-                for flag, arm in zip((False, True), arms):
+                for flag, arm in zip((invert, not invert), arms):
                     for value in choices:
                         if value in arm:
                             continue
+                        required = tuple(flag != negative for _, negative in guards)
                         if len(names) > 1 and flag == conjunction:
-                            excluded_groups.append((names, flag, value))
+                            when = required[0] if len(set(required)) == 1 else required
+                            excluded_groups.append((names, when, value))
                         else:
-                            excluded_pairs.extend((name, flag, value) for name in names)
+                            for index, (name, when) in enumerate(zip(names, required)):
+                                if index and name in guarded:
+                                    prefix = tuple(not v for v in required[:index])
+                                    excluded_groups.append((names[:index + 1], (*prefix, when), value))
+                                else:
+                                    excluded_pairs.append((name, when, value))
             else:
                 choices = domain_value(keywords["choices"])
             kernel_only = ast.literal_eval(keywords.get("kernel_only", ast.Constant(False)))
@@ -2023,7 +2177,7 @@ def scope_declarations(
         if isinstance(statement, ast.Expr):
             scope, method = operation(statement.value)
             if method in ("static", "static_dtype"):
-                declare_static(scope, statement.value, statement, initial_conditions)
+                declare_static(scope, statement.value, statement, initial_conditions, prepass=True)
 
     if declaration_domains_only:
         # A discovery input, not an admitted schema. The complete owner and
@@ -2969,6 +3123,8 @@ def scope_declarations(
                     # once. Reuse the existing proof; do not run the generator.
                     expression = ast.Call(ast.Name("tuple", ast.Load()), [expression], [])
                 value = dimension(expression)
+                if context_reads and isinstance(target, ast.Name) and isinstance(value, Extent):
+                    context_extents[target] = value
                 # Local integer aliases are often read before the resource
                 # helper declares their dimensions. Retain only expression
                 # provenance, then resolve against declarations at use. No
@@ -3128,4 +3284,8 @@ def scope_declarations(
             "require_le",
         ):
             call._package_resource_metadata = True
+    for name, call in input_guards.items():
+        source = declarations.get(name, (earlier or {}).get(name, {}))
+        if source.get("kind") != "owner_input" or "input_parameter" not in source:
+            fail(module, call, "Conditional choices require a declared owner input")
     return finish(declarations)

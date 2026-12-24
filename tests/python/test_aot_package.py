@@ -696,6 +696,119 @@ def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypa
     assert identity(True) != before
 
 
+@pytest.mark.parametrize("name,owner,method", [
+    ("_plan", "ExecutionPlan", "value"),
+    ("_workspace", "WorkspacePool", "_admit"),
+])
+def test_unified_recipe_separates_consumer_methods_from_shared_contracts(tmp_path, monkeypatch, name, owner, method):
+    import taichi_forge_runtime as runtime
+    from taichi_forge.aot._package_build_cache import _producer_inputs
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime, "__file__", str(tools / "__init__.py"))
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    module = tools / "aot" / (name + ".py")
+    source = f"""class {owner}:
+    def {method}(self, name):
+        raise ValueError("old diagnostic")
+
+    def _validate(self, size):
+        return size > 0
+"""
+    module.write_text(source)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        inputs = [src, module] if mode == "explicit" else [src]
+        return FrozenBuildCache(tmp_path / mode, inputs=inputs, toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    memo = {}
+
+    def capture():
+        return _producer_inputs(memo, memo, unified=True)["taichi_forge_runtime"]
+
+    original = capture()
+    module.write_text(source.replace("old diagnostic", "new diagnostic"))
+    edited = recipe("unified")
+    assert edited.reuse(output)
+    assert capture() == original
+    assert edited.toolchain_identity() != baseline.toolchain_identity()
+    assert not recipe("generic").reuse(output)
+    assert not recipe("explicit").reuse(output)
+    for change in (source.replace("size > 0", "size >= 0"),
+                   source.replace("self, name", "self, name, count"),
+                   source.replace("    def ", "    @staticmethod\n    def ", 1)):
+        module.write_text(change)
+        assert not recipe("unified").reuse(output)
+        assert capture() != original
+
+
+def test_unified_loader_edits_keep_the_recipe_but_not_consumer_identity(tmp_path, monkeypatch):
+    import taichi_forge_runtime as runtime
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    loader = tools / "aot" / "_package.py"
+    original = """class LoadedPackage:
+    def __init__(self, runtime, directory):
+        self.checked = 1
+
+class _AdmissionValidation:
+    def admissions(self):
+        return []
+
+    def other(self):
+        return 1
+"""
+    loader.write_text(original)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        return FrozenBuildCache(tmp_path / mode, inputs=[src, loader] if mode == "explicit" else [src],
+                                toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    original_tools = baseline.toolchain_identity()
+    assert original_tools is not None
+    for change in (original.replace("checked = 1", "checked = 2"), original.replace("return []", "yield {}")):
+        loader.write_text(change)
+        cached = recipe("unified")
+        assert cached.reuse(output)
+        assert cached.toolchain_identity() != original_tools
+        assert not recipe("generic").reuse(output)
+        assert not recipe("explicit").reuse(output)
+    for change in (original.replace("runtime, directory", "directory"),
+                   original.replace("return 1", "return 2"),
+                   original.replace("    def admissions", "    @staticmethod\n    def admissions")):
+        loader.write_text(change)
+        assert not recipe("unified").reuse(output)
+
+
 def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
     from taichi_forge_build._digests import file_digest
     from taichi_forge_build._toolchain import method_rules, source_identity
@@ -4911,6 +5024,129 @@ class Model:
                 factor = {'scalar': 1, 'cast': 1, 'cast_keyword': 1, 'vector': 3, 'matrix': 4}[value_kind]
                 expected = np.full(aot.n, value * factor) if aot.enabled else (np.arange(aot.n) > 0) * factor
                 np.testing.assert_array_equal(aot.out.to_numpy(), expected)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_prepares_dense_loop_value_copies(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot._package_manifest import decode_manifest, entry_headers
+
+    package = _source_package(tmp_path, monkeypatch, """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, freeze: bool, advance: bool):
+        self.n, self.freeze, self.advance = n, freeze, advance
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("freeze", choices=(False, True))
+        scope.static("advance", choices=(False, True))
+        scope.x = scope.vector_field(2, ti.f32, shape=scope.dim("n"))
+        scope.y = scope.vector_field(2, ti.f32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            base = self.x[i]
+            delta = self.x[i] * 2.0
+            if ti.static(self.freeze):
+                delta = ti.Vector.zero(ti.f32, 2)
+            result = base + delta
+            if ti.static(self.advance):
+                copy = base
+                result = copy
+                copy += 1
+            self.y[i] = result + base
+""")
+    out = tmp_path / "sdk"
+    ti.aot.export_package(package, out, arch=[ti.cfg.arch], artifact_format="unified-bc-library")
+    manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+    entries = [manifest["entries"][key] for key, h in entry_headers(manifest).items()
+               if any(name.endswith(".Model.step") for name in h["definitions"])]
+    assert len(entries) == 1
+    assert {c["name"] for c in entries[0]["captures"] if c.get("prepare_static")} == {"freeze", "advance"}
+    data = np.arange(14, dtype=np.float32).reshape(7, 2)
+    arch = ti.cfg.arch.name
+    cases = [(False, False), (True, False), (False, True), (True, True), (False, False)]
+    expected = []
+    for freeze, advance in cases:
+        jit = package.Model(7, freeze, advance)
+        jit.x.from_numpy(data)
+        jit.step()
+        expected.append(jit.y.to_numpy())
+        np.testing.assert_array_equal(expected[-1], data * (2 if freeze or advance else 4))
+    ti.reset()  # Standalone consumption creates its own Program.
+    with Runtime(arch) as runtime, load_package(runtime, out) as code:
+        owner = code.host.Model(7, False, False)
+        owner.x.from_numpy(data)
+        for (freeze, advance), reference in zip(cases, expected):
+            owner.freeze, owner.advance = freeze, advance
+            owner.step()
+            np.testing.assert_array_equal(owner.y.to_numpy(), reference)
+
+
+@pytest.mark.parametrize("read", ["unrelated", "direct", "helper", "reflective"])
+def test_package_dense_copy_checks_optional_storage_in_callees(read):
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    expression = {"unrelated": "self.x[i]", "direct": "self.history[i]",
+                  "helper": "self.sample(i)", "reflective": "getattr(self, 'history')[i]"}[read]
+    source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            point = self.x[i]
+            result = point + 1
+            if ti.static(self.flag):
+                result = point
+                result += {expression}
+            self.x[i] = result
+    @ti.func
+    def sample(self, i):
+        return self.history[i]
+"""
+    tree = ast.parse(source)
+    fields = {"x": {"kind": "dense_field"}, "history": {"kind": "dense_field", "conditions": {"present": True}}}
+    methods = {name: "model.Model." + name for name in ("step", "sample")}
+    proof = StaticPreparation([("model", None, None, source, tree, decorator_resolver(tree), {"Model": fields}, None)],
+                              method_implementations={"model.Model": methods}, portable=True)
+    assert (proof.entry_uses("model.Model.step")["flag"] == {"prepare_condition"}) == (read == "unrelated")
+
+
+@pytest.mark.parametrize("obstacle", ["static", "loop", "escape", "optional", "derived", "alias", "unproven"])
+def test_package_dense_copy_needs_value_and_storage_proof(obstacle):
+    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.tools._compiled_host import decorator_resolver
+
+    prefix = {
+        "static": "result = ti.static(self.x)",
+        "loop": "for result in ti.static(range(2)):\n                point += result",
+        "alias": "result = self.x",
+    }.get(obstacle, "result = self.x[i]")
+    source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            point = self.x[i]
+            {prefix}
+            if ti.static(self.flag):
+                result = point
+                result += self.history[i]
+            self.x[i] = result
+"""
+    if obstacle == "escape":
+        source += "        self.x[0] = result\n"
+    tree = ast.parse(source)
+    fields = {"x": {"kind": "dense_field"}, "history": {"kind": "dense_field"}}
+    if obstacle == "optional":
+        fields["history"]["conditions"] = {"present": True}
+    methods = {"step": "model.Model.step"}
+    receivers = {"model.Model": methods}
+    if obstacle == "derived":
+        receivers["model.Other"] = methods
+    schemas = {"Model": fields, "Other": {"history": fields["history"]}}
+    proof = StaticPreparation([("model", None, None, source, tree, decorator_resolver(tree), schemas, None)],
+                              method_implementations=receivers, portable=obstacle != "unproven")
+    assert proof.entry_uses("model.Model.step")["flag"] != {"prepare_condition"}
 
 
 @pytest.mark.parametrize('initial,body', [
@@ -10576,6 +10812,504 @@ class Side:
     assert package.model.constructors == 0
 
 
+@pytest.mark.parametrize("write_input", [False, True])
+@pytest.mark.parametrize("helper", ["scalar", "vector", "captured", "procedure"])
+def test_unified_recording_preserves_helper_write_set(tmp_path, monkeypatch, write_input, helper):
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "recorded_values"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("ti.i32", "ti.f32")
+    body = "self.values[i] += self.unused[i] + cap(3.0)"
+    if helper == "vector":
+        source = source.replace("def cap(x):\n    return ti.min(x, 1.0)", """def project(v) -> (ti.f32, ti.types.vector(2, ti.f32)):
+    length = v.norm()
+    unit = ti.Vector.zero(ti.f32, 2)
+    if length > 0:
+        if ti.static(ti.lang.misc.is_extension_supported(ti.lang.impl.current_cfg().arch, ti.extension.data64)):
+            wide = v.cast(ti.f64)
+            unit = (wide / wide.norm()).cast(ti.f32)
+        else:
+            unit = v / length
+    return length, unit""")
+        body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
+            self.values[i] += length + unit[0]"""
+    if helper == "procedure":
+        # Two void calls forward array descriptors. Only the inner one
+        # writes, and the read-only input must stay out of the snapshot.
+        source = source.replace("    def update(self, i):\n        self.values[i] += 1", """    def publish(self, i):
+        self.values[i] += self.unused[i] + 1.0
+    @ti.func
+    def update(self, i):
+        self.publish(i)""")
+        if write_input:
+            source = source.replace("        self.publish(i)", "        self.publish(i)\n        self.unused[i] += 1")
+        body = "self.update(i)"
+    elif helper == "captured":
+        # The array descriptor follows a flattened vector. A read-only
+        # capture must not appear in the checkpoint even on a write path.
+        source = source.replace("        scope.checkpoint = Checkpoint(self)",
+                                "        scope.bias = scope.field(ti.f32, shape=self.n)\n"
+                                "        scope.checkpoint = Checkpoint(self)")
+        update = "        self.unused[i] += 1\n" if write_input else ""
+        source = source.replace(
+            "    def update(self, i):\n        self.values[i] += 1",
+            "    def offset(self, ids, slot) -> ti.f32:\n"
+            "        i = ids[slot]\n"
+            "        value = self.unused[i] + self.bias[i]\n"
+            + update + "        return value",
+        )
+        body = "self.values[i] += self.offset(ti.Vector([i, i]), i % 2)"
+    elif write_input:
+        body += "\n            self.mutate(i)"
+        source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
+            "self.values[i] += 1", "self.unused[i] += 1")
+    (src / (name + ".py")).write_text(source.replace("self.update(i)", body))
+    dest = tmp_path / "out"
+
+    def check(model):
+        copies = model.checkpoint.copies
+        expected = [model.values, model.unused] if write_input else [model.values]
+        assert len(copies) == len(expected)
+        assert {id(c.source) for c in copies} == set(map(id, expected))
+        model.unused[0] = 0.5
+        if helper == "captured":
+            model.bias[0] = 1.0
+        for copy in copies:
+            copy.save()
+        model.step()
+        assert model.values[0] == 1.5
+        assert model.unused[0] == 0.5 + write_input
+        for copy in copies:
+            copy.restore()
+        assert model.values[0] == 0 and model.unused[0] == 0.5
+
+    ti.init(arch=ti.cpu, offline_cache=False)
+    try:
+        module = importlib.import_module(name)
+        ti.aot.export_package(module, dest, arch=[ti.cpu], source_root=src, artifact_format="unified-bc-library",
+                              build_cache=tmp_path / "cache")
+        check(module.Model(5))
+    finally:
+        ti.reset()
+        sys.modules.pop(name, None)
+    with Runtime("cpu") as rt, load_package(rt, dest) as package:
+        check(package.host.Model(5))
+
+
+@pytest.mark.parametrize("control", ["write", "record", "typed"])
+def test_recorded_formula_preserves_writes_and_rechecks_routing(tmp_path, monkeypatch, capfd, control):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_arithmetic"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM")
+    if control == "typed":
+        source = source.replace("self.values[i] += TERM", "self.values[i] += self.unused[i] + TERM")
+    cache = tmp_path / "cache"
+
+    def build(label, enabled, fresh=False, changed=False):
+        text = source.replace("TERM", "cap(3.0)" if enabled else "3.0")
+        if changed:
+            if control == "write":
+                text = text.replace("self.values[i] += cap(3.0)", "self.unused[i] += cap(3.0)")
+            else:
+                text = text.replace("builder.dispatch(solver.step)", "builder.dispatch(solver.unrelated)")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=tmp_path / "fresh" if fresh else cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if not fresh and label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert "continuing with the package producer" not in log
+            if changed:
+                assert stats.get("rebuilt_public_root") == name, log
+                assert "run producer worker" not in log
+                assert log.count("[AOT incremental] load baseline and select affected definitions") == 1
+                assert "produce selected definitions in incremental worker" in log
+            else:
+                assert stats.get("rebuilt_kernel") == name + ".Model.step", log
+                assert stats["reused_declaration_modules"] == [name]
+                assert stats["unified_root_emissions"] + stats["unified_root_reuses"] == 1
+                if enabled or control != "typed":
+                    assert stats["unified_root_emissions"] == int(enabled)
+                record = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"][name]
+                assert "cap" in record["observed_formulas"] and "cap" not in record["formulas"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.unused if changed else model.values)
+            backup.save()
+            if changed and control != "write":
+                model.unrelated()
+            else:
+                model.step()
+            assert backup.source[0] == (3.0 if not enabled or changed and control != "write" else 1.0)
+            backup.restore()
+            assert backup.source[0] == 0
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    seed = build("seed", False)
+    assert build("added", True) == build("cold", True, fresh=True)
+    assert build("removed", False) == seed
+    build("changed", True, changed=True)
+
+
+def test_standalone_formula_edges_keep_other_callers(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "src"
+    src.mkdir()
+    modules = ("flux_inputs", "flux_outputs")
+    for name in modules:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    (src / "flux_outputs.py").write_text("""import taichi_forge as ti
+from flux_inputs import clamp
+
+@ti.kernel
+def scaled(x: ti.f64) -> ti.f64:
+    return clamp(x) * 2
+
+@ti.kernel
+def unrelated(x: ti.i32) -> ti.i32:
+    return x + 1
+""")
+    source = """import taichi_forge as ti
+@ti.func
+def clamp(x):
+    return ti.min(x, LIMIT)
+
+@ti.kernel
+def sample(x: ti.f64) -> ti.f64:
+    return TERM
+"""
+    # Removing the last call can turn a capture into a standalone object.
+    # Reconnecting must restore the dependency before the next formula edit.
+    stages = (("seed", True, 1.0), ("edit", True, 0.75), ("detach", False, 0.75),
+              ("attach", True, 0.75), ("post", True, 0.5))
+    cache = tmp_path / "cache"
+    for label, connected, limit in stages:
+        text = source.replace("LIMIT", str(limit)).replace("TERM", "clamp(x)" if connected else "x")
+        (src / "flux_inputs.py").write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package([importlib.import_module(name) for name in modules], dest, arch=[ti.cpu],
+                                  source_root=src, artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            for name in modules:
+                sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        assert "continuing with the package producer" not in log
+        state = json.loads((cache / "unified/latest.json").read_bytes())
+        assert Path(state["output"]).samefile(dest)
+        stats = state["produce"]
+        if label in ("detach", "attach"):
+            assert stats["rebuilt_kernel"] == "flux_inputs.sample"
+            assert stats["reused_declaration_modules"] == ["flux_inputs"]
+            assert stats["unified_root_emissions"] == 1 and not stats["helper_caller_relinks"]
+            assert log.count("emitted=") == 1
+        elif label != "seed":
+            assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+        with Runtime("x64") as runtime, load_package(runtime, dest) as package:
+            a, b = (package.module(name) for name in modules)
+            assert a.sample(2.0) == (limit if connected else 2.0)
+            assert b.scaled(2.0) == limit * 2 and b.unrelated(3) == 4
+            x = 0.125 + 2**-40
+            assert a.sample(x) == x and b.scaled(x) == 2 * x
+
+
+def test_relinked_leaf_preserves_cpu_forwarding_specialization(tmp_path, monkeypatch, capfd):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Scalar
+    from taichi_forge_runtime.aot._package_manifest import decode_manifest
+
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "forwarded_gain"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(pair: ti.types.vector(2, ti.i32), active: ti.i32, mode: ti.i32) -> ti.i32:
+    result = pair[0] - pair[1]
+    if active:
+        result += GAIN * mode
+    return result
+
+@ti.real_func
+def forward(x: ti.i32, active: ti.i32, mode: ti.i32) -> ti.i32:
+    return leaf(ti.Vector([x, -x]), active, mode)
+
+@ti.kernel
+def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live: ti.i32):
+    out[0] = forward(live, active, mode)
+"""
+    for label, gain in (("seed", 3), ("edit", 5), ("cold", 5)):
+        (src / (name + ".py")).write_text(source.replace("GAIN", str(gain)))
+        out = tmp_path / label
+        cache = tmp_path / ("fresh" if label == "cold" else "cache")
+        try:
+            ti.aot.export_package(importlib.import_module(name), out, arch=ti.cpu, source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if label == "edit":
+            assert "continuing with the package producer" not in log
+            counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["value_function_emissions"] == 1 and counts["unified_root_emissions"] == 0
+
+        manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+        symbol, = manifest["entries"]
+        with Runtime("x64") as runtime, runtime.load_module(out / "code.tcm") as module, closing(
+                runtime.ndarray("i32", (1,))) as data:
+            kernel = module.kernel(symbol)
+            # A replacement can read mode before the branch. The read is
+            # dead only when the fixed guard removes its last actual user.
+            cases = (
+                # active, mode, live, fixed arguments, compiled, probed
+                (0, 2, 7, (1, 2), True, False),
+                (0, 3, -5, (1, 2), False, True),
+                (0, 4, 6, (1, 2), False, False),
+                (1, 6, 8, (1, 2), True, False),
+                (1, 7, 6, (1, 2), True, True),
+                (1, 4, 6, (2,), True, False),
+                (0, 9, 9, (1, 2), False, False),
+            )
+            for active, mode, x, fixed, miss, probe in cases:
+                bound = kernel.bind(data, Scalar("i32", active), Scalar("i32", mode), Scalar("i32", x))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=fixed) as call:
+                    call.submit().wait()
+                assert data.to_numpy().tolist() == [2 * x + gain * mode * active]
+                paths = [row["path"] for row in profile.records(include_python=False)]
+                assert any(path.endswith("cpp.unified.prepare.compile") for path in paths) == miss, (label, active, mode)
+                assert any(path.endswith("check_forwarded_scalar") for path in paths) == probe, (label, active, mode)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_recorded_caller_removal_uses_published_coefficient(tmp_path, monkeypatch, capfd, local):
+    from taichi_forge_build._frozen import _output_files
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_coefficients"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, LIMIT)
+""").replace("ti.i32", "ti.f32").replace("self.update(i)", "self.values[i] += TERM").replace(
+        "self.unused[i] += 3", "self.unused[i] += cap(3.0)")
+    if local:
+        source = source.replace("return ti.min(x, LIMIT)", "scaled = x * LIMIT\n    return ti.min(scaled, LIMIT)")
+    cache = tmp_path / "cache"
+    stages = [("seed", False, 1.0), ("add", True, 1.0), ("edit", True, 0.25), ("remove", False, 0.25)]
+    if local:
+        # The retained caller was built at 1.0. Reintroduce the recorded
+        # caller at a different coefficient, then restore the original value.
+        # Both must follow further edits even when only one needs redirection.
+        stages += [("rejoin", True, 0.25), ("restore", True, 1.0), ("copy", True, 1.0),
+                   ("again", True, 0.75), ("integer", True, 0.75), ("float", True, 0.5),
+                   ("post", True, 0.375)]
+    published = {}
+    for label, use, limit in stages:
+        text = source.replace("TERM", "cap(3.0)" if use else "3.0")
+        if label == "integer":
+            text = text.replace("return ti.min(scaled, LIMIT)", "return ti.cast(ti.min(scaled, LIMIT), ti.i32)")
+        text = text.replace("LIMIT", str(limit))
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        assert "continuing with the package producer" not in log
+        hit = "up to date (whole package reused)" in log
+        if label == "copy":
+            assert hit, log
+        if hit:
+            # A verified copy has no new emissions. The last producer
+            # record may belong to a different request altogether.
+            assert "run producer worker" not in log and "emitted=" not in log
+            assert _output_files(dest) == published[text]
+        else:
+            state = json.loads((cache / "unified/latest.json").read_bytes())
+            assert Path(state["output"]).samefile(dest)
+            stats = state["produce"]
+            if label in ("integer", "float"):
+                assert set(stats["rebuilt_kernels"]) == {name + ".Model.step", name + ".Model.unrelated"}
+                # The loops differ only in field binding. Recapture both
+                # callers, sharing the emitted root in either direction.
+                assert stats["unified_root_emissions"] == stats["unified_root_reuses"] == 1
+            elif label in ("edit", "restore", "again", "post"):
+                assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+            elif label != "seed":
+                assert stats["rebuilt_kernel"] == name + ".Model.step"
+                assert stats["reused_declaration_modules"] == [name]
+        published[text] = _output_files(dest)
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(4)
+            copy, = model.checkpoint.copies
+            assert copy.source is model.values
+            copy.save()
+            model.step()
+            model.unrelated()
+            expected = int(limit) if label == "integer" else limit
+            assert model.values[0] == (expected if use else 3.0) and model.unused[0] == expected
+            copy.restore()
+            assert model.values[0] == 0.0 and model.unused[0] == expected
+
+
+def test_unrecorded_caller_can_use_unchanged_recorded_formula(tmp_path, monkeypatch, capfd):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "shared_recorded_call"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("self.update(i)", "self.values[i] += cap(2.0)").replace("ti.i32", "ti.f32")
+    source = source.replace("self.unused[i] += 3", "self.unused[i] += OFFSET")
+    cache = tmp_path / "cache"
+
+    def build(label, term, target="step", fresh=False):
+        text = source.replace("OFFSET", term).replace("builder.dispatch(solver.step)",
+                                                      f"builder.dispatch(solver.{target})")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=tmp_path / "fresh" if fresh else cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if not fresh and label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            if target == "step":
+                assert stats.get("rebuilt_kernel") == name + ".Model.unrelated", log
+                assert stats["reused_declaration_modules"] == [name]
+                assert stats["unified_root_emissions"] == 1
+            else:
+                assert stats["rebuilt_public_root"] == name
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.values if target == "step" else model.unused)
+            model.step()
+            model.unrelated()
+            backup.save()
+            getattr(model, target)()
+            backup.restore()
+            assert model.values[0] == 1.0 and model.unused[0] == (3.0 if term == "3.0" else 1.0)
+        return {p.relative_to(dest): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+    seed = build("seed", "3.0")
+    assert build("added", "cap(3.0)") == build("cold", "cap(3.0)", fresh=True)
+    assert build("removed", "3.0") == seed
+    build("rerouted", "cap(3.0)", "unrelated")
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_graph_inventory_rechecks_observed_calls_and_host_routing(tmp_path, monkeypatch, capfd, first):
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "observed_device_call"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("self.update(i)", "self.values[i] += cap(self.values[i]) + OFFSET")
+    if first:
+        source = source.replace("cap(self.values[i]) + OFFSET", "OFFSET")
+    cache = tmp_path / "cache"
+    for label, target, extra in (("seed", "step", "0.5"), ("observed", "step", "cap(0.25)"),
+                                 ("reroute", "unrelated", "cap(0.25)"), ("restore", "step", "0.5")):
+        text = source.replace("OFFSET", extra).replace("builder.dispatch(solver.step)",
+                                                      f"builder.dispatch(solver.{target})")
+        (src / (name + ".py")).write_text(text)
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(name), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(name, None)
+        log = capfd.readouterr().err
+        if label == "seed" and first:
+            records = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"]
+            assert "cap" in records[name]["formulas"]
+            assert "Model.step" not in records[name]["unobserved_kernels"]
+        if label != "seed":
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_public_root"] == name
+            assert stats["unified_root_emissions"] == {"observed": 1, "reroute": 2, "restore": 3}[label]
+        if label == "observed":
+            assert "Missing declaration evidence for changed calls" in log
+            assert "entry scope insufficient" not in log
+            assert "run producer worker" not in log
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            model = package.host.Model(5)
+            backup, = model.checkpoint.copies
+            assert backup.source is (model.values if target == "step" else model.unused)
+            model.step()
+            backup.save()
+            getattr(model, target)()
+            backup.restore()
+            assert model.unused[0] == 0 and model.values[0] == (0.5 if extra == "0.5" else 0.25)
+
+
+@test_utils.test(arch=[ti.cpu], offline_cache=False)
+def test_graph_inventory_excludes_observed_coefficients_from_declaration_replay(tmp_path, monkeypatch):
+    from taichi_forge.aot._package import _package_source_inputs, _preflight_package
+    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_declaration_replay import record_sources
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def recorded(x):
+    return ti.max(x, 0.0)
+@ti.func
+def independent(x):
+    return x * 2.0
+""").replace("self.values[i] += 1", "self.values[i] += recorded(self.values[i])")
+    package = _source_package(tmp_path, monkeypatch, source)
+    inputs = _package_source_inputs(package, ti.cpu, None)
+    cache = PackageBuildCache(tmp_path / "cache", inputs[0], inputs[3], inputs[6], (), "unified-bc-library")
+    sources, _, _, _, imported, _, calls, factories, _, _ = _preflight_package(
+        package, inputs=inputs, portable=True, build_cache=cache)
+    records = record_sources(sources, {}, calls, factories, imported, cache.inventory_functions)
+    record = records[package.model.__name__]
+    assert set(record["formulas"]) == {"independent"}
+    assert set(record["observed_formulas"]) == {"recorded"}
+    assert "Model.step" not in record["unobserved_kernels"]
+    assert "Model.unrelated" in record["unobserved_kernels"]
+
+
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
 @pytest.mark.parametrize("argument, independent", [("ti.Vector([self.values[i]])", True), ("self.values", False)])
 def test_graph_inventory_tracks_tensor_formula_resource_arguments(tmp_path, monkeypatch, argument, independent):
@@ -11776,6 +12510,125 @@ class State:
             np.testing.assert_array_equal(model.values.to_numpy(), np.ones(n))
             # A name such as "backup" does not exempt a used nested allocation.
             np.testing.assert_array_equal(model.state.backup.to_numpy(), np.full(n, 6 if n == 5 else 3))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_write_inventory_retains_sequence_storage_choices(tmp_path, monkeypatch):
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
+        "@ti.data_oriented\nclass Model:\n    def __init__(self, n):", """@ti.data_oriented
+class Step:
+    def __init__(self, owns, source=None):
+        self.owns = owns
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("owns", choices=(False, True))
+        scope.shared = scope.field(ti.i32, shape=1)
+        scope.other_type = scope.field(ti.f32, shape=1)
+        scope.other_rank = scope.field(ti.i32, shape=())
+        if self.owns:
+            scope.state = scope.field(ti.i32, shape=1)
+        else:
+            scope.borrow("state", source, source_scope=True, dtype=ti.i32, shape=(1,))
+    @ti.kernel
+    def advance(self):
+        self.state[0] += 2
+
+@ti.data_oriented
+class Model:
+    steps: tuple[Step, ...]
+    def __init__(self, n, steps):"""
+    ).replace("        scope.checkpoint = Checkpoint(self)", """        self.steps = tuple(steps)
+        scope.owner_sequence("steps", self.steps)
+        scope.checkpoint = Checkpoint(self)""").replace("        append_step(self, builder)", """        append_step(self, builder)
+        for step in self.steps:
+            builder.dispatch(step.advance)""")
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Step\n")
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    # The numerical port can name private storage or another element's
+    # matching allocation. Neither incompatible sibling can supply it.
+    assert len(manifest["input_families"]["definition_fixture.model.Copy"]) == 3
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        owned = code.host.Step(True)
+        alias = code.host.Step(False, owned.shared)
+        model = code.host.Model(5, [owned, alias])
+        copies = model.checkpoint.copies
+        assert {id(c.source) for c in copies} == {id(model.values), id(owned.state), id(owned.shared)}
+        for c in copies:
+            c.save()
+        for step in model.steps:
+            step.advance()
+        assert owned.state[0] == owned.shared[0] == 2
+        for c in copies:
+            c.restore()
+        assert owned.state[0] == owned.shared[0] == 0
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+@pytest.mark.parametrize("escape", ["none", "mapping", "other_read", "last", "parent"])
+def test_package_write_inventory_direct_sequence_preserves_children(tmp_path, monkeypatch, escape):
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
+        """@ti.data_oriented
+class Model:
+    def __init__(self, n):""", """@ti.data_oriented
+class Step:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.state = scope.field(ti.i32, shape=())
+        scope.spare = scope.field(ti.f32, shape=())
+    @ti.kernel
+    def advance(self):
+        self.state[None] += 2
+
+@ti.data_oriented
+class Model:
+    steps: tuple[Step, ...]
+    def __init__(self, n, steps):"""
+    ).replace("        scope.checkpoint = Checkpoint(self)", """        self.steps = tuple(steps)
+        scope.owner_sequence("steps", self.steps)
+        scope.checkpoint = Checkpoint(self)""").replace("        append_step(self, builder)", """        append_step(self, builder)
+        for step in self.steps:
+            builder.dispatch(step.advance)""")
+    if escape == "mapping":
+        source = source.replace(
+            "def append_step(solver, builder):",
+            "def forward(builder, kernel, inputs):\n    builder.dispatch(kernel, template_args=inputs)\n"
+            "def append_step(solver, builder):",
+        ).replace(
+            "    def record(self, builder):",
+            "    @ti.kernel\n    def advance_step(self, item: ti.template()):\n        item.state[None] += 2\n"
+            "    def record(self, builder: ti.graph.GraphBuilder):",
+        ).replace("builder.dispatch(step.advance)", "forward(builder, self.advance_step, {'self': self, 'item': step})")
+    elif escape == "other_read":
+        source = source.replace("builder.dispatch(step.advance)", "builder.dispatch(step.advance)\n            id(step)")
+    elif escape == "last":
+        source = source.replace("builder.dispatch(step.advance)", "builder.dispatch(step.advance)\n        if self.n > 6:\n            id(step)")
+    elif escape == "parent":
+        source = source.replace("        append_step(self, builder)", "        vars(self)\n        append_step(self, builder)")
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Step\n")
+    if escape == "parent":
+        with pytest.raises(ValueError, match="proven source"):
+            ti.aot.check_package(package)
+        return
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    assert package.model.constructors == 0
+    expected = 3 if escape in ("other_read", "last") else 2
+    assert len(manifest["input_families"]["definition_fixture.model.Copy"]) == expected
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        for count in (0, 2):
+            steps = [code.host.Step() for _ in range(count)]
+            model = code.host.Model(5, steps)
+            copies = model.checkpoint.copies
+            assert {id(c.source) for c in copies} == {id(model.values), *(id(s.state) for s in steps)}
+            for c in copies:
+                c.save()
+            for s in steps:
+                if escape == "mapping":
+                    model.advance_step(s)
+                else:
+                    s.advance()
+                assert s.state[None] == 2
+            for c in copies:
+                c.restore()
+            assert all(s.state[None] == 0 for s in steps)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -18624,13 +19477,21 @@ def test_package_specialization_policy_uses_native_task_and_format_contract(tmp_
     )
     path = tmp_path / "aot_metadata.json"
     path.write_text(json.dumps(metadata))
-    entries = ("ordinary", "device", "alias")
+    entries = {name: dict(arguments=[], captures=[]) for name in ("ordinary", "device", "alias")}
+    entries["writable"] = dict(arguments=[dict(kind="rw_texture")], captures=[])
+    entries["sampled"] = dict(arguments=[], captures=[dict(kind="texture")])
     assert specialization_entries(tmp_path, "cuda", entries) == {"ordinary"}
     metadata["kernel_format"] = "ptx"
     path.write_text(json.dumps(metadata))
     assert not specialization_entries(tmp_path, "cuda", entries)
-    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
-    assert specialization_entries(tmp_path, "vulkan", entries) == {"ordinary"}
+    # Vulkan aliases index physical kernels. LLVM uses a name-to-name map.
+    graphics = dict(
+        kernels=[dict(name="device")],
+        kernel_aliases=[dict(name="alias", kernel_index=0)],
+        device_range_dispatch=metadata["device_range_dispatch"],
+    )
+    (tmp_path / "metadata.json").write_text(json.dumps(graphics))
+    assert specialization_entries(tmp_path, "vulkan", entries) == {"ordinary", "sampled"}
     del metadata["device_range_dispatch"]
     path.write_text(json.dumps(metadata))
     assert not specialization_entries(tmp_path, "x64", entries)
@@ -18655,6 +19516,60 @@ def test_package_prepare_consults_declarations_only_for_integer_scalars():
     assert specialization_constant_args(contract, schema, {}) == (1, 5, 6)
     schema["flag"]["input_presence"] = False
     assert specialization_constant_args(contract, schema, {}) == (1, 5)
+
+
+def test_package_specialization_skips_ineligible_owner_lookups():
+    from taichi_forge_runtime.aot._package_calls import specialization_constant_args
+
+    class NoLookup(dict):
+        def get(self, name, default=None):
+            raise AssertionError(name)
+
+    captures = [dict(name="field", kind="dense_field", dtype="i32"),
+                dict(name="gain", kind="value", dtype="f32"),
+                dict(name="tensor", kind="value", dtype="i32", element_shape=[2]),
+                dict(name="fixed", kind="value", dtype="f32", prepare_static=0),
+                dict(name="size", kind="dimension", dtype="i32")]
+    assert specialization_constant_args(dict(arguments=[], captures=captures), NoLookup(), {}) == (3, 4)
+
+
+def test_package_graph_specialization_shares_only_declared_positions(monkeypatch):
+    from types import SimpleNamespace
+    from taichi_forge_runtime.aot import _package_calls
+    from taichi_forge_runtime.aot._package_graph import Graph, ExecutionPlan
+
+    policy = dict(name="mode", kind="value", dtype="i32")
+    entry = dict(arguments=[dict(name="delta", kind="value", dtype="i32")], captures=[policy])
+    owners = dict(Fixed=dict(mode=dict(policy, affects_plan=True)), Live=dict(mode=policy))
+    package = SimpleNamespace(runtime=SimpleNamespace(arch="x64"), _graphs=set(), _specialization_entries={"step"},
+                              _manifest=dict(entries=dict(step=entry), owners=owners))
+    captures = {key: (SimpleNamespace(_forge_package_contract=kind), policy)
+                for key, kind in (("a", "Fixed"), ("b", "Live"), ("c", "Fixed"))}
+
+    def step(name):
+        return dict(kind="kernel", entry="step", arguments=["delta", name])
+
+    plan = ExecutionPlan([step("b"), step("c")], initialization=[step("a")])
+    graph = Graph(package, plan, {}, captures)
+    select = _package_calls.specialization_constant_args
+    calls = []
+
+    def observe(contract, schema, schemas):
+        calls.append(schema)
+        return select(contract, schema, schemas)
+
+    monkeypatch.setattr(_package_calls, "specialization_constant_args", observe)
+
+    def positions():
+        doc = json.loads(graph._specialized_plan(plan).to_json())
+        return [op["specialization"]["constant_args"] for op in doc["initialization"] + doc["operations"]]
+
+    assert positions() == [[1], [], [1]]
+    assert len(calls) == 2
+    assert "specialization" not in plan.to_json()
+    captures["a"][0]._forge_package_contract = "Live"
+    assert positions() == [[], [], [1]]
+    assert len(calls) == 4
 
 
 def test_package_fixed_policy_requires_matching_scalar_declaration():
@@ -18780,6 +19695,29 @@ class Model:
             old.close()
             np.testing.assert_array_equal(a.out.to_numpy(), np.full(7, 159))
         np.testing.assert_array_equal(b.out.to_numpy(), np.full(7, 14))
+
+        if graph:
+            from taichi_forge_runtime.aot._package_graph import Arg, ArgKind
+
+            # One declaration selects constant positions. Repeated uses in the
+            # same plan must still specialize for each instance's shape and policy.
+            small, large = code.host.Model(5, 0), code.host.Model(9, 1)
+            builder = code.graph_builder()
+            for owner in (small, large, small):
+                builder.dispatch(owner.step, Arg(ArgKind.SCALAR, "delta", "i32"))
+            mixed = builder.compile()
+            mixed.run(dict(delta=1))
+            np.testing.assert_array_equal(small.out.to_numpy(), np.full(5, 6))
+            np.testing.assert_array_equal(large.out.to_numpy(), np.full(9, 7))
+            large.policy = 0
+            with pytest.raises(ValueError, match="Plan parameter.*changed"):
+                mixed.run(dict(delta=1))
+            large.policy = 1
+            small.live = 5
+            mixed.run(dict(delta=2))
+            np.testing.assert_array_equal(small.out.to_numpy(), np.full(5, 20))
+            np.testing.assert_array_equal(large.out.to_numpy(), np.full(9, 15))
+            mixed.close()
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
@@ -20101,6 +21039,43 @@ def test_package_owner_guard_resolves_dimension_once_per_expression_tree():
             assert not guard.matches(owner)
             setattr(owner, name, original)
             assert guard.matches(owner)
+
+
+def test_package_graph_admission_tracks_instance_and_contract_per_snapshot():
+    from types import SimpleNamespace
+    from taichi_forge_runtime.aot._package_graph import GraphBuilder
+
+    primary = dict(admission=dict(constraints={}, dimensions={},
+                                  input_presence=dict(x=dict(path=["x"], present=False))))
+    secondary = dict(admission=dict(constraints={}, dimensions={},
+                                    input_presence=dict(y=dict(path=["y"], present=False))))
+    first, second = (SimpleNamespace(x=None, y=None) for _ in range(2))
+    entries = dict(step=dict(arguments=[], captures=[]))
+    package = SimpleNamespace(_graph_ids=iter([0]), _graphs=set(), runtime=SimpleNamespace(arch="x64"),
+                              _check=lambda: None, _module=None, _manifest=dict(entries=entries))
+    builder = GraphBuilder(package)
+    builder._admissions = [(first, primary), (second, primary), (first, primary), (first, secondary)]
+    builder.operations = [dict(kind="kernel", entry="step", arguments=[]) for _ in builder._admissions]
+    graph = builder.compile()
+    assert len(json.loads(graph.plan.to_json())["operations"]) == 4
+    assert len(graph.admissions) == 3
+    assert graph.admissions[0][0] is first and graph.admissions[1][0] is second
+    assert graph.written_resources() == ()
+    second.x = object()
+    with pytest.raises(ValueError, match="presence changed"):
+        graph.prepare({})
+    second.x = None
+    first.y = object()
+    with pytest.raises(ValueError, match="presence changed"):
+        graph.written_resources()
+    first.y = None
+    assert graph.written_resources() == ()
+    graph.close()
+
+    builder._admissions.insert(1, (first, dict(native_storage=[dict(slot="slot")])))
+    native_graph = builder.compile()
+    assert native_graph.admissions == builder._admissions
+    native_graph.close()
 
 
 def test_package_admission_reads_record_guards_only_on_reached_branches():
@@ -21761,6 +22736,192 @@ def test_package_uses_native_struct_layout_and_compound_values(tmp_path, monkeyp
         np.testing.assert_array_equal(np.frombuffer(b.output.read(), np.float32), np.arange(19) + 27)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_array_rebind_preserves_guarded_dense_selection(tmp_path, monkeypatch):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import _package
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, add: bool):
+        self.n, self.add = n, add
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("add", choices=(False, True))
+        scope.state = scope.field(ti.i32, shape=scope.dim("n"), initialization="zero")
+
+    @ti.kernel
+    def apply(self, data: ti.types.ndarray(ti.i32, 1)):
+        for i in data:
+            if ti.static(self.add):
+                self.state[i] += data[i]
+            else:
+                self.state[i] -= data[i]
+""")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        first, second = code.host.Model(7, True), code.host.Model(7, False)
+        admit = _package.check_admission
+        admissions = []
+
+        def observe(owner, *args, **kwargs):
+            admissions.append(owner)
+            return admit(owner, *args, **kwargs)
+
+        monkeypatch.setattr(_package, "check_admission", observe)
+        with closing(runtime.ndarray("i32", (7,))) as a, closing(runtime.ndarray("i32", (4,))) as b:
+            x = np.arange(7, dtype=np.int32)
+            y = np.arange(4, dtype=np.int32) + 5
+            a.write(x.tobytes())
+            b.write(y.tobytes())
+            for values in (a, b, a):
+                first.apply(values)
+                second.apply(values)
+            expected = 2 * x
+            expected[:4] += y
+            np.testing.assert_array_equal(first.state.to_numpy(), expected)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            assert admissions == [first, second]
+
+            # Switching both the receiver's static selection and the explicit
+            # array must reenter admission before the next launch.
+            first.add = False
+            first.apply(b)
+            assert admissions == [first, second, first]
+            np.testing.assert_array_equal(first.state.to_numpy(), 2 * x)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            b.close()
+            first.apply(a)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                first.apply(b)
+            np.testing.assert_array_equal(first.state.to_numpy(), x)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_alternating_value_frames_share_only_the_resource_binding(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from taichi_forge_runtime.aot import _runtime
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+def allocate():
+    return ti.ndarray(ti.i32, shape=5)
+
+@ti.kernel
+def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, ti.i32)):
+    for i in out:
+        out[i] = out[i] * p[0] + p[1] + mode
+""", initializer="from .model import allocate, step\n")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    prepared = []
+    prepare = _runtime.BoundCall.prepare
+
+    def observe(call, **kwargs):
+        result = prepare(call, **kwargs)
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(_runtime.BoundCall, "prepare", observe)
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        scope = code.storage_scope()
+        with scope.capture():
+            a, b = code.host.allocate(), code.host.allocate()
+        zeros = np.zeros(5, np.int32)
+        a.from_numpy(zeros)
+        b.from_numpy(zeros)
+        from taichi_forge_runtime.aot._value import ArgumentLayout
+
+        encoded = []
+        encode = ArgumentLayout.encode
+
+        def observe_encoding(layout, index, value, buffers):
+            encoded.append(index)
+            return encode(layout, index, value, buffers)
+
+        monkeypatch.setattr(ArgumentLayout, "encode", observe_encoding)
+        p = np.zeros(2, np.int32)
+        expected = zeros.copy()
+        for mode in (0, 1, 0, 1, 1, 0):
+            p[:] = (1 + mode, 3 - 4 * mode)
+            code.host.step(a, mode, p)
+            expected = expected * p[0] + p[1] + mode
+        np.testing.assert_array_equal(a.to_numpy(), expected)
+        assert encoded == [2] * 6
+        assert len(prepared) == 2
+        with pytest.raises(ValueError, match="shape"):
+            code.host.step(a, 1, np.ones(3, np.int32))
+        a.from_numpy(zeros + 9)
+        code.host.step(a, 1, [2, -1])
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 18)
+        assert len(prepared) == 2
+
+        # A different resource must revoke both prepared calls. Streaming
+        # values never create a history of fixed frames.
+        encoded.clear()
+        for mode in range(16):
+            code.host.step(b, mode, [1, 1])
+        assert encoded == [2] * 16
+        assert len(prepared) == 2
+        assert all(call._handle is None for call in prepared)
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 136)
+        for mode in (14, 15, 14, 15):
+            code.host.step(b, mode, [1, 1])
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 198)
+        assert len(prepared) == 4
+        b.close()
+        # The first repeat after a switch and a switch back must both
+        # reject a closed binding before entering native replay.
+        for mode in (15, 14, 14):
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, mode, [1, 1])
+        # A closed previous array may be replaced. Validate the new array
+        # independently, including changed extents and Host transfers.
+        encoded.clear()
+        p[:] = (1, 2)
+        code.host.step(a, 0, p)
+        with closing(runtime.ndarray("i32", (9,))) as c:
+            c.write(np.arange(9, dtype=np.int32).tobytes())
+            p[:] = (3, 4)
+            code.host.step(c, 2, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 3 + 6)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, 2, p)
+            p[:] = (2, 1)
+            code.host.step(c, 3, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 6 + 16)
+        assert encoded == [2] * 4
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 20)
+        # Two observations of each replacement should not create a handle
+        # that must be retired on the very next switch. Stable calls still
+        # prepare once, and a closed resource invalidates future submissions.
+        with closing(runtime.ndarray("i32", (5,))) as d:
+            d.write(zeros.tobytes())
+            for out in (a, d, a, d):
+                for _ in range(2):
+                    code.host.step(out, 0, [1, 1])
+            assert len(prepared) == 4
+            for _ in range(3):
+                code.host.step(d, 0, [1, 1])
+            assert len(prepared) == 5
+            np.testing.assert_array_equal(np.frombuffer(d.read(), np.int32), zeros + 7)
+            np.testing.assert_array_equal(a.to_numpy(), zeros + 24)
+        with pytest.raises(RuntimeError):
+            code.host.step(d, 0, [1, 1])
+        host = np.arange(7, dtype=np.int32)
+        code.host.step(host, 3, p)
+        np.testing.assert_array_equal(host, np.arange(7) * 2 + 4)
+        scope.close()
+        assert all(call._handle is None for call in prepared)
+        assert not code._call_caches
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 @pytest.mark.parametrize("artifact_format", ["bc", "bc-library"])
 def test_package_live_value_snapshots_share_specialized_code(tmp_path, monkeypatch, artifact_format):
@@ -21850,6 +23011,47 @@ class Model:
             assert a.read(0) == 16.0
         # Closing with ordinary launches still pending follows normal leases.
         a.update(4, p, q, 4.0)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+@pytest.mark.parametrize("constructor", [
+    "ti.Vector.ndarray(n, ti.f32, shape=n)",
+    "ti.Matrix.ndarray(2, 2, ti.f32, shape=n, m=2)",
+])
+def test_package_tensor_ndarray_rejects_unproven_elements(tmp_path, monkeypatch, constructor):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", constructor)
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="Runtime projection"):
+        ti.aot.export_package(package, tmp_path / "sdk", arch=ti.cpu)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_tensor_ndarray_constructors_preserve_element_and_shape(tmp_path, monkeypatch):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", "ti.Vector.ndarray(3, ti.f32, n)")
+    source = source.replace("ti.ndarray(Mat, shape=n)", "ti.Matrix.ndarray(2, m=2, dtype=ti.f32, shape=n)")
+    source += """
+def scratch(n):
+    seen = []
+    def extent():
+        seen.append(n)
+        return n, 2
+    values = ti.Vector.ndarray(shape=extent(), dtype=ti.i32, n=4)
+    return values, seen
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    output = tmp_path / "sdk"
+    ti.aot.export_package(package, output, arch=ti.cpu, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, output) as code:
+        for n in (3, 7):
+            model = code.host.Model(n)
+            model.step()
+            np.testing.assert_array_equal(model.vectors.to_numpy(), [[4, 6, 8]] * n)
+            np.testing.assert_array_equal(model.matrices.to_numpy(), [[[3, 6], [9, 15]]] * n)
+            values, seen = code.host.model.scratch(n)
+            assert seen == [n]
+            assert values.shape == (n, 2) and values.element_shape == (4,)
+            assert values.to_numpy().dtype == np.int32
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -27870,6 +29072,62 @@ def _resource_context_fixture(
     return package, source
 
 
+@pytest.mark.parametrize("change", ["separate", "reassigned", "missing", "leaked"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_context_dimensions_bind_at_each_allocation(tmp_path, monkeypatch, change):
+    source = '''
+import taichi_forge as ti
+from resource_contexts import resource_group
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, m: int, active: bool):
+        self.n, self.m, self.active = n, m, active
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("active", choices=(False, True))
+        with resource_group(self, "base", initialization="zero") as fields:
+            count = fields.dim("n")
+            fields.a = fields.field(ti.i32, shape=count)
+        if self.active:
+            with resource_group(self, "extra", initialization="zero") as other:
+                count = other.dim("m")
+                other.b = other.field(ti.i32, shape=count * 2)
+
+    @ti.kernel
+    def step(self):
+        for i in self.a:
+            self.a[i] = i + 1
+        if ti.static(self.active):
+            for i in self.b:
+                self.b[i] = i + 3
+'''
+    if change == "reassigned":
+        source = source.replace('count = other.dim("m")', 'count = other.dim("m")\n                count = 2')
+    elif change == "missing":
+        source = source.replace('                count = other.dim("m")\n', '').replace(
+            'shape=count * 2)', 'shape=count * 2)\n                count = other.dim("m")')
+    elif change == "leaked":
+        source = source.replace("    @ti.kernel", "        scope.c = scope.field(ti.i32, shape=count)\n    @ti.kernel")
+    package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=source)
+    if change != "separate":
+        with pytest.raises(ti.aot.PackageExportError, match="shape requires declared dimensions"):
+            ti.aot.export_package(package, tmp_path / "sdk")
+        return
+
+    def check(api):
+        for n, m, active in ((3, 7, True), (6, 2, False), (7, 3, True)):
+            model = api.Model(n, m, active)
+            model.step()
+            np.testing.assert_array_equal(model.a.to_numpy(), np.arange(n) + 1)
+            if active:
+                np.testing.assert_array_equal(model.b.to_numpy(), np.arange(2 * m) + 3)
+
+    check(package)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host)
+
+
 @pytest.mark.parametrize("extra_group", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_caller_guarded_workspace(tmp_path, monkeypatch, extra_group):
@@ -32067,32 +33325,44 @@ def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_with
             loaded.host.Model(3, True, False, False, 0)
 
 
-def test_package_keeps_choices_reachable_on_another_target():
+@pytest.mark.parametrize("mixed", [False, True])
+def test_package_keeps_choices_reachable_on_another_target(mixed):
     from taichi_forge.aot._package_targets import common_resource_schema, device_resource
 
     flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
     restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)],
                   "excluded_static_groups": [(("adaptive", "seed"), False, True)]}
-    views = {"cuda": {"history": restricted}, "x64": {"history": flag}}
+    signed = {**flag, "excluded_static_groups": [[["adaptive", "seed"], [False, True], True]]}
+    views = {"cuda": {"history": restricted}, "x64": {"history": signed if mixed else flag}}
     for schemas in (views, dict(reversed(views.items()))):
         merged = common_resource_schema(schemas, pytest.fail)["history"]
         assert "excluded_static_pairs" not in merged
         assert "excluded_static_groups" not in merged
         assert device_resource(merged, "cuda")["excluded_static_pairs"] == restricted["excluded_static_pairs"]
         assert device_resource(merged, "cuda")["excluded_static_groups"] == restricted["excluded_static_groups"]
+        if mixed:
+            assert device_resource(merged, "x64")["excluded_static_groups"] == signed["excluded_static_groups"]
 
 
 @pytest.mark.parametrize("narrow", [True, False])
 @pytest.mark.parametrize("operator", ["and", "or"])
+@pytest.mark.parametrize("negative", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operator):
+def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operator, negative):
+    second = "not self.second" if negative else "self.second"
+    predicate = f"self.first {operator} {second}"
+    domain = "(False, True)" if narrow else "(True,)"
     if operator == "and":
-        domain = "(False, True)" if narrow else "(True,)"
-        choices = domain + " if (self.first and self.second) else (False,)"
-        forbidden = "not (self.first and self.second)"
+        choices = f"{domain} if ({predicate}) else (False,)"
+        forbidden = f"not ({predicate})"
     else:
-        choices = "(False,) if (self.first or self.second) else " + ("(False, True)" if narrow else "(True,)")
-        forbidden = "self.first or self.second"
+        choices = f"(False,) if ({predicate}) else {domain}"
+        forbidden = predicate
+    if negative and narrow:
+        # Invert the whole condition and exchange arms. Preserve the same
+        # legal assignments, including optional choices on the active arm.
+        choices = (f"(False,) if not ({predicate}) else {domain}" if operator == "and"
+                   else f"{domain} if not ({predicate}) else (False,)")
     source = STATIC_DOMAIN_SOURCE.replace(
         "'third', choices=(False, True), kernel_only=True",
         "'third', choices=" + choices,
@@ -32123,7 +33393,7 @@ def test_package_compound_boolean_choices(tmp_path, monkeypatch, narrow, operato
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "sdk") as loaded:
         active = operator == "and"
         for first, second in ((False, False), (True, False), (False, True), (True, True)):
-            required = first == second == active
+            required = first == (second != negative) == active
             for third in (False, True):
                 if third != required and (not narrow or third):
                     with pytest.raises(ValueError, match="outside.*domain"):
@@ -32179,6 +33449,385 @@ class Model:
             result = self.unreachable_input[None]
         return result
 """
+
+
+FIXED_AXIS_SOURCE = """
+import taichi_forge as ti
+
+@ti.func
+def stride(data: ti.template()):
+    if ti.static(data.shape[1] >= 8):
+        return ti.static(data.shape[1] // 2)
+    else:
+        return 1
+
+@ti.func
+def model_stride(data: ti.template()):
+    result = 1
+    if ti.static(data.shape[0] >= 8):
+        result = data.shape[1] // 2
+    return result
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.a = scope.vector_field(3, ti.f32, shape=(scope.dim("n"), 4))
+        scope.b = scope.vector_field(3, ti.f32, shape=(scope.dim("n"), 8))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        value = 100 * stride(self.a) + 10 * stride(self.b)
+        if ti.static(self.a.shape[1] < self.b.shape[1]):
+            value += self.b.shape[0]
+        return value
+
+    @ti.kernel
+    def window(self) -> ti.i32:
+        return 100 * model_stride(self.a) + 10 * model_stride(self.b) + self.b.shape[0]
+"""
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_shape_keeps_only_declared_integer_axes(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, FIXED_AXIS_SOURCE)
+
+    def check(api):
+        # Swapping the model changes the window predicate, never the literal
+        # axis that determines stride. Revisit the first size after rebinding.
+        for size, expected in ((2, 112), (11, 251), (2, 112)):
+            model = api.Model(size)
+            assert model.run() == 140 + size
+            assert model.window() == expected
+
+    check(package)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host)
+
+
+OWNER_CHOICE_SOURCE = OWNER_STATIC_SOURCE.split("class Model:")[0] + """
+class Model:
+    def __init__(self, source: Source, use_extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.source = source
+        self.use_extra = use_extra
+        scope.static("use_extra", choices=(False, True)
+                     if self.source.storage.heavy and not self.source.mode else (False,))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        result = 7
+        if ti.static(self.use_extra):
+            result += 1 + self.source.storage.extra[None]
+        return result
+
+@ti.data_oriented
+class Viewer:
+    def __init__(self, model: Model):
+        scope = ti.experimental.ResourceScope(self)
+        scope.model = model
+
+    @ti.kernel
+    def read(self) -> ti.i32:
+        return 2 if ti.static(self.model.use_extra) else 3
+"""
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_follow_input_paths(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, OWNER_CHOICE_SOURCE,
+                              initializer="from .model import Model, Source, Storage, Viewer\n")
+
+    def check(api, error):
+        for heavy in (False, True):
+            for mode in (False, True):
+                source = api.Source(api.Storage(heavy), mode)
+                assert source.read() == int(mode) + 2 * int(heavy)
+                for use in (False, True):
+                    if use and (not heavy or mode):
+                        with pytest.raises(error, match="outside.*domain"):
+                            api.Model(source, use)
+                        continue
+                    model = api.Model(source, use)
+                    assert model.run() == 7 + int(use)
+                    assert api.Viewer(model).read() == (2 if use else 3)
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
+GUARDED_DOMAIN_SOURCE = '''
+import taichi_forge as ti
+
+@ti.data_oriented
+class Policy:
+    def __init__(self, single: bool):
+        self.single = single
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("single", choices=(False, True))
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, present: bool, single: bool):
+        self.present = present
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("present", choices=(False, True))
+        if self.present:
+            scope.policy = Policy(single)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, storage: Storage, active: bool, soft: bool, extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = storage
+        self.active, self.soft, self.extra = active, soft, extra
+        scope.static("active", choices=(False, True))
+        if self.active:
+            scope.static("soft", choices=(False, True))
+        scope.static("extra", choices=(False, True) if (
+            self.active and not self.soft and self.storage.present and not self.storage.policy.single
+        ) else (False,))
+        scope.out = scope.field(ti.i32, shape=())
+        if self.extra:
+            scope.payload = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def run(self):
+        self.out[None] = 0
+        if ti.static(self.extra):
+            if ti.static(self.soft or self.storage.policy.single):
+                self.out[None] = self.unreachable[None]
+            self.out[None] += 1 + self.payload[None]
+'''
+
+
+@pytest.mark.parametrize("invert", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_short_circuit_presence(tmp_path, monkeypatch, invert):
+    import itertools
+
+    source = GUARDED_DOMAIN_SOURCE
+    if invert:
+        source = source.replace('choices=(False, True) if (', 'choices=(False,) if (').replace(
+            'self.active and not self.soft and self.storage.present and not self.storage.policy.single',
+            'not self.active or self.soft or not self.storage.present or self.storage.policy.single',
+        ).replace(') else (False,)', ') else (False, True)')
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+
+    def check(api, error):
+        for present, single, active, soft, extra in itertools.product((False, True), repeat=5):
+            storage = api.Storage(present, single)
+            if extra and (not active or soft or not present or single):
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, active, soft, extra)
+            else:
+                model = api.Model(storage, active, soft, extra)
+                model.run()
+                assert model.out[None] == int(extra)
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_share_host_predicate(tmp_path, monkeypatch):
+    policy = '''def allowed(disabled, present):
+    return present and not disabled
+
+def supported(single):
+    return not single
+
+'''
+    source = 'from .policy import allowed, supported\n' + GUARDED_DOMAIN_SOURCE.replace(
+        '        if self.active:\n            scope.static("soft"', '        scope.static("soft"'
+    ).replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single",
+        "allowed(self.soft, self.active) and self.storage.present and supported(self.storage.policy.single)",
+    )
+    package = _source_package(
+        tmp_path, monkeypatch, source, initializer="from .model import Model, Storage, allowed\n",
+        extra_modules={"policy": policy},
+    )
+
+    def check(api, error, invert):
+        for active, soft in ((False, False), (False, True), (True, False), (True, True)):
+            storage = api.Storage(True, False)
+            assert api.allowed(soft, active) is ((active != invert) and not soft)
+            if api.allowed(soft, active):
+                obj = api.Model(storage, active, soft, True)
+                obj.run()
+                assert obj.out[None] == 1
+            else:
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, active, soft, True)
+        with pytest.raises(error, match="outside.*domain"):
+            api.Model(api.Storage(True, True), not invert, False, True)
+        api.Model(api.Storage(False, False), True, False, False)
+
+    for invert in (False, True):
+        if invert:
+            # Change only the imported rule. Reuse the same source root and build cache.
+            (Path(package.__file__).parent / "policy.py").write_text(
+                policy.replace("return present", "return not present"), encoding="utf8"
+            )
+            for name in ("definition_fixture.policy", "definition_fixture.model", "definition_fixture"):
+                monkeypatch.delitem(sys.modules, name)
+            package = importlib.import_module("definition_fixture")
+        check(package, ti.TaichiCompilationError, invert)
+        target = tmp_path / f"sdk-{int(invert)}"
+        ti.aot.export_package(package, target, build_cache=tmp_path / "cache")
+        with Runtime("cpu") as runtime, load_package(runtime, target) as code:
+            check(code.host, ValueError, invert)
+
+
+@pytest.mark.parametrize("predicate, body", [
+    ("allowed(self.active, self.soft)", "return a and not b"),
+    ("allowed(self.storage.present, self.storage.policy.single)", "return a and not b"),
+    ("allowed(self.active, self.active)", "print(a); return a and not b"),
+    ("allowed(self.active, self.active)", "return a and external"),
+    ("allowed(self.active, self.active)", "return a"),
+    ("allowed(self.active, self.active)", "return a and b()"),
+    ("allowed(self.active, self.active) or self.active", "return a and not b"),
+])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_reject_unproven_helpers(tmp_path, monkeypatch, predicate, body):
+    # Python evaluates both arguments before entering the helper. Its first
+    # argument cannot establish presence for a read in the second argument.
+    source = f"def allowed(a, b):\n    {body}\n\n" + GUARDED_DOMAIN_SOURCE.replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single", predicate
+    )
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
+@pytest.mark.parametrize("predicate", [
+    "not self.soft and self.active",
+    "not self.active and not self.soft",
+    "self.active or not self.soft",
+    "not self.storage.policy.single and self.storage.present",
+    "not self.storage.present and not self.storage.policy.single",
+    "self.storage.present or not self.storage.policy.single",
+])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_require_presence_before_read(tmp_path, monkeypatch, predicate):
+    source = GUARDED_DOMAIN_SOURCE.replace(
+        "self.active and not self.soft and self.storage.present and not self.storage.policy.single", predicate
+    )
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_follow_referenced_layout(tmp_path, monkeypatch):
+    source = '''
+import taichi_forge as ti
+
+@ti.data_oriented
+class Policy:
+    def __init__(self, storage, single: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.owner_reference("parent", storage)
+        self.single = single
+        scope.static("single", choices=(False, True))
+        scope.values = scope.field(ti.f32 if self.single else ti.f64, shape=1, initialization="zero")
+
+@ti.data_oriented
+class Storage:
+    def __init__(self, present: bool, single: bool):
+        scope = ti.experimental.ResourceScope(self)
+        self.present = present
+        scope.static("present", choices=(False, True))
+        if self.present:
+            scope.policy = Policy(self, single)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, storage: Storage, extra: bool):
+        scope = ti.experimental.ResourceScope(self)
+        scope.storage = storage
+        self.active = storage.present
+        scope.static("active", choices=(False, True))
+        self.extra = extra
+        scope.static("extra", choices=(False, True) if (
+            self.active and self.storage.present and not self.storage.policy.single
+        ) else (False,))
+        if self.active:
+            scope.owner_reference("policy", self.storage.policy)
+        scope.offset = scope.field(ti.i32, shape=(), initialization="zero")
+        if self.extra:
+            scope.bias = scope.field(ti.i32, shape=(), initialization="zero")
+
+    @ti.kernel
+    def run(self):
+        self.policy.values[0] += 2 + self.offset[None]
+        if ti.static(self.extra):
+            if ti.static(self.policy.single):
+                self.policy.values[0] += self.unreachable[None]
+            self.policy.values[0] += 1 + self.bias[None]
+'''
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import Model, Storage\n")
+
+    def check(api, error):
+        for present, single in ((False, False), (True, True), (True, False)):
+            storage = api.Storage(present, single)
+            plain = api.Model(storage, False)
+            if present:
+                plain.run()
+                values = storage.policy.values.to_numpy()
+                assert values.dtype == (np.float32 if single else np.float64)
+                assert values[0] == 2
+            if not present or single:
+                with pytest.raises(error, match="outside.*domain"):
+                    api.Model(storage, True)
+            else:
+                api.Model(storage, True).run()
+                assert storage.policy.values.to_numpy()[0] == 5
+
+    check(package, ti.TaichiCompilationError)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library")
+    entries = manifest["base"]["entries"].values()
+    assert sum(entry["definition"].endswith(".Model.run") for entry in entries) == 3
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        check(code.host, ValueError)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_reject_unknown_input_without_owners(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, active: bool):
+        self.active = active
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("active", choices=(False,) if self.unknown.locked else (False, True))
+
+    @ti.kernel
+    def run(self) -> ti.i32:
+        return 1
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="Conditional choices require a declared owner input"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+
+
+@pytest.mark.parametrize("member", ["missing", "storage", "storage.base", "storage.extra"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_static_choices_require_boolean_input_leaf(tmp_path, monkeypatch, member):
+    source = OWNER_CHOICE_SOURCE.replace("self.source.storage.heavy", "self.source." + member)
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="Conditional choices"):
+        ti.aot.export_package(package, tmp_path / "sdk")
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -36490,8 +38139,10 @@ ti.aot.export_package([derived, base, peer], out, arch=[ti.cpu], build_cache=bui
         counts = json.loads((directory / "unified/latest.json").read_bytes())["produce"]
         if tag == "comment":
             assert not counts["rebuilt_kernels"] and not counts["unified_root_emissions"]
+        log = capfd.readouterr().err
         if tag in ("formula", "repeat"):
-            assert "replay declarations in isolated linker" in capfd.readouterr().err
+            assert "replay declarations in isolated linker" in log
+            assert "run producer worker" not in log
             assert counts["reused_declaration_modules"] == ["base", "derived"]
             assert counts["rebuilt_kernel"] == "base.Base.write"
             assert counts["unified_root_emissions"] == 1
@@ -37373,17 +39024,21 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     reference, _ = export("clean", tmp_path / "independent")
     assert files(removed) == files(reference)
 
-def test_frozen_inherited_method_requires_matching_origins(monkeypatch):
+def test_frozen_inherited_method_requires_matching_origins(tmp_path):
     from types import ModuleType, SimpleNamespace
+    from taichi_forge_build._numerical_slice import NumericalSlice
     from taichi_forge_build._root_update import complete_method_slice
 
     module = ModuleType("method_scope")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
     wrapper = SimpleNamespace(_is_classkernel=True, _primal=SimpleNamespace(template_slot_locations=[0]))
     module.Base = type("Base", (), {"step": wrapper})
     module.Child = type("Child", (module.Base,), {})
     base, child = "method_scope.Base.step", "method_scope.Child.step"
     actions = [base, child]
+    selection = NumericalSlice(tmp_path, [module.__name__], actions)
+
+    def discover():
+        return selection.method_receivers({module.__name__: module})
 
     def view(*symbols):
         return SimpleNamespace(manifest={"entries": {
@@ -37392,12 +39047,91 @@ def test_frozen_inherited_method_requires_matching_origins(monkeypatch):
     old, part = view("a"), view("b", "c")
     deps = {"origins": {base: ["a"]}}
     current = {"origins": {base: ["b", "c"]}}
-    assert complete_method_slice(old, part, actions, deps, current)
-    assert not complete_method_slice(old, part, actions, deps, {"origins": {}})
+    assert complete_method_slice(old, part, actions, deps, current, discover())
+    assert not complete_method_slice(old, part, actions, deps, {"origins": {}}, discover())
+    assert not complete_method_slice(old, part, actions, deps, current, {})
+    wrapper._primal.template_slot_locations.append(1)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
+    wrapper._primal.template_slot_locations.pop()
     module.Child.step = SimpleNamespace(_is_classkernel=True, _primal=wrapper._primal)
-    assert not complete_method_slice(old, part, actions, deps, current)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
     module.Child = type("Child", (), {"step": wrapper})
-    assert not complete_method_slice(old, part, actions, deps, current)
+    assert not complete_method_slice(old, part, actions, deps, current, discover())
+
+
+def test_frozen_lazy_receivers_rebuild_once_per_signature_change(tmp_path):
+    import re
+
+    src = tmp_path / "src"
+    package = src / "motion"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("""import taichi_forge as ti
+def devices():
+    from .base import Device
+    from .child import Derived
+    return Device, Derived
+
+@ti.kernel
+def independent(i: ti.i32) -> ti.i32:
+    return i + 13
+""")
+    (package / "child.py").write_text("""import taichi_forge as ti
+from .base import Device
+class Derived(Device):
+    @ti.func
+    def gain(self, i):
+        return i + 3
+""")
+    initial = """import taichi_forge as ti
+@ti.data_oriented
+class Device:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self, prepared: ti.i32):
+        for i in range(self.n):
+            self.x[i] += self.gain(i) * prepared
+    @ti.func
+    def gain(self, i):
+        return i + 1
+"""
+    edited = initial.replace("prepared: ti.i32", "prepared: ti.f32")
+    script = """import sys, motion, taichi_forge as ti
+assert 'motion.base' not in sys.modules and 'motion.child' not in sys.modules
+ti.aot.export_package(motion, sys.argv[1], source_root=sys.argv[2], build_cache=sys.argv[3],
+                      artifact_format='unified-bc-library', arch=ti.cpu)
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(src), os.environ.get("PYTHONPATH", "")]),
+               PYTHONDONTWRITEBYTECODE="1", TI_AOT_BUILD_LOG="1")
+
+    def build(tag, code, *, incremental=False, cache="cache"):
+        (package / "base.py").write_text(code)
+        output = tmp_path / tag
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(output), str(src), str(tmp_path / cache)],
+                                env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if incremental:
+            # The last successful worker alone can hide a discarded first
+            # emission. Count the work across the entire public request.
+            emissions = re.findall(r"emitted=(\d+)", result.stdout)
+            assert sum(map(int, emissions)) == 2, result.stdout
+            assert "entry scope insufficient" not in result.stdout
+            counts = json.loads((tmp_path / cache / "unified/latest.json").read_bytes())["produce"]
+            assert counts["rebuilt_kernel"] == "motion.base.Device.step"
+            assert counts["unified_root_emissions"] == 2
+        return {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+    cold = build("cold", initial)
+    changed = build("changed", edited, incremental=True)
+    assert build("restored", initial, incremental=True) == cold
+    assert build("fresh", edited, cache="independent") == changed
+    with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "changed") as code:
+        for module, name, shift in (("motion.base", "Device", 1), ("motion.child", "Derived", 3)):
+            instance = getattr(code.module(module), name)(5)
+            instance.step(0.5)
+            np.testing.assert_array_equal(instance.x.to_numpy(), (np.arange(5) + shift) * 0.5)
+        assert code.host.independent(2) == 15
 
 
 def test_frozen_method_resources_require_complete_target_projection():
@@ -37528,6 +39262,94 @@ class Meter:
     meter.write_text(baseline)
     assert export("restored", cache) == initial
     assert json.loads((cache / "unified/latest.json").read_bytes())["produce"][action] == target
+
+
+def test_frozen_guarded_fields_distinguish_arm_and_access_from_arithmetic(tmp_path):
+    from hashlib import sha256
+    from taichi_forge_build._kernel_edits import module_bodies
+
+    def signature(first, second):
+        source = f"""import taichi_forge as ti
+class Model:
+    @ti.kernel
+    def step(self):
+        if ti.static(self.enabled):
+            {first}
+        else:
+            {second}
+"""
+        path = tmp_path / "model.py"
+        data = source.encode()
+        path.write_bytes(data)
+        outline, bodies = module_bodies(path, sha256(data).hexdigest())
+        return outline, bodies["Model.step"][2:]
+
+    first, second = "self.y[0] = self.x[1]", "self.y[0] = self.z[1]"
+    base = signature(first, second)
+    assert signature("self.y[1] = self.x[0] + 3", second) == base
+    assert signature("self.x[1] = self.y[0]", second) != base
+    assert signature(second, first) != base
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_frozen_guarded_field_edit_rebuilds_only_observer(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    source = """import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, watch: bool):
+        self.n, self.watch = n, watch
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("watch", choices=(False, True))
+        scope.x = scope.field(ti.i32, shape=scope.dim("n"))
+        scope.y = scope.field(ti.i32, shape=scope.dim("n"))
+        if self.watch:
+            scope.output = scope.field(ti.i32, shape=scope.dim("n"))
+    @ti.kernel
+    def step(self):
+        for i in range(self.n):
+            self.x[i] = i
+            self.y[i] = i + 7
+    @ti.kernel
+    def observe(self):
+        for i in range(self.n):
+            if ti.static(self.watch):
+                self.output[i] = self.x[i]
+"""
+    src = tmp_path / "src"
+    src.mkdir()
+    module = _source_package(src, monkeypatch, source)
+    ti.reset()
+
+    def export(label, text, cache):
+        (src / "definition_fixture/model.py").write_text(text, encoding="utf8")
+        build = FrozenBuildCache(cache / "receipt", inputs=[src], toolchain=[], settings="observer",
+                                 unified_library=(src, cache))
+        out = tmp_path / label
+        ti.aot.export_package(module, out, arch=[ti.cpu], artifact_format="unified-bc-library",
+                              source_root=src, build_cache=build)
+        if label in ("edit", "restore"):
+            stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+            assert stats["rebuilt_kernel"] == "definition_fixture.model.Model.observe"
+        return {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    cache = tmp_path / "cache"
+    initial = export("original", source, cache)
+    updated = source.replace("= self.x[i]", "= self.y[i]")
+    assert export("edit", updated, cache) == export("clean", updated, tmp_path / "fresh")
+    assert export("restore", source, cache) == initial
+    ti.reset()
+    for label, offset in (("edit", 7), ("restore", 0)):
+        with Runtime("cpu") as runtime, load_package(runtime, tmp_path / label) as package:
+            for flag in (False, True):
+                model = package.host.Model(5, flag)
+                model.step()
+                model.observe()
+                if flag:
+                    np.testing.assert_array_equal(model.output.to_numpy(), np.arange(5) + offset)
+                else:
+                    assert getattr(model, "output", None) is None
 
 
 def test_frozen_field_rebinding_requires_the_same_declared_layout():

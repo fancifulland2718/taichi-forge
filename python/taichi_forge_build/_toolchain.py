@@ -80,19 +80,59 @@ def _capture_outline(tree, name):
     return changed
 
 
+# Unified definitions reference these consumer methods but never execute
+# their bodies. Keep the class, signatures, imports, descriptors, and every
+# unclassified method (including plan validation and serialization) keyed.
+_CONSUMER_METHODS = {
+    # These checks run on an already published package. Keep the shared
+    # manifest encoder and the call-facing loader signatures fully keyed.
+    "aot/_package.py": {
+        "LoadedPackage": frozenset({"__init__"}),
+        "_AdmissionValidation": frozenset({"_group", "_object", "admissions"}),
+    },
+    "aot/_plan.py": {
+        "ExecutionPlan": frozenset({"argpack", "value", "_kernel_argument_uses", "prepare", "_prepare"}),
+    },
+    "aot/_workspace.py": {
+        "WorkspacePool": frozenset({
+            "__init__", "_admit", "_record_failure", "acquire", "_lease_free", "_acquire_discarded",
+            "initialize", "info", "close", "_close", "__enter__", "__exit__", "__del__",
+        }),
+        "WorkspaceLease": frozenset({
+            "__init__", "_slot", "submit", "_completion", "done", "wait", "_return", "release", "discard",
+            "__enter__", "__exit__", "__del__",
+        }),
+    },
+}
+
+
+def _runtime_outline(tree, name):
+    methods = _CONSUMER_METHODS.get(name, {})
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in methods and not node.decorator_list:
+            for method in node.body:
+                if (isinstance(method, ast.FunctionDef) and method.name in methods[node.name]
+                        and not method.decorator_list):
+                    method.body = []
+
+
 @lru_cache(maxsize=1024)
-def _source_keys(path, name, digest):
+def _source_keys(path, name, digest, runtime):
     # The byte digest is the lookup key. Do not retain source text or syntax.
     try:
         tree = ast.parse(path.read_bytes(), filename=str(path))
     except (SyntaxError, ValueError):
         return digest, digest
+    if runtime:
+        _runtime_outline(tree, name)
+        source = _syntax_digest(tree)
+        return source, source
     source = _syntax_digest(tree)
     capture = _syntax_digest(tree) if _capture_outline(tree, name) else source
     return source, capture
 
 
-_SYNTAX_KEY = "forge_syntax_v1"
+_SYNTAX_KEY = "forge_syntax_v3"
 
 
 def source_records(memo):
@@ -102,15 +142,16 @@ def source_records(memo):
     return {path: dict(sorted(row.items())) for path, row in memo.items() if _SYNTAX_KEY in row}
 
 
-def source_identity(path, name, digest, memo, *, capture=False):
-    """Use the full syntax for the recipe and only capture inputs for its numerical cache."""
+def source_identity(path, name, digest, memo, *, capture=False, runtime=False):
+    """Use producer syntax for the recipe and only capture inputs for its numerical cache."""
     record = memo.get(str(path))
-    if record is not None and _SYNTAX_KEY in record:
-        identities = record[_SYNTAX_KEY]
+    cached = record.get(_SYNTAX_KEY) if record is not None else None
+    if cached and cached[0] == name and cached[1] is runtime:
+        identities = cached[2]
     else:
-        identities = _source_keys(Path(path), name, digest)
+        identities = _source_keys(Path(path), name, digest, runtime)
         if record is not None:
-            record[_SYNTAX_KEY] = identities
+            record[_SYNTAX_KEY] = (name, runtime, identities)
     return identities[1 if capture else 0]
 
 

@@ -7,8 +7,7 @@ builder replays eligible planes and constructs closed cells independently.
 import numpy as np
 
 import taichi_forge as ti
-
-from .._queries.triangle import closest_point_triangle
+from taichi_forge.geometry._queries.triangle import closest_point_triangle
 
 
 @ti.func
@@ -281,8 +280,6 @@ class OccupiedDistanceQuery:
     """
 
     def __init__(self, pieces):
-        from taichi_forge.interop import _readback
-
         tri, ends, boxes = prepare_occupied(pieces)
         self._tri = ti.Vector.ndarray(3, ti.f32, tri.shape[:2])
         self._ends = ti.ndarray(ti.i32, ends.shape)
@@ -290,14 +287,17 @@ class OccupiedDistanceQuery:
         self._tri.from_numpy(tri)
         self._ends.from_numpy(ends)
         self._bounds.from_numpy(boxes)
-        self._readback = _readback.capabilities()["available"]
         self._probes = self._out = self._pending = None
 
     def submit(self, probes):
         """Upload one batch and launch. A second submit requires consuming the previous result."""
         if self._pending is not None:
             raise RuntimeError("call wait() before submitting another batch")
-        self._tri._check_runtime()
+        # Frontend arrays track Program resets. Standalone arrays validate
+        # lifetime and runtime ownership at transfer and kernel binding.
+        check_runtime = getattr(self._tri, "_check_runtime", None)
+        if check_runtime is not None:
+            check_runtime()
         points = np.asarray(probes, dtype=np.float32, order="C")
         if points.ndim not in (2, 3) or points.shape[-1] != 3 or not points.size:
             raise ValueError("expected nonempty (N, 3) or (B, N, 3) probes")
@@ -306,9 +306,13 @@ class OccupiedDistanceQuery:
             raise ValueError("expected finite f32 probes and output fitting in a signed 32-bit byte count")
         if self._probes is None or self._probes.shape != (n,):
             self._probes, self._out = ti.Vector.ndarray(3, ti.f32, n), ti.ndarray(ti.f32, n)
+            # A queue-prefix snapshot requires support from the output
+            # storage. Otherwise wait() reads that same array directly.
+            readback = getattr(self._out, "_readback_submitter", None)
+            self._readback = readback() if readback is not None else None
         self._probes.from_numpy(points.reshape(n, 3))
         bounded_occupied_distances(self._tri, self._ends, self._bounds, self._probes, self._out)
-        ticket = ti.interop.readback_batch([self._out]) if self._readback else None
+        ticket = self._readback([self._out]) if self._readback is not None else None
         self._pending = (points.shape[:-1], ticket)
 
     def wait(self):

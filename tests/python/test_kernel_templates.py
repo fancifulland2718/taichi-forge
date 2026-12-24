@@ -467,3 +467,61 @@ def test_relocatable_template_eviction_falls_back_without_dangling_candidate():
     replacement_tree = replacement_builder.finalize()
     assert initialize(replacement, 7) == 7
     replacement_tree.destroy()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_dense_jit_optimization_rebinds_live_owners():
+    # Enough arithmetic and independent loads to exercise the large-module
+    # path. The literal 2 is also a possible physical tree ID.
+    n = 192
+
+    def allocate():
+        field = ti.field(ti.i32)
+        builder = ti.FieldsBuilder()
+        builder.dense(ti.i, n).place(field)
+        return field, builder.finalize()
+
+    @ti.data_oriented
+    class Pair:
+        def __init__(self, seed, *, alias=False, bias=2, swap=False):
+            self.left, self.left_tree = allocate()
+            self.right, self.right_tree = (self.left, self.left_tree) if alias else allocate()
+            if swap:
+                self.left, self.right = self.right, self.left
+                self.left_tree, self.right_tree = self.right_tree, self.left_tree
+            self.bias = bias
+            self.left.fill(seed)
+            if not alias:
+                self.right.fill(seed + 3)
+
+        @ti.kernel
+        def advance(self):
+            for i in ti.static(range(n)):
+                self.left[i] = self.left[i] + self.right[i] * 3 + self.bias + i
+
+    def run(owner, expected, reuse):
+        with ti.compile_profile() as profile:
+            owner.advance()
+            ti.sync()
+        paths = [r["path"] for r in profile.records(include_python=False)]
+        assert any(path.endswith("dense_jit_identity") for path in paths)
+        assert any(path.endswith("dense_jit_reuse") for path in paths) == reuse
+        assert owner.left[0] == expected
+        assert owner.left[n - 1] == expected + n - 1
+
+    first = Pair(4)
+    second = Pair(11, swap=True)
+    run(first, 27, False)
+    run(second, 55, True)
+    assert first.left[0] == 27 and second.right[0] == 14
+    run(Pair(5, alias=True), 22, False)
+    run(Pair(7, alias=True), 30, True)
+    run(Pair(4, bias=3), 28, False)
+
+    first.left_tree.destroy()
+    second.advance()
+    assert second.left[0] == 99
+    replacement = Pair(2)
+    run(replacement, 19, True)
+    with pytest.raises((ti.TaichiCompilationError, RuntimeError), match="destroyed|retired"):
+        first.advance()

@@ -603,7 +603,8 @@ class DenseField:
         )
         # Preserve Field.dtype (the scalar component type, also for vector and
         # matrix Fields) on its lowered reference. The declaration/ABI already
-        # guards this static metadata; shape and storage stay runtime inputs.
+        # guards this metadata. Static shape queries may also use literal
+        # axes, while model dimensions and storage stay runtime inputs.
         reference.dtype = cook_dtype(self.dtype.dtype if isinstance(self.dtype, MatrixType) else self.dtype)
         reference._component_index_extents = self.shape
         reference._component_field_metadata = {"dtype": reference.dtype}
@@ -2370,6 +2371,8 @@ class _Capture:
         self.dynamic = []
         self.static = {}
         self.static_objects = {}
+        self._static_arms = {}
+        self._inline_arms = set()
         self.numeric_static = set()
         self.objects = {}
         self.missing_resource = None
@@ -3677,7 +3680,7 @@ class _FunctionDependencies:
         "fixed_dependencies", "resource_templates",
     )
     _sets = ("numeric_static", "record_equalities", "static_templates", "model_static_ranges", "model_blocks",
-             "outlined_values", "inline_functions")
+             "outlined_values", "inline_functions", "_inline_arms")
 
     @classmethod
     def isolate(cls, context):
@@ -3772,6 +3775,14 @@ class _ComponentCode:
         self._function_states = dict(context._real_functions) if compilation else {}
         if compilation and compilation.portable and compilation.capture_scope is not None:
             self._helper_observations = context.outlined_values, context.inline_functions
+            self._static_arms = context._static_arms
+            if context._inline_arms:
+                # outlined_values only tracks relocatable signatures. A
+                # template or resource-bearing callee can also own code,
+                # including through a previously materialized real function.
+                outlined = {fn.func for state in context._real_functions.values()
+                            for fn, _ in state["definitions"]}
+                self._inline_arms = {row for row in context._inline_arms if row[0].func not in outlined}
         self.semantic_key = self.contract_key(context.contract)
         # Copy plain dependency facts, never the lowering context/owner/Exprs.
         self.entry_definition = context.entry_definition

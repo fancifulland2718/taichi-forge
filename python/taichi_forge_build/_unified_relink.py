@@ -61,12 +61,14 @@ class View:
         return read_entry(name, self.read, self.index["members"].__contains__)
 
 
-def _capture_signature(facts):
+def _capture_signature(facts, formula_calls=()):
     # Compare observations of two independently compiled definitions. The source
     # inventory and the compiled callables themselves are checked separately.
     # The same call signature, logical callees and guards can be captured
     # with or without native relocation information for a subsequent build.
-    inputs = {k: v for k, v in facts.items() if k not in ("sources", "maps", "typed_leaves", "method_units", "method_calls")}
+    separate = ("sources", "maps", "typed_leaves", "mixed_value_calls", "method_units", "method_calls",
+                "inactive_suites", "inactive_inline_operands")
+    inputs = {k: v for k, v in facts.items() if k not in separate}
     maps = dict(facts["maps"])
     # Older producers walked set-valued extent dependencies in process hash
     # order. Match only adjacent dimension observations, keeping every guard,
@@ -82,6 +84,12 @@ def _capture_signature(facts):
         for dimensions, group in groupby(zip(used, paths), dimension):
             ordered.extend(sorted(group, key=lambda pair: pair[0][0]) if dimensions else group)
         maps["used"], maps["capture_paths"] = zip(*ordered)
+    if formula_calls:
+        # Only the direct edge from this edited kernel may appear or disappear.
+        # Keep the complete dependency graph for later helper invalidation.
+        maps["functions"] = [row for row in maps["functions"]
+                             if not (row[:2] == facts["entry"][:2] and row[2] == row[3][1]
+                                     and ".".join(row[3][:2]) in formula_calls)]
     for kind in ("functions", "methods"):
         maps[kind] = [[*row[:-1], row[-1][:2]] for row in maps[kind]]
     return hashlib.sha256(json.dumps(dict(inputs, maps=maps), sort_keys=True).encode()).hexdigest()
@@ -116,7 +124,7 @@ def dependency_key(symbol, record, is_capture):
     return _PROJECTION_VERSION + (record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode())
 
 
-def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
+def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False, formula_calls=()):
     from taichi_forge.aot._package_build_cache import _capture_digest
 
     packed = base64.b64decode(record["object"], validate=True)
@@ -125,27 +133,31 @@ def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False):
         raise ValueError("Damaged producer dependency record")
     result = json.loads(zlib.decompress(packed))
     imports = json.loads(result[0])["imports"] if is_capture else None
-    return dependency_row(scope, record, result, imports, compare_body=compare_body)
+    return dependency_row(scope, record, result, imports, compare_body=compare_body, formula_calls=formula_calls)
 
 
-def dependency_row(scope, record, result, imports, *, compare_body=False):
+def dependency_row(scope, record, result, imports, *, compare_body=False, formula_calls=()):
     """Project decoded capture facts while the producer already owns them."""
     observed = result[2 if imports is not None else 1]
     if compare_body:
         # The edited kernel body acquires a new digest. Compare the original
         # callable identity, its full binding and its resource observations.
         observed["entry"] = observed["entry"][:2]
+        # The literal values prove source equivalence during capture replay.
+        # They belong to the edited body, not to its argument or resource ABI.
+        observed.pop("inactive_thresholds", None)
     maps = observed["maps"]
     targets = [ref for _, _, _, ref in maps["functions"]]
     targets.extend(ref for _, ref in maps["methods"])
-    signature = _capture_signature(observed)
+    signature = _capture_signature(observed, formula_calls)
     if imports is None:
         rejection = [scope, record["variant"], result[0], signature, result[2]]
         signature = hashlib.sha256(encoded(rejection)).hexdigest()
     return [signature, ".".join(observed["entry"][:2]), sorted({".".join(ref[:2]) for ref in targets}), imports]
 
 
-def dependency_index(records, *, previous=None, projected=None, edited_kernels=(), edited_helpers=None):
+def dependency_index(records, *, previous=None, projected=None, edited_kernels=(), edited_helpers=None,
+                     formula_calls=()):
     """Capture records include transitive device calls and unsuccessful choices."""
     if isinstance(records, bytes):
         records = json.loads(records)
@@ -172,7 +184,8 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                 if projected is not None:
                     projected[key] = row
                 if row[1] in edited_kernels:
-                    row = _dependency_row(scope, symbol, record, is_capture, compare_body=True)
+                    row = _dependency_row(scope, symbol, record, is_capture, compare_body=True,
+                                          formula_calls=formula_calls)
                 signature, origin, targets, units = row
                 if is_capture:
                     captures[symbol].add(signature)

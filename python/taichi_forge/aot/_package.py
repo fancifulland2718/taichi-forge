@@ -611,6 +611,10 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
         nested, target_reference = _module_syntax(module, tree, kind)
     else:
         nested, target_reference = build_cache.module_syntax(module, source, lambda: _module_syntax(module, tree, kind))
+    from ._package_types import normalize_tensor_arrays
+
+    if "ndarray" in source:
+        normalize_tensor_arrays(tree, kind, _DTYPES)
     construction = materialize_inherited_construction(tree, namespace, module, _fail, kind)
     construction.extend(discover_construction_methods(tree, namespace, module, _fail, kind))
     tree._package_portable = target is None
@@ -1450,12 +1454,17 @@ def _host_projection(
                     [],
                 )
                 return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
-            descriptor = ast.Call(
-                ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
-                [entry_symbol(definition["name"])],
-                [],
-            )
-            return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
+            def bind(local, key):
+                descriptor = ast.Call(
+                    ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
+                    [entry_symbol(key)],
+                    [],
+                )
+                return ast.copy_location(ast.Assign([ast.Name(local, ast.Store())], descriptor), node)
+
+            if "named_requests" in definition:
+                return [bind(key, key) for key in definition["named_requests"]]
+            return bind(node.name, definition["name"])
 
         def visit_Attribute(self, node):
             role = qualified_kind(node, kind)
@@ -2006,8 +2015,14 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
-    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
-        return _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    # A recording graph can follow a device helper while proving resource
+    # dependencies. Only unobserved formulas may skip that query on an edit.
+    consulted = set() if portable and build_cache is not None and host_queries is None else None
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries, consulted):
+        result = _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    if consulted is not None:
+        build_cache.inventory_functions = {id(fn) for fn in consulted}
+    return result
 
 
 def _resolve_declarations(inputs, build_cache, portable, template_calls=None, selected_modules=None):
@@ -2017,9 +2032,19 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
     for name, path, relative, text in source_files:
         imported = imported_modules[name]
         try:
+            tree = syntax.pop(name, None)
+            named = getattr(tree, "_named_exports", None)
             tree, kind, owners, definitions = _analyze(name, text, vars(imported), None if portable else target_arch.name,
-                                                      defer_owners=True, build_cache=build_cache,
-                                                      tree=syntax.pop(name, None))
+                                                      defer_owners=True, build_cache=build_cache if named is None else None,
+                                                      tree=tree)
+            if named is not None:
+                # The independent numerical library has no application Host body.
+                tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+                kernels = {d["name"]: d for d in definitions if d["kind"] == "kernel" and not d["error_interface"]}
+                if kernels.keys() != named.keys():
+                    raise PackageExportError(f"{name}: named selection requires ordinary free kernels")
+                for target, requests in named.items():
+                    kernels[target].update(named_requests=requests, function_templates=tuple(next(iter(requests.values()))))
         except PackageExportError as error:
             failures.append(str(error))
             continue
@@ -2409,7 +2434,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         target_capabilities=list(caps or ()),
         module_root=package.__name__,
         module_roots=[item.__name__ for item in packages],
-        discovery="all_decorated_definitions",
+        discovery=("named_numerical_exports" if any(hasattr(row[4], "_named_exports") for row in sources)
+                   else "all_decorated_definitions"),
         entries={},
         entry_families={},
         closure_entries={},
@@ -2516,9 +2542,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))
     if compilation.portable and cache is not None and source_root and numerical_slice is None:
-        from ._package_declaration_replay import record_sources
+        from ._package_declaration_replay import record_sources, register_formulas
 
-        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls)
+        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls,
+                                                imported_modules, getattr(cache, "inventory_functions", None))
+        register_formulas(cache, cache.resolved_sources)
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
     if log:
@@ -2547,6 +2575,11 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             if definition.get("free_template"):
                 if definition.get("inherited"):
                     inherited_templates.add((definition["owner"], definition["function_identity"]))
+                continue
+            if "named_requests" in definition:
+                for key, args in definition["named_requests"].items():
+                    compiled_definitions.append(dict(definition, name=key, bound_values=args,
+                                                     function_identity=name + "." + definition["name"]))
                 continue
             variants = input_families.get(definition["owner"])
             if variants:
@@ -2941,6 +2974,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             object_key = None
             if (cache is not None and owner_name is None and definition["kind"] == "kernel"
                     and "function_kernel" not in definition and "closure_kernel" not in definition
+                    and "bound_values" not in definition
                     and (kernel.func.__module__, kernel.func.__qualname__) == (name, definition["name"])):
                 object_key = cache.scalar_object_key(kernel)
                 if object_key:
@@ -2955,27 +2989,20 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             compilation.entry_scopes.clear()
             kernel = entry._primal
             compilation.object_kernel = kernel if object_key else None
-            arguments = (
-                [
-                    argument
-                    for argument in kernel.arguments
-                    if argument.name
-                    not in {
-                        definition["function_receiver"],
-                        *definition["function_templates"],
-                        *definition["function_resources"],
-                        *definition["function_owner_inputs"],
-                        *definition["function_field_inputs"],
-                    }
-                ]
-                if "function_kernel" in definition
-                else (
-                    kernel.arguments[1:]
-                    if owner is not None
-                    and ("closure_kernel" not in definition or definition.get("closure_template_owner"))
-                    else kernel.arguments
-                )
-            )
+            arguments = kernel.arguments
+            if "function_kernel" in definition:
+                bound = {
+                    definition["function_receiver"],
+                    *definition["function_templates"],
+                    *definition["function_resources"],
+                    *definition["function_owner_inputs"],
+                    *definition["function_field_inputs"],
+                }
+                arguments = [arg for arg in arguments if arg.name not in bound]
+            elif "bound_values" in definition:
+                arguments = [arg for arg in arguments if arg.name not in definition["bound_values"]]
+            elif owner is not None and ("closure_kernel" not in definition or definition.get("closure_template_owner")):
+                arguments = arguments[1:]
             values, argument_schema = [], []
             for argument in arguments:
                 annotation = argument.annotation
@@ -3034,7 +3061,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
             def template_arguments(receiver):
                 if "function_kernel" not in definition:
-                    return None
+                    return definition.get("bound_values")
                 return {
                     **({key: getattr(receiver, "_arg_" + key) for key in definition["function_owner_inputs"]}
                        if definition["function_owner_inputs"] else {definition["function_receiver"]: receiver}),
@@ -3043,6 +3070,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     **{key: reduce(getattr, path, receiver) for key, path in definition["function_resources"].items()},
                 }
 
+            from ._package_variants import implied_presence
+
             def validate_capture(code, capture_owner, capture_environment, capture_schema):
                 if "closure_environment" in definition and any(
                     capture_schema[key].get("owner_alternatives")
@@ -3050,6 +3079,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 ):
                     _fail(name, node, "Closure factory using a child implementation choice requires its own typed root")
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                condition_values.update(implied_presence(capture_schema, code.static))
                 for attribute in set(code.dynamic) | code.static.keys():
                     resource = capture_schema.get(attribute, {})
                     if (resource.get("external") or resource.get("dynamic_input_storage")
@@ -3159,6 +3189,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     return result
 
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                implied = implied_presence(compilation_schema, code.static)
+                condition_values.update(implied)
                 # Sharing is decided by the compiler object/key and its actual
                 # ABI/dependency guards, never by a semantic hash alone.
                 bound_used = {
@@ -3528,6 +3560,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                 for flag, value in compilation_schema[key].get("choice_guards", {}).items()
                             },
                             **{key: ("bool", value) for key, value in storage_selection(compilation_schema, environment, code).items()},
+                            **implied,
                             **{key: value for key, value in code.static.items() if key not in constants},
                             **{
                                 key: ("bool", value)

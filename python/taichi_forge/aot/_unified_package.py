@@ -142,6 +142,7 @@ def _worker(request, *, previous_declarations=None):
     directory = Path(request["directory"]) / "portable"
     directory.mkdir()
     options = request["options"].copy()
+    named = options.pop("_named_exports", None)
     for name in ("default_fp", "default_ip"):
         if name in options:
             options[name] = getattr(ti, options[name])
@@ -194,6 +195,10 @@ def _worker(request, *, previous_declarations=None):
                 del inputs
                 roots = family_roots
                 inputs = _package_source_inputs(roots, ti.cpu, source_root, build_cache=cache_dir)
+        if named is not None:
+            from ._named_exports import project_inputs
+
+            project_inputs(inputs, named)
         files, _, discovery, _, modules, _, packages, syntax = inputs
         contract = request.get("distribution")
         explicit = bool(contract) or (selection is not None and selection.explicit_publication)
@@ -230,7 +235,7 @@ def _worker(request, *, previous_declarations=None):
                 mode = "cold"
             log.stage(f"{mode}: resolve declarations")
         host_queries = None
-        if selection is not None and selection.host_query_builds and cache is not None:
+        if not replay and selection is not None and selection.host_query_builds and cache is not None:
             from taichi_forge_build._numerical_slice import HostDeclarationQueries
 
             host_queries = HostDeclarationQueries(selection.host_query_builds, selection.edited_helper, files,
@@ -245,6 +250,10 @@ def _worker(request, *, previous_declarations=None):
                 template_calls=selection.template_calls if selection else None, host_queries=host_queries,
                 selected_modules=(selection.modules if selection and selection.definitions
                                   and not selection.external_calls and not selection.template_calls else None))
+        # The linker may only have imported a lazy public root. Use the
+        # producer's actual discovery scope to prove ordinary method identity.
+        if selection is not None:
+            method_receivers = selection.method_receivers(modules)
         del inputs, files, modules
     # Import and declaration code may call a kernel and bake its result into a
     # different root. Device call edges cannot describe that Host dependency.
@@ -299,6 +308,7 @@ def _worker(request, *, previous_declarations=None):
             counts["entry_family_records"] = len(cache.entry_families) - singles
             counts["helper_caller_relinks"] = cache.relinker.restores
             counts["helper_rejection_reuses"] = cache.relinker.rejections
+            counts["inactive_rejection_reuses"] = cache.inactive_rejection_hits
             declarations = cache.declaration_record()
             if cache.resolved_sources:
                 declarations["resolved_sources"] = cache.resolved_sources
@@ -396,6 +406,7 @@ def _worker(request, *, previous_declarations=None):
             statistics["dependency_rows"] = rows_digest
         else:
             statistics["value_exclusions"] = sorted(exclusions)
+            statistics["method_receivers"] = method_receivers
         if host_queries is not None:
             statistics["host_queries"] = host_queries.record
         (directory.parent / "portable-statistics.json").write_bytes(_bytes(statistics))

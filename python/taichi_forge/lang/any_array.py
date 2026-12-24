@@ -65,6 +65,18 @@ class AnyArray:
             value._model_uniform = isinstance(extent, str)
         return values
 
+    def _static_index_shape(self):
+        """Preserve literal Field axes inside static expressions, including template helpers."""
+        # Read the descriptor through the ordinary capture path. Only integer
+        # extents from the declaration are proofs. Model dimensions and raw
+        # ndarray axes must never specialize on a producer's witness shape.
+        values = self.shape
+        for axis, value in enumerate(values):
+            extent = getattr(value, "_uniform_extent", None)
+            if extent is not None and extent[0] == "const":
+                values[axis] = extent[1]
+        return values
+
     @taichi_scope
     def _loop_range(self):
         """Gets the corresponding taichi_python.Expr to serve as loop range.

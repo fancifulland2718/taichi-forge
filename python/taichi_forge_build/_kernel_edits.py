@@ -6,8 +6,29 @@ import io
 import tokenize
 from collections import Counter
 
+from ._scalar_ops import bound_literals, scalar_suffix
+
 
 _SCALAR_DTYPES = frozenset("i8 i16 i32 i64 u8 u16 u32 u64 f16 f32 f64".split())
+
+
+def _method_scalar_types(header, dsl):
+    """A positional primitive change requires a fresh receiver family and ABI."""
+    args = header.args
+    positional = args.posonlyargs + args.args
+    if (len(positional) < 2 or positional[0].annotation is not None or args.vararg
+            or args.kwarg or args.kwonlyargs or args.defaults):
+        return None
+    annotations = [p.annotation for p in positional[1:]]
+    if not all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+               and t.value.id == dsl and t.attr in _SCALAR_DTYPES for t in annotations):
+        return None
+    # Only the enclosing outline forgets the element types. The definition
+    # digest, family comparison and actual compilation retain each annotation.
+    header.args = copy.deepcopy(args)
+    for param in (header.args.posonlyargs + header.args.args)[1:]:
+        param.annotation = ast.Constant(value=b"primitive argument")
+    return [t.attr for t in annotations]
 
 
 def _array_dtypes(fn):
@@ -152,28 +173,237 @@ def _owner_flag(expr, owner):
             and expr.value.id == owner)
 
 
-def _kernel_source_inputs(node, static_owner, guards):
+def _field_accesses(statements, owner):
+    """Direct receiver element accesses, used only to schedule recapture."""
+    return sorted({(type(part.ctx).__name__ + "." + part.value.attr)
+                   for statement in statements for part in ast.walk(statement)
+                   if isinstance(part, ast.Subscript) and isinstance(part.value, ast.Attribute)
+                   and isinstance(part.value.value, ast.Name) and part.value.value.id == owner})
+
+
+def dsl_modules(functions):
+    """Share the same unambiguous import names with declaration replay."""
+    dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
+                 for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
+    stable = _stable_modules(functions, dsl_names)
+    return dsl_names, stable
+
+
+def _stable_modules(statements, imports, definitions=()):
+    """Decline the literal projection on ambiguous DSL module names."""
+    stable = set(imports)
+    if not stable:
+        return stable
+    for node in ast.walk(ast.Module(body=statements, type_ignores=[])):
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            stable.discard(node.id)
+        elif isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            root = node.value
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name):
+                stable.discard(root.id)
+        elif isinstance(node, ast.arg):
+            stable.discard(node.arg)
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.ExceptHandler)):
+            if node not in definitions:
+                stable.discard(node.name)
+        elif definitions and type(node).__name__ == "Match":
+            return set()
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return set()
+                if isinstance(node, ast.ImportFrom) or alias.name not in ("taichi", "taichi_forge"):
+                    stable.discard(alias.asname or alias.name.split(".")[0])
+    return stable
+
+
+def local_formulas(functions, stable):
+    """Candidate direct calls only. Declaration replay verifies the live formula."""
+    definitions = {}
+    for fn in functions:
+        if not isinstance(fn, ast.FunctionDef) or len(fn.decorator_list) != 1:
+            continue
+        decorator, = fn.decorator_list
+        args = fn.args
+        if (isinstance(decorator, ast.Attribute) and decorator.attr == "func"
+                and isinstance(decorator.value, ast.Name) and decorator.value.id in stable
+                and not fn.name.startswith("__") and not fn.returns and args.args
+                and not (args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg)
+                and all(a.annotation is None for a in args.args)):
+            definitions[fn.name] = fn
+    names = _stable_modules(functions, definitions, set(definitions.values()))
+    return {key: len(definitions[key].args.args) for key in names}
+
+
+def scalar_result_changed(statements, name, signatures):
+    """Schedule caller compilation only. Never use this hint to admit a result."""
+    from ._scalar_ops import BOUND_OPS, parameter_expression
+
+    _, stable = dsl_modules(statements)
+    arity = local_formulas(statements, stable).get(name)
+    if not arity:
+        return False
+    fn = next(node for node in statements if isinstance(node, ast.FunctionDef) and node.name == name)
+    if not isinstance(fn.body[-1], ast.Return) or any(not isinstance(s, ast.Assign) for s in fn.body[:-1]):
+        return False
+    module = fn.decorator_list[0].value.id
+    value = fn.body[-1].value
+
+    def intrinsic(node, names):
+        return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == module and node.attr in names)
+
+    # A final scalar conversion fixes the result type. In the opposite
+    # direction, straight-line arithmetic on floating arguments cannot
+    # preserve an integral result without a conversion.
+    cast = (isinstance(value, ast.Call) and intrinsic(value.func, ("cast",))
+            and len(value.args) == 2 and not value.keywords and intrinsic(value.args[1], _SCALAR_DTYPES))
+    if not cast and not parameter_expression(
+            value, {a.arg for a in fn.args.args}, fn.body[:-1], lambda f: intrinsic(f, BOUND_OPS)):
+        return False
+    for option, inputs, output in signatures:
+        if (option is not None or len(inputs) != arity or not isinstance(output, str)
+                or output not in _SCALAR_DTYPES):
+            continue
+        if cast:
+            if output != value.args[1].attr:
+                return True
+        elif not output.startswith("f") and all(t in ("f16", "f32", "f64") for t in inputs):
+            return True
+    return False
+
+
+def scalar_kernel_module(fn, stable):
+    """Only standalone kernels with a closed scalar interface can use this projection."""
+    if not stable or len(fn.decorator_list) != 1:
+        return None
+    decorator, = fn.decorator_list
+    if not (isinstance(decorator, ast.Attribute) and decorator.attr == "kernel"
+            and isinstance(decorator.value, ast.Name) and decorator.value.id in stable):
+        return None
+    module = decorator.value.id
+    args = fn.args
+    if args.defaults or args.kwonlyargs or args.vararg or args.kwarg or not fn.returns:
+        return None
+    types = [p.annotation for p in (*args.posonlyargs, *args.args)] + [fn.returns]
+    if all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+           and t.value.id == module and t.attr in _SCALAR_DTYPES for t in types):
+        return module
+    return None
+
+
+def formula_calls(fn, formulas, module):
+    """Identify direct value arguments. The producer still verifies the callee and inventory."""
+    if not formulas:
+        return {}
+    calls = {}
+    parameters = {p.arg for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
+                  if isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
+                  and isinstance(p.annotation.value, ast.Name) and p.annotation.value.id == module}
+
+    def number(arg, values):
+        return ((isinstance(arg, ast.Constant) and type(arg.value) in (float, int))
+                or (isinstance(arg, ast.Name) and arg.id in values))
+
+    def suite(statements, values):
+        for stmt in statements:
+            if isinstance(stmt, ast.If):
+                left = suite(stmt.body, values.copy())
+                right = suite(stmt.orelse, values.copy())
+                values = left & right
+            elif isinstance(stmt, (ast.For, ast.While)):
+                # A back edge can carry a different binding into the next visit.
+                suite(stmt.body, set())
+                values.clear()
+            elif isinstance(stmt, (ast.Assign, ast.AugAssign, ast.Return)) and stmt.value is not None:
+                for expr in _value_operands(stmt.value):
+                    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+                            and not expr.keywords and formulas.get(expr.func.id) == len(expr.args)
+                            and all(number(arg, values) for arg in expr.args)):
+                        calls[expr] = expr.func.id
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    target = stmt.targets[0].id
+                    value = stmt.value
+                    if (number(value, values) or isinstance(value, ast.Call)
+                            and next(bound_literals(value, module), None) is not None):
+                        values.add(target)
+                    else:
+                        values.discard(target)
+                elif not isinstance(stmt, ast.Return):
+                    values.difference_update(n.id for n in ast.walk(stmt)
+                                             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+            else:
+                values.clear()
+        return values
+
+    try:
+        suite(fn.body, parameters)
+    except RecursionError:
+        return {}
+    return calls
+
+
+def _packed_values(call, module):
+    """Keep the constructor and every lane separate in the enclosing outline."""
+    if not isinstance(call, ast.Call) or call.keywords or any(isinstance(arg, ast.Starred) for arg in call.args):
+        return None
+    fn = call.func
+    if not (isinstance(fn, ast.Attribute) and fn.attr in ("vec2", "vec3", "vec4")
+            and len(call.args) == int(fn.attr[-1])
+            and isinstance(fn.value, ast.Attribute) and fn.value.attr == "math"
+            and isinstance(fn.value.value, ast.Name) and fn.value.value.id == module):
+        return None
+    projected = copy.copy(call)
+    projected.args = []
+    for arg in call.args:
+        while scalar_suffix(arg):
+            arg = arg.left
+        projected.args.append(arg)
+    return projected
+
+
+def _kernel_source_inputs(node, static_owner, guards, bound_module):
     # Keep definitions, imports and calls visible to package discovery
     # (including calls that name assets). Recompile local control flow and
     # addressing in the edited root, then compare its actual binding at link.
+    if (bound_module and isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Subscript)):
+        # Only a direct value assignment can elide a coefficient. Nested
+        # calls, indices, masks and scheduling arguments stay exact.
+        packed = _packed_values(node.value, bound_module)
+        if packed is not None:
+            yield from _kernel_source_inputs(node.targets[0], static_owner, guards, bound_module)
+            yield packed
+            return
     if isinstance(node, ast.If) and static_owner:
         dsl, owner = static_owner
         test = node.test
         if (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "static"
                 and isinstance(test.func.value, ast.Name) and test.func.value.id == dsl
                 and len(test.args) == 1 and not test.keywords and _owner_flag(test.args[0], owner)):
-            # The bound method is rebuilt for every receiver. Its boolean
-            # predicate affects its capture, while both arms can name assets.
-            guards.append(ast.unparse(test.args[0]))
-            yield ast.dump(test.func).encode()
+            # A prepared guard can leave one implementation without a
+            # dispatch table. Changing a field in either arm can then change
+            # its binding. Ask for the existing receiver-family check before
+            # trying one-to-one replacement. Arithmetic and indices stay local.
+            guards.append([ast.unparse(test.args[0]), _field_accesses(node.body, owner),
+                           _field_accesses(node.orelse, owner)])
+            yield test.func
             for stmt in (*node.body, *node.orelse):
-                yield from _kernel_source_inputs(stmt, static_owner, guards)
+                yield from _kernel_source_inputs(stmt, static_owner, guards, bound_module)
             return
     if isinstance(node, (ast.Call, ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        yield ast.dump(node).encode()
+        # Preserve opaque calls as a whole, including any nested bounds in
+        # type, scheduling or asset expressions. The method digest retains
+        # every literal even when it leaves the enclosing source unchanged.
+        if bound_module and isinstance(node, ast.Call):
+            for literal in bound_literals(node, bound_module):
+                literal.value = type(literal.value)(0)
+        yield node
     else:
         for child in ast.iter_child_nodes(node):
-            yield from _kernel_source_inputs(child, static_owner, guards)
+            yield from _kernel_source_inputs(child, static_owner, guards, bound_module)
 
 
 def _call_parameters(args):
@@ -366,8 +596,10 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
     # Leave both definitions in the enclosing source fingerprint; their
     # unambiguous neighbours can still be updated independently.
     counts = Counter(name for name, _ in _definitions(functions))
-    dsl_names = {alias.asname or alias.name for stmt in functions if isinstance(stmt, ast.Import)
-                 for alias in stmt.names if alias.name in ("taichi", "taichi_forge")}
+    dsl_names, stable = dsl_modules(functions)
+    formulas = local_formulas(functions, stable) if helper_scope is not None and projected_utf8 else {}
+    projected_calls = {}
+    reduced = {}
     for name, fn in _definitions(functions):
         if counts[name] != 1 or len(fn.decorator_list) != 1:
             continue
@@ -410,8 +642,13 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         static_owner = ((decorator.value.id, positional[0].arg)
                         if method and positional and isinstance(decorator.value, ast.Name)
                         and decorator.value.id in dsl_names else None)
+        scalar_types = _method_scalar_types(header, static_owner[0]) if static_owner and kind == "kernel" else None
+        bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
+        call_module = bound_module if method else scalar_kernel_module(fn, stable)
+        candidates = formula_calls(fn, formulas, call_module) if call_module and kind == "kernel" else {}
+        omitted = set()
         for stmt in fn.body:
             for node in ast.walk(stmt):
                 if (kind == "func" and isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return))
@@ -422,16 +659,27 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
                 elif not method and isinstance(node, ast.Constant) and type(node.value) in (int, float):
                     node.value = type(node.value)(0)
             if decorator.attr == "kernel":
-                for item in _kernel_source_inputs(stmt, static_owner, guards):
-                    contract.append(ast.Constant(value=item))
+                for item in _kernel_source_inputs(stmt, static_owner, guards, bound_module):
+                    if item in candidates:
+                        omitted.add(len(contract))
+                        projected_calls.setdefault(name, []).append(candidates[item])
+                    contract.append(ast.Constant(value=ast.dump(item).encode()))
             else:
                 contract.append(stmt)
-        if guards:
+        if guards or scalar_types:
             bodies[name].append(guards)
+        if scalar_types:
+            bodies[name].append(scalar_types)
+        if omitted:
+            reduced[fn] = copy.copy(header)
+            reduced[fn].body = [item for i, item in enumerate(contract) if i not in omitted]
         header.body = contract
         outside[fn] = header
     if helper_outline:
         projection = {**outside, **helper_outline}
         helper_scope.extend((_scope_digest(functions, projection), headers,
                              _helper_declarations(functions, projection, eligible)))
+        if reduced:
+            # Keep the strict outline for all other edits, including helper extraction.
+            helper_scope.append([_scope_digest(functions, {**outside, **reduced}), projected_calls])
     return [_scope_digest(functions, outside), bodies] if bodies else None

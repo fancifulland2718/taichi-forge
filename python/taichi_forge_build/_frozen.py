@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ._build_log import build_environment, build_log
 from ._digests import _hash, checked_file_digest, file_digest, unchanged_file_digest
-from ._toolchain import WHEEL_ONLY_SOURCES, forge_sources, source_identity
+from ._toolchain import WHEEL_ONLY_SOURCES, _CONSUMER_METHODS, forge_sources, source_identity
 
 _RECORD_VERSION = 9
 _HISTORY_LIMIT = 3
@@ -200,6 +200,7 @@ class FrozenBuildCache:
         self._changed_module_paths = set()
         self._indexed_export = False
         self._wheel_tool_digests = {}
+        self._runtime_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
             raise ValueError("Frozen build cache must be outside the input trees")
         # The cold producer may extend sys.path and initialize native loaders.
@@ -263,10 +264,16 @@ class FrozenBuildCache:
             # canonical order, independent of which modules started discovery.
             kind = "indexed-application-v2"
 
-        def request_context(starts, contract):
-            return recipe + _encoded([kind, starts, targets, capabilities, options, contract, worker_path, environment])
+        def request_context(starts, contract, settings=options):
+            return recipe + _encoded([kind, starts, targets, capabilities, settings, contract, worker_path, environment])
 
         self.context = request_context(roots, distribution)
+        self._named_exports = options.get("_named_exports") if options else None
+        self._prior_named_context = None
+        prior = self.last.get("named_exports")
+        if (self._named_exports and isinstance(prior, list) and len(prior) == 2
+                and prior[0] == self._named_exports[0]):
+            self._prior_named_context = request_context(roots, distribution, dict(options, _named_exports=prior))
         if self._declared_key is not None:
             self.key = self._key(self.snapshot_files)
         rebuilt = None
@@ -385,7 +392,9 @@ class FrozenBuildCache:
         files = {}
         memo = {}
         sources = tuple(forge_sources()) if self.kernel_root is not None and self.toolchain else ()
-        packages = tuple(str(p) + os.sep for _, p in sources)
+        by_prefix = {str(p) + os.sep: name for name, p in sources}
+        packages = tuple(by_prefix)
+        runtime_digests = {}
         wheel_tools = tuple(p / WHEEL_ONLY_SOURCES[name] for name, p in sources if name in WHEEL_ONLY_SOURCES)
         wheel_digests = {}
         for stable, roots in ((True, self.toolchain), (False, self.inputs)):
@@ -402,7 +411,12 @@ class FrozenBuildCache:
                         key = digest(path, self.memo, memo)
                         if project and path.endswith(".py") and path.startswith(packages):
                             prefix = next(p for p in packages if path.startswith(p))
-                            key = source_identity(path, path[len(prefix):].replace(os.sep, "/"), key, memo)
+                            relative = path[len(prefix):].replace(os.sep, "/")
+                            runtime = by_prefix[prefix] == "taichi_forge_runtime"
+                            if runtime and relative in _CONSUMER_METHODS:
+                                # Actions depending on the installed tools still observe the full file.
+                                runtime_digests[path] = key
+                            key = source_identity(path, relative, key, memo, runtime=runtime)
                         rows[name] = key
                 # The unified definition tree is published before wheel assembly.
                 # Keep the writer in the Host identity. Explicitly declared
@@ -416,6 +430,7 @@ class FrozenBuildCache:
                 files[str(root)] = (str(resolved), rows)
         self.memo = memo
         self._wheel_tool_digests = wheel_digests
+        self._runtime_tool_digests = runtime_digests
         self.snapshot_files = files
         return self._key(files)
 
@@ -438,6 +453,8 @@ class FrozenBuildCache:
             return None
         h = hashlib.sha256(self.recipe_context)
         h.update(_encoded({str(p): self.snapshot_files[str(p)] for p in self.toolchain}))
+        if self._runtime_tool_digests:
+            h.update(_encoded(self._runtime_tool_digests))
         if include_wheel_tools and self._wheel_tool_digests:
             h.update(_encoded(self._wheel_tool_digests))
         return h.hexdigest()
@@ -493,7 +510,8 @@ class FrozenBuildCache:
         from ._kernel_edits import module_bodies
 
         self._helper_interface_edits = []
-        self._method_guard_edits = []
+        self._method_family_edits = []
+        self._formula_calls = []
         self._helper_source_edit = None
         self._added_kernels = []
         self._call_imports = None
@@ -567,6 +585,15 @@ class FrozenBuildCache:
                             module = ".".join(Path(name).with_suffix("").parts)
                             self._call_imports = calls
                             return [module + "." + k for k in calls["kernels"]], [], {}, None
+                if before[0] != after[0] and not isolated_helpers and syntax and len(changed) == 1:
+                    left, prior = prior_scope[3] if len(prior_scope) > 3 else (before[0], {})
+                    right, current = scope[3] if len(scope) > 3 else (after[0], {})
+                    modified = [k for k, body in after[1].items() if before[1][k] != body]
+                    if left == right and len(modified) == 1:
+                        key, = modified
+                        if after[1][key][0] == "kernel" and before[1][key][2:] == after[1][key][2:]:
+                            self._formula_calls = sorted(set(prior.get(key, ())) | set(current.get(key, ())))
+                if before[0] != after[0] and not isolated_helpers and not self._formula_calls:
                     arguments = self.last.get("host_arguments", {}).get(name)
                     if not arguments:
                         return None
@@ -583,7 +610,7 @@ class FrozenBuildCache:
                         qualname = ".".join((*parts, k))
                         edits[kind].append(qualname)
                         if before[1][k][2:] != body[2:]:
-                            self._method_guard_edits.append(qualname)
+                            self._method_family_edits.append(qualname)
                         if (len(changed) == 1 and kind == "func" and "." not in k
                                 and syntax and before[0] == after[0]):
                             self._helper_source_edit = (name, previous_digests[name], rows[name])
@@ -735,12 +762,23 @@ class FrozenBuildCache:
             if item.suffix == ".py" and item.name != "__init__.py":
                 changed[".".join(item.with_suffix("").parts)] = path
                 del prior[path]
-        restored = {**self.snapshot_files, str(self.kernel_root): (resolved, prior)}
-        if not changed or self._key(restored, previous_context) != self.last["key"]:
-            return None
-        from ._root_update import isolated_scope
+        from ._root_update import independent_root, isolated_scope
 
-        root = isolated_scope(base["module_roots"], report, changed)
+        restored = {**self.snapshot_files, str(self.kernel_root): (resolved, prior)}
+        context = getattr(self, "_prior_named_context", None)
+        if context is not None and context != self.context:
+            # A binding edit invalidates the selected root even with no file
+            # edits. Substituting both the previous bindings and source digests
+            # must reproduce the entire key, including tools and settings.
+            if (not self.key or base.get("discovery") != "named_numerical_exports"
+                    or base["module_roots"] != [self._named_exports[0]]
+                    or self._key(restored, context) != self.last["key"]):
+                return None
+            root = independent_root(base["module_roots"], report, changed)
+        elif changed and self._key(restored, previous_context) == self.last["key"]:
+            root = isolated_scope(base["module_roots"], report, changed)
+        else:
+            return None
         if root and self.is_recorded_output(previous):
             self._changed_module_paths = set(changed.values())
             return root
@@ -749,7 +787,8 @@ class FrozenBuildCache:
     def rebuild_kernel(self, output, *, options=None, worker_path=None, files_only=False, _host_receipt=None,
                        _publication=None, _boundary=None):
         """Try local unified kernel edits using the previous complete frozen result."""
-        if not self.last.get("producer_records"):
+        records = self.last.get("producer_records")
+        if not isinstance(records, list) or len(records) != len(_PRODUCER_RECORDS):
             return False
         previous = Path(self.last["output"])
         previous_context, publication = _publication or (None, None)
@@ -787,19 +826,23 @@ class FrozenBuildCache:
         output = Path(output).resolve()
         if output.exists() or self.directory.is_relative_to(output):
             raise ValueError("Selective output must be a fresh directory outside the cache")
+        try:
+            record_files = self._producer_inputs()
+        except (OSError, ValueError):
+            return False
+        if record_files is None:
+            if log:
+                log.write("no matching producer record; continuing with the package producer")
+            return False
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
             work = Path(tmp)
             if host and not (kernels or helpers):
-                return self._update_host_arguments(previous, output, work, host, _host_receipt, publication)
+                return self._update_host_arguments(previous, output, work, host, record_files, _host_receipt, publication)
             baseline = previous
             if host:
                 baseline = work / "host-update"
                 if not self._stage_host_arguments(previous, baseline, host):
                     return False
-            try:
-                record_files = self._producer_inputs()
-            except (OSError, ValueError):
-                return False
             request = dict(previous=str(baseline), producer_output=self.last.get("producer_output", str(previous)),
                            cache=str(self.producer_cache.resolve()),
                            source=str(self.kernel_root), kernels=kernels, helpers=helpers, options=options,
@@ -809,7 +852,8 @@ class FrozenBuildCache:
                            body_only=all(proof is None or isinstance(proof, (bytes, dict))
                                          for _, _, proof, _ in host.values()),
                            helper_changes=changes, interface_edits=getattr(self, "_helper_interface_edits", []),
-                           method_guard_edits=getattr(self, "_method_guard_edits", []),
+                           method_family_edits=getattr(self, "_method_family_edits", []),
+                           formula_calls=getattr(self, "_formula_calls", []),
                            check_unused_helper=bool(getattr(self, "_helper_source_edit", None)
                                                     and len(helpers) == 1 and not kernels and not host),
                            call_imports=getattr(self, "_call_imports", None),
@@ -828,7 +872,7 @@ class FrozenBuildCache:
             if result.returncode == 0 and request["check_unused_helper"] and (work / "unused-helper").is_file():
                 name, old, new = self._helper_source_edit
                 return self._update_host_arguments(previous, output, work, {name: (old, new, None, None)},
-                                                   _host_receipt, publication)
+                                                   record_files, _host_receipt, publication)
             if result.returncode == 5:
                 if log:
                     log.write("typed implementation or binding changed; rebuilding affected callers")
@@ -862,6 +906,19 @@ class FrozenBuildCache:
                 return False
             if self._snapshot() != self.key:
                 return False
+            declarations = work / "cache/portable/declarations/latest.json"
+            if not declarations.is_file():
+                # A leaf-only build never decoded declarations. Check the
+                # retained file before it can become part of a new receipt.
+                declarations = record_files[1]
+                try:
+                    verified = file_digest(declarations) == records[1]
+                except OSError:
+                    verified = False
+                if not verified:
+                    if log:
+                        log.write("declaration record changed; continuing with the package producer")
+                    return False
             file_manifest = json.loads((work / "complete/package.json").read_bytes()) if files_only else None
             (work / "complete").rename(output)
             import warnings
@@ -874,9 +931,6 @@ class FrozenBuildCache:
                 dst = self.producer_cache / "unified" / catalog
                 if src.exists() and (not dst.exists() or file_digest(dst) != state["catalog"]):
                     _install_cache_file(src, dst)
-                declarations = work / "cache/portable/declarations/latest.json"
-                if not declarations.is_file():
-                    declarations = record_files[1]
                 live = self.producer_cache / "portable/declarations/latest.json"
                 if not live.exists() or not live.samefile(declarations):
                     _install_cache_file(declarations, live)
@@ -917,10 +971,10 @@ class FrozenBuildCache:
         except (OSError, KeyError, TypeError, ValueError):
             return False
 
-    def _update_host_arguments(self, previous, output, work, changes, receipt, publication):
+    def _update_host_arguments(self, previous, output, work, changes, record_files, receipt, publication):
         latest = self.producer_cache / "unified/latest.json"
         try:
-            native_record, declarations = self._producer_inputs()
+            native_record, declarations = record_files
             raw = native_record.read_bytes()
             state = json.loads(raw)
             state_digest, declarations_digest = self.last["producer_records"]
@@ -964,12 +1018,25 @@ class FrozenBuildCache:
         if slot in _SLOTS:
             for i in range(len(live)):
                 pinned = self.directory / f"producer-{slot}-{i}"
-                if pinned.is_file():
-                    if i == 1:
-                        from ._declaration_history import restore
+                if not pinned.is_file():
+                    continue
+                if i == 1:
+                    from ._declaration_history import restore
 
-                        restore(self.directory, slot, _SLOTS, self.last["producer_records"][i], self._write_receipt)
-                    live[i] = pinned
+                    restore(self.directory, slot, _SLOTS, self.last["producer_records"][i], self._write_receipt)
+                # A detached copy can be damaged while the producer still
+                # holds the exact published bytes. Never follow a newer
+                # generation just because its record is readable.
+                try:
+                    if not pinned.samefile(live[i]):
+                        expected = self.last["producer_records"][i]
+                        if file_digest(pinned) != expected:
+                            if file_digest(live[i]) != expected:
+                                return None
+                            continue
+                except OSError:
+                    pass  # The pinned file may be the only remaining copy.
+                live[i] = pinned
         return live
 
     def _free_slot(self):
@@ -1041,6 +1108,8 @@ class FrozenBuildCache:
                 if self._declared_key is not None:
                     self._declared_key = self._key(self.snapshot_files, self.recipe_context)
             record = dict(version=_RECORD_VERSION, key=self.key, output=str(output), files=files, toolchain=self.memo)
+            if getattr(self, "_named_exports", None):
+                record["named_exports"] = self._named_exports
             if self._wheel_only:
                 record["wheel_only"] = sorted(self._wheel_only)
             if self._declared_key is not None:

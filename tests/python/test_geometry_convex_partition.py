@@ -283,6 +283,80 @@ def test_already_convex_requires_strict_support(monkeypatch):
     assert cook(v, t, 1, output_dtype=np.float32, max_error=0).status == "inconclusive"
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_packaged_cut_search_and_resident_distances(tmp_path, monkeypatch):
+    import importlib
+    from pathlib import Path
+    import sys
+
+    from taichi_forge.geometry._processing import acd_search
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    # Keep the actual topology, exact decomposition and cut search together.
+    # The device projection itself belongs to the installed geometry library.
+    src = tmp_path / "src"
+    root = Path(acd_search.__file__).parents[1]
+    name = "packaged_convex_partition"
+    package = src / name
+    for subdir, units in (
+        ("_core", ("topology", "closed_surface", "homogeneous")),
+        ("_processing", ("acd", "acd_search", "acd_extrusion", "acd_sections", "acd_cross")),
+    ):
+        target = package / subdir
+        target.mkdir(parents=True)
+        (target / "__init__.py").touch()
+        for unit in units:
+            file = root / subdir / (unit + ".py")
+            (target / file.name).write_bytes(file.read_bytes())
+    (package / "__init__.py").touch()
+    monkeypatch.syspath_prepend(str(src))
+    try:
+        module = importlib.import_module(name)
+        ti.aot.export_package(module, tmp_path / "sdk", arch=ti.cpu, source_root=src,
+                              artifact_format="unified-bc-library")
+    finally:
+        for key in tuple(sys.modules):
+            if key == name or key.startswith(name + "."):
+                sys.modules.pop(key)
+
+    v, t = fixture("slot")
+    search = acd_search.CutSearch(len(t), 4, depth=6)
+    result = cook(v, t, strategy="cost", search=search, max_error=1e-10)
+    assert result.status == "accepted"
+    expected = search.winner.to_numpy()
+    points, reference = zip(*sweep("slot"))
+    probes = np.array(points, dtype=np.float32)
+    ti.reset()
+
+    with Runtime("x64") as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        topology = code.module(name + "._core.topology").SurfaceTopology(len(v), t)
+        workload = code.module(name + "._processing.acd_search")
+        workspace = workload.CutSearch(len(t), 4, depth=6)
+        deployed = code.module(name + "._processing.acd").partition(
+            topology, v, max_pieces=8, strategy="cost", search=workspace, max_error=1e-10
+        )
+        np.testing.assert_array_equal(workspace.winner.to_numpy(), expected)
+        assert deployed.status == result.status == "accepted"
+        assert (deployed.planned, deployed.fallback) == (result.planned, result.fallback)
+        assert len(deployed.pieces) == len(result.pieces)
+        for actual, original in zip(deployed.pieces, result.pieces):
+            np.testing.assert_array_equal(actual.vertices, original.vertices)
+            np.testing.assert_array_equal(actual.triangles, original.triangles)
+            assert actual.source_faces == original.source_faces and actual.cuts == original.cuts
+        query = workload.OccupiedDistanceQuery(deployed.pieces)
+        query.submit(probes)
+        with pytest.raises(RuntimeError, match="wait"):
+            query.submit(probes)
+        distances = query.wait()
+        np.testing.assert_allclose(distances, reference, atol=2e-8, rtol=0)
+        query.submit(probes[1])
+        np.testing.assert_array_equal(query.wait(), distances[1])
+        with pytest.raises(RuntimeError, match="no submitted"):
+            query.wait()
+    with pytest.raises(RuntimeError, match="closed|destroyed|released"):
+        query.submit(probes[1])
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_resident_occupied_distance_batch():
     from taichi_forge.geometry._processing.acd_search import OccupiedDistanceQuery
@@ -298,6 +372,7 @@ def test_resident_occupied_distance_batch():
     reference = host_distance(pieces, q.reshape(-1, 3)).reshape(2, 73)
     buffer = q.copy()
     query.submit(buffer)
+    assert (query._pending[1] is not None) == ti.interop._readback_capabilities()["available"]
     buffer[:] = 1
     with pytest.raises(RuntimeError, match="wait"):
         query.submit(q)
@@ -309,3 +384,6 @@ def test_resident_occupied_distance_batch():
     np.testing.assert_array_equal(query.wait(), result[0])
     with pytest.raises(RuntimeError, match="no submitted"):
         query.wait()
+    ti.reset()
+    with pytest.raises(ti.TaichiRuntimeError, match="reset|another Taichi runtime"):
+        query.submit(q)

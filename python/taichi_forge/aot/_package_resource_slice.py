@@ -4,6 +4,20 @@ import ast
 from functools import cached_property
 
 
+def static_choice_clauses(item):
+    for guard, when, value in item.get("excluded_static_pairs", ()):
+        yield ((guard, when),), value
+    for guards, when, value in item.get("excluded_static_groups", ()):
+        signs = (when,) * len(guards) if type(when) is bool else when
+        yield tuple(zip(guards, signs, strict=True)), value
+
+
+def static_choice_guards(item):
+    for guards, _ in static_choice_clauses(item):
+        for guard, _ in guards:
+            yield guard
+
+
 class AllocationSchema:
     """Index one build-owned declaration snapshot, never resource instances.
 
@@ -142,10 +156,10 @@ def _allocation_schema(index, source_paths, *, declarations=()):
                 require(condition)
         # Child composition qualifies both ends of each static exclusion.
         # The guard need not appear in the consumer's device reads.
-        for guard, _, _ in item.get('excluded_static_pairs', ()):
-            require(guard)
-        for guards, _, _ in item.get('excluded_static_groups', ()):
-            for guard in guards:
+        for guard in static_choice_guards(item):
+            if "." in guard:
+                require_path(guard.split("."))
+            else:
                 require(guard)
         for alternative in item.get('owner_alternatives', ()):
             for condition in alternative.get('conditions', {}):

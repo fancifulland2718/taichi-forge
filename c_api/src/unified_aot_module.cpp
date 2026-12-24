@@ -1,5 +1,6 @@
 #include "unified_aot_module.h"
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -7,12 +8,14 @@
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
+#include "taichi/analysis/host_range_bounds.h"
 #include "taichi/aot/graph_artifact.h"
 #include "taichi/aot/specialization.h"
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/stmt_use_index.h"
+#include "taichi/ir/transforms.h"
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
@@ -406,7 +409,12 @@ class SelectedDirectory final : public VirtualDir {
 };
 
 using Facts = std::map<std::vector<int>, int>;
+// For each forwarded scalar, remember only proofs made with that scalar
+// unbound. The other facts must match exactly. specialized_ owns the kernels.
+using ForwardedScalars = std::map<std::vector<int>, std::map<Facts, aot::Kernel *>>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
+enum class LayoutRole { pitch, addressing_mode };
+using LayoutReads = std::map<std::vector<int>, LayoutRole>;
 
 struct SpecializationReads {
   std::set<std::vector<int>> paths;
@@ -416,7 +424,7 @@ struct SpecializationReads {
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
 struct LayoutVariants {
-  std::vector<uint32_t> words;
+  std::vector<std::pair<uint32_t, LayoutRole>> words;
   std::vector<std::pair<uint32_t, std::vector<int>>> descriptors;
   std::map<LayoutWords, std::unique_ptr<aot::Kernel>> kernels;
 };
@@ -443,6 +451,353 @@ std::set<Stmt *> cpu_dispatch_extents(Block *root) {
   }
   return extents;
 }
+
+bool feeds_only_indices(Stmt *extent,
+                        const StmtUseIndex &uses,
+                        const std::set<Stmt *> *dispatch = nullptr);
+
+bool ordinary_inner_range(RangeForStmt *loop) {
+  return !loop->model_block_dim && loop->device_options.empty() &&
+         !loop->one_to_one && !loop->is_bit_vectorized && !loop->reversed &&
+         loop->range_hint.empty();
+}
+
+// Find descriptor reads feeding checked parallel bounds, including the
+// product of spans in an ndrange. Additional loads in the loop body are
+// checked separately against the same descriptor path.
+std::set<Stmt *> parallel_dispatch_extents(Kernel &kernel,
+                                           const CompileConfig &config) {
+  auto *root = kernel.ir->as<Block>();
+  if (config.debug || (kernel.autodiff_mode != AutodiffMode::kNone &&
+                       kernel.autodiff_mode != AutodiffMode::kReverse))
+    return {};
+
+  // Check the source rank before resolving any host descriptor offsets.
+  // Keep the existing CPU policy for direct leading extents.
+  const bool cpu = arch_is_cpu(kernel.arch);
+  const bool primal = kernel.autodiff_mode == AutodiffMode::kNone;
+  auto ndarray_axis = [&](ExternalTensorShapeAlongAxisStmt *shape) {
+    const auto param = kernel.nested_parameters.find(shape->arg_id);
+    return shape->arg_id.size() == 1 && param != kernel.nested_parameters.end() &&
+           param->second.ptype == ParameterType::kNdarray &&
+           param->second.total_dim > param->second.element_shape.size() &&
+           unsigned(shape->axis) < param->second.total_dim - param->second.element_shape.size();
+  };
+  bool candidate = false;
+  bool has_range = false;
+  bool coordinates = false;
+  std::vector<RangeForStmt *> inner_ranges;
+  for (const auto &stmt : root->statements) {
+    if (auto *loop = stmt->cast<RangeForStmt>()) {
+      has_range = true;
+      if (primal) {
+        for (const auto &child : loop->body->statements) {
+          coordinates |= child->is<DecorationStmt>();
+          auto *inner = child->cast<RangeForStmt>();
+          if (!inner || !ordinary_inner_range(inner))
+            continue;
+          auto *width = inner->end->cast<ExternalTensorShapeAlongAxisStmt>();
+          if (width && width->axis > 0 && ndarray_axis(width))
+            inner_ranges.push_back(inner);
+        }
+      }
+    } else if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      if (!ndarray_axis(shape))
+        return {};
+      candidate |= !cpu || shape->axis > 0;
+    }
+  }
+  const bool inspect_body = coordinates || !inner_ranges.empty();
+  if ((!candidate && !inspect_body) || !has_range)
+    return {};
+
+  // Cooperative code can require a particular launch configuration or
+  // shared allocation. Leave its full specialization policy intact.
+  if (irpass::analysis::any_statement(root, [](Stmt *s) {
+        auto *alloc = s->cast<AllocaStmt>();
+        return s->is<InternalFuncStmt>() || s->is<GlobalThreadIndexStmt>() ||
+               s->is<DynamicSharedPtrStmt>() || (alloc && alloc->is_shared);
+      }))
+    return {};
+
+  // The portable reader reconstructs operators before ordinary type
+  // checking. Use the same typed bounds and ABI as JIT offloading.
+  irpass::type_check(root, config);
+  StmtUseIndex uses;
+  uses.rebuild(root, inspect_body ? nullptr : root);
+  std::set<Stmt *> dispatch, extents;
+  for (auto it = root->statements.rbegin(); it != root->statements.rend(); ++it) {
+    auto *stmt = it->get();
+    if (auto *loop = stmt->cast<RangeForStmt>()) {
+      // Reverse AD keeps the outer parallel domain. Nested loops and all
+      // adjoint storage remain outside this proof.
+      if (!loop->strictly_serialized && !loop->model_block_dim &&
+          !loop->one_to_one && loop->device_options.empty() &&
+          describe_host_range_bounds(loop->begin, loop->end, kernel.args_type))
+        dispatch.insert(loop);
+      continue;
+    }
+    const auto &users = uses.users(stmt);
+    if (users.empty() ||
+        !std::all_of(users.begin(), users.end(),
+                     [&](Stmt *user) { return dispatch.count(user); }))
+      continue;
+    dispatch.insert(stmt);
+    if (auto *shape = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
+        shape && (!cpu || shape->axis > 0))
+      extents.insert(stmt);
+  }
+  if (inspect_body && !dispatch.empty()) {
+    // A direct reduction bound is an ordinary serial loop input. Preserve
+    // exact specialization if this read escapes, or its parent is unchecked.
+    for (auto *inner : inner_ranges) {
+      if (dispatch.count(inner->parent->parent_stmt()) && uses.users(inner->end).size() == 1)
+        extents.insert(inner->end);
+    }
+    // Ndarray iteration shares SSA values between the flat dispatch size
+    // and coordinate reconstruction, including the leading dimension.
+    if (coordinates) {
+      for (const auto &stmt : root->statements) {
+        auto *axis = stmt->cast<ExternalTensorShapeAlongAxisStmt>();
+        if (axis && !dispatch.count(axis) && feeds_only_indices(axis, uses, &dispatch))
+          extents.insert(axis);
+      }
+    }
+  }
+  return extents;
+}
+
+std::vector<int> shape_path(const ExternalTensorShapeAlongAxisStmt &extent) {
+  auto path = extent.arg_id;
+  path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
+  path.push_back(extent.axis);
+  return path;
+}
+
+// The index comes from device data, so the comparison must execute on
+// every invocation. Keep both operands live as in JIT. In particular, do
+// not turn a failed bounds check into a promise about the index.
+bool compares_loaded_index(Stmt *user, Stmt *extent) {
+  auto *op = user->cast<BinaryOpStmt>();
+  if (!op)
+    return false;
+  Stmt *index = nullptr;
+  if (op->rhs == extent &&
+      (op->op_type == BinaryOpType::cmp_lt || op->op_type == BinaryOpType::cmp_ge))
+    index = op->lhs;
+  if (op->lhs == extent &&
+      (op->op_type == BinaryOpType::cmp_gt || op->op_type == BinaryOpType::cmp_le))
+    index = op->rhs;
+  auto *load = index ? index->cast<GlobalLoadStmt>() : nullptr;
+  return load && load->src->is<ExternalPtrStmt>() &&
+         load->src->ret_type.ptr_removed() == PrimitiveType::i32;
+}
+
+// An inner dimension can be read again to recover coordinates from the
+// flat iteration index and to select a destination row. Follow every use
+// through integer arithmetic. Addresses consume the index, not the value
+// subsequently loaded or stored. Never delete or simplify the arithmetic.
+bool feeds_only_indices(Stmt *extent,
+                        const StmtUseIndex &uses,
+                        const std::set<Stmt *> *dispatch) {
+  // For a shared SSA value require both a checked dispatch and the
+  // coordinate hint emitted by ndarray iteration. The hint alone says
+  // nothing about other users, which must all be checked independently.
+  bool reaches_dispatch = false;
+  bool coordinate = false;
+  std::vector<Stmt *> work{extent};
+  std::set<Stmt *> visited;
+  while (!work.empty()) {
+    auto *stmt = work.back();
+    work.pop_back();
+    if (!visited.insert(stmt).second)
+      continue;
+    const auto &users = uses.users(stmt);
+    if (users.empty())
+      return false;
+    for (auto *user : users) {
+      if (auto *ptr = user->cast<ExternalPtrStmt>()) {
+        if (std::find(ptr->indices.begin(), ptr->indices.end(), stmt) == ptr->indices.end())
+          return false;
+        continue;
+      }
+      if (dispatch) {
+        if (dispatch->count(user)) {
+          reaches_dispatch = true;
+          continue;
+        }
+        if (auto *loop = user->cast<RangeForStmt>();
+            loop && ordinary_inner_range(loop) && dispatch->count(loop->parent->parent_stmt()) &&
+            (loop->begin == stmt || loop->end == stmt))
+          continue;
+        if (auto *hint = user->cast<DecorationStmt>();
+            hint && hint->decoration.size() == 2 &&
+            hint->decoration[0] == uint32_t(DecorationStmt::Decoration::kLoopUnique)) {
+          coordinate = true;
+          continue;
+        }
+        if (auto *cast = user->cast<UnaryOpStmt>();
+            cast && cast->op_type == UnaryOpType::cast_value && cast->ret_type == PrimitiveType::i32) {
+          work.push_back(cast);
+          continue;
+        }
+      }
+      auto *op = user->cast<BinaryOpStmt>();
+      if (!op || op->is_bit_vectorized || op->ret_type != PrimitiveType::i32)
+        return false;
+      switch (op->op_type) {
+        case BinaryOpType::add:
+        case BinaryOpType::sub:
+        case BinaryOpType::mul:
+        case BinaryOpType::max:
+        case BinaryOpType::floordiv:
+          work.push_back(op);
+          break;
+        case BinaryOpType::div:
+        case BinaryOpType::mod:
+        case BinaryOpType::min:
+          if (!dispatch)
+            return false;
+          work.push_back(op);
+          break;
+        default:
+          return false;
+      }
+    }
+  }
+  return !dispatch || (reaches_dispatch && coordinate);
+}
+
+// Different reads of the same ABI word may have different consumers,
+// including reads in nested blocks or introduced by an inlined helper.
+using RuntimePaths = std::set<std::vector<int>>;
+
+template <typename Observe>
+RuntimePaths collect_runtime_paths(Block *root,
+                                   const std::set<Stmt *> &dispatch,
+                                   bool allow_index_checks,
+                                   Observe observe) {
+  RuntimePaths paths, exact;
+  std::vector<ExternalTensorShapeAlongAxisStmt *> pending;
+  bool has_check = false;
+  irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
+    observe(stmt);
+    if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+      if (!arg->is_ptr && arg->arg_id.size() > 1 && arg->ret_type == PrimitiveType::i32)
+        exact.insert(arg->arg_id);
+    } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      if (dispatch.count(stmt))
+        paths.insert(shape_path(*extent));
+      else
+        pending.push_back(extent);
+    } else if (allow_index_checks && !has_check) {
+      if (auto *op = stmt->cast<BinaryOpStmt>()) {
+        has_check = (op->lhs->is<ExternalTensorShapeAlongAxisStmt>() &&
+                     compares_loaded_index(op, op->lhs)) ||
+                    (op->rhs->is<ExternalTensorShapeAlongAxisStmt>() &&
+                     compares_loaded_index(op, op->rhs));
+      }
+    }
+    return false;
+  });
+  // Build the full index only for a possible address or data-dependent check.
+  // Container operands (e.g. a nested loop bound) must also veto reuse.
+  StmtUseIndex uses;
+  for (auto *extent : pending) {
+    if (extent->axis > 0 && paths.count(shape_path(*extent))) {
+      if (!uses.valid())
+        uses.rebuild(root);
+      if (feeds_only_indices(extent, uses))
+        continue;
+    }
+    if (has_check && extent->axis == 0 && extent->arg_id.size() == 1) {
+      if (!uses.valid())
+        uses.rebuild(root);
+      const auto &users = uses.users(extent);
+      if (!users.empty() && std::all_of(users.begin(), users.end(), [&](Stmt *user) {
+            return compares_loaded_index(user, extent);
+          })) {
+        paths.insert(shape_path(*extent));
+        continue;
+      }
+    }
+    exact.insert(shape_path(*extent));
+  }
+  for (const auto &path : exact)
+    paths.erase(path);
+  return paths;
+}
+
+// Only the outcome of a direct threshold test needs to be fixed. A capacity
+// computed from the same axis must continue to read the real descriptor.
+// Reject other consumers (in particular loop bounds) for the entire path,
+// including separate loads introduced by inlined helpers.
+using ExtentCuts = std::map<std::vector<int>, std::set<int>>;
+
+const ConstStmt *extent_cut(const BinaryOpStmt &op) {
+  if ((op.op_type != BinaryOpType::cmp_ge && op.op_type != BinaryOpType::cmp_lt) ||
+      !op.lhs->is<ExternalTensorShapeAlongAxisStmt>())
+    return nullptr;
+  auto *limit = op.rhs->cast<ConstStmt>();
+  if (!limit || limit->val.dt != PrimitiveType::i32 || limit->val.val_i32 <= 0)
+    return nullptr;
+  return limit;
+}
+
+bool is_extent_test(Stmt *stmt) {
+  auto *op = stmt->cast<BinaryOpStmt>();
+  return op && extent_cut(*op);
+}
+
+ExtentCuts cpu_extent_cuts(Block *root) {
+  if (!irpass::analysis::any_statement(root, is_extent_test))
+    return {};
+  ExtentCuts cuts;
+  std::set<std::vector<int>> exact;
+  StmtUseIndex uses(root);
+  irpass::analysis::gather_statements(root, [&](Stmt *stmt) {
+    if (auto *arg = stmt->cast<ArgLoadStmt>(); arg && arg->arg_id.size() > 1) {
+      exact.insert(arg->arg_id);
+    } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
+      const auto path = shape_path(*extent);
+      for (auto *user : uses.users(extent)) {
+        auto *op = user->cast<BinaryOpStmt>();
+        if (op && op->lhs == extent) {
+          if (auto *cut = extent_cut(*op)) {
+            cuts[path].insert(cut->val.val_i32);
+            continue;
+          }
+          auto *divisor = op->rhs->cast<ConstStmt>();
+          if (op->op_type == BinaryOpType::floordiv && divisor &&
+              divisor->val.dt == PrimitiveType::i32 && divisor->val.val_i32 > 0)
+            continue;
+        }
+        exact.insert(path);
+        break;
+      }
+    }
+    return false;
+  });
+  for (const auto &path : exact)
+    cuts.erase(path);
+  return cuts;
+}
+
+// Recheck after scalar specialization: it can expose new constant comparisons.
+// Only fold the thresholds that participated in the original partition.
+void bind_extent_tests(Block *root, const ExtentCuts &cuts, const Facts &intervals) {
+  auto tests = irpass::analysis::gather_statements(root, is_extent_test);
+  for (auto *stmt : tests) {
+    auto *op = stmt->as<BinaryOpStmt>();
+    const auto path = shape_path(*op->lhs->as<ExternalTensorShapeAlongAxisStmt>());
+    auto fixed = intervals.find(path);
+    if (fixed == intervals.end() || !cuts.at(path).count(extent_cut(*op)->val.val_i32))
+      continue;
+    auto *value = op->insert_before_me(std::make_unique<ConstStmt>(TypedConstant(fixed->second)));
+    op->replace_operand_with(op->lhs, value);
+  }
+}
+
 using Dimensions = std::map<std::string, int>;
 using TreeDimensions = std::map<int, Dimensions>;
 
@@ -627,16 +982,40 @@ class UnifiedModule final : public aot::Module {
       if (path.size() > 1)
         bind(path);
     }
-    if (auto found = first_dispatch_counts_.find(kernel.name); found != first_dispatch_counts_.end()) {
-      // Keep the first fixed launch just as before. When the caller also uses
-      // other lengths, one dynamic CPU loop serves all of those bindings.
-      for (auto &[path, first] : found->second) {
+    const auto grid = first_dispatch_counts_.find(kernel.name);
+    bool dynamic_grid = false;
+    if (grid != first_dispatch_counts_.end()) {
+      auto &counts = grid->second;
+      // An immutable Vulkan archive can supply a cached shader without
+      // rebuilding source IR. Only ask for the typed proof once a second
+      // count would otherwise require a distinct shader.
+      auto changed = [&] {
+        return std::any_of(counts.begin(), counts.end(), [&](const auto &entry) {
+          auto value = facts.find(entry.first);
+          return entry.second && value != facts.end() && value->second != *entry.second;
+        });
+      };
+      auto pending = pending_grids_.find(kernel.name);
+      if (pending != pending_grids_.end() && changed()) {
+        const auto proven = pending->second();
+        pending_grids_.erase(pending);
+        for (auto it = counts.begin(); it != counts.end();) {
+          if (!proven.count(it->first))
+            it = counts.erase(it);
+          else
+            ++it;
+        }
+      }
+      // Keep one fixed grid and one live grid. A separate fixed/live
+      // decision per axis makes the number of implementations exponential.
+      dynamic_grid = changed();
+      for (auto &[path, first] : counts) {
         auto value = facts.find(path);
         if (value == facts.end())
           continue;
         if (!first)
           first = value->second;
-        else if (*first != value->second)
+        else if (dynamic_grid)
           facts.erase(value);
       }
     }
@@ -644,8 +1023,47 @@ class UnifiedModule final : public aot::Module {
     const auto descriptors = descriptor_reads_.find(kernel.name);
     if (facts.empty() && paths.empty() && descriptors == descriptor_reads_.end())
       return &kernel;
-    auto &variants = specialized_[{kernel.name, facts}];
+    if (auto it = extent_cuts_.find(kernel.name); it != extent_cuts_.end()) {
+      for (const auto &[path, cuts] : it->second) {
+        auto value = facts.find(path);
+        if (value == facts.end())
+          continue;
+        auto upper = cuts.upper_bound(value->second);
+        value->second = upper == cuts.begin() ? 0 : *std::prev(upper);
+      }
+    }
+    auto forwarding = forwarded_.find(kernel.name);
+    if (forwarding != forwarded_.end() && facts.size() >= 2) {
+      for (const auto &[path, proofs] : forwarding->second) {
+        if (proofs.empty())
+          continue;
+        auto scalar = facts.extract(path);
+        if (scalar.empty())
+          continue;
+        auto hit = proofs.find(facts);
+        facts.insert(std::move(scalar));
+        if (hit != proofs.end())
+          return hit->second;
+      }
+    }
+    auto current = specialized_.try_emplace(std::make_pair(kernel.name, facts)).first;
+    auto &variants = current->second;
     const bool first = variants.kernels.empty();
+    if (first && forwarding != forwarded_.end()) {
+      auto peer = current;
+      if (current != specialized_.begin() && std::prev(current)->first.first == kernel.name)
+        peer = std::prev(current);
+      else
+        peer = std::next(current);
+      if (peer != specialized_.end() && peer->first.first == kernel.name) {
+        const auto &known = peer->second;
+        auto *candidate = known.kernels.empty() ? nullptr : known.kernels.begin()->second.get();
+        if (candidate && prove_unused_scalar(kernel.name, facts, peer->first.second, candidate)) {
+          specialized_.erase(current);
+          return candidate;
+        }
+      }
+    }
     LayoutWords layout;
 #ifdef TI_WITH_VULKAN
     if (first) {
@@ -653,19 +1071,28 @@ class UnifiedModule final : public aot::Module {
       // callable has been created. A failed preparation may be retried.
       variants.words.clear();
       variants.descriptors.clear();
-      for (const auto &path : paths) {
+      for (const auto &[path, role] : paths) {
+        // A live trailing dimension changes both dense indexing and the
+        // corresponding byte strides. Keep that array's pitches live, as
+        // on a layout miss. Still key modes, offsets and other arrays.
+        if (dynamic_grid && role == LayoutRole::pitch &&
+            std::any_of(grid->second.begin(), grid->second.end(), [&](const auto &axis) {
+              const auto &shape = axis.first;
+              return shape.size() == 3 && shape.front() == path.front() && shape.back() > 0;
+            }))
+          continue;
         const auto offset = kernel.args_type->get_element_offset(path);
         TI_ERROR_IF(kernel.args_type->get_element_type(path) != PrimitiveType::i32 ||
                         offset < 0 || size_t(offset) + sizeof(uint32_t) > kernel.args_size,
                     "Invalid unified LLVM array layout member");
-        variants.words.push_back(offset);
+        variants.words.emplace_back(offset, role);
       }
       if (descriptors != descriptor_reads_.end())
         for (const auto &member : descriptors->second)
           variants.descriptors.emplace_back(kernel.args_type->get_element_offset(member), member);
     }
     const auto *buffer = static_cast<const char *>(context.get_context().arg_buffer);
-    for (uint32_t offset : variants.words) {
+    for (const auto &[offset, role] : variants.words) {
       uint32_t word;
       std::memcpy(&word, buffer + offset, sizeof(word));
       layout.emplace(offset, word);
@@ -680,6 +1107,20 @@ class UnifiedModule final : public aot::Module {
     auto found = variants.kernels.find(layout);
     if (found != variants.kernels.end())
       return found->second.get();
+    // Preserve the first fixed layout. On a different layout let the
+    // existing JIT address calculation read pitches from the current
+    // argument buffer. Keep the addressing mode, descriptor displacement
+    // and all numerical facts independent of this choice.
+    if (!first && !variants.words.empty()) {
+      for (const auto &[offset, role] : variants.words)
+        if (role == LayoutRole::pitch)
+          layout.erase(offset);
+      if (layout.empty() && facts.empty())
+        return &kernel;
+      auto dynamic = variants.kernels.find(layout);
+      if (dynamic != variants.kernels.end())
+        return dynamic->second.get();
+    }
     std::set<uint32_t> used;
     auto result = compile(kernel.name, facts, layout, first ? &used : nullptr);
     if (first && !layout.empty()) {
@@ -687,7 +1128,7 @@ class UnifiedModule final : public aot::Module {
       // Unfolded loads still read the invocation buffer at launch.
       auto &words = variants.words;
       words.erase(std::remove_if(words.begin(), words.end(),
-                                 [&](uint32_t off) { return !used.count(off); }), words.end());
+                                 [&](const auto &item) { return !used.count(item.first); }), words.end());
       auto &biases = variants.descriptors;
       biases.erase(std::remove_if(biases.begin(), biases.end(),
                                   [&](const auto &item) { return !used.count(item.first); }), biases.end());
@@ -709,6 +1150,54 @@ class UnifiedModule final : public aot::Module {
     throw std::invalid_argument("Unified library has no named native storage here");
   }
  private:
+  // Probe one nearby successful specialization only on a CPU miss. Remove
+  // the changed scalar from both bindings: if the other fixed facts remove
+  // every use, the existing implementation is valid for any scalar value.
+  bool prove_unused_scalar(const std::string &name, const Facts &facts,
+                           const Facts &previous, aot::Kernel *candidate) {
+    if (facts.size() < 2 || facts.size() != previous.size())
+      return false;
+    auto changed = facts.end();
+    for (auto it = facts.begin(), other = previous.begin(); it != facts.end(); ++it, ++other) {
+      if (it->first != other->first)
+        return false;  // Different sets of live inputs or descriptor axes.
+      if (it->second != other->second) {
+        if (changed != facts.end() || it->first.size() != 1)
+          return false;
+        changed = it;
+      }
+    }
+    if (changed == facts.end())
+      return false;
+    auto &scalars = forwarded_.at(name);
+    auto scalar = scalars.find(changed->first);
+    if (scalar == scalars.end())
+      return false;
+    TI_COMPILE_PROFILER("cpp.unified.prepare.check_forwarded_scalar");
+    auto common = facts;
+    common.erase(changed->first);
+    auto &program = runtime_.get_unified_compiler();
+    bool needs_device = false;
+    auto entry = LLVM::read_bound_unified_kernel(
+        program, name, directory_.root_unit(directory_.entries.at(name)),
+        *directory_.signature(name), common, runtime_.get().get_caps(),
+        [this](const std::string &hash) { return directory_.unit(hash); },
+        {}, {}, &needs_device, directory_.identity(name), directory_.bindings(name));
+    if (needs_device)
+      return false;
+    // Dead frame stores can leave an unused argument declaration. Inspect
+    // operands, including container operands, rather than counting loads.
+    StmtUseIndex uses(entry->ir.get());
+    const bool used = irpass::analysis::any_statement(entry->ir.get(), [&](Stmt *stmt) {
+      auto *arg = stmt->cast<ArgLoadStmt>();
+      return arg && arg->arg_id == changed->first && !uses.users(arg).empty();
+    });
+    if (used)
+      return false;
+    scalar->second.emplace(std::move(common), candidate);
+    return true;
+  }
+
   // Materialize only the storage connected to this entry. Trees used by one
   // shader share a diagnostic domain, even when other entries use a subset.
   std::vector<std::vector<SNode *>> storage(const std::string &name) {
@@ -877,16 +1366,30 @@ class UnifiedModule final : public aot::Module {
   std::unique_ptr<aot::Kernel> deferred(const std::string &name, Kernel &kernel,
                                         const CompileConfig &cfg, ArrayPaths proven) {
     const auto &caps = runtime_.get().get_caps();
-    auto load_layouts = [this, name, cfg] {
+    auto read_generic = [this, name, products = library_->product_mode(cfg)](bool &needs_binding) {
       auto &program = runtime_.get_unified_compiler();
       const auto &target_caps = runtime_.get().get_caps();
       const auto signature = directory_.signature(name);
-      bool needs_binding = false;
-      auto generic = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
+      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
           *signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
           storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name),
-          directory_.bindings(name), library_->product_mode(cfg));
-      return program.unified_kernel_affine_arguments(cfg, target_caps, *generic);
+          directory_.bindings(name), products);
+    };
+    if (arch() == Arch::vulkan && first_dispatch_counts_.count(name)) {
+      pending_grids_[name] = [read_generic, cfg] {
+        bool needs_binding = false;
+        auto source = read_generic(needs_binding);
+        if (needs_binding)
+          return RuntimePaths{};
+        const auto extents = parallel_dispatch_extents(*source, cfg);
+        return collect_runtime_paths(source->ir->as<Block>(), extents, true, [](Stmt *) {});
+      };
+    }
+    auto load_layouts = [this, read_generic, cfg] {
+      bool needs_binding = false;
+      auto generic = read_generic(needs_binding);
+      return runtime_.get_unified_compiler().unified_kernel_affine_arguments(
+          cfg, runtime_.get().get_caps(), *generic);
     };
     if (launcher_) {
       LLVM::KernelCallContract abi;
@@ -958,10 +1461,28 @@ class UnifiedModule final : public aot::Module {
       return bitcode;
     };
     auto read_source = [&] {
-      return LLVM::read_bound_unified_kernel(program, name, root(),
-          *signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
-          absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
+      auto identity = directory_.identity(name);
+      const auto cuts = extent_cuts_.find(name);
+      Facts exact, intervals;
+      if (!unbound && cuts != extent_cuts_.end()) {
+        // The interval determines the tests, never the descriptor value.
+        // Separate this code identity from both unbound and exact shapes.
+        exact = facts;
+        for (const auto &item : cuts->second) {
+          if (auto value = exact.extract(item.first); !value.empty()) {
+            identity += fmt::format("|extent[{}]={}", fmt::join(item.first, ","), value.mapped());
+            intervals.insert(std::move(value));
+          }
+        }
+      }
+      auto entry = LLVM::read_bound_unified_kernel(program, name, root(),
+          *signature, intervals.empty() ? facts : exact, caps,
+          [this](const std::string &hash) { return directory_.unit(hash); }, trees,
+          absent, unbound ? &needs_bound_device : nullptr, identity,
           directory_.bindings(name), library_->product_mode(cfg));
+      if (!intervals.empty())
+        bind_extent_tests(entry->ir->as<Block>(), cuts->second, intervals);
+      return entry;
     };
     const bool inspectable = directory_.is_immutable() && absent.empty() && !cfg.print_ir;
     const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
@@ -1010,14 +1531,14 @@ class UnifiedModule final : public aot::Module {
         path.push_back(0);
         for (int axis = 1; axis < rank; ++axis) {
           path.back() = axis;
-          layout_reads.insert(path);
+          layout_reads.emplace(path, LayoutRole::pitch);
         }
         if (affine) {
           path.back() = TypeFactory::affine_mode_pos_in_ndarray(rank);
-          layout_reads.insert(path);
+          layout_reads.emplace(path, LayoutRole::addressing_mode);
           for (int axis = 0; axis < rank; ++axis) {
             path.back() = TypeFactory::stride_pos_in_ndarray(rank, axis);
-            layout_reads.insert(path);
+            layout_reads.emplace(path, LayoutRole::pitch);
           }
         }
       };
@@ -1048,7 +1569,10 @@ class UnifiedModule final : public aot::Module {
             const int rank = it->second.total_dim - it->second.element_shape.size();
             for (int axis : array.axes) {
               TI_ERROR_IF(axis < 0 || axis >= rank, "Invalid unified array axis");
-              reads.insert({slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis});
+              std::vector<int> path{slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis};
+              reads.insert(path);
+              if (!cfg.debug && ports.prove_strides)
+                first_dispatch_counts_[name].try_emplace(path);
             }
             bool supported = ports.prove_strides;
             for (const auto &[ndim, grad, affine] : array.addresses) {
@@ -1067,24 +1591,24 @@ class UnifiedModule final : public aot::Module {
 
       kernel = read_source();
       note_gradients(*kernel);
-      const auto dispatch_extents = arch_is_cpu(arch()) && !needs_bound_device && absent.empty()
-                                        ? cpu_dispatch_extents(kernel->ir->as<Block>())
-                                        : std::set<Stmt *>{};
-      std::set<std::vector<int>> dispatch_paths, other_extents;
-      irpass::analysis::gather_statements(kernel->ir.get(), [&](Stmt *stmt) {
-        if (auto *arg = stmt->cast<ArgLoadStmt>()) {
-          if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32) {
+      std::set<Stmt *> dispatch_extents;
+      if (!needs_bound_device && absent.empty()) {
+        if (arch_is_cpu(arch()) || arch() == Arch::cuda || arch() == Arch::vulkan)
+          dispatch_extents = parallel_dispatch_extents(*kernel, cfg);
+        if (arch_is_cpu(arch()))
+          dispatch_extents.merge(cpu_dispatch_extents(kernel->ir->as<Block>()));
+      }
+      ForwardedScalars forwarded;
+      auto observe = [&](Stmt *stmt) {
+        if (auto *store = stmt->cast<LocalStoreStmt>(); store && arch_is_cpu(arch())) {
+          auto *arg = store->val->cast<ArgLoadStmt>();
+          if (arg && !arg->is_ptr && arg->arg_id.size() == 1 && arg->ret_type == PrimitiveType::i32)
+            forwarded.try_emplace(arg->arg_id);
+        } else if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+          if (!arg->is_ptr && arg->ret_type == PrimitiveType::i32)
             reads.insert(arg->arg_id);
-            if (!dispatch_extents.empty() && arg->arg_id.size() > 1)
-              other_extents.insert(arg->arg_id);
-          }
         } else if (auto *extent = stmt->cast<ExternalTensorShapeAlongAxisStmt>()) {
-          auto path = extent->arg_id;
-          path.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
-          path.push_back(extent->axis);
-          if (!dispatch_extents.empty())
-            (dispatch_extents.count(stmt) ? dispatch_paths : other_extents).insert(path);
-          reads.insert(std::move(path));
+          reads.insert(shape_path(*extent));
         } else if (auto *ptr = stmt->cast<ExternalPtrStmt>(); ptr && arch() == Arch::vulkan) {
           // Array addressing introduces descriptor loads in target codegen,
           // after the portable IR's explicit argument loads were specialized.
@@ -1096,8 +1620,10 @@ class UnifiedModule final : public aot::Module {
         } else if (auto *base = stmt->cast<ExternalTensorBasePtrStmt>()) {
           note_descriptor(base->arg_id, base->is_grad);
         }
-        return false;
-      });
+      };
+      const auto runtime_paths = collect_runtime_paths(
+          kernel->ir->as<Block>(), dispatch_extents,
+          !cfg.debug && !needs_bound_device && absent.empty(), observe);
       // Texture extents and descriptor metadata are not ndarray shape facts.
       for (auto it = reads.begin(); it != reads.end();) {
         const auto &path = *it;
@@ -1117,10 +1643,30 @@ class UnifiedModule final : public aot::Module {
         }
         it = reads.erase(it);
       }
-      for (const auto &path : dispatch_paths)
-        if (!other_extents.count(path))
+      if (arch_is_cpu(arch()) && !needs_bound_device && absent.empty() &&
+          kernel->autodiff_mode == AutodiffMode::kNone && !reads.empty()) {
+        auto cuts = cpu_extent_cuts(kernel->ir->as<Block>());
+        if (!cuts.empty())
+          extent_cuts_[name] = std::move(cuts);
+        else
+          extent_cuts_.erase(name);
+      }
+      if (arch_is_cpu(arch()) && directory_.is_immutable() && !cfg.debug &&
+          !needs_bound_device && absent.empty() && trees.empty() &&
+          kernel->autodiff_mode == AutodiffMode::kNone && !extent_cuts_.count(name) &&
+          !forwarded.empty())
+        forwarded_.emplace(name, std::move(forwarded));
+      // Preserve lazy materialization even when all shape reads are
+      // launch inputs or compared against live data.
+      const bool defer = needs_bound_device || !reads.empty() ||
+                         !layout_reads.empty() || descriptor_reads_.count(name);
+      for (const auto &path : runtime_paths) {
+        if (!arch_is_cpu(arch()))
+          reads.erase(path);
+        else
           first_dispatch_counts_[name].try_emplace(path);
-      if (needs_bound_device || !reads.empty() || !layout_reads.empty() || descriptor_reads_.count(name))
+      }
+      if (defer)
         return deferred(name, *kernel, cfg,
                         irpass::analysis::gather_kernel_runtime_dependencies(*kernel->ir).runtime_affine_arrays);
     } else {
@@ -1169,8 +1715,11 @@ class UnifiedModule final : public aot::Module {
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
   std::map<std::string, SpecializationReads> specialization_reads_;
+  std::map<std::string, ForwardedScalars> forwarded_;
+  std::map<std::string, ExtentCuts> extent_cuts_;
+  std::map<std::string, std::function<RuntimePaths()>> pending_grids_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
-  std::map<std::string, std::set<std::vector<int>>> layout_reads_;
+  std::map<std::string, LayoutReads> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;
   std::map<std::pair<std::string, Facts>, LayoutVariants> specialized_;
 #ifdef TI_WITH_VULKAN

@@ -178,3 +178,119 @@ def test_open_validates_shared_binding_sections_without_retaining_rows(tmp_path,
     broken["entries"].headers["physical"]["dependencies"] = 999
     with pytest.raises(ValueError, match="contract reference"):
         LoadedPackage(runtime, tmp_path, _projection=broken)
+
+
+def test_package_version_checks_do_not_populate_unused_entry_caches(tmp_path):
+    import hashlib
+    from types import SimpleNamespace
+
+    import pytest
+    from taichi_forge_runtime.aot._package import LoadedPackage, _entry_contract
+
+    files = {}
+    for name in ("host/__init__.py", "code.tcm"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"")
+        files[name] = hashlib.sha256(b"").hexdigest()
+    runtime = SimpleNamespace(arch="x64", load_module=lambda path: SimpleNamespace(close=lambda: None))
+
+    def records(version=97):
+        return decode_manifest(dict(
+            version=99, kind="forge_definition_package_prototype", target="x64", owners={}, files=files,
+            entry_contract_records=dict(version=version, recipes=[[i] for i in range(5)], fragments=[
+                '{"inputs":{}}', '{"static_assertions":{"bad":[]}}', '[]', '{"calls":[]}', '{"broken":',
+            ]),
+            entries={name: dict(arguments=[], captures=[], admission=0, dependencies=3) for name in ("a", "b")},
+            entry_bindings={"alias": dict(code="a", admission=0, captures=2)},
+        ))
+
+    def load(manifest):
+        return LoadedPackage(runtime, tmp_path, _projection=manifest)
+
+    for version in (94, 97, 105, 106):
+        manifest = records(version)
+        package = load(manifest)
+        assert not manifest["entries"]._cache and not manifest["entry_bindings"]._cache
+        _entry_contract(manifest, "alias")["admission"]["inputs"]["edited"] = True
+        assert set(manifest["entries"]._cache) == {"a"}
+        assert package.manifest["entries"]["b"]["admission"] == {"inputs": {}}
+        assert package.manifest["entries"]["a"]["admission"] == {"inputs": {}}
+        package.close()
+
+    for table, symbol in (("entries", "b"), ("entry_bindings", "alias")):
+        manifest = records()
+        manifest[table].headers[symbol]["admission"] = 1
+        with pytest.raises(ValueError, match="static assertions"):
+            load(manifest)
+    manifest = records()
+    manifest["entries"]["b"]["admission"] = 2
+    with pytest.raises(ValueError, match="contract object"):
+        load(manifest)
+    manifest = records()
+    manifest["entries"]["b"]["dependencies"] = 4
+    with pytest.raises(ValueError):
+        load(manifest)
+    manifest = records()
+    manifest["entries"]["a"]["admission"]["static_assertions"] = {"bad": []}
+    with pytest.raises(ValueError, match="static assertions"):
+        load(manifest)
+    # A dependency check on a shared recipe does not establish
+    # whether an admission in another row is supported.
+    manifest = records()
+    manifest["entries"].headers["a"]["dependencies"] = 1
+    manifest["entries"].headers["b"]["admission"] = 1
+    with pytest.raises(ValueError, match="static assertions"):
+        load(manifest)
+    manifest = records(106)
+    manifest["entry_bindings"].headers["alias"]["admission"] = 4
+    with pytest.raises(ValueError):
+        load(manifest)
+    manifest = records(106)
+    manifest["entry_bindings"].headers["alias"]["admission"] = 1
+    package = load(manifest)
+    assert _entry_contract(manifest, "alias")["admission"]["static_assertions"]
+    package.close()
+
+
+def test_admission_validation_uses_shared_members_only_for_compatible_groups(monkeypatch):
+    import json
+    import pytest
+    from taichi_forge_runtime.aot._package import _AdmissionValidation
+    from taichi_forge_runtime.aot._package_manifest import _fragments
+
+    shared = {'key"': {'guard': [1, None, True]}}
+    left = {"inputs": shared, "uses": [shared, 0, []], "empty": {}}
+    right = {"uses": [shared], "different": shared, "empty": []}
+    groups = [list(_fragments(x)) for x in (left, right)]
+    groups.extend([[json.dumps(left)], ['{"in', 'puts":{}}'], ['{', '"a":', '[', '1', ',', ']', '}']])
+    fragments, recipes = [], []
+    for group in groups:
+        recipes.append(list(range(len(fragments), len(fragments) + len(group))))
+        fragments.extend(group)
+    manifest = decode_manifest(dict(
+        version=99, entry_contract_records=dict(version=97, fragments=fragments, recipes=recipes),
+        entries={str(i): dict(admission=i) for i in range(len(groups))},
+    ))
+    rows = manifest["entries"]
+    visited = []
+    original = rows.section
+
+    def section(index, *args):
+        visited.append(index)
+        return original(index, *args)
+
+    monkeypatch.setattr(rows, "section", section)
+    scan = _AdmissionValidation(rows)
+    assert scan._object(0) == left
+    assert scan._object(1) == right
+    assert len(scan.members) == 4
+    assert not visited and not rows._cache
+    assert scan._object(2) == left
+    assert scan._object(3) == {"inputs": {}}
+    with pytest.raises(ValueError):
+        scan._object(4)
+    assert visited == [2, 3, 4]
+    rows["0"]["admission"]["inputs"].clear()
+    assert rows["1"]["admission"] == right
+    assert scan._object(0) == left

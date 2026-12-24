@@ -119,6 +119,23 @@ def init_compiler(request):
     ti.init(arch=ti.cpu, enable_fallback=False, **options)
 
 
+def _needs_callers(request, table):
+    """A single incompatible ABI defeats a standalone replacement of this helper."""
+    import ast
+    from ._kernel_edits import scalar_result_changed
+
+    name, = request["helpers"]
+    if name in request.get("interface_edits", ()):
+        return True
+    module, _, attr = name.rpartition(".")
+    path = Path(request["source"]) / Path(*module.split(".")).with_suffix(".py")
+    try:
+        statements = ast.parse(path.read_bytes()).body
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return False
+    return scalar_result_changed(statements, attr, map(json.loads, table[name]))
+
+
 def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
     from taichi_forge._lib import core
@@ -131,6 +148,11 @@ def compile_values(request, table):
     from taichi_forge.lang.exception import _UnsupportedValueReturn
     from taichi_forge.lang.kernel_impl import KernelArgument
     from ._kernel_edits import formula_return, independent_value_body
+
+    # Avoid importing user code and consuming the fresh Program just to
+    # discard the result. The caller build still lowers the actual function.
+    if len(request["helpers"]) == 1 and _needs_callers(request, table):
+        return {}, {}
 
     init_compiler(request)
     rt = impl.get_runtime()
@@ -258,7 +280,8 @@ def _copy_with_defaults(members, dst, retained, defaults):
         _write_member(dst, name, data)
 
 
-def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None):
+def publish_values(baseline, stage, table, compiled, source_root, *, install_routes=None, modules=None,
+                   formula_updates=None):
     from taichi_forge.aot._unified_package import _CompressedMembers, _bytes, _write_member, _write_table
     from ._digests import file_digest
 
@@ -315,19 +338,36 @@ def publish_values(baseline, stage, table, compiled, source_root, *, install_rou
 
     doc = json.loads((baseline / "package.json").read_bytes())
     base = build_metadata(baseline, doc)
-    refresh_sources(base, source_root, compiled, modules)
+    refresh_sources(base, source_root, compiled, modules, formula_updates)
     doc["tcm_sha256"] = file_digest(stage / "code.tcm")
     apply_updates(stage, metadata_updates(doc, base))
     return doc
 
 
-def refresh_sources(base, source_root, compiled, modules=None):
+def refresh_sources(base, source_root, compiled, modules=None, formula_updates=None):
     from ._host_arguments import _source_digest
 
     for module in modules or {name.rpartition(".")[0] for name in compiled}:
         dependency = base["dependencies"]["missing_modules"].get(module)
         relative = dependency["path"] if dependency else Path(*module.split(".")).with_suffix(".py")
         raw = (source_root / relative).read_bytes()
+        if formula_updates is not None:
+            # Record only expressions covered by this typed publication.
+            # Replay still checks the live binding and the entire caller.
+            import ast
+            from taichi_forge.aot._package_declaration_replay import _formula_binding
+
+            updates = {name for name in compiled if name.rpartition(".")[0] == module}
+            for name in updates:
+                formula_updates.pop(name, None)
+            try:
+                body = ast.parse(raw).body
+            except (SyntaxError, RecursionError):
+                body = ()  # Leave this optional proof unavailable.
+            for node in body:
+                if isinstance(node, ast.FunctionDef) and (name := module + "." + node.name) in updates:
+                    if digest := _formula_binding(node, exact=True):
+                        formula_updates[name] = digest
         if module in base["sources"]:
             base["sources"][module] = _source_digest(raw)
         if dependency is not None:

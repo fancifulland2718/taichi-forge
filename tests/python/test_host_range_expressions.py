@@ -112,3 +112,19 @@ def test_composite_bounds_forward_and_reverse():
         reverse[indices] = 2 * indices
         np.testing.assert_array_equal(y.to_numpy(), forward)
         np.testing.assert_array_equal(x.grad.to_numpy(), reverse)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False, saturating_grid_dim=2)
+def test_demoted_divisions_are_live_as_direct_range_bounds():
+    @ti.kernel
+    def fill(start: ti.i32, out: ti.types.ndarray(ti.i32, 1)):
+        for i in range(start // 3, (out.shape[0] + 1) // 2):
+            out[i + 2] = i
+
+    for start, n in ((-5, 11), (4, 8194), (37, 9), (-1, 513)):
+        out = np.full(n, -91, np.int32)
+        fill(start, out)
+        expected = np.full_like(out, -91)
+        indices = np.arange(start // 3, (n + 1) // 2)
+        expected[indices + 2] = indices
+        np.testing.assert_array_equal(out, expected)

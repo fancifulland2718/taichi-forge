@@ -950,6 +950,7 @@ class NdArray:
         self._memory = memory
         self._dtype, self._shape, self._element_shape = dtype, shape, element_shape
         self._code = code
+        self._binding_argument = None
 
     @property
     def dtype(self):
@@ -978,12 +979,15 @@ class NdArray:
         return (id(self), id(memory), id(memory._runtime),
                 self.dtype, self.shape, self.element_shape, self.nbytes)
 
-    def _descriptor(self, runtime):
+    def _check_binding(self, runtime):
         if self._memory._runtime is not runtime:
             raise ValueError("An ndarray belongs to a different AOT runtime")
         self._memory._check()
         if isinstance(self.dtype, StructLayout):
             self.dtype._check(runtime)
+
+    def _descriptor(self, runtime):
+        self._check_binding(runtime)
         return abi.NdArray(
             self._memory._handle,
             _native_shape(self.shape),
@@ -1329,8 +1333,21 @@ def _argument(runtime, value, owners):
         owners.append(value)
         return result
     if isinstance(value, NdArray):
-        result = abi.Argument()
-        result.type, result.value.ndarray = 2, value._descriptor(runtime)
+        # Retain one descriptor per view. A sibling on the same allocation
+        # can have another extent or element type. All callers copy by value.
+        plain = (type(value) is NdArray and type(value.dtype) is str
+                 and type(value.shape) is tuple and type(value.element_shape) is tuple)
+        if plain:
+            key = (value._memory._handle, value._code, value.shape, value.element_shape)
+            cached = value._binding_argument
+        if plain and cached is not None and cached[0] == key:
+            value._check_binding(runtime)
+            result = cached[1]
+        else:
+            result = abi.Argument()
+            result.type, result.value.ndarray = 2, value._descriptor(runtime)
+            if plain:
+                value._binding_argument = (key, result)
         owners.append(value._memory)
         if isinstance(value.dtype, StructLayout):
             owners.append(value.dtype._module)
@@ -1403,10 +1420,10 @@ class BoundCall:
         # storage pins unchanged compound values without retaining older updates.
         arguments = type(template._arguments).from_buffer_copy(template._arguments)
         buffers = [template]
-        layout = self._entry._argument_layout
         for index, value in updates:
-            arguments[index] = (layout.encode(index, value, buffers) if index in layout.encoders
-                                else value._argument())
+            arguments[index] = value._argument()
+            if isinstance(value, _BoundValue):
+                buffers.append(value)
         return BoundCall(self._entry, arguments, self._bindings, self._owners, buffers,
                          _validated_epoch=self._binding_epoch)
 
@@ -1960,6 +1977,10 @@ class Kernel:
             return self._layouts[key]
 
     def bind(self, *arguments, gradients=None):
+        return self._bind(arguments, gradients)
+
+    def _bind(self, arguments, gradients=None, *, snapshots=None):
+        """Bind resources afresh, optionally keeping this call's encoded values."""
         runtime = self._module._runtime
         with runtime._lock:
             epoch = runtime._binding_epoch
@@ -1972,11 +1993,16 @@ class Kernel:
                 )
             owners = []
             buffers = []
-            native = (abi.Argument * len(arguments))(*[
-                self._argument_layout.encode(index, value, buffers)
-                if index in self._argument_layout.encoders else _argument(runtime, value, owners)
-                for index, value in enumerate(arguments)
-            ])
+            native = (abi.Argument * len(arguments))()
+            for index, value in enumerate(arguments):
+                if index not in self._argument_layout.encoders:
+                    native[index] = _argument(runtime, value, owners)
+                elif snapshots is not None and index in snapshots:
+                    snapshot = snapshots[index]
+                    buffers.append(snapshot)
+                    native[index] = snapshot._argument()
+                else:
+                    native[index] = self._argument_layout.encode(index, value, buffers)
             bindings = [
                 binding for index, value in enumerate(arguments)
                 if (binding := _layout_binding(index, value)) is not None

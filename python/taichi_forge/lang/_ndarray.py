@@ -846,6 +846,13 @@ class ScalarNdarray(Ndarray):
         self._initialize_host_accessor()
         return self.host_accessor.getter(*self._pad_key(key))
 
+    def _readback_submitter(self):
+        """Return the optional queue-prefix transfer for this Program."""
+        from taichi_forge.interop import _readback
+
+        self._check_runtime()
+        return _readback.readback_batch if _readback.capabilities()["available"] else None
+
     @python_scope
     def to_numpy(self):
         return self._ndarray_to_numpy()

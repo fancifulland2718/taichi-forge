@@ -142,16 +142,45 @@ class HelperRelinker:
             for digest, rows in _map(native.pop("producer_offsets", ())).items():
                 self.offsets[digest] = _map(rows)
         observed = defaultdict(list)
+        mixed = set()
         methods = defaultdict(list)
         incomplete = set()
         referenced = {ref[:2] for ref in code.functions.values()}
         bound = {ref[:2] for ref in code.methods.values()}
+        inline_arms = vars(code).pop("_inline_arms", None) if native is not None else None
+        if inline_arms:
+            from ._package_branch_inputs import inactive_operands
+
+            # An outlined use can be shared with other callers and has
+            # separate dependency records. Keep mixed calls conservative.
+            standalone = {fn.func for fn, _, _ in outlined}
+            # A cached real function can contribute a second expansion
+            # without revisiting its AST. Include its transitive decisions.
+            visits = defaultdict(lambda: defaultdict(set))
+            for wrapper, line, column, outcome in inline_arms:
+                visits[wrapper][line, column].add(outcome)
+            inactive = []
+            for wrapper, arms in visits.items():
+                fn = wrapper.func
+                ident = fn.__module__, fn.__qualname__
+                if (fn not in inlined or fn in standalone or ident not in referenced
+                        or "." in ident[1] or getattr(_callable(*ident), "func", None) is not wrapper):
+                    continue
+                values = inactive_operands(wrapper._definition, arms, self.syntax)
+                if values:
+                    inactive.append([_definition(fn), values])
+            if inactive:
+                facts["inactive_inline_operands"] = sorted(inactive)
         for function, instance, result in outlined:
             src = function.func
             ident = (src.__module__, src.__qualname__)
             contextual = function.classfunc
-            if src in inlined or ident not in (bound if contextual else referenced):
+            if ident not in (bound if contextual else referenced):
                 continue
+            if src in inlined:
+                if contextual or native is None:
+                    continue
+                mixed.add(ident)
             wrapper = getattr(_callable(*ident), "func", None)
             if getattr(wrapper, "func", None) is not src:
                 continue
@@ -195,7 +224,15 @@ class HelperRelinker:
             ref = _definition(wrapper.func)
             variants = sorted({(abi, digest) for _, abi, digest in calls})
             self._remember_variants(ref, source, variants)
-            (method_records if ident in methods else records).append([ref, source, variants])
+            if ident in mixed:
+                # This caller embeds an inline use and must be compiled again.
+                # Its independently lowered calls can still supply code to
+                # other callers. Never expose these as replaceable leaves.
+                facts.setdefault("mixed_value_calls", []).append([ref, source, variants])
+            else:
+                (method_records if ident in methods else records).append([ref, source, variants])
+        if "mixed_value_calls" in facts:
+            facts["mixed_value_calls"].sort()
         if method_records:
             facts["method_units"] = sorted(method_records)
             self._record_method_calls(facts)
@@ -288,9 +325,24 @@ class HelperRelinker:
                 if unit:
                     replacements[unit] = current
                 successors.append([abi, current if unit else unit])
-            edits.append((row, old, new, current_syntax, successors))
+            edits.append((row, old, new, (current_syntax, successors)))
             prior[ident] = syntax
-        for row, old, new, current_syntax, successors in edits:
+        if facts.get("inactive_inline_operands"):
+            from ._package_branch_inputs import prior_inline_syntax
+
+            for row in facts["inactive_inline_operands"]:
+                old, values = row
+                ident = tuple(old[:2])
+                wrapper = _callable(*ident)
+                new = _definition(wrapper)
+                if new == tuple(old):
+                    continue
+                proof = prior_inline_syntax(wrapper.func._definition, old, values, self.syntax)
+                if not proof:
+                    return None
+                prior[ident], current = proof
+                edits.append((row, old, new, (current,)))
+        for row, old, new, payload in edits:
             if row in methods and tuple(old) != new:
                 # The matched method ABI includes its coefficient-normalized
                 # body. This source change also preserves the resource reads
@@ -308,7 +360,7 @@ class HelperRelinker:
             for entry in facts["maps"]["methods"]:
                 if entry[-1] == old:
                     entry[-1] = list(new)
-            row[:] = new, current_syntax, successors
+            row[:] = new, *payload
         if prior:
             self._record_method_calls(facts)
             return prior, replacements
@@ -349,6 +401,9 @@ class HelperRelinker:
                     return False
                 kernel["key"] = new_symbol
                 native[field] = json.dumps(artifact, separators=(",", ":"))
+        if not replacements and facts.get("inactive_inline_operands"):
+            # An inactive inline edit changes only the exported symbol.
+            return True
         updated = dict(replacements)
         pending = set()
 

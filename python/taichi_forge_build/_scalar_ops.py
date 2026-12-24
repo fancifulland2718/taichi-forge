@@ -9,6 +9,12 @@ import ast
 
 BOUND_OPS = ("min", "max")
 SCALAR_OPS = (*BOUND_OPS, "cast", "abs")
+ARITHMETIC_SUFFIXES = {"Add": ast.Add, "Sub": ast.Sub, "Mult": ast.Mult}
+
+
+def scalar_suffix(node):
+    return (isinstance(node, ast.BinOp) and type(node.op).__name__ in ARITHMETIC_SUFFIXES
+            and isinstance(node.right, ast.Constant) and type(node.right.value) in (int, float))
 
 
 def bound_literals(call, module):

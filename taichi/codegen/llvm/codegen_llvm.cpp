@@ -2215,6 +2215,17 @@ void TaskCodeGenLLVM::visit(SNodeLookupStmt *stmt) {
         tlctx->get_this_thread_struct_module(snode->get_snode_tree_id()), snode);
     llvm_val[stmt] =
         builder->CreateGEP(parent_ty, parent, llvm_val[stmt->input_index]);
+  } else if (arch_is_cpu(compile_config.arch) &&
+             snode->type == SNodeType::dense && snode->is_path_all_dense) {
+    // Dense_activate is empty. Dense_lookup_element uses only the stride
+    // already computed by StructCompilerLLVM from the target DataLayout.
+    // Widen before multiplying, just as the runtime does for element_size.
+    used_tree_ids.insert(snode->get_snode_tree_id());
+    auto *index = builder->CreateSExtOrTrunc(llvm_val[stmt->input_index],
+                                             builder->getInt64Ty());
+    auto *offset =
+        builder->CreateMul(index, builder->getInt64(snode->cell_size_bytes));
+    llvm_val[stmt] = builder->CreateGEP(builder->getInt8Ty(), parent, offset);
   } else if (snode->type == SNodeType::dense ||
              snode->type == SNodeType::pointer ||
              snode->type == SNodeType::hash ||
@@ -2255,6 +2266,17 @@ void TaskCodeGenLLVM::visit(GetChStmt *stmt) {
         bit_struct->get_member_bit_offset(stmt->output_snode->id_in_bit_struct);
     auto offset = tlctx->get_constant(bit_offset);
     llvm_val[stmt] = create_bit_ptr(llvm_val[stmt->input_ptr], offset);
+  } else if (arch_is_cpu(compile_config.arch) &&
+             stmt->output_snode->is_path_all_dense &&
+             !stmt->output_snode->is_bit_level &&
+             (stmt->input_snode->type == SNodeType::root ||
+              stmt->input_snode->type == SNodeType::dense)) {
+    // This is the byte offset of the same struct GEP emitted by the
+    // per-node child accessor. Keep the tree in final task dependencies.
+    used_tree_ids.insert(stmt->output_snode->get_snode_tree_id());
+    llvm_val[stmt] = builder->CreateGEP(
+        builder->getInt8Ty(), llvm_val[stmt->input_ptr],
+        builder->getInt64(stmt->output_snode->offset_bytes_in_parent_cell));
   } else {
     auto ch = call_struct_func(
         stmt->output_snode->get_snode_tree_id(),

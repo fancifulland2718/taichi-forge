@@ -176,8 +176,7 @@ class _PackageStorageScope:
                 if self.arrays or calls:
                     runtime.wait()
                 for cache, key, call in calls:
-                    if call.prepared is not None:
-                        call.prepared._retire_idle()
+                    call.close(idle=True)
                     for workspace in call.workspaces:
                         workspace._memory._retire_idle()
                     del cache[key]
@@ -2040,13 +2039,13 @@ class entry:
                 construction[3].callback(_discard_construction_calls, package, cache_owner, cache)
         previous = cache.get(self)
         if previous is not None and (previous.guard is None or previous.guard.matches(owner)):
-            if not values or previous.matches_values(values):
+            if not values:
                 return previous.run(reuse=True)
-            updated = previous.bind_values(values)
-            if updated is not None:
-                previous.close()
-                cache[self] = updated
-                return updated.run()
+            resolved, reuse = previous.resolve_values(values)
+            if resolved is not None:
+                if resolved is not previous:
+                    cache[self] = resolved
+                return resolved.run(reuse=reuse, resumed=reuse and resolved is not previous)
         selected = self._select(owner)
         contract = selected.contract
         from ._package_calls import CachedCall, OwnerGuard, reusable_scalar, reusable_value, specialization_constant_args
@@ -2140,9 +2139,8 @@ class entry:
                     retained = True
                     # First use keeps the default specialization/preparation.
                     # Changed inputs launch the same specialized code directly;
-                    # only a subsequent identical binding promotes to fixed
-                    # replay. Continuously changing values never build a Graph
-                    # per call, and no historical value frames accumulate.
+                    # only a recurring frame on the same resources promotes
+                    # to fixed replay. Resource changes discard both frames.
                     return ready.run(reuse=specialize and previous is None)
                 else:
                     if previous is not None:
@@ -2268,6 +2266,85 @@ def _payload_digest(path):
         for block in iter(lambda: stream.read(1 << 20), b""):
             check.update(block)
     return check.hexdigest()
+
+
+class _AdmissionValidation:
+    """Read compatibility facts without retaining mutable rows for every call."""
+
+    def __init__(self, records):
+        self.records = records
+        self.members = {}
+
+    def _group(self, pieces, opening):
+        # Each member emitted by _fragments is complete JSON when wrapped
+        # in its group. Share it for this scan only, never with a live call.
+        if opening not in ("{", "["):
+            raise ValueError
+        mapping = opening == "{"
+        closing = "}" if mapping else "]"
+        group = {} if mapping else []
+        append = group.update if mapping else group.extend
+        piece = next(pieces)
+        if piece != closing:
+            while True:
+                key = (opening, piece)
+                if key not in self.members:
+                    value = json.loads(opening + piece + closing)
+                    if not value:
+                        raise ValueError
+                    self.members[key] = value
+                append(self.members[key])
+                separator = next(pieces)
+                if separator == closing:
+                    break
+                if separator != ",":
+                    raise ValueError
+                piece = next(pieces)
+        return group
+
+    def _object(self, index):
+        pieces = iter(self.records.pieces(index))
+        result = {}
+        try:
+            if next(pieces) == "{":
+                while True:
+                    name = next(pieces)
+                    if not name.endswith(":"):
+                        break
+                    key = json.loads(name[:-1])
+                    if not isinstance(key, str):
+                        break
+                    result[key] = self._group(pieces, next(pieces))
+                    separator = next(pieces)
+                    if separator == "}" and next(pieces, None) is None:
+                        return result
+                    if separator != ",":
+                        break
+        except (StopIteration, ValueError):
+            pass
+        # Noncanonical boundaries and malformed data use the exact same
+        # whole-section decoder (and errors) as a selected call.
+        return self.records.section(index)
+
+    def admissions(self):
+        records = self.records
+        seen = set()
+        for symbol, header in records.headers.items():
+            row = records._cache.get(symbol, header)
+            for field in records._sections:
+                value = row.get(field)
+                if type(value) is int:
+                    # A dependency may refer to the same recipe as an
+                    # admission without having checked its version gates.
+                    key = (field, value)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    value = records.section(value, list) if field == "captures" else self._object(value)
+                elif value is not None and not isinstance(value, list if field == "captures" else dict):
+                    raise ValueError("Invalid package entry contract reference")
+                if field == "admission":
+                    yield value or {}
 
 
 class LoadedPackage:
@@ -2439,28 +2516,44 @@ class LoadedPackage:
             raise ValueError("Logical entry binding collides with another package entry")
         for symbol in bindings:
             _entry_contract(manifest, symbol, header_only=True)
-        if manifest['version'] < 95 and any(
-                'required_when' in resource
-                for entry in (*manifest['entries'].values(), *manifest.get('entry_bindings', {}).values())
-                for resource in (entry.get('admission') or {}).get('conditional_resources', {}).values()):
-            raise ValueError('Conditional member read admission requires definition package version 95')
-        if manifest['version'] < 94 and (any(
-                (entry.get('admission') or {}).get('constraint_conditions') or any(
-                    set(binding) & {'nullable_record', 'nullable_boolean', 'nullable_booleans'}
-                    for binding in (entry.get('admission') or {}).get('input_guard_values', {}).values())
-                for entry in manifest['entries'].values()) or any(
-                binding.get('presence_conditions')
-                for entry in manifest['entries'].values()
-                for group in (entry.get('admission') or {}).values()
-                if isinstance(group, dict)
-                for binding in group.values() if isinstance(binding, dict))):
-            raise ValueError('Nested query inputs require definition package version 94')
-        if manifest["version"] < 93 and (any(
+        version = manifest["version"]
+        # A format check only needs facts about the rules, not a separate
+        # live copy for every possible call. Preserve eager validation of
+        # binding records even when this version admits all current features.
+        for table in ("entries", "entry_bindings"):
+            physical = table == "entries"
+            if physical and version >= 106:
+                continue
+            rows = manifest.get(table, {})
+            # Indexed sections use their own validation reader. Legacy
+            # fragment tables share decoded group members only for this scan.
+            admissions = (_AdmissionValidation(rows).admissions() if type(rows) is _EntryRecords
+                          else checked_admissions(rows, check_only=version >= 106))
+            for admission in admissions:
+                admission = admission or {}
+                if version < 95 and any("required_when" in resource
+                                        for resource in admission.get("conditional_resources", {}).values()):
+                    raise ValueError("Conditional member read admission requires definition package version 95")
+                if physical and version < 94 and (
+                    admission.get("constraint_conditions") or any(
+                        set(binding) & {"nullable_record", "nullable_boolean", "nullable_booleans"}
+                        for binding in admission.get("input_guard_values", {}).values())
+                    or any(binding.get("presence_conditions") for group in admission.values()
+                           if isinstance(group, dict) for binding in group.values() if isinstance(binding, dict))
+                ):
+                    raise ValueError("Nested query inputs require definition package version 94")
+                if physical and version < 93 and any(
+                    binding.get("optional") for binding in admission.get("owner_bindings", {}).values()
+                ):
+                    raise ValueError("Optional typed owner records require definition package version 93")
+                if version < 106 and admission.get("static_assertions"):
+                    raise ValueError("Prepared static assertions require definition package format 106")
+                if version < 80 and admission.get("input_guard_values"):
+                    raise ValueError("Prepared input guards require definition package format 80")
+        if version < 93 and any(
             item["kind"] in ("owner", "owner_input") and item.get("dynamic_input_record")
             for schema in manifest.get("owners", {}).values() for item in schema.values()
-        ) or any(binding.get("optional")
-                 for entry in manifest["entries"].values()
-                 for binding in entry.get("admission", {}).get("owner_bindings", {}).values())):
+        ):
             raise ValueError("Optional typed owner records require definition package version 93")
         if manifest["version"] < 88 and any(
             member.get("external") and member.get("shape_policy")
@@ -2600,19 +2693,6 @@ class LoadedPackage:
             contract.get("shapes") for contract in manifest.get("field_groups", {}).values()
         ):
             raise ValueError("Field shape selection requires definition package format 70")
-        # Legacy contracts need a static-assertion gate. Logical bindings
-        # also require eager section validation before specialization checks.
-        check_only = manifest["version"] >= 106
-        tables = (bindings,) if check_only else (manifest["entries"], bindings)
-        for table in tables:
-            for admission in checked_admissions(table, check_only=check_only):
-                if (admission or {}).get("static_assertions"):
-                    raise ValueError("Prepared static assertions require definition package format 106")
-        if manifest["version"] < 80 and any(
-            (contract.get("admission") or {}).get("input_guard_values")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared input guards require definition package format 80")
         functions = manifest.get("function_entries", {})
         if not isinstance(functions, dict) or functions and manifest["version"] < 50:
             raise ValueError("Free Kernel input bindings require definition package format 50")

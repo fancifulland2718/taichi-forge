@@ -115,6 +115,35 @@ class NumericalSlice:
             return [imported[m] for m in sorted(modules)]
         return None
 
+    def method_receivers(self, imported):
+        """Project bound method identities while the discovered classes are live."""
+        methods = {}
+        for name in sorted(self.definitions or ()):
+            parts = name.rsplit(".", 2)
+            if len(parts) != 3 or parts[0] not in imported:
+                continue
+            module, cls, method = parts
+            owner = vars(imported[module]).get(cls)
+            if not isinstance(owner, type):
+                continue
+            wrapper = inspect.getattr_static(owner, method, None)
+            if inspect.getattr_static(wrapper, "_is_classkernel", False) is not True:
+                continue
+            primal = getattr(wrapper, "_primal", None)
+            if primal is not None and getattr(primal, "template_slot_locations", None) == [0]:
+                methods[owner, method] = name, wrapper
+
+        # A matching attribute name or even a copied wrapper on an unrelated
+        # class is not evidence of inheritance. Record only actual MRO edges
+        # retaining the very same implementation, never process-local ids.
+        receivers = {name: [] for name, _ in methods.values()}
+        for (owner, method), (name, wrapper) in methods.items():
+            for base in owner.__mro__[1:]:
+                parent = methods.get((base, method))
+                if parent is not None and parent[1] is wrapper:
+                    receivers[parent[0]].append(name)
+        return receivers
+
     def select_sources(self, sources, function_inputs, factory_calls, owner_graph):
         if self.definitions is None:
             # A Host call can introduce a typed specialization on a receiver in

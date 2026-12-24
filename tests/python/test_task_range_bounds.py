@@ -120,10 +120,14 @@ def test_shape_expression_and_aot_share_bound_facts(tmp_path):
         from taichi_forge.aot.conventions.gfxruntime140 import dr, sr
 
         data = json.loads((tmp_path / "metadata.json").read_text())
-        assert data["metadata_version"] == 15
+        assert data["metadata_version"] == 17
         tasks = [t for k in data["kernels"] for t in k["tasks_attribs"] if t["range_for_attribs"]]
         assert tasks
-        assert tasks[0]["range_for_attribs"]["end"] == {"kind": 0, "value": 0}
+        bounds = tasks[0]["range_for_attribs"]
+        assert bounds["end"] == {"kind": 0, "value": 0}
+        launch_end = bounds["host_launch"]["end"]
+        assert launch_end["shape_product"]
+        assert tuple(launch_end["offsets"]) == domain.host_launch.end.offsets
         convention = dr.from_json_metadata(data)
         projected = sr.to_dr_kernel(sr.from_dr_kernel(convention.kernels[0]))
         assert projected["tasks_attribs"][0]["range_for_attribs"] == tasks[0]["range_for_attribs"]

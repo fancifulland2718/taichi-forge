@@ -266,21 +266,33 @@ bool value_block(Block *body) {
 
 // Inspect the same pre-device body used by UnitWriter even on a unit
 // cache hit. A by-value signature alone cannot rule out side effects.
-bool value_call(Function &fn) {
+bool call_proof(Function &fn, std::unique_ptr<IRNode> &body) {
   if (fn.autodiff_mode != AutodiffMode::kNone || !fn.source_ir() ||
-      fn.source_ir_stage() > Function::IRStage::InitialIR || fn.rets.empty())
+      fn.source_ir_stage() > Function::IRStage::InitialIR)
     return false;
   for (const auto &result : fn.rets)
     if (!value_type(result.dt))
       return false;
+  bool arrays = false;
   for (const auto &parameter : fn.parameter_list) {
+    if (parameter.ptype == ParameterType::kNdarray && fn.backend_inline()) {
+      arrays = true;
+      continue;
+    }
     if (parameter.is_array || parameter.is_argpack ||
         !value_type(parameter.get_dtype()))
       return false;
   }
+  // A procedure can publish through its arrays alone. It needs the same
+  // full body inspection and per-call remapping as a returning helper.
+  if (!arrays && fn.rets.empty())
+    return false;
   auto ir = lower_body(fn, fn.source_ir(),
                        fn.source_ir_stage() == Function::IRStage::AST);
-  return value_block(ir->as<Block>());
+  if (!arrays)
+    return value_block(ir->as<Block>());
+  body = std::move(ir);
+  return true;
 }
 
 // Operate before offload scheduling, SNode lowering and target data layout.
@@ -1246,7 +1258,7 @@ std::string emit_indexed_unified_bitcode(
   auto root = lower_body(kernel, kernel.ir.get(), true);
   // This IR has not been differentiated, even on a CPU producer.
   effects = analyze_graph_kernel_calls(root.get(), kernel.autodiff_mode,
-                                       !kernel.rets.empty(), false, value_call);
+                                       !kernel.rets.empty(), false, call_proof);
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;

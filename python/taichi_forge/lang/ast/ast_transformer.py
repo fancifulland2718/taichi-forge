@@ -23,6 +23,7 @@ from taichi_forge.lang._local_tensor import LocalTensor, field_iteration_scope, 
 from taichi_forge.lang.argpack import ArgPackType
 from taichi_forge.lang.ast.ast_transformer_utils import Builder, LoopStatus, ReturnStatus
 from taichi_forge.lang.ast.symbol_resolver import ASTResolver
+from taichi_forge_build._scalar_ops import SCALAR_OPS
 from taichi_forge.lang.ast._uniform_schedule import (
     _bound, scalar_statement, snapshot_schedule_arguments, terminal_value_branch, uniform_range_schedule,
 )
@@ -1212,6 +1213,14 @@ class ASTTransformer(Builder):
         if ctx.deployment is not None:
             from taichi_forge.aot._component import _FieldReference, _OptionalArrayReference, _RecordReference
 
+            if node.attr == "shape" and ctx.is_in_static_scope():
+                field = node.value.ptr
+                if isinstance(field, (_FieldReference, _OptionalArrayReference)):
+                    field = ctx.deployment.field_operand(ctx, field)
+                if isinstance(field, any_array.AnyArray):
+                    node.ptr = field._static_index_shape()
+                    return node.ptr
+
             if isinstance(node.value.ptr, (_FieldReference, _OptionalArrayReference, _RecordReference)):
                 node.ptr = ctx.deployment.named_attribute(ctx, [node.value.ptr, node.attr], {})
                 return node.ptr
@@ -1970,9 +1979,9 @@ class ASTTransformer(Builder):
 
         if ASTTransformer.resolves(ctx, expression, loop_config):
             return "loop_config"
-        for operation in (ti_ops.min, ti_ops.max, ti_ops.cast, ti_ops.abs):
-            if ASTTransformer.resolves(ctx, expression, operation):
-                return operation.__name__
+        for name in SCALAR_OPS:
+            if ASTTransformer.resolves(ctx, expression, getattr(ti_ops, name)):
+                return name
         return ASTTransformer.get_decorator(ctx, ast.Call(func=expression))
 
     @staticmethod
@@ -2269,6 +2278,18 @@ class ASTTransformer(Builder):
     def build_If(ctx, node):
         is_static_if = ASTTransformer.build_branch_test(ctx, node.test)
 
+        # An inline helper can run several times in one capture. Collect
+        # every outcome for each source location before device lowering.
+        if (is_static_if and ctx.deployment is not None and hasattr(ctx.deployment, "_inline_arms")
+                and ctx.func.func in ctx.deployment.inline_functions and hasattr(node, "lineno")):
+            # An integer mask can select a branch just as a comparison can.
+            # Never invoke a user conversion or freeze a model/device guard.
+            value = node.test.ptr
+            # Logical negation of a static integer can produce numpy.bool_.
+            known = type(value) is bool or type(value) is int or type(value) is np.bool_
+            outcome = bool(value) if known else None
+            ctx.deployment._inline_arms.add((ctx.func, node.lineno, node.col_offset, outcome))
+
         device_mask = getattr(node.test.ptr, "_portable_device_mask", None)
         if getattr(node.test.ptr, "_portable_prepare_condition", False):
             branch = terminal_value_branch(node, ctx.deployment_body) or node
@@ -2301,6 +2322,10 @@ class ASTTransformer(Builder):
         if is_static_if:
             model_test = is_model_value(node.test.ptr)
             truth = getattr(node.test.ptr, "_uniform_truth", None) if model_test else bool(node.test.ptr)
+            if (ctx.deployment is not None and ctx.func is getattr(ctx.deployment, "kernel", None)
+                    and hasattr(ctx.deployment, "_static_arms") and hasattr(node, "lineno")):
+                arms = ctx.deployment._static_arms.setdefault((node.lineno, node.col_offset), set())
+                arms.add(truth if not model_test else None)
             if truth is not None:
                 statements = node.body if truth else node.orelse
                 guard = getattr(node, "_uniform_parent_guard", None)

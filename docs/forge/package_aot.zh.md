@@ -422,6 +422,55 @@ import my_engine
 ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 ```
 
+## 从模型调用确定模板实参
+
+假设模型方法 `read(self, x: ti.i32, policy: ti.template(), diagnostics: ti.template())`
+读取模型的字段，包内的 Host 方法只通过下面两处调用它。
+
+```python
+def report(self, x):
+    return self.read(x, 1, True)
+
+def step(self, x):
+    return self.read(x, 3, False)
+```
+
+统一包从这两处调用得到 `(1, True)` 和 `(3, False)`。无需在导出脚本里再列一遍选项。
+`x` 每次调用都可变。两个模板实参按组合匹配，因此在这个包中直接调用
+`model.read(x, 3, True)` 会被拒绝。若需要这个组合，请在模型里写出相应的实际调用。
+
+若 Host 方法调用 `self.read(5, 1, True)`，只把 `5` 改成 `7` 时，增量导出可以复用数值库并跳过生产进程。
+导出器先核验旧包，把旧字面量代回去比对完整源码语法树，再确认所有已发布实现都把 `x` 作为普通的
+`ti.i32` 值传入。通过后只更新 Host 调用和清单。写成关键字实参 `x=5` 时也适用。
+修改模板实参仍须核对合法调用组合。若无法确定接收对象或参数绑定，导出器会重新检查声明。
+
+假设在 `read` 的 `if ti.static(diagnostics)` 内把赋值表达式从 `value` 改为 `value * 2`。
+增量构建时，如果能核对原表达式及其全部绑定，并证明 `step` 每次展开都跳过了这项改动，
+就可以恢复 `step` 的捕获。如果同一个内核以两种选择调用共享的内联函数，就要同时考虑两条路径。
+改变条件本身需要重新检查。
+
+也可以把这两个组合写在 Host 循环里。例如，用下面的方法替换 `report` 和 `step`。
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((1, True), (3, False), (1, True)):
+        result.append(self.dispatch(x, row))
+    return result
+
+def dispatch(self, x, row):
+    policy, diagnostics = row
+    return self.read(x, policy, diagnostics)
+```
+
+循环按顺序调用三次 `read`，重复出现的组合共用一份特化实现。每行是标量字面量组成的
+不可变元组，辅助方法可直接拆开参数，也可用 `row[0]` 和 `row[1]` 取固定位置的值。
+拆分时变量个数须与该行长度一致。若模板实参来自运行时数据，仅凭这个循环无法证明完整的组合范围。
+
+这个例子依赖模型定义中的调用关系。
+单独运行几次 JIT 或给 `Module.add_kernel` 传入 `template_args`，都不会为
+`export_package` 声明自由函数的开放模板范围。
+
 ## 模型输入与资源
 
 若标量只约束使用它的内核，可声明
@@ -452,9 +501,27 @@ i32 尺寸要求指数在 `[0, 30]` 内。`affects_plan` 必须是布尔字面�
 实例构造时会检查当前选项。导出时，Forge 可以在捕获 kernel 前跳过不可达的组合，保留三种合法配置。
 
 条件可以引用此前无条件声明的多个布尔量。例如 `scope.static("grouped", choices=(True,) if self.plastic or self.liquid else (False,))`
-保留四种输入组合，并根据输入决定是否分组。也可以用 `and` 连接多个条件。两个分支都要提供非空、无重复的布尔字面量序列。
+保留四种输入组合，并根据输入决定是否分组。每个条件可用一种连接词（`and` 或 `or`），单个选项或整个条件可用 `not` 取反。
+例如，`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
+只允许在功能开启且未启用稳健模式时选择单精度。两个分支都要提供非空、无重复的布尔字面量序列。
 
-用 `scope.source = source` 绑定带类型的输入对象后，消费者可以声明
+用 `scope.source = source` 绑定带类型的输入对象后，可以沿输入路径读取已声明的布尔静态选项。
+例如，`scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
+使消费者只在输入存储提供额外字段时才可选择读取它。两个分支的取值集合须有区别。这一限制仅作用于当前消费者。
+
+如果只有 `self.source.present` 为真时才声明存储，条件应写成
+`self.source.present and self.source.storage.heavy`。Forge 按 Python 的短路顺序检查每次读取。
+交换两项会在确认存储存在前读取它，导出会拒绝该声明。
+
+规划代码与资源声明可以共用简单的模块级函数。例如，定义
+`def allowed(enabled, robust): return enabled and not robust`，再用
+`scope.static("single", choices=(False, True) if allowed(self.enabled, self.robust) else (False,))`。
+实例构造时照常调用函数。导出时只分析单条返回语句，沿用上述布尔条件规则。用函数名直接传入位置参数，
+每个形参在条件中使用一次，不带装饰器、默认值或闭包。Python 在调用前就会求值所有实参。
+多个实参须为当前对象无条件声明的布尔静态选项，不能用第一个实参保证第二个实参存在。
+单个实参可以使用调用之前已确认存在的输入路径。
+
+若消费者对输入有固定限制，可以声明
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`。
 路径沿无条件绑定的对象访问已有静态选项。构造时检查实际取值，生产数值入口前只收窄该消费者的选择范围。
 其他消费者保留来源对象的完整选择范围。此声明适合表达真实的输入限制。可调迭代预算和活参数继续由准备阶段或调用接口传入。

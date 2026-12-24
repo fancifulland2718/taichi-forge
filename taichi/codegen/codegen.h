@@ -11,6 +11,9 @@
 #endif
 namespace taichi::lang {
 class TaichiLLVMContext;
+namespace LLVM {
+class DenseJitCache;
+}
 
 /*
  [Note] Codegen of LLVM-based backends
@@ -61,7 +64,9 @@ class KernelCodeGen {
 
   // Merge roots referenced by final task lowering into the caller's dependency
   // list. The offloaded IR alone does not contain generated mesh table loads.
-  LLVMCompiledKernel compile_kernel_to_module(std::vector<int> &used_tree_ids);
+  LLVMCompiledKernel compile_kernel_to_module(
+      std::vector<int> &used_tree_ids,
+      LLVM::DenseJitCache *dense_cache = nullptr);
 
   virtual LLVMCompiledTask compile_task(
       int task_codegen_id,

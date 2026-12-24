@@ -56,6 +56,41 @@ def qualified_kind(node, kind):
     return result
 
 
+def normalize_tensor_arrays(tree, kind, scalar_types):
+    """Expose a fixed tensor element and a live shape to both owner and Host analysis."""
+    import taichi_forge as ti
+
+    for call in ast.walk(tree):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and call.func.attr == "ndarray" and isinstance(call.func.value, ast.Attribute)):
+            continue
+        owner = call.func.value
+        role = kind(owner)
+        if role not in ("Vector", "Matrix") or any(k.arg is None for k in call.keywords):
+            continue
+        constructor = ti.Vector.ndarray if role == "Vector" else ti.Matrix.ndarray
+        try:
+            args = inspect.signature(constructor).bind(
+                *call.args, **{k.arg: k.value for k in call.keywords}
+            ).arguments
+        except TypeError:
+            continue  # Leave unsupported calls to normal Host diagnostics.
+        axes = [args["n"]] if role == "Vector" else [args["n"], args["m"]]
+        if not all(isinstance(a, ast.Constant) and type(a.value) is int and a.value > 0 for a in axes):
+            continue
+        # Moving shape past a computed type argument could reorder side effects.
+        dtype = args["dtype"]
+        if not isinstance(dtype, (ast.Name, ast.Attribute)) or kind(dtype) not in scalar_types:
+            continue
+        types = ast.Attribute(ast.Name(owner.value.id, ast.Load()), "types", ast.Load())
+        factory = ast.Attribute(types, role.lower(), ast.Load())
+        element = ast.Call(factory, [*axes, dtype], [])
+        call.func.value = owner.value
+        call.args = [ast.copy_location(element, owner), args["shape"]]
+        call.keywords = []
+        ast.fix_missing_locations(call)
+
+
 def project_tensor_axes(node, kind, dimension):
     """Mark definition-proven model axes on builtin type calls only."""
     for call in ast.walk(node):

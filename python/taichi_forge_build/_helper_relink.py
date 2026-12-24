@@ -33,21 +33,21 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: entries[s]["definition"] for s in sorted(symbols)}
 
 
-def unreferenced_helpers(manifest, deps, candidates, *, removed=()):
-    """Names without surviving device users, including rejected choices."""
+def unreferenced_helpers(manifest, deps, candidates, *, replaced=(), rechecked=()):
+    """Exclude every retained device user, including rejected choices."""
     if not candidates or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None:
         return set()
-    remaining = set(candidates).difference(deps["rejected"], deps["unreplayable_callables"],
+    remaining = set(candidates).difference(deps["unreplayable_callables"],
                                            manifest.get("function_entries", {}), manifest["closure_entries"])
-    remaining = {name for name in remaining if name not in deps["users"]
-                 or (deps["users"][name] and set(deps["users"][name]).issubset(removed))}
+    remaining = {name for name in remaining if not set(deps["users"].get(name, ())).difference(replaced)
+                 and not set(deps["rejected"].get(name, ())).difference(rechecked)}
     for symbol, entry in entry_headers(manifest).items():
-        if symbol in removed:
+        if symbol in replaced:
             continue
         if not remaining or "dependencies" not in entry:
             return set()
         remaining.difference_update(entry["definitions"])
-    for dependencies in entry_dependencies(manifest, exclude=removed):
+    for dependencies in entry_dependencies(manifest, exclude=replaced):
         remaining.difference_update(".".join(ref[:2]) for refs in dependencies.values() for _, ref in refs)
         if not remaining:
             break
@@ -222,19 +222,53 @@ def _match_dispatch(old, part, mapping):
     return targets
 
 
-def _entry_dependencies(entry, helpers):
+def _applied_calls(old, part, mapping):
+    """Match a fresh caller to the typed implementation selected at load time."""
+    if old.index["version"] != 5 or part.index["version"] != 5:
+        return {}
+    active = json.loads(old.archive.source.read("value_implementations.json"))
+    if not active or json.loads(part.archive.source.read("value_implementations.json")):
+        return {}
+    previous = json.loads(old.archive.source.read("value_routes.json"))
+    current = json.loads(part.archive.source.read("value_routes.json"))
+
+    def calls(routes, implementations):
+        result = defaultdict(list)
+        for abi, units in routes.items():
+            for unit, symbols in units.items():
+                for symbol in symbols:
+                    result[symbol].append((abi, implementations.get(abi, unit)))
+        return result
+
+    matches = defaultdict(set)
+    for name, implementations in active.items():
+        before = calls(previous.get(name, {}), implementations)
+        after = calls(current.get(name, {}), {})
+        for symbol, uses in before.items():
+            # The new capture must independently prove every ABI and body.
+            # An inline call has no complete route and cannot match.
+            if (symbol in mapping and any(abi in implementations for abi, _ in uses)
+                    and sorted(uses) == sorted(after.get(mapping[symbol], ()))):
+                matches[symbol].add(name)
+    return matches
+
+
+def _entry_dependencies(entry, helpers, applied=(), formula_calls=()):
     dependencies = dict(entry.get("dependencies", {}))
     for kind in ("functions", "methods"):
         if kind in dependencies:
-            dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in helpers else ref)
-                                  for name, ref in dependencies[kind]]
+            allowed = set(helpers).union(applied) if kind == "functions" else helpers
+            dependencies[kind] = [(name, ref[:2] if ".".join(ref[:2]) in allowed else ref)
+                                  for name, ref in dependencies[kind]
+                                  if not (kind == "functions" and name == ref[1]
+                                          and ".".join(ref[:2]) in formula_calls)]
     return dependencies
 
 
-def _same_call_dependencies(old, part, left, right, helpers):
+def _same_call_dependencies(old, part, left, right, helpers, applied=(), formula_calls=()):
     """Compare a rebuilt entry with the implementations its predecessor actually used."""
-    prior = _entry_dependencies(left, helpers)
-    current = _entry_dependencies(right, helpers)
+    prior = _entry_dependencies(left, helpers, applied, formula_calls)
+    current = _entry_dependencies(right, helpers, applied, formula_calls)
     if prior == current:
         return True
     # Only a standalone value edit leaves the producer's source observation
@@ -300,7 +334,8 @@ def _same_field_slots(before, after, schema):
         for a, b in zip(before, after))
 
 
-def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers):
+def replacement_symbols(old, part, definitions, deps, current_deps, kernels, helpers, *, formula_calls=(),
+                        recorded=False):
     for name in kernels.union(helpers):
         if deps["rejected"].get(name, []) != current_deps["rejected"].get(name, []):
             raise SliceUnavailable("Changed rejected configurations for " + name)
@@ -309,6 +344,8 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
     after = _captured_entries(part, updated, current_deps)
     field_edit = before.keys() != after.keys()
     if field_edit:
+        if formula_calls:
+            raise SliceUnavailable("Changed resource binding alongside a device call")
         before = _public_variants(old, definitions, deps, kernels) if not helpers else {}
         after = _public_variants(part, updated, current_deps, kernels) if before else {}
         if not before or before.keys() != after.keys():
@@ -319,9 +356,15 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             if any(prior.get(k) != v for k, v in part.manifest.get(table, {}).items()):
                 raise SliceUnavailable("Changed resource declarations in " + table)
     mapping = {s: after[k] for k, s in before.items()}
+    applied = None
     for s, new in mapping.items():
         left, right = old.manifest["entries"][s], part.manifest["entries"][new]
         replaced = {"symbol", "dependencies"}
+        if formula_calls and not recorded:
+            # Outlining can change compiler-proven reads to opaque accesses.
+            # Publish the fresh effects with the entry. The caller has ruled
+            # out inventory observers and checks all other symbol bindings.
+            replaced.add("resource_effects")
         if field_edit:
             if left["captures"] == right["captures"] and deps["captures"][s] != current_deps["captures"][new]:
                 raise SliceUnavailable("Changed capture inputs for " + left["definition"])
@@ -329,8 +372,14 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             schema = part.manifest.get("owners", {}).get(owner, {})
             if _same_field_slots(left["captures"], right["captures"], schema):
                 replaced.add("captures")
+        # A standalone edit leaves the old function reference in the entry.
+        # Compare live implementations only for an otherwise unchanged ABI.
+        if (applied is None and not field_edit and kernels and not helpers
+                and left.get("dependencies") != right.get("dependencies")):
+            applied = _applied_calls(old, part, mapping)
+        matching = applied.get(s, ()) if applied else ()
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
-                or not _same_call_dependencies(old, part, left, right, helpers)
+                or not _same_call_dependencies(old, part, left, right, helpers, matching, formula_calls)
                 or new != s and new in old.manifest["entries"]):
             raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

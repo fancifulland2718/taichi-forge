@@ -10,6 +10,8 @@ import ast
 import copy
 from itertools import chain
 
+from taichi_forge_build._scalar_ops import BOUND_OPS, SCALAR_OPS
+
 
 def _bound(node, descriptor_bound=None):
     if isinstance(node, ast.Subscript):
@@ -132,7 +134,7 @@ def guarded_range_bound(node, kind):
         return guarded_range_bound(node.left, kind) and guarded_range_bound(node.right, kind)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         return guarded_range_bound(node.operand, kind)
-    if (isinstance(node, ast.Call) and kind(node.func) in ('min', 'max')
+    if (isinstance(node, ast.Call) and kind(node.func) in BOUND_OPS
             and not node.keywords and node.args):
         return all(guarded_range_bound(arg, kind) for arg in node.args)
     return False
@@ -154,7 +156,7 @@ def scalar_expression(node, kind, helpers=()):
     if isinstance(node, ast.Compare):
         return (all(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for op in node.ops)
                 and all(scalar_expression(item, kind, helpers) for item in (node.left, *node.comparators)))
-    if isinstance(node, ast.Call) and (kind(node.func) in ('min', 'max', 'cast', 'abs')
+    if isinstance(node, ast.Call) and (kind(node.func) in SCALAR_OPS
                                        or helper_call_name(node) in helpers):
         return (all(scalar_expression(arg, kind, helpers) for arg in node.args)
                 and all(kw.arg is not None and scalar_expression(kw.value, kind, helpers)

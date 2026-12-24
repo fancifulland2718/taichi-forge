@@ -391,6 +391,68 @@ import my_engine
 ti.aot.export_package(my_engine, "dist/my_engine_cuda", arch="cuda")
 ```
 
+## Template arguments from model calls
+
+Suppose a model kernel `read(self, x: ti.i32, policy: ti.template(), diagnostics: ti.template())`
+reads a field on the model. Its only calls in the package come from these Host methods.
+
+```python
+def report(self, x):
+    return self.read(x, 1, True)
+
+def step(self, x):
+    return self.read(x, 3, False)
+```
+
+The unified package gets the pairs `(1, True)` and `(3, False)` directly from
+these calls. The export script needs no separate list of choices. The value
+of `x` can vary on each call. The package checks the template arguments as a
+pair, so it rejects `model.read(x, 3, True)`. To use that pair, include the
+corresponding call in the model.
+
+For a Host method that calls `self.read(5, 1, True)`, changing only `5` to
+`7` can reuse the numerical library without starting a producer worker.
+The incremental exporter checks the previous package, restores the old
+literal to compare the complete source syntax, and verifies that every
+published implementation takes `x` as an ordinary `ti.i32` value. It then
+updates the Host call and the manifest. The same check applies to a named
+argument such as `x=5`. Changing a template argument requires checking the
+call domain again. If the receiver or the parameter binding is ambiguous,
+the exporter uses normal declaration discovery.
+
+Suppose you replace `value` with `value * 2` in an assignment inside
+`if ti.static(diagnostics)` in `read`. The incremental producer can restore
+the capture for `step` if it verifies the old expression and all its bindings
+and every expansion of `read` for `step` skipped the edit. A shared inline helper
+called with both choices in one kernel must account for both paths.
+Changing the condition requires a fresh check.
+
+A Host loop can express the same two pairs. For example, you can replace
+`report` and `step` with these methods.
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((1, True), (3, False), (1, True)):
+        result.append(self.dispatch(x, row))
+    return result
+
+def dispatch(self, x, row):
+    policy, diagnostics = row
+    return self.read(x, policy, diagnostics)
+```
+
+The loop calls `read` three times in order. The repeated pair shares one
+specialization. For a row of scalar literals, the helper can unpack the
+parameter directly or use fixed positions such as `row[0]` and `row[1]`.
+Keep the row immutable and match the unpacking width. If an input comes
+from runtime data, the exporter cannot use this loop alone to establish
+all the template choices.
+
+This example relies on calls in the model definition. Running JIT examples or passing
+`template_args` to `Module.add_kernel` does not declare a free function's
+open template domain for `export_package`.
+
 ## Model inputs and resources
 
 Use `scope.value("mask", ti.u32, affects_plan=True, kernel_only=True)` for a
@@ -431,9 +493,29 @@ unreachable combination before capturing kernels and retain all three legal conf
 A conditional domain can depend on several previously declared unconditional booleans.
 For example, `scope.static("grouped", choices=(True,) if self.plastic or self.liquid else (False,))`
 preserves all four input combinations and derives the grouping flag. A conjunction works
-the same way. Each arm supplies a nonempty sequence of distinct boolean literals.
+the same way. Use `not` on individual flags or the whole condition. For example,
+`scope.static("single", choices=(False, True) if self.enabled and not self.robust else (False,))`
+allows single precision only when enabled and outside robust mode. Each arm supplies a
+nonempty sequence of distinct boolean literals. Keep one connective (`and` or `or`) per condition.
 
-For a typed owner input bound by `scope.source = source`, a consumer can declare
+After binding `scope.source = source`, a condition can also read a declared boolean static
+through the input owner. For example, `scope.static("use_extra", choices=(False, True) if self.source.storage.heavy else (False,))`
+allows an optional read only for storage that provides it. Both domains must differ. The restriction
+applies only to this consumer. If storage exists only when `self.source.present` is true, use
+`self.source.present and self.source.storage.heavy`. Export checks reads in Python short-circuit
+order and rejects the reverse order because it reads storage before proving its presence.
+
+Planning code and resource declarations can share a plain module-level function. For example, define
+`def allowed(enabled, robust): return enabled and not robust` and declare
+`scope.static("single", choices=(False, True) if allowed(self.enabled, self.robust) else (False,))`.
+Construction calls the function normally. Export analyzes a single return statement under the same
+boolean rules. Call the function by name with positional arguments, use each parameter once and
+omit decorators, defaults and closures. Python evaluates every argument before entering the function.
+For multiple arguments, use unconditional boolean statics directly on the current owner. The first
+argument cannot guard a read in the second. A single argument can follow an input path whose
+presence is already established before the call.
+
+For a fixed restriction on a typed input, a consumer can declare
 `scope.owner_static("source", "storage.adaptive", choices=(False,))`.
 The path follows unconditional owner links to an existing static option. Construction
 checks the value and the producer narrows that consumer's choices before numerical capture.

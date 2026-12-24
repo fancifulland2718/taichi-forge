@@ -408,7 +408,10 @@ def _producer_inputs(previous, current, *, unified):
             if unified and module is taichi_forge and (name in _DECLARATION_PASSES or name.startswith("examples/")):
                 continue
             digest = unchanged_file_digest(path, previous, current)
-            files[name] = source_identity(path, name, digest, current, capture=True) if unified else digest
+            if unified:
+                digest = source_identity(path, name, digest, current, capture=True,
+                                         runtime=module is taichi_forge_runtime)
+            files[name] = digest
         result[module.__name__] = value_digest(files)
     native = getattr(utils, "_loaded_native_runtime_path", None)
     if not native:
@@ -439,6 +442,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
+        self.inactive_rejection_hits = 0
         self.unreplayable_callables = set()
         self.layout_records = {}
         self._layout_keys = {}
@@ -791,6 +795,7 @@ class PackageBuildCache:
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._component import _DefinitionMissingResource
         from ._package_capture_cache import matches, matches_variant, thaw_missing
+        from ._package_branch_inputs import restore_inactive
 
         history = self.previous.get("rejections")
         records = history.get(scope.key) if isinstance(history, dict) else None
@@ -816,8 +821,13 @@ class PackageBuildCache:
                     continue
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
-                prior_syntax = self.relinker.rejected_changes(facts, observed) if self.relinker else None
+                helper_changes = self.relinker.rejected_changes(facts, observed) if self.relinker else None
                 portable = self.build_settings["artifact_format"] == "unified-bc-library"
+                prior_syntax = helper_changes
+                if portable and not helper_changes and facts.get("inactive_thresholds"):
+                    # Only decisions made before the first missing resource
+                    # are available. Revalidate that same absence below.
+                    prior_syntax = restore_inactive(observed, facts, self.capture_syntax)
                 allocation_updates = {} if portable else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
@@ -837,8 +847,12 @@ class PackageBuildCache:
                 compressed = zlib.compress(payload, 1)
                 digest = _capture_digest(scope.key, "missing", compressed)
                 record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
-                if prior_syntax:
+                if helper_changes:
                     self.relinker.rejections += 1
+                elif prior_syntax and digest not in self.rejections.get(scope.key, ()):
+                    # Family replay can revisit a prefix during exploration.
+                    # Count the verified observation only once.
+                    self.inactive_rejection_hits += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.
@@ -883,6 +897,7 @@ class PackageBuildCache:
     def restore_capture(self, compilation, component, owner, kernel, signature, resources, layouts, *, cached_entry=None):
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._package_capture_cache import matches, matches_variant, thaw
+        from ._package_branch_inputs import restore_inactive
         from ._package_compilation import definition_symbol
 
         scope = compilation.capture_scope
@@ -926,10 +941,13 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
+                prior = None
+                if compilation.portable and not changes and facts.get("inactive_thresholds"):
+                    prior = restore_inactive(code, facts, self.capture_syntax)
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,
-                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else None):
+                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else prior):
                     continue
                 tree_ids = []
                 if fixed_bindings is not None:
@@ -956,7 +974,11 @@ class PackageBuildCache:
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
                     entry["contract"]["methods"] = sorted(code.methods.items())
-                if allocation_updates or changes:
+                if allocation_updates or changes or prior:
+                    if prior:
+                        # The numerical body is unchanged, but public symbols
+                        # and the next receipt must describe the edited entry.
+                        entry["contract"]["entry"] = code.entry_definition
                     if allocation_updates:
                         # Dense descriptors are part of the entry binding. Reuse
                         # its numerical unit under the updated contract's symbol.

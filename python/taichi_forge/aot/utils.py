@@ -73,11 +73,22 @@ def check_type_match(lhs, rhs):
     return describe_element_type(lhs).matches(describe_element_type(rhs))
 
 
+def _complete_ndarray(annotation):
+    descriptor = describe_annotation(annotation)
+    return descriptor.ndim is not None and descriptor.element.is_complete
+
+
 def produce_injected_args_from_template(kernel, template_args):
     injected_args = []
     required = {arg.name for arg in kernel.arguments if isinstance(arg.annotation, template_types)}
     optional = {arg.name for arg in kernel.arguments if isinstance(arg.annotation, ArgPackType)}
-    missing = sorted(required - template_args.keys())
+    # A static choice on another argument does not make a fully typed
+    # array a template. Explicit exemplars still take precedence.
+    missing = sorted(
+        arg.name for arg in kernel.arguments
+        if arg.name in required and arg.name not in template_args
+        and not (isinstance(arg.annotation, NdarrayType) and _complete_ndarray(arg.annotation))
+    )
     unexpected = sorted(template_args.keys() - required - optional)
     if missing or unexpected:
         raise TaichiCompilationError(
@@ -85,12 +96,12 @@ def produce_injected_args_from_template(kernel, template_args):
         )
     for arg in kernel.arguments:
         anno = arg.annotation
-        if isinstance(anno, template_types):
-            injected_args.append(template_args[arg.name])
-        elif isinstance(anno, ArgPackType):
+        if isinstance(anno, (NdarrayType, ArgPackType)):
             injected_args.append(
                 template_args[arg.name] if arg.name in template_args else _produce_injected_arg(arg)
             )
+        elif isinstance(anno, template_types):
+            injected_args.append(template_args[arg.name])
         elif isinstance(anno, AccelerationStructureType):
             injected_args.append(None)
         elif isinstance(anno, TextureCollectionType):
@@ -116,13 +127,11 @@ def _produce_injected_argpack(annotation, name, symbolic_arg=None):
     entries = {}
     for member, dtype in annotation.members.items():
         path = f"{name}.{member}"
-        if isinstance(dtype, NdarrayType) and symbols is None:
-            descriptor = describe_annotation(dtype)
-            if descriptor.ndim is None or not descriptor.element.is_complete:
-                raise TaichiCompilationError(
-                    f"AOT ArgPack member {path} needs a concrete ndarray dtype and ndim; "
-                    "provide the containing argument pack in template_args to specialize it"
-                )
+        if isinstance(dtype, NdarrayType) and symbols is None and not _complete_ndarray(dtype):
+            raise TaichiCompilationError(
+                f"AOT ArgPack member {path} needs a concrete ndarray dtype and ndim; "
+                "provide the containing argument pack in template_args to specialize it"
+            )
         symbol = symbols[member] if symbols is not None else None
         if isinstance(dtype, (MatrixType, StructType)) and symbol is not None:
             expected = describe_annotation(dtype)
