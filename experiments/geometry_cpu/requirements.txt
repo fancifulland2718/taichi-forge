@@ -1,0 +1,5 @@
+taichi-forge==0.7.2
+taichi-forge-runtime==0.7.2
+numpy==2.3.5
+scipy==1.17.0
+potpourri3d==1.4.0
