@@ -20,7 +20,7 @@ Use a configured Forge checkout with its matching native runtime, repository roo
 
 ```sh
 python python/taichi_forge/examples/features/corner_contact.py ARCH
-python -m pytest tests/python/test_geometry_surfaces.py tests/python/test_geometry_corner_witnesses.py tests/python/test_geometry_corners.py
+python -m pytest tests/python/geometry/test_geometry_surfaces.py tests/python/geometry/test_geometry_corner_witnesses.py tests/python/geometry/test_geometry_corners.py
 python benchmarks/geometry_shells.py shells.json
 python -X faulthandler -u benchmarks/geometry_corners.py ARCH check.json
 python -X faulthandler -u benchmarks/geometry_corners.py ARCH strict.json --strict

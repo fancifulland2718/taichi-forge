@@ -4,7 +4,7 @@ Use `ti.geometry.BoxIndex` when the caller already has stable spatial groups and
 
 ```sh
 python -m taichi_forge.examples.features.box_candidates cpu
-python -m pytest -q tests/python/test_geometry_box_index.py
+python -m pytest -q tests/python/geometry/test_geometry_box_index.py
 python -m benchmarks.geometry_box_index cuda boxes.json
 ```
 

@@ -51,7 +51,7 @@
 
 ## 结果与复现
 
-新增文件 `tests/python/test_ndarray_annotation_compat.py` 共 11 项：
+新增文件 `tests/python/storage/test_ndarray_annotation_compat.py` 共 11 项：
 固定起点 **9 失败、2 通过**；修复后 **11 通过**。同时测试成功调用之后换入错误参数，
 确认已有编译缓存不会绕过约束。迁移文档中的中英文示例代码相同，已独立执行通过。
 
@@ -59,12 +59,12 @@
 
 ```bash
 PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_ndarray_annotation_compat.py -q
+  python -m pytest tests/python/storage/test_ndarray_annotation_compat.py -q
 
 PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_numpy.py tests/python/test_numpy_io.py \
-  tests/python/test_ndarray.py tests/python/test_ndarray_argument_snapshot.py \
-  tests/python/test_external_storage_interop.py -q --tb=short
+  python -m pytest tests/python/interop/test_numpy.py tests/python/interop/test_numpy_io.py \
+  tests/python/storage/test_ndarray.py tests/python/storage/test_ndarray_argument_snapshot.py \
+  tests/python/interop/test_external_storage_interop.py -q --tb=short
 ```
 
 本次 Cloud 使用 `/workspace/venvs/forge/bin/python`，并设置
@@ -127,8 +127,8 @@ ti.ndarray(ti.f64, shape=3).fill(2.5)  # AttributeError: Program.fill_uint64
 
 ```bash
 PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_ndarray_annotation_compat.py \
-  tests/python/test_ndarray_runtime_errors.py -q
+  python -m pytest tests/python/storage/test_ndarray_annotation_compat.py \
+  tests/python/storage/test_ndarray_runtime_errors.py -q
 ```
 
 扩大的证据按实际运行记录，避免相加重复测试数：
@@ -250,7 +250,7 @@ Cloud 局部构建脚本是 `/workspace/scratch/native-effects/build.py`，产�
 
 ```bash
 PYTHONPATH=python TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+  python -m pytest tests/python/interop/test_readonly_numpy_kernel_boundaries.py -q --tb=short
 ```
 
 返回读取、带断言读取应正确产生输出且能重复调用；非法写入应保留原 field 和数组，
@@ -314,17 +314,17 @@ GPU／ARM 分支只有元数据及 IR 单元对照，没有设备执行或性能
 
 ```bash
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_cpu_fortran_storage.py \
-  tests/python/test_readonly_numpy_inputs.py \
-  tests/python/test_readonly_numpy_kernel_boundaries.py \
-  tests/python/test_external_array_aliases.py tests/python/test_numpy.py \
-  tests/python/test_numpy_io.py tests/python/test_ndarray.py \
-  tests/python/test_argpack.py tests/python/test_ndarray_argument_snapshot.py \
-  tests/python/test_init_state_preservation.py -q --tb=short
+  python -m pytest tests/python/storage/test_cpu_fortran_storage.py \
+  tests/python/interop/test_readonly_numpy_inputs.py \
+  tests/python/interop/test_readonly_numpy_kernel_boundaries.py \
+  tests/python/interop/test_external_array_aliases.py tests/python/interop/test_numpy.py \
+  tests/python/interop/test_numpy_io.py tests/python/storage/test_ndarray.py \
+  tests/python/storage/test_argpack.py tests/python/storage/test_ndarray_argument_snapshot.py \
+  tests/python/runtime/test_init_state_preservation.py -q --tb=short
 
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full \
-  python -m pytest tests/python/test_cpu_fortran_storage.py \
-  tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+  python -m pytest tests/python/storage/test_cpu_fortran_storage.py \
+  tests/python/interop/test_readonly_numpy_kernel_boundaries.py -q --tb=short
 ```
 
 此 Cloud 的环境封装为 `/workspace/scratch/run-cpu-validation.sh`；缓存探针为
@@ -363,7 +363,7 @@ CPU cache schema 从 107 升为 108，GPU 保持 106 和原有 side-effect 判�
 缺失，日志 `readonly-real-func-related.log` 保留。最终命令只排除此项，没有增加 skip／xfail，
 也没有混入发行 runtime 来宣称匹配构建通过。
 
-新回归 `tests/python/test_readonly_numpy_real_func.py` 覆盖嵌套调用、结构体参数展开、
+新回归 `tests/python/interop/test_readonly_numpy_real_func.py` 覆盖嵌套调用、结构体参数展开、
 不同调用点的参数重排与多重角色、矩阵返回／mmap、ArgPack 和不同布局只读别名。
 失败前 field=19、原数组及前一个函数调用的输出保持不变；改成可写实参后同一 kernel
 继续执行。dense vector field 连续两次累加得到期望结果。Graph 回归同时验证完整
@@ -371,17 +371,17 @@ CPU cache schema 从 107 升为 108，GPU 保持 106 和原有 side-effect 判�
 
 ```bash
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest tests/python/test_readonly_numpy_real_func.py \
-  tests/python/test_graph_resource_effects.py tests/python/test_real_func_field_binding.py \
-  tests/python/test_real_func_return_lifetime.py tests/python/test_function.py \
-  tests/python/test_cpu_fortran_storage.py tests/python/test_readonly_numpy_inputs.py \
-  tests/python/test_readonly_numpy_kernel_boundaries.py \
+  python -m pytest tests/python/interop/test_readonly_numpy_real_func.py \
+  tests/python/graph/test_graph_resource_effects.py tests/python/kernels/test_real_func_field_binding.py \
+  tests/python/kernels/test_real_func_return_lifetime.py tests/python/kernels/test_function.py \
+  tests/python/storage/test_cpu_fortran_storage.py tests/python/interop/test_readonly_numpy_inputs.py \
+  tests/python/interop/test_readonly_numpy_kernel_boundaries.py \
   -k 'not test_real_function_bodies_distinguish_memory_and_aot_code_identity' -q --tb=short
 
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_COMPILE_TIER=full \
-  python -m pytest tests/python/test_readonly_numpy_real_func.py \
-  tests/python/test_cpu_fortran_storage.py \
-  tests/python/test_readonly_numpy_kernel_boundaries.py -q --tb=short
+  python -m pytest tests/python/interop/test_readonly_numpy_real_func.py \
+  tests/python/storage/test_cpu_fortran_storage.py \
+  tests/python/interop/test_readonly_numpy_kernel_boundaries.py -q --tb=short
 ```
 
 本环境使用同一个 `/workspace/scratch/run-cpu-validation.sh`，独立缓存探针为
@@ -431,14 +431,14 @@ kernel 与签名，并在同一会话继续 JIT 执行得到 `[3, 4, 5, 6]`；�
 ```bash
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
   python -m pytest -q \
-  tests/python/test_aot_unified_bitcode.py::test_unified_cpu_export_without_standalone_runtime \
-  tests/python/test_aot.py::test_llvm_aot_declares_bitcode_payload \
-  tests/python/test_aot.py::test_llvm_aot_dense_resource_contract \
-  tests/python/test_storage_view.py::test_storage_view_describes_existing_dense_storage_without_copy \
-  tests/python/test_storage_view.py::test_storage_view_shadow_checks_existing_algorithm_descriptors \
-  tests/python/test_external_array_aliases.py tests/python/test_readonly_numpy_real_func.py \
-  tests/python/test_readonly_numpy_kernel_boundaries.py \
-  tests/python/test_init_state_preservation.py tests/python/test_field_creation_recovery.py
+  tests/python/aot/compilation/test_aot_unified_bitcode.py::test_unified_cpu_export_without_standalone_runtime \
+  tests/python/aot/execution/test_aot.py::test_llvm_aot_declares_bitcode_payload \
+  tests/python/aot/execution/test_aot.py::test_llvm_aot_dense_resource_contract \
+  tests/python/storage/test_storage_view.py::test_storage_view_describes_existing_dense_storage_without_copy \
+  tests/python/storage/test_storage_view.py::test_storage_view_shadow_checks_existing_algorithm_descriptors \
+  tests/python/interop/test_external_array_aliases.py tests/python/interop/test_readonly_numpy_real_func.py \
+  tests/python/interop/test_readonly_numpy_kernel_boundaries.py \
+  tests/python/runtime/test_init_state_preservation.py tests/python/storage/test_field_creation_recovery.py
 ```
 
 配置脚本、前后证据、补丁和 SHA-256 manifest 另存于
@@ -485,9 +485,9 @@ CPU 缓存 schema 从 108 升为 109，GPU 保持 106。
 
 ```bash
 PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu TI_OFFLINE_CACHE=0 \
-  python -m pytest -q tests/python/test_readonly_numpy_reference_ad.py
+  python -m pytest -q tests/python/interop/test_readonly_numpy_reference_ad.py
 TI_COMPILE_TIER=full PYTHONPATH=python:packaging/runtime/src TI_WANTED_ARCHS=cpu \
-  python -m pytest -q tests/python/test_readonly_numpy_reference_ad.py
+  python -m pytest -q tests/python/interop/test_readonly_numpy_reference_ad.py
 ```
 
 ### 编译与调用成本
@@ -637,14 +637,14 @@ SPIR-V/Vulkan 经 `compile_to_executable` 进入同一 AD 变换。新增测试�
 
 ```bash
 bash /workspace/artifacts/cpu-aot-validation/run-validation.sh -m pytest -q \
-  tests/python/test_ad_external_fwd.py tests/python/test_ad_basics_fwd.py \
-  tests/python/test_ad_atomic_fwd.py tests/python/test_ad_local_matrix_fwd.py \
-  tests/python/test_ad_unary_boundary_fwd.py \
-  tests/python/test_ad_ndarray.py::test_ndarray_needs_grad_false
+  tests/python/autodiff/test_ad_external_fwd.py tests/python/autodiff/test_ad_basics_fwd.py \
+  tests/python/autodiff/test_ad_atomic_fwd.py tests/python/autodiff/test_ad_local_matrix_fwd.py \
+  tests/python/autodiff/test_ad_unary_boundary_fwd.py \
+  tests/python/autodiff/test_ad_ndarray.py::test_ndarray_needs_grad_false
 ```
 
 有对应设备与构建时，可用 `TI_WANTED_ARCHS=cuda` 或 `TI_WANTED_ARCHS=vulkan`
-直接运行 `tests/python/test_ad_external_fwd.py`；不要使用上面的 CPU 限定 wrapper。
+直接运行 `tests/python/autodiff/test_ad_external_fwd.py`；不要使用上面的 CPU 限定 wrapper。
 
 编译成本采用同一修复后原生库、256 元素的等价 field／ndarray 系数计算，各跑三个
 新进程。首次 `cpp.ir.autodiff.transform` 中位数为 0.379／0.414 ms，首次 FwdMode

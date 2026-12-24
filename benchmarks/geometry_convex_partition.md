@@ -36,7 +36,7 @@ and candidate capacities. Recompute the decomposition if the scaled geometry,
 topology or error policy changes.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_convex_partition.py
+python -m pytest -q tests/python/geometry/test_geometry_convex_partition.py
 python -m benchmarks.geometry_convex_partition --arch cpu
 python -m benchmarks.geometry_convex_partition --arch cuda
 python -m benchmarks.geometry_convex_partition --arch vulkan

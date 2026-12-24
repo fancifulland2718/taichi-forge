@@ -3,7 +3,7 @@
 Run `python -m benchmarks.geometry_mixed_pick cuda` with the checkout on
 PYTHONPATH. Substitute `cpu` or `vulkan` to select another device. The
 example uses native f64 with fast math and architecture fallback disabled.
-Run `python -m pytest tests/python/test_geometry_mixed_pick.py` for the
+Run `python -m pytest tests/python/geometry/test_geometry_mixed_pick.py` for the
 adversarial cases.
 
 ## Contract

@@ -3,7 +3,7 @@
 Private experiment. Use the matching runtime with the Forge checkout on the Python path.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_layers.py tests/python/test_geometry_scene.py
+python -m pytest -q tests/python/geometry/test_geometry_layers.py tests/python/geometry/test_geometry_scene.py
 python benchmarks/geometry_layers.py cpu --controls
 python benchmarks/geometry_layers.py cpu
 python benchmarks/geometry_layers.py cuda

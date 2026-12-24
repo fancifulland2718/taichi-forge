@@ -10,7 +10,7 @@ first commit of this series for the baseline. Each row tests 4,096 rays.
 The integer oracle treats the *stored* f32 values as rationals. It never
 compares a rounded depth to an interval. The two faces have opposite winding,
 with the higher ID visited first in the tree. The scan visits the lower ID first.
-The ordinary f64 linear solve is in `tests/python/test_geometry_rays.py`.
+The ordinary f64 linear solve is in `tests/python/geometry/test_geometry_rays.py`.
 
 |Backend, fast math|misses [0,2] / [0,1] / [1,2] / [1,1]|+1 ULP false accepts [0,1]|coplanar false hits (seed 21)|
 |---|---|---|---|
@@ -27,7 +27,7 @@ The next check separates membership, reported depth and source competition.
 
 ## 2. Filtered ray acceptance
 
-Rerun the same script plus `python -m pytest tests/python/test_geometry_ray_boundary.py tests/python/test_geometry_rays.py tests/python/test_geometry_sliver.py`.
+Rerun the same script plus `python -m pytest tests/python/geometry/test_geometry_ray_boundary.py tests/python/geometry/test_geometry_rays.py tests/python/geometry/test_geometry_sliver.py`.
 On CPU, CUDA and Vulkan, with fast math both on and off, each 884,736-row
 grid had zero false accepts, misses, box losses or wrong IDs in either order.
 Both independent integer seeds passed for coplanar, offset, line and edge

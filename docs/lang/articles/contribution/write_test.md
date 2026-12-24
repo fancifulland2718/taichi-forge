@@ -8,7 +8,7 @@ Normally we write functional tests in Python.
 
 - We use [pytest](https://github.com/pytest-dev/pytest) for our Python
   test infrastructure.
-- Python tests should be added to `tests/python/test_xxx.py`.
+- Put new Python tests in the relevant suite under `tests/python/<suite>/test_xxx.py`.
 
 For example, you've just added a utility function `ti.log10`. Now you
 want to write a **test** to ensure that it functions properly.
@@ -25,9 +25,9 @@ pip install -r requirements_test.txt
 
 ## Add a new test case
 
-Look into `tests/python`, see if there is already a file suitable for your
+Look into `tests/python/numerics`, see if there is already a file suitable for your
 test. If not, create a new file for it. In this case,
-let's create a new file `tests/python/test_logarithm.py` for
+let's create a new file `tests/python/numerics/test_logarithm.py` for
 simplicity.
 
 Add a function, the function name **must** start with `test_` so
@@ -62,7 +62,9 @@ def test_log10():
 ```
 
 Execute `python tests/run_tests.py logarithm`, and the functions starting with `test_` in
-`tests/python/test_logarithm.py` will be executed.
+`tests/python/numerics/test_logarithm.py` will be executed.
+
+Use a trailing slash to select an entire suite. For example, `python tests/run_tests.py graph/` runs the Graph suite, while `python tests/run_tests.py graph` selects `test_graph.py`.
 
 ## Test against multiple backends
 

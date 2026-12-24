@@ -60,7 +60,7 @@ def test_package_allocation_helpers_reject_unproven_forwarding(tmp_path, monkeyp
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_conditional_dense_layouts_share_code_and_native_rules(tmp_path, monkeypatch, placement):
     import itertools
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = CONDITIONAL_LAYOUT_SOURCE
     if placement == "conditional":

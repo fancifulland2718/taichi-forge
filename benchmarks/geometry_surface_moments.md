@@ -4,7 +4,7 @@ Run from a checkout with the matching native extension on the Python path.
 
 ```sh
 python -m taichi_forge.examples.features.surface_moments
-python -m pytest -q tests/python/test_geometry_surface_moments.py
+python -m pytest -q tests/python/geometry/test_geometry_surface_moments.py
 python -m benchmarks.geometry_surface_moments
 ```
 

@@ -21,7 +21,7 @@
   For DeviceWorklist use telemetry=False and transition_mode="direct".
   Between prepare_next and commit_next, unpack append_arguments into
   values, state, overflow, capacity and pass a separate zeroed scalar
-  i32 cursor for attempted. See tests/python/test_worklist_runs.py.
+  i32 cursor for attempted. See tests/python/algorithms/test_worklist_runs.py.
 * `device_worklist_reserve_prefix(generated, capacity, amount)` returns
   `(start, count)` for separate caller-owned payload arrays. Pass a zeroed
   scalar i32 or i64 field and i32 capacity and amount. Total demand must fit

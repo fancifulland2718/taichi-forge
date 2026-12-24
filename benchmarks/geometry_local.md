@@ -37,8 +37,8 @@ From a built checkout with the repository and its Python package importable, use
 git show dc9a0fc31:python/taichi_forge/geometry.py | Set-Content -Encoding utf8 "$env:TEMP/geometry_base.py"
 foreach ($arch in 'cpu','cuda','vulkan') {
     $env:TI_WANTED_ARCHS = $arch
-    $geo = (Get-ChildItem tests/python/test_geometry*.py).FullName
-    python -m pytest -q @geo tests/python/test_api.py tests/python/test_mesh.py tests/python/test_aot_mesh_resources.py tests/python/test_aot_graphics_mesh.py
+    $geo = (Get-ChildItem tests/python/geometry/test_geometry*.py).FullName
+    python -m pytest -q @geo tests/python/language/test_api.py tests/python/geometry/test_mesh.py tests/python/aot/storage/test_aot_mesh_resources.py tests/python/aot/graphics/test_aot_graphics_mesh.py
     python -m benchmarks.geometry_features $arch "$env:TEMP/features-$arch.json"
     python -m benchmarks.geometry_analytic_check $arch "$env:TEMP/shapes-$arch.json"
     python -m benchmarks.geometry_local $arch "$env:TEMP/local-$arch.json"

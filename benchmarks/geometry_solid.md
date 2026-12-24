@@ -116,7 +116,7 @@ A local miss never excludes another block or face. Keep this as an experiment.
 ## Measurements
 
 ```
-python -m pytest -q tests/python/test_geometry_solid.py tests/python/test_geometry_solid_screen.py
+python -m pytest -q tests/python/geometry/test_geometry_solid.py tests/python/geometry/test_geometry_solid_screen.py
 python -m benchmarks.geometry_solid cuda --seed 752309 --repeats 50
 ```
 

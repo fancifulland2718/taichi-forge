@@ -157,9 +157,9 @@ bash /workspace/artifacts/cpu-aot-validation/run-validation.sh \
 ```bash
 python /workspace/artifacts/aot-format-naming/run_probes.py
 bash /workspace/artifacts/cpu-aot-validation/run-validation.sh -m pytest -q \
-  tests/python/test_aot_artifact_format.py \
-  tests/python/test_aot_runtime_consumer.py::test_cpu_aot_real_function_references_in_standalone_process \
-  tests/python/test_aot.py::test_aot_ptx_rejects_other_backends
+  tests/python/aot/compilation/test_aot_artifact_format.py \
+  tests/python/aot/execution/test_aot_runtime_consumer.py::test_cpu_aot_real_function_references_in_standalone_process \
+  tests/python/aot/execution/test_aot.py::test_aot_ptx_rejects_other_backends
 ```
 
 上述 9 项通过，包含新旧名称的独立消费、统一包导出、包缓存命中及归档编码保留。

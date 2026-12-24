@@ -197,8 +197,8 @@ G1 独立 kernel 进度仍有上述限制；完整 G2 和 GeoPhys G3 尚未验�
 ```powershell
 $env:TI_TEST_CIG_FIXTURE = '<build>/taichi_vulkan_cig_fixture.dll'
 $env:TI_TEST_CPP_EXECUTABLE = '<build>/taichi_cuda_execution_domain_tests.exe'
-python tests/python/cuda_cig_test_owner.py tests/python/test_cuda_cig_context.py tests/python/test_cuda_cig_aot.py -v
-python -S tests/python/cuda_cig_lifetime_probe.py <AOT module> result.json 10000
+python tests/python/cuda/cuda_cig_test_owner.py tests/python/cuda/test_cuda_cig_context.py tests/python/cuda/test_cuda_cig_aot.py -v
+python -S tests/python/cuda/cuda_cig_lifetime_probe.py <AOT module> result.json 10000
 ```
 
 `test_cuda_cig_aot.py` 检查 BC、隐式／显式目标 PTX、cubin × fast/balanced/full，
@@ -209,7 +209,7 @@ CUDA driver；参数为分配类型 0/device、1/managed、2/async，随后可�
 `ordinary`。async 探针必须另起进程，因为可能破坏该 context。
 
 验证分为原生能力、Forge 数值/线程合同、固定容量寿命/稳态、GeoPhys fresh-process ABBA
-四级。`tests/python/cuda_cig_test_owner.py` 与原生 `taichi_vulkan_cig_fixture` 是独立
+四级。`tests/python/cuda/cuda_cig_test_owner.py` 与原生 `taichi_vulkan_cig_fixture` 是独立
 Vulkan 所有者夹具，不是 Flora API。将 `TI_TEST_CIG_FIXTURE` 指向该 DLL 后可运行
 `test_cuda_cig_context.py`；JIT/AOT 资格由夹具入口先配置再运行相应 pytest。
 本接口本身不构成 GeoPhys 的图像、物理或帧率验收。

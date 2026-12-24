@@ -409,7 +409,7 @@ def test_package_rejects_unproven_inherited_owner_sources(tmp_path, monkeypatch,
 def test_package_borrowed_fields_preserve_source_layout_and_instance_binding(
     tmp_path, monkeypatch, struct_member, alias_form
 ):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = BORROWED_FIELDS_SOURCE
     if struct_member:

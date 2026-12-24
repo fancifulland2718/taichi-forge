@@ -88,4 +88,4 @@ Run `python -m benchmarks.geometry_triangle_binding` for a tilted two-layer
 comparison with independent exhaustive QR projections and a force, torque
 and work check. It uses well-separated interiors. The exact ties, layout
 changes, holes, closed limits, conditioning, BVH control and device transfer
-are covered by `python -m pytest -q tests/python/test_geometry_triangle_binding.py`.
+are covered by `python -m pytest -q tests/python/geometry/test_geometry_triangle_binding.py`.

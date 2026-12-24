@@ -70,7 +70,7 @@ Preserve the original rendering and mass data independently.
 
 Run `python -m benchmarks.geometry_simplify cuda` with the checkout on
 PYTHONPATH, or replace cuda with cpu or vulkan. Use
-`python -m pytest tests/python/test_geometry_simplify.py` for regressions.
+`python -m pytest tests/python/geometry/test_geometry_simplify.py` for regressions.
 
 The 100 mm plate has a 16-sided bore. The independently injected octagon
 fills part of it. For the 0.95 mm coaxial pin the signed radial gap changes

@@ -484,12 +484,12 @@ jobs:
           if actual != (expected, os.environ["GITHUB_SHA"]):
               raise SystemExit("Installed runtime or shim differs from the selected sources")
           PY
-          python -m pytest -q -rs --junitxml=cpu-tests.xml tests/python/test_ast_template.py \
-            tests/python/test_func_inline_template.py::test_repeated_inline_calls_refresh_closure_and_static_callbacks \
-            tests/python/test_offline_cache.py::test_offline_cache_metadata_lock_recovers_after_owner_is_killed \
-            tests/python/test_offline_cache.py::test_offline_cache_per_kernel \
+          python -m pytest -q -rs --junitxml=cpu-tests.xml tests/python/language/test_ast_template.py \
+            tests/python/compilation/test_func_inline_template.py::test_repeated_inline_calls_refresh_closure_and_static_callbacks \
+            tests/python/compilation/test_offline_cache.py::test_offline_cache_metadata_lock_recovers_after_owner_is_killed \
+            tests/python/compilation/test_offline_cache.py::test_offline_cache_per_kernel \
             tests/python/aot_package/compilation/test_aot_package_incremental.py::test_frozen_structural_edits_replace_a_public_root \
-            tests/python/test_aot_cpu_owner_isolation.py -k "not cuda and not vulkan"
+            tests/python/aot/compilation/test_aot_cpu_owner_isolation.py -k "not cuda and not vulkan"
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse("cpu-tests.xml").findall(".//testcase")

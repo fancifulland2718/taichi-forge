@@ -12,7 +12,7 @@ Replace `cpu` with `cuda` or `vulkan` on a device with f64 arithmetic.
 python -m taichi_forge.examples.features.linear_contact cpu
 python -m benchmarks.geometry_linear_contact cpu sweep.json
 python -m benchmarks.geometry_linear_contact cpu strict.json --strict
-python -m pytest -q tests/python/test_geometry_linear_contact.py
+python -m pytest -q tests/python/geometry/test_geometry_linear_contact.py
 ```
 
 ## Results and failure handling

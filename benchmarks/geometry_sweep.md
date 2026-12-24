@@ -105,7 +105,7 @@ predicate. No host fallback occurs unless a nonzero budget is requested.
 ## Checks and measurements
 
 ```
-python -m pytest -q tests/python/test_geometry_sweep.py
+python -m pytest -q tests/python/geometry/test_geometry_sweep.py
 python -m benchmarks.geometry_sweep cuda --seed 940213 --repeats 50
 ```
 

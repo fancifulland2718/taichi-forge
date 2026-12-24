@@ -8,7 +8,7 @@ on the path.
 python -m benchmarks.geometry_heightfield_rays cpu
 python -m benchmarks.geometry_heightfield_rays cuda
 python -m benchmarks.geometry_heightfield_rays vulkan
-python -m pytest -q tests/python/test_geometry_heightfield_rays.py
+python -m pytest -q tests/python/geometry/test_geometry_heightfield_rays.py
 ```
 
 ```python

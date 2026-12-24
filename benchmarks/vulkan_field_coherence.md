@@ -67,7 +67,7 @@ one subfield. This keeps Coherent on the typed root and tells the runtime
 about the write when planning dependencies across dispatches. Rebuild
 existing AOT modules to update their access metadata and shaders.
 
-Run `TI_WANTED_ARCHS=vulkan python -m pytest tests/python/test_field_read_after_write.py`
+Run `TI_WANTED_ARCHS=vulkan python -m pytest tests/python/storage/test_field_read_after_write.py`
 in a Vulkan-enabled build. The packed tests keep the observer in another
 root so an ordinary store cannot mask a missing write. They verify immediate
 reloads, a later dispatch, untouched neighbors, the binding's access mask
@@ -83,7 +83,7 @@ scalarization. This applies the zero-product rule used by the algebraic
 simplifier to expressions such as `ti.zero(v[i])`. Strict floating-point
 mode keeps the multiplication, including its NaN and infinity behavior.
 Index side effects still execute. The regression in
-`tests/python/test_vulkan_dense_tensor_access.py` checks the emitted loads,
+`tests/python/vulkan/test_vulkan_dense_tensor_access.py` checks the emitted loads,
 mixed nonzero lanes and an index computed by an atomic operation.
 
 The fast path can also reuse a whole dense f32, i32 or u32 tensor after
@@ -166,9 +166,9 @@ counts decorations in separate AOT exports and saves raw JIT batch means.
 ```sh
 python benchmarks/vulkan_field_coherence.py OLD ALL SELECTIVE --rounds 30 --out large.json
 python benchmarks/vulkan_field_coherence.py OLD ALL SELECTIVE --rounds 30 --n 262144 --out small.json
-TI_WANTED_ARCHS=vulkan python -m pytest -q tests/python/test_field_read_after_write.py \
-  tests/python/test_scan.py::test_scan tests/python/test_scan.py::test_scan_with_offset \
-  tests/python/test_sort.py tests/python/test_scan_compatibility.py tests/python/test_vulkan_quantized_stores.py
+TI_WANTED_ARCHS=vulkan python -m pytest -q tests/python/storage/test_field_read_after_write.py \
+  tests/python/algorithms/test_scan.py::test_scan tests/python/algorithms/test_scan.py::test_scan_with_offset \
+  tests/python/algorithms/test_sort.py tests/python/algorithms/test_scan_compatibility.py tests/python/vulkan/test_vulkan_quantized_stores.py
 ```
 
 ### Follow-up on sparse Graph registration

@@ -14,7 +14,7 @@ Run from a checkout with a matching Forge runtime. Only the explicit comparison
 requires CoACD 1.0.14. The ordinary builder has no CoACD or NVIDIA dependency.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_convex_partition.py
+python -m pytest -q tests/python/geometry/test_geometry_convex_partition.py
 python -m benchmarks.geometry_acd_compare --arch cuda --cases plate slot 2 --rounds 5 --coacd
 python -m benchmarks.geometry_acd_compare --arch cuda --cases small --rounds 2 --coacd
 python -m benchmarks.geometry_acd_compare --arch cpu --cases convex --rounds 5 --coacd

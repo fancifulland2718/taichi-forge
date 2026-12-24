@@ -188,12 +188,12 @@ To run all the C++ and Python tests:
 - **Example 2:**
 `python tests/run_tests.py numpy_io`
   - `<filename(s)>`: Run test cases in specified files only (separated by comma).
-  - This command runs all tests in [tests/python/test_numpy_io.py](https://github.com/taichi-dev/taichi/blob/master/tests/python/test_numpy_io.py).
+  - This command runs all tests in [tests/python/interop/test_numpy_io.py](../../../../tests/python/interop/test_numpy_io.py).
 
 - **Example 3:**
 `python tests/run_tests.py linalg -k "cross or diag"`
   - `-k <key>`: Run only the tests that match the specified keys (supports expression in a key string).
-  - This command runs `test_cross()` and `test_diag()` in [tests/python/test_linalg.py](https://github.com/taichi-dev/taichi/blob/master/tests/python/test_linalg.py).
+  - This command runs `test_cross()` and `test_diag()` in [tests/python/linear_algebra/test_linalg.py](../../../../tests/python/linear_algebra/test_linalg.py).
 
 - **To show all available options**
 `python tests/run_tests.py -h`

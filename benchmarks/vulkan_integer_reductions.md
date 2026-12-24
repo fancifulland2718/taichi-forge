@@ -64,7 +64,7 @@ directories. Pin both to the same Vulkan device. Run each comparison twice
 with the runtime arguments reversed and separate output files.
 
 ```sh
-python -m pytest tests/python/test_vulkan_integer_reductions.py
+python -m pytest tests/python/vulkan/test_vulkan_integer_reductions.py
 python benchmarks/vulkan_integer_reductions.py old/native new/native --n 8388611 --rounds 24 --batch 16 --out ab.json
 python benchmarks/vulkan_integer_reductions.py new/native old/native --n 8388611 --rounds 24 --batch 16 --out ba.json
 ```

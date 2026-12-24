@@ -117,7 +117,7 @@ class Model:
 @pytest.mark.parametrize("layout", ["AOS", "SOA"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_struct_fields_keep_original_layout_and_member_paths(tmp_path, monkeypatch, layout):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = STRUCT_FIELDS_SOURCE.replace("LAYOUT", layout)
     if layout == "SOA":

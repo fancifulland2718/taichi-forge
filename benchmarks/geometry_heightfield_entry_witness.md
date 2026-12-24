@@ -101,7 +101,7 @@ The non-dyadic isolated saddle still has no certified entry.
 ## Validation and cost
 
 ```sh
-python -m pytest -q tests/python/test_geometry_heightfield_entry_witness.py
+python -m pytest -q tests/python/geometry/test_geometry_heightfield_entry_witness.py
 python -m benchmarks.geometry_heightfield_entry_reference cpu
 python -m benchmarks.geometry_heightfield_entry_witness cpu 15
 ```

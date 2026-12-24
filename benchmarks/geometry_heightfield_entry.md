@@ -76,7 +76,7 @@ unresolved. A later hit must not displace an unresolved earlier possibility.
 ## Reproduce
 
 ```sh
-python -m pytest -q tests/python/test_geometry_heightfield_entry.py
+python -m pytest -q tests/python/geometry/test_geometry_heightfield_entry.py
 python -m benchmarks.geometry_heightfield_entry cpu verify
 python -m benchmarks.geometry_heightfield_entry cpu old
 python -m benchmarks.geometry_heightfield_entry cpu new

@@ -5,7 +5,7 @@ processes for `cpu`, `cuda` and `vulkan`.
 
 ```sh
 python python/taichi_forge/examples/features/grid_filter.py cpu
-python -m pytest -q tests/python/test_geometry_grid.py tests/python/test_geometry_grid_filter.py
+python -m pytest -q tests/python/geometry/test_geometry_grid.py tests/python/geometry/test_geometry_grid_filter.py
 python -m benchmarks.geometry_grid_check cuda check.json
 python -m benchmarks.geometry_grid_check cuda strict.json --strict
 python -m benchmarks.geometry_grid cuda filters.json

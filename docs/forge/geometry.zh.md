@@ -67,8 +67,8 @@ print(distance())  # 0.5
 
 保留 `load_meta`、`generate_meta`、`_create_instance`、旧 builder 和 `MeshInstance`。在支持 `ti.extension.mesh` 的后端，`Mesh.from_mesh_instance(model, model.verts.position)` 用一次 mesh-for 取得 CV 或 FV 的全局 ID，读回连接表并建立独立快照，不读回借用的位置。省略位置则复制文件中的初值。重排代理在索引和整表导入导出时应用 g2r，`get_member_field` 仍提供物理存储。普通几何路径不调用 mesh-for。
 
-[回归测试](../../tests/python/test_geometry.py) 覆盖新路径的 JIT、Graph 与 MeshInstance 接入。体积与接触分成两次 dispatch，测试分别检查输出和原生重放计数。当前 Vulkan 单次 dispatch 会因 `insufficient_dispatches` 回退，单看 `Graph.run` 成功不能证明发生原生重放。旧 AOT Mesh 测试覆盖关系表、属性快照和后缀梯度。新几何的 AOT 导出和反向传播尚未验证。
-[CUDA 最小复现](../../tests/python/mesh_local_vec3_probe.py) 可分别不加参数和加 `--local` 运行，对照旧 mesh-for 的向量属性缓存。在 4060 Laptop 的 CUDA 上，加开关会触发 `promoted_type` 的 f32 与 vec3 类型冲突。接入测试对标量属性使用 `mesh_local`，向量位置直接读取。
+[回归测试](../../tests/python/geometry/test_geometry.py) 覆盖新路径的 JIT、Graph 与 MeshInstance 接入。体积与接触分成两次 dispatch，测试分别检查输出和原生重放计数。当前 Vulkan 单次 dispatch 会因 `insufficient_dispatches` 回退，单看 `Graph.run` 成功不能证明发生原生重放。旧 AOT Mesh 测试覆盖关系表、属性快照和后缀梯度。新几何的 AOT 导出和反向传播尚未验证。
+[CUDA 最小复现](../../tests/python/geometry/mesh_local_vec3_probe.py) 可分别不加参数和加 `--local` 运行，对照旧 mesh-for 的向量属性缓存。在 4060 Laptop 的 CUDA 上，加开关会触发 `promoted_type` 的 f32 与 vec3 类型冲突。接入测试对标量属性使用 `mesh_local`，向量位置直接读取。
 
 ## 动态 BVH
 
@@ -92,6 +92,6 @@ print(distance())  # 0.5
 
 ## 并发与换绑
 
-[并发测试](../../tests/python/test_geometry_scatter.py) 固定命中与权重，4096 个点落在同一面或两张共享顶点的面。CPU、CUDA、Vulkan 上可精确表示的载荷逐顶点零误差。随机 f32 载荷与逐顶点 f64 累加相比，三次执行的最大分量误差低于 8.2e-5。GPU 结果随顺序有小幅变化。另查合力、偏心力矩和虚功。虚功使用设备插值速度，也包含插值舍入。
+[并发测试](../../tests/python/geometry/test_geometry_scatter.py) 固定命中与权重，4096 个点落在同一面或两张共享顶点的面。CPU、CUDA、Vulkan 上可精确表示的载荷逐顶点零误差。随机 f32 载荷与逐顶点 f64 累加相比，三次执行的最大分量误差低于 8.2e-5。GPU 结果随顺序有小幅变化。另查合力、偏心力矩和虚功。虚功使用设备插值速度，也包含插值舍入。
 
 运行 `python benchmarks/geometry_binding.py --output binding.json`。仅换位置 Ndarray，输出游标在设备递增。查询与插值两次 dispatch，每次提交前后读累计计数，省略零增量和计时字段。变形 kernel 预热后单独计数，每组三次后才读回。首个 JIT 新编译两个函数，Graph 在 JIT 之后构建。CPU 走 ordinary。4060 Laptop 的 CUDA 首轮 A/B/A 捕获两次、等待两次、重放一次，热态换绑三次 exact replay。Vulkan 首轮记录一次、修补重放两次，热态换绑重放一次、修补重放两次。两者固定 A 和原地变形各自的窗口均为三次原生重放，回退原因均为 none。热窗口未观测到额外编译、程序同步、后端等待或计数器覆盖的传输。记录和槽复用随运行时状态变化，按每次实际路径解读。

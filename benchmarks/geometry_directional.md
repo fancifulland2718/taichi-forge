@@ -70,7 +70,7 @@ reported. Tangent walls, isolated points and line-only contacts add no area.
 ## Independent checks
 
 Run `python -m benchmarks.geometry_directional cpu` or substitute `cuda` or
-`vulkan`. Run `python -m pytest -q tests/python/test_geometry_directional.py`
+`vulkan`. Run `python -m pytest -q tests/python/geometry/test_geometry_directional.py`
 for layering, seam cancellation, duplicate surfaces, crossing roofs, small
 slopes, rigid transforms, budget and degeneracy controls.
 

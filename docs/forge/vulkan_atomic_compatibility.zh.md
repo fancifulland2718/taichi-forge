@@ -72,10 +72,10 @@ update-after-bind 的 SSBO 和 1 个普通 UBO 的布局，并读回 FEM 和 MPM
 
 | 项目 | 检查方式 |
 | --- | --- |
-| 共享乘法 | `tests/python/test_shared_atomic_mul.py` 覆盖 16 组各 64 线程，核对逐组乘积及旧值，并检查模型尺寸变化。 |
-| 首错 | `GfxAotValidation.StorageLimitPreservesFirstFailureAtThirdTask` 注入第三个任务的容量不足。`tests/python/test_vulkan_aot_pipeline_errors.py` 另用不连续布局核对 C API 和 Python。 |
-| CAS32 | `tests/python/test_vulkan_cas32.py` 读取实际着色器中的存储缓冲区数量、初读和交换指令，交替冷编译与磁盘命中，逐槽检查 15、16、21、24 个缓冲区和旧值。运行测试时若已选择加零策略，常规策略仅作编译与缓存对照。 |
-| FP64 | `tests/python/test_vulkan_atomic_policy.py`、`test_aot_shared_atomic.py` 检查加、减、乘、最小、最大及可用的原生与 CAS 路径，保留共享 FP32 和缓冲区 FP64 对照。 |
-| AOT 能力 | `tests/python/test_aot_device_capabilities.py` 核对缺项和设备报告。另需使用 LX PRO 对照原生包与以 CAS 为目标重新生成的专用包。 |
+| 共享乘法 | `tests/python/parallel/test_shared_atomic_mul.py` 覆盖 16 组各 64 线程，核对逐组乘积及旧值，并检查模型尺寸变化。 |
+| 首错 | `GfxAotValidation.StorageLimitPreservesFirstFailureAtThirdTask` 注入第三个任务的容量不足。`tests/python/vulkan/test_vulkan_aot_pipeline_errors.py` 另用不连续布局核对 C API 和 Python。 |
+| CAS32 | `tests/python/vulkan/test_vulkan_cas32.py` 读取实际着色器中的存储缓冲区数量、初读和交换指令，交替冷编译与磁盘命中，逐槽检查 15、16、21、24 个缓冲区和旧值。运行测试时若已选择加零策略，常规策略仅作编译与缓存对照。 |
+| FP64 | `tests/python/vulkan/test_vulkan_atomic_policy.py`、`test_aot_shared_atomic.py` 检查加、减、乘、最小、最大及可用的原生与 CAS 路径，保留共享 FP32 和缓冲区 FP64 对照。 |
+| AOT 能力 | `tests/python/aot/execution/test_aot_device_capabilities.py` 核对缺项和设备报告。另需使用 LX PRO 对照原生包与以 CAS 为目标重新生成的专用包。 |
 
 还需在原机使用原始 8 粒子输入、步序和参考轨迹逐步回放 100 步，检查非有限值、最大速度误差和首次偏离。这里的逐槽计数不能替代该回放。独立 Vulkan 程序的 258 个 SSBO 管线异常仍单独跟踪。

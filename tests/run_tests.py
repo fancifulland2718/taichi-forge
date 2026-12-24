@@ -18,26 +18,27 @@ def _test_python(args, default_dir="python"):
     if args.files:
         # run individual tests
         for f in args.files:
-            # Accept relative paths and preserve short names for grouped tests.
+            # A trailing slash selects the whole suite even when a short file
+            # name matches it (e.g. graph/ versus graph).
             directory, name = os.path.split(f)
-            if os.path.isdir(os.path.join(test_dir, f)):
-                pytest_args.append(os.path.join(test_dir, f))
+            requested = Path(test_dir) / f
+            if requested.is_dir() and (directory or f == "aot_package"):
+                pytest_args.append(str(requested))
                 continue
             if not name.startswith("test_"):
                 name = "test_" + name
             if not name.endswith((".py", ".ipynb")):
                 name += ".py"
-            file = os.path.join(test_dir, directory, name)
-            if not directory and not os.path.exists(file):
-                suite = os.path.join(test_dir, os.path.splitext(name)[0][len("test_"):])
-                if os.path.isdir(suite):
-                    file = suite
+            file = Path(test_dir) / directory / name
+            if not directory and not file.is_file():
+                matches = list(Path(test_dir).rglob(name))
+                if not matches and requested.is_dir():
+                    file = requested
                 else:
-                    matches = list(Path(test_dir).rglob(name))
                     assert len(matches) == 1, f"Expected one test named {name}, found {matches}"
-                    file = str(matches[0])
-            assert os.path.exists(file), f"Test {f} does not exist."
-            pytest_args.append(file)
+                    file = matches[0]
+            assert file.exists(), f"Test {f} does not exist."
+            pytest_args.append(str(file))
     else:
         # run all the tests
         pytest_args = [test_dir]

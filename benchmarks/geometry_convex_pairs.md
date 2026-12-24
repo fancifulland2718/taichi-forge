@@ -3,7 +3,7 @@
 Private experiment for offline checks. Run in a source checkout with its matching runtime.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_convex_pairs.py
+python -m pytest -q tests/python/geometry/test_geometry_convex_pairs.py
 python benchmarks/geometry_convex_pairs.py cpu --quick
 python benchmarks/geometry_convex_pairs.py cpu --audit-all
 python benchmarks/geometry_convex_pairs.py cuda --audit-all

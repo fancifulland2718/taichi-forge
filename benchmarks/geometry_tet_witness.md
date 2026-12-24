@@ -64,7 +64,7 @@ print(len(raw), len(rows), rows[0].gap, speed, nodal[:, 2])
 ## Reproduction
 
 Run `python -m benchmarks.geometry_tet_witness cpu --reps 32` or use
-`cuda` or `vulkan`. Run `python -m pytest -q tests/python/test_geometry_tet_witness.py`
+`cuda` or `vulkan`. Run `python -m pytest -q tests/python/geometry/test_geometry_tet_witness.py`
 for incidence, constrained work, re-triangulation, physical permutations,
 coincident components, capacity and stale-write checks.
 

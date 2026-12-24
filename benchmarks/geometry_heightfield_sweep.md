@@ -56,7 +56,7 @@ a separate caller decision. Replacing the table invalidates the batch.
 ## Reproduction
 
 ```sh
-python -m pytest -q tests/python/test_geometry_heightfield_sweep.py
+python -m pytest -q tests/python/geometry/test_geometry_heightfield_sweep.py
 python -m benchmarks.geometry_heightfield_prefix
 python -m benchmarks.geometry_heightfield_sweep cpu 5
 python -m benchmarks.geometry_heightfield_sweep cpu 50 --threshold-only

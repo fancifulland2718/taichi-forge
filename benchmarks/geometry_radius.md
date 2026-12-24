@@ -78,7 +78,7 @@ print(m.cache())          # 6 directed neighbors
 
 ## Checks and decision boundary
 
-Run `python -m pytest -q tests/python/test_geometry_radius.py` and
+Run `python -m pytest -q tests/python/geometry/test_geometry_radius.py` and
 `python -m benchmarks.geometry_radius cuda` (or cpu, vulkan).
 The benchmark compares all pairs, direct bucket traversal and cached
 neighbors. It computes the weighted mean and covariance of offsets divided

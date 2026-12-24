@@ -73,13 +73,13 @@ state, lo, hi, axis, a, b, ia, ib, w, calls, reason, error = (
   5 表示支撑重复或单纯形停滞，7 表示数值不一致。置位 `reason & 8` 表示某侧没有找到稳定的满秩仿射基。
   判定阈值时读 `state`，不能仅看停止原因。
 
-[回归用例](../../tests/python/test_geometry_convex_bounds.py) 包含独立距离参考、交换对称性和动态容量组件。
+[回归用例](../../tests/python/geometry/test_geometry_convex_bounds.py) 包含独立距离参考、交换对称性和动态容量组件。
 原生 AOT 将设备函数放在正常 kernel 里，按组件入口导出。示例中的 Vulkan f64 存储还需要
 `spirv_has_float64` 与 `spirv_has_int64`。组件导出和加载需匹配目标后端。
 
 ## 原名单中仍含实验能力的六个入口
 
-下表按建议的整理顺序排列。测试名均对应 `tests/python/test_geometry_<名称>.py`。
+下表按建议的整理顺序排列。测试名均对应 `tests/python/geometry/test_geometry_<名称>.py`。
 
 | 入口 | 已有依据 | 建议保留的边界和下一项判据 |
 | --- | --- | --- |
@@ -103,7 +103,7 @@ state, lo, hi, axis, a, b, ia, ib, w, calls, reason, error = (
 在本机 RTX 4060 Laptop 的 CUDA、Vulkan 和 x64 CPU 上关闭 fast_math 复核上述两个测试。
 
 ```sh
-python -m pytest -q tests/python/test_geometry_camera.py tests/python/test_geometry_world_surface.py -k "inverse_residual or exhausted_epoch"
+python -m pytest -q tests/python/geometry/test_geometry_camera.py tests/python/geometry/test_geometry_world_surface.py -k "inverse_residual or exhausted_epoch"
 ```
 
 ## Geometry 以外

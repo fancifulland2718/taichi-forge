@@ -1,7 +1,7 @@
 # Reading one completed table of geometry rows
 
 Run `python -m benchmarks.geometry_row_snapshot cuda` (also `cpu` or
-`vulkan`) and `python -m pytest -q tests/python/test_geometry_row_snapshot.py`.
+`vulkan`) and `python -m pytest -q tests/python/geometry/test_geometry_row_snapshot.py`.
 This is a benchmark with synthetic fields. It adds no runtime or geometry API.
 
 ## Controls

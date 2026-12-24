@@ -72,7 +72,7 @@ def stencil_2d_sparse_bls(arch, repeat, scatter, bls, container, dtype, dsize_2d
 
     @ti.kernel
     def stencil_2d(y: ti.template(), x: ti.template()):
-        # reference: tests/python/bls_test_template.py
+        # reference: tests/python/compilation/bls_test_template.py
         if ti.static(bls and not scatter):
             ti.block_local(x)
         if ti.static(bls and scatter):

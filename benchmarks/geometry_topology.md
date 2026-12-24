@@ -57,7 +57,7 @@ Two outward unit tetrahedra on opposite sides of their common origin have 12 two
 In [surface_identity.py](../python/taichi_forge/examples/features/surface_identity.py), opposite forces at a fixed point have zero total force and moment. Incorrectly combining the two layers changes virtual work from 3 to 0. The separate chart example traces both sides of a cut and a cap across four frames and compares indexed and expanded witnesses. The largest residual was 1.20e−7 over x64, CUDA and Vulkan, with device fallback disabled. This tests fixed scatter and geometry consumers only.
 
 ```sh
-python -m pytest tests/python/test_geometry_topology.py tests/python/test_geometry_identity.py tests/python/test_geometry_identity_device.py
+python -m pytest tests/python/geometry/test_geometry_topology.py tests/python/geometry/test_geometry_identity.py tests/python/geometry/test_geometry_identity_device.py
 python python/taichi_forge/examples/features/surface_identity.py cpu
 python python/taichi_forge/examples/features/surface_identity.py cuda
 python python/taichi_forge/examples/features/surface_identity.py vulkan
@@ -84,8 +84,8 @@ One Windows CUDA regression process exited with access violation 0xC0000005 at p
 To try the same order, set TI_WANTED_ARCHS to cuda in the process environment. Use a new process for each line. Compare with PYTEST_DISABLE_PLUGIN_AUTOLOAD set to 1. The failures were intermittent.
 
 ```sh
-python -u -X faulthandler -m pytest -s -vv -p no:cacheprovider tests/python/test_geometry.py tests/python/test_geometry_topology.py tests/python/test_geometry_identity.py tests/python/test_geometry_identity_device.py tests/python/test_geometry_surfaces.py tests/python/test_geometry_corner_witnesses.py tests/python/test_geometry_corners.py tests/python/test_mesh.py tests/python/test_api.py tests/python/test_aot_mesh_resources.py tests/python/test_aot_graphics_mesh.py
-python -u -X faulthandler -m pytest -s -vv -p no:cacheprovider tests/python/test_aot_mesh_resources.py tests/python/test_aot_graphics_mesh.py::test_aot_graphics_mesh_backend_isolation
+python -u -X faulthandler -m pytest -s -vv -p no:cacheprovider tests/python/geometry/test_geometry.py tests/python/geometry/test_geometry_topology.py tests/python/geometry/test_geometry_identity.py tests/python/geometry/test_geometry_identity_device.py tests/python/geometry/test_geometry_surfaces.py tests/python/geometry/test_geometry_corner_witnesses.py tests/python/geometry/test_geometry_corners.py tests/python/geometry/test_mesh.py tests/python/language/test_api.py tests/python/aot/storage/test_aot_mesh_resources.py tests/python/aot/graphics/test_aot_graphics_mesh.py
+python -u -X faulthandler -m pytest -s -vv -p no:cacheprovider tests/python/aot/storage/test_aot_mesh_resources.py tests/python/aot/graphics/test_aot_graphics_mesh.py::test_aot_graphics_mesh_backend_isolation
 ```
 
 ```python

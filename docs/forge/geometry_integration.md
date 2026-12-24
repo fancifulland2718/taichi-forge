@@ -100,7 +100,7 @@ tension belong to the application.
 
 These functions are ordinary device helpers. The coefficient width is a
 type choice. Pass changing calibration, side and margin as runtime values
-in a JIT or AOT kernel. See `tests/python/test_geometry_aot.py` for a
+in a JIT or AOT kernel. See `tests/python/geometry/test_geometry_aot.py` for a
 frozen x64 kernel using both coefficient widths and changing inputs.
 
 ### Projection precision
@@ -304,7 +304,7 @@ P[(δb−δa)/L₀ − (δc−δb)/L₁]. A nonzero preferred angle can still pr
 a nonsmooth scalar energy there. The caller owns that decision.
 
 The [array benchmark](../../benchmarks/geometry_turn.py) measures forward products and
-Graph replay. The [curve tests](../../tests/python/test_geometry_turning_angle.py)
+Graph replay. The [curve tests](../../tests/python/geometry/test_geometry_turning_angle.py)
 reuse segments on a nonuniform spatial curve, including a reversible invalid edge.
 
 ## Experimental geometry inventory

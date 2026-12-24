@@ -40,7 +40,7 @@ python python/taichi_forge/examples/features/contact_and_ray.py cuda
 
 零方向、倒置区间、平行或共面、退化面均无有效穿越。未命中返回两编号 −1、t 正无穷、零权重和 false。遍历平行盒轴时显式检查原点，不取无穷倒数。沿主轴剪切，按投影边函数判内外，靠近共边时补偿叉积。只扩张盒的保守遍历范围，图元严格检查给定区间。最近点和射线通过编译期分派复用同一套堆序、兄弟标记和包围盒。求交依赖 f32 舍入，未保证任意病态共线、近乎平行或不可表示的端点具有精确谓词语义。
 
-[回归](../../tests/python/test_geometry_rays.py) 用独立线性求解核对斜面和方向缩放。测试中前层 t=1 被调用方拒绝后，以 `np.nextafter(t, np.float32(np.inf))` 为新下界，命中 t=2 的后层。这会跳过相同 t 的其余面，不能实现完整的多层材质过滤。示例默认按首个不透明面处理。
+[回归](../../tests/python/geometry/test_geometry_rays.py) 用独立线性求解核对斜面和方向缩放。测试中前层 t=1 被调用方拒绝后，以 `np.nextafter(t, np.float32(np.inf))` 为新下界，命中 t=2 的后层。这会跳过相同 t 的其余面，不能实现完整的多层材质过滤。示例默认按首个不透明面处理。
 
 ## GeoPhys 接入范围
 

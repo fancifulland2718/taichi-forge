@@ -66,7 +66,7 @@ device search workspace. Neither changes a collision policy.
 
 ```sh
 python -m benchmarks.geometry_acd_extrusion
-python -m pytest -q tests/python/test_geometry_acd_extrusion.py tests/python/test_geometry_convex_partition.py
+python -m pytest -q tests/python/geometry/test_geometry_acd_extrusion.py tests/python/geometry/test_geometry_convex_partition.py
 ```
 
 The 19 independently stored f32 meshes rotate the original double precision
