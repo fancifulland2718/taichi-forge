@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.algorithms import _providers
 from tests import test_utils
 
 
@@ -21,7 +22,7 @@ def test_auto_aggregation_without_buffer_float64_add(monkeypatch):
             return False
         return original(prog, name, *args)
 
-    monkeypatch.setattr(alg, "_prog_value_available", available)
+    monkeypatch.setattr(_providers, "_prog_value_available", available)
     alg.experimental_grouped_reduce(indices, values, output)
     np.testing.assert_array_equal(output.to_numpy(), [8, 2, 0])
     output.fill(3)

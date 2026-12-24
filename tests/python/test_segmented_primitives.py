@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.algorithms import _providers
 from tests import test_utils
 
 
@@ -202,7 +203,7 @@ def _disable_grouped_atomic(monkeypatch, dtype):
             return False
         return original(program, name, *args, **kwargs)
 
-    monkeypatch.setattr(impl, "_prog_value_available", unavailable)
+    monkeypatch.setattr(_providers, "_prog_value_available", unavailable)
     return prog
 
 

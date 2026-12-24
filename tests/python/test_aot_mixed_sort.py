@@ -9,6 +9,7 @@ import sys
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from tests import test_utils
 
@@ -79,7 +80,7 @@ def test_mixed_sort_export_cold_warm_and_downstream_ad(tmp_path, field_keys, mon
     def no_host(*args, **kwargs):
         raise AssertionError("Export or replay changed to host sorting")
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", no_host)
+    monkeypatch.setattr(_sort, "_host_stable_sort", no_host)
     cold = module.add_execution_plan("cold", graph, source_bindings={"mixed": mixed}, snapshot_state=True)
     assert [op["kind"] for op in json.loads(cold.to_json())["operations"]] == [
         "kernel",

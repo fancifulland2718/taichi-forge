@@ -4,6 +4,7 @@ import json
 
 import numpy as np
 import taichi_forge as ti
+from taichi_forge.algorithms import _reduce, _transform
 from tests import test_utils
 
 
@@ -35,7 +36,8 @@ def test_arithmetic_definition_reuse_without_warm_conversion(monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(algorithms, "TransformDefinition", no_conversion)
-        patch.setattr(algorithms, "ReduceDefinition", no_conversion)
+        patch.setattr(_transform, "TransformDefinition", no_conversion)
+        patch.setattr(_reduce, "ReduceDefinition", no_conversion)
         patch.setattr(NativeDefinition, "parameter_dict", no_conversion)
         patch.setattr(NativeOperationBinding, "lower", no_conversion)
         ti.algorithms.experimental_transform(src, dst, scale=1.25, bias=-0.5, workspace=transform)

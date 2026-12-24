@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.algorithms import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from tests import test_utils
 
@@ -25,7 +26,7 @@ def test_tensor_field_sort_native_cache_rebind_and_clear(n, monkeypatch):
     def no_host(*args, **kwargs):
         raise AssertionError("Native tensor Field sort downloaded its inputs")
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", no_host)
+    monkeypatch.setattr(_sort, "_host_stable_sort", no_host)
     previous = None
     for pair in (pairs[0], pairs[1], pairs[0]):
         keys, values = pair
@@ -68,7 +69,7 @@ def test_tensor_field_sort_preserves_host_choice_and_strided_fallback(monkeypatc
         calls.append(True)
         return host(*args, **kwargs)
 
-    monkeypatch.setattr(algorithms, "_host_stable_sort", observe)
+    monkeypatch.setattr(_sort, "_host_stable_sort", observe)
     for target, method, descending in (
         (keys, "auto", False),
         (compact_keys, "host_stable", False),
