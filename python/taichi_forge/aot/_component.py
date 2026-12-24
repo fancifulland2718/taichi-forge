@@ -2681,7 +2681,7 @@ class _Capture:
             returns = state.get("inferred_return") or function.return_type
             if function.classfunc and "dependencies" in state:
                 if "method_call_key" not in state:
-                    from ._package_helper_relink import method_call_key
+                    from ._package_export.compilation.helper_relink import method_call_key
                     state["method_call_key"] = method_call_key(function, args, self, state)
                 self.outlined_values.add((function, state["key"].instance_id, state["method_call_key"]))
             elif (not state["captures"] and returns and len(returns) == 1

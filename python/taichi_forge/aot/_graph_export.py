@@ -67,7 +67,7 @@ class _ExportContext(GraphLoweringContext):
         self, owner, data, *, shape, dtype=None, element_shape=(), layout=None, name=None, readonly=False, usage=None
     ):
         """Stage already frozen data; never sample a live owner during export."""
-        from taichi_forge.graph._lowering_array_data import array_resource_fields
+        from taichi_forge.graph._lowering.array_data import array_resource_fields
 
         fields = array_resource_fields(shape=shape, dtype=dtype, element_shape=element_shape, layout=layout)
         if type(data) is not bytes:
@@ -114,7 +114,7 @@ class _ExportContext(GraphLoweringContext):
         """Declare qualified provider storage; sample the complete closure once."""
         from taichi_forge.graph._native import ProviderOwnedNdarrayBinding
         from taichi_forge.lang import impl
-        from taichi_forge.graph._lowering_array_data import ArrayDataLayout, ArraySnapshot
+        from taichi_forge.graph._lowering.array_data import ArrayDataLayout, ArraySnapshot
 
         if mutable and not self.snapshot_state:
             raise TaichiRuntimeError("AOT provider workspace requires explicit snapshot_state=True at export")
@@ -245,8 +245,8 @@ def export_graph(
             binding_strategy = binding_factory._validate_aot_export(spec, graph._execution_arch)
         gradient_names = set((gradients or {}).values())
         from ._graph_source_bindings import SourceArrayBindings
-        from taichi_forge.graph._lowering_resource_sources import SourceResourceBindings
-        from taichi_forge.graph._lowering_resource_bindings import ResourceInputBindings
+        from taichi_forge.graph._lowering.resource_sources import SourceResourceBindings
+        from taichi_forge.graph._lowering.resource_bindings import ResourceInputBindings
 
         source_resources = SourceResourceBindings(source_bindings, spec.fixed_runtime_args)
         source_arrays = SourceArrayBindings(source_resources.arrays, spec.fixed_runtime_args, module)
@@ -305,7 +305,7 @@ def export_graph(
             if primal in mapped_gradients and mapped_gradients[primal] != gradient:
                 raise TaichiRuntimeError("AOT aliases of one primal must share the same gradient resource")
             mapped_gradients[primal] = gradient
-        from taichi_forge.graph._lowering_constraints import export_constraints
+        from taichi_forge.graph._lowering.constraints import export_constraints
 
         constraints = export_constraints(spec, context.binding, additional=context.binding_constraints)
         if observations is not None:

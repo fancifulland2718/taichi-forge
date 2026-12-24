@@ -129,9 +129,9 @@ def _worker(request, *, previous_declarations=None):
     from taichi_forge._lib import core
     from taichi_forge_build._build_log import build_log
     from ._package import PackageExportError, _export_package, _package_source_inputs, _preflight_package
-    from ._package_build_cache import PackageBuildCache
-    from ._package_compilation import PackageCompilation
-    from ._package_sources import shader_assets
+    from ._package_export.compilation.build_cache import PackageBuildCache
+    from ._package_export.compilation.compiler import PackageCompilation
+    from ._package_export.sources.discovery import shader_assets
 
     if not Path(core.__file__).samefile(request["compiler"]):
         raise RuntimeError("Unified production worker loaded a different compiler")
@@ -182,7 +182,7 @@ def _worker(request, *, previous_declarations=None):
     with _preflight_gc():
         replay = selection.replay if selection is not None else None
         if replay:
-            from . import _package_declaration_replay
+            from ._package_export.compilation import declaration_replay as _package_declaration_replay
 
             inputs = _package_declaration_replay.source_inputs(replay, roots, source_root, ti.cpu)
         else:
@@ -263,7 +263,7 @@ def _worker(request, *, previous_declarations=None):
     preflight = time.perf_counter()
     with PackageCompilation(portable=True) as compilation, ExitStack() as files:
         if cache is not None and cache.object_context is not None:
-            from ._package_helper_relink import HelperRelinker
+            from ._package_export.compilation.helper_relink import HelperRelinker
             proofs = previous.get("value_proofs") if selection is not None and previous else None
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files, value_proofs=proofs)
             bodies = directory.parent / "bodies"
@@ -1020,7 +1020,7 @@ def export_library(package, output, arch, caps, source_root, build_cache, *, num
                    files_only=False, distribution=None):
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._build_log import build_log
-    from ._package_sources import application_root_files, package_roots
+    from ._package_export.sources.discovery import application_root_files, package_roots
 
     log = build_log("request")
     if log:

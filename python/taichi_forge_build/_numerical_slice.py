@@ -192,7 +192,7 @@ class NumericalSlice:
     def _package_call_domain(self, local_graph, domain):
         from ._build_log import build_log
         from taichi_forge.aot._package import _preflight_package
-        from taichi_forge.aot._package_owner_graph import OwnerGraph
+        from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
         from taichi_forge.aot._unified_package import _preflight_gc
         from taichi_forge.lang import impl
 
@@ -228,7 +228,7 @@ class NumericalSlice:
                 or definition.get("closure_identity") in self.definitions)
 
     def previous_host(self, name, relative):
-        from taichi_forge.aot._package_host_source import ProjectedHost
+        from taichi_forge.aot._package_export.sources.host_source import ProjectedHost
 
         names, offsets, version, only, requirements = self.replay["sources"][name]["host"]
         source = (self.host / relative).read_bytes().decode("utf8")

@@ -25,6 +25,7 @@ from taichi_forge.algorithms._algorithms import (
     resolve_primitive_capability,
 )
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.algorithms._planning import _PRIMITIVE_SOURCE_FILES
 from taichi_forge.lang._compileiq_qualification import (
     _CompileIQFinalCandidate,
     _CompileIQSearchStage,
@@ -48,9 +49,9 @@ _RECIPE_METHODS = MappingProxyType(
 _PROVIDER_SOURCE_FILES = (
     "_compileiq_opaque.py",
     "_kernels.py",
-    "algorithms/_algorithms.py",
+    *_PRIMITIVE_SOURCE_FILES,
     "algorithms/_compileiq_opaque.py",
-    "algorithms/_primitive_capabilities.py",
+    "algorithms/_planning/_primitive_capabilities.py",
     "lang/_compileiq_qualification.py",
 )
 

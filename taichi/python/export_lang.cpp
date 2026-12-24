@@ -1,5 +1,5 @@
 // Registration order is significant for pybind types and overloads.
-#include "taichi/python/export_lang_bindings.h"
+#include "taichi/python/lang/export_lang_bindings.h"
 
 namespace taichi {
 

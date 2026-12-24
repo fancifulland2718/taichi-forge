@@ -23,7 +23,7 @@ from taichi_forge._contracts import (
     STRUCTURED_CONTROL_SCHEMA_VERSION,
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
-from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy, _RotatingChoicePolicy
+from taichi_forge.graph._control_flow._control_policy import ControlPolicy, _ObservedControlPolicy, _RotatingChoicePolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
 from taichi_forge.lang import _torch_saved, enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
@@ -85,7 +85,7 @@ from taichi_forge.graph._ir import (
     graph_ir_to_dict,
     plan_temporary_memory,
 )
-from taichi_forge.graph._submission import (
+from taichi_forge.graph._execution._submission import (
     SubmissionPacer,
     _new_submission_lane,
     _reserve_paced_submission,
@@ -105,8 +105,8 @@ from taichi_forge.graph._optimization import (
     _build_executable_optimization_space,
 )
 from taichi_forge.graph._recipes import GraphDefinition
-from ._arguments import Arg, ArgKind, flatten_args
-from ._bindings import (
+from taichi_forge.graph._construction._arguments import Arg, ArgKind, flatten_args
+from taichi_forge.graph._execution._bindings import (
     GraphBindingSet,
     GraphInvocationBatch,
     _GraphBindingPlan,
@@ -117,8 +117,8 @@ from ._bindings import (
     _graph_submission_guards,
     _snapshot_graph_binding_value,
 )
-from ._builder import _GraphAssembly
-from ._capabilities import (
+from taichi_forge.graph._construction._builder import _GraphAssembly
+from taichi_forge.graph._control_flow._capabilities import (
     _CUDA_NESTED_CONDITIONAL_ROUTE,
     _CUDA_NESTED_DEVICE_UPDATE_ROUTE,
     _CUDA_NESTED_MASKED_ROUTE,
@@ -127,7 +127,7 @@ from ._capabilities import (
     dynamic_work_capabilities,
     structured_control_capabilities,
 )
-from ._control import (
+from taichi_forge.graph._control_flow._control import (
     _CompiledIfGraphNode,
     _CompiledSequentialRegionNode,
     _CompiledSwitchGraphNode,
@@ -141,7 +141,7 @@ from ._control import (
     _try_trial_arms,
     _vulkan_compound_strategy_codes,
 )
-from ._dispatch import (
+from taichi_forge.graph._construction._dispatch import (
     BoundedDispatchCapabilities,
     BoundedDispatchHandle,
     BoundedDispatchSnapshot,
@@ -160,20 +160,20 @@ from ._dispatch import (
     segmented_dispatch_end,
     segmented_dispatch_index,
 )
-from ._dispatch_ir import (
+from taichi_forge.graph._construction._dispatch_ir import (
     _compiled_dispatch_ir_nodes,
     _decode_exact_map_partition,
     _metadata_resource_effect,
     _new_runtime_graph_builder,
     gen_cpp_kernel,
 )
-from ._fusion import (
+from taichi_forge.graph._construction._fusion import (
     _QualifiedFusionRuntimeSelector,
     _graph_fusion_group_size,
     _graph_fusion_runtime_scope,
     _graph_fusion_source_groups,
 )
-from ._instances import (
+from taichi_forge.graph._execution._instances import (
     _CudaWhileSubmissionRegion,
     _GraphExecutable,
     _GraphInstance,
@@ -184,8 +184,8 @@ from ._instances import (
     _with_probe_frame,
     _workspace_lane_configuration,
 )
-from ._kernel_recipes import _graph_memory_symbolic_abi, _kernel_task_manifests
-from ._observations import (
+from taichi_forge.graph._construction._kernel_recipes import _graph_memory_symbolic_abi, _kernel_task_manifests
+from taichi_forge.graph._execution._observations import (
     GraphObservationSnapshot,
     _GraphObservationArenaLease,
     _GroupedObservationLayout,
@@ -193,7 +193,7 @@ from ._observations import (
     _SKIP_OBSERVATION,
     _copy_observation_result,
 )
-from ._pipeline import (
+from taichi_forge.graph._construction._pipeline import (
     _discover_branch_join_sources,
     _discover_cuda_recording_partition_sources,
     _gpu_plan_logical_order,
@@ -204,7 +204,7 @@ from ._pipeline import (
     _pipeline_task_manifests,
     _structured_compiled_regions,
 )
-from ._pipeline_reports import (
+from taichi_forge.graph._reporting._pipeline_reports import (
     GraphPipelineBoundedDispatchReport,
     GraphPipelineReport,
     GraphPipelineStageReport,
@@ -213,13 +213,13 @@ from ._pipeline_reports import (
     GraphSubmissionRegionTelemetry,
     GraphSubmissionTelemetry,
 )
-from ._recording import (
+from taichi_forge.graph._construction._recording import (
     _merge_fixed_runtime_args,
     _merge_temporary_actions,
     _plain_snapshot_segment,
     _recording_dispatch_ir_nodes,
 )
-from ._replay_recipes import (
+from taichi_forge.graph._construction._replay_recipes import (
     _CONTROL_RECIPE_ROUTES,
     _clone_control_recipe_runtime_node,
     _clone_recipe_sequential,
@@ -228,7 +228,7 @@ from ._replay_recipes import (
     _record_frozen_recipe_dispatch,
     _restore_frozen_recipe_bindings,
 )
-from ._reports import (
+from taichi_forge.graph._reporting._reports import (
     GraphBranchReport,
     GraphControlFlowInvocation,
     GraphControlFlowTrace,
@@ -243,7 +243,7 @@ from ._reports import (
     _empty_backend_stats,
     _execution_report,
 )
-from ._requirements import (
+from taichi_forge.graph._construction._requirements import (
     _certify_graph_invocation_pair,
     _check_saved_graph_value,
     _describe_parallel_storage,
@@ -260,7 +260,7 @@ from ._requirements import (
     _unsupported_parallel_storage_fact,
     _workspace_concurrency_spec_eligible,
 )
-from ._runtime_nodes import (
+from taichi_forge.graph._execution._runtime_nodes import (
     _CompiledCGraphNode,
     _CompiledNativeGraphNode,
     _FrozenNativeGraphNode,
@@ -269,7 +269,7 @@ from ._runtime_nodes import (
     _RecordingDispatch,
     _optix_scene_signature,
 )
-from ._snapshot_replay import (
+from taichi_forge.graph._execution._snapshot_replay import (
     _CompiledObservationGraphNode,
     _ObservationReplay,
     _OrderedCapture,
@@ -284,7 +284,7 @@ from ._snapshot_replay import (
     _snapshot_only_dispatches,
     _vulkan_choice_recording,
 )
-from ._storage import (
+from taichi_forge.graph._execution._storage import (
     GraphOwnedNdarray,
     _GraphInternalNdarraySpec,
     _GraphOrderedTemporaryArena,
@@ -292,7 +292,7 @@ from ._storage import (
     _graph_internal_storage_bytes,
     _materialize_graph_internal_bindings,
 )
-from ._telemetry import (
+from taichi_forge.graph._reporting._telemetry import (
     _ControlFlowTraceRecorder,
     _GraphStructuredTelemetryRecorder,
     _normalize_submission_telemetry_mode,
@@ -300,7 +300,7 @@ from ._telemetry import (
     _queue_submission_delta,
     _queue_submission_snapshot,
 )
-from ._tickets import SubmissionTicket, _GraphTerminalControlReport, _GraphTerminalObservation
+from taichi_forge.graph._execution._tickets import SubmissionTicket, _GraphTerminalControlReport, _GraphTerminalObservation
 
 
 def _replay_recipe_cgraph_node(

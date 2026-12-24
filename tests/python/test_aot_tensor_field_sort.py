@@ -9,7 +9,7 @@ import sys
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.algorithms import _sort
+from taichi_forge.algorithms._operations import _sort
 from taichi_forge.algorithms import _algorithms as algorithms
 from taichi_forge.graph._native import NativeGraphExecutable, NativeGraphNode
 from tests import test_utils

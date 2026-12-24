@@ -74,7 +74,7 @@ def compile_bound_unit(source, operands, component, owner, kernel, signature, ac
         if "method_call_key" in state:
             contract = state["method_call_key"]
         else:
-            from ._package_helper_relink import method_call_key
+            from ._package_export.compilation.helper_relink import method_call_key
             contract = method_call_key(function, args, capture, state)
         if (contract is None or contract[1] is None or json.loads(contract[1]) != operands
                 or not accepts_contract(contract[0])):

@@ -4,7 +4,8 @@ import pytest
 import numpy as np
 
 import taichi_forge as ti
-from taichi_forge.algorithms import _differentiable, _providers
+from taichi_forge.algorithms._operations import _differentiable
+from taichi_forge.algorithms._planning import _providers
 import taichi_forge.algorithms._algorithms as algorithms
 import taichi_forge.algorithms._autodiff as _autodiff
 from taichi_forge.lang import impl

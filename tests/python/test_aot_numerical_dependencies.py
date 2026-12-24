@@ -165,7 +165,7 @@ def test_capture_workgroup_scan(tmp_path):
 @test_utils.test(arch=ti.cpu, offline_cache=True)
 def test_lazy_geometry_export_reuses_package_without_ignoring_rebinding(tmp_path, monkeypatch):
     """The first device lookup must not change a package's namespace digest."""
-    from taichi_forge.aot._package_build_cache import _namespace_inputs
+    from taichi_forge.aot._package_export.compilation.build_cache import _namespace_inputs
     from taichi_forge.aot._component import _module_member
     from taichi_forge.lang.kernel_impl import Kernel
 
@@ -346,7 +346,7 @@ class Body:
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_inherited_device_reads_use_the_defining_module(tmp_path, monkeypatch):
     from taichi_forge.aot._package import _preflight_package
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     base = tmp_path / "base_numerics.py"
     base.write_text("""\

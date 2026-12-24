@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.algorithms import _providers
+from taichi_forge.algorithms._planning import _providers
 from tests import test_utils
 
 
@@ -289,7 +289,7 @@ def test_segmented_integer_scan_in_place():
 @pytest.mark.parametrize("n", [128, 8192, 262144])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_shifted_global_scan_reuses_private_storage_without_narrowing(n):
-    from taichi_forge.algorithms._primitive_definitions import NATIVE_VALUE_TYPE
+    from taichi_forge.algorithms._planning._primitive_definitions import NATIVE_VALUE_TYPE
 
     if ti.cfg.arch == ti.vulkan and not ti.lang.impl.get_runtime().prog.vulkan_scan_value_type_available(
         NATIVE_VALUE_TYPE[ti.i64]

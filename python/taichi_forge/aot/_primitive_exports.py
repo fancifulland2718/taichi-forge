@@ -8,7 +8,7 @@ Only the expanded plan/code are deployed, never this registry or Python calls.
 from dataclasses import dataclass
 
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.algorithms._consecutive_definition import unique_helper
+from taichi_forge.algorithms._operations._consecutive_definition import unique_helper
 
 
 @dataclass(frozen=True)
@@ -125,7 +125,7 @@ def export_primitive(module, name, kind, version, options):
 def export_host_unique_recipes(module, sources, projections):
     """Compile the existing run-boundary helper for retained Host calls and their key types."""
     import ast
-    from ._package_types import qualified_kind
+    from ._package_export.sources.types import qualified_kind
 
     supported = {"i32", "u32", "i64", "u64"}
     required = set()

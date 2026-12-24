@@ -331,7 +331,7 @@ def test_group_cannot_be_split_or_infer_dimension_from_equal_values():
 def test_package_reuses_finalized_topology_and_rechecks_live_bindings(monkeypatch):
     from collections import Counter
     from taichi_forge.aot import _component
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     model, env = _DenseModel(7, 7), _environment()
     calls = Counter()
@@ -406,7 +406,7 @@ def test_package_reuses_finalized_topology_and_rechecks_live_bindings(monkeypatc
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_portable_member_access_reuses_only_live_native_lanes(monkeypatch):
     from taichi_forge.aot._component import _DenseLayoutValidation
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     owner, environment = _DenseModel(7, 7), _environment()
     calls = []

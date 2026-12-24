@@ -125,7 +125,7 @@ def test_sequence_scan_runtime_only_and_borrowed(tmp_path):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_sequence_scan_field_snapshot_and_downstream_ad(tmp_path, monkeypatch):
-    from taichi_forge.algorithms._segmented_definition import SegmentedDefinition
+    from taichi_forge.algorithms._operations._segmented_definition import SegmentedDefinition
 
     layout = ti.algorithms.SegmentedLayout.from_offsets(np.asarray([0, 0, 1, 3, 3, 7], np.int32), capacity=9)
     floating = ti.field(ti.f32, shape=9, offset=5)

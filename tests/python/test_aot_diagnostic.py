@@ -18,7 +18,7 @@ from tests.python.aot_scan_probe import reject
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, cpu_max_num_threads=4
 )
 def test_diagnostic_sequence_and_selected_nodes_runtime_only(tmp_path):
-    from taichi_forge.algorithms._primitive_definitions import CheckDefinition, MetricDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import CheckDefinition, MetricDefinition
     from taichi_forge.graph._native_definition import NativeOperationBinding
 
     arch = ti.lang.impl.current_cfg().arch

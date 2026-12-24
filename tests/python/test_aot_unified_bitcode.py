@@ -1815,7 +1815,7 @@ def test_slice_cache_restores_packed_units_without_authorizing_archive_reuse(tmp
 
 def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeypatch):
     import taichi_forge_runtime
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
     from taichi_forge.aot._unified_package import _restore_leaf_cache
 
     # Exercise source hashing on private compiler trees without modifying an
@@ -1826,7 +1826,8 @@ def test_unified_incremental_cache_keys_follow_compiler_stages(tmp_path, monkeyp
         (root / "aot").mkdir(parents=True)
         monkeypatch.setattr(module, "__file__", str(root / "__init__.py"))
     sources = tmp_path / ti.__name__ / "aot"
-    projection = sources / "_package_resources.py"
+    projection = sources / "_package_export/resources/declarations.py"
+    projection.parent.mkdir(parents=True)
     frontend = sources / "_component.py"
     projection.write_text("projection = 1", encoding="utf8")
     frontend.write_text("lowering = 1", encoding="utf8")
@@ -3363,7 +3364,7 @@ class Model:
 def test_unified_incremental_restores_model_workspaces(tmp_path, monkeypatch):
     import numpy as np
     from taichi_forge_runtime.aot import load_package
-    from tests.python.aot_package_resources import MODEL_LOCAL_TENSOR_SOURCE
+    from tests.python.aot_package.support.resources import MODEL_LOCAL_TENSOR_SOURCE
 
     path = tmp_path / "workspace_model.py"
     path.write_text(MODEL_LOCAL_TENSOR_SOURCE, encoding="utf8")
@@ -4533,7 +4534,7 @@ def test_unified_source_cache_selects_new_sibling_and_reuses_result(tmp_path, mo
     model.write_text(head + body, encoding="utf8")
     monkeypatch.syspath_prepend(str(src))
     monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
-    from taichi_forge.aot import _package_build_cache
+    from taichi_forge.aot._package_export.compilation import build_cache as _package_build_cache
 
     ti.init(arch=ti.cpu, offline_cache=True, offline_cache_file_path=str(tmp_path / "index"))
     root = importlib.import_module(package.name)
@@ -4579,7 +4580,7 @@ def test_unified_source_cache_selects_new_sibling_and_reuses_result(tmp_path, mo
 
 def test_relink_skips_decoding_unrelated_entry_projections(monkeypatch):
     import zlib
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
     from taichi_forge_build._kernel_update import _commit_declarations
 
     cache = object.__new__(PackageBuildCache)
@@ -4612,7 +4613,7 @@ def test_unified_link_groups_units_without_opening_contracts(tmp_path):
 
 def test_import_only_preflight_uses_cached_requests_and_refreshes_edits(tmp_path, monkeypatch):
     import ast
-    from taichi_forge.aot._package_preflight_cache import PreflightIndex
+    from taichi_forge.aot._package_export.compilation.preflight_cache import PreflightIndex
     from taichi_forge.tools import _host_inventory as inventory
 
     src = tmp_path / "src"

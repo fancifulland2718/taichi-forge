@@ -19,7 +19,7 @@ from tests.python.test_aot_component_configuration import _ConfiguredModel, _con
 def test_package_variant_frontier_keeps_one_pending_copy_per_selection(monkeypatch):
     from collections import deque
     from types import SimpleNamespace
-    from taichi_forge.aot import _package_variants as variants
+    from taichi_forge.aot._package_export.compilation import variants
     from taichi_forge_runtime._static_values import static_key
 
     queued = set()
@@ -63,7 +63,7 @@ def test_package_variant_frontier_reuses_missing_resource_proof(optional_record)
     from collections import Counter
     from types import SimpleNamespace
     from taichi_forge.aot._component import _DefinitionMissingResource
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     workspace = SimpleNamespace() if optional_record else True
@@ -100,7 +100,7 @@ def test_package_variant_frontier_reuses_missing_resource_proof(optional_record)
 
 def test_package_reference_frontier_keeps_unrelated_owners_independent():
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(flag=True, child=SimpleNamespace(parent=SimpleNamespace(flag=True)),
@@ -130,7 +130,7 @@ def test_package_reference_frontier_keeps_unrelated_owners_independent():
 @pytest.mark.parametrize("referenced", [False, True])
 def test_fixed_layout_restricts_inner_static_choices(constrained, referenced):
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(layout=constrained, events=False)
@@ -160,7 +160,7 @@ def test_fixed_layout_restricts_inner_static_choices(constrained, referenced):
 def test_static_exclusion_survives_fixing_either_layout_axis(source, dependent):
     from itertools import product
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(source=False, dependent=False)
@@ -188,7 +188,7 @@ def test_static_exclusion_survives_fixing_either_layout_axis(source, dependent):
 def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
     from itertools import product
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(a=False, b=False, c=False, grouped=False)
@@ -224,7 +224,7 @@ def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
 def test_nested_static_exclusion_requires_all_layout_premises(fixed, projection):
     from itertools import product
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(enabled=False, skip=False, mesh=False, narrow=False)
@@ -256,7 +256,7 @@ def test_nested_static_exclusion_requires_all_layout_premises(fixed, projection)
 def test_nested_group_keeps_layout_dependencies_on_replay(indirect):
     from itertools import product
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
     from taichi_forge_runtime._static_values import static_key
 
     owner = SimpleNamespace(enabled=False, a=True, b=True, grouped=True)
@@ -304,7 +304,7 @@ def test_nested_group_keeps_layout_dependencies_on_replay(indirect):
 
 def test_consumer_choices_follow_references_without_changing_the_source():
     from taichi_forge.aot._component import _capture_id
-    from taichi_forge.aot._package_variants import _consumer_schema
+    from taichi_forge.aot._package_export.compilation.variants import _consumer_schema
     from taichi_forge_runtime._static_values import static_key
 
     full = [static_key(False), static_key(True)]
@@ -324,7 +324,7 @@ def test_consumer_choices_follow_references_without_changing_the_source():
 def test_package_owner_frontier_deduplicates_shared_child_choices(monkeypatch):
     from collections import deque
     from types import SimpleNamespace
-    from taichi_forge.aot import _package_variants as variants
+    from taichi_forge.aot._package_export.compilation import variants
     from taichi_forge_runtime._static_values import static_key
 
     queued = set()

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from taichi_forge.graph._submission import (
+from taichi_forge.graph._execution._submission import (
     SubmissionPacer,
     _COMPLETION_POLL_BATCH_SIZE,
     _new_submission_lane,

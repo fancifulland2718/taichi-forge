@@ -235,8 +235,8 @@ def _materialize(spec, choice):
         _RecordingDispatch,
         gen_cpp_kernel,
     )
-    from taichi_forge.graph._segmented_reduce import _BLOCK_DIMS, _PARTIAL
-    from taichi_forge.graph._segmented_reduce_kernels import reduction_kernel
+    from taichi_forge.graph._operators._segmented_reduce import _BLOCK_DIMS, _PARTIAL
+    from taichi_forge.graph._operators._segmented_reduce_kernels import reduction_kernel
     from taichi_forge.lang import impl
     from taichi_forge.types.primitive_types import i32
 
@@ -366,7 +366,7 @@ class GraphValueFusionRecipeProvider(GraphRuntimeFragmentProvider):
 
     def _choices(self, definition):
         from taichi_forge._lib import core
-        from taichi_forge.graph._segmented_reduce import _SegmentedReductionSource
+        from taichi_forge.graph._operators._segmented_reduce import _SegmentedReductionSource
         from taichi_forge.lang import impl
 
         # Provider-local discovery memo, never a process-global executable cache.

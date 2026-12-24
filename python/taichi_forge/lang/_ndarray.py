@@ -1186,7 +1186,7 @@ class StructNdarray(Ndarray):
     def _copy_packed_host_fields(self, packed, runs, transfer, *, upload, scratch=None, scratch_idle=False):
         # Unsigned identity transfers preserve every bit, including floating
         # point payloads. Only this call has access to scratch until completion.
-        from taichi_forge.algorithms._primitive_definitions import NATIVE_VALUE_TYPE
+        from taichi_forge.algorithms._planning._primitive_definitions import NATIVE_VALUE_TYPE
 
         word = primitive_types.u32
         stride = self.numpy_dtype.itemsize

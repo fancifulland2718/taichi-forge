@@ -11,7 +11,7 @@ import taichi_forge as ti
 
 def test_borrowed_producer_records_survive_aliases_and_projection_upgrade():
     from types import SimpleNamespace
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
     from taichi_forge.lang._build_cache import value_digest
 
     cache = PackageBuildCache.__new__(PackageBuildCache)
@@ -80,7 +80,7 @@ def test_legacy_projection_refreshes_only_edited_dependencies(monkeypatch):
 
 
 def test_qualified_capture_rechecks_slots_without_dynamic_lookup(tmp_path, monkeypatch):
-    from taichi_forge.aot import _package_capture_cache as cache
+    from taichi_forge.aot._package_export.compilation import capture_cache as cache
     from taichi_forge.lang._definition import CallableDefinition
 
     path = tmp_path / "device_operands.py"
@@ -688,7 +688,7 @@ def peer(x: ti.f32) -> ti.f32:
 def test_published_function_checks_source_and_all_selected_variants(tmp_path):
     from contextlib import ExitStack
     import zipfile
-    from taichi_forge.aot._package_helper_relink import HelperRelinker, value_proof
+    from taichi_forge.aot._package_export.compilation.helper_relink import HelperRelinker, value_proof
 
     ref = ("ops", "gain", "revision")
     variants = {"f32": "a" * 64, "i32": "b" * 64}
@@ -1313,7 +1313,7 @@ def size(x: ti.i32) -> ti.i32:
 
 def test_declaration_formula_keeps_operand_kinds_and_requires_real_intrinsics():
     import ast
-    from taichi_forge.aot._package_declaration_replay import _formula_binding
+    from taichi_forge.aot._package_export.compilation.declaration_replay import _formula_binding
 
     def body_key(body, module=ti):
         node = ast.parse("def bound(x): " + body).body[0]
@@ -1515,7 +1515,7 @@ def test_active_route_proof_requires_the_same_caller_abi_and_unit():
 
 def test_local_formula_calls_require_value_inputs():
     import ast
-    from taichi_forge.aot._package_declaration_replay import _bindings
+    from taichi_forge.aot._package_export.compilation.declaration_replay import _bindings
     from taichi_forge_build._kernel_edits import dsl_modules, local_formulas, source_bodies
 
     def summary(value, *, arg="x", extra="", signature="x"):
@@ -1844,7 +1844,7 @@ def independent(x: ti.f32) -> ti.f32:
 
 
 def test_shared_formula_does_not_rebuild_peer_template_contexts(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_declaration_replay import select
+    from taichi_forge.aot._package_export.compilation.declaration_replay import select
     from taichi_forge_runtime.aot import Runtime, load_package
     from taichi_forge_runtime.aot._package_manifest import decode_manifest
 
@@ -1958,7 +1958,7 @@ class Model:
 
 def test_method_bound_outline_keeps_structural_calls_and_shadowed_names():
     import ast
-    from taichi_forge.aot._package_declaration_replay import _bindings
+    from taichi_forge.aot._package_export.compilation.declaration_replay import _bindings
     from taichi_forge_build._kernel_edits import dsl_modules, source_bodies
 
     def summary(expr, extra=""):

@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.graph import _dispatch_ir
+from taichi_forge.graph._construction import _dispatch_ir
 from tests import test_utils
 
 

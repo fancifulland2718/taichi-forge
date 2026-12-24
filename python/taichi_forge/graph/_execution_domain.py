@@ -5,11 +5,11 @@ import hashlib
 
 from taichi_forge._lib import core
 from taichi_forge.graph._lowering import GraphLoweringContext, lower_frozen_graph
-from taichi_forge.graph._lowering_array_sources import SourceArrayBindings
-from taichi_forge.graph._lowering_arrays import RetainedArrayBindings
-from taichi_forge.graph._lowering_constraints import export_constraints
-from taichi_forge.graph._lowering_resource_bindings import ResourceInputBindings
-from taichi_forge.graph._lowering_resource_sources import SourceResourceBindings
+from taichi_forge.graph._lowering.array_sources import SourceArrayBindings
+from taichi_forge.graph._lowering.arrays import RetainedArrayBindings
+from taichi_forge.graph._lowering.constraints import export_constraints
+from taichi_forge.graph._lowering.resource_bindings import ResourceInputBindings
+from taichi_forge.graph._lowering.resource_sources import SourceResourceBindings
 from taichi_forge.hardware._ray import AabbBLAS, InstanceTLAS, TriangleBLAS, TriangleScene
 from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import Ndarray, StructNdarray
@@ -111,7 +111,7 @@ class _JitContext(GraphLoweringContext):
         self, owner=None, data=None, *, shape=(), dtype=None, element_shape=(), layout=None,
         name=None, readonly=False, usage=None,
     ):
-        from ._lowering_array_data import array_resource_fields
+        from taichi_forge.graph._lowering.array_data import array_resource_fields
 
         if not readonly or type(data) is not bytes or name is not None:
             raise TaichiRuntimeError("JIT preparation requires a live storage loan for retained Field views/provider data")

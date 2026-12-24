@@ -184,7 +184,7 @@ def test_warp_sum():
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_hierarchical_sum():
     # Directly exercise both production graph stages without a recipe search.
-    from taichi_forge.graph._reduction import _generated_reduction_kernels
+    from taichi_forge.graph._operators._reduction import _generated_reduction_kernels
 
     for dtype, host in [(ti.i32, np.int32), (ti.f32, np.float32)]:
         partial, finish = _generated_reduction_kernels(dtype, 128, 4)

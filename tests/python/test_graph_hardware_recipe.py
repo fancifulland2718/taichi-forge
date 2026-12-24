@@ -1027,7 +1027,7 @@ with definition.materialize(handle) as result:
         assert observation['preparation_origin'] == 'imported_expected_facts_not_current_measurement'
         assert observation['restoration_observation']['unselected_plans_created'] == 0
         assert observation['host_setup_seconds'] == data['preparation']['plans'][data['selected_strategy']]['host_setup_seconds']
-        from taichi_forge.graph._report_context import _provider_preparation_markdown
+        from taichi_forge.graph._reporting._report_context import _provider_preparation_markdown
         text='\\n'.join(_provider_preparation_markdown([{'recipe_id':handle.recipe_id,'provider_claims':[
             {'claims':description,'provider_namespace':fragment.provider_namespace,'fragment_key':fragment.fragment_key}]}]))
         assert 'host_elapsed_for_selected_fft_plan_recreation' in text

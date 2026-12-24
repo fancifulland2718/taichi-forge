@@ -1,6 +1,6 @@
 """AOT structure layout publication over shared source-array bindings."""
 
-from taichi_forge.graph._lowering_array_sources import SourceArrayBindings as _SourceArrayBindings
+from taichi_forge.graph._lowering.array_sources import SourceArrayBindings as _SourceArrayBindings
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 

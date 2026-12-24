@@ -12,7 +12,7 @@ import numpy as np
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.graph import Arg, ArgKind, GraphBuilder
 from taichi_forge.graph._graph import _normalize_submission_telemetry_mode
-from taichi_forge.graph._submission import (
+from taichi_forge.graph._execution._submission import (
     _new_submission_lane,
     _reserve_paced_submission,
 )

@@ -5,7 +5,7 @@ import numpy as np
 import taichi_forge as ti
 from taichi_forge._lib import core
 from taichi_forge.graph._graph import Graph, _CompiledCGraphNode, gen_cpp_kernel
-from taichi_forge.graph._segmented_reduce_kernels import reduction_kernel
+from taichi_forge.graph._operators._segmented_reduce_kernels import reduction_kernel
 from taichi_forge.lang import impl
 from tests import test_utils
 

@@ -780,8 +780,8 @@ class _CompleteGraphRecipeSearchSessionV2:
         )
 
     def _trial_provenance(self, request, observation):
-        from taichi_forge.graph._trial_observations import _PROVENANCE_KEY, _encode_boundaries
-        from taichi_forge.graph._report_costs import _cost_provenance
+        from taichi_forge.graph._control_flow._trial_observations import _PROVENANCE_KEY, _encode_boundaries
+        from taichi_forge.graph._reporting._report_costs import _cost_provenance
 
         provenance = {
             "backend": self._plans.backend,
@@ -798,7 +798,7 @@ class _CompleteGraphRecipeSearchSessionV2:
         return provenance
 
     def _evaluate(self, request):
-        from taichi_forge.graph._trial_observations import _MEMORY_SCOPE, _resource_boundary, _execution_boundary
+        from taichi_forge.graph._control_flow._trial_observations import _MEMORY_SCOPE, _resource_boundary, _execution_boundary
 
         recipe = self._plans._catalog.entry(request.recipe_id).recipe
         observation = {
@@ -865,7 +865,7 @@ class _CompleteGraphRecipeSearchSessionV2:
         observation["execution_after_evaluator"] = _execution_boundary(materialized.executor)
         timings["execution_snapshot"] = perf_counter() - started
         if objective_error is None:
-            from taichi_forge.graph._report_costs import _ReportedMetrics
+            from taichi_forge.graph._reporting._report_costs import _ReportedMetrics
 
             if isinstance(raw_metrics, _ReportedMetrics):
                 observation["cost_metrics"] = raw_metrics.cost_metrics

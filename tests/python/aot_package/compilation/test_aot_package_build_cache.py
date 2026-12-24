@@ -1,0 +1,877 @@
+"""Build witnesses, tool identity, frozen cache inputs and invalidation."""
+
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+from taichi_forge_runtime.aot import Runtime, load_package
+
+from tests.python.aot_package.support.fixtures import _source_package
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_build_cache_skips_witnesses_and_rejects_changed_inputs(tmp_path, monkeypatch, capsys):
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
+
+    source = '''import taichi_forge as ti
+from typing import Final
+BIAS: Final = 2
+@ti.data_oriented
+class Model:
+    def __init__(self, n):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.out = scope.field(ti.i32, shape=scope.dim('n'))
+    @ti.func
+    def leaf(self, x: ti.i32) -> ti.i32:
+        return x * 3 + BIAS
+    @ti.kernel
+    def run(self, value: ti.i32):
+        for i in range(self.n):
+            self.out[i] = self.leaf(i + value)
+    @ti.kernel
+    def copy(self, data: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+        for i in range(self.n):
+            self.out[i] = data[i]
+'''
+    package = _source_package(tmp_path, monkeypatch, source)
+    arch = ti.lang.impl.current_cfg().arch
+    artifact_format = 'bc-library' if arch == ti.cuda else 'bc' if arch == ti.cpu else None
+    # Freeze the ordinary path before exercising producer cache behavior.
+    baseline = package.model.Model(3)
+    baseline.run(2)
+    np.testing.assert_array_equal(baseline.out.to_numpy(), (np.arange(3) + 2) * 3 + 2)
+    counts = dict(compile=0, witness=0)
+    original_compile, original_owner = PackageCompilation.compile, OwnerGraph.context
+
+    def compile(self, *args, **kwargs):
+        counts['compile'] += 1
+        return original_compile(self, *args, **kwargs)
+
+    def owner(self, *args, **kwargs):
+        counts['witness'] += 1
+        return original_owner(self, *args, **kwargs)
+
+    monkeypatch.setattr(PackageCompilation, 'compile', compile)
+    monkeypatch.setattr(OwnerGraph, 'context', owner)
+
+    def export(name):
+        counts.update(compile=0, witness=0)
+        path = tmp_path / name
+        manifest = ti.aot.export_package(package, path, artifact_format=artifact_format, build_cache=tmp_path / 'cache')
+        return path, manifest
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    cold, cold_manifest = export('cold')
+    assert "cold: resolve declarations" in capsys.readouterr().err
+    assert counts['compile'] and counts['witness']
+    warm, warm_manifest = export('warm')
+    assert "up to date (whole package reused)" in capsys.readouterr().err
+    assert counts == dict(compile=0, witness=0)
+    assert json.loads(json.dumps(cold_manifest)) == warm_manifest
+    assert (cold / 'code.tcm').read_bytes() == (warm / 'code.tcm').read_bytes()
+    assert not any((tmp_path / 'cache').rglob('*.tcm'))
+    with Runtime(arch.name) as runtime, load_package(runtime, warm) as code:
+        assert json.loads(json.dumps(code.manifest)) == warm_manifest
+        for n in (3, 13):
+            aot, jit = code.host.Model(n), package.model.Model(n)
+            for value in (2, 11):
+                aot.run(value)
+                jit.run(value)
+                np.testing.assert_array_equal(aot.out.to_numpy(), jit.out.to_numpy())
+            values = np.arange(n, dtype=np.int32)
+            aot.copy(values)
+            jit.copy(values)
+            np.testing.assert_array_equal(aot.out.to_numpy(), jit.out.to_numpy())
+            values += 5
+            aot.copy(values)
+            np.testing.assert_array_equal(aot.out.to_numpy(), values)
+
+    # Same source bytes but changed actual global input must not hit.
+    package.model.BIAS = 9
+    changed, _ = export('global')
+    assert counts['compile'] and counts['witness']
+    with Runtime(arch.name) as runtime, load_package(runtime, changed) as code:
+        model = code.host.Model(5)
+        model.run(4)
+        np.testing.assert_array_equal(model.out.to_numpy(), (np.arange(5) + 4) * 3 + 9)
+
+    # A corrupted optional result rebuilds; published consumer validation is
+    # unchanged. Never copy a poisoned payload into a supposedly valid output.
+    (changed / 'code.tcm').write_bytes(b'corrupt')
+    repaired, _ = export('repaired')
+    assert counts['compile'] and counts['witness']
+    assert zipfile.is_zipfile(repaired / 'code.tcm')
+    config = ti.lang.impl.current_cfg()
+    previous = config.fast_math
+    config.fast_math = not previous
+    try:
+        export('config')
+        assert counts['compile'] and counts['witness']
+    finally:
+        config.fast_math = previous
+
+    # Opaque mutable globals have no portable dependency identity yet.
+    package.model.opaque = object()
+    export('opaque1')
+    export('opaque2')
+    assert counts['compile'] and counts['witness']
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_build_cache_source_changes_and_missing_index(tmp_path, monkeypatch):
+    from taichi_forge.aot import _package
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+
+    source = '''import taichi_forge as ti
+@ti.kernel
+def compute(x: ti.i32) -> ti.i32:
+    return x * 3
+'''
+    package = _source_package(tmp_path, monkeypatch, source, initializer='from .model import compute\n')
+    arch = ti.lang.impl.current_cfg().arch
+    artifact_format = 'bc-library' if arch == ti.cuda else 'bc' if arch == ti.cpu else None
+    assert package.compute(5) == 15
+    cache = tmp_path / 'cache'
+    ti.aot.export_package(package, tmp_path / 'first', artifact_format=artifact_format, build_cache=cache)
+    path = Path(package.model.__file__)
+    path.write_text(source.replace('x * 3', 'x * 7'), encoding='utf8')
+    # Execute the changed source without relying on timestamp-granularity pyc.
+    exec(compile(path.read_text(encoding='utf8'), str(path), 'exec'), package.model.__dict__)
+    package.compute = package.model.compute
+    count = []
+    original = PackageCompilation.compile
+
+    def compile_entry(self, *args, **kwargs):
+        count.append(1)
+        return original(self, *args, **kwargs)
+
+    scans = []
+    scan = _package._module_syntax
+
+    def scan_module(name, *args):
+        scans.append(name)
+        return scan(name, *args)
+
+    monkeypatch.setattr(_package, '_module_syntax', scan_module)
+    monkeypatch.setattr(PackageCompilation, 'compile', compile_entry)
+    ti.aot.export_package(package, tmp_path / 'changed', artifact_format=artifact_format, build_cache=cache)
+    assert count
+    assert scans == [package.model.__name__]
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / 'changed') as code:
+        assert code.host.compute(5) == 35
+    (cache / 'latest.json').write_text('{unfinished', encoding='utf8')
+    count.clear()
+    scans.clear()
+    ti.aot.export_package(package, tmp_path / 'recovered', artifact_format=artifact_format, build_cache=cache)
+    assert count
+    record = json.loads((cache / 'latest.json').read_text())
+    assert record['output'] == str(tmp_path / 'recovered')
+    assert set(scans) == set(record['module_syntax'])
+    # Damage one syntax record while a different module changes. Recompute
+    # that module's lexical facts even though its source is still identical.
+    damaged = record['module_syntax'][package.__name__]['facts']
+    damaged[0] = not damaged[0]
+    (cache / 'latest.json').write_text(json.dumps(record))
+    index = (cache / 'latest.json').read_bytes()
+    invalid = source.replace('x * 3', 'missing_capture')
+    path.write_text(invalid, encoding='utf8')
+    exec(compile(invalid, str(path), 'exec'), package.model.__dict__)
+    package.compute = package.model.compute
+    scans.clear()
+    with pytest.raises(ti.aot.PackageExportError):
+        ti.aot.export_package(package, tmp_path / 'failed', artifact_format=artifact_format, build_cache=cache)
+    assert set(scans) == {package.__name__, package.model.__name__}
+    assert (cache / 'latest.json').read_bytes() == index
+    assert not (tmp_path / 'failed').exists()
+
+
+@pytest.mark.parametrize("source, diagnostic", [
+    ("if True:\n    @device\n    def nested(): pass", "numerical definitions"),
+    ("@device\nasync def asynchronous(): pass", "numerical definitions"),
+    ("class Owner:\n    @ti.data_oriented\n    def method(self): pass", "numerical definitions"),
+    ("def host(_forge_package_local): pass", "reserved package-export identifier"),
+])
+def test_package_module_syntax_retains_declaration_errors(source, diagnostic):
+    from taichi_forge.aot._package import PackageExportError, _analyze
+
+    source = "import taichi_forge as ti\nfrom taichi_forge import kernel as device\n" + source
+    with pytest.raises(PackageExportError, match=diagnostic):
+        _analyze("fixture", source, {}, "vulkan", defer_owners=True)
+
+
+@pytest.mark.parametrize("artifact_format", ["bc", None])
+@test_utils.test(arch=ti.cpu, offline_cache=True)
+def test_package_build_cache_reuses_independent_cpu_object(tmp_path, monkeypatch, artifact_format):
+    from taichi_forge.aot import _package
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+
+    if artifact_format is None and ti.cfg.arch != ti.x64:
+        pytest.skip("The default library format is selected on x64")
+
+    ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / 'native')
+    source = '''import taichi_forge as ti
+@ti.func
+def leaf(x: ti.i32) -> ti.i32:
+    return x * 3
+@ti.func
+def forward(x: ti.i32) -> ti.i32:
+    return leaf(x)
+@ti.kernel
+def left(x: ti.i32) -> ti.i32:
+    return forward(x) + 2
+@ti.kernel
+def right(x: ti.i32) -> ti.i32:
+    return leaf(x) - 2
+@ti.kernel
+def separate(x: ti.i32) -> ti.i32:
+    return x + 19
+'''
+    path = tmp_path / 'inputs' / 'scalar_objects.py'
+    path.parent.mkdir()
+    path.write_text(source, encoding='utf8')
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, 'scalar_objects', raising=False)
+    model = importlib.import_module('scalar_objects')
+    captures = []
+    compile_entry = PackageCompilation.compile
+
+    def track_compile(self, code):
+        captures.append(code.kernel.func.__name__)
+        return compile_entry(self, code)
+
+    def export(name):
+        captures.clear()
+        output = tmp_path / name
+        # Exercise the ordinary cache selection for the default CPU library and
+        # an explicitly located index for the single-module bitcode format.
+        cache = {} if artifact_format is None else {"build_cache": tmp_path / "cache"}
+        ti.aot.export_package(model, output, artifact_format=artifact_format, **cache)
+        return output
+
+    monkeypatch.setattr(PackageCompilation, 'compile', track_compile)
+    cold = export('cold')
+    assert sorted(captures) == ['left', 'right', 'separate']
+    with zipfile.ZipFile(cold / 'code.tcm') as archive:
+        assert json.loads(archive.read('aot_metadata.json'))['kernel_format'] == (artifact_format or 'bc-library')
+    with monkeypatch.context() as guard:
+        guard.setattr(_package, '_preflight_package', lambda *a, **kw: pytest.fail('warm declaration analysis'))
+        warm = export('warm')
+        assert not captures
+        assert (warm / 'code.tcm').read_bytes() == (cold / 'code.tcm').read_bytes()
+
+    edited = source.replace('x * 3', 'x * 7')
+    path.write_text(edited, encoding='utf8')
+    exec(compile(edited, str(path), 'exec'), vars(model))
+    changed = export('changed')
+    assert sorted(captures) == ['left', 'right']
+    with zipfile.ZipFile(cold / 'code.tcm') as before, zipfile.ZipFile(changed / 'code.tcm') as after:
+        unchanged = [name for name in before.namelist() if name.endswith('.bc') and name in after.namelist()]
+        assert len(unchanged) == 1
+        assert before.read(unchanged[0]) == after.read(unchanged[0])
+    with Runtime(ti.lang.impl.current_cfg().arch.name) as runtime:
+        with load_package(runtime, changed) as code:
+            for x in (0, 7):
+                for name in ('left', 'right', 'separate'):
+                    assert getattr(code.host, name)(x) == getattr(model, name)(x)
+
+
+@test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=True)
+def test_package_build_cache_recovers_bound_vector_entry_before_capture(tmp_path, monkeypatch):
+    from taichi_forge.lang.kernel_impl import Kernel
+
+    ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
+    source = """import taichi_forge as ti
+from typing import NoReturn
+def unsupported() -> NoReturn:
+    raise NotImplementedError("unsupported target")
+@ti.data_oriented
+class Model:
+    def __init__(self, n):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.cells = scope.field(ti.i32, shape=scope.dim('n'), initialization='zero')
+    @ti.func
+    def scale(self, x):
+        return 2 * x
+    @ti.kernel
+    def update(self, delta: ti.types.vector(2, ti.i32)) -> ti.i32:
+        if ti.static(ti.lang.impl.current_cfg().arch in (ti.cpu, ti.vulkan)):
+            self.cells[0] += delta[0] - delta[1]
+            return ti.cast(self.cells[0], ti.i32)
+        else:
+            unsupported()
+    @ti.kernel
+    def evaluate(self, x: ti.i32) -> ti.i32:
+        return self.scale(x)
+"""
+    root = tmp_path / "src"
+    root.mkdir()
+    path = root / "bound_objects.py"
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.delitem(sys.modules, "bound_objects", raising=False)
+    model = importlib.import_module("bound_objects")
+    captures = []
+    materialize = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        if getattr(kernel, "_package_compilation", None) is not None:
+            captures.append(kernel.func.__name__)
+        return materialize(kernel, *args, **kwargs)
+
+    def export(label, text):
+        path.write_text(text, encoding="utf8")
+        exec(compile(text, str(path), "exec"), vars(model))
+        captures.clear()
+        out = tmp_path / label
+        ti.aot.export_package(model, out, artifact_format="bc" if ti.cfg.arch == ti.cpu else None,
+                              build_cache=tmp_path / "cache")
+        return out
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+    cold = export("seed", source)
+    assert set(captures) == {"update", "evaluate"}
+    edited = source.replace("2 * x", "3 * x")
+    warm = export("edited", edited)
+    assert captures == ["evaluate"]
+    with zipfile.ZipFile(cold / "code.tcm") as a, zipfile.ZipFile(warm / "code.tcm") as b:
+        assert json.loads(a.read("value_parameters.json")) == json.loads(b.read("value_parameters.json"))
+    with Runtime(ti.cfg.arch.name) as runtime, load_package(runtime, warm) as package:
+        left, right = package.host.Model(2), package.host.Model(4)
+        assert left.update([4, 1]) == 3
+        assert right.update([1, 8]) == -7
+        assert left.update([2, 1]) == 4
+        assert left.evaluate(6) == 18
+    index = tmp_path / "cache" / "latest.json"
+    records = json.loads(index.read_bytes())
+    update = next(symbol for symbol, entry in json.loads((warm / "package.json").read_bytes())["entries"].items()
+                  if entry["definition"].endswith(".update"))
+    next(bucket[update] for bucket in records["captures"].values() if update in bucket)["object"] = "damaged"
+    index.write_text(json.dumps(records), encoding="utf8")
+    export("recovered", edited + "\n# Host-only edit\n")
+    assert captures == ["update"]
+    export("layout", edited.replace("scope.field(ti.i32", "scope.field(ti.f32"))
+    assert "update" in captures
+
+
+@test_utils.test(arch=ti.cpu)
+def test_package_capture_rechecks_target_bindings_and_active_resource_abi(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_export.compilation import capture_cache as cache
+
+    source = """import os as external
+import taichi_forge as ti
+from taichi_forge import static as guard, cpu as backend
+from taichi_forge.lang.impl import current_cfg as config
+from typing import NoReturn
+live = 2
+other = 4
+def unavailable(message) -> NoReturn:
+    raise RuntimeError(message)
+@ti.kernel
+def portable() -> ti.i32:
+    if guard(config().arch == ti.vulkan):
+        return live
+    else:
+        unavailable("Vulkan only")
+@ti.kernel
+def two_devices() -> ti.i32:
+    if guard(config().arch == ti.vulkan):
+        return live
+    else:
+        return other
+@ti.kernel
+def both(image: ti.types.rw_texture(2, fmt=ti.Format.rgba32f)) -> ti.i32:
+    if guard(config().arch == backend):
+        return live
+    else:
+        return external.call(image)
+"""
+    (tmp_path / "guard_bindings.py").write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "guard_bindings", raising=False)
+    module = importlib.import_module("guard_bindings")
+    kernel = module.both._primal
+    code = SimpleNamespace(methods={}, functions={}, constants={}, struct_types={})
+    memo = {}
+
+    def facts():
+        return cache._source_facts(kernel, code, memo, None, None)
+
+    def portable_facts(entry):
+        return cache._source_facts(entry._primal, code, memo, None, None, portable=True)
+
+    original = portable_facts(module.portable)
+    both = portable_facts(module.two_devices)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "other", 8)
+        assert portable_facts(module.portable) == original
+        assert portable_facts(module.two_devices) != both
+        patch.setattr(module, "live", 7)
+        assert portable_facts(module.portable) != original
+        patch.setattr(module.unavailable, "__annotations__", {})
+        with pytest.raises(cache.Unavailable, match="host callable"):
+            portable_facts(module.portable)
+
+    first = facts()
+    monkeypatch.setattr(module, "external", sys)
+    assert facts() == first
+    monkeypatch.setattr(kernel.arguments[0].annotation, "fmt", ti.Format.r32f)
+    assert facts() != first
+    monkeypatch.setattr(kernel.arguments[0].annotation, "fmt", ti.Format.rgba32f)
+    assert facts() == first
+    monkeypatch.setattr(module, "live", 3)
+    assert facts() != first
+    monkeypatch.setattr(module, "backend", ti.cuda)
+    with pytest.raises(cache.Unavailable, match="external module"):
+        facts()
+    monkeypatch.setattr(module, "backend", ti.cpu)
+    monkeypatch.setattr(module, "guard", bool)
+    assert "external" in cache._syntax(kernel._definition, memo)[1]
+
+    rw = ti.types.rw_texture
+    annotations = [ti.types.acceleration_structure(), ti.types.texture(2), ti.types.texture(3),
+                   ti.types.texture_collection(2, 1), ti.types.texture_collection(2, 4),
+                   rw(2, fmt=ti.Format.rgba32f), rw(2, fmt=ti.Format.r32f),
+                   rw(2, lod=1, fmt=ti.Format.r32f)]
+    assert len({cache._annotation(a) for a in annotations}) == len(annotations)
+    assert cache._annotation(ti.types.acceleration_structure()) == cache._annotation(annotations[0])
+
+
+def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypatch):
+    import taichi_forge_runtime
+    from taichi_forge.aot._package_export.compilation.build_cache import _producer_inputs
+
+    runtime = tmp_path / "runtime"
+    (runtime / "aot").mkdir(parents=True)
+    monkeypatch.setattr(taichi_forge_runtime, "__file__", str(runtime / "__init__.py"))
+    bindings = [runtime / "aot" / name for name in ("_package.py", "_package_closures.py")]
+    encoder = runtime / "aot" / "_package_manifest.py"
+    for source in [*bindings, encoder]:
+        source.write_text("# original\n")
+    memo = {}
+
+    def identity(unified):
+        return _producer_inputs(memo, memo, unified=unified)["taichi_forge_runtime"]
+
+    before = identity(True)
+    dedicated = identity(False)
+    for source in bindings:
+        source.write_text("# updated consumer binding\n")
+    assert identity(True) == before
+    assert identity(False) != dedicated
+    encoder.write_text("# comments do not change the shared encoder\n")
+    assert identity(True) == before
+    encoder.write_text("VERSION = 2\n")
+    assert identity(True) != before
+
+
+@pytest.mark.parametrize("name,owner,method", [
+    ("_plan", "ExecutionPlan", "value"),
+    ("_workspace", "WorkspacePool", "_admit"),
+])
+def test_unified_recipe_separates_consumer_methods_from_shared_contracts(tmp_path, monkeypatch, name, owner, method):
+    import taichi_forge_runtime as runtime
+    from taichi_forge.aot._package_export.compilation.build_cache import _producer_inputs
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime, "__file__", str(tools / "__init__.py"))
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    module = tools / "aot" / (name + ".py")
+    source = f"""class {owner}:
+    def {method}(self, name):
+        raise ValueError("old diagnostic")
+
+    def _validate(self, size):
+        return size > 0
+"""
+    module.write_text(source)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        inputs = [src, module] if mode == "explicit" else [src]
+        return FrozenBuildCache(tmp_path / mode, inputs=inputs, toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    memo = {}
+
+    def capture():
+        return _producer_inputs(memo, memo, unified=True)["taichi_forge_runtime"]
+
+    original = capture()
+    module.write_text(source.replace("old diagnostic", "new diagnostic"))
+    edited = recipe("unified")
+    assert edited.reuse(output)
+    assert capture() == original
+    assert edited.toolchain_identity() != baseline.toolchain_identity()
+    assert not recipe("generic").reuse(output)
+    assert not recipe("explicit").reuse(output)
+    for change in (source.replace("size > 0", "size >= 0"),
+                   source.replace("self, name", "self, name, count"),
+                   source.replace("    def ", "    @staticmethod\n    def ", 1)):
+        module.write_text(change)
+        assert not recipe("unified").reuse(output)
+        assert capture() != original
+
+
+def test_unified_loader_edits_keep_the_recipe_but_not_consumer_identity(tmp_path, monkeypatch):
+    import taichi_forge_runtime as runtime
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools" / "taichi_forge_runtime"
+    (tools / "aot").mkdir(parents=True)
+    monkeypatch.setattr(runtime.__spec__, "submodule_search_locations", [str(tools)])
+    loader = tools / "aot" / "_package.py"
+    original = """class LoadedPackage:
+    def __init__(self, runtime, directory):
+        self.checked = 1
+
+class _AdmissionValidation:
+    def admissions(self):
+        return []
+
+    def other(self):
+        return 1
+"""
+    loader.write_text(original)
+    src = tmp_path / "app"
+    src.mkdir()
+    output = tmp_path / "output"
+    output.mkdir()
+    (output / "code.tcm").write_bytes(b"frozen definitions")
+
+    def recipe(mode):
+        return FrozenBuildCache(tmp_path / mode, inputs=[src, loader] if mode == "explicit" else [src],
+                                toolchain=[tools.parent], settings="test",
+                                unified_library=None if mode == "generic" else (src, tmp_path / "producer"))
+
+    for mode in ("generic", "explicit", "unified"):
+        first = recipe(mode)
+        assert not first.reuse(output)
+        first.record(output)
+    baseline = recipe("unified")
+    assert baseline.reuse(output)
+    original_tools = baseline.toolchain_identity()
+    assert original_tools is not None
+    for change in (original.replace("checked = 1", "checked = 2"), original.replace("return []", "yield {}")):
+        loader.write_text(change)
+        cached = recipe("unified")
+        assert cached.reuse(output)
+        assert cached.toolchain_identity() != original_tools
+        assert not recipe("generic").reuse(output)
+        assert not recipe("explicit").reuse(output)
+    for change in (original.replace("runtime, directory", "directory"),
+                   original.replace("return 1", "return 2"),
+                   original.replace("    def admissions", "    @staticmethod\n    def admissions")):
+        loader.write_text(change)
+        assert not recipe("unified").reuse(output)
+
+
+def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
+    from taichi_forge_build._digests import file_digest
+    from taichi_forge_build._toolchain import method_rules, source_identity
+
+    source = tmp_path / "producer.py"
+
+    def keys(name, text):
+        source.write_text(text, encoding="utf8")
+        digest = file_digest(source)
+        return tuple(source_identity(source, name, digest, {}, capture=capture) for capture in (False, True))
+
+    module = "aot/_package_export/owners/owner_graph.py"
+    analysis = "def _member_paths(): return 1\n"
+    layout = "def layout_owner(): return 1\n"
+    first = keys(module, analysis + layout)
+    methods = method_rules(source)
+    updated = keys(module, analysis.replace("1", "2") + layout)
+    assert updated[0] != first[0] and updated[1] == first[1]
+    assert method_rules(source) != methods
+    assert keys(module, analysis + layout.replace("1", "2"))[1] != first[1]
+    assert method_rules(source) == methods
+
+    helper = "from taichi_forge.lang.kernel_impl import func as inline\n@inline\ndef f(x): return x + 1\n"
+    for name in ("linalg/helper.py", "lang/intrinsic.py"):
+        first = keys(name, helper)
+        updated = keys(name, helper.replace("+ 1", "+ 2"))
+        assert updated[0] != first[0]
+        assert (updated[1] == first[1]) == name.startswith("linalg/")
+
+
+def test_build_cache_toolchain_digest_reuses_only_unchanged_files(tmp_path, monkeypatch):
+    from taichi_forge_build import _digests
+
+    library = tmp_path / "compiler.bin"
+    library.write_bytes(b"first compiler")
+    # A new file might still share one filesystem clock tick with its next write.
+    recent = {}
+    original = _digests.unchanged_file_digest(library, {}, recent)
+    assert not recent
+    stamp = library.stat()
+    library.write_bytes(b"other compiler")
+    os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert _digests.unchanged_file_digest(library, recent, {}) == _digests.file_digest(library) != original
+    library.write_bytes(b"first compiler")
+    # Simulate a later invocation after the ambiguous tick.
+    later = _digests.time.time_ns() + 5_000_000_000
+    monkeypatch.setattr(_digests.time, "time_ns", lambda: later)
+    first = {}
+    assert _digests.unchanged_file_digest(library, {}, first) == original
+    if (os.name == "nt" and _digests._fixed_ntfs_volume(library.anchor) is not None
+            and library.stat().st_dev == os.stat(library.anchor).st_dev):
+        assert first, "a stable single-link file on the same fixed NTFS volume must be memoized"
+    if first:  # Filesystems without a reliable stamp always use content.
+        with monkeypatch.context() as patch:
+            patch.setattr(_digests, "_hash", lambda stream: pytest.fail("stable file was read again"))
+            assert _digests.unchanged_file_digest(library, first, {}) == original
+    old = library.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other compiler")
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(replacement, library)
+    assert _digests.unchanged_file_digest(library, first, {}) == _digests.file_digest(library) != original
+
+
+def test_frozen_build_cache_checks_inputs_outputs_and_failed_updates(tmp_path, monkeypatch, capsys):
+    from taichi_forge_build import FrozenBuildCache, _digests, _frozen
+
+    src, out = tmp_path / "src", tmp_path / "out"
+    src.mkdir()
+    out.mkdir()
+    code = src / "kernel.py"
+    code.write_bytes(b"first")
+    config = tmp_path / "recipe"
+    config.write_text("1")
+    later = _digests.time.time_ns() + 5_000_000_000
+    monkeypatch.setattr(_digests.time, "time_ns", lambda: later)
+
+    def attempt():
+        return FrozenBuildCache(tmp_path / "cache", inputs=[src, config], toolchain=[], settings=["x64"])
+
+    cache = attempt()
+    assert not cache.reuse(out)
+    (out / "code.tcm").write_bytes(b"result")
+    cache.record(out)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    copied = tmp_path / "copy"
+    cached = attempt()
+    eligible = {}
+    _digests.unchanged_file_digest(code, {}, eligible)
+    if eligible:
+        assert str(code) in cached.memo
+        with monkeypatch.context() as patch:
+            patch.setattr(_digests, "_hash", lambda *_: pytest.fail("reread stable application input"))
+            assert cached._snapshot() == cache.key
+    assert cached.reuse(out) and attempt().reuse(copied)
+    assert "up to date (whole package reused)" in capsys.readouterr().err
+    assert (copied / "code.tcm").read_bytes() == b"result"
+    (copied / "code.tcm").write_bytes(b"broken")
+    assert not attempt().reuse(copied)
+    stamp = code.stat()
+    code.write_bytes(b"other")
+    os.utime(code, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    changed = attempt()
+    with monkeypatch.context() as patch:
+        patch.setattr(_frozen, "_output_files", lambda *_: pytest.fail("read previous output on input miss"))
+        assert not changed.reuse(out)
+    assert changed.is_recorded_output(out)
+    assert not changed.is_recorded_output(copied)
+    # Recording after another edit must preserve the previous successful receipt.
+    code.write_bytes(b"first")
+    changed.record(out)
+    assert attempt().reuse(out)
+    extra = src / "added.py"
+    extra.touch()
+    assert not attempt().reuse(out)
+    extra.unlink()
+    config.write_text("2")
+    assert not attempt().reuse(out)
+    config.write_text("1")
+    (tmp_path / "cache" / "last-build").write_bytes(b"bad")
+    assert not attempt().reuse(out)
+
+
+def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkeypatch):
+    from types import ModuleType
+
+    from taichi_forge_build import FrozenBuildCache
+
+    tools, app = tmp_path / "tools", tmp_path / "app"
+    tools.mkdir()
+    app.mkdir()
+    for root, name in ((tools, "cached_tool"), (app, "edited_app")):
+        source = root / (name + ".py")
+        source.write_bytes(b"value=1\n")
+        module = ModuleType(name)
+        module.__file__ = str(source)
+        monkeypatch.setitem(sys.modules, name, module)
+    frozen = FrozenBuildCache(tmp_path / "cache", inputs=[app], toolchain=[tools], settings="unit")
+    frozen.reuse(tmp_path / "previous")
+    prefix = Path(frozen._tool_bytecode(tmp_path))
+    pyc, = prefix.rglob("*.pyc")
+    assert pyc.name.startswith("cached_tool.") and int.from_bytes(pyc.read_bytes()[4:8], "little") == 3
+    for source in (tools / "cached_tool.py", app / "edited_app.py"):
+        stamp = source.stat()
+        source.write_bytes(b"value=2\n")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c",
+                    "import sys; sys.path[:0]=sys.argv[1:]; import cached_tool, edited_app; "
+                    "assert cached_tool.value == edited_app.value == 2", str(tools), str(app)], check=True)
+
+
+def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "installed/taichi_forge"
+    writer = tools / "tools/_host_wheel.py"
+    resolver = tools / "tools/_compiled_host.py"
+    writer.parent.mkdir(parents=True)
+    writer.write_text("writer v1")
+    resolver.write_text("resolver v1")
+    monkeypatch.setattr(ti.__spec__, "submodule_search_locations", [str(tools)])
+    app = tmp_path / "app"
+    app.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "code.tcm").write_bytes(b"definition tree")
+
+    def recipe(kind):
+        inputs = [app, writer] if kind == "declared" else [app]
+        return FrozenBuildCache(tmp_path / kind, inputs=inputs, toolchain=[tools.parent], settings="test",
+                                unified_library=None if kind == "generic" else (app, tmp_path / "index"))
+
+    for kind in ("unified", "generic", "declared"):
+        original = recipe(kind)
+        assert not original.reuse(out)
+        original.record(out)
+    before = recipe("unified")
+    assert before.reuse(out)
+    writer.write_text("writer v2")
+    after = recipe("unified")
+    assert after.reuse(out)
+    assert before.toolchain_identity() != after.toolchain_identity()
+    assert before.toolchain_identity(include_wheel_tools=False) == after.toolchain_identity(include_wheel_tools=False)
+    assert not recipe("generic").reuse(out)
+    assert not recipe("declared").reuse(out)
+    resolver.write_text("resolver v2")
+    assert not recipe("unified").reuse(out)
+
+
+def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "src"
+    src.mkdir()
+    loader = src / "loader.py"
+    loader.write_text("def read(): return 1")
+    out = tmp_path / "definitions"
+    out.mkdir()
+    manifest = out / "package.json"
+    manifest.write_text('{"base":{"sources":{}}}')
+
+    def recipe(*extra):
+        return FrozenBuildCache(tmp_path / "cache", inputs=[src, *extra], toolchain=[], settings="unit",
+                                unified_library=(src, tmp_path / "producer"), wheel_sources=["loader.py"])
+
+    seed = recipe()
+    assert not seed.reuse(out)
+    seed.record(out)
+    loader.write_text("def read(): return 2")
+    assert recipe().reuse(out)
+    loader.unlink()
+    assert not recipe().reuse(out)
+    loader.write_text("def read(): return 2")
+    # A newly imported module can become part of a subsequent full export.
+    (src / "model.py").write_text("import loader")
+    manifest.write_text('{"base":{"sources":{"loader":"compiled"}}}')
+    active = recipe()
+    assert not active.reuse(out)
+    active.record(out)
+    loader.write_text("def read(): return 3")
+    assert not recipe().reuse(out)
+    manifest.write_text('{"base":{"sources":{}}}')
+    explicit = recipe(loader)
+    assert not explicit.reuse(out)
+    explicit.record(out)
+    loader.write_text("def read(): return 4")
+    assert not recipe(loader).reuse(out)
+
+
+def test_frozen_full_build_refreshes_definition_fingerprints_after_toolchain_change(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache, _kernel_edits
+
+    src = tmp_path / "src"
+    src.mkdir()
+    kernel = src / "solver.py"
+    kernel.write_text("import taichi_forge as ti\n@ti.kernel\ndef solve(x: ti.i32) -> ti.i32:\n    return 2*x\n")
+    compiler = tmp_path / "compiler"
+    compiler.write_text("old")
+    out = tmp_path / "output"
+    out.mkdir()
+    (out / "package.json").write_text("{}")
+    def recipe():
+        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[compiler], settings="solver",
+                                unified_library=(src, tmp_path / "producer"))
+
+    with monkeypatch.context() as old:
+        old.setattr(_kernel_edits, "module_bodies", lambda *args, **kwargs: ["old", {}])
+        first = recipe()
+        assert not first.reuse(out)
+        first.record(out)
+    compiler.write_text("new compiler")
+    updated = recipe()
+    assert not updated.reuse(out)
+    updated.record(out)
+    digest, bodies = recipe().last["kernel_modules"]["solver.py"]
+    assert bodies == _kernel_edits.module_bodies(kernel, digest)
+
+
+def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_request(tmp_path):
+    from taichi_forge_build import FrozenBuildCache
+
+    src = tmp_path / "src"
+    src.mkdir()
+    kernel = src / "mod.py"
+    kernel.write_text("value = 1")
+    output = tmp_path / "previous"
+    fresh = tmp_path / "fresh"
+    roots = [("mod", str(kernel))]
+
+    def recipe():
+        return FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="fixed invocation",
+                                unified_library=(src, tmp_path / "producer"))
+
+    first = recipe()
+    assert not first.reuse(output)
+    assert first.restore_unified_export(output, roots, ["x64"], {}, {}) is None
+    output.mkdir()
+    (output / "package.json").write_text('{"targets":["x64"]}')
+    first.record(output)
+    assert recipe().reuse(output)
+    assert recipe().restore_unified_export(fresh, roots, ["vulkan"], {}, {}) is None
+    assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {"debug": True}) is None
+    assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {}) == {"targets": ["x64"]}
+    kernel.write_text("value = 2")
+    assert not recipe().reuse(output)

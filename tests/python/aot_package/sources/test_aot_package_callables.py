@@ -1,0 +1,645 @@
+"""Compound signatures, real functions and device helpers."""
+
+import subprocess
+import sys
+import textwrap
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+from taichi_forge_runtime.aot import Runtime, load_package
+
+from tests.python.aot_package.support.fixtures import SOURCE, _package_runtime_env, _source_package
+
+COMPOUND_SOURCE = """
+import taichi_forge as ti
+Vec = ti.types.vector(3, ti.f32)
+Mat = ti.types.matrix(2, 2, ti.f32)
+@ti.dataclass
+class Record:
+    value: ti.f32
+    vector: Vec
+    matrix: Mat
+
+    @ti.func
+    def total(self):
+        return self.value + self.vector[2] + self.matrix[1, 1]
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.records = ti.ndarray(Record, shape=n)
+        self.vectors = ti.ndarray(Vec, shape=n)
+        self.matrices = ti.ndarray(Mat, shape=n)
+        self.output = ti.ndarray(ti.f32, shape=n)
+
+    @ti.kernel
+    def advance(self, records: ti.types.ndarray(Record, 1), vectors: ti.types.ndarray(Vec, 1),
+                matrices: ti.types.ndarray(Mat, 1), output: ti.types.ndarray(ti.f32, 1),
+                vector: Vec, matrix: Mat, scalar_record: Record):
+        for i in output:
+            records[i].value = i + scalar_record.value
+            records[i].vector = vector
+            records[i].matrix = matrix
+            vectors[i] = vector * 2
+            matrices[i] = matrix * 3
+            output[i] = records[i].total() + scalar_record.vector[0]
+
+    def step(self):
+        self.advance(self.records, self.vectors, self.matrices, self.output,
+                     Vec(2, 3, 4), Mat([[1, 2], [3, 5]]),
+                     Record(value=7, vector=Vec(11, 13, 17), matrix=Mat(0)))
+"""
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_uses_native_struct_layout_and_compound_values(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, COMPOUND_SOURCE)
+    result = ti.aot.export_package(package, tmp_path / "sdk", arch=ti.cfg.arch.name)
+    ordinary = package.Model(7)
+    ordinary.step()
+    expected = ordinary.output.to_numpy()
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        a, b = library.host.Model(7), library.host.Model(19)
+        a.step()
+        b.step()
+        np.testing.assert_array_equal(np.frombuffer(a.output.read(), np.float32), expected)
+        np.testing.assert_array_equal(np.frombuffer(b.output.read(), np.float32), np.arange(19) + 27)
+        assert a.records.dtype.element_stride == b.records.dtype.element_stride
+        np.testing.assert_array_equal(np.frombuffer(b.vectors.read(), np.float32).reshape(19, 3), [[4, 6, 8]] * 19)
+        np.testing.assert_array_equal(
+            np.frombuffer(b.matrices.read(), np.float32).reshape(19, 2, 2), [[[3, 6], [9, 15]]] * 19
+        )
+        vector = np.array([2, 3, 4], np.float32)
+        matrix = np.array([[1, 2], [3, 5]], np.float32)
+        record = dict(value=7, vector=np.array([11, 13, 17], np.float32), matrix=np.zeros((2, 2), np.float32))
+        a.advance(a.records, a.vectors, a.matrices, a.output, vector, matrix, record)
+        vector[2], matrix[1, 1], record["vector"][0] = 9, 12, 13
+        a.advance(a.records, a.vectors, a.matrices, a.output, vector, matrix, record)
+        np.testing.assert_array_equal(np.frombuffer(a.output.read(), np.float32), np.arange(7) + 41)
+        np.testing.assert_array_equal(np.frombuffer(b.output.read(), np.float32), np.arange(19) + 27)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_array_rebind_preserves_guarded_dense_selection(tmp_path, monkeypatch):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import _package
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, add: bool):
+        self.n, self.add = n, add
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("add", choices=(False, True))
+        scope.state = scope.field(ti.i32, shape=scope.dim("n"), initialization="zero")
+
+    @ti.kernel
+    def apply(self, data: ti.types.ndarray(ti.i32, 1)):
+        for i in data:
+            if ti.static(self.add):
+                self.state[i] += data[i]
+            else:
+                self.state[i] -= data[i]
+""")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        first, second = code.host.Model(7, True), code.host.Model(7, False)
+        admit = _package.check_admission
+        admissions = []
+
+        def observe(owner, *args, **kwargs):
+            admissions.append(owner)
+            return admit(owner, *args, **kwargs)
+
+        monkeypatch.setattr(_package, "check_admission", observe)
+        with closing(runtime.ndarray("i32", (7,))) as a, closing(runtime.ndarray("i32", (4,))) as b:
+            x = np.arange(7, dtype=np.int32)
+            y = np.arange(4, dtype=np.int32) + 5
+            a.write(x.tobytes())
+            b.write(y.tobytes())
+            for values in (a, b, a):
+                first.apply(values)
+                second.apply(values)
+            expected = 2 * x
+            expected[:4] += y
+            np.testing.assert_array_equal(first.state.to_numpy(), expected)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            assert admissions == [first, second]
+
+            # Switching both the receiver's static selection and the explicit
+            # array must reenter admission before the next launch.
+            first.add = False
+            first.apply(b)
+            assert admissions == [first, second, first]
+            np.testing.assert_array_equal(first.state.to_numpy(), 2 * x)
+            np.testing.assert_array_equal(second.state.to_numpy(), -expected)
+            b.close()
+            first.apply(a)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                first.apply(b)
+            np.testing.assert_array_equal(first.state.to_numpy(), x)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_alternating_value_frames_share_only_the_resource_binding(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from taichi_forge_runtime.aot import _runtime
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+def allocate():
+    return ti.ndarray(ti.i32, shape=5)
+
+@ti.kernel
+def step(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, p: ti.types.vector(2, ti.i32)):
+    for i in out:
+        out[i] = out[i] * p[0] + p[1] + mode
+""", initializer="from .model import allocate, step\n")
+    arch = ti.cfg.arch
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format="unified-bc-library", arch=[arch])
+    ti.reset()
+    prepared = []
+    prepare = _runtime.BoundCall.prepare
+
+    def observe(call, **kwargs):
+        result = prepare(call, **kwargs)
+        prepared.append(result)
+        return result
+
+    monkeypatch.setattr(_runtime.BoundCall, "prepare", observe)
+    with Runtime(arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        scope = code.storage_scope()
+        with scope.capture():
+            a, b = code.host.allocate(), code.host.allocate()
+        zeros = np.zeros(5, np.int32)
+        a.from_numpy(zeros)
+        b.from_numpy(zeros)
+        from taichi_forge_runtime.aot._value import ArgumentLayout
+
+        encoded = []
+        encode = ArgumentLayout.encode
+
+        def observe_encoding(layout, index, value, buffers):
+            encoded.append(index)
+            return encode(layout, index, value, buffers)
+
+        monkeypatch.setattr(ArgumentLayout, "encode", observe_encoding)
+        p = np.zeros(2, np.int32)
+        expected = zeros.copy()
+        for mode in (0, 1, 0, 1, 1, 0):
+            p[:] = (1 + mode, 3 - 4 * mode)
+            code.host.step(a, mode, p)
+            expected = expected * p[0] + p[1] + mode
+        np.testing.assert_array_equal(a.to_numpy(), expected)
+        assert encoded == [2] * 6
+        assert len(prepared) == 2
+        with pytest.raises(ValueError, match="shape"):
+            code.host.step(a, 1, np.ones(3, np.int32))
+        a.from_numpy(zeros + 9)
+        code.host.step(a, 1, [2, -1])
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 18)
+        assert len(prepared) == 2
+
+        # A different resource must revoke both prepared calls. Streaming
+        # values never create a history of fixed frames.
+        encoded.clear()
+        for mode in range(16):
+            code.host.step(b, mode, [1, 1])
+        assert encoded == [2] * 16
+        assert len(prepared) == 2
+        assert all(call._handle is None for call in prepared)
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 136)
+        for mode in (14, 15, 14, 15):
+            code.host.step(b, mode, [1, 1])
+        np.testing.assert_array_equal(b.to_numpy(), zeros + 198)
+        assert len(prepared) == 4
+        b.close()
+        # The first repeat after a switch and a switch back must both
+        # reject a closed binding before entering native replay.
+        for mode in (15, 14, 14):
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, mode, [1, 1])
+        # A closed previous array may be replaced. Validate the new array
+        # independently, including changed extents and Host transfers.
+        encoded.clear()
+        p[:] = (1, 2)
+        code.host.step(a, 0, p)
+        with closing(runtime.ndarray("i32", (9,))) as c:
+            c.write(np.arange(9, dtype=np.int32).tobytes())
+            p[:] = (3, 4)
+            code.host.step(c, 2, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 3 + 6)
+            with pytest.raises(RuntimeError, match="AOT resource is closed"):
+                code.host.step(b, 2, p)
+            p[:] = (2, 1)
+            code.host.step(c, 3, p)
+            np.testing.assert_array_equal(np.frombuffer(c.read(), np.int32), np.arange(9) * 6 + 16)
+        assert encoded == [2] * 4
+        np.testing.assert_array_equal(a.to_numpy(), zeros + 20)
+        # Two observations of each replacement should not create a handle
+        # that must be retired on the very next switch. Stable calls still
+        # prepare once, and a closed resource invalidates future submissions.
+        with closing(runtime.ndarray("i32", (5,))) as d:
+            d.write(zeros.tobytes())
+            for out in (a, d, a, d):
+                for _ in range(2):
+                    code.host.step(out, 0, [1, 1])
+            assert len(prepared) == 4
+            for _ in range(3):
+                code.host.step(d, 0, [1, 1])
+            assert len(prepared) == 5
+            np.testing.assert_array_equal(np.frombuffer(d.read(), np.int32), zeros + 7)
+            np.testing.assert_array_equal(a.to_numpy(), zeros + 24)
+        with pytest.raises(RuntimeError):
+            code.host.step(d, 0, [1, 1])
+        host = np.arange(7, dtype=np.int32)
+        code.host.step(host, 3, p)
+        np.testing.assert_array_equal(host, np.arange(7) * 2 + 4)
+        scope.close()
+        assert all(call._handle is None for call in prepared)
+        assert not code._call_caches
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+@pytest.mark.parametrize("artifact_format", ["bc", "bc-library"])
+def test_package_live_value_snapshots_share_specialized_code(tmp_path, monkeypatch, artifact_format):
+    from taichi_forge_runtime.aot import _runtime
+
+    if artifact_format == "bc-library" and ti.cfg.arch not in (ti.x64, ti.cuda):
+        pytest.skip("bc-library requires x64 or CUDA")
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.output = scope.field(ti.f32, shape=scope.dim('n'))
+    @ti.kernel
+    def update(self, slot: ti.i32, p: ti.types.vector(3, ti.f32),
+               q: ti.types.vector(4, ti.f32), gain: ti.f32):
+        for i in range(self.n):
+            if i == slot:
+                self.output[i] = p[0] + 2*p[1] + 3*p[2] + q[0] + q[3] + gain
+    @ti.kernel
+    def read(self, slot: ti.i32) -> ti.f32:
+        return self.output[slot]
+""")
+    ti.aot.export_package(package, tmp_path / "sdk", artifact_format=artifact_format)
+    jit = package.Model(8)
+    prepares = []
+    prepare = _runtime.BoundCall.prepare
+
+    def observed(call, **kwargs):
+        prepares.append(call)
+        return prepare(call, **kwargs)
+
+    monkeypatch.setattr(_runtime.BoundCall, "prepare", observed)
+    with Runtime(ti.cfg.arch.name) as runtime, load_package(runtime, tmp_path / "sdk") as code:
+        a, b = code.host.Model(8), code.host.Model(11)
+        p = np.array([1, 2, 3], dtype=np.float32)
+        q = np.array([1, 0, 0, 0], dtype=np.float32)
+        a.update(0, p, q, 1.0)
+        b.update(0, p, q, -1.0)
+        jit.update(0, p, q, 1.0)
+        assert len(prepares) == 2
+        original = next(iter(a._forge_package_calls.values()))
+        # Explicit preparations keep their existing immutable value semantics.
+        with original.call.prepare(specialize=True, constant_args=original.constant_args) as fixed:
+            before = len(prepares)
+            if ti.cfg.arch == ti.cuda:
+                from taichi_forge._lib import core
+                loaded = core.query_int64("cuda_artifact_entry_points_loaded")
+            for i in range(1, 8):
+                p[:] = [i, i+1, -i]
+                q[3] = i
+                a.update(i, p, q, float(i))
+                b.update(i, p, q, -float(i))
+                jit.update(i, p, q, float(i))
+            # No intermediate waits: every launch must retain its own value
+            # snapshot even when the same numpy objects are overwritten.
+            assert len(prepares) == before
+            np.testing.assert_array_equal(a.output.to_numpy(), jit.output.to_numpy())
+            expected_b = np.zeros(11, dtype=np.float32)
+            expected_b[:8] = jit.output.to_numpy() - 2*np.arange(8)
+            expected_b[0] -= 2
+            np.testing.assert_array_equal(b.output.to_numpy(), expected_b)
+            if ti.cfg.arch == ti.cuda:
+                assert core.query_int64("cuda_artifact_entry_points_loaded") == loaded
+            # Equal bytes in a new vector object can reuse/promote the binding.
+            a.update(7, p.copy(), q.copy(), 7.0)
+            assert len(prepares) == before + 1
+            a.update(7, p.copy(), q.copy(), 7.0)
+            assert len(prepares) == before + 1
+            # Invalid changed values reject before any submission or retirement.
+            with pytest.raises(ValueError, match="shape"):
+                a.update(7, np.zeros(4), q, 7.0)
+            assert len(prepares) == before + 1
+            # Mutable nested Python sequences have the same by-value contract.
+            pv, qv = p.tolist(), q.tolist()
+            pv[0] = -23
+            a.update(7, pv, qv, 7.0)
+            jit.update(7, pv, qv, 7.0)
+            pv[0] = -31
+            a.update(6, pv, qv, 6.0)
+            jit.update(6, pv, qv, 6.0)
+            for slot in (7, 6, 0):
+                assert a.read(slot) == jit.read(slot)
+            fixed.run()
+            assert a.read(0) == 16.0
+        # Closing with ordinary launches still pending follows normal leases.
+        a.update(4, p, q, 4.0)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+@pytest.mark.parametrize("constructor", [
+    "ti.Vector.ndarray(n, ti.f32, shape=n)",
+    "ti.Matrix.ndarray(2, 2, ti.f32, shape=n, m=2)",
+])
+def test_package_tensor_ndarray_rejects_unproven_elements(tmp_path, monkeypatch, constructor):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", constructor)
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="Runtime projection"):
+        ti.aot.export_package(package, tmp_path / "sdk", arch=ti.cpu)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_tensor_ndarray_constructors_preserve_element_and_shape(tmp_path, monkeypatch):
+    source = COMPOUND_SOURCE.replace("ti.ndarray(Vec, shape=n)", "ti.Vector.ndarray(3, ti.f32, n)")
+    source = source.replace("ti.ndarray(Mat, shape=n)", "ti.Matrix.ndarray(2, m=2, dtype=ti.f32, shape=n)")
+    source += """
+def scratch(n):
+    seen = []
+    def extent():
+        seen.append(n)
+        return n, 2
+    values = ti.Vector.ndarray(shape=extent(), dtype=ti.i32, n=4)
+    return values, seen
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    output = tmp_path / "sdk"
+    ti.aot.export_package(package, output, arch=ti.cpu, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("x64") as runtime, load_package(runtime, output) as code:
+        for n in (3, 7):
+            model = code.host.Model(n)
+            model.step()
+            np.testing.assert_array_equal(model.vectors.to_numpy(), [[4, 6, 8]] * n)
+            np.testing.assert_array_equal(model.matrices.to_numpy(), [[[3, 6], [9, 15]]] * n)
+            values, seen = code.host.model.scratch(n)
+            assert seen == [n]
+            assert values.shape == (n, 2) and values.element_shape == (4,)
+            assert values.to_numpy().dtype == np.int32
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_preserves_host_ndarray_annotations_without_frontend(tmp_path, monkeypatch):
+    source = COMPOUND_SOURCE
+    aliases = {}
+    for element in ("Record", "Vec", "Mat", "ti.f32"):
+        alias = element.replace(".", "_") + "Array"
+        annotation = f"ti.types.ndarray({element}, 1)"
+        source = source.replace(annotation, alias)
+        aliases[alias] = annotation
+    source = source.replace(
+        "@ti.data_oriented", "\n".join(f"{k} = {v}" for k, v in aliases.items()) + "\n@ti.data_oriented"
+    )
+    source += "\ndef accept_array(value: VecArray) -> VecArray:\n    return value\n"
+    package = _source_package(tmp_path, monkeypatch, source)
+    manifest = ti.aot.export_package(package, tmp_path / "sdk")
+    assert manifest["version"] == 9  # Host tensor type factories need only logical Runtime metadata.
+    original = package.Model(7)
+    original.step()
+    np.testing.assert_array_equal(original.output.to_numpy(), np.arange(7) + 27)
+    script = tmp_path / "consume_annotations.py"
+    script.write_text(
+        textwrap.dedent("""
+        import importlib.abc
+        import sys
+        import numpy as np
+        class NoFrontend(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split('.')[0] in ('taichi', 'taichi_forge', 'definition_fixture'):
+                    raise AssertionError(fullname)
+        sys.meta_path.insert(0, NoFrontend())
+        from taichi_forge_runtime.aot import Runtime, load_package
+        with Runtime(sys.argv[2]) as runtime, load_package(runtime, sys.argv[1]) as code:
+            module = code.host.model
+            assert module.VecArray.ndim == 1
+            assert module.VecArray.dtype.spec['element_shape'] == [3]
+            assert module.ti_f32Array.dtype == 'f32'
+            assert module.VecArray.boundary == 'UNSAFE'
+            assert module.accept_array.__annotations__['value'] is module.VecArray
+            for n in (7, 19):
+                model = code.host.Model(n)
+                model.step()
+                assert module.accept_array(model.vectors) is model.vectors
+                np.testing.assert_array_equal(np.frombuffer(model.output.read(), np.float32), np.arange(n) + 27)
+                np.testing.assert_array_equal(np.frombuffer(model.vectors.read(), np.float32).reshape(n, 3), [[4, 6, 8]] * n)
+            assert not any(name.split('.')[0] in ('taichi', 'taichi_forge', 'definition_fixture') for name in sys.modules)
+    """),
+        encoding="utf8",
+    )
+    env = _package_runtime_env(resolve=True, no_bytecode=True)
+    result = subprocess.run(
+        [sys.executable, "-B", str(script), str(tmp_path / "sdk"), manifest["target"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_rejects_incomplete_host_ndarray_annotations(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, SOURCE + "\nUnknown = ti.types.ndarray(ti.f32)\n")
+    with pytest.raises(ti.aot.PackageExportError, match="fixed rank"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+    assert not (tmp_path / "sdk").exists()
+
+
+REAL_SOURCE = """
+import taichi_forge as ti
+
+@ti.real_func
+def sum_to(n: ti.i32) -> ti.i32:
+    result = 0
+    if n > 0:
+        result = n + sum_to(n - 1)
+    return result
+
+@ti.kernel
+def sum_kernel(n: ti.i32) -> ti.i32:
+    return sum_to(n)
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, gain: float):
+        self.gain = gain
+        self.values = ti.ndarray(ti.f32, shape=n)
+
+    @ti.real_func
+    def write(self, i: ti.i32):
+        self.values[i] = sum_to(i) * self.gain
+
+    @ti.real_func
+    def nested(self, i: ti.i32):
+        self.write(i)
+
+    @ti.kernel
+    def run(self):
+        for i in range(self.values.shape[0]):
+            self.nested(i)
+"""
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_package_real_functions_keep_nested_array_captures_and_explicit_recursion(tmp_path, monkeypatch, recursive):
+    source = (
+        REAL_SOURCE if recursive else REAL_SOURCE.replace("result = n + sum_to(n - 1)", "result = n * (n + 1) // 2")
+    )
+    # Keep device recursion shallow: standalone Runtime currently has no CUDA
+    # stack-limit setting. Sizes still vary independently of the call depth.
+    source = source.replace("sum_to(i) * self.gain", "sum_to(i % 3) * self.gain")
+    package = _source_package(tmp_path, monkeypatch, source)
+    result = ti.aot.export_package(package, tmp_path / "sdk")
+    # Ordinary JIT requires ndarrays to be explicit arguments. Deployment
+    # capture supplies those hidden arguments; it does not alter that JIT rule.
+    ordinary = sys.modules["definition_fixture.model"].sum_kernel
+    assert ordinary(6) == 21
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        a, b = library.host.Model(7, 2.0), library.host.Model(19, -3.0)
+        a.run()
+        b.run()
+        small, large = np.arange(7) % 3, np.arange(19) % 3
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), small * (small + 1))
+        np.testing.assert_array_equal(np.frombuffer(b.values.read(), np.float32), large * (large + 1) * -1.5)
+        a.gain = 4.0
+        a.run()
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), small * (small + 1) * 2)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_rejects_recursive_real_function_hidden_captures(tmp_path, monkeypatch):
+    source = REAL_SOURCE.replace(
+        "self.values[i] = sum_to(i) * self.gain",
+        "if i > 0:\n            self.write(i - 1)\n        self.values[i] = self.gain",
+    )
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="Recursive real_func captures"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+    assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_diagnoses_real_function_backend_before_publication(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, REAL_SOURCE)
+    with pytest.raises(ti.aot.PackageExportError, match="real_func AOT requires an LLVM backend"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+    assert not (tmp_path / "sdk").exists()
+
+
+PYFUNC_SOURCE = """
+import taichi_forge as ti
+
+@ti.pyfunc
+def twice(x: ti.i32) -> ti.i32:
+    return x * 2
+
+@ti.data_oriented
+class Model:
+    def __init__(self, bias: int):
+        self.bias = bias
+
+    @ti.pyfunc
+    def adjust(self, x: ti.i32) -> ti.i32:
+        return twice(x) + self.bias
+
+    @ti.kernel
+    def run(self, x: ti.i32) -> ti.i32:
+        return self.adjust(x)
+
+    def host(self, x):
+        return self.adjust(x) + twice(x + 1)
+"""
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_typed_pyfunc_is_available_from_host_and_device(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, PYFUNC_SOURCE)
+    original = package.Model(3)
+    expected = original.host(5)
+    assert original.run(5) == 13
+    result = ti.aot.export_package(package, tmp_path / "sdk")
+    projected = (tmp_path / "sdk/host/model.py").read_text(encoding="utf8")
+    assert "return x * 2" not in projected and "return twice(x) + self.bias" not in projected
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        a, b = library.host.Model(3), library.host.Model(-7)
+        assert a.host(5) == expected and a.run(5) == 13
+        assert b.host(5) == expected - 10 and b.run(5) == 3
+        a.bias = 9
+        assert a.host(5) == expected + 6
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_pyfunc_without_declared_domain_does_not_sample_calls(tmp_path, monkeypatch):
+    source = PYFUNC_SOURCE.replace("def twice(x: ti.i32)", "def twice(x)")
+    package = _source_package(tmp_path, monkeypatch, source)
+    # Calling it before export does not establish a production signature.
+    assert package.Model(3).host(5) == 25
+    with pytest.raises(ti.aot.PackageExportError, match="pyfunc export requires explicit parameter types"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+    assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_rejects_scope_dependent_pyfunc(tmp_path, monkeypatch):
+    source = PYFUNC_SOURCE.replace("return x * 2", "return x * 2 if ti.lang.impl.inside_kernel() else x * 3")
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="scope-dependent pyfunc"):
+        ti.aot.export_package(package, tmp_path / "sdk")
+    assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_submodule_device_imports_and_host_graph_share_code(tmp_path, monkeypatch):
+    package = _source_package(
+        tmp_path,
+        monkeypatch,
+        SOURCE + """
+
+def record(builder):
+    builder.dispatch(unused_public_function, ti.graph.Arg(ti.graph.ArgKind.SCALAR, 'x', ti.i32))
+""",
+    )
+    module = sys.modules["definition_fixture.model"]
+    # Select one source module, not the parent package: its relative helper is
+    # compiler-only and must not leak a dependency on the private parent.
+    result = ti.aot.export_package(module, tmp_path / "sdk")
+    assert len(result["entries"]) == 4
+    assert ".device_helpers" not in (tmp_path / "sdk/host/__init__.py").read_text(encoding="utf8")
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        builder = library.host.ti.graph.GraphBuilder()
+        library.host.record(builder)
+        graph = builder.compile()
+        with graph.bind(dict(x=4)) as binding:
+            binding.run()
+        with pytest.raises(ValueError, match="differs from the entry's type"):
+            builder.dispatch(
+                library.host.unused_public_function,
+                library.host.ti.graph.Arg(library.host.ti.graph.ArgKind.SCALAR, "wrong", "f32"),
+            )
+        # Host recording references the same compiled definition; it never
+        # creates another artifact for this sequence or argument value.
+        assert len(library.manifest["entries"]) == 4

@@ -715,9 +715,9 @@ class GraphOptimizationReportV2:
         return cls.from_dict(json.loads(value))
 
     def to_markdown(self):
-        from taichi_forge.graph._trial_observations import _boundary_markdown
-        from taichi_forge.graph._report_context import _context_markdown, _cost_markdown, _provider_preparation_markdown
-        from taichi_forge.graph._report_measurements import _measurement_markdown
+        from taichi_forge.graph._control_flow._trial_observations import _boundary_markdown
+        from taichi_forge.graph._reporting._report_context import _context_markdown, _cost_markdown, _provider_preparation_markdown
+        from taichi_forge.graph._reporting._report_measurements import _measurement_markdown
 
         lines = [
             "# Taichi Forge Graph Optimization Report",
@@ -758,7 +758,7 @@ class GraphOptimizationReportV2:
         lines.extend(_boundary_markdown(self.recipe_annotations))
         lines.extend(_measurement_markdown(self.recipe_annotations))
         lines.extend(_cost_markdown(self.recipe_annotations))
-        from taichi_forge.graph._report_costs import _search_cost_markdown
+        from taichi_forge.graph._reporting._report_costs import _search_cost_markdown
 
         lines.extend(_search_cost_markdown(self.search_cost_ledger))
         lines.extend(_context_markdown(self.context, self.recipe_annotations))
@@ -893,8 +893,8 @@ class _GraphRecipeSearchSession:
         from taichi_forge.graph._compileiq_opaque import (
             CompileIQCompleteGraphRecipeSearch,
         )
-        from taichi_forge.graph._report_costs import _cost_profiles
-        from taichi_forge.graph._report_measurements import _metric_definitions
+        from taichi_forge.graph._reporting._report_costs import _cost_profiles
+        from taichi_forge.graph._reporting._report_measurements import _metric_definitions
 
         self._cost_profiles = _cost_profiles(evaluation_contract)
         self._metric_definitions = _metric_definitions(evaluation_contract, self._cost_profiles)
@@ -1481,10 +1481,10 @@ class _GraphRecipeSearchSession:
 
     def _recipe_annotations(self, compileiq_report, compileiq_checkpoint):
         from taichi_forge.hardware._gpu_environment import _environment_observations
-        from taichi_forge.graph._trial_observations import _MEMORY_SCOPE, _trial_boundaries
-        from taichi_forge.graph._report_costs import _cost_evidence, _cost_observations
-        from taichi_forge.graph._report_context import _frozen_fragments
-        from taichi_forge.graph._report_measurements import _measurement_definitions
+        from taichi_forge.graph._control_flow._trial_observations import _MEMORY_SCOPE, _trial_boundaries
+        from taichi_forge.graph._reporting._report_costs import _cost_evidence, _cost_observations
+        from taichi_forge.graph._reporting._report_context import _frozen_fragments
+        from taichi_forge.graph._reporting._report_measurements import _measurement_definitions
 
         environment = _environment_observations(compileiq_checkpoint["records"])
         boundaries = _trial_boundaries(compileiq_checkpoint["records"])
@@ -1599,8 +1599,8 @@ class _GraphRecipeSearchSession:
         self._used = True
         run_started = perf_counter()
 
-        from taichi_forge.graph._report_costs import _separate_cost_metrics, _search_cost_ledger
-        from taichi_forge.graph._report_context import _search_context
+        from taichi_forge.graph._reporting._report_costs import _separate_cost_metrics, _search_cost_ledger
+        from taichi_forge.graph._reporting._report_context import _search_context
 
         target_names = frozenset(self._target._compileiq_contract().metric_names)
 

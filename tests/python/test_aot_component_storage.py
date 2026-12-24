@@ -189,7 +189,7 @@ def test_input_path_storage_preserves_order_multiplicity_and_private_inspection(
 
 def test_portable_sealing_reuses_row_storage_without_aliasing_binding_maps():
     from taichi_forge.aot._package import _project_reads
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     compilation = PackageCompilation(portable=True)
     a, b = [["dim", "a"], True], [["dim", "b"], False]
@@ -219,7 +219,7 @@ def test_portable_sealing_reuses_row_storage_without_aliasing_binding_maps():
 def test_sealed_package_paths_share_storage_before_projection():
     from taichi_forge.aot._component import _ComponentCode
     from taichi_forge.aot._package import _input_requirement_paths, _same_entry_contract
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     compilation = PackageCompilation(portable=True)
     outer = [["dim", "enabled"], True]

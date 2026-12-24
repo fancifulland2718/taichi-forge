@@ -4,14 +4,14 @@ import json
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.algorithms import _reduce, _transform
+from taichi_forge.algorithms._operations import _reduce, _transform
 from tests import test_utils
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_arithmetic_definition_reuse_without_warm_conversion(monkeypatch):
     from taichi_forge.algorithms import _algorithms as algorithms
-    from taichi_forge.algorithms._primitive_definitions import ReduceDefinition, TransformDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import ReduceDefinition, TransformDefinition
     from taichi_forge.graph._native_definition import NativeDefinition, NativeOperationBinding
 
     src, dst, output = (ti.ndarray(ti.f32, n) for n in (17, 17, 3))

@@ -21,20 +21,20 @@ import time
 from types import SimpleNamespace
 
 from taichi_forge.tools._compiled_host import decorator_resolver
-from ._package_types import qualified_kind, resolve_type, type_expression, type_spec
-from ._package_fields import HostFieldDimensions, field_declarations, field_allocation, field_allocation_cases
-from ._package_factories import reuse_factory_sources
-from ._package_function_inputs import reuse_declaration_syntax
-from ._package_host_source import ProjectedHost, entry_slot, host_source_index
-from ._package_sources import collect_sources, package_roots, shader_assets
-from ._package_owners import resolve_owners
-from ._package_errors import is_error_interface, project_error_interface
-from ._package_resources import scope_declarations
-from ._package_targets import BACKEND_NAMES, backend_constant, backend_query, select_target_branches
-from ._package_records import dimension_relations
-from ._package_constants import resolve_constants
-from ._package_contexts import resource_context_group
-from ._package_construction import (
+from ._package_export.sources.types import qualified_kind, resolve_type, type_expression, type_spec
+from ._package_export.resources.fields import HostFieldDimensions, field_declarations, field_allocation, field_allocation_cases
+from ._package_export.sources.factories import reuse_factory_sources
+from ._package_export.owners.function_inputs import reuse_declaration_syntax
+from ._package_export.sources.host_source import ProjectedHost, entry_slot, host_source_index
+from ._package_export.sources.discovery import collect_sources, package_roots, shader_assets
+from ._package_export.owners.inheritance import resolve_owners
+from ._package_export.sources.errors import is_error_interface, project_error_interface
+from ._package_export.resources.declarations import scope_declarations
+from ._package_export.sources.targets import BACKEND_NAMES, backend_constant, backend_query, select_target_branches
+from ._package_export.owners.records import dimension_relations
+from ._package_export.sources.constants import resolve_constants
+from ._package_export.owners.contexts import resource_context_group
+from ._package_export.owners.construction import (
     construction_functions,
     discover_construction_methods,
     materialize_inherited_construction,
@@ -79,7 +79,7 @@ def _input_requirement_paths(paths):
     if any(not path for path in paths):
         return [[]]
 
-    from ._package_capture_cache import _tuples
+    from ._package_export.compilation.capture_cache import _tuples
 
     # A caller and an outlined helper may test the same Prepare fact. The
     # first read dominates later occurrences, and opposite outcomes cannot
@@ -450,7 +450,7 @@ def _public_resource(item):
 
 
 def _construction_schema(module, node, constructor, kind, namespace, earlier=None, *, owner_class=None):
-    from ._package_targets import common_resource_schema, resource_views
+    from ._package_export.sources.targets import common_resource_schema, resource_views
 
     variants = {}
     for targets, branch in resource_views(constructor, module, kind, _fail, namespace):
@@ -611,7 +611,7 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
         nested, target_reference = _module_syntax(module, tree, kind)
     else:
         nested, target_reference = build_cache.module_syntax(module, source, lambda: _module_syntax(module, tree, kind))
-    from ._package_types import normalize_tensor_arrays
+    from ._package_export.sources.types import normalize_tensor_arrays
 
     if "ndarray" in source:
         normalize_tensor_arrays(tree, kind, _DTYPES)
@@ -620,20 +620,20 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
     tree._package_portable = target is None
     tree._package_target_selections = (select_target_branches(tree, kind, target, module, _fail,
                                                             include_host=target is None) if target_reference else [])
-    from ._package_factories import normalize_factories
-    from ._package_contexts import discover_contexts
+    from ._package_export.sources.factories import normalize_factories
+    from ._package_export.owners.contexts import discover_contexts
 
     tree._package_resource_contexts = discover_contexts(tree, namespace, module, _fail)
     tree._package_factory_declarations = construction + normalize_factories(tree, namespace, module, _fail, kind)
-    from ._package_allocations import normalize_allocation_helpers
+    from ._package_export.resources.allocations import normalize_allocation_helpers
 
     tree._package_factory_declarations.extend(normalize_allocation_helpers(tree, namespace, kind, module, _fail))
-    from ._package_type_factories import normalize_type_member_factories
+    from ._package_export.sources.type_factories import normalize_type_member_factories
 
     tree._package_factory_declarations.extend(normalize_type_member_factories(tree, namespace, kind, module, _fail))
     definitions, owners = [], {}
     supported = set()
-    from ._package_closures import discover
+    from ._package_export.sources.closures import discover
 
     tree._package_closure_factories, closures = discover(module, tree, kind, namespace, _fail) if nested else ({}, [])
     definitions.extend(closures)
@@ -867,7 +867,7 @@ def _host_projection(
             mask = getattr(node, "_package_target_mask", None)
             schema = binding_schemas.get(self.owner)
             if mask is not None and schema is not None and any("_device_declarations" in item for item in schema.values()):
-                from ._package_targets import PORTABLE_TARGETS, resource_schema_for_mask
+                from ._package_export.sources.targets import PORTABLE_TARGETS, resource_schema_for_mask
 
                 outer = getattr(self, "target_mask", (1 << len(PORTABLE_TARGETS)) - 1)
                 node.test = self.visit(node.test)
@@ -909,7 +909,7 @@ def _host_projection(
         def _allocation(self, node):
             target = node.targets[0] if isinstance(node, ast.Assign) else node.target
             schema = binding_schemas.get(self.owner, {})
-            from ._package_native_storage import projected_assignment
+            from ._package_export.resources.native_storage import projected_assignment
 
             projected = projected_assignment(node, schema, _PREFIX + "runtime")
             if projected is not None:
@@ -975,7 +975,7 @@ def _host_projection(
                     for identity in sorted(receivers):
                         concrete = construction_schema(identity)
                         if getattr(self, "target_mask", None) is not None and concrete.get(target.attr, {}).get("_device_declarations"):
-                            from ._package_targets import resource_schema_for_mask
+                            from ._package_export.sources.targets import resource_schema_for_mask
 
                             concrete = resource_schema_for_mask(concrete, self.target_mask)
                         if concrete.get(target.attr, {}).get("allocation") == [node.lineno, node.col_offset]:
@@ -1232,7 +1232,7 @@ def _host_projection(
             previous, self.owner = self.owner, node.name
             managed = (node.lineno, node.col_offset) in owners_at
             if node.name in getattr(tree, "_package_host_compositions", ()):
-                from ._package_host_composition import ProjectHostComposition
+                from ._package_export.sources.host_composition import ProjectHostComposition
 
                 self.minimum_version = max(self.minimum_version, 96)
                 node.decorator_list = []
@@ -1958,7 +1958,7 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None, disc
         paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
                                                               build_cache=build_cache)
     else:
-        from ._package_sources import application_sources
+        from ._package_export.sources.discovery import application_sources
 
         # Both import phases use the complete inventory, independent of
         # which modules were explicitly named as discovery starts.
@@ -1974,7 +1974,7 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None, disc
     order = list(paths)
     tail = {}
     if discovery_roots is not None:
-        from ._package_sources import declaration_tail, independent_declarations
+        from ._package_export.sources.discovery import declaration_tail, independent_declarations
 
         tail = declaration_tail(source_root, dependency_report)
         order.sort(key=tail.__contains__)
@@ -2054,8 +2054,8 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
         if signatures:
             failures.append("Entry signatures:\n" + "\n".join(signatures))
         raise PackageExportError("Package declaration preflight failed:\n" + "\n".join(failures))
-    from ._package_contexts import HostContexts
-    from ._package_factories import _source_value
+    from ._package_export.owners.contexts import HostContexts
+    from ._package_export.sources.factories import _source_value
 
     host_contexts = HostContexts(imported_modules)
     for name, _, _, _, tree, *_ in sources:
@@ -2069,7 +2069,7 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
     # Resolve preparation declarations with the complete owner hierarchy. The
     # local declaration pass describes construction only; neither pass executes
     # Host preparation or infers its contract from a sample model.
-    from ._package_preparations import declaration_dependencies, preparation_candidates
+    from ._package_export.owners.preparations import declaration_dependencies, preparation_candidates
 
     try:
         candidates = preparation_candidates(sources, imported_modules)
@@ -2098,13 +2098,13 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
         complete_owner_schema,
         _fail,
     )
-    from ._package_owner_sequences import resolve_sequences
+    from ._package_export.owners.owner_sequences import resolve_sequences
 
     resolve_sequences(sources, imported_modules)
-    from ._package_inputs import resolve_inputs
+    from ._package_export.owners.inputs import resolve_inputs
 
     resolve_inputs(sources, imported_modules, partial=True, selected_modules=selected_modules)
-    from ._package_preparations import resolve as resolve_preparations
+    from ._package_export.owners.preparations import resolve as resolve_preparations
 
     try:
         resolve_preparations(
@@ -2147,7 +2147,7 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
                 if declaration.get("initial_owner_absence"):
                     _fail(name, tree, "Initial absent owner requires a typed optional preparation binding: "
                           + owner + "." + member)
-    from ._package_function_inputs import discover as discover_function_inputs
+    from ._package_export.owners.function_inputs import discover as discover_function_inputs
 
     try:
         function_inputs, input_failures = discover_function_inputs(
@@ -2157,13 +2157,13 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
     signatures = input_failures + _signature_failures(sources, imported_modules)
     if signatures:
         raise PackageExportError("Package entry signature preflight failed:\n" + "\n".join(signatures))
-    from ._package_field_like import resolve_field_likes
+    from ._package_export.resources.field_like import resolve_field_likes
 
     resolve_field_likes(sources, imported_modules)
-    from ._package_closures import calls as closure_calls
+    from ._package_export.sources.closures import calls as closure_calls
 
     factory_calls = closure_calls(sources, imported_modules, _fail)
-    from ._package_host_composition import mark_host_compositions
+    from ._package_export.sources.host_composition import mark_host_compositions
 
     mark_host_compositions(sources, function_inputs, factory_calls)
     return (
@@ -2287,7 +2287,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     Set ``files_only=True`` to return the targets, module roots and file inventory
     used for distribution. The output directory always contains the full package.
     """
-    from ._package_compilation import PackageCompilation
+    from ._package_export.compilation.compiler import PackageCompilation
     from ._artifact_format import normalize_artifact_format
 
     requested_format = artifact_format
@@ -2298,7 +2298,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if source_root is not None and output.is_relative_to(Path(source_root).resolve()):
         raise ValueError("Package output must be outside its application source root")
     if build_cache is True:
-        from ._package_build_cache import default_cache_directory
+        from ._package_export.compilation.build_cache import default_cache_directory
 
         build_cache = default_cache_directory(package, source_root, arch, artifact_format, distribution=distribution)
     elif build_cache is False:
@@ -2335,7 +2335,7 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     assets = shader_assets(source_files, imported_modules, syntax) if target_arch.name == "vulkan" else {}
     cache = None
     if build_cache is not None:
-        from ._package_build_cache import PackageBuildCache
+        from ._package_export.compilation.build_cache import PackageBuildCache
 
         cache = PackageBuildCache(build_cache, source_files, imported_modules, packages, caps, artifact_format,
                                   discovery=dependencies, assets=assets)
@@ -2384,13 +2384,13 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
-    from ._package_variants import compile_owner_variants, compile_static_variants, family_domain
-    from ._package_input_families import source_class
+    from ._package_export.compilation.variants import compile_owner_variants, compile_static_variants, family_domain
+    from ._package_export.owners.input_families import source_class
     from taichi_forge.aot.module import Module
     from taichi_forge.types.ndarray_type import NdarrayType
     from taichi_forge.lang.matrix import MatrixType
     from taichi_forge.lang.struct import StructType
-    from ._package_closures import materialize as materialize_closure
+    from ._package_export.sources.closures import materialize as materialize_closure
 
     (
         sources, namespaces, dependency_report, application_modules, imported_modules,
@@ -2412,7 +2412,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         compilation.capture_cache = cache
         if compilation.portable:
             module._package_storage_cache = cache
-    from ._package_owner_graph import OwnerGraph, owner_bindings, layout_owner
+    from ._package_export.owners.owner_graph import OwnerGraph, owner_bindings, layout_owner
 
     owner_graph = OwnerGraph(sources, imported_modules, module, field_trees=compilation.field_trees,
                              build_cache=cache, function_inputs=function_inputs)
@@ -2421,7 +2421,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # routes must project the same numeric predicates and query resources
     # before exploring their finite domain.
     if portable_ir:
-        from ._package_static import StaticPreparation
+        from ._package_export.compilation.static import StaticPreparation
 
         compilation.static_preparation = StaticPreparation(
             sources, method_implementations=owner_graph.method_implementations,
@@ -2542,7 +2542,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))
     if compilation.portable and cache is not None and source_root and numerical_slice is None:
-        from ._package_declaration_replay import record_sources, register_formulas
+        from ._package_export.compilation.declaration_replay import record_sources, register_formulas
 
         cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls,
                                                 imported_modules, getattr(cache, "inventory_functions", None))
@@ -2757,7 +2757,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             }
             for attribute, item in schema.items():
                 if "_device_declarations" in item:
-                    from ._package_targets import device_resource
+                    from ._package_export.sources.targets import device_resource
                     from taichi_forge_runtime.aot._unified_library import differences
 
                     for target in item["_device_declarations"]:
@@ -3070,7 +3070,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     **{key: reduce(getattr, path, receiver) for key, path in definition["function_resources"].items()},
                 }
 
-            from ._package_variants import implied_presence
+            from ._package_export.compilation.variants import implied_presence
 
             def validate_capture(code, capture_owner, capture_environment, capture_schema):
                 if "closure_environment" in definition and any(
@@ -3161,7 +3161,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 def presence_conditions(item):
                     if not item.get('nested_query_input'):
                         return {}
-                    from ._package_optional import ordered_presence_conditions
+                    from ._package_export.owners.optional import ordered_presence_conditions
 
                     flags = ordered_presence_conditions(
                         compilation_schema, environment._paths,
@@ -3520,7 +3520,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         compile_options=compile_options,
                     )
                     if code.fixed_dependencies:
-                        from ._package_native_storage import entry_storage
+                        from ._package_export.resources.native_storage import entry_storage
                         entry_manifest["native_storage"] = entry_storage(module, code)
                         manifest["version"] = max(manifest["version"], 103)
                     from ._resource_effects import package_effects
@@ -3546,7 +3546,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     entry_manifest["admission"] = admission
                 if object_key and getattr(code, "_build_object_key", None):
                     cache.record_object(object_key, code._build_object_key, entry_manifest, module)
-                from ._package_native_storage import selection as storage_selection
+                from ._package_export.resources.native_storage import selection as storage_selection
 
                 variants.append(
                     dict(
@@ -3721,7 +3721,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         log.stage("seal entries and serialize package contracts")
     context_payloads, manifest["host_contexts"] = host_contexts.render()
     payloads.update(context_payloads)
-    from ._package_native_storage import public_groups
+    from ._package_export.resources.native_storage import public_groups
     public_groups(module, manifest)
 
     # A private module replacement may only project Host sources. Its

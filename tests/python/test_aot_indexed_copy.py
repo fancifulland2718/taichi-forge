@@ -11,7 +11,7 @@ import zipfile
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.algorithms import _differentiable
+from taichi_forge.algorithms._operations import _differentiable
 from tests import test_utils
 from tests.python.aot_scan_probe import CODES, reject
 
@@ -204,7 +204,7 @@ def test_indexed_copy_export_rejects_changed_strategy():
 )
 def test_indexed_copy_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
     from taichi_forge.algorithms import _algorithms as algorithms
-    from taichi_forge.algorithms._primitive_definitions import IndexedCopyDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import IndexedCopyDefinition
     from taichi_forge.graph._native_definition import NativeOperationBinding
 
     module = ti.aot.Module()

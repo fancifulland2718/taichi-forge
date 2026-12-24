@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph._submission import _new_submission_lane
+from taichi_forge.graph._execution._submission import _new_submission_lane
 from taichi_forge.lang import impl
 from taichi_forge.lang.exception import TaichiRuntimeError
 from tests import test_utils

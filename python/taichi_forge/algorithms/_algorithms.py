@@ -7,7 +7,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from taichi_forge.algorithms._consecutive_definition import head_kernel as _consecutive_head_kernel
+from taichi_forge.algorithms._operations._consecutive_definition import head_kernel as _consecutive_head_kernel
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.algorithms._autodiff import (
     is_fwd_mode_active,
@@ -16,7 +16,7 @@ from taichi_forge.algorithms._autodiff import (
     native_primitive_ad,
     reject_unsupported_automatic_ad,
 )
-from taichi_forge.algorithms._primitive_capabilities import (
+from taichi_forge.algorithms._planning._primitive_capabilities import (
     PRIMITIVE_CAPABILITY_SCHEMA_VERSION,
     PRIMITIVE_DEPENDENCY_CLASSES,
     PrimitiveADCapability,
@@ -30,7 +30,7 @@ from taichi_forge.algorithms._primitive_capabilities import (
     primitive_capability,
     supported_primitive_methods,
 )
-from taichi_forge.algorithms._primitive_definitions import (
+from taichi_forge.algorithms._planning._primitive_definitions import (
     NATIVE_VALUE_TYPE as _SCAN_VALUE_TYPE,
     NATIVE_VALUE_TYPE as _GROUPED_REDUCE_VALUE_TYPE,
     NATIVE_VALUE_TYPE as _REDUCE_VALUE_TYPE,
@@ -157,21 +157,21 @@ from taichi_forge.lang._ndarray import (
 from taichi_forge.lang.field import ScalarField, _dense_native_field_layout_supported
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang._storage_view import describe_storage
-from taichi_forge.algorithms._scan_executor import PrefixSumExecutor, _scan_layout, scan_add_inclusive_ndarray
-from taichi_forge.algorithms._sort_network import _parallel_sort_legacy
+from taichi_forge.algorithms._operations._scan_executor import PrefixSumExecutor, _scan_layout, scan_add_inclusive_ndarray
+from taichi_forge.algorithms._operations._sort_network import _parallel_sort_legacy
 from taichi_forge.lang.matrix import Matrix, MatrixField, MatrixNdarray, VectorNdarray
 from taichi_forge.lang.misc import arm64, cuda, vulkan, x64
 from taichi_forge.lang.runtime_ops import sync
 from taichi_forge.graph._native import NativeGraphExecutable, NativeGraphNode
 from taichi_forge.types.primitive_types import f32, f64, i32, i64, u32, u64
-from ._bucket import (
+from taichi_forge.algorithms._operations._bucket import (
     BucketBuilderWorkspace,
     _SUPPORTED_BUCKET_BUILDER_METHODS,
     _bucket_builder_value_type,
     _check_bucket_builder_request,
     experimental_bucket_builder,
 )
-from ._checks import (
+from taichi_forge.algorithms._operations._checks import (
     CheckWorkspace,
     DeviceCheckResult,
     DeviceMetricResult,
@@ -193,15 +193,15 @@ from ._checks import (
     max_abs_delta,
     nan_count,
 )
-from ._compact import (
+from taichi_forge.algorithms._operations._compact import (
     CompactWorkspace,
     _COMPACT_VALUE_TYPE,
     _SUPPORTED_COMPACT_METHODS,
     _check_compact_request,
     experimental_compact,
 )
-from . import _diagnostics
-from ._diagnostics import (
+from taichi_forge.algorithms._planning import _diagnostics
+from taichi_forge.algorithms._planning._diagnostics import (
     _primitive_backend_name,
     _primitive_diagnostic_counts,
     _primitive_diagnostics_lock,
@@ -221,7 +221,7 @@ from ._diagnostics import (
     set_legacy_helper_fallback_counting_enabled,
     set_primitive_diagnostics_enabled,
 )
-from ._differentiable import (
+from taichi_forge.algorithms._operations._differentiable import (
     _can_native_ad_copy,
     _can_native_dense_field_packed_copy_ad,
     _record_native_copy_ad,
@@ -232,7 +232,7 @@ from ._differentiable import (
     experimental_scatter_add,
     experimental_transform,
 )
-from ._grouped_reduce import (
+from taichi_forge.algorithms._operations._grouped_reduce import (
     GroupedReduceWorkspace,
     ScatterAddWorkspace,
     _SUPPORTED_GROUPED_REDUCE_METHODS,
@@ -243,7 +243,7 @@ from ._grouped_reduce import (
     _scatter_add_kernel,
     _scatter_add_value_type,
 )
-from ._histogram import (
+from taichi_forge.algorithms._operations._histogram import (
     HistogramWorkspace,
     _SUPPORTED_HISTOGRAM_METHODS,
     _check_histogram_request,
@@ -251,14 +251,14 @@ from ._histogram import (
     _histogram_value_type,
     experimental_histogram,
 )
-from ._indexed import (
+from taichi_forge.algorithms._operations._indexed import (
     IndexedCopyWorkspace,
     _SUPPORTED_INDEXED_COPY_METHODS,
     _check_indexed_copy_request,
     _indexed_copy_definition,
     _indexed_copy_item_count,
 )
-from ._plans import (
+from taichi_forge.algorithms._planning._plans import (
     _NativePrimitivePlan,
     _NativePrimitivePlanGroup,
     _PrimitiveExecutionPlan,
@@ -275,7 +275,7 @@ from ._plans import (
     _try_native_plan_from_cache,
     _try_native_plan_group_from_cache,
 )
-from ._providers import (
+from taichi_forge.algorithms._planning._providers import (
     _current_program,
     _invoke_prog_method,
     _prog_available,
@@ -285,15 +285,15 @@ from ._providers import (
     _prog_value_available,
     resolve_primitive_capability,
 )
-from ._reduce import (
+from taichi_forge.algorithms._operations._reduce import (
     ReduceWorkspace,
     _REDUCE_FIELD_PRIVATE_MIN_N,
     _SUPPORTED_REDUCE_METHODS,
     _check_reduce_request,
     experimental_reduce,
 )
-from ._scan_ad import _ensure_native_scan_ad_supported, _record_native_scan_ad
-from ._segmented import (
+from taichi_forge.algorithms._operations._scan_ad import _ensure_native_scan_ad_supported, _record_native_scan_ad
+from taichi_forge.algorithms._operations._segmented import (
     SegmentedLayout,
     SegmentedWorkspace,
     _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_ITEMS,
@@ -306,7 +306,7 @@ from ._segmented import (
     experimental_segmented_reduce,
     experimental_segmented_scan,
 )
-from ._sort import (
+from taichi_forge.algorithms._operations._sort import (
     SortWorkspace,
     _SUPPORTED_SORT_METHODS,
     _check_sort_request,
@@ -318,13 +318,13 @@ from ._sort import (
     sort,
     sort_by_key,
 )
-from ._transform import (
+from taichi_forge.algorithms._operations._transform import (
     TransformWorkspace,
     _SUPPORTED_TRANSFORM_METHODS,
     _check_transform_request,
     _transform_value_type,
 )
-from ._unique import (
+from taichi_forge.algorithms._operations._unique import (
     RunLengthWorkspace,
     _SUPPORTED_RLE_METHODS,
     _check_rle_key_output_count,
@@ -335,7 +335,7 @@ from ._unique import (
     experimental_unique,
     experimental_unique_by_key,
 )
-from ._views import (
+from taichi_forge.algorithms._planning._views import (
     _SCAN_VALUE_DTYPES,
     _check_matching_matrix_fields,
     _dtype_nbytes,
@@ -354,7 +354,7 @@ from ._views import (
     _shape_tuple,
     _struct_tensor_member_components,
 )
-from ._workspaces import (
+from taichi_forge.algorithms._planning._workspaces import (
     _clear_workspace_safely,
     _default_workspace_caches,
     _get_default_workspace,
@@ -1126,17 +1126,17 @@ class _PrimitiveSequenceGraphExecutable(NativeGraphExecutable):
         self.sequence.run()
 
     def _export_aot(self, context):
-        from taichi_forge.algorithms._sequence_export import export_sequence
+        from taichi_forge.algorithms._exports._sequence_export import export_sequence
 
         export_sequence(self.sequence, context)
 
     def _capture_component(self, capture):
-        from taichi_forge.algorithms._component_sort import capture_sequence
+        from taichi_forge.algorithms._prepared._component_sort import capture_sequence
 
         return capture_sequence(self.sequence, capture)
 
     def _record_component_graph(self, builder, capture, **options):
-        from taichi_forge.algorithms._component_unique import record_sequence
+        from taichi_forge.algorithms._prepared._component_unique import record_sequence
 
         return record_sequence(self.sequence, builder, capture, **options)
 

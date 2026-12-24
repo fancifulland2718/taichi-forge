@@ -52,7 +52,7 @@ def _recipes(definition):
 def test_segmented_reduce_complete_recipes_preserve_values_and_retire_scratch(
     dtype, monkeypatch
 ):
-    import taichi_forge.graph._segmented_reduce as implementation
+    import taichi_forge.graph._operators._segmented_reduce as implementation
 
     definition, values, output, host, expected = _definition(dtype)
     recipes = _recipes(definition)

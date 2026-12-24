@@ -6,7 +6,7 @@ from taichi_forge_runtime.aot import Runtime, load_package
 from taichi_forge_runtime.aot._package_manifest import decode_manifest
 
 from tests import test_utils
-from tests.python.aot_package_fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _source_package
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
