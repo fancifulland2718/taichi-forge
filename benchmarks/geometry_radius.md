@@ -157,6 +157,54 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Repeated batches on one device
+
+Use `ti.geometry.prepare_knn` for a fixed snapshot when the next operation
+consumes the results on the active f64 CPU, CUDA or Vulkan backend. It
+validates and copies the layout once. Each `run` takes exactly `batch_size`
+host row indices and returns borrowed device arrays. It uses the same
+exhaustive search, tie order and padding as `knn`. Unsupported devices
+raise an error. Use the regular host API for variable or empty batches.
+
+```python
+@ti.kernel
+def sum_neighbors(rows: ti.types.ndarray(ti.i32, 2),
+                  counts: ti.types.ndarray(ti.i32, 1),
+                  queries: ti.types.ndarray(ti.i32, 1),
+                  values: ti.types.ndarray(ti.i32, 1),
+                  out: ti.types.ndarray(ti.i32, 1)):
+    for q in range(queries.shape[0]):
+        total = 0
+        for j in range(counts[q]):
+            total += values[rows[q, j]]
+        out[queries[q]] = total
+
+plan = ti.geometry.prepare_knn(x, groups, v.sources, 2, batch_size=2)
+values = ti.ndarray(ti.i32, shape=4)
+values.from_numpy(attribute.astype("i"))
+out = ti.ndarray(ti.i32, shape=4)
+for batch in v.members.reshape(2, 2):
+    result = plan.run(batch)
+    sum_neighbors(result.rows, result.counts, result.queries, values, out)
+assert out.to_numpy().tolist() == [50, 40, 30, 0]
+```
+
+The example scatters to distinct rows. Repeated query indices are legal,
+but consumers must avoid conflicting writes. Serialize use of one plan.
+Finish consuming or copy all needed arrays before the next call, even
+when that call might fail. A rejected set of indices clears the valid
+counts and neighbor slots. Prepare a new plan after any change to the
+coordinates, groups, source IDs, row order, k, batch size or runtime.
+
+Run `python -m benchmarks.geometry_knn cuda --reps 12` (also cpu or vulkan)
+to compare eight batches on 16,384 synthetic points. Each sequence includes
+one rebuild and voxel export, input staging, all queries, two-channel
+attribute sums and final host results. The prepared route also pays for
+plan creation and buffer allocation in every sequence. Each sequence uses
+a fixed layout. Changes of snapshot between batches are outside this
+comparison. Separate kernel controls use external arrays or already
+resident inputs and outputs. Their times are diagnostic and exclude setup.
+
 ## Checks and decision boundary
 
 Run `python -m benchmarks.geometry_radius_motion cuda --reps 12` to

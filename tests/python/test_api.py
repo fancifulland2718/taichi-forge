@@ -318,6 +318,7 @@ user_api[ti.geometry] = [
     "perspective",
     "perspective_jvp",
     "perspective_vjp",
+    "prepare_knn",
     "principal_stretches",
     "project_brown_conrady",
     "ray_aabb_interval",

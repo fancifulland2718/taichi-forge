@@ -98,6 +98,45 @@ def test_knn_explicit_host_route():
     np.testing.assert_array_equal(result.rows[:, 0], [2, 0, 0])
     with pytest.raises(RuntimeError, match="f64"):
         ti.geometry.knn(x, g, ids, 1, method="device")
+    with pytest.raises(RuntimeError, match="f64"):
+        ti.geometry.prepare_knn(x, g, ids, 1, batch_size=1)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_prepared_knn_reuse_padding_and_rejection():
+    if not has_f64():
+        pytest.skip("prepared queries require f64")
+    x = np.array([[0, 0], [1, 0], [-1, 0], [9, 0]], "f")
+    g, ids = np.array([7, 7, 7, -1], "i"), np.array([0, 5, -2, 0], "i")
+    for size in (0, -1, 2**29):
+        with pytest.raises(ValueError):
+            ti.geometry.prepare_knn(x, g, ids, 2, batch_size=size)
+    plan = ti.geometry.prepare_knn(x, g, ids, 2, batch_size=5)
+    # Both the input snapshot and the regular API's host output are owned.
+    host = ti.geometry.knn(x, g, ids, 2)
+    x.fill(1)
+    ids.fill(0)
+    g.fill(0)
+    full = np.zeros(5, dtype="i")
+    first = plan.run(full)
+    saved = first.rows.to_numpy()
+    np.testing.assert_array_equal(saved, [[2, 1]] * 5)
+    mixed = np.array([3, 0, 3, 2, 1], dtype=np.int64)
+    for q in (mixed, full, mixed[::-1]):
+        result = plan.run(q)
+        assert result.rows is first.rows
+        np.testing.assert_array_equal(result.queries.to_numpy(), q)
+        np.testing.assert_array_equal(result.rows.to_numpy(), host.rows[q])
+        np.testing.assert_array_equal(result.squared_distances.to_numpy(), host.squared_distances[q])
+        np.testing.assert_array_equal(result.counts.to_numpy(), host.counts[q])
+    for bad in (full[:-1], np.empty(0, dtype="i"), [0, 1, 2, 3, 4]):
+        with pytest.raises(ValueError):
+            plan.run(bad)
+        assert np.all(first.counts.to_numpy() == 0)
+        assert np.all(first.rows.to_numpy() == -1)
+        assert np.all(np.isposinf(first.squared_distances.to_numpy()))
+        np.testing.assert_array_equal(plan.run(full).rows.to_numpy(), saved)
+    np.testing.assert_array_equal(host.rows[0], [2, 1])
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)

@@ -19,6 +19,7 @@ from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex
 from ._index.radius import RadiusIndex as RadiusIndex
 from ._index.knn import knn as knn
+from ._index.knn import prepare_knn as prepare_knn
 from ._queries.grid_rays import GridRays as GridRays
 from ._material.rows import MaterialRows as MaterialRows
 from ._material.triangle_binding import TriangleBinding as TriangleBinding

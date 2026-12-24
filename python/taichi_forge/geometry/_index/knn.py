@@ -73,6 +73,29 @@ def _host_search(x, source, group, offsets, members, queries, rows, distance):
         distance[q, : len(best)] = d2[best]
 
 
+def _query_rows(query_rows, n):
+    queries = np.asarray(query_rows)
+    if queries.ndim != 1 or queries.dtype.kind not in "iu" or np.any(queries < 0) or np.any(queries >= n):
+        raise ValueError("expected valid input row indices")
+    return np.ascontiguousarray(queries, dtype=np.int32)
+
+
+def _check_size(q, k):
+    if k < 1 or k >= 2**30 or q * k >= 2**30:
+        raise ValueError("expected positive k and bounded output size")
+
+
+def _device_available():
+    return ti.cfg is not None and ti.cfg.arch in (ti.cpu, ti.cuda, ti.vulkan) and has_f64()
+
+
+def _layout(g):
+    labels, group = np.unique(g, return_inverse=True)
+    group = group.ravel().astype(np.int32)
+    offsets, members = _inverse(group, len(labels))
+    return group, offsets.astype(np.int32), members
+
+
 def knn(positions, groups, sources, k, *, query_rows=None, method="auto"):
     """Find the k closest other rows in each query's group.
 
@@ -89,29 +112,19 @@ def knn(positions, groups, sources, k, *, query_rows=None, method="auto"):
     """
     p, g, s = point_rows(positions, groups, sources)
     k = index(k)
-    if query_rows is None:
-        queries = np.arange(len(p), dtype=np.int32)
-    else:
-        queries = np.asarray(query_rows)
-        if queries.ndim != 1 or queries.dtype.kind not in "iu" or np.any(queries < 0) or np.any(queries >= len(p)):
-            raise ValueError("expected valid input row indices")
-        queries = np.ascontiguousarray(queries, dtype=np.int32)
-    if k < 1 or k >= 2**30 or len(queries) * k >= 2**30:
-        raise ValueError("expected positive k and bounded output size")
+    queries = np.arange(len(p), dtype=np.int32) if query_rows is None else _query_rows(query_rows, len(p))
+    _check_size(len(queries), k)
     if method not in ("auto", "host", "device"):
         raise ValueError("expected auto, host or device")
     if method != "host":
-        available = ti.cfg is not None and ti.cfg.arch in (ti.cpu, ti.cuda, ti.vulkan) and has_f64()
+        available = _device_available()
         if method == "device" and not available:
             raise RuntimeError("knn requires an initialized f64 CPU, CUDA or Vulkan device")
         method = "device" if available else "host"
 
     # Compact signed labels once. The final member of the group is the
     # stopping condition, including when the kth distance has ties.
-    labels, group = np.unique(g, return_inverse=True)
-    group = group.ravel().astype(np.int32)
-    offsets, members = _inverse(group, len(labels))
-    offsets = offsets.astype(np.int32)
+    group, offsets, members = _layout(g)
     counts = np.minimum(np.diff(offsets)[group[queries]] - 1, k).astype(np.int32)
     rows = np.full((len(queries), k), -1, dtype=np.int32)
     distance = np.full(rows.shape, np.inf, dtype=np.float64)
@@ -131,3 +144,88 @@ def knn(positions, groups, sources, k, *, query_rows=None, method="auto"):
         else:
             _host_search(p, s, group, offsets, members, queries, rows, distance)
     return _Neighbors(_frozen(rows), _frozen(distance), _frozen(counts), method)
+
+
+class _DeviceNeighbors(NamedTuple):
+    queries: ti.Ndarray
+    rows: ti.Ndarray
+    squared_distances: ti.Ndarray
+    counts: ti.Ndarray
+
+
+@ti.kernel
+def _finish_batch(
+    group: ti.types.ndarray(ti.i32, 1),
+    offsets: ti.types.ndarray(ti.i32, 1),
+    queries: ti.types.ndarray(ti.i32, 1),
+    rows: ti.types.ndarray(ti.i32, 2),
+    distance: ti.types.ndarray(ti.f64, 2),
+    counts: ti.types.ndarray(ti.i32, 1),
+):
+    for q in range(queries.shape[0]):
+        g = group[queries[q]]
+        count = ti.min(rows.shape[1], offsets[g + 1] - offsets[g] - 1)
+        counts[q] = count
+        # The exhaustive search writes only the valid prefix. A shorter
+        # group must never inherit a previous query's rows or distances.
+        for j in range(count, rows.shape[1]):
+            rows[q, j] = -1
+            distance[q, j] = ti.cast(ti.math.inf, ti.f64)
+
+
+def _upload(values, dtype):
+    array = ti.ndarray(dtype, shape=values.shape)
+    array.from_numpy(values)
+    return array
+
+
+class _PreparedKnn:
+    def __init__(self, p, g, s, k, size):
+        self._n, self._dim = p.shape
+        self._x = _upload(p, ti.f32)
+        self._sources = _upload(s, ti.i32)
+        self._group, self._offsets, self._members = (_upload(a, ti.i32) for a in _layout(g))
+        self._result = _DeviceNeighbors(
+            ti.ndarray(ti.i32, shape=size),
+            ti.ndarray(ti.i32, shape=(size, k)),
+            ti.ndarray(ti.f64, shape=(size, k)),
+            ti.ndarray(ti.i32, shape=size),
+        )
+
+    def run(self, query_rows):
+        """Query a full batch of host indices. Consume before the next run."""
+        queries, rows, distance, counts = self._result
+        try:
+            q = _query_rows(query_rows, self._n)
+            if len(q) != queries.shape[0]:
+                raise ValueError("expected exactly batch_size query rows")
+        except (TypeError, ValueError, OverflowError):
+            # A rejected batch cannot expose previously valid neighbors.
+            counts.fill(0)
+            rows.fill(-1)
+            distance.fill(np.inf)
+            raise
+        queries.from_numpy(q)
+        _search(
+            self._x, self._sources, self._group, self._offsets, self._members, queries, rows, distance, self._dim
+        )
+        _finish_batch(self._group, self._offsets, queries, rows, distance, counts)
+        return self._result
+
+
+def prepare_knn(positions, groups, sources, k, *, batch_size):
+    """Copy one point snapshot for repeated fixed-size queries on the active device.
+
+    Use the same inputs and ordering as knn. Requires f64 CPU, CUDA or
+    Vulkan. Call run(query_rows) with exactly batch_size host row indices.
+    The returned device arrays queries, rows, squared_distances and counts
+    are borrowed until the next run. Serialize consumers and copy any data
+    needed later. Prepare again after changing the points, labels or order.
+    """
+    k, size = index(k), index(batch_size)
+    if size < 1:
+        raise ValueError("expected positive batch_size")
+    _check_size(size, k)
+    if not _device_available():
+        raise RuntimeError("prepare_knn requires an initialized f64 CPU, CUDA or Vulkan device")
+    return _PreparedKnn(*point_rows(positions, groups, sources), k, size)

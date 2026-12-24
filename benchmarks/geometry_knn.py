@@ -122,6 +122,54 @@ def baseline(index, x, g, ids, attributes, size):
     return output, np.array([end - start, prepared - start, query, end - prepared - query]) * 1000
 
 
+@ti.kernel
+def aggregate(
+    queries: ti.types.ndarray(ti.i32, 1),
+    rows: ti.types.ndarray(ti.i32, 2),
+    counts: ti.types.ndarray(ti.i32, 1),
+    attributes: ti.types.ndarray(ti.i32, 2),
+    output: ti.types.ndarray(ti.i32, 2),
+):
+    # The schedule visits each input at most once, so scatter is disjoint.
+    for q in range(queries.shape[0]):
+        a, b = 0, 0
+        for j in range(counts[q]):
+            other = rows[q, j]
+            a += attributes[other, 0]
+            b += attributes[other, 1]
+        output[queries[q], 0] = a
+        output[queries[q], 1] = b
+
+
+def direct(index, x, g, ids, attributes, size):
+    start = perf_counter()
+    batches = schedule(index, x, g, ids, size)
+    plan = ti.geometry.prepare_knn(x, g, ids, K, batch_size=size)
+    values = upload(attributes)
+    output = ti.ndarray(ti.i32, shape=attributes.shape)
+    output.fill(0)
+    for q in batches:
+        result = plan.run(q)
+        aggregate(result.queries, result.rows, result.counts, values, output)
+    sums = output.to_numpy()
+    ti.sync()
+    return sums, 1000 * (perf_counter() - start)
+
+
+def verify_batches(x, g, ids, batches, truth):
+    # Inspect each borrowed result before reuse, outside the timed path.
+    plan = ti.geometry.prepare_knn(x, g, ids, K, batch_size=batches.shape[1])
+    for q in batches:
+        expected = truth[0][q]
+        count = (expected >= 0).sum(axis=1)
+        host = ti.geometry.knn(x, g, ids, K, query_rows=q, method="device")
+        result = plan.run(q)
+        np.testing.assert_array_equal(result.queries.to_numpy(), q)
+        for a, b, want in zip(host[:3], result[1:], (expected, truth[1][q], count)):
+            np.testing.assert_array_equal(a, want)
+            np.testing.assert_array_equal(b.to_numpy(), want)
+
+
 def run(n, reps):
     ticks, g, ids, attributes = cloud(n)
     x = ticks.astype("f") / SCALE
@@ -134,24 +182,31 @@ def run(n, reps):
         for i in batches.ravel():
             valid = truth[0][i]
             wanted[i] = attributes[valid[valid >= 0]].sum(axis=0)
+        verify_batches(x, g, ids, batches, truth)
         diagnose(x, g, ids, batches, truth, reps)
-        samples = []
+        samples, device = [], []
         for trial in range(reps + 1):
-            ti.sync()
-            output, elapsed = baseline(index, x, g, ids, attributes, size)
-            np.testing.assert_array_equal(output, wanted)
-            if trial:
-                samples.append(elapsed)
+            for fn in ((baseline, direct) if trial % 2 else (direct, baseline)):
+                ti.sync()
+                output, elapsed = fn(index, x, g, ids, attributes, size)
+                np.testing.assert_array_equal(output, wanted)
+                if trial:
+                    (samples if fn is baseline else device).append(elapsed)
         print("baseline ms/sequence p50 total layout query gather", np.median(samples, axis=0).round(4))
-        print("baseline p90 total", round(np.percentile(np.array(samples)[:, 0], 90), 4))
+        original = np.array(samples)[:, 0]
+        print("baseline p90 total", round(np.percentile(original, 90), 4))
+        print("direct ms/sequence p50 p90", np.percentile(device, [50, 90]).round(4))
+        print("paired median saved ms", round(np.median(original - device), 4), "wins", np.sum(original > device), reps)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("arch", choices=("cpu", "cuda", "vulkan"))
     parser.add_argument("--points", type=int, choices=(1024, 16384), default=16384)
-    parser.add_argument("--reps", type=int, default=9)
+    parser.add_argument("--reps", type=int, default=12)
     args = parser.parse_args()
+    if args.reps < 1:
+        parser.error("--reps must be positive")
     arch = getattr(ti, args.arch)
     ti.init(arch=arch, fast_math=False, enable_fallback=False, offline_cache=False)
     assert ti.cfg.arch == arch
