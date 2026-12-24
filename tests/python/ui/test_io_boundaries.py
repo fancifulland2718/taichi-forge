@@ -1,5 +1,6 @@
 """Regression tests for local tools and bounded artifact readers."""
 import gc
+import io
 from pathlib import Path
 import subprocess
 import zipfile
@@ -8,7 +9,7 @@ import zlib
 import numpy as np
 import pytest
 
-from taichi_forge.tools import _executables, image, video
+from taichi_forge.tools import _executables, _ngp_model, image, video
 from taichi_forge_runtime.aot import _archive
 
 
@@ -100,6 +101,30 @@ def test_decoded_view(tmp_path, source, requested):
     assert np.all(view == 42)
     with pytest.raises(ValueError):
         image.imread(path, 5)
+
+
+def test_numeric_fixture(tmp_path):
+    path = tmp_path / "model.npz"
+    _ngp_model.sample(path)
+    with _ngp_model.checkpoint(path, 65536, False) as load:
+        assert load("poses").shape == (21, 3, 4)
+        assert load("model.xyz_encoder.params").dtype == np.float16
+    with pytest.raises(ValueError):
+        with _ngp_model.checkpoint(path, 1, True):
+            pytest.fail()
+    with pytest.raises(ValueError):
+        with _ngp_model.checkpoint(path.with_suffix(".npy"), 1, False):
+            pytest.fail()
+
+
+@pytest.mark.parametrize("array", [np.zeros((1, 3, 4)), np.zeros((21, 4, 3)), np.zeros((21, 3, 4), object)])
+def test_numeric_header_rejection(array):
+    stream = io.BytesIO()
+    np.lib.format.write_array_header_1_0(stream, np.lib.format.header_data_from_array_1_0(array))
+    stream.seek(0)
+    stream.remaining = array.nbytes
+    with pytest.raises(ValueError):
+        _ngp_model._header(stream, "poses", 1)
 
 
 def test_shared_expansion_budget(tmp_path, monkeypatch):

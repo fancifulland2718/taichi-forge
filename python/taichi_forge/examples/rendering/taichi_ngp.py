@@ -19,19 +19,12 @@ from matplotlib import pyplot as plt
 import taichi_forge as ti
 from taichi_forge.math import uvec3, vec2, vec3
 
-try:
-    import cv2
-    import wget
-    from scipy.spatial.transform import Rotation as R
-except:
-    raise ImportError("The Taichi NGP renderer requires cv2, wget and scipy to be installed.")
-
 
 def depth2img(depth):
-    depth = (depth - depth.min()) / (depth.max() - depth.min())
-    depth_img = cv2.applyColorMap((depth * 255).astype(np.uint8), cv2.COLORMAP_TURBO)
-
-    return depth_img
+    span = depth.max() - depth.min()
+    depth = (depth - depth.min()) / span if span else np.zeros_like(depth)
+    # Match OpenCV's Turbo BGR output using the existing plotting dependency.
+    return plt.get_cmap("turbo")((depth * 255).astype(np.uint8), bytes=True)[..., 2::-1]
 
 
 arch = ti.cuda if ti._lib.core.with_cuda() else ti.vulkan
@@ -59,7 +52,6 @@ NEAR_DISTANCE = 0.01
 SQRT3 = 1.7320508075688772
 SQRT3_MAX_SAMPLES = SQRT3 / 1024
 SQRT3_2 = 1.7320508075688772 * 2
-PRETRAINED_MODEL_URL = "https://github.com/Linyou/taichi-ngp-renderer/releases/download/v0.1-models/{}.npy"
 
 
 # <----------------- hash table util code ----------------->
@@ -302,21 +294,9 @@ class NGP_fw:
 
     def load_model(self, model_path):
         print(f"Loading model from {model_path}")
-        model = np.load(model_path, allow_pickle=True).item()
-        # model = torch.load(model_path, map_location='cpu')['state_dict']
-        self.hash_embedding.from_numpy(model["model.xyz_encoder.params"].astype(np_type))
-        self.sigma_weights.from_numpy(model["model.xyz_sigmas.params"].astype(np_type))
-        self.rgb_weights.from_numpy(model["model.rgb_net.params"].astype(np_type))
+        from taichi_forge.tools._ngp_model import load_model
 
-        self.density_bitfield.from_numpy(model["model.density_bitfield"].view("uint32"))
-
-        self.pose.from_numpy(model["poses"][20].astype(np_type))
-        if self.res[0] != 800 or self.res[1] != 800:
-            directions = self.get_direction(model["camera_angle_x"])[:, None, :].astype(np_type)
-        else:
-            directions = model["directions"][:, None, :].astype(np_type)
-
-        self.directions.from_numpy(directions)
+        load_model(self, model_path, np_type)
 
     @staticmethod
     def taichi_init(kernel_profiler):
@@ -846,6 +826,8 @@ class NGP_fw:
         self.lookat = self.lookat @ self.pose.to_numpy()[:, :3].T
 
     def render_gui(self):
+        from scipy.spatial.transform import Rotation as R
+
         video_manager = None
 
         # check if the export file exists for snapshot and video
@@ -987,32 +969,26 @@ class NGP_fw:
 
 
 def main(args):
-    NGP_fw.taichi_init(args.print_profile)
-    res = args.res
-    scale = 0.5
-    ngp = NGP_fw(
-        scale=scale,
-        cascades=max(1 + int(np.ceil(np.log2(2 * scale))), 1),
-        grid_size=128,
-        base_res=16,
-        log2_T=19,
-        res=[res, res],
-        level=16,
-        exp_step_factor=0,
-    )
-    if args.model_path:
-        ngp.load_model(args.model_path)
-    else:
-        model_dir = "./npy_models/"
-        if not os.path.exists(model_dir):
-            os.mkdir(model_dir)
-        npy_file = os.path.join(model_dir, args.scene + ".npy")
-        if not os.path.exists(npy_file):
-            print(f"No {args.scene} model found, downloading ...")
-            url = PRETRAINED_MODEL_URL.format(args.scene)
-            wget.download(url, out=npy_file)
-        ngp.load_model(npy_file)
+    if not args.model_path:
+        raise ValueError("No verified download. Pass --model_path weights.npz or generate a sample "
+                         "with python -m taichi_forge.tools._ngp_model sample.npz")
+    from taichi_forge.tools._ngp_model import checkpoint, populate
 
+    with checkpoint(args.model_path, 128**3 // 32, args.res == 800) as load:
+        NGP_fw.taichi_init(args.print_profile)
+        res = args.res
+        scale = 0.5
+        ngp = NGP_fw(
+            scale=scale,
+            cascades=max(1 + int(np.ceil(np.log2(2 * scale))), 1),
+            grid_size=128,
+            base_res=16,
+            log2_T=19,
+            res=[res, res],
+            level=16,
+            exp_step_factor=0,
+        )
+        populate(ngp, load, np_type)
     ngp.hash_table_init()
 
     if not args.gui:
