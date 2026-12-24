@@ -1,6 +1,11 @@
-"""Follow area samples on two deforming triangles with a UV seam."""
+"""Follow area samples on two deforming triangles with a UV seam.
+
+Run with cpu, cuda or vulkan. Append --transfer for the device-resident frame loop.
+"""
 
 import sys
+from time import perf_counter
+from types import SimpleNamespace
 
 import numpy as np
 import taichi_forge as ti
@@ -27,8 +32,14 @@ def draws():
     return u
 
 
-def follow(data, binding):
-    """Upload the original source rows once and reuse them for each pose."""
+def device_transfer(data, binding, *, transpose=True):
+    """Upload fixed source rows once. Use logical vertex order throughout.
+
+    Update the returned fields in place before each apply(). The inputs are
+    positions, UV slots and optional sample vectors. Points and texcoords
+    are overwritten. Clear vertex_sum before the first contribution to a
+    new result, or leave it intact to accumulate.
+    """
     binding.check(rest=data.positions, triangles=data.triangles, points=binding.points)
     if not len(binding.face) or not binding.covered.all():
         raise ValueError("expected nonempty, fully bound samples")
@@ -46,18 +57,90 @@ def follow(data, binding):
     points = ti.field(ti.math.vec3, shape=len(binding.face))
     texcoords = ti.field(ti.math.vec2, shape=len(binding.face))
 
+    vectors = ti.field(ti.math.vec3, shape=len(binding.face)) if transpose else None
+    vertex_sum = ti.field(ti.math.vec3, shape=len(data.positions)) if transpose else None
+
     @ti.kernel
-    def evaluate():
+    def apply():
         for i in range(points.shape[0]):
-            points[i] = ti.geometry.interpolate(vertices[i], weights[i], positions)
-            texcoords[i] = ti.geometry.interpolate_corners(corners[i], weights[i], uv)
+            ids, w = vertices[i], weights[i]
+            points[i] = ti.geometry.interpolate(ids, w, positions)
+            texcoords[i] = ti.geometry.interpolate_corners(corners[i], w, uv)
+            if ti.static(transpose):
+                ti.geometry.scatter_add(ids, w, vectors[i], vertex_sum)
+
+    return SimpleNamespace(
+        positions=positions,
+        uv=uv,
+        vectors=vectors,
+        points=points,
+        texcoords=texcoords,
+        vertex_sum=vertex_sum,
+        apply=apply,
+    )
+
+
+def follow(data, binding):
+    """Host convenience path for gathering positions and corner attributes."""
+    fields = device_transfer(data, binding, transpose=False)
 
     def update(pose):
-        positions.from_numpy(pose)
-        evaluate()
-        return points.to_numpy(), texcoords.to_numpy()
+        fields.positions.from_numpy(pose)
+        fields.apply()
+        return fields.points.to_numpy(), fields.texcoords.to_numpy()
 
     return update
+
+
+def transfer_sequence(data, binding):
+    """Synthetic device producer for a seam pair, a dense frame and a zero frame."""
+    fields = device_transfer(data, binding)
+    rest = ti.field(ti.math.vec3, shape=len(data.positions))
+    rest.from_numpy(data.positions)
+
+    @ti.kernel
+    def update(frame: ti.i32):
+        for j in rest:
+            fields.positions[j] = rest[j] + ti.math.vec3(0, 0, 0.25 * frame * (j + 1))
+        for i in fields.vectors:
+            v = ti.math.vec3(0)
+            if frame == 0:
+                if i == 0:
+                    v = ti.math.vec3(2, 4, -2)
+                elif i == 16:
+                    v = ti.math.vec3(4, -6, 10)
+            elif frame == 1:
+                v = ti.math.vec3(i % 7 - 3, i % 11 - 4, i % 13 - 7) * 0.125
+            fields.vectors[i] = v
+
+    return fields, update
+
+
+def run_transfer():
+    data = surface()
+    fields, update = transfer_sequence(data, sample_surface(data, draws()))
+
+    def frame(index):
+        update(index)
+        fields.vertex_sum.fill(0)
+        fields.apply()
+
+    for i in (0, 1):
+        frame(i)
+    ti.sync()
+    elapsed = []
+    for _ in range(9):
+        start = perf_counter()
+        for i in range(16):
+            frame(i % 2)
+        ti.sync()
+        elapsed.append((perf_counter() - start) / 16)
+
+    # Read back only after the timed batches.
+    totals = fields.vertex_sum.to_numpy().sum(0)
+    np.testing.assert_allclose(totals, fields.vectors.to_numpy().sum(0), atol=1e-5)
+    print("warm update + clear + gather/scatter (us/frame)", round(np.median(elapsed) * 1e6, 2))
+    print("vertex totals", totals)
 
 
 def run():
@@ -86,4 +169,7 @@ if __name__ == "__main__":
     arch = getattr(ti, sys.argv[1] if len(sys.argv) > 1 else "cpu")
     ti.init(arch=arch, enable_fallback=False, offline_cache=False)
     assert ti.cfg.arch == arch
-    run()
+    if "--transfer" in sys.argv[2:]:
+        run_transfer()
+    else:
+        run()
