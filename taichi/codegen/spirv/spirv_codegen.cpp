@@ -9438,7 +9438,8 @@ std::unique_ptr<spvtools::Optimizer> make_optimizer(
     spv_target_env target_env,
     int spv_opt_level,
     bool skip_loop_unroll,
-    const std::vector<std::string> &disabled_passes) {
+    const std::vector<std::string> &disabled_passes,
+    bool unified_shader) {
   // SPIRV-Tools consumes registered passes during Run(), including partially
   // consumed state on failure. Each task needs its own optimizer so neither
   // compilation order nor worker-thread reuse can silently skip passes.
@@ -9508,6 +9509,11 @@ std::unique_ptr<spvtools::Optimizer> make_optimizer(
     if (enabled("BlockMerge"))
       opt->RegisterPass(spvtools::CreateBlockMergePass());
   }
+  // CCP and simplification can expose literal conditions after the first
+  // dead-branch pass. Finish these while the optimizer is live, before the
+  // unified shader is cached and bound to any particular array layout.
+  if (unified_shader && spv_opt_level >= 2 && enabled("DeadBranchElim"))
+    opt->RegisterPass(spvtools::CreateDeadBranchElimPass());
   return opt;
 }
 
@@ -9600,7 +9606,10 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
       auto opt_begin = std::chrono::steady_clock::now();
       auto opt =
           make_optimizer(target_env_, task_spv_opt_level,
-                         params_.skip_loop_unroll, params_.disabled_passes);
+                         params_.skip_loop_unroll, params_.disabled_passes,
+                         params_.arch == Arch::vulkan && params_.omit_value_names &&
+                             !params_.kernel->ir_is_ast() &&
+                             params_.kernel->has_persistent_cache_source());
       opt_ok = opt->Run(optimized_spv.data(), optimized_spv.size(),
                         &optimized_spv, spirv_opt_options_);
       if (params_.vulkan_spv_stats) {

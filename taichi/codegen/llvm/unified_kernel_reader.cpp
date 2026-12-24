@@ -2183,7 +2183,7 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   // the resulting shader. SNode IDs alone are not persistent layout keys.
   if (arch == Arch::vulkan && storage.empty()) {
     kernel->set_persistent_ir_identity(fmt::format(
-        "forge-unified-vulkan-v1/{}/{}/{}/{}/{}", get_version_string(),
+        "forge-unified-vulkan-v2/{}/{}/{}/{}/{}", get_version_string(),
         get_commit_hash(), get_forge_native_abi_revision(), LLVM_VERSION_STRING,
         kernel->get_name()));
   }
