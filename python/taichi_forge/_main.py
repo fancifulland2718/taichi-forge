@@ -250,7 +250,9 @@ class TaichiMain:
             return f"{index}: [#{r}{r}{g}{g}{b}{b}]{name}"
 
         console = Console()
-        table = rich.table.Table(
+        from rich.table import Table
+
+        table = Table(
             box=rich.box.HORIZONTALS,
             show_header=False,
             header_style="bold #2070b2",
