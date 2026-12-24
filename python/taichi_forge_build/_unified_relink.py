@@ -67,7 +67,8 @@ def _capture_signature(facts, formula_calls=()):
     # inventory and the compiled callables themselves are checked separately.
     # The same call signature, logical callees and guards can be captured
     # with or without native relocation information for a subsequent build.
-    separate = ("sources", "maps", "typed_leaves", "mixed_value_calls", "method_units", "method_calls",
+    separate = ("sources", "maps", "typed_leaves", "mixed_value_calls", "shared_value_calls",
+                "method_units", "method_calls",
                 "inactive_suites", "inactive_inline_operands")
     inputs = {k: v for k, v in facts.items() if k not in separate}
     maps = dict(facts["maps"])

@@ -213,15 +213,22 @@ class HelperRelinker:
         for ident, calls in (*observed.items(), *methods.items()):
             if ident in incomplete:
                 continue
+            wrapper = _callable(*ident).func
+            ref = _definition(wrapper.func)
             if native is not None:
                 owned = {handle for handle, _, _ in calls}
                 units = {digest for _, _, digest in calls}
                 # Two logical helpers may share the same physical implementation.
-                if None in units or any(d in units and key not in owned for key, d in functions.items()):
+                if None in units:
                     continue
-            wrapper = _callable(*ident).func
+                if any(d in units and key not in owned for key, d in functions.items()):
+                    # Keep the fresh call evidence for comparing a recompiled
+                    # caller. A shared slot cannot be independently relocated.
+                    if ident in observed and ident not in mixed:
+                        variants = sorted({(abi, unit) for _, abi, unit in calls})
+                        facts.setdefault("shared_value_calls", []).append([ref, variants])
+                    continue
             source, _ = _syntax(wrapper._definition, self.syntax, portable=True)
-            ref = _definition(wrapper.func)
             variants = sorted({(abi, digest) for _, abi, digest in calls})
             self._remember_variants(ref, source, variants)
             if ident in mixed:
@@ -231,8 +238,9 @@ class HelperRelinker:
                 facts.setdefault("mixed_value_calls", []).append([ref, source, variants])
             else:
                 (method_records if ident in methods else records).append([ref, source, variants])
-        if "mixed_value_calls" in facts:
-            facts["mixed_value_calls"].sort()
+        for group in ("mixed_value_calls", "shared_value_calls"):
+            if group in facts:
+                facts[group].sort()
         if method_records:
             facts["method_units"] = sorted(method_records)
             self._record_method_calls(facts)

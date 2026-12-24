@@ -793,6 +793,112 @@ def test_relinked_dependency_proof_requires_the_same_typed_calls():
         assert not _same_call_dependencies(old, view(), left, other, set())
 
 
+def test_shared_slots_are_evidence_for_the_caller_only():
+    import base64
+    import zlib
+    from types import SimpleNamespace
+    from taichi_forge_build._kernel_update import _matches_active_imports
+
+    calls = [dict(helper="ops.f", signature="f32", original="a", selected="b"),
+             dict(helper="ops.g", signature="f32", original="b", selected="b")]
+    library = SimpleNamespace(implementations=lambda *args, **kwargs: {"old": {"calls": calls}})
+    old = SimpleNamespace(index={"version": 5}, library=library)
+
+    def entry(symbol, version):
+        refs = [["f", ["ops", "f", version]], ["g", ["ops", "g", "stable"]]]
+        return dict(symbol=symbol, definition="ops.both", dependencies=dict(functions=refs))
+
+    left, right = entry("old", "before"), entry("new", "after")
+    f, g = [ref for _, ref in right["dependencies"]["functions"]]
+    first, second = [f, [["f32", "b"]]], [g, [["f32", "b"]]]
+
+    def matches(*visits, prior=("a", "b"), incoming=("b",)):
+        groups = {}
+        for number, edges in enumerate(visits):
+            facts = dict(shared_value_calls=edges)
+            raw = zlib.compress(json.dumps([None, None, facts]).encode())
+            groups[number] = {"new": {"object": base64.b64encode(raw).decode()}}
+        return _matches_active_imports(old, left, right, prior, incoming, dict(captures=groups))
+
+    pair = [first, second]
+    assert matches(pair, pair)
+    assert not matches()
+    assert not matches(pair, [first])
+    assert not matches(pair, prior=("a",))
+    assert not matches(pair, incoming=("a", "b"))
+    for wrong in ([f, [["i32", "b"]]], [f, [["f32", "a"]]], [["ops", "f", "stale"], first[1]], second):
+        assert not matches([wrong, second])
+    left["dependencies"]["functions"][0][0] = "renamed"
+    assert not matches(pair)
+
+
+def test_edit_standalone_caller_after_helpers_converge(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    path = src / "pair_ops.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+
+    def build(label, left, right, bias):
+        path.write_text(f"""import taichi_forge as ti
+@ti.func
+def f(x):
+    return x + {left}
+@ti.func
+def g(x):
+    return x + {right}
+@ti.kernel
+def first(x: ti.i32) -> ti.i32:
+    return f(x)
+@ti.kernel
+def second(x: ti.i32) -> ti.i32:
+    return g(x)
+@ti.kernel
+def both(x: ti.i32) -> ti.i32:
+    return f(x) - g(x) + {bias}
+""")
+        out = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), out, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label != "seed":
+            assert "continuing with the package producer" not in log
+        if label in ("distinct", "joined"):
+            assert stats["rebuilt_kernel"] == "pair_ops.both" and stats["unified_root_emissions"] == 1
+        if label in ("change", "equal"):
+            assert stats["standalone_value_functions"] == ["pair_ops.f"]
+            assert stats["unified_root_emissions"] == 0
+        lib = open_indexed_library(out)
+        row, = lib.implementations("pair_ops.both").values()
+        if label == "equal":
+            assert len({call["original"] for call in row["calls"]}) == 2
+            assert len({call["selected"] for call in row["calls"]}) == 1
+        if label == "joined":
+            assert not row["calls"]  # Two logical callees now share one physical slot.
+            assert not {"pair_ops.f", "pair_ops.g"}.intersection(
+                json.loads((cache / "unified/latest.json").read_bytes())["value_types"])
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            host = package.host
+            assert (host.first(5), host.second(5), host.both(5)) == (5 + left, 5 + right, left - right + bias)
+            rt.wait()
+        return lib.implementations("pair_ops.first"), lib.implementations("pair_ops.second")
+
+    build("seed", 1, 3, 0)
+    changed = build("change", 2, 3, 0)
+    assert build("distinct", 2, 3, 1) == changed
+    equal = build("equal", 3, 3, 1)
+    assert build("joined", 3, 3, 2) == equal
+    build("split", 3, 4, 2)
+    build("edit_again", 5, 4, 2)
+
+
 def test_rejoining_callers_store_only_the_selected_body(tmp_path):
     import zipfile
 

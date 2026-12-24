@@ -115,6 +115,42 @@ def _standalone_formula_entry(view, deps, symbol, formulas):
     return dict(entry, dependencies=remaining)
 
 
+def _matches_active_imports(old, left, right, prior, incoming, current):
+    """Check every direct, typed edge against the body actually selected before the edit."""
+    from ._sealed_callers import _payload
+
+    if old.index["version"] != 5 or not prior or not incoming:
+        return False
+    symbol = left["symbol"]
+    calls = old.library.implementations(left["definition"], symbol=symbol)[symbol]["calls"]
+    active = {c["helper"] for c in calls if c["selected"] != c["original"]}
+    if (not active or {c["original"] for c in calls} != set(prior)
+            or {c["selected"] for c in calls} != set(incoming)
+            or _entry_dependencies(left, (), active) != _entry_dependencies(right, (), active)):
+        return False
+    expected = sorted((c["helper"], c["signature"], c["selected"]) for c in calls)
+    bindings = {tuple(ref) for _, ref in right["dependencies"].get("functions", ())}
+    if {c["helper"] for c in calls} != {".".join(ref[:2]) for ref in bindings}:
+        return False
+    # Every fresh observation must identify the same source references and
+    # typed uses. Matching the set of imported units alone loses multiplicity.
+    found = False
+    for group in current["captures"].values():
+        record = group.get(right["symbol"])
+        if record is None:
+            continue
+        facts = _payload(record)[2]
+        observed = [(ref, variants) for ref, _, variants in facts.get("typed_leaves", ())]
+        observed.extend(facts.get("shared_value_calls", ()))
+        if {tuple(ref) for ref, _ in observed} != bindings:
+            return False
+        rows = [(".".join(ref[:2]), abi, unit) for ref, variants in observed for abi, unit in variants]
+        if any(not unit for _, _, unit in rows) or sorted(rows) != expected:
+            return False
+        found = True
+    return found
+
+
 def _independent(view, deps, kernels, objects):
     if not kernels:
         return {}
@@ -862,9 +898,15 @@ def rebuild(work, request, recovery):
                             raise SliceUnavailable("Changed standalone caller contract")
                         continue
                     if (not _same_array_slots(row["arguments"], replacement["arguments"])
-                            or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
-                            or (symbol != new and new in old.manifest["entries"])
-                            or deps["imports"][symbol] != current_deps["imports"][new]):
+                            or dict(row, symbol=new, arguments=replacement["arguments"],
+                                    dependencies=replacement["dependencies"]) != replacement
+                            or (symbol != new and new in old.manifest["entries"])):
+                        return False
+                    prior, incoming = deps["imports"][symbol], current_deps["imports"][new]
+                    if prior == incoming and row["dependencies"] == replacement["dependencies"]:
+                        continue
+                    if (row["arguments"] != replacement["arguments"]
+                            or not _matches_active_imports(old, row, replacement, prior, incoming, current)):
                         return False
             if not (structural or family_root):
                 part.first_value_uses.update(new_routes(mapping))
