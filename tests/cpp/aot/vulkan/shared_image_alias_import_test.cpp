@@ -29,9 +29,16 @@ TEST(VulkanSharedImageImport, RejectedAliasLeavesReaderAndLaterImportUsable) {
   auto *gfx = program.get_gfx_runtime_for_borrowing();
   TiVulkanImageInteropInfo info{};
   ti_set_last_error(TI_ERROR_SUCCESS, "");
-  ti_export_vulkan_image(
-      runtime, devalloc2devimg(runtime_impl, image->get_device_allocation()),
-      &info);
+  auto native = std::get<0>(device.get_vk_image(image->get_device_allocation()));
+  info.image = native->image;
+  info.image_type = native->type;
+  info.extent = {native->width, native->height, native->depth};
+  info.mip_level_count = native->mip_levels;
+  info.array_layer_count = native->array_layers;
+  info.format = native->format;
+  info.usage = native->usage;
+  native.reset();
+  info.sample_count = VK_SAMPLE_COUNT_1_BIT;
   ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
   // Prime one free RHI image wrapper. SyncedPtrStableObjectList reuses its
   // last released slot. Rejected imports must keep returning that slot to the
@@ -39,6 +46,7 @@ TEST(VulkanSharedImageImport, RejectedAliasLeavesReaderAndLaterImportUsable) {
   auto free_slot = ti_import_vulkan_image(runtime, &info, VK_IMAGE_VIEW_TYPE_2D,
                                           VK_IMAGE_LAYOUT_UNDEFINED);
   ASSERT_NE(free_slot, nullptr);
+  auto slot = devimg2devalloc(runtime_impl, free_slot).alloc_id;
   ti_free_image(runtime, free_slot);
   ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
   auto workspace = gfx->create_fixed_graph_workspace();
@@ -74,7 +82,8 @@ TEST(VulkanSharedImageImport, RejectedAliasLeavesReaderAndLaterImportUsable) {
       ti_import_vulkan_image(runtime, &info, VK_IMAGE_VIEW_TYPE_2D,
                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   ASSERT_NE(imported, nullptr);
-  EXPECT_EQ(imported, free_slot)
+  EXPECT_NE(imported, free_slot);
+  EXPECT_EQ(devimg2devalloc(runtime_impl, imported).alloc_id, slot)
       << "rejected import leaked its RHI wrapper slot";
   ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
   auto rejected = gfx->create_fixed_graph_workspace();

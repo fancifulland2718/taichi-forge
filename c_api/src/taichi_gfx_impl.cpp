@@ -133,8 +133,10 @@ void GfxRuntime::flush() {
   get_gfx_runtime().flush();
 }
 void GfxRuntime::wait() {
+  std::lock_guard<std::recursive_mutex> lock(submission_mutex());
   // (penguinliong) It's currently waiting for the entire runtime to stop.
   // Should be simply waiting for its fence to finish.
   synchronize_execution_domains();
   get_gfx_runtime().synchronize();
+  complete_images();
 }

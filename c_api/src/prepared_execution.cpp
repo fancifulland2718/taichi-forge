@@ -150,6 +150,7 @@ struct PreparedExecution {
   AotModule *owner{nullptr};
   std::shared_ptr<ExecutionBindingFamily> family;
   std::vector<TiMemory> memories;
+  std::vector<TiImage> images;
   std::unordered_set<TiMemory> replay_memories;
   std::vector<TiNativeResource> external_resources;
   std::unordered_set<TiNativeResource> replay_external_resources;
@@ -1092,6 +1093,8 @@ class PreparedExecutionRegistry {
       modules_[entry->owner].insert(handle);
       if (entry->family)
         families_[entry->family.get()].insert(handle);
+      for (auto image : entry->images)
+        images_[image].insert(handle);
       for (auto memory : memories)
         memories_[memory].insert(handle);
       for (auto resource : entry->external_resources)
@@ -1255,6 +1258,9 @@ class PreparedExecutionRegistry {
     remove_dependencies(handle, entry);
     entries_.erase(handle);
   }
+  void retire_image(TiImage image) {
+    retire(images_, image, true, true);
+  }
   void retire_memory(TiMemory memory) {
     // A storage generation owns its consumers, not the whole selected queue.
     // Native instance retirement waits its exact prefix and releases the
@@ -1284,6 +1290,7 @@ class PreparedExecutionRegistry {
     recent_plan_.reset();
     modules_.clear();
     memories_.clear();
+    images_.clear();
     resources_.clear();
     families_.clear();
     for (auto &entry : entries_)
@@ -1349,6 +1356,9 @@ class PreparedExecutionRegistry {
     if (entry.family)
       remove_edge(families_, entry.family.get(), handle);
     remove_edge(modules_, entry.owner, handle);
+    for (auto image : entry.images)
+      remove_edge(images_, image, handle);
+    entry.images.clear();
     for (auto memory : entry.memories)
       remove_edge(memories_, memory, handle);
     for (auto resource : entry.external_resources)
@@ -1365,6 +1375,7 @@ class PreparedExecutionRegistry {
       entries_;
   std::unordered_map<AotModule *, std::unordered_set<TiPreparedExecution>>
       modules_;
+  std::unordered_map<TiImage, std::unordered_set<TiPreparedExecution>> images_;
   std::unordered_map<TiMemory, std::unordered_set<TiPreparedExecution>>
       memories_;
   std::unordered_map<TiNativeResource, std::unordered_set<TiPreparedExecution>>
@@ -1379,6 +1390,10 @@ capi::PreparedExecutionRegistry &Runtime::prepared_registry() {
   if (!prepared_)
     prepared_ = std::make_shared<capi::PreparedExecutionRegistry>(*this);
   return *prepared_;
+}
+void Runtime::retire_prepared_image(TiImage image) {
+  if (prepared_)
+    prepared_->retire_image(image);
 }
 void Runtime::retire_prepared_memory(TiMemory memory) {
   if (prepared_)
@@ -1430,6 +1445,7 @@ static TiPreparedExecution prepare_kernel_impl(TiRuntime runtime,
   }
   auto prepared = std::make_unique<capi::PreparedExecution>();
   prepared->owner = arguments->owner;
+  prepared->images = arguments->images;
   prepared->memories = arguments->memories;
   prepared->external_resources = arguments->native_resources;
   prepared->kernel_arguments = std::move(arguments);
@@ -1486,6 +1502,7 @@ TiPreparedExecution ti_prepare_compute_graph_ext(
     return TI_NULL_HANDLE;
   auto prepared = std::make_unique<capi::PreparedExecution>();
   prepared->owner = arguments->owner;
+  prepared->images = arguments->images;
   prepared->memories = arguments->memories;
   prepared->external_resources = arguments->native_resources;
   prepared->graph_arguments = std::move(arguments);
@@ -2582,6 +2599,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
                 "Indirect launch packet requires at least three packed u32 values");
           indirect_packet = packet.pointer;
         }
+        prepared->images.insert(prepared->images.end(), bound->images.begin(), bound->images.end());
         prepared->memories.insert(prepared->memories.end(),
                                   bound->memories.begin(),
                                   bound->memories.end());

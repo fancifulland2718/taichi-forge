@@ -65,6 +65,9 @@ TODO LIST:
 namespace taichi::lang {
 
 namespace metal {
+#ifdef __OBJC__
+BufferFormat mtl2format(MTLPixelFormat format);
+#endif
 
 struct MetalMemory;
 struct MetalImage;

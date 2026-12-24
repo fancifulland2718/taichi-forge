@@ -28,12 +28,10 @@ taichi::lang::metal::MetalDevice &MetalRuntime::get_mtl() {
 TiImage MetalRuntime::allocate_image(const taichi::lang::ImageParams &params) {
   taichi::lang::DeviceAllocation devalloc =
       get_gfx_runtime().create_image(params);
-  return devalloc2devimg(*this, devalloc);
-}
-void MetalRuntime::free_image(TiImage image) {
-  taichi::lang::DeviceAllocation devimg = devimg2devalloc(*this, image);
-  get_mtl().destroy_image(devimg);
-  get_gfx_runtime().untrack_image(devimg);
+  const auto storage = (uint64_t)get_mtl().get_image(devalloc.alloc_id).mtl_texture();
+  return register_image({devalloc, ImageOwner::runtime,
+                         {params.x, params.y, params.z, 1}, params.mip_levels,
+                         static_cast<TiFormat>(params.format), storage});
 }
 
 } // namespace capi
@@ -42,6 +40,8 @@ void MetalRuntime::free_image(TiImage image) {
 
 inline capi::MetalRuntime &ti_runtime2mtl_runtime(TiRuntime runtime) {
   Runtime *runtime2 = (Runtime *)runtime;
+  if (runtime2->arch != taichi::Arch::metal)
+    throw CApiCallError(TI_ERROR_INVALID_INTEROP, "Expected Metal runtime");
   return *runtime2->as_mtl();
 }
 
@@ -103,10 +103,23 @@ TiImage ti_import_metal_image(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL_RV(runtime);
   TI_CAPI_ARGUMENT_NULL_RV(interop_info);
   capi::MetalRuntime &runtime2 = ti_runtime2mtl_runtime(runtime);
-  taichi::lang::DeviceAllocation devalloc =
-      runtime2.get_mtl().import_mtl_texture(
-          (MTLTexture_id)interop_info->texture);
-  out = devalloc2devimg(runtime2, devalloc);
+  TI_CAPI_ARGUMENT_NULL_RV(interop_info->texture);
+  std::lock_guard<std::recursive_mutex> lock(runtime2.submission_mutex());
+  auto texture = (MTLTexture_id)interop_info->texture;
+  TI_CAPI_NOT_SUPPORTED_IF_RV(texture.sampleCount != 1);
+  auto format = taichi::lang::metal::mtl2format(texture.pixelFormat);
+  auto allocation = runtime2.get_mtl().import_mtl_texture(texture);
+  try {
+    runtime2.track_image(allocation, taichi::lang::ImageLayout::undefined);
+  } catch (...) {
+    runtime2.get_mtl().destroy_image(allocation);
+    throw;
+  }
+  out = runtime2.register_image({
+      allocation, Runtime::ImageOwner::imported,
+      {uint32_t(texture.width), uint32_t(texture.height), uint32_t(texture.depth),
+       uint32_t(texture.arrayLength)}, uint32_t(texture.mipmapLevelCount),
+      static_cast<TiFormat>(format), (uint64_t)texture});
   TI_CAPI_TRY_CATCH_END();
   return out;
 }
@@ -118,10 +131,11 @@ TI_DLL_EXPORT void TI_API_CALL ti_export_metal_image(
   TI_CAPI_ARGUMENT_NULL(image);
   TI_CAPI_ARGUMENT_NULL(interop_info);
   capi::MetalRuntime &runtime2 = ti_runtime2mtl_runtime(runtime);
+  std::lock_guard<std::recursive_mutex> lock(runtime2.submission_mutex());
   taichi::lang::DeviceAllocation devalloc = devimg2devalloc(runtime2, image);
-  taichi::lang::metal::MetalImage &image =
+  taichi::lang::metal::MetalImage &metal_image =
       runtime2.get_mtl().get_image(devalloc.alloc_id);
-  interop_info->texture = (TiMtlTexture)image.mtl_texture();
+  interop_info->texture = (TiMtlTexture)metal_image.mtl_texture();
   TI_CAPI_TRY_CATCH_END();
 }
 

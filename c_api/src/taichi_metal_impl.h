@@ -24,7 +24,6 @@ class MetalRuntime : public GfxRuntime {
   taichi::lang::metal::MetalDevice &get_mtl();
   virtual TiImage allocate_image(
       const taichi::lang::ImageParams &params) override final;
-  virtual void free_image(TiImage image) override final;
 };
 
 }  // namespace capi

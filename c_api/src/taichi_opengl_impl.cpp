@@ -81,6 +81,9 @@ TiImage ti_import_opengl_image(TiRuntime runtime,
   TI_CAPI_INVALID_INTEROP_ARCH_RV(((Runtime *)runtime)->arch, opengl);
 
   OpenglRuntime *runtime2 = static_cast<OpenglRuntime *>((Runtime *)runtime);
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
+  TI_CAPI_INVALID_ARGUMENT_RV(interop_info->width <= 0 || interop_info->height <= 0 ||
+                              interop_info->depth <= 0 || interop_info->levels <= 0);
   taichi::lang::opengl::GLImageAllocation gl_image{};
   gl_image.target = interop_info->target;
   gl_image.levels = interop_info->levels;
@@ -91,7 +94,10 @@ TiImage ti_import_opengl_image(TiRuntime runtime,
   gl_image.external = true;
   taichi::lang::DeviceAllocation devalloc = runtime2->get_gl().import_image(
       interop_info->texture, std::move(gl_image));
-  out = devalloc2devimg(*runtime2, devalloc);
+  out = runtime2->register_image({
+      devalloc, Runtime::ImageOwner::imported,
+      {uint32_t(interop_info->width), uint32_t(interop_info->height),
+       uint32_t(interop_info->depth), 1}, uint32_t(interop_info->levels), TI_FORMAT_UNKNOWN, interop_info->texture, false, false});
   TI_CAPI_TRY_CATCH_END();
   return out;
 }
@@ -106,6 +112,7 @@ void ti_export_opengl_image(TiRuntime runtime,
   TI_CAPI_INVALID_INTEROP_ARCH(((Runtime *)runtime)->arch, opengl);
 
   OpenglRuntime *runtime2 = static_cast<OpenglRuntime *>((Runtime *)runtime);
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
   taichi::lang::DeviceAllocation devalloc = devimg2devalloc(*runtime2, image);
   GLuint texture = (GLuint)devalloc.alloc_id;
   const taichi::lang::opengl::GLImageAllocation &gl_image =

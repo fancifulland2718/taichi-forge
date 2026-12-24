@@ -73,6 +73,7 @@ struct BoundKernelArguments {
   AotModule *owner{nullptr};
   taichi::lang::aot::Kernel *kernel{nullptr};
   std::vector<TiMemory> memories;
+  std::vector<TiImage> images;
   std::vector<TiNativeResource> native_resources;
   std::vector<std::unique_ptr<taichi::lang::DeviceAllocation>> allocations;
   std::vector<std::unique_ptr<taichi::lang::storage::DenseStorageDescriptor>>
@@ -89,6 +90,7 @@ struct BoundGraphArguments {
   AotModule *owner{nullptr};
   taichi::lang::aot::CompiledGraph *graph{nullptr};
   std::vector<TiMemory> memories;
+  std::vector<TiImage> images;
   std::vector<TiNativeResource> native_resources;
   // Pack graphs reuse the kernel binder's physical contexts and owners. The
   // whole sequence is validated before launching or recording its first task.

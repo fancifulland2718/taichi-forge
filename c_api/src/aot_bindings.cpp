@@ -279,6 +279,7 @@ void Runtime::retire_resources(bool synchronize) {
   if (synchronize)
     wait();
   clear_prepared(false);
+  complete_images(true);
   cleanup([&] { clear_native_resources(false); });
   while (!modules_.empty()) {
     auto *module = *modules_.begin();

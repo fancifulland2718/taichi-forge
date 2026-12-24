@@ -416,9 +416,36 @@ class Runtime {
   virtual TiImage allocate_image(const taichi::lang::ImageParams &params) {
     TI_NOT_IMPLEMENTED
   }
-  virtual void free_image(TiImage image) {
-    TI_NOT_IMPLEMENTED
-  }
+  enum class ImageOwner { runtime, imported };
+  struct ImageRecord {
+    taichi::lang::DeviceAllocation allocation;
+    ImageOwner owner;
+    TiImageExtent extent;
+    uint32_t levels;
+    TiFormat format;
+    uint64_t storage;
+    bool transfer_src{true};
+    bool transfer_dst{true};
+    uintptr_t generation{0};
+    bool live{true};
+    bool pending{false};
+  };
+  TiImage register_image(ImageRecord record);
+  ImageRecord &resolve_image(TiImage image);
+  taichi::lang::DeviceAllocation bind_image(const TiTexture &texture);
+  void free_image(TiImage image);
+  void complete_images(bool all = false);
+  void complete_images_on_close();
+  void retire_prepared_image(TiImage image);
+
+ private:
+  // The submission lock covers lookup through command recording. A revoked
+  // entry can remain in this table until its last use completes.
+  std::unordered_map<TiImage, ImageRecord> images_;
+  std::unordered_map<taichi::lang::DeviceAllocationId, uintptr_t> image_slots_;
+  void release_image(ImageRecord &record);
+
+ public:
 
   virtual void buffer_copy(const taichi::lang::DevicePtr &dst,
                            const taichi::lang::DevicePtr &src,
@@ -486,20 +513,6 @@ class AotModule {
 
 namespace {
 
-template <typename THandle>
-struct devalloc_cast_t {
-  static inline taichi::lang::DeviceAllocation handle2devalloc(Runtime &runtime,
-                                                               THandle handle) {
-    return taichi::lang::DeviceAllocation{
-        &runtime.get(), (taichi::lang::DeviceAllocationId)((size_t)handle - 1)};
-  }
-  static inline THandle devalloc2handle(
-      Runtime &runtime,
-      taichi::lang::DeviceAllocation devalloc) {
-    return (THandle)((size_t)devalloc.alloc_id + 1);
-  }
-};
-
 [[maybe_unused]] taichi::lang::DeviceAllocation devmem2devalloc(
     Runtime &runtime,
     TiMemory devmem) {
@@ -518,13 +531,7 @@ struct devalloc_cast_t {
 [[maybe_unused]] taichi::lang::DeviceAllocation devimg2devalloc(
     Runtime &runtime,
     TiImage devimg) {
-  return devalloc_cast_t<TiImage>::handle2devalloc(runtime, devimg);
-}
-
-[[maybe_unused]] TiImage devalloc2devimg(
-    Runtime &runtime,
-    const taichi::lang::DeviceAllocation &devalloc) {
-  return devalloc_cast_t<TiImage>::devalloc2handle(runtime, devalloc);
+  return runtime.resolve_image(devimg).allocation;
 }
 
 }  // namespace

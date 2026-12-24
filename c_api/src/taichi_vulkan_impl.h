@@ -19,7 +19,6 @@ class VulkanRuntime : public GfxRuntime {
   taichi::lang::vulkan::VulkanDevice &get_vk();
   virtual TiImage allocate_image(
       const taichi::lang::ImageParams &params) override final;
-  virtual void free_image(TiImage image) override final;
 };
 class VulkanRuntimeImported : public VulkanRuntime {
   // A dirty workaround to ensure the device is fully initialized before

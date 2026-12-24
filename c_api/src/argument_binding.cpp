@@ -876,7 +876,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
         TI_CAPI_ARGUMENT_NULL_RV(args[i].value.texture.image);
         std::unique_ptr<taichi::lang::DeviceAllocation> devalloc =
             std::make_unique<taichi::lang::DeviceAllocation>(
-                devimg2devalloc(runtime2, arg.value.texture.image));
+                runtime2.bind_image(arg.value.texture));
+        result->images.push_back(arg.value.texture.image);
         int width = arg.value.texture.extent.width;
         int height = arg.value.texture.extent.height;
         int depth = arg.value.texture.extent.depth;
@@ -1041,6 +1042,7 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
           static_cast<uint32_t>(descriptors.size()), descriptors.data());
       if (!bound)
         return nullptr;
+      result->images.insert(result->images.end(), bound->images.begin(), bound->images.end());
       result->memories.insert(result->memories.end(), bound->memories.begin(), bound->memories.end());
       result->native_resources.insert(result->native_resources.end(),
                                        bound->native_resources.begin(), bound->native_resources.end());
@@ -1351,7 +1353,8 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
         TI_CAPI_ARGUMENT_NULL_RV(args[i].argument.value.texture.image);
 
         taichi::lang::DeviceAllocation devalloc =
-            devimg2devalloc(runtime2, arg.argument.value.texture.image);
+            runtime2.bind_image(arg.argument.value.texture);
+        result->images.push_back(arg.argument.value.texture.image);
         taichi::lang::BufferFormat format =
             (taichi::lang::BufferFormat)arg.argument.value.texture.format;
         uint32_t width = arg.argument.value.texture.extent.width;

@@ -146,6 +146,44 @@ TEST_F(CapiTest, VulkanImageImportRejectsLayoutBeforeCreatingView) {
   EXPECT_EQ(calls.view_creations, 1u);
 }
 
+TEST_F(CapiTest, VulkanImageLifetime) {
+  if (!ti::is_arch_available(TI_ARCH_VULKAN)) GTEST_SKIP();
+  ti::Runtime runtime(TI_ARCH_VULKAN), other(TI_ARCH_VULKAN);
+  auto &rt = *reinterpret_cast<Runtime *>(runtime.runtime());
+  TiImageAllocateInfo info{};
+  info.dimension = TI_IMAGE_DIMENSION_2D;
+  info.extent = {8, 8, 1, 1};
+  info.mip_level_count = 1;
+  info.format = TI_FORMAT_RGBA8;
+  info.usage = TI_IMAGE_USAGE_SAMPLED_BIT;
+  auto image = ti_allocate_image(runtime, &info);
+  ASSERT_NE(image, nullptr);
+  auto slot = devimg2devalloc(rt, image).alloc_id;
+  ti_free_image(other, image);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  ti_transition_image(runtime, image, TI_IMAGE_LAYOUT_TRANSFER_DST);
+  ti_free_image(runtime, image);
+  ASSERT_TAICHI_SUCCESS();
+  ti_free_image(runtime, image);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  auto concurrent = ti_allocate_image(runtime, &info);
+  EXPECT_NE(devimg2devalloc(rt, concurrent).alloc_id, slot);
+  runtime.wait();
+  auto replacement = ti_allocate_image(runtime, &info);
+  EXPECT_EQ(devimg2devalloc(rt, replacement).alloc_id, slot);
+  EXPECT_NE(replacement, image);
+  TiVulkanImageInteropInfo out{};
+  ti_export_vulkan_image(runtime, image, &out);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  ti_track_image_ext(runtime, image, TI_IMAGE_LAYOUT_TRANSFER_SRC);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  ti_transition_image(runtime, image, TI_IMAGE_LAYOUT_TRANSFER_DST);
+  EXPECT_TAICHI_ERROR(TI_ERROR_INVALID_ARGUMENT);
+  ti_free_image(runtime, concurrent);
+  ti_free_image(runtime, replacement);
+  ASSERT_TAICHI_SUCCESS();
+}
+
 TEST_F(CapiTest, VulkanImageImportPreservesLayoutAndPixels) {
   using namespace taichi::lang;
   if (!ti::is_arch_available(TI_ARCH_VULKAN)) GTEST_SKIP();

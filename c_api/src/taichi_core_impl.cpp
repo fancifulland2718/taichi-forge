@@ -640,6 +640,8 @@ void ti_destroy_runtime(TiRuntime runtime) {
   ((Runtime *)runtime)->clear_native_resources();
   ((Runtime *)runtime)->clear_submission_completions();
   ((Runtime *)runtime)->retire_dense_groups();
+  auto &owner = *reinterpret_cast<Runtime *>(runtime);
+  owner.complete_images_on_close();
   delete (Runtime *)runtime;
   TI_CAPI_TRY_CATCH_END();
 }
@@ -882,6 +884,99 @@ void ti_unmap_memory(TiRuntime runtime, TiMemory devmem) {
   TI_CAPI_TRY_CATCH_END();
 }
 
+TiImage Runtime::register_image(ImageRecord record) {
+  const auto allocation = record.allocation;
+  if (allocation.device != &get())
+    throw MemoryBindingError("Foreign image allocation");
+  try {
+    record.generation = new_handle_token();
+    const auto handle = reinterpret_cast<TiImage>(record.generation);
+    if (!image_slots_.try_emplace(allocation.alloc_id, record.generation).second)
+      throw MemoryBindingError("Duplicate image allocation");
+    images_.emplace(handle, record);
+    return handle;
+  } catch (const MemoryBindingError &) {
+    throw;
+  } catch (...) {
+    image_slots_.erase(allocation.alloc_id);
+    untrack_image(allocation);
+    static_cast<taichi::lang::GraphicsDevice &>(get()).destroy_image(allocation);
+    throw;
+  }
+}
+
+Runtime::ImageRecord &Runtime::resolve_image(TiImage image) {
+  auto found = images_.find(image);
+  if (found == images_.end() || !found->second.live ||
+      found->second.generation != reinterpret_cast<uintptr_t>(image))
+    throw MemoryBindingError("Invalid or expired image handle for this runtime");
+  return found->second;
+}
+
+taichi::lang::DeviceAllocation Runtime::bind_image(const TiTexture &texture) {
+  auto &record = resolve_image(texture.image);
+  const auto &extent = record.extent;
+  if (texture.extent.width != extent.width ||
+      texture.extent.height != extent.height ||
+      texture.extent.depth != extent.depth ||
+      texture.extent.array_layer_count != extent.array_layer_count ||
+      (record.format != TI_FORMAT_UNKNOWN && texture.format != record.format))
+    throw MemoryBindingError("Texture descriptor does not match image");
+  record.pending = true;
+  return record.allocation;
+}
+
+void Runtime::release_image(ImageRecord &record) {
+  const auto allocation = record.allocation;
+  auto slot = image_slots_.find(allocation.alloc_id);
+  if (allocation.device != &get() || slot == image_slots_.end() ||
+      slot->second != record.generation)
+    throw MemoryBindingError("Image pool generation mismatch");
+  // Imported RHI wrappers own the view only. The external image is borrowed.
+  untrack_image(allocation);
+  static_cast<taichi::lang::GraphicsDevice &>(get()).destroy_image(allocation);
+  image_slots_.erase(slot);
+}
+
+void Runtime::free_image(TiImage image) {
+  std::lock_guard<std::recursive_mutex> lock(submission_mutex());
+  auto &record = resolve_image(image);
+  record.live = false;
+  if (!prepared_) {
+    if (!record.pending) {
+      release_image(record);
+      images_.erase(image);
+    }
+    return;
+  }
+  retire_prepared_image(image);
+  auto found = images_.find(image);
+  if (found != images_.end() && !found->second.pending) {
+    release_image(found->second);
+    images_.erase(image);
+  }
+}
+
+void Runtime::complete_images_on_close() {
+  std::lock_guard<std::recursive_mutex> lock(submission_mutex());
+  if (!images_.empty()) {
+    wait();
+    complete_images(true);
+  }
+}
+
+void Runtime::complete_images(bool all) {
+  for (auto it = images_.begin(); it != images_.end();) {
+    if (all || !it->second.live) {
+      release_image(it->second);
+      it = images_.erase(it);
+    } else {
+      it->second.pending = false;
+      ++it;
+    }
+  }
+}
+
 TiImage ti_allocate_image(TiRuntime runtime,
                           const TiImageAllocateInfo *allocate_info) {
   TiImage out = TI_NULL_HANDLE;
@@ -936,7 +1031,9 @@ TiImage ti_allocate_image(TiRuntime runtime,
   params.export_sharing = false;
   params.usage = usage;
 
-  out = ((Runtime *)runtime)->allocate_image(params);
+  auto *runtime2 = reinterpret_cast<Runtime *>(runtime);
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
+  out = runtime2->allocate_image(params);
   TI_CAPI_TRY_CATCH_END();
   return out;
 }
@@ -1481,14 +1578,16 @@ void ti_copy_image_device_to_device(TiRuntime runtime,
                            dst_image->extent.array_layer_count);
 
   Runtime *runtime2 = (Runtime *)runtime;
-  auto dst = devimg2devalloc(*runtime2, dst_image->image);
-  auto src = devimg2devalloc(*runtime2, src_image->image);
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
+  auto &dst = runtime2->resolve_image(dst_image->image);
+  auto &src = runtime2->resolve_image(src_image->image);
 
   taichi::lang::ImageCopyParams params{};
   params.width = dst_image->extent.width;
   params.height = dst_image->extent.height;
   params.depth = dst_image->extent.depth;
-  runtime2->copy_image(dst, src, params);
+  dst.pending = src.pending = true;
+  runtime2->copy_image(dst.allocation, src.allocation, params);
   TI_CAPI_TRY_CATCH_END();
 }
 void ti_track_image_ext(TiRuntime runtime,
@@ -1499,6 +1598,7 @@ void ti_track_image_ext(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL(image);
 
   Runtime *runtime2 = (Runtime *)runtime;
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
   auto image2 = devimg2devalloc(*runtime2, image);
   auto layout2 = (taichi::lang::ImageLayout)layout;
 
@@ -1524,7 +1624,8 @@ void ti_transition_image(TiRuntime runtime,
   TI_CAPI_ARGUMENT_NULL(texture);
 
   Runtime *runtime2 = (Runtime *)runtime;
-  auto image = devimg2devalloc(*runtime2, texture);
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
+  auto &record = runtime2->resolve_image(texture);
   auto layout2 = (taichi::lang::ImageLayout)layout;
 
   switch ((taichi::lang::ImageLayout)layout) {
@@ -1538,7 +1639,8 @@ void ti_transition_image(TiRuntime runtime,
     }
   }
 
-  runtime2->transition_image(image, layout2);
+  record.pending = true;
+  runtime2->transition_image(record.allocation, layout2);
   TI_CAPI_TRY_CATCH_END();
 }
 

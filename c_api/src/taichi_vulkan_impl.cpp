@@ -171,12 +171,10 @@ taichi::lang::gfx::GfxRuntime &VulkanRuntimeOwned::get_gfx_runtime() {
 TiImage VulkanRuntime::allocate_image(const taichi::lang::ImageParams &params) {
   taichi::lang::DeviceAllocation devalloc =
       get_gfx_runtime().create_image(params);
-  return devalloc2devimg(*this, devalloc);
-}
-void VulkanRuntime::free_image(TiImage image) {
-  taichi::lang::DeviceAllocation devimg = devimg2devalloc(*this, image);
-  get_vk().destroy_image(devimg);
-  get_gfx_runtime().untrack_image(devimg);
+  const auto storage = (uint64_t)std::get<0>(get_vk().get_vk_image(devalloc))->image;
+  return register_image({devalloc, ImageOwner::runtime,
+                         {params.x, params.y, params.z, 1}, params.mip_levels,
+                         static_cast<TiFormat>(params.format), storage});
 }
 
 // -----------------------------------------------------------------------------
@@ -341,6 +339,13 @@ TiImage ti_import_vulkan_image(TiRuntime runtime,
   taichi::lang::vulkan::VulkanDevice &vk_runtime =
       static_cast<VulkanRuntime *>(runtime2)->get_vk();
 
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
+  const auto &size = interop_info->extent;
+  TI_CAPI_INVALID_ARGUMENT_RV(!size.width || !size.height || !size.depth ||
+                              !interop_info->array_layer_count || !interop_info->mip_level_count);
+  TI_CAPI_NOT_SUPPORTED_IF_RV(interop_info->sample_count != VK_SAMPLE_COUNT_1_BIT);
+  auto [status, format] = taichi::lang::vulkan::buffer_format_vk_to_ti(interop_info->format);
+  TI_CAPI_NOT_SUPPORTED_IF_RV(status != taichi::lang::RhiResult::success);
   bool is_depth = interop_info->format == VK_FORMAT_D16_UNORM ||
                   interop_info->format == VK_FORMAT_D16_UNORM_S8_UINT ||
                   interop_info->format == VK_FORMAT_D24_UNORM_S8_UINT ||
@@ -385,7 +390,13 @@ TiImage ti_import_vulkan_image(TiRuntime runtime,
     throw;
   }
 
-  out = devalloc2devimg(*runtime2, image2);
+  out = runtime2->register_image({
+      image2, Runtime::ImageOwner::imported,
+      {size.width, size.height, size.depth, interop_info->array_layer_count},
+      interop_info->mip_level_count, static_cast<TiFormat>(format),
+      (uint64_t)interop_info->image,
+      bool(interop_info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+      bool(interop_info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)});
   TI_CAPI_TRY_CATCH_END();
   return out;
 }
@@ -401,6 +412,7 @@ void ti_export_vulkan_image(TiRuntime runtime,
 
   VulkanRuntime *runtime2 = ((Runtime *)runtime)->as_vk();
 
+  std::lock_guard<std::recursive_mutex> lock(runtime2->submission_mutex());
   taichi::lang::DeviceAllocation devalloc = devimg2devalloc(*runtime2, image);
   vkapi::IVkImage image2 =
       std::get<0>(runtime2->get_vk().get_vk_image(devalloc));
