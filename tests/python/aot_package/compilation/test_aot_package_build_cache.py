@@ -785,6 +785,32 @@ def test_frozen_tool_preparation_is_optional_and_joined(tmp_path, monkeypatch):
         assert Path(fallback) == tmp_path / "bytecode"
 
 
+def test_worker_bytecode_requires_installed_interpreter_sources(tmp_path, monkeypatch):
+    from types import ModuleType
+    from taichi_forge_build import _toolchain
+
+    modules = []
+    lib, site, app = [tmp_path.resolve() / name for name in ("stdlib", "packages", "project")]
+
+    def loaded(name, file):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("pass")
+        module = ModuleType(name)
+        module.__file__ = str(file)
+        modules.append((name, module))
+        return str(file)
+
+    paths = {"stdlib": lib, "purelib": site, "platlib": site}
+    monkeypatch.setattr(_toolchain.sysconfig, "get_path", paths.__getitem__)
+    standard = loaded("ast", lib / "ast.py")
+    array = loaded("numpy", site / "numpy/__init__.py")
+    loaded("numpy.local", site / "numpy/local.py")
+    loaded("numpy.overlay", app / "numpy/overlay.py")
+    loaded("inspect", lib / "renamed.py")
+    loaded("unrelated", site / "unrelated.py")
+    assert list(_toolchain.loaded_interpreter_sources(modules, [app, site / "numpy/local.py"])) == [standard, array]
+
+
 def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, monkeypatch):
     from taichi_forge_build import FrozenBuildCache
 

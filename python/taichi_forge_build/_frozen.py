@@ -157,8 +157,10 @@ class FrozenBuildCache:
                 tools.append(path)
         if any(cache.is_relative_to(root) for root in tools):
             return None
-        return cls(cache / "source-export", inputs=[source], toolchain=tools,
-                   settings="source-export", unified_library=(source, cache))
+        frozen = cls(cache / "source-export", inputs=[source], toolchain=tools,
+                     settings="source-export", unified_library=(source, cache))
+        frozen._seed_interpreter = True
+        return frozen
 
     @classmethod
     def for_unified(cls, directory, source_root, *, inputs=(), toolchain=(), settings=None, wheel_sources=()):
@@ -200,6 +202,7 @@ class FrozenBuildCache:
         self.snapshot_files = {}
         self._changed_module_paths = set()
         self._indexed_export = False
+        self._seed_interpreter = False
         self._wheel_tool_digests = {}
         self._runtime_tool_digests = {}
         if any(self.directory.is_relative_to(p.resolve()) for p in self.inputs + self.toolchain):
@@ -472,7 +475,8 @@ class FrozenBuildCache:
         # loaded, intersected with this build's declared toolchain snapshot.
         from types import ModuleType
 
-        loaded = {os.path.normcase(os.path.abspath(path)) for module in tuple(sys.modules.values())
+        modules = tuple(sys.modules.items())
+        loaded = {os.path.normcase(os.path.abspath(path)) for _, module in modules
                   if isinstance(module, ModuleType) and isinstance(path := vars(module).get("__file__"), str)
                   and path.endswith(".py")}
         paths = []
@@ -484,6 +488,13 @@ class FrozenBuildCache:
                     Path(path).is_relative_to(source) for source in self.inputs
                 ):
                     paths.append(path)
+        if self._seed_interpreter:
+            # Direct exports key the interpreter but do not enumerate its
+            # entire installation. These are checked imports only, never
+            # evidence for a frozen hit or a reusable numerical definition.
+            from ._toolchain import loaded_interpreter_sources
+
+            paths.extend(loaded_interpreter_sources(modules, self.inputs))
         prefix.mkdir(parents=True, exist_ok=True)
         # CPython chooses the platform-specific cache path and publishes each
         # file atomically. Workers read this prefix with automatic writes off.
