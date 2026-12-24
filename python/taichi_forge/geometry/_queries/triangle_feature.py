@@ -1,4 +1,4 @@
-"""Optional local feature predicates for a closed f32 triangle."""
+"""Optional local feature predicates and witnesses for a closed f32 triangle."""
 
 import taichi_forge as ti
 
@@ -23,7 +23,7 @@ def _small_grid(p, a, b, c):
 
 
 @ti.func
-def _region(p, a, b, c, margin):
+def _region(p, a, b, c, margin, terms: ti.template() = False):
     # Classify by the signs of optimality conditions before any division.
     # A rounded weight alone cannot distinguish an edge from a nearby face.
     ab, bc, ca = b - a, c - b, a - c
@@ -42,6 +42,7 @@ def _region(p, a, b, c, margin):
     # product with the displacement to the query.
     forward = ti.Vector([ab.dot(ap), bc.dot(bp), ca.dot(cp)])
     backward = -ti.Vector([ca.dot(ap), ab.dot(bp), bc.dot(cp)])
+    sides = ti.Vector.zero(ti.f64, 3)
     vertex, count = -1, 0
     for i in ti.static(range(3)):
         if ti.max(forward[i], backward[i]) <= -dot_error:
@@ -63,6 +64,8 @@ def _region(p, a, b, c, margin):
                 # Signed numerator of the plane projection's i-th weight.
                 across = [bc, ca, ab][i].cross([bp, cp, ap][i])
                 side = normal.dot(across)
+                if ti.static(terms):
+                    sides[i] = side
                 error = area * dot_error + ti.abs(across).dot(area_error)
                 interior = interior and side > error
                 # Also require the orthogonal foot to be inside the edge.
@@ -80,7 +83,19 @@ def _region(p, a, b, c, margin):
         unique = ti.cast(count == 1, ti.i32)
         if count == 1:
             index = vertex
-    return _Feature(hull, feature, index, unique)
+    result = _Feature(hull, feature, index, unique)
+    if ti.static(terms):
+        return result, normal, sides, forward, backward
+    else:
+        return result
+
+
+@ti.func
+def _wide_region(p, a, b, c, terms: ti.template() = False):
+    margin = ti.f64(2.0**-46)
+    if _small_grid(p, a, b, c):
+        margin = ti.f64(0.0)
+    return _region(ti.cast(p, ti.f64), ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64), margin, terms)
 
 
 # Keep the optional predicates separate from the f32 projection's arithmetic.
@@ -103,8 +118,94 @@ def triangle_feature(p: ti.math.vec3, a: ti.math.vec3, b: ti.math.vec3, c: ti.ma
     # coordinate products in each sign test. Only refine ambiguous signs.
     result = _region(p, a, b, c, 2.0**-17)
     if result.hull < 0:
-        margin = ti.f64(2.0**-46)
-        if _small_grid(p, a, b, c):
-            margin = ti.f64(0.0)
-        result = _region(ti.cast(p, ti.f64), ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64), margin)
+        result = _wide_region(p, a, b, c)
     return result
+
+
+@ti.func
+def _on_support(w, local):
+    ok = True
+    for i in ti.static(range(3)):
+        active = local.feature == 2 or (local.feature == 1 and local.index != i) or (
+            local.feature == 0 and local.index == i
+        )
+        ok = ok and ti.select(active, 0.0 < w[i] <= 1.0, w[i] == 0.0)
+    return ok
+
+
+@ti.func
+def _reconstruct(p, a, b, c, local, normal, sides, forward, backward):
+    # Reuse the widened sign tests. Never get a small active coefficient
+    # by subtracting the other weights from one.
+    w = ti.Vector.zero(ti.f64, 3)
+    delta = ti.Vector.zero(ti.f64, 3)
+    if local.feature == 2:
+        den = normal.dot(normal)
+        w = sides / den
+        delta = normal * (normal.dot(p - a) / den)
+    else:
+        for i in ti.static(range(3)):
+            if local.index == i:
+                if local.feature == 1:
+                    j, k = ti.static((i + 1) % 3, (i + 2) % 3)
+                    start, end = [a, b, c][j], [a, b, c][k]
+                    edge = end - start
+                    den = edge.dot(edge)
+                    w[j], w[k] = backward[k] / den, forward[j] / den
+                    delta = edge.cross((p - start).cross(edge)) / den
+                else:
+                    w[i] = 1.0
+                    delta = p - [a, b, c][i]
+    return w, delta
+
+
+TriangleWitness = ti.types.struct(
+    local=_Feature,
+    valid=ti.i32,
+    refined=ti.i32,
+    point=ti.math.vec3,
+    weights=ti.math.vec3,
+    delta=ti.math.vec3,
+    distance_squared=ti.f32,
+)
+
+
+@ti.func
+def triangle_witness(p, a, b, c, hit):
+    """Pair a default f32 closest_point_triangle hit with its local support.
+
+    Use the same four vec3f inputs. Read local as for triangle_feature.
+    Only consume the value fields if valid. Collapsed or unresolved hulls
+    and unrepresentable results are excluded. Validity does not imply
+    differentiability. delta points from the nearest point to p.
+
+    Requires native f64. At ordinary finite scales, reuse the projection
+    unless a sign, support or small gap needs another look. refined means
+    the wide path ran, not that the feature changed.
+    """
+    local = _region(p, a, b, c, 2.0**-17)
+    point, weights, delta, d2 = hit.point, hit.weights, hit.delta, hit.distance_squared
+    # A rounded world-space edge foot can lose the entire relative gap.
+    # Use its scale to trigger a re-evaluation, never to zero the gap.
+    scale = ti.max(abs(p), abs(a), abs(b), abs(c)).max()
+    zero_gap = abs(delta).max() == 0.0
+    refined = local.hull < 0 or (
+        local.hull == 2 and (not _on_support(weights, local) or abs(delta).max() <= 2.0**-17 * scale)
+    )
+    if refined:
+        local, n, sides, forward, backward = _wide_region(p, a, b, c, True)
+        if local.hull == 2:
+            q, x, y, z = ti.cast(p, ti.f64), ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64)
+            w, gap = _reconstruct(q, x, y, z, local, n, sides, forward, backward)
+            point = ti.cast(w.x * x + w.y * y + w.z * z, ti.f32)
+            weights, delta = ti.cast(w, ti.f32), ti.cast(gap, ti.f32)
+            d2 = delta.norm_sqr()
+            zero_gap = abs(gap).max() == 0.0
+    valid = (
+        local.hull == 2
+        and _on_support(weights, local)
+        and abs(point).max() < ti.math.inf
+        and d2 < ti.math.inf
+        and (d2 > 0.0 or zero_gap)
+    )
+    return TriangleWitness(local, valid, refined, point, weights, delta, d2)

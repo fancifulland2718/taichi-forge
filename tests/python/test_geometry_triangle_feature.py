@@ -5,7 +5,7 @@ from runpy import run_path
 import numpy as np
 import taichi_forge as ti
 from taichi_forge.geometry._core.integer import _ints, _triangle, _units
-from taichi_forge.geometry._queries.triangle_feature import triangle_feature
+from taichi_forge.geometry._queries.triangle_feature import triangle_feature, triangle_witness
 from taichi_forge.geometry.experimental import sliding
 
 from tests import test_utils
@@ -13,6 +13,7 @@ from tests import test_utils
 
 demo = run_path(str(Path(ti.__file__).parent / "examples/features/closed_triangle.py"))
 sample = demo["sample"]
+sample_witness = demo["sample_witness"]
 material_frame = demo["material_frame"]
 material_jvp = demo["material_jvp"]
 material_vjp = demo["material_vjp"]
@@ -56,6 +57,10 @@ def test_local_indices_and_nearby_interiors():
     # Off the exact grid and below the sign filter. Never snap to an edge.
     h = sample([0.5, 2.0**-56, 1], *TRI)
     assert (h.hull, h.feature, h.index, h.unique) == (-1, -1, -1, -1)
+    assert not sample_witness([0.5, 2.0**-56, 1], *TRI).valid
+    # The direct gap is representable but its squared norm underflows.
+    h = sample_witness([0.5, 0.25, 2.0**-90], *TRI)
+    assert h.local.hull == 2 and not h.valid
 
 
 @test_utils.test(arch=ti.cpu)
@@ -73,7 +78,92 @@ def test_degenerate_weight_uniqueness():
             h = sample([x, 0, 1], *t)
             index = order.index(sole) if sole is not None else -1
             assert (h.hull, h.feature, h.index, h.unique) == (hull, feature, index, int(sole is not None))
+            assert not sample_witness([x, 0, 1], *t).valid
             np.testing.assert_array_equal(np.array(h.weights) @ t, h.point)
+
+
+@test_utils.test(arch=ti.cpu)
+def test_witness_and_material_interpolation():
+    # First material coordinate isolates a single corner, so losing a tiny
+    # positive coefficient cannot hide behind the accuracy of the point.
+    rest = np.array([[1, 3, 0], [0, -1, 2], [0, 2, 4]], dtype="f")
+    unit = TRI / 2
+    cases = [
+        ([-6, 7, 1], [[2, 2, 0], [-15, 15, 0], [12, -9, 0]]),
+        # 1 - x rounds to y, although the first weight is exactly 2**-26.
+        ([0.25 - 2.0**-26, 0.75, 0.375], unit),
+        # An edge projection near a vertex can tie a rounded endpoint.
+        ([1 - 2.0**-24, -0.125, 1], unit),
+    ]
+    rows, attrs = [], []
+    for p, tri in cases:
+        for order in permutations(range(3)):
+            rows.append([p, *np.array(tri)[list(order)]])
+            attrs.append(rest[list(order)])
+    boundary = len(rows)
+    rng = np.random.default_rng(5001)
+    rows.extend(rng.uniform(-1, 1, (96, 4, 3)))
+    attrs.extend([rest] * 96)
+    rows = np.asarray(rows, dtype="f")
+    n = len(rows)
+    data = ti.Vector.field(3, ti.f32, shape=(n, 4))
+    values = ti.Matrix.field(3, 3, ti.f32, shape=n)
+    result = ti.Vector.field(3, ti.f32, shape=(n, 4))
+    dist = ti.field(ti.f32, shape=n)
+    flags = ti.Vector.field(4, ti.i32, shape=n)
+
+    @ti.kernel
+    def evaluate():
+        for i in dist:
+            p, a, b, c = data[i, 0], data[i, 1], data[i, 2], data[i, 3]
+            raw = ti.geometry.closest_point_triangle(p, a, b, c)
+            h = triangle_witness(p, a, b, c, raw)
+            f = triangle_feature(p, a, b, c)
+            matches = f.feature == h.local.feature and f.index == h.local.index
+            same = (
+                (h.point == raw.point).all() and (h.weights == raw.weights).all()
+                and (h.delta == raw.delta).all() and h.distance_squared == raw.distance_squared
+            )
+            flags[i] = ti.Vector([h.valid, h.refined, ti.i32(matches), ti.i32(same)])
+            result[i, 0], result[i, 1], result[i, 2] = h.point, h.weights, h.delta
+            result[i, 3] = values[i].transpose() @ h.weights
+            dist[i] = h.distance_squared
+
+    data.from_numpy(rows)
+    values.from_numpy(np.array(attrs))
+    evaluate()
+    valid, wide, matches, same = flags.to_numpy().T
+    assert valid.all() and matches.all()
+    assert wide[:boundary].all() and not wide[boundary:].any()
+    assert same[boundary:].all()
+    for i, (row, out, d2) in enumerate(zip(rows, result.to_numpy(), dist.to_numpy())):
+        p, tri = row[0], row[1:]
+        w = reference(p, tri)
+        q = w @ tri
+        gap = p - q
+        np.testing.assert_array_equal(out[1] > 0, w > 0)
+        if i < boundary:
+            np.testing.assert_array_equal(out[1], w.astype("f"))
+            np.testing.assert_array_equal(out[0], q.astype("f"))
+            np.testing.assert_array_equal(out[2], gap.astype("f"))
+            assert out[3, 0] == np.float32(w @ attrs[i][:, 0])
+        np.testing.assert_allclose(out, [q, w, gap, w @ attrs[i]], atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(d2, gap @ gap, atol=2e-6, rtol=2e-6)
+
+
+@test_utils.test(arch=ti.cpu, fast_math=False)
+def test_direct_gap_and_rounded_point():
+    center = 96.0
+    tri = center + np.array([[1, -1, 0], [0, 1, -1], [-1, 0, 1]])
+    for step in (-1, 1):
+        offset = step * float(np.spacing(np.float32(center)))
+        p = np.array([center + offset, center, center])
+        for x in permutations(tri):
+            h = sample_witness(p, *x)
+            assert h.valid and h.refined
+            np.testing.assert_array_equal(h.point, p)
+            np.testing.assert_allclose(h.delta, [offset / 3] * 3, atol=0, rtol=2e-7)
+            np.testing.assert_allclose(h.distance_squared, offset**2 / 3, atol=0, rtol=2e-7)
 
 
 @test_utils.test(arch=ti.cpu, fast_math=False)
@@ -92,9 +182,9 @@ def test_nearest_material_point():
     ) -> result:
         a, b, c = x[0, :], x[1, :], x[2, :]
         stamp = ti.math.ivec4(0)
-        hit = ti.geometry.closest_point_triangle(p, a, b, c)
-        local = triangle_feature(p, a, b, c)
-        frame = material_frame(a, b, c, hit, local, stamp, selected)
+        raw = ti.geometry.closest_point_triangle(p, a, b, c)
+        hit = triangle_witness(p, a, b, c, raw)
+        frame = material_frame(a, b, c, hit, hit.local, stamp, selected and hit.valid)
         j = material_jvp(frame, stamp, rest, dx, dp)
         g = material_vjp(frame, stamp, rest, seed)
         assert j.status == g.status
@@ -122,6 +212,8 @@ def test_nearest_material_point():
         return products(p, tri, np.zeros(3), np.zeros((3, 3)), rest, seed, selected).status
 
     assert status([0.5, 0, 1]) == sliding.TRANSITION
+    assert status([0.5 - 2.0**-25, 1.5, 0.375]) == sliding.TRANSITION
+    assert status([0.5, 0.25, 2.0**-90]) == sliding.UNCERTAIN
     assert status([0.5, 2.0**-26, 2.0**-26]) == sliding.ZERO_DISTANCE
     assert status([0.5, 0.25, 1], selected=0) == sliding.UNCERTAIN
     assert status([0.5, 0, 1], TRI * [1, 0, 1]) == sliding.UNCERTAIN

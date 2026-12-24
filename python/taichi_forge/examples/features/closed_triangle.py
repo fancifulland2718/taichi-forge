@@ -5,7 +5,7 @@ the returned weights can depend on corner order even for the same point.
 """
 
 import taichi_forge as ti
-from taichi_forge.geometry._queries.triangle_feature import triangle_feature
+from taichi_forge.geometry._queries.triangle_feature import TriangleWitness, triangle_feature, triangle_witness
 from taichi_forge.geometry.experimental import sliding
 
 
@@ -57,6 +57,12 @@ def sample(p: ti.math.vec3, a: ti.math.vec3, b: ti.math.vec3, c: ti.math.vec3) -
     return Sample(h.point, h.weights, h.delta, h.distance_squared, local.hull, local.feature, local.index, local.unique)
 
 
+@ti.kernel
+def sample_witness(p: ti.math.vec3, a: ti.math.vec3, b: ti.math.vec3, c: ti.math.vec3) -> TriangleWitness:
+    raw = ti.geometry.closest_point_triangle(p, a, b, c)
+    return triangle_witness(p, a, b, c, raw)
+
+
 if __name__ == "__main__":
     ti.init(arch=ti.cpu, cpu_max_num_threads=1)
     a, b, c = [0, 0, 0], [2, 0, 0], [0, 2, 0]
@@ -65,6 +71,7 @@ if __name__ == "__main__":
     print("case, point, weights, squared distance, hull, feature, local index, unique weights")
     for name, p, tri in (
         ("tangent", [0.5, 0.5, 1], (a, b, c)),
+        ("near hypotenuse", [0.5 - 2.0**-25, 1.5, 0.375], (a, b, c)),
         ("shared edge", [-6, 7, 1], ([2, 2, 0], u, v)),
         ("other side", [-6, 7, 1], (v, u, [-5, 4, 0])),
         ("xy face", [0.5, offset, offset], (a, b, c)),
@@ -76,3 +83,7 @@ if __name__ == "__main__":
     ):
         h = sample(p, *tri)
         print(name, h.point, h.weights, h.distance_squared, h.hull, h.feature, h.index, h.unique)
+        # Compare both paths here. A consumer only needs sample_witness.
+        paired = sample_witness(p, *tri)
+        if paired.valid:
+            print("  interpolation weights", paired.weights, "direct delta", paired.delta)
