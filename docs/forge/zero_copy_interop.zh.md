@@ -118,6 +118,43 @@ with spec.bind(
 在示例的三行输出上，直接遍历输出 Field 会得到不透明的访问摘要。
 示例改用明确的三行范围与静态两列。两种执行方式都在采样前完成相同的只读校验。
 
+### 在独立 CUDA 执行域中推进物理
+
+使用包含运行时 C API 的同源分离构建，运行
+`python -m taichi_forge.examples.graph.torch_domain`。示例先运行准备好的 JIT Graph，
+再重建 Program，按同一声明运行保存的 AOT 计划。两者都访问当前 Field。
+AOT 通过 `ti.aot.borrow_runtime()` 导入稠密视图。单独创建 Runtime 或使用产物内部的
+私有状态，均无法替代这些存储借用。
+
+**仅在提交获准即代表接受一个物理步时使用此入口。** 需要试算、回滚或在计算后决定
+是否接受时，继续用应用回调。沿用上面的声明、成员映射、策略和工作流，将物理 Graph
+绑定到交换所用的同一份存储。
+
+```python
+with ti.graph.execution_domain(capacity=16) as domain:
+    with graph.prepare(arguments, execution_domain=domain) as execution:
+        with spec.bind(observations=observations, commands=commands) as exchange:
+            step = exchange.prepare_step(execution)
+            cycle = exchange.prepare_cycle(policy, worker, step)
+            completed = cycle()
+```
+
+AOT 可传入借用运行时上 `module.prepare_execution(..., execution_domain=domain)`
+的返回值。应用负责绑定实际求解器存储，包括计划所需的其他字段。
+`prepare_step` 在准备阶段完成初始化，拒绝逐次可变参数和返回值。
+先关闭交换，再释放执行实例、执行域与存储。提交和退役由交换线程串行安排，
+循环期间执行域的流仅供这份物理计划使用，不能参与外部捕获。
+
+把绑定结果交给 `advance` 推进一步，或交给 `prepare_cycle` 推进一个周期。
+不要直接或包装后把原始 `submit`、`run` 用作普通回调。
+交换器在 Forge 流与独立流之间建立双向依赖。连续物理步可共用一对事件，遇到采样或命令生效
+时分开。有逐步复位回调时保留每步边界。交换器在提交获准后释放每张回执，
+在 `drain()` 时等待已提交的工作。
+
+队列满时调用返回 `False`，稍后重试同一次调用。先前接受的步和已经生效的命令都保留。
+此时不要重新采样、复位或另起物理路径推进未完成的步。提交异常时设备可能已经开始执行，
+应退役该交换并从已知的应用状态恢复，避免重复推进。重建后重新创建执行域并绑定物理步。
+
 ### 应用报告复位与接收命令
 
 运行 `python -m taichi_forge.examples.graph.torch_episodes` 可复现采样后、命令生效前的局部超时。

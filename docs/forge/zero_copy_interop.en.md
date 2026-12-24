@@ -144,6 +144,52 @@ iterating over the output Field produces opaque effects. The example uses an
 explicit range over the three live rows and two static columns. The same
 read-only check runs before sampling on both paths.
 
+### Independent CUDA physics
+
+Run `python -m taichi_forge.examples.graph.torch_domain` with a matching
+split build that includes the runtime C API. It runs the same control
+declaration with a prepared JIT Graph and a saved AOT plan after a Program
+reset. Both use live Fields. The AOT consumer imports dense views through
+`ti.aot.borrow_runtime()`. A separate Runtime or an artifact with its own
+private state cannot replace those loans.
+
+Use this path **only if one admitted submission accepts one physics step**.
+Keep an application callback for trial steps, rollback or post-step decisions.
+Given the same `spec`, bindings, worker and policy as above, prepare a fixed
+Graph over the same live storage.
+
+```python
+with ti.graph.execution_domain(capacity=16) as domain:
+    with graph.prepare(arguments, execution_domain=domain) as execution:
+        with spec.bind(observations=observations, commands=commands) as exchange:
+            step = exchange.prepare_step(execution)
+            cycle = exchange.prepare_cycle(policy, worker, step)
+            completed = cycle()
+```
+
+For AOT pass the result of `module.prepare_execution(..., execution_domain=domain)`
+from the borrowed runtime. The application is responsible for binding the
+actual solver storage, including any additional Fields the plan needs.
+`prepare_step` initializes the execution on the cold path. It rejects mutable
+submission parameters and return values. Keep the execution, domain and
+all storage live until the exchange closes. Serialize submission and teardown
+on the exchange thread. Keep the domain stream outside capture and reserve it
+for this execution during the loop.
+
+Pass the bound step to `advance` for one step or `prepare_cycle` for a period.
+Do not pass or wrap raw `submit` or `run` as an ordinary callback. The exchange
+orders both directions between the Forge stream and the independent stream.
+It shares events across consecutive steps up to the next sample or command.
+Scheduled reset callbacks retain a boundary at every step. The exchange closes
+each ticket after admission and joins the submitted prefix at `drain()`.
+
+If admission is full, the call returns `False`. Retry the same call when
+ready. Earlier steps stay accepted and applied commands stay applied.
+Do not resample, reset or run a second physics path for the unfinished tick.
+A submission error can leave uncertain device work. Retire the failed
+exchange and recover from known application state instead of replaying it.
+Recreate the domain and step after a rebuild.
+
 ### Application resets and actuator writes
 
 Run `python -m taichi_forge.examples.graph.torch_episodes` for a timeout between
