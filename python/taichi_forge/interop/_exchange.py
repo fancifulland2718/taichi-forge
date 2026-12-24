@@ -1,5 +1,6 @@
 """CUDA control loops over selected rows of in-place scalar fields."""
 
+import itertools
 from collections import deque, namedtuple
 from contextlib import contextmanager
 from keyword import iskeyword
@@ -98,9 +99,13 @@ class _Transfer:
 def _join(slot, stream):
     if not slot.tails:
         return
-    for other, tail in slot.tails.items():
+    for other, (_, tail) in slot.tails.items():
         if other != stream.cuda_stream:
             stream.wait_event(tail)
+    _recycle(slot)
+
+
+def _recycle(slot):
     slot.reusable.extend(slot.tails.values())
     slot.tails.clear()
 
@@ -109,26 +114,6 @@ def _record(event, stream):
     try:
         event.record(stream)
     except BaseException:
-        stream.synchronize()
-        raise
-
-
-def _command_ready(slot, stream, owner):
-    slot.on_owner = stream == owner
-    if not slot.on_owner:
-        _record(slot.ready, stream)
-
-
-def _retire(slot, stream):
-    import torch
-
-    handle = stream.cuda_stream
-    try:
-        if handle not in slot.tails:
-            slot.tails[handle] = slot.reusable.pop() if slot.reusable else torch.cuda.Event()
-        slot.tails[handle].record(stream)
-    except BaseException:
-        slot.tails.pop(handle, None)
         stream.synchronize()
         raise
 
@@ -243,7 +228,7 @@ class _Frame:
             yield slot.group
         finally:
             try:
-                _retire(slot, stream)
+                self._link._retire(slot, stream)
             finally:
                 self._readers -= 1
 
@@ -356,6 +341,8 @@ class TorchCudaExchange:
         self._scatter_ids = torch_cuda_view(self._input.ids)
         self._free = deque(self._input.slots)
         self._pending = {}
+        self._event_order = itertools.count()
+        self._owner_done = self._cuda.Event()
         self._tick = 0
         self._sampled = self._applied = self._closed = self._writing = self._stepping = False
         self.submitted = self.applied = self.cancelled = 0
@@ -416,6 +403,26 @@ class TorchCudaExchange:
                 return slot
         raise BufferError("All observation slots leased")
 
+    def _command_ready(self, slot, stream):
+        slot.on_owner = stream == self._owner
+        if not slot.on_owner:
+            _record(slot.ready, stream)
+            slot.producer = stream.cuda_stream, (next(self._event_order), slot.ready)
+
+    def _retire(self, slot, stream):
+        handle = stream.cuda_stream
+        try:
+            tail = slot.tails.get(handle)
+            if tail is None and slot.reusable:
+                tail = slot.reusable.pop()
+            event = self._cuda.Event() if tail is None else tail[1]
+            event.record(stream)
+            slot.tails[handle] = next(self._event_order), event
+        except BaseException:
+            slot.tails.pop(handle, None)
+            stream.synchronize()
+            raise
+
     def _prepare_readers(self, readers):
         """Bind Forge kernels and Torch callbacks in declaration order."""
         prepared = []
@@ -438,13 +445,15 @@ class TorchCudaExchange:
             prepared.append((stream, self._cuda.stream(stream), callback))
         return tuple(prepared)
 
-    def _dispatch_readers(self, readers, slot):
+    def _dispatch_readers(self, readers, slot, policy_stream):
         # The command has already been published. A throwing reader must not
         # leave its last read untracked or cause a second policy submission.
         error = None
         for stream, scope, callback in readers:
             external = stream != self._owner
-            if external:
+            # A callback following the policy on its stream already inherits
+            # the gather edge. Its own later read still needs a return fence.
+            if external and stream != policy_stream:
                 stream.wait_event(slot.ready)
             try:
                 if scope is None:
@@ -457,7 +466,7 @@ class TorchCudaExchange:
                     error = exc
             finally:
                 if external:
-                    _retire(slot, stream)
+                    self._retire(slot, stream)
         if error is not None:
             raise error
 
@@ -498,13 +507,13 @@ class TorchCudaExchange:
                 command.scattered = False
                 with scope:
                     policy(obs.group, command.group)
-                _command_ready(command, stream, self._owner)
+                self._command_ready(command, stream)
             except BaseException:
                 self._sampled = False
                 try:
-                    _retire(command, stream)
+                    self._retire(command, stream)
                 finally:
-                    _retire(obs, stream)
+                    self._retire(obs, stream)
                 raise
             else:
                 # When the delay is shorter than the period, consumption
@@ -512,9 +521,9 @@ class TorchCudaExchange:
                 # nothing about any reader launched after command.ready.
                 self._commit(self.tick + self._delay, command, self.generation)
                 if external and self._delay >= self._period:
-                    _retire(obs, stream)
+                    self._retire(obs, stream)
                 if readers:
-                    self._dispatch_readers(readers, obs)
+                    self._dispatch_readers(readers, obs, stream)
             finally:
                 obs.busy = self._writing = False
 
@@ -577,9 +586,9 @@ class TorchCudaExchange:
         self._writing = True
         try:
             yield slot.group
-            _command_ready(slot, stream, self._owner)
+            self._command_ready(slot, stream)
         except BaseException:
-            _retire(slot, stream)
+            self._retire(slot, stream)
             raise
         finally:
             self._writing = False
@@ -729,17 +738,55 @@ class TorchCudaExchange:
         self._sampled = self._applied = self._retrying = False
         return True
 
+    def _join_uses(self, stream):
+        if self._writing or any(slot.busy for slot in self._output.slots):
+            raise RuntimeError("Return all leases before draining")
+        # Slot order is unrelated to last use. A reader can return an old
+        # frame last, or write an earlier target after a more recent command.
+        # Snapshot only events recorded by this exchange, never the current
+        # end of a reader stream (which may include unrelated future work).
+        latest = {}
+
+        def include(handle, tail):
+            if handle != stream.cuda_stream and (handle not in latest or tail[0] > latest[handle][0]):
+                latest[handle] = tail
+
+        for slot in (*self._output.slots, *self._input.slots):
+            for handle, tail in slot.tails.items():
+                if handle != self._owner.cuda_stream:
+                    include(handle, tail)
+        for command in self._pending.values():
+            if command is not None and not command[0].on_owner:
+                include(*command[0].producer)
+        if stream != self._owner:
+            _record(self._owner_done, self._owner)
+            stream.wait_event(self._owner_done)
+        for _, event in latest.values():
+            stream.wait_event(event)
+
+    def wait_on(self, stream):
+        """Order a CUDA stream after work submitted so far, without a host wait.
+
+        Return all leases first. This orders access to application-owned
+        results. It neither leases a frame nor protects results from future
+        writes. Reuse on the owner still observes all original slot fences.
+        """
+        self._check()
+        if not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
+            raise ValueError("Expected a CUDA stream on the exchange device")
+        with self._cuda.stream(stream):
+            if self._cuda.is_current_stream_capturing():
+                raise RuntimeError("Expected a stream outside CUDA Graph capture")
+            self._join_uses(stream)
+
     def drain(self):
         """Finish all submitted device uses without consuming queued commands."""
         self._check(releasing=True)
-        if self._writing or any(slot.busy for slot in self._output.slots):
-            raise RuntimeError("Return all leases before draining")
-        for slot in (*self._output.slots, *self._input.slots):
-            _join(slot, self._owner)
-        for command in self._pending.values():
-            if command is not None and not command[0].on_owner:
-                self._owner.wait_event(command[0].ready)
+        self._join_uses(self._owner)
         self._owner.synchronize()
+        for slot in (*self._output.slots, *self._input.slots):
+            if slot.tails:
+                _recycle(slot)
 
     def close(self):
         """Join outstanding device uses before releasing Graph bindings."""

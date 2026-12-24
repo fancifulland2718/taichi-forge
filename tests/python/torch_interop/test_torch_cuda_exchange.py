@@ -328,9 +328,9 @@ def test_prepared_readers_wait_only_at_slot_reuse_and_drain(monkeypatch, owner_p
                 # The owner waits for independent readers only on overwrite.
                 assert len(waits) == (not owner_policy) * (i + 1) + 2 * max(i - 1, 0)
             link.drain()
-            assert len(waits) == (not owner_policy) * 6 + 12
+            assert len(waits) == (not owner_policy) * 6 + 10
             link.drain()
-            assert len(waits) == (not owner_policy) * 6 + 12
+            assert len(waits) == (not owner_policy) * 6 + 10
         assert force[4, 0] == 5
         assert link.pending == 0
     assert len(reads) == 12
@@ -774,3 +774,147 @@ def test_scheduled_reset_preflight_and_missing_command():
             assert link.advance(lambda: None)
         assert link.generation == (1, 1) and calls == [(1,)] * 3 + [(4,)]
         assert force[4, 0] == 0 and force[1, 0] == 7
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_handoff_waits_for_actual_last_uses_without_releasing_slots(monkeypatch):
+    torch = _torch()
+    pair, force = _state(ti.Layout.AOS)
+    owner = torch.cuda.default_stream()
+    first, second, downstream = (torch.cuda.Stream() for _ in range(3))
+    records, waits, seen = {}, [], []
+    record = torch.cuda.Event.record
+    wait = torch.cuda.Stream.wait_event
+
+    def on_record(event, stream):
+        records[stream.cuda_stream] = event
+        return record(event, stream)
+
+    def on_wait(stream, event):
+        waits.append((stream.cuda_stream, event))
+        return wait(stream, event)
+
+    def no_wait(*args):
+        pytest.fail("Unexpected synchronization while enqueueing a handoff")
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, delay=3, command_slots=4) as link:
+        with pytest.raises(ValueError, match="CUDA stream"):
+            link.wait_on(None)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "record", on_record)
+            patch.setattr(torch.cuda.Stream, "wait_event", on_wait)
+            patch.setattr(torch.cuda.Stream, "synchronize", no_wait)
+            patch.setattr(torch.cuda.Event, "synchronize", no_wait)
+            patch.setattr(torch.cuda, "synchronize", no_wait)
+            frames = []
+            for _ in range(3):
+                frames.append(link.sample())
+                link.advance(lambda: None)
+            with pytest.raises(RuntimeError, match="leases"):
+                link.wait_on(downstream)
+            for i in (2, 0, 1):
+                frame = frames[i]
+                with torch.cuda.stream(first), frame.read() as obs, link.write(frame) as cmd:
+                    cmd.u.copy_(obs.q[:, :1])
+                with torch.cuda.stream(second), frame.read() as obs:
+                    if i == 1:
+                        torch.cuda._sleep(3_000_000)
+                    seen.append(obs.q.clone())
+                frame.close()
+            assert (link.pending, link.applied, link.tick) == (3, 0, 3)
+            waits.clear()
+            link.wait_on(downstream)
+            assert len(waits) == 3
+            assert all(target == downstream.cuda_stream for target, _ in waits)
+            assert {id(e) for _, e in waits} == {id(records[s.cuda_stream]) for s in (first, second, owner)}
+            with torch.cuda.stream(downstream):
+                result = torch.stack(seen)
+            waits.clear()
+            link.wait_on(first)
+            assert len(waits) == 2
+            assert {id(e) for _, e in waits} == {id(records[s.cuda_stream]) for s in (second, owner)}
+            waits.clear()
+            with link.sample() as frame:
+                link.cancel(frame)
+            # A handoff cannot free the original slot on the producer.
+            assert len(waits) == 2 and all(target == owner.cuda_stream for target, _ in waits)
+            assert link.advance(lambda: None) and link.applied == 1
+        link.drain()
+        assert (link.pending, link.tick) == (3, 4)
+    downstream.synchronize()
+    np.testing.assert_array_equal(result.cpu(), np.array([[[12, 13], [3, 4]]] * 3))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_handoff_from_failed_writer_and_repeated_wrap(monkeypatch):
+    torch = _torch()
+    pair, force = _state()
+    reader, downstream = torch.cuda.Stream(), torch.cuda.Stream()
+    waits = []
+    wait = torch.cuda.Stream.wait_event
+
+    def track(stream, event):
+        if stream == downstream:
+            waits.append(event)
+        return wait(stream, event)
+
+    history = []
+
+    def abort(obs, cmd):
+        torch.cuda._sleep(2_000_000)
+        history.append(obs.q.clone())
+        cmd.u.fill_(13)
+        raise ValueError("abort")
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, observation_slots=1) as link:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", track)
+            control = link.controller(abort, reader)
+            for k in range(4):
+                pair.position.fill(k)
+                with pytest.raises(ValueError, match="abort"):
+                    control()
+                link.wait_on(downstream)
+                with torch.cuda.stream(downstream):
+                    history[-1] = history[-1].clone()
+                assert len(waits) == 2 * (k + 1)
+            assert link.due and link.pending == link.submitted == link.tick == 0
+        with link.sample() as frame:
+            with link.write(frame) as cmd:
+                cmd.u.fill_(42)
+        assert link.advance(lambda: None)
+    downstream.synchronize()
+    for k, values in enumerate(history):
+        np.testing.assert_array_equal(values.cpu(), k)
+    assert force[1, 0] == force[4, 0] == 42
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reusing_policy_stream_keeps_later_reader_fence(monkeypatch):
+    torch = _torch()
+    owner, worker = torch.cuda.default_stream(), torch.cuda.Stream()
+    pair, force = _state()
+    history, waits = [], []
+    original = torch.cuda.Stream.wait_event
+
+    def track(stream, event):
+        waits.append(stream.cuda_stream)
+        return original(stream, event)
+
+    def observe(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        history.append(obs.q.clone())
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, observation_slots=1) as link:
+        cycle = link.prepare_cycle(lambda obs, cmd: cmd.u.fill_(3), worker, lambda: None, readers=((worker, observe),))
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", track)
+            for k in range(4):
+                pair.position.fill(k)
+                cycle()
+            link.drain()
+        assert waits.count(worker.cuda_stream) == 4
+        # Four due commands plus three reuses and a final drain.
+        assert waits.count(owner.cuda_stream) == 8
+    for k, observed in enumerate(history):
+        np.testing.assert_array_equal(observed.cpu(), k)
