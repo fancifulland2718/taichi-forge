@@ -4205,6 +4205,60 @@ def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
                     assert calls("cpp.unified.prepare.compile") == int(epoch != 2)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_bound_predicates_keep_runtime_inputs_and_loop_state(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def update(x: ti.i32, mode: ti.i32, live: ti.i32) -> ti.i32:
+        value = x
+        if ((mode & 3) ^ 2) == 0:
+            for j in range(3):
+                if (live & 1) == (j & 1):
+                    value = value * 2 + j
+        elif mode < 0:
+            value += live
+        else:
+            value -= live
+        return value
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(ti.i32, 1), mode: ti.i32, live: ti.i32):
+        for i in values:
+            values[i] = update(values[i], mode, live) + update(i, live, mode)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "guarded_integer.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(x, mode, live):
+        if ((mode & 3) ^ 2) == 0:
+            for j in range(3):
+                if (live & 1) == (j & 1):
+                    x = x * 2 + j
+            return x
+        return x + live if mode < 0 else x - live
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (17,))) as values:
+            # The same helper is called with the fixed and live slots reversed.
+            for mode, live in ((2, 0), (2, 1), (-3, 2), (0, -2), (-2, -1), (2, 3)):
+                inputs = np.arange(17, dtype=np.int32) - live
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, Scalar("i32", mode), Scalar("i32", live))
+                with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                expected = [reference(x, mode, live) + reference(i, live, mode) for i, x in enumerate(inputs)]
+                np.testing.assert_array_equal(values.to_numpy(), expected)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_only_specializes_scalars_in_selected_helper_calls(tmp_path):
     from contextlib import closing

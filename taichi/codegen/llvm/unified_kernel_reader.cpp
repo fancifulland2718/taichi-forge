@@ -6,6 +6,8 @@
 #include <cmath>
 #include <thread>
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -664,6 +666,62 @@ void restore_parallel_locals(llvm::Function &fn) {
   }
 }
 
+// Inlining exposes constant arguments behind private frame loads. Prove
+// integer predicates before reconstructing both sides of large branches.
+// Keep the original values and arithmetic intact. Only rewrite the branch,
+// letting fold_empty_ranges perform the existing CFG cleanup afterwards.
+void resolve_bound_predicates(llvm::Function &fn) {
+  llvm::DenseMap<llvm::Value *, llvm::ConstantInt *> known;
+  auto value = [&](llvm::Value *v) -> llvm::ConstantInt * {
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
+      return constant;
+    return known.lookup(v);
+  };
+  const auto &layout = fn.getParent()->getDataLayout();
+  for (auto *bb : llvm::ReversePostOrderTraversal<llvm::Function *>(&fn)) {
+    for (auto &inst : *bb) {
+      if (!inst.getType()->isIntegerTy())
+        continue;
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        if (auto *condition = value(select->getCondition())) {
+          if (auto *result = value(condition->isOne() ? select->getTrueValue()
+                                                      : select->getFalseValue()))
+            known[&inst] = result;
+        }
+        continue;
+      }
+      switch (inst.getOpcode()) {
+        case llvm::Instruction::ICmp:
+        case llvm::Instruction::And:
+        case llvm::Instruction::Or:
+        case llvm::Instruction::Xor:
+        case llvm::Instruction::ZExt:
+        case llvm::Instruction::SExt:
+        case llvm::Instruction::Trunc:
+          break;
+        default:
+          continue;
+      }
+      llvm::SmallVector<llvm::Constant *, 2> args;
+      for (auto &op : inst.operands()) {
+        if (auto *constant = value(op.get()))
+          args.push_back(constant);
+      }
+      if (args.size() == inst.getNumOperands()) {
+        auto *folded = llvm::ConstantFoldInstOperands(
+            &inst, args, layout, nullptr, /*AllowNonDeterministic=*/false);
+        if (auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded))
+          known[&inst] = constant;
+      }
+    }
+    auto *branch = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+    if (branch && branch->isConditional() && !branch->getMetadata("forge.range")) {
+      if (auto *condition = value(branch->getCondition()))
+        branch->setCondition(condition);
+    }
+  }
+}
+
 void clean_body(llvm::Function *entry, bool inline_frames) {
   // A helper can contain a folded break or continue. Remove impossible
   // edges before computing loop exits and branch convergence.
@@ -681,6 +739,8 @@ void clean_body(llvm::Function *entry, bool inline_frames) {
   // Resolve newly exposed frame transfers before rebuilding the target IR.
   // Keep loop-carried values in the structured representation.
   forward_private_values(*entry, inline_frames);
+  if (inline_frames)
+    resolve_bound_predicates(*entry);
   fold_empty_ranges(*entry);
 }
 
