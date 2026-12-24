@@ -1,4 +1,4 @@
-"""Write indexed distributions from producer records or a completed unified library."""
+"""Write indexed distributions from producer records or a completed library."""
 import json
 from pathlib import Path
 import re
@@ -243,7 +243,7 @@ def _sections(base, *, shared=False, distribution=None):
 
 
 def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=None, shared=False,
-                distribution=None):
+                distribution=None, device=False):
     """Write directly from producer records into a private staging tree."""
     sections = {}
     document = dict(kind=KIND, sections=sections, targets=targets,
@@ -251,7 +251,7 @@ def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=
     if distribution is not None:
         document.update(version=5, distribution=distribution)
     else:
-        document.update(version=4, exports=base["module_roots"])
+        document.update(version=6 if device else 4, exports=base["module_roots"])
     objects = stage / "objects"
     objects.mkdir(parents=True)
     for name, part in _sections(base, shared=shared, distribution=distribution):
@@ -284,6 +284,35 @@ def write_index(stage, base, targets, target_capabilities, tcm_sha256, *, prior=
             path.write_bytes(data)
     (stage / "package.json").write_bytes(encode(document))
     return document
+
+
+def write_device_index(stage, manifest):
+    """Keep a single physical manifest. Small packages can stay inline."""
+    from taichi_forge_runtime.aot._package_manifest import encode_manifest
+
+    base = dict(encode_manifest(manifest))
+    target = base["target"]
+    caps = base.pop("target_capabilities")
+    base["files"] = dict(base["files"])
+    checksum = base["files"].pop("code.tcm")
+    # For large packages the repeated symbol strings alone pay for the
+    # index. Avoid expanding a full flat JSON document just to discard it.
+    lower_bound = sum(2 * len(name) for name in base["entries"])
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        candidate = Path(tmp)
+        descriptor = write_index(candidate, base, [target], {target: caps}, checksum, shared=True, device=True)
+        inventory = IndexedLibrary(candidate, descriptor).index_files()
+        # Charge both ZIP headers and object paths for every additional file.
+        cost = (candidate / "package.json").stat().st_size + sum(
+            (candidate / key).stat().st_size + 76 + 2 * len(key) for key in inventory)
+        if cost >= lower_bound:
+            flat = encode(dict(base, target_capabilities=caps, files=manifest["files"]))
+            if cost >= len(flat):
+                (stage / "package.json").write_bytes(flat)
+                return
+        for path in candidate.iterdir():
+            path.replace(stage / path.name)
+        manifest["files"].update(inventory)
 
 
 def _extend_pool(pool, seen, edits):

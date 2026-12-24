@@ -11,7 +11,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.resources import MODEL_TENSOR_SOURCE, STRUCT_FIELDS_SOURCE
 
 
@@ -132,7 +132,7 @@ def test_package_struct_fields_keep_original_layout_and_member_paths(tmp_path, m
     assert len(manifest["field_groups"]) == 1
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
         # Vulkan emits the loop and trailing serial task of step separately.
-        assert len([item for item in archive.infolist() if item.filename.removesuffix(".b4").endswith((".ll", ".bc", ".spv"))]) == (
+        assert len(_device_code(archive)) == (
             4 if ti.cfg.arch == ti.vulkan else 3
         )
     original = package.Model(7)

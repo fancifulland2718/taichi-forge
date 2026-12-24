@@ -1,4 +1,4 @@
-"""Read the indexed distribution of a unified LLVM library.
+"""Read the indexed distribution of a unified or device library.
 
 Storage identity is separate from numerical identity. Only the TCM can say
 which implementation an entry or typed call uses.
@@ -314,10 +314,18 @@ class IndexedLibrary:
         if document is None:
             document = _object(read_bytes(self.directory / "package.json"))
         if (document.get("kind") != KIND or type(document.get("version")) is not int
-                or document["version"] not in (1, 2, 3, 4, 5)
+                or document["version"] not in (1, 2, 3, 4, 5, 6)
                 or not isinstance(document.get("sections"), dict)
                 or set(document["sections"]) != SECTIONS):
             raise ValueError("Unsupported indexed definition library")
+        self.device = document["version"] == 6
+        if self.device:
+            targets = document.get("targets")
+            caps = document.get("target_capabilities")
+            if (not isinstance(targets, list) or len(targets) != 1 or not isinstance(targets[0], str)
+                    or targets[0] == "unified-llvm" or not isinstance(caps, dict)
+                    or list(caps) != targets or not isinstance(caps[targets[0]], list)):
+                raise ValueError("Invalid indexed device target")
         self.document = document
         self._sections = {}
         self._budget = Budget()
@@ -567,7 +575,7 @@ class IndexedLibrary:
         """Resolve the import boundary without opening device or admission records."""
         base = dict(self.section("context"))
         host = self.section("host")
-        if (base.get("target") != "unified-llvm" or target not in self.document["targets"]
+        if (base.get("target") != (target if self.device else "unified-llvm") or target not in self.document["targets"]
                 or set(host) - set(PARTS["host"]) or set(host).intersection(base)
                 or "module_roots" in base or "frontend_target" in base):
             raise ValueError("Invalid indexed library import boundary")
@@ -578,11 +586,33 @@ class IndexedLibrary:
             base["sources"] = self.section("provenance").get("sources", {})
         return base
 
-    def runtime_manifest(self, target):
+    def _select(self, base, target):
+        from ._package_manifest import decode_manifest
         from ._unified_library import select_manifest
 
-        document = self._document(runtime=True)
-        manifest = select_manifest(document, target)
+        if not self.device:
+            return select_manifest(self.unified_header(base), target)
+        target = "x64" if target == "cpu" else target
+        if (target != base["target"] or [target] != self.document["targets"]
+                or {"frontend_target", "portable_llvm", "target_capabilities"}.intersection(base)
+                or "code.tcm" in base["files"]):
+            raise ValueError("Package target differs from Runtime or has duplicate device policy")
+        base["target_capabilities"] = self.document["target_capabilities"][target]
+        base["files"] = {**base["files"], "code.tcm": self.document["tcm_sha256"]}
+        return decode_manifest(base)
+
+    def device_manifest(self):
+        """Reconstruct a producer result, including the physical inventory."""
+        from ._package_manifest import materialize_manifest
+
+        if not self.device:
+            raise ValueError("Expected a device package")
+        manifest = self._select(self._base(runtime=False), self.document["targets"][0])
+        manifest["files"].update(self.index_files())
+        return materialize_manifest(manifest)
+
+    def runtime_manifest(self, target):
+        manifest = self._select(self._base(runtime=True), target)
         manifest["entries"] = _IndexedEntries(manifest["entries"])
         if isinstance(manifest.get("entry_bindings"), _EntryRecords):
             manifest["entry_bindings"] = _IndexedEntries(manifest["entry_bindings"])
@@ -591,14 +621,17 @@ class IndexedLibrary:
             # Verify at open and retain the checked bytes. A later package
             # replacement must not change an already loaded manifest.
             snapshot = self._read("provenance")
+            inventory = self.index_files() if self.device else None
 
             def restore(base):
                 _restore_provenance(base, _object(self._budget.decompress(snapshot)))
+                if inventory:
+                    base["files"].update(inventory)
 
         return manifest, restore
 
     def unified_document(self):
-        return self._document(runtime=False)
+        return self.unified_header(self._base(runtime=False))
 
     def build_metadata(self):
         """Retrieve the source and dependency evidence for a new build."""
@@ -613,12 +646,14 @@ class IndexedLibrary:
         """Keep retained slots shared while a private linker edits individual rows."""
         from ._package_manifest import decode_manifest
 
-        base = self._document(runtime=False, shared=True, producer=True)["base"]
+        if self.device:
+            raise ValueError("Device libraries require the device producer")
+        base = self._base(runtime=False, shared=True, producer=True)
         manifest = decode_manifest(base)
         manifest["entries"] = _IndexedEntries(manifest["entries"])
         return manifest
 
-    def _document(self, *, runtime, shared=False, producer=False):
+    def _base(self, *, runtime, shared=False, producer=False):
         base = dict(self.section("context"))
         for name, fields in PARTS.items():
             if name == "provenance" and self.document["version"] >= 2:
@@ -640,9 +675,11 @@ class IndexedLibrary:
             }
         self._boundary(base, producer=producer)
         base["entries"] = self._entries(shared=runtime or shared)
-        return self.unified_header(base)
+        return base
 
     def unified_header(self, base):
+        if self.device:
+            raise ValueError("Expected a unified library")
         return dict(kind="forge_unified_definition_library", version=2, base=base,
                     **{key: self.document[key] for key in ("targets", "target_capabilities", "tcm_sha256")})
 
@@ -720,7 +757,6 @@ class IndexedLibrary:
     def trace(self, definition, target, *, owner=None, symbol=None):
         """Trace entry choices without importing Host modules or preparing code."""
         from ._package import _entry_contract
-        from ._unified_library import select_manifest
 
         target = "x64" if target == "cpu" else target
         if target not in self.document["targets"]:
@@ -733,8 +769,7 @@ class IndexedLibrary:
                     **self.section("rules"))
         if owner is not None:
             base.update(self.section("resources"))
-        projected = select_manifest(dict(self.document, base=base, version=2,
-                                         kind="forge_unified_definition_library"), target)
+        projected = self._select(base, target)
         contracts = {key: _entry_contract(projected, key) for key in (*entries, *bindings)}
         families = {}
         symbols = set(contracts)
@@ -770,8 +805,10 @@ class IndexedLibrary:
             with Archive(stream, budget=self._budget) as archive:
                 def read(name):
                     return _object(archive.read(name)) if name in archive.NameToInfo else {}
-                from ._native_records import NativeIndex
+                from ._native_records import DeviceIndex, NativeIndex
 
+                if self.device:
+                    return DeviceIndex(archive, read, lambda: self._symbols)
                 return NativeIndex(archive, read)
 
     @cached_property

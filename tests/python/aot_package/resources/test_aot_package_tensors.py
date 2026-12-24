@@ -815,8 +815,6 @@ class Model:
 @pytest.mark.parametrize("helper_kind", ["func", "real_func"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_model_tensor_value_copies(tmp_path, monkeypatch, matrix, helper_kind):
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
     source = MODEL_TENSOR_COPY_SOURCE
     if matrix:
         source = source.replace("ti.Vector.field(self.dof,", "ti.Matrix.field(self.dof, 2,")

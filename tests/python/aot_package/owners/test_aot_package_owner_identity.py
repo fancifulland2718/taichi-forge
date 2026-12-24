@@ -12,7 +12,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.owners import OWNER_INPUT_SOURCE, TYPED_FIELD_INPUT_SOURCE, TYPED_OWNER_INPUT_SOURCE
 
 
@@ -739,7 +739,7 @@ def test_package_typed_owner_inputs_share_host_and_keep_method_dependencies(tmp_
     assert (tmp_path / "sdk/host/model.py").read_text().count("class Reader:") == 1
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
         # Three Reader definitions and the fixture's unimported public entry.
-        assert len([name for name in archive.namelist() if name.endswith((".ll", ".bc", ".spv"))]) == 4
+        assert len(_device_code(archive)) == 4
     original = package.Model(7, 5)
     original.scalar.values.from_numpy(np.arange(7, dtype=np.float32))
     original.vector.values.from_numpy(np.arange(15, dtype=np.float32).reshape(5, 3))
@@ -877,7 +877,7 @@ def test_package_typed_owner_tuples_do_not_copy_code_for_unused_inputs(tmp_path,
     assert len([item for item in manifest["entries"].values() if item["definition"].endswith(".step")]) == 2
     assert len([item for item in manifest["entries"].values() if item["definition"].endswith(".common")]) == 1
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([name for name in archive.namelist() if name.endswith((".ll", ".bc", ".spv"))]) == 4
+        assert len(_device_code(archive)) == 4
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         model = code.host.Model(13, 19)
         model.first.step(2.0)
@@ -912,7 +912,7 @@ class Model:""",
     assert len(manifest["input_families"]["definition_fixture.model.Forward"]) == 2
     assert len(manifest["input_families"]["definition_fixture.model.Reader"]) == 2
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([name for name in archive.namelist() if name.endswith((".ll", ".bc", ".spv"))]) == 4
+        assert len(_device_code(archive)) == 4
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         model = code.host.Model(13, 19)
         model.graph().run(dict(gain=2.0))
@@ -947,7 +947,7 @@ def test_package_typed_owner_inputs_separate_type_admission_from_identical_code(
     assert len(manifest["input_families"]["definition_fixture.model.Reader"]) == 2
     assert manifest["entry_bindings"]
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([name for name in archive.namelist() if name.endswith((".ll", ".bc", ".spv"))]) == 3
+        assert len(_device_code(archive)) == 3
     with Runtime(manifest["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as code:
         model = code.host.Model(7, 11)
         model.scalar.values.from_numpy(np.arange(7, dtype=np.float32))

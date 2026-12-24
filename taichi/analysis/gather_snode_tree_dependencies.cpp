@@ -264,11 +264,7 @@ class SNodeTreeDependencyCollector : public BasicStmtVisitor {
           auto *source = offset < call->args.size()
                              ? call->args[offset++]->cast<ArgLoadStmt>()
                              : nullptr;
-          if (!source || !source->is_ptr || source->create_load ||
-              !source->ret_type.is_pointer() ||
-              (source->ret_type.ptr_removed() != parameters[i].get_dtype() &&
-               (const Type *)source->ret_type.ptr_removed() !=
-                   ndarray_descriptor_before_scalarization(parameters[i]))) {
+          if (!whole_ndarray_argument(parameters[i], source)) {
             arrays_.known = false;
             return;
           }

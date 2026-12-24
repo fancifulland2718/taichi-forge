@@ -17,7 +17,10 @@ from tests import test_utils
 
 
 def select(kernel, *arrays):
-    tasks = kernel.task_manifest(*arrays)
+    return select_tasks(kernel.task_manifest(*arrays))
+
+
+def select_tasks(tasks):
     baseline = _OffloadExecutionPlan.from_task_manifests(tasks)
     selected = baseline
     for task in tasks:

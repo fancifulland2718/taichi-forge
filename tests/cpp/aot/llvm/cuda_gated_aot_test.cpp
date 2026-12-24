@@ -68,6 +68,8 @@ TEST(CudaGatedAot, LoadsDeclaredCodeAndRejectsMismatchedFrames) {
   ASSERT_NE(forward, nullptr);
   ASSERT_NE(reverse, nullptr);
   auto &launcher = dynamic_cast<cuda::KernelLauncher &>(forward->launcher());
+  // Ordinary bitcode registers on first use, unlike gated code.
+  ASSERT_GE(ordinary->handle().get_launch_id(), 0);
   EXPECT_EQ(launcher.debug_registered_kernel_count(), 3);
   EXPECT_EQ(module->get_kernel("gated_forward"), forward);
   auto &device = *executor.get_compute_device();
@@ -509,7 +511,10 @@ TEST(CudaGatedAot, FixedMaskedExecutionOwnsGatesAndPreservesActualGradients) {
   auto sibling = second.prepare(2, 3, false);
   const auto first_prepare_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - first_prepare_begin).count();
+  // The invalid-frame checks below also request the ordinary forward handle.
+  ASSERT_GE(first.ordinary->handle().get_launch_id(), 0);
   const auto registered = first.control->launcher().debug_registered_kernel_count();
+  EXPECT_EQ(registered, 5);
   for (bool direct : {false, true}) {
     for (int flat : {1, 2}) {
       for (const auto budget : {0u, 3u}) {

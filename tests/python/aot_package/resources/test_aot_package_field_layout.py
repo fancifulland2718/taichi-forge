@@ -13,7 +13,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _package_runtime_env, _run_package_probe, _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _package_runtime_env, _run_package_probe, _source_package
 from tests.python.aot_package.support.owners import BORROW_CHOICES_SOURCE, CHILD_CHOICES_SOURCE
 from tests.python.aot_package.support.resources import SCOPE_FIELDS_SOURCE
 
@@ -822,7 +822,7 @@ def test_package_inherited_construction_retains_concrete_layout_and_shared_code(
         np.testing.assert_array_equal(a.total.to_numpy(), original.total.to_numpy())
         assert (base.size(), a.size(), b.size()) == (4, 7, 65)
     with zipfile.ZipFile(tmp_path / "sdk/code.tcm") as archive:
-        assert len([name for name in archive.namelist() if name.endswith((".ll", ".bc"))]) == len(manifest["entries"])
+        assert len(_device_code(archive, (".ll", ".bc"))) == len(manifest["entries"])
     probe = tmp_path / "consume_construction.py"
     probe.write_text(
         textwrap.dedent("""

@@ -59,16 +59,256 @@ def test_spirv_real_func_matrix_f64():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_resource_diagnostic():
-    x = ti.field(ti.i32, shape=())
+def test_spirv_real_func_dense_field_and_atomic_effects():
+    x = ti.field(ti.i32, shape=64)
+    y = ti.field(ti.i32, shape=64)
+    total = ti.field(ti.i32, shape=())
 
     @ti.real_func
-    def read(a: ti.i32) -> ti.i32:
-        return a + x[None]
+    def read(i: ti.i32) -> ti.i32:
+        return x[i] * 3
+
+    @ti.real_func
+    def update(i: ti.i32):
+        y[i] = read(i)
+        ti.atomic_add(total[None], y[i])
 
     @ti.kernel
-    def run() -> ti.i32:
-        return read(3)
+    def run():
+        for i in range(64):
+            update(i)
 
-    with pytest.raises(RuntimeError, match=r"SPIR-V real_func.*ti.func"):
+    for start in (0, 17):
+        values = np.arange(64, dtype=np.int32) + start
+        x.from_numpy(values)
+        total[None] = 0
         run()
+        np.testing.assert_array_equal(y.to_numpy(), values * 3)
+        assert total[None] == values.sum() * 3
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_while_break_continue():
+    @ti.real_func
+    def scan(n: ti.i32) -> ti.i32:
+        j, s = n, 0
+        while j > 0:
+            j -= 1
+            if j % 2 == 0:
+                continue
+            if j <= 4:
+                break
+            s += j
+        return s
+
+    @ti.kernel
+    def run(dst: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(dst.shape[0]):
+            dst[i] = scan(i)
+
+    values = np.zeros(256, dtype=np.int32)
+    run(values)
+    np.testing.assert_array_equal(values, [sum(range(5, i, 2)) for i in range(256)])
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_workgroup_storage():
+    @ti.real_func
+    def exchange(i: ti.i32) -> ti.i32:
+        a = ti.simt.block.SharedArray(32, ti.i32)
+        lane = ti.simt.block.thread_idx()
+        a[lane] = i
+        ti.simt.block.sync()
+        value = a[31 - lane]
+        ti.simt.block.sync()
+        return value
+
+    @ti.kernel
+    def run(dst: ti.types.ndarray(ti.i32, ndim=1)):
+        ti.loop_config(block_dim=32)
+        for i in range(256):
+            dst[i] = exchange(i) + exchange(i + 3)
+
+    values = np.zeros(256, dtype=np.int32)
+    run(values)
+    expected = np.arange(256).reshape(-1, 32)[:, ::-1].flatten()
+    np.testing.assert_array_equal(values, expected * 2 + 3)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def fold(a: arr, n: ti.i32, x: ti.i32, y: ti.i32) -> ti.i32:
+        if n <= 0:
+            return x - y
+        return fold(a, n - 1, y + a[n - 1], x)
+
+    @ti.kernel
+    def run(a: arr) -> ti.i32:
+        return fold(a, a.shape[0], 7, 2)
+
+    for size in (1, 2, 65, 4096):
+        a = np.arange(size, dtype=np.int32)
+        x, y = 7, 2
+        for v in reversed(a):
+            x, y = y + v, x
+        assert run(a) == x - y
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return_preserves_result_order():
+    @ti.real_func
+    def swap(n: ti.i32, x: ti.i32, y: ti.i32) -> tuple[ti.i32, ti.i32]:
+        if n <= 0:
+            return x, y
+        return swap(n - 1, y, x)
+
+    @ti.kernel
+    def run(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return swap(n, 4, 7)
+
+    assert tuple(run(6)) == (4, 7)
+    assert tuple(run(7)) == (7, 4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_mutual_recursion():
+    @ti.real_func
+    def even(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        return odd(n - 1)
+
+    @ti.real_func
+    def odd(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return even(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return even(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*mutual"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_recursion_cannot_discard_store():
+    counter = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def record(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        value = record(n - 1)
+        counter[None] += n
+        return value
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return record(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_recursion_cannot_discard_work():
+    @ti.real_func
+    def sum_to(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return n + sum_to(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return sum_to(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return_cannot_switch_resources():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def choose(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return a[0]
+        return choose(b, a, n - 1)
+
+    @ti.kernel
+    def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        return choose(a, b, n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*bindings"):
+        run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32), 3)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_nested_array_bindings():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def fetch(a: arr, i: ti.i32) -> ti.i32:
+        return a[i] * 3 + a.shape[0]
+
+    @ti.real_func
+    def move(a: arr, b: arr, i: ti.i32, gain: ti.i32):
+        b[i] = fetch(a, i) * gain
+
+    @ti.kernel
+    def run(left: arr, right: arr, x: arr, y: arr, gain: ti.i32):
+        for i in range(x.shape[0]):
+            move(left, x, i, gain)
+            move(right, y, i, gain - 1)
+
+    left, right = np.arange(21, dtype=np.int32), np.arange(25, dtype=np.int32) + 5
+    x, y = np.zeros(17, np.int32), np.zeros(17, np.int32)
+    for a, b, gain in ((left, right, 2), (right, left, 4), (left, left, -1)):
+        run(a, b, x, y, gain)
+        np.testing.assert_array_equal(x, (a[:17] * 3 + len(a)) * gain)
+        np.testing.assert_array_equal(y, (b[:17] * 3 + len(b)) * (gain - 1))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_atomic_array():
+    @ti.real_func
+    def count(hist: ti.types.ndarray(ti.i32, ndim=1), i: ti.i32):
+        ti.atomic_add(hist[i % hist.shape[0]], 1)
+
+    @ti.kernel
+    def run(hist: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(513):
+            count(hist, i)
+
+    hist = np.zeros(8, np.int32)
+    run(hist)
+    np.testing.assert_array_equal(hist, np.bincount(np.arange(513) % 8))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_local_range_and_matrix_argument():
+    arr = ti.types.ndarray(ti.i32, ndim=2)
+
+    @ti.real_func
+    def project(weights: ti.math.ivec2, a: arr, i: ti.i32) -> ti.i32:
+        value = weights[0]
+        for j in range(a.shape[1]):
+            value += a[i, j] * weights[1]
+        return value
+
+    @ti.kernel
+    def run(a: arr, b: ti.types.ndarray(ti.i32, ndim=1)):
+        for i in range(a.shape[0]):
+            b[i] = project(ti.math.ivec2(7, 3), a, i)
+
+    for cols in (3, 19):
+        a = np.arange(7 * cols, dtype=np.int32).reshape(7, cols)
+        b = np.zeros(7, np.int32)
+        run(a, b)
+        np.testing.assert_array_equal(b, 7 + 3 * a.sum(axis=1))

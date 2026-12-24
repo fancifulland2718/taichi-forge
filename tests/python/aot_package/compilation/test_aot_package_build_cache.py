@@ -15,7 +15,7 @@ import taichi_forge as ti
 from tests import test_utils
 from taichi_forge_runtime.aot import Runtime, load_package
 
-from tests.python.aot_package.support.fixtures import _source_package
+from tests.python.aot_package.support.fixtures import _device_code, _source_package
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -276,9 +276,14 @@ def separate(x: ti.i32) -> ti.i32:
     changed = export('changed')
     assert sorted(captures) == ['left', 'right']
     with zipfile.ZipFile(cold / 'code.tcm') as before, zipfile.ZipFile(changed / 'code.tcm') as after:
-        unchanged = [name for name in before.namelist() if name.endswith('.bc') and name in after.namelist()]
-        assert len(unchanged) == 1
-        assert before.read(unchanged[0]) == after.read(unchanged[0])
+        # A changed neighbour may share a compressed block with the
+        # independent object. Compare its actual bytecode, including lanes.
+        def roots(archive):
+            return {name: data for name, data in _device_code(archive, (".bc",)).items() if "/" not in name}
+
+        initial, updated = roots(before), roots(after)
+        assert len(initial) == len(updated) == 3
+        assert sum(updated.get(key) == value for key, value in initial.items()) == 1
     with Runtime(ti.lang.impl.current_cfg().arch.name) as runtime:
         with load_package(runtime, changed) as code:
             for x in (0, 7):

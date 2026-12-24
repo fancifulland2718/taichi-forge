@@ -8,6 +8,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
+#include "taichi/runtime/llvm/aot_cpu_pipeline.h"
 #include "taichi/runtime/llvm/llvm_module_options.h"
 #include "taichi/aot/specialization.h"
 #include "taichi/program/launch_context_builder.h"
@@ -17,6 +18,7 @@
 #include "taichi/runtime/llvm/aot_graph_data.h"
 #include "taichi/aot/graph_artifact.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
+#include "taichi/runtime/llvm/aot_unit_blocks.h"
 #include "taichi/runtime/llvm/aot_kernel_contract.h"
 #include "taichi/runtime/llvm/aot_prepared_range.h"
 #include "taichi/runtime/llvm/aot_prepared_local_tensor.h"
@@ -99,6 +101,8 @@ void optimize_cpu_materialization(llvm::Module &module, const CompileConfig &con
   passes.loop_vectorize = true;
   passes.slp_vectorize = true;
   passes.run_post_gep_passes = true;
+  if (!config.debug)
+    tune_cpu_aot_imports(module, passes);
   run_module_opt_pipeline(module, machine->get(), passes);
 }
 
@@ -108,8 +112,14 @@ std::string read_artifact(const io::VirtualDir &directory,
   if (!directory.get_file_size(name, size))
     throw aot::ArtifactLoadError(
         fmt::format("Cannot find AOT artifact {}", name));
-  std::string bytes(size, '\0');
-  if (directory.load_file(name, bytes.data(), size) != size)
+  std::string bytes;
+  if (!directory.load_full(name, [&](size_t length) -> void * {
+        if (length != size)
+          return nullptr;
+        bytes.resize(length);
+        return bytes.data();
+      }) ||
+      bytes.size() != size)
     throw aot::ArtifactLoadError(
         fmt::format("Failed to read AOT artifact {}", name));
   return bytes;
@@ -140,10 +150,10 @@ LlvmAotModule::LlvmAotModule(
   auto json = liong::json::parse(contents.data(),
                                  contents.data() + contents.size());
   liong::json::deserialize(json, metadata);
-  TI_ERROR_IF(metadata.schema_version != kDynamicSharedAotSchemaVersion,
+  TI_ERROR_IF(metadata.schema_version != kLaunchTableAotSchemaVersion,
               "LLVM AOT task layout requires schema {}. Rebuild the artifact "
               "with the current Forge AOT compiler.",
-              kDynamicSharedAotSchemaVersion);
+              kLaunchTableAotSchemaVersion);
   {
     bool aliases = false, ranges = false, checksum = false;
     for (const auto &[name, value] : json.fields()) {
@@ -193,7 +203,7 @@ LlvmAotModule::LlvmAotModule(
       !metadata.kernel_launch_abis.empty() ||
       !metadata.kernel_runtime_state.empty() ||
       !metadata.kernel_runtime_affine_arrays.empty() ||
-      metadata.schema_version == kDynamicSharedAotSchemaVersion;
+      metadata.schema_version == kLaunchTableAotSchemaVersion;
   TI_ERROR_IF(verify_metadata && metadata.abi_sha256.size() != 64,
               "LLVM AOT launch ABI checksum mismatch");
 
@@ -204,6 +214,14 @@ LlvmAotModule::LlvmAotModule(
                           : (is_cuda_aot_artifact_format(metadata.kernel_format)
                                  ? LlvmOfflineCache::Format::CUDAArtifact
                                  : LlvmOfflineCache::Format::LL);
+  constexpr auto table = "device_unit_blocks.json";
+  size_t table_size;
+  if (directory_->get_file_size(table, table_size)) {
+    if (format != LlvmOfflineCache::Format::BC)
+      throw aot::ArtifactLoadError("Unexpected device LLVM unit blocks");
+    directory_ = std::make_shared<DeviceUnitDirectory>(
+        directory_, read_artifact(*directory_, table));
+  }
   cache_reader_ = LlvmOfflineCacheFileReader::make(
       directory_, format, verify_metadata ? metadata.abi_sha256 : std::string{});
   TI_ERROR_IF(cache_reader_ == nullptr,
@@ -238,16 +256,15 @@ LlvmAotModule::LlvmAotModule(
   for (const auto &entry : metadata.device_range_dispatch) {
     const auto alias = metadata.kernel_aliases.find(entry.name);
     const auto &code = alias == metadata.kernel_aliases.end() ? entry.name : alias->second;
-    const auto *contract = cache_reader_->kernel_metadata(code);
     const auto abi = metadata.kernel_launch_abis.find(code);
     TI_ERROR_IF(arch() != Arch::cuda || entry.name.empty() ||
                     entry.name.find('\0') != std::string::npos || entry.version != 1 ||
-                    entry.tasks.empty() || !contract ||
+                    entry.tasks.empty() || !cache_reader_->has_kernel(code) ||
                     abi == metadata.kernel_launch_abis.end() ||
                     abi->second != cuda::kContextLaunchABI ||
                     !range_selections_.emplace(entry.name, entry.tasks).second,
                 "Invalid LLVM AOT range dispatch entry: {}", entry.name);
-    validate_device_range_selection(contract->compiled_data.tasks, entry.tasks,
+    validate_device_range_selection(cache_reader_->kernel_tasks(code), entry.tasks,
                                      taichi_global_tmp_buffer_size);
   }
 
@@ -375,6 +392,14 @@ LlvmAotModule::~LlvmAotModule() {
 
 LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
     const std::string &name) {
+  // Never share mutable IR between invocations. Lookup already validated
+  // and relocated this private copy. Consume it once, or drop it on a miss.
+  if (pending_payload_) {
+    auto payload = std::move(pending_payload_);
+    if (pending_name_ == name && &payload->compiled_data.module->getContext() ==
+                                     executor_->get_llvm_context()->get_this_thread_context())
+      return std::move(*payload);
+  }
   auto *reader = cache_reader_.get();
   TI_ASSERT(reader != nullptr);
   LlvmOfflineCache::KernelCacheData loaded;
@@ -412,10 +437,10 @@ LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
     if ((task.requested_grid_residency_waves != 0 ||
          task.requested_range_work_per_thread_target != 1) &&
         (arch() != Arch::cuda ||
-         metadata_.schema_version != kDynamicSharedAotSchemaVersion))
+         metadata_.schema_version != kLaunchTableAotSchemaVersion))
       throw aot::ArtifactLoadError(fmt::format(
           "Persisted CUDA task launch policy requires AOT schema {}: {}",
-          kDynamicSharedAotSchemaVersion, name));
+          kLaunchTableAotSchemaVersion, name));
   }
   for (int tree_id : loaded.used_snode_tree_ids) {
     if (!std::binary_search(snode_tree_ids_.begin(), snode_tree_ids_.end(),
@@ -606,8 +631,7 @@ aot::Kernel *LlvmAotModule::specialize_kernel(
   if (cached != specialized_kernels_.end())
     return cached->second.get();
 
-  // Reuse the verified catalog, but load private IR on each specialization
-  // miss. No generic LLVM modules remain resident in the reader.
+  // Take the lookup payload or load a fresh private copy for this context.
   verify_metadata_unchanged();
   auto data = load_kernel_from_cache(code);
   auto &module = *data.compiled_data.module;
@@ -1038,29 +1062,23 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
     TI_ERROR("CUDA device artifacts require a build with CUDA support");
 #endif
   }
-  LLVM::CompiledKernelData compiled{
-      arch(), std::move(kernel_cache).take_llvm_ckd_data()};
-  if (runtime_affine_arrays(
-          *compiled.get_internal_data().compiled_data.module) != affine_arrays)
+  auto &module = *kernel_cache.compiled_data.module;
+  if (runtime_affine_arrays(module) != affine_arrays)
     throw aot::ArtifactLoadError(
         "AOT LLVM code does not match its ndarray layout qualification");
-  if (LLVM::sparse_runtime_view_abi(
-          *compiled.get_internal_data().compiled_data.module) != view_abi)
+  if (LLVM::sparse_runtime_view_abi(module) != view_abi)
     throw aot::ArtifactLoadError(
         fmt::format("AOT LLVM code does not match its sparse runtime view "
                     "qualification: {}",
                     name));
   if (state_declaration != metadata_.kernel_runtime_state.end() &&
-      LLVM::runtime_state_use(
-          *compiled.get_internal_data().compiled_data.module) != runtime_state)
+      LLVM::runtime_state_use(module) != runtime_state)
     throw aot::ArtifactLoadError(fmt::format(
         "AOT LLVM code does not match its runtime-state inventory: {}", name));
-  if (LLVM::runtime_context_abi(
-          *compiled.get_internal_data().compiled_data.module) != context_abi)
+  if (LLVM::runtime_context_abi(module) != context_abi)
     throw aot::ArtifactLoadError(fmt::format(
         "AOT LLVM code does not match its RuntimeContext layout: {}", name));
-  if (compiled_kernel_launch_abi(
-          *compiled.get_internal_data().compiled_data.module) != launch_abi)
+  if (compiled_kernel_launch_abi(module) != launch_abi)
     throw aot::ArtifactLoadError(fmt::format(
         "AOT LLVM code does not match its kernel launch ABI: {}", name));
   if (defer_registration && !gated &&
@@ -1068,16 +1086,20 @@ std::unique_ptr<llvm_aot::KernelImpl> LlvmAotModule::load_kernel_payload(
     // Contract/dependency validation above still happens at lookup. A prepared
     // consumer can now compile only its specialization; an ordinary consumer
     // registers the generic implementation when it first needs its handle.
-    // Reload private IR through the verified catalog rather than retaining a
-    // large module for a generic implementation that may never be used.
-    return std::make_unique<llvm_aot::KernelImpl>(
+    auto result = std::make_unique<llvm_aot::KernelImpl>(
         kernel_launcher_.get(), KernelLaunchHandle{}, arch(), kernel_name,
-        compiled.get_internal_data(), affine_arrays,
+        kernel_cache, affine_arrays,
         [this, name] { return load_kernel_payload(name, false)->handle(); });
+    if (directory_->is_immutable()) {
+      pending_name_ = name;
+      pending_payload_ = std::make_unique<LlvmOfflineCache::KernelCacheData>(
+          std::move(kernel_cache));
+    }
+    return result;
   }
-  // Direct CPU consumers materialize the generic body with the same inline
-  // policy as prepare. Older, already-inlined payloads skip this pass.
-  auto &module = *compiled.get_internal_data().compiled_data.module;
+  LLVM::CompiledKernelData compiled{
+      arch(), std::move(kernel_cache).take_llvm_ckd_data()};
+  // Direct CPU consumers use the same inline policy as prepare.
   if (arch_is_cpu(arch()) && std::any_of(module.begin(), module.end(), [](const auto &fn) {
         return !fn.isDeclaration() && fn.hasFnAttribute("taichi.aot.real_function") &&
                !fn.hasFnAttribute(llvm::Attribute::NoInline);

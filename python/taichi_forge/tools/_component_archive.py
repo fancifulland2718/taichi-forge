@@ -16,6 +16,7 @@ from taichi_forge_runtime.aot._component_storage import (
     decode_contract_document, encode_contract_documents, decode_plan_document, encode_plan_documents,
     decode_entry_document, encode_entry_documents,
 )
+from taichi_forge_runtime.aot._entry_catalog import CATALOG, device_catalog, entry_name
 from taichi_forge_runtime.aot._entry_blocks import BLOCK_PREFIX, ENTRY_PREFIX, indexed_entry_names, read_entry
 
 
@@ -37,7 +38,15 @@ def share_component_contracts(source, destination, *, shared_execution_plans=Fal
         for name, contract in roots.items():
             if decode_contract_document(json.loads(documents[name]), documents.__getitem__) != contract:
                 raise ValueError("Component storage roundtrip changed the original contract")
-        entries = {name: decode_entry_document(json.loads(archive.read(name)), archive.read)
+        # A source catalog already has shared contracts and range checks.
+        # Preserve its physical records, including dictionaries shared with
+        # ordinary components, while allowing plan rewrites independently.
+        catalog = device_catalog(names, archive.read) if CATALOG in name_set else None
+        if catalog is not None:
+            for symbol in catalog.primary:
+                document = json.loads(catalog.read(entry_name(symbol), archive.read))
+                decode_entry_document(document, archive.read, symbol=symbol)
+        entries = {} if catalog else {name: decode_entry_document(json.loads(archive.read(name)), archive.read)
                    for name in names if name.startswith(ENTRY_PREFIX) and name.endswith(".json")}
         for name in indexed_entry_names(archive):
             if name in entries:
@@ -70,7 +79,8 @@ def share_component_contracts(source, destination, *, shared_execution_plans=Fal
             target.comment = archive.comment
             for item in archive.infolist():
                 if (item.filename in roots or item.filename in entries
-                        or item.filename.startswith(("component_contracts/", BLOCK_PREFIX))
+                        or (not catalog and item.filename.startswith(("component_contracts/", BLOCK_PREFIX)))
+                        or (catalog and item.filename in documents)
                         or shared_execution_plans and (item.filename in plans
                                                        or item.filename.startswith("execution_records/"))):
                     continue
@@ -90,7 +100,7 @@ def share_component_contracts(source, destination, *, shared_execution_plans=Fal
         stream.write(chosen)
     return dict(source=str(source.resolve()), source_sha256=sha256(original).hexdigest(),
                 destination=str(destination.resolve()), sha256=sha256(chosen).hexdigest(),
-                before_bytes=len(original), after_bytes=len(chosen), roots=len(roots), entries=len(entries),
+                before_bytes=len(original), after_bytes=len(chosen), roots=len(roots), entries=len(catalog.locations if catalog else entries),
                 changed=chosen is not original, noncontract_payload_sha256=unchanged,
                 noncontract_compressed_byte_delta=compressed_delta,
                 shared_execution_plans=shared_execution_plans, execution_plan_count=len(plans))

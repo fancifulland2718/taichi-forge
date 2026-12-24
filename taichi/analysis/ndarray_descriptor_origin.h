@@ -55,7 +55,18 @@ inline const Type *ndarray_descriptor_before_scalarization(
       parameter.total_dim - parameter.element_shape.size(), parameter.needs_grad);
 }
 
-// A real-function call expands each array into its shape, strides, affine
+// A native SPIR-V call carries the entire descriptor in one operand.
+// Layout analysis and code generation must agree on the origin and type.
+inline bool whole_ndarray_argument(const CallableBase::Parameter &parameter,
+                                   const ArgLoadStmt *source) {
+  return source && source->is_ptr && !source->create_load &&
+         !source->arg_id.empty() && source->ret_type.is_pointer() &&
+         (source->ret_type.ptr_removed() == parameter.get_dtype() ||
+          (const Type *)source->ret_type.ptr_removed() ==
+              ndarray_descriptor_before_scalarization(parameter));
+}
+
+// An expanded array ABI carries its shape, strides, affine
 // flag and data/gradient addresses. Recover a single descriptor only when all
 // of those fields provably belong to the same source argument.
 template <typename Leaf>

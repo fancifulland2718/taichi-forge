@@ -1,6 +1,7 @@
 """Temporary source packages and isolated consumer processes."""
 
 import importlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -121,3 +122,24 @@ def _run_package_probe(probe, *arguments, cwd, env, timeout):
         [sys.executable, "-B", str(probe), *arguments],
         cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout,
     )
+
+
+def _device_code(archive, suffixes=(".ll", ".bc", ".spv")):
+    """Read logical code files, including bytecode packed into device blocks."""
+    from taichi_forge.aot._unified_unit_blocks import unpack_units, verify_unit
+    from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS, block_name
+
+    code = {
+        name: archive.read(name)
+        for name in archive.namelist()
+        if name.removesuffix(".b4").endswith(suffixes)
+    }
+    if ".bc" in suffixes and DEVICE_BLOCKS in archive.NameToInfo:
+        for rows in json.loads(archive.read(DEVICE_BLOCKS)):
+            group = [(digest, size) for digest, size, _ in rows]
+            units = unpack_units(group, archive.read(block_name(group)))
+            for digest, _, suffix in rows:
+                name = f"definition_{suffix}.bc"
+                assert name not in code
+                code[name] = verify_unit(digest, units[digest])
+    return code

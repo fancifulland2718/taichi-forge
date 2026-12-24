@@ -1,8 +1,10 @@
 #pragma once
 
 #include "taichi/codegen/llvm/forward_private_values.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 
 namespace taichi::lang::LLVM {
@@ -100,6 +102,10 @@ inline void simplify_private_paths(llvm::Function &fn) {
       continue;
     slots.insert(slot);
     order_private_accesses(uses);
+    // A private value written before a split is also the incoming value
+    // inside either guarded arm. Never carry a value over a join or range.
+    llvm::SmallDenseMap<llvm::BasicBlock *, llvm::StoreInst *, 4> outgoing;
+    llvm::SmallVector<llvm::LoadInst *, 4> incoming;
     llvm::BasicBlock *block = nullptr;
     llvm::StoreInst *last = nullptr;
     llvm::Value *value = nullptr;
@@ -113,12 +119,24 @@ inline void simplify_private_paths(llvm::Function &fn) {
         if (last)
           last->eraseFromParent();
         last = store;
+        outgoing[block] = store;
         value = store->getValueOperand();
       } else if (value) {
         use->replaceAllUsesWith(value);
         use->eraseFromParent();
       } else {
         value = use;
+        incoming.push_back(llvm::cast<llvm::LoadInst>(use));
+      }
+    }
+    for (auto *load : incoming) {
+      auto *pred = load->getParent()->getSinglePredecessor();
+      if (!pred || pred == load->getParent() ||
+          pred->getTerminator()->getMetadata("forge.range"))
+        continue;
+      if (auto *store = outgoing.lookup(pred)) {
+        load->replaceAllUsesWith(store->getValueOperand());
+        load->eraseFromParent();
       }
     }
   }
@@ -146,6 +164,42 @@ inline void simplify_private_paths(llvm::Function &fn) {
     fold_private_assignments(split, slots);
   }
   forward_private_values(fn);
+}
+
+// Follow only straight-line edges. Keep loop headers, marked range
+// boundaries and real merges intact for the structured reader.
+inline void compact_private_paths(llvm::Function &fn) {
+  for (auto &block : llvm::make_early_inc_range(fn)) {
+    auto *pred = block.getSinglePredecessor();
+    if (!pred || pred == &block || pred->getSingleSuccessor() != &block ||
+        llvm::isa<llvm::PHINode>(block.front()) ||
+        block.getTerminator()->getMetadata("forge.range"))
+      continue;
+    llvm::MergeBlockIntoPredecessor(&block);
+  }
+
+  // A guarded computation may leave an empty sibling after forwarding.
+  // Redirect that arm only when both sides fall through to the same join.
+  for (auto &block : llvm::make_early_inc_range(fn)) {
+    if (block.size() != 1 || block.hasAddressTaken())
+      continue;
+    auto *head = block.getSinglePredecessor();
+    auto *join = block.getSingleSuccessor();
+    if (!head || !join || head == join || !join->hasNPredecessors(2) ||
+        join->getTerminator()->getMetadata("forge.range"))
+      continue;
+    auto *branch = llvm::dyn_cast<llvm::BranchInst>(head->getTerminator());
+    if (!branch || !branch->isConditional() || branch->getMetadata("forge.range"))
+      continue;
+    const unsigned arm = branch->getSuccessor(0) == &block ? 0 : 1;
+    auto *other = branch->getSuccessor(1 - arm);
+    if (other == join || other->getSinglePredecessor() != head ||
+        other->getSingleSuccessor() != join)
+      continue;
+    join->replacePhiUsesWith(&block, head);
+    branch->setSuccessor(arm, join);
+    block.eraseFromParent();
+  }
 }
 
 // Publish one value for a private scalar assigned by a structured if.

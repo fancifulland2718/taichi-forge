@@ -1,6 +1,8 @@
 #include "taichi/runtime/gfx/aot_metadata_rows.h"
 
 #include <unordered_map>
+#include <unordered_set>
+#include "external/PicoSHA2/picosha2.h"
 #include "taichi/ir/type_factory.h"
 
 namespace taichi::lang::gfx {
@@ -20,7 +22,34 @@ void require(bool condition, const char *message) {
 // Group order is significant only for args/returns sharing ABI elements.
 class RowEncoder {
  public:
-  void encode(JsonValue &kernel) {
+  void encode(JsonValue &kernel, size_t index) {
+    // The complete ABI and dispatch contract must match. Only kernel and
+    // task names are per entry. Index before row packing so a first inline
+    // row and a later dictionary reference compare equal.
+    auto &tasks = kernel["tasks_attribs"].arr.inner;
+    std::string name;
+    name.swap(kernel["name"].str);
+    std::vector<std::string> task_names(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i)
+      task_names[i].swap(tasks[i]["name"].str);
+    const auto bytes = print(kernel);
+    auto [it, added] = templates_.try_emplace(
+        picosha2::hash256_hex_string(bytes.begin(), bytes.end()), index);
+    if (!added) {
+      kernel = JsonValue(JsonObject{});
+      kernel.obj.inner.emplace("row_storage", JsonValue(2));
+      kernel.obj.inner.emplace("kernel_template", JsonValue(it->second));
+      kernel.obj.inner.emplace("name", JsonValue(std::move(name)));
+      JsonArray names;
+      for (auto &task : task_names)
+        names.inner.emplace_back(JsonObject{{"name", JsonValue(std::move(task))}});
+      kernel.obj.inner.emplace("tasks_attribs", JsonValue(std::move(names)));
+      return;
+    }
+    kernel["name"].str.swap(name);
+    for (size_t i = 0; i < tasks.size(); ++i)
+      tasks[i]["name"].str.swap(task_names[i]);
+
     auto &ctx = kernel["ctx_attribs"];
     for (auto key : {"arg_attribs_vec_", "ret_attribs_vec_", "arr_access",
                      "grad_arr_access"})
@@ -47,6 +76,7 @@ class RowEncoder {
 
   std::unordered_map<std::string, std::unordered_map<std::string, size_t>>
       indices_;
+  std::unordered_map<std::string, size_t> templates_;
 };
 
 // Consume each source array before the ordinary kernel/task serde visits it.
@@ -77,9 +107,35 @@ std::vector<T> read_rows(JsonValue &rows, std::vector<T> &dictionary) {
 
 class AotMetadataRowReader {
  public:
-  void read(JsonValue &kernel, Kernel &out) {
+  void read(JsonValue &kernel, std::vector<Kernel> &kernels) {
+    auto &out = kernels.back();
     auto &marker = kernel["row_storage"];
-    require(marker.ty == L_JSON_INT && marker.num_int == 1,
+    if (marker.ty == L_JSON_INT && marker.num_int == 2) {
+      const auto &ref = kernel["kernel_template"];
+      const auto &tasks = kernel["tasks_attribs"];
+      require(kernel.obj.inner.size() == 4 && kernel["name"].is_str() &&
+                  ref.ty == L_JSON_INT && ref.num_int >= 0 &&
+                  uint64_t(ref.num_int) < originals_.size() &&
+                  originals_[size_t(ref.num_int)] && tasks.is_arr(),
+              "Invalid GFX kernel template reference");
+      const auto &base = kernels[size_t(ref.num_int)];
+      require(tasks.size() == base.tasks_attribs.size(),
+              "Invalid GFX kernel template task count");
+      out = base;
+      out.name = kernel["name"].str;
+      for (size_t i = 0; i < tasks.size(); ++i) {
+        const auto &task = tasks.arr.inner[i];
+        require(task.is_obj() && task.obj.inner.size() == 1 &&
+                    task["name"].is_str(),
+                "Invalid GFX kernel template task");
+        out.tasks_attribs[i].name = task["name"].str;
+      }
+      originals_.push_back(false);
+      return;
+    }
+    originals_.push_back(true);
+    require(marker.ty == L_JSON_INT && marker.num_int == 1 &&
+                !kernel.obj.inner.count("kernel_template"),
             "Unsupported GFX kernel row storage");
     auto &ctx = kernel["ctx_attribs"];
     auto args = read_rows(ctx["arg_attribs_vec_"], args_);
@@ -130,6 +186,7 @@ class AotMetadataRowReader {
     type = JsonValue(nullptr);
     return result;
   }
+  std::vector<bool> originals_;
   decltype(Context::arg_attribs_vec_) args_;
   decltype(Context::ret_attribs_vec_) rets_;
   decltype(Context::arr_access) access_, grad_access_;
@@ -146,13 +203,23 @@ void write_kernel_row_metadata(std::ostream &out, TaichiAotData &&artifact) {
   header.obj.inner.emplace("source_metadata_version",
                            JsonValue(artifact.metadata_version));
   header["metadata_version"] = JsonValue(kRowStorageVersion);
+  // Many entry-specific roots link exactly the same ordered set of
+  // fragments. Preserve the root name, including for per-task overrides.
+  std::unordered_map<std::string, size_t> links;
+  auto &functions = header["shader_functions"].arr.inner;
+  for (size_t i = 0; i < functions.size(); ++i) {
+    auto &refs = functions[i]["value"];
+    auto [it, added] = links.try_emplace(print(refs), i);
+    if (!added)
+      refs = JsonValue(it->second);
+  }
   auto prefix = print(header);
   prefix.pop_back();  // Continue this object with the streamed kernel array.
   out << prefix << ",\"kernels\":[";
   RowEncoder rows;
   for (size_t i = 0; i < kernels.size(); ++i) {
     auto value = serialize(kernels[i]);
-    rows.encode(value);
+    rows.encode(value, i);
     if (i)
       out << ',';
     out << print(value);
@@ -178,7 +245,9 @@ void read_kernel_metadata(const char *begin,
                                    if (value.obj.inner.count("row_storage")) {
                                      require(allow_row_storage,
                                              "Row storage requires Vulkan");
-                                     rows.read(value, kernel);
+                                     require(packed_count + 1 == kernels.size(),
+                                             "Mixed GFX kernel row storage");
+                                     rows.read(value, kernels);
                                      ++packed_count;
                                    } else {
                                      deserialize(value, kernel);
@@ -186,6 +255,7 @@ void read_kernel_metadata(const char *begin,
                                  }};
   auto json = parse_complete(begin, end, field);
   const auto source = json.obj.inner.find("source_metadata_version");
+  std::vector<std::pair<std::string, std::string>> links;
   if (source != json.obj.inner.end() || packed_count ||
       (json.obj.inner.count("metadata_version") &&
        json["metadata_version"].num_int == kRowStorageVersion)) {
@@ -198,8 +268,34 @@ void read_kernel_metadata(const char *begin,
                 json["kernels"].is_arr() && packed_count == kernels.size(),
             "Invalid GFX kernel row envelope");
     json["metadata_version"] = source->second;
+    auto &functions = json["shader_functions"];
+    require(functions.is_arr(), "Invalid GFX shader link table");
+    std::unordered_set<std::string> names;
+    for (size_t i = 0; i < functions.size(); ++i) {
+      auto &row = functions.arr.inner[i];
+      require(row.is_obj() && row.obj.inner.size() == 2 &&
+                  row["key"].is_str() && names.insert(row["key"].str).second,
+              "Invalid or duplicate GFX shader link");
+      auto &ref = row["value"];
+      if (ref.is_arr())
+        continue;
+      require(ref.ty == L_JSON_INT && ref.num_int >= 0 &&
+                  uint64_t(ref.num_int) < i,
+              "Invalid GFX shader link reference");
+      const auto &base = functions.arr.inner[size_t(ref.num_int)];
+      require(base["value"].is_arr() &&
+                  base["value"].size() > 0,
+              "Invalid GFX shader link template");
+      links.emplace_back(row["key"].str, base["key"].str);
+      ref = JsonValue(JsonArray{});
+    }
   }
   deserialize(json, out);
+  for (const auto &[name, base] : links) {
+    auto &refs = out.shader_functions.at(name);
+    require(refs.empty(), "Duplicate GFX shader link");
+    refs = out.shader_functions.at(base);
+  }
   out.kernels = std::move(kernels);
   for (const auto &[name, value] : json.fields()) {
     if (name == "device_range_dispatch")

@@ -30,7 +30,6 @@ class CudaRangeGraph : public ::testing::Test {
     const auto *folder = std::getenv("TAICHI_CUDA_RANGE_AOT_FOLDER");
     if (!folder || !cuda::ExecutionDomain::available())
       GTEST_SKIP() << "Requires the compiled CUDA range fixture";
-    CompileConfig config;
     config.arch = Arch::cuda;
     executor = std::make_unique<LlvmRuntimeExecutor>(config, nullptr);
     uint64 *result = nullptr;
@@ -85,6 +84,8 @@ class CudaRangeGraph : public ::testing::Test {
         result.device_range_tasks.push_back(i);
     return result;
   }
+  // LlvmRuntimeExecutor borrows its config, including during deferred lookup.
+  CompileConfig config;
   std::unique_ptr<LlvmRuntimeExecutor> executor;
   std::unique_ptr<aot::Module> module;
   std::vector<DeviceAllocationUnique> storage;
