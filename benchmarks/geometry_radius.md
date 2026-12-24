@@ -72,7 +72,8 @@ print(m.cache())          # 6 directed neighbors
   the cell-width / 2²⁹ lattice. The f32 radius lies on this lattice.
   In this band each scaled difference is at most 2²⁹ plus one, so the sum
   fits signed i64. Differing coordinates or a pair cutoff off the lattice mark
-  the batch unresolved. The band never expands the accepted radius.
+  the batch unresolved, as does an inexact sum of radii in this band.
+  The band never expands the accepted radius.
 * Call `check()` before using a batch. Discard its output on failure.
   For optional CSR set a positive edge capacity and call `cache()` after
   updating. N, bucket count and capacity must each be below 2³⁰.
@@ -92,6 +93,21 @@ print(m.cache())          # 6 directed neighbors
   smaller block limits retain the serial traversal per center.
 
 ## Checks and decision boundary
+
+Run `python -m benchmarks.geometry_radius_motion cuda --reps 12` to
+compare rebuilding and walking the directory, moving and walking it,
+moving and caching exact rows, and reusing wider candidate rows. Each
+sequence starts with the first build and includes upload, validation,
+counting, filtering and independent per-frame readbacks. Timings are
+percentiles of whole-sequence means after warm-up. Verification compares
+every row with an integer lattice reference outside the timed interval.
+These are single-consumer, host-fed synthetic inputs.
+
+The candidate experiment freezes a radius-1.25 snapshot. While each row
+stays within 0.125 of its build position, the triangle inequality covers
+every current radius-1 hit. Always filter at the current coordinates.
+Exceeding the bound rebuilds the candidate list. This experiment assumes
+fixed groups and row order. It does not change the lifetime of `cache()`.
 
 Run `python -m pytest -q tests/python/test_geometry_radius.py` and
 `python -m benchmarks.geometry_radius cuda` (or cpu, vulkan).
