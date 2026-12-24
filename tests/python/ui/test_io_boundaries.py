@@ -1,9 +1,11 @@
 """Regression tests for local tools and bounded artifact readers."""
 from pathlib import Path
+import subprocess
 
+import numpy as np
 import pytest
 
-from taichi_forge.tools import _executables
+from taichi_forge.tools import _executables, video
 
 
 def test_no_format_service():
@@ -24,3 +26,45 @@ def test_tool_resolution(tmp_path, monkeypatch):
                 _executables.executable(name)
         finally:
             _executables._installed.cache_clear()
+
+
+def test_media_argv_and_cleanup(tmp_path, monkeypatch):
+    from taichi_forge._main import TaichiMain
+    from PIL import Image
+
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(video, "get_ffmpeg_path", lambda: "/bin/ffmpeg")
+
+    def run(argv, *, check, shell):
+        assert isinstance(argv, list) and check and not shell
+        calls.append(argv)
+        if "paletteuse" in argv or "libx264" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+
+    monkeypatch.setattr(video.subprocess, "run", run)
+    name = "-input & file.mp4"
+    TaichiMain().video_speed(["--input=" + name, "-s", "2"])
+    video.crop_video(name, "-out.mp4", 0, 1, 0, 1)
+    video.scale_video(name, "-out.mp4", 1, 1)
+    for argv in calls:
+        assert argv[argv.index("-i") + 1] == str(tmp_path / name)
+        assert Path(argv[-1]).is_absolute()
+    with pytest.raises(subprocess.CalledProcessError):
+        video.mp4_to_gif(name, "out.gif", 24)
+    assert not Path(calls[-2][-1]).parent.exists()
+    frame = tmp_path / "frame.png"
+    Image.new("RGB", (4, 4)).save(frame)
+    with pytest.raises(subprocess.CalledProcessError):
+        video.make_video([frame])
+    assert not Path(calls[-1][calls[-1].index("-i") + 1]).parent.exists()
+    assert frame.exists()
+
+
+def test_video_checkpoints(tmp_path, monkeypatch):
+    manager = video.VideoManager(tmp_path)
+    checkpoints = []
+    monkeypatch.setattr(manager, "make_video", lambda: checkpoints.append(manager.frame_counter))
+    monkeypatch.setattr(video, "imwrite", lambda *args: None)
+    manager.write_frames([np.zeros((4, 4, 3), np.uint8)] * 16)
+    assert checkpoints == [4, 8, 16]

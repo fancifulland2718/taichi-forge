@@ -1,5 +1,9 @@
 import os
 import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+from taichi_forge.tools._executables import executable
 
 from taichi_forge._lib.utils import get_os_name
 from taichi_forge.tools.image import imwrite
@@ -10,42 +14,40 @@ FRAME_DIR = "frames"
 # Write the frames to the disk and then make videos (mp4 or gif) if necessary
 
 
+def _run(*args):
+    subprocess.run([get_ffmpeg_path(), "-nostdin", *args], shell=False, check=True)
+
+
+def _filter(input_fn, output_fn, expression):
+    _run("-i", os.path.abspath(input_fn), "-vf", expression, os.path.abspath(output_fn))
+
+
 def scale_video(input_fn, output_fn, ratiow, ratioh):
-    os.system(f'ffmpeg -i {input_fn}  -vf "scale=iw*{ratiow:.4f}:ih*{ratioh:.4f}" {output_fn}')
+    _filter(input_fn, output_fn, f"scale=iw*{ratiow:.4f}:ih*{ratioh:.4f}")
 
 
 def crop_video(input_fn, output_fn, x_begin, x_end, y_begin, y_end):
-    os.system(
-        f'ffmpeg -i {input_fn} -filter:v "crop=iw*{x_end - x_begin:.4f}:ih*{y_end - y_begin:.4f}:iw*{x_begin:0.4f}:ih*{1 - y_end:0.4f}" {output_fn}'
-    )
+    _filter(input_fn, output_fn, f"crop=iw*{x_end-x_begin:.4f}:ih*{y_end-y_begin:.4f}:"
+                                 f"iw*{x_begin:.4f}:ih*{1-y_end:.4f}")
 
 
 def accelerate_video(input_fn, output_fn, speed):
-    os.system(f'ffmpeg -i {input_fn} -filter:v "setpts={1 / speed:.4f}*PTS" {output_fn}')
+    _filter(input_fn, output_fn, f"setpts={1 / speed:.4f}*PTS")
 
 
 def get_ffmpeg_path():
-    return "ffmpeg"
+    return executable("ffmpeg")
 
 
 def mp4_to_gif(input_fn, output_fn, framerate):
-    # Generate the palette
-    palette_name = "palette.png"
-    if get_os_name() == "win":
-        command = get_ffmpeg_path() + f" -loglevel panic -i {input_fn} -vf 'palettegen' -y {palette_name}"
-    else:
-        command = (
-            get_ffmpeg_path() + f" -loglevel panic -i {input_fn} -vf 'fps={framerate},"
-            f"scale=320:640:flags=lanczos,palettegen' -y {palette_name}"
-        )
-    # print command
-    os.system(command)
-
-    # Generate the GIF
-    command = get_ffmpeg_path() + f" -loglevel panic -i {input_fn} -i {palette_name} -lavfi paletteuse -y {output_fn}"
-    # print command
-    os.system(command)
-    os.remove(palette_name)
+    with TemporaryDirectory() as directory:
+        palette = os.path.join(directory, "palette.png")
+        source = os.path.abspath(input_fn)
+        filters = ("palettegen" if get_os_name() == "win" else
+                   f"fps={float(framerate):g},scale=320:640:flags=lanczos,palettegen")
+        _run("-loglevel", "error", "-i", source, "-vf", filters, "-y", palette)
+        _run("-loglevel", "error", "-i", source, "-i", palette, "-lavfi", "paletteuse",
+             "-y", os.path.abspath(output_fn))
 
 
 class VideoManager:
@@ -91,10 +93,7 @@ class VideoManager:
         self.height = height
         self.directory = output_dir
         self.frame_directory = os.path.join(self.directory, FRAME_DIR)
-        try:
-            os.makedirs(self.frame_directory)
-        except:
-            pass
+        os.makedirs(self.frame_directory, exist_ok=True)
         self.video_filename = video_filename
         self.next_video_checkpoint = 4
         self.framerate = framerate
@@ -151,33 +150,18 @@ class VideoManager:
         """Delete all previous image files in the saved directory."""
         for fn in os.listdir(self.frame_directory):
             if fn.endswith(".png") and fn in self.frame_fns:
-                os.remove(fn)
+                os.remove(os.path.join(self.frame_directory, fn))
 
     def make_video(self, mp4=True, gif=True):
         """Convert the image files to a `mp4` or `gif` animation."""
-        fn = self.get_output_filename(".mp4")
-        command = (
-            (get_ffmpeg_path() + f" -loglevel panic -framerate {self.framerate} -i ")
-            + os.path.join(self.frame_directory, FRAME_FN_TEMPLATE)
-            + " -s:v "
-            + str(self.width)
-            + "x"
-            + str(self.height)
-            + " -c:v libx264 -profile:v high -crf 1 -pix_fmt yuv420p -y "
-            + fn
-        )
-
-        os.system(command)
-
-        if gif:
-            mp4_to_gif(
-                self.get_output_filename(".mp4"),
-                self.get_output_filename(".gif"),
-                self.framerate,
-            )
-
-        if not mp4:
-            os.remove(fn)
+        if not (mp4 or gif):
+            return
+        inputs = os.path.join(self.frame_directory, FRAME_FN_TEMPLATE)
+        with TemporaryDirectory() as directory:
+            fn = self.get_output_filename(".mp4") if mp4 else os.path.join(directory, "video.mp4")
+            make_video(inputs, self.width, self.height, self.framerate, 1, fn)
+            if gif:
+                mp4_to_gif(fn, self.get_output_filename(".gif"), self.framerate)
 
 
 def interpolate_frames(frame_dir, mul=4):
@@ -205,10 +189,11 @@ def interpolate_frames(frame_dir, mul=4):
 
 
 def ffmpeg_common_args(frame_rate, input_fn, width, height, crf, output_path):
-    return (
-        f"{get_ffmpeg_path()} -y -loglevel panic -framerate {frame_rate} -i {input_fn} -s:v {width}x{height} "
-        + f"-c:v libx264 -profile:v high -crf {crf} -pix_fmt yuv420p {output_path}"
-    )
+    return [
+        get_ffmpeg_path(), "-nostdin", "-y", "-loglevel", "error", "-framerate", str(frame_rate),
+        "-i", os.path.abspath(input_fn), "-s:v", f"{width}x{height}", "-c:v", "libx264",
+        "-profile:v", "high", "-crf", str(crf), "-pix_fmt", "yuv420p", os.path.abspath(output_path),
+    ]
 
 
 def make_video(input_files, width=0, height=0, frame_rate=24, crf=20, output_path="video.mp4"):
@@ -228,28 +213,16 @@ def make_video(input_files, width=0, height=0, frame_rate=24, crf=20, output_pat
 
         with Image.open(input_files[0]) as img:
             width, height = img.size
-        tmp_dir = "tmp_ffmpeg_dir"
-        os.mkdir(tmp_dir)
-        if width % 2 != 0:
-            print(f"Width ({width}) not divisible by 2")
-            width -= 1
-        if height % 2 != 0:
-            print(f"Height ({width}) not divisible by 2")
-            height -= 1
-        for i, inp in enumerate(input_files):
-            shutil.copy(inp, os.path.join(tmp_dir, f"{i:06d}.png"))
-        inputs = f"{tmp_dir}/%06d.png"
-        command = ffmpeg_common_args(frame_rate, inputs, width, height, crf, output_path)
-        ret = os.system(command)
-        assert ret == 0, "ffmpeg failed to generate video file."
-        for i in range(len(input_files)):
-            os.remove(os.path.join(tmp_dir, f"{i:06d}.png"))
-        os.rmdir(tmp_dir)
+        with TemporaryDirectory() as tmp_dir:
+            for i, inp in enumerate(input_files):
+                shutil.copyfile(inp, os.path.join(tmp_dir, FRAME_FN_TEMPLATE % i))
+            make_video(os.path.join(tmp_dir, FRAME_FN_TEMPLATE), width - width % 2,
+                       height - height % 2, frame_rate, crf, output_path)
     elif isinstance(input_files, str):
-        assert width != 0 and height != 0
+        if not width or not height:
+            raise ValueError("Video dimensions must be nonzero")
         command = ffmpeg_common_args(frame_rate, input_files, width, height, crf, output_path)
-        ret = os.system(command)
-        assert ret == 0, "ffmpeg failed to generate video file."
+        subprocess.run(command, shell=False, check=True)
     else:
         assert (
             False
