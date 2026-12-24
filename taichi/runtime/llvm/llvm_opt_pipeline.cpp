@@ -1,5 +1,7 @@
 #include "taichi/runtime/llvm/llvm_opt_pipeline.h"
 
+#include <optional>
+
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -13,6 +15,7 @@
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Vectorize/SLPVectorizer.h"
 
 namespace taichi::lang {
 
@@ -28,7 +31,18 @@ void run_module_opt_pipeline(llvm::Module &module,
   llvm::CGSCCAnalysisManager cgam;
   llvm::ModuleAnalysisManager mam;
 
-  llvm::PassBuilder pb(target_machine, pto);
+  std::optional<llvm::PassInstrumentationCallbacks> callbacks;
+  if (opts.slp_vectorize && opts.skip_slp_for_min_size) {
+    callbacks.emplace().registerShouldRunOptionalPassCallback(
+        [](llvm::StringRef pass, llvm::Any ir) {
+          if (pass != llvm::SLPVectorizerPass::name())
+            return true;
+          auto fn = llvm::any_cast<const llvm::Function *>(&ir);
+          return !fn || !(*fn)->hasMinSize();
+        });
+  }
+  llvm::PassBuilder pb(target_machine, pto, std::nullopt,
+                       callbacks ? &*callbacks : nullptr);
 
   // Let the target register its own PassBuilder callbacks (equivalent
   // to the legacy `TargetMachine::adjustPassManager`). NVPTX, AMDGPU

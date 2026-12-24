@@ -74,6 +74,10 @@ struct LLVMOptPipelineOptions {
   // measurably improves GEP lowering for the GPU backends; CPU benefits
   // from it as well.
   bool run_post_gep_passes = true;
+
+  // Allow a target to exempt size-critical functions from the optional
+  // straight-line vector search while retaining loop vectorization.
+  bool skip_slp_for_min_size = false;
 };
 
 // Run the module-level optimization pipeline.

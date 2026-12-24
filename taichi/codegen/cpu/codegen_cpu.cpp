@@ -560,16 +560,19 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
     opts.loop_vectorize = true;
     opts.slp_vectorize = true;
     opts.run_post_gep_passes = true;
-    // For very large, branch-heavy imported functions, further code
-    // duplication during unrolling can dominate both optimization and
-    // instruction selection. Ask LLVM to weigh code size for that
-    // function alone. Leave the scheduler and small helpers unchanged.
+    // On very large, branch-heavy imported bodies, unrolling grows the
+    // machine code and SLP spends most of its time searching for independent
+    // operations across short paths. Keep the size policy on each function
+    // through IPO. The scheduler and normal helpers still get the full pipeline.
     if (!kernel->ir_is_ast() && !compile_config.debug &&
         opts.opt_level == llvm::OptimizationLevel::O3) {
       for (auto &fn : *module)
         if (fn.size() >= 4096 && fn.getInstructionCount() >= 32768 &&
-            !fn.hasOptNone())
+            !fn.hasOptNone()) {
           fn.addFnAttr(llvm::Attribute::OptimizeForSize);
+          fn.addFnAttr(llvm::Attribute::MinSize);
+          opts.skip_slp_for_min_size = true;
+        }
     }
     // Keep AOT numerical helpers callable while optimizing the CPU scheduler
     // and sealing its range operands. IPO can replace functions, so remember
