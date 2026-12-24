@@ -14,7 +14,7 @@ from zipfile import ZipFile
 from .._static_values import read_static_key, static_key
 from ._component_storage import decode_contract_document
 from ._entry_blocks import BLOCK_LIMIT, BLOCK_PREFIX, ENTRY_PREFIX, read_entry
-from ._entry_catalog import PREFIX, load_catalog
+from ._entry_catalog import CATALOG, PREFIX, device_catalog, load_catalog
 
 
 def _valid_source_path(path, *, indexed=False):
@@ -44,6 +44,11 @@ def _document_reader(path, *, module=None):
                     raise ValueError(f"Artifact document must occur exactly once: {name!r}")
                 return archive.read(name)
 
+        def read_device_catalog():
+            names = counts if archive is not None else (
+                item.relative_to(path).as_posix() for item in path.rglob("*") if item.is_file())
+            return device_catalog(names, load)
+
         members = None
         if module is not None:
             if not hasattr(module, "_document_members"):
@@ -59,6 +64,8 @@ def _document_reader(path, *, module=None):
                         arch = module._runtime.arch
                         target = "x64" if arch == "cpu" else arch
                         members = select_records(index["base"], index["targets"][target])["members"]
+                elif exists(CATALOG):
+                    catalog = read_device_catalog()
                 module._entry_catalog = catalog
                 module._document_members = members
             members = module._document_members
@@ -80,6 +87,8 @@ def _document_reader(path, *, module=None):
             if relative.startswith(ENTRY_PREFIX):
                 if module is not None and module._entry_catalog is not None:
                     return module._entry_catalog.read(relative, read_member)
+                if module is None and exists(CATALOG):
+                    return read_device_catalog().read(relative, read_member)
                 return read_entry(relative, read_member, members.__contains__ if members is not None else exists)
             return read_member(relative)
 

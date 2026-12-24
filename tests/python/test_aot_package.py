@@ -154,9 +154,15 @@ def test_definition_package_shared_entry_contracts():
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_reads_packed_entries_and_runs_original_kernels(tmp_path, monkeypatch):
-    from taichi_forge_runtime.aot._entry_blocks import indexed_entry_names
+    from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
+    from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS, block_name
+    from taichi_forge.tools._component_archive import share_component_contracts
 
     source = """import taichi_forge as ti
+@ti.real_func
+def update(x: ti.i32) -> ti.i32:
+    return x * 3
+
 @ti.data_oriented
 class Model:
     def __init__(self, n: int):
@@ -168,21 +174,68 @@ class Model:
         source += f"""    @ti.kernel
     def step_{number}(self, value: ti.i32):
         for i in range(self.n):
-            self.out[i] = i + value + {number}
+            self.out[i] = update(i + value + {number})
 """
     package = _source_package(tmp_path, monkeypatch, source)
     destination = tmp_path / "sdk"
-    manifest = ti.aot.export_package(package.model, destination)
-    assert "component_entry_blocks_v1" in manifest["runtime_requirements"]
+    cache = tmp_path / "cache"
+    manifest = ti.aot.export_package(package.model, destination, build_cache=cache)
+    assert "source_entry_catalog_v1" in manifest["runtime_requirements"]
+    library = IndexedLibrary(destination)
+    cls = "definition_fixture.model.Model"
+    assert library.device and len(library.browse(cls)["methods"]) == 8
+    assert not library._sections
+    assert library.device_manifest() == json.loads(json.dumps(manifest))
+    assert set(library.index_files()) <= manifest["files"].keys()
+    with pytest.raises(ValueError, match="target differs"):
+        library.runtime_manifest("cuda")
     with zipfile.ZipFile(destination / "code.tcm") as archive:
-        assert len(list(indexed_entry_names(archive))) == 8
-    with Runtime("cpu") as runtime, load_package(runtime, destination) as code:
+        groups = json.loads(archive.read(DEVICE_BLOCKS))
+        assert groups and all(2 <= len(group) <= 4 for group in groups)
+        assert len([n for n in archive.namelist() if n.startswith("code_units/")]) == 1
+        packed_symbol = "definition_" + groups[0][0][2]
+        block = block_name(groups[0])
+        entry = manifest["entries"][packed_symbol]["definition"]
+        layout = library.storage(entry)
+        assert block in layout["records"] and len(layout["imports"][packed_symbol]) == 1
+        assert layout["entry_locations"][packed_symbol]["record"].startswith("component_entry_blocks/v2/" + cls)
+        assert library.trace(entry, "cpu", owner=cls)["contracts"][packed_symbol]["definition"] == entry
+    assert share_component_contracts(destination / "code.tcm", tmp_path / "rewrite.tcm")["entries"] == 8
+    with monkeypatch.context() as guard:
+        from taichi_forge.aot import _package
+
+        guard.setattr(_package, "_preflight_package", lambda *a, **k: pytest.fail("unexpected full Produce"))
+        warm = tmp_path / "warm"
+        files = ti.aot.export_package(package.model, warm, build_cache=cache, files_only=True)
+        assert files["files"] == manifest["files"]
+        assert IndexedLibrary(warm).device_manifest() == library.device_manifest()
+    with Runtime("cpu") as runtime, load_package(runtime, warm) as code:
         owner = code.module("definition_fixture.model").Model(5)
         for symbol, entry in manifest["entries"].items():
             assert code._module.component_entry_contract(symbol)["entry"] == symbol
             method = entry["definition"].rsplit(".", 1)[-1]
             getattr(owner, method)(13)
-            np.testing.assert_array_equal(owner.out.to_numpy(), np.arange(5) + 13 + int(method.removeprefix("step_")))
+            np.testing.assert_array_equal(owner.out.to_numpy(), (np.arange(5) + 13 + int(method.removeprefix("step_"))) * 3)
+
+    for damage in ("missing", "corrupt", "duplicate"):
+        path = tmp_path / (damage + ".tcm")
+        with zipfile.ZipFile(destination / "code.tcm") as src, zipfile.ZipFile(path, "w") as dst:
+            for name in src.namelist():
+                if name == block and damage == "missing":
+                    continue
+                data = src.read(name)
+                if name == block and damage == "corrupt":
+                    data = bytes([data[0] ^ 1]) + data[1:]
+                if name == DEVICE_BLOCKS and damage == "duplicate":
+                    data = json.dumps(groups + [groups[0]]).encode()
+                dst.writestr(name, data)
+        with Runtime("cpu") as runtime, pytest.raises(RuntimeError, match="unit block"):
+            runtime.load_module(path).kernel(packed_symbol)
+
+    key = library.document["sections"]["interfaces"]
+    (warm / "objects" / (key + ".json.z")).write_bytes(b"broken")
+    with Runtime("cpu") as runtime, pytest.raises(ValueError, match="Changed library section"):
+        load_package(runtime, warm)
 
 
 SAMPLED_TEXTURE_SOURCE = """
@@ -495,9 +548,24 @@ def separate(x: ti.i32) -> ti.i32:
     changed = export('changed')
     assert sorted(captures) == ['left', 'right']
     with zipfile.ZipFile(cold / 'code.tcm') as before, zipfile.ZipFile(changed / 'code.tcm') as after:
-        unchanged = [name for name in before.namelist() if name.endswith('.bc') and name in after.namelist()]
-        assert len(unchanged) == 1
-        assert before.read(unchanged[0]) == after.read(unchanged[0])
+        # A changed neighbour may share a compressed block with the
+        # independent object. Compare its actual bytecode, including lanes.
+        from taichi_forge.aot._unified_unit_blocks import unpack_units, verify_unit
+        from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS, block_name
+
+        def roots(archive):
+            result = {key[:-3]: archive.read(key) for key in archive.namelist() if key.endswith(".bc") and "/" not in key}
+            if DEVICE_BLOCKS in archive.NameToInfo:
+                for rows in json.loads(archive.read(DEVICE_BLOCKS)):
+                    group = [(digest, size) for digest, size, _ in rows]
+                    units = unpack_units(group, archive.read(block_name(group)))
+                    for digest, _, suffix in rows:
+                        result["definition_" + suffix] = verify_unit(digest, units[digest])
+            return result
+
+        initial, updated = roots(before), roots(after)
+        assert len(initial) == len(updated) == 3
+        assert sum(updated.get(key) == value for key, value in initial.items()) == 1
     with Runtime(ti.lang.impl.current_cfg().arch.name) as runtime:
         with load_package(runtime, changed) as code:
             for x in (0, 7):
@@ -2687,8 +2755,8 @@ class Model:
     restored = []
     restore = PackageBuildCache.restore_capture
 
-    def observe(cache, *args):
-        result = restore(cache, *args)
+    def observe(cache, *args, **kwargs):
+        result = restore(cache, *args, **kwargs)
         if result is not None:
             restored.append(result.kernel.func.__name__)
         return result
@@ -2946,6 +3014,12 @@ class Model:
         metadata = json.loads(archive.read('metadata.json'))
         assert metadata['kernel_aliases']
         assert metadata['shader_aliases']
+        from taichi_forge_runtime.aot._native_records import DeviceIndex
+
+        native = DeviceIndex(archive, lambda name: json.loads(archive.read(name)), lambda: pytest.fail("expanded slots"))
+        for unit in native.entries.values():
+            shaders = native.imports[unit]
+            assert shaders and all(name in archive.NameToInfo for name in shaders)
         split = {entry['key'] for entry in metadata.get('shader_functions', ())}
         names = {name.removesuffix('.b4') for name in archive.namelist()}
         assert len(names) == len(archive.infolist())

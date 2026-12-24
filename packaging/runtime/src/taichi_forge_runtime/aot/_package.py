@@ -2291,7 +2291,7 @@ class LoadedPackage:
         self._restore_provenance = None
         self._public_hybrid_imports = False
         if _projection is not None:
-            unified = True
+            unified = isinstance(_projection, dict) or not _projection.device
             if isinstance(_projection, dict):
                 manifest = _projection
             else:
@@ -2303,8 +2303,9 @@ class LoadedPackage:
             if document.get("kind") == "forge_indexed_definition_library":
                 from ._indexed_library import IndexedLibrary
 
-                unified = True
-                manifest, self._restore_provenance = IndexedLibrary(self.directory, document).runtime_manifest(runtime.arch)
+                library = IndexedLibrary(self.directory, document)
+                unified = not library.device
+                manifest, self._restore_provenance = library.runtime_manifest(runtime.arch)
             elif document.get("kind") == "forge_unified_definition_library":
                 unified = True
                 from ._unified_library import select_manifest

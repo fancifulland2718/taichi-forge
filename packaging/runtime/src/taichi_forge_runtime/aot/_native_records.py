@@ -1,9 +1,10 @@
-"""Physical records of a unified native archive, shared by the linker and delivery."""
+"""Physical records of a native archive, shared by the linker and delivery."""
 
 import re
 
 
 BLOCK_LIMIT = 512 * 1024
+DEVICE_BLOCKS = "device_unit_blocks.json"
 _DIGEST = re.compile("[0-9a-f]{64}")
 
 
@@ -106,6 +107,93 @@ class NativeIndex:
     def implementation(self, symbol):
         # The stored row is shared across callers. Only its scalar fields escape.
         return dict(unit=self.entries[symbol], calls=[row.copy() for row in self.calls.get(symbol, {}).values()])
+
+
+class DeviceIndex(NativeIndex):
+    """Resolve physical aliases without inventing portable typed call routes."""
+
+    def __init__(self, archive, read, symbols):
+        import json
+
+        from ._entry_catalog import CATALOG, device_catalog
+
+        self.calls, self.callers, self.imports = {}, {}, {}
+        self.catalog = device_catalog(archive.NameToInfo, archive.read) if CATALOG in archive.NameToInfo else None
+        symbols = self.catalog.primary if self.catalog is not None else symbols()
+        names = archive.NameToInfo
+        self.records = {name: (info.header_offset, length)
+                        for name, (info, length) in record_spans(archive).items()}
+        self.units = {}
+        if "aot_metadata.json" in names:
+            metadata = read("aot_metadata.json")
+            aliases = {row["key"]: row["value"] for row in metadata["kernel_aliases"]}
+            self.entries = {symbol: aliases.get(symbol, symbol) for symbol in symbols}
+            fmt = metadata["kernel_format"]
+            ext = "bc" if fmt == "bc-library" else fmt
+            self.units = {unit: unit + "." + ext for unit in self.entries.values()}
+            if DEVICE_BLOCKS in names:
+                groups = json.loads(archive.read(DEVICE_BLOCKS))
+                packed = index_blocks(archive, {"unit_blocks": [[(key, size) for key, size, _ in group]
+                                                               for group in groups]})
+                seen = set()
+                for group in groups:
+                    for key, _, suffix in group:
+                        if not _is_digest(suffix):
+                            raise ValueError("Invalid device unit symbol")
+                        unit = "definition_" + suffix
+                        if (unit not in self.units or unit in seen
+                                or self.units[unit] in names or ext != "bc"):
+                            raise ValueError("Invalid device unit block member")
+                        seen.add(unit)
+                        self.units[unit] = block_name(packed[key][0])
+            # The native symbol inventory can include private accessors.
+            roots = {unit: unit for unit in self.entries.values()}
+            roots.update((name[:-3], name[:-3]) for name in names if "/" not in name and name.endswith(".bc"))
+            self.imports = read_imports(archive, roots)
+            if not self.imports and not any(name.startswith("code_units/") for name in names):
+                self.imports = dict.fromkeys(self.entries.values(), ())
+        else:
+            self._shaders(read("metadata.json"), symbols)
+        index = dict(entries=self.entries, members=names)
+        imports = read_entry_imports(archive, index)
+        has_contracts = bool(_contracts(names))
+        self.contracts = {symbol: tuple(sorted(imports.get(name, ())))
+                          for symbol, name in zip(sorted(symbols), _entry_names(symbols))
+                          if name in imports or not has_contracts}
+
+    def _shaders(self, metadata, symbols):
+        # Mirror GFX shader_source: per-task override, then alias, then
+        # the task itself. Shared functions may have a separate base and
+        # either an external or an in-root relocation.
+        def table(rows):
+            return {row["key"]: row["value"] for row in rows}
+
+        def locate(name):
+            return name + ".b4" if name + ".b4" in self.records else name
+
+        kernels = metadata["kernels"]
+        aliases = {row["name"]: kernels[row["kernel_index"]]["name"]
+                   for row in metadata.get("kernel_aliases", ())}
+        self.entries = {symbol: aliases.get(symbol, symbol) for symbol in symbols}
+        self.units = dict.fromkeys(self.entries.values(), "metadata.json")
+        functions = table(metadata.get("shader_functions", ()))
+        overrides = table(metadata.get("task_shader_sources", ()))
+        sources = table(metadata.get("shader_aliases", ()))
+        for index, kernel in enumerate(kernels):
+            tasks = table(overrides.get(index, ()))
+            files = set()
+            for i, task in enumerate(kernel["tasks_attribs"]):
+                name = task["name"]
+                source = tasks.get(i, sources.get(name, name))
+                refs = functions.get(source, ())
+                files.add(locate(source + (".spvroot" if refs else ".spv")))
+                for ref in refs:
+                    if ref.get("base_sha256"):
+                        files.add(locate("data/" + ref["base_sha256"] + ".bin"))
+                    if not ref.get("relocation_in_root"):
+                        files.add(locate("data/" + ref["sha256"] + ".bin"))
+            self.imports[kernel["name"]] = tuple(sorted(files))
+            self.units.update((name, name) for name in files)
 
 
 def unit_records(archive, index, replacements):

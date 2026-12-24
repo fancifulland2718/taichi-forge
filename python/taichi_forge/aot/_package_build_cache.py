@@ -1068,7 +1068,13 @@ class PackageBuildCache:
                 return None
             from taichi_forge_runtime.aot._package_manifest import decode_manifest, materialize_manifest
 
-            manifest = materialize_manifest(decode_manifest(json.loads(raw)))
+            from taichi_forge_runtime.aot._indexed_library import KIND, IndexedLibrary, _object
+
+            document = _object(raw)
+            if document.get("kind") == KIND:
+                manifest = IndexedLibrary(previous, document).device_manifest()
+            else:
+                manifest = materialize_manifest(decode_manifest(document))
             if manifest["sources"] != {name: facts[2] for name, facts in self.inputs["sources"].items()}:
                 return None
         except (OSError, ValueError, KeyError, TypeError):
