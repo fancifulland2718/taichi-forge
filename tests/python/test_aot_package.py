@@ -24117,7 +24117,7 @@ class Model:
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_model_tensor_value_copies(tmp_path, monkeypatch, matrix, helper_kind):
     if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
+        pytest.skip("This real_func reads and writes model resources, outside the SPIR-V value subset")
     source = MODEL_TENSOR_COPY_SOURCE
     if matrix:
         source = source.replace("ti.Vector.field(self.dof,", "ti.Matrix.field(self.dof, 2,")
@@ -25222,8 +25222,6 @@ def relative_late(x):
 def test_package_inheritance_uses_actual_method_dependencies_and_shared_code(
     tmp_path, monkeypatch, storage, helper_kind
 ):
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
     source = """
 import taichi_forge as ti
 constructors = 0
@@ -32125,8 +32123,6 @@ class Equivalent(Model):
 def test_package_specializes_only_observed_static_dependencies(tmp_path, monkeypatch, helper_kind):
     import itertools
 
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Real functions require LLVM; the separate rejection test covers Vulkan")
     source = STATIC_DOMAIN_SOURCE
     if helper_kind == "real_func":
         source = source.replace("@ti.func\n    def mode(self):", "@ti.real_func\n    def mode(self) -> ti.i32:")
