@@ -138,6 +138,72 @@ per-frame output readback. The test alternates execution order after warm-up
 and checks every directed pair against integer coordinates outside timing.
 One cycle keeps cells fixed and the other crosses cells on every frame.
 
+## Direct f32 pair filters with bounded output
+
+The importable example in `benchmarks.geometry_radius_direct` uses the
+directory of an existing index. Use its current finite normal or zero f32
+coordinates and signed IDs. Let h be the power-of-two cell width, at least
+the fixed cutoff R, with 2⁻³⁰ ≤ R ≤ 2³⁰ and |floor(x/h)| < 2²⁹ per axis.
+For spheres pass same-order normal f32 radii or zero in [0, R/2].
+Serialize updates, radius writes and queries. Use `fast_math=False`.
+
+* The directed filter excludes self and tests f32 squared distance < R².
+* The sphere filter keeps only the smaller signed source ID first. It
+  tests the f32 square root of the squared distance < the f32 radius sum.
+  Both filters keep distinct coincident points whenever the test passes.
+
+The example calls `bucket` and `member` before either filter. The index's
+CSR endpoint and orientation options do not affect these caller policies.
+Prefiltering by f64 distance can lose a pair. For example, take points
+(9·2⁻²⁸, 0) and (1, 18·2⁻¹⁶). Their f64 distance exceeds 1, but the f32
+subtraction, squares, sum and square root give a distance below 1.
+
+**Why the stencil suffices.** If cell indices differ by at least two on
+one axis, the exact separation on that axis exceeds h. With monotone
+round-to-nearest f32 operations its rounded magnitude is at least h.
+Both h and h² are exactly representable normal values. Adding nonnegative
+squares cannot lower the sum below h². A monotone square root exact at
+h² gives at least h. Both strict thresholds therefore exclude the pair.
+This argument depends on the stated operations and bounds. Recheck it
+for approximate math, different coordinates, larger thresholds or a
+closed test. For example, −2⁻²⁶ and 1 lie two cells apart for h = 1,
+yet their f32 difference rounds to 1.
+
+Using the four rows from the first example, the pair at distance 0.5 is
+on the open boundary. The coincident rows contribute both directions.
+
+```python
+from benchmarks.geometry_radius_direct import DirectPairs, PairCapacityError, ordered
+
+output = DirectPairs(1)
+try:
+    directed = output.query(m)
+except PairCapacityError as exc:
+    output = DirectPairs(exc.required)
+    directed = output.query(m)
+assert ordered(directed).tolist() == [[1, 7, 8], [1, 8, 7]]
+
+radii = ti.field(ti.f32, shape=4)
+radii.from_numpy(np.array([.25, .125, .25, .25], "f"))
+assert output.query(m, radii=radii).tolist() == [[1, 7, 8]]
+```
+
+On success, each detached host row contains the group and two source IDs.
+Atomic reservation order is unspecified. Only accepted pairs take slots.
+Capacity may be zero and the three-column i32 scratch must fit below
+2³¹ bytes. Each center stops reserving after its first rejected write and
+counts the remaining hits locally. At most capacity + N reservations are
+made. Rejected totals use two u32 words with carry, so retry counts cover
+all N(N−1) possible directed hits. No partial result is returned. A short
+buffer leaves the index usable. Fix invalid radii before retrying and
+refresh an invalid index before querying again.
+
+Run `python -m benchmarks.geometry_radius_direct cuda --reps 12` with
+cuda, cpu or vulkan. The warmed cycles include same-cell movement,
+uploads, one traversal, final count and status, scratch readback and
+copying the valid prefix. The benchmark sizes scratch from an exhaustive
+reference before timing. It checks complete sorted lists after timing.
+
 ## Occupied voxels
 
 `v = m.voxel_groups()` reads the current directory into independent,
