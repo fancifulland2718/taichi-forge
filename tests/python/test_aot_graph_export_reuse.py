@@ -66,8 +66,17 @@ def test_aot_graph_reuses_exact_exports(tmp_path, order):
             payloads = len(metadata["kernels"])
             aliases = len(metadata.get("kernel_aliases", []))
         else:
-            payloads = sum(name.endswith(".ptx" if arch == "cuda" else ".bc") for name in archive.namelist())
-            aliases = 0
+            suffix = ".ptx" if arch == "cuda" else ".bc"
+            payloads = sum(name.endswith(suffix) for name in archive.namelist())
+            entries = json.loads(archive.read("aot_metadata.json"))["kernel_aliases"]
+            aliases = len(entries)
+            forward = json.loads(archive.read("executions/third.json"))["operations"][1]["entry"]
+            assert forward + suffix in archive.namelist()
+            if order == "graph_first":
+                assert entries == [dict(key="evaluate", value=forward)]
+                assert "evaluate" + suffix not in archive.namelist()
+            else:
+                assert forward == "evaluate"
     metrics = dict(
         order=order,
         arch=arch,
@@ -77,9 +86,8 @@ def test_aot_graph_reuses_exact_exports(tmp_path, order):
         aliases=aliases,
     )
     artifact.with_suffix(".json").write_text(json.dumps(metrics))
-    assert payloads == (5 if order == "graph_first" and arch != "vulkan" else 4), metrics
-    if arch == "vulkan":
-        assert aliases == (1 if order == "graph_first" else 0), metrics
+    assert payloads == 4, metrics
+    assert aliases == (1 if order == "graph_first" else 0), metrics
     assert len(module._exported_kernels) == (5 if order == "graph_first" else 4)
     # Export rewrites only its own copy, never the source Graph's dispatches.
     graph.run(dict(value=3.0, scale=2.0))

@@ -2552,3 +2552,77 @@ def test_host_bounded_pipeline_telemetry_reports_raw_clamped_count_without_buffe
     assert bounded.overflow
     assert bounded.snapshot_status == "host_argument"
     assert graph._instance.structured_telemetry_arena_stats["reserved_bytes"] == 0
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_observed_bounded_filter_republishes_device_count(monkeypatch):
+    monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "2")
+    monkeypatch.delenv("TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY", raising=False)
+    capacity = 97
+    scalar = ti.types.ndarray(ti.i32, ndim=0)
+    vector = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.kernel
+    def start(n: ti.i32, source: vector, selected: scalar):
+        ti.device_extent_publish(source, capacity, n)
+        selected[None] = 0
+
+    @ti.kernel
+    def compact(source: vector, selected: scalar, items: vector):
+        ti.loop_config(block_dim=32)
+        for i in range(capacity):
+            if i < ti.device_extent_count(source) and i % 3 == 1:
+                slot = ti.atomic_add(selected[None], 1)
+                items[slot] = i
+
+    @ti.kernel
+    def publish(selected: scalar, target: vector):
+        ti.device_extent_publish(target, capacity, selected[None])
+
+    @ti.kernel
+    def apply(target: vector, items: vector, result: vector):
+        ti.loop_config(block_dim=16)
+        for i in range(capacity):
+            if i < ti.device_extent_count(target):
+                result[items[i]] += 1
+
+    source, target, items, result = (
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, k, ti.i32, ndim=1) for k in ("source", "target", "items", "result")
+    )
+    selected = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "selected", ti.i32, ndim=0)
+    count = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "n", ti.i32)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(start, count, source, selected)
+    builder.observe(selected, name="initial")
+    builder.dispatch_bounded(compact, source, selected, items, extent=source, capacity=capacity, block_dim=32)
+    builder.dispatch(publish, selected, target)
+    builder.observe(selected, name="published")
+    builder.dispatch_bounded(apply, target, items, result, extent=target, capacity=capacity, block_dim=16)
+    graph = builder.compile()
+    assert graph._instance._kind == "observation_replay"
+    args = dict(source=ti.DeviceExtent(capacity), target=ti.DeviceExtent(capacity),
+                items=ti.ndarray(ti.i32, shape=capacity), result=ti.ndarray(ti.i32, shape=capacity),
+                selected=ti.ndarray(ti.i32, shape=()), n=capacity)
+    args["result"].fill(0)
+    assert graph.request_observation()
+    with pytest.raises(RuntimeError, match="capacity does not match"):
+        graph.submit(dict(args, target=ti.DeviceExtent(capacity - 1)), observations="requested")
+    assert graph.latest_observation_stats()["request_pending"]
+
+    expected = np.zeros(capacity, np.int32)
+    held = []
+    for i, n in enumerate((99, 0, 1, 2, 97, 16, 33, 4)):
+        args["n"] = n
+        ticket = graph.submit(graph.bind(args) if i % 2 else args, observations="requested" if i == 0 else i != 4)
+        indices = range(1, min(n, capacity), 3)
+        expected[list(indices)] += 1
+        if i == 0:
+            ticket.wait()
+            assert graph.poll_observations().values["published"]["selected"] == len(indices)
+        elif i != 4:
+            held.append((ticket, len(indices)))
+    ticket.wait()
+    np.testing.assert_array_equal(args["result"].to_numpy(), expected)
+    graph.close()
+    for ticket, size in reversed(held):
+        assert ticket.observations() == {"initial": {"selected": 0}, "published": {"selected": size}}

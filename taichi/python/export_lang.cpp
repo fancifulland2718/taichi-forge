@@ -42,6 +42,7 @@
 #include "taichi/ir/statements.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/program/graph_builder.h"
+#include "taichi/program/graph_kernel_composer.h"
 #include "taichi/program/graph_value_program.h"
 #include "taichi/program/graph_value_fusion.h"
 #include "taichi/program/cuda_scan_capture.h"
@@ -875,6 +876,32 @@ void export_lang(py::module &m) {
         py::arg("consumer") = nullptr,
         py::arg("consumer_args") = std::vector<lang::aot::Arg>{},
         py::arg("consumer_input") = -1);
+  m.def("_compose_cuda_block_while",
+        [](lang::Program &program, const lang::aot::CompiledGraph &chunk,
+           const std::string &predicate, int budget) {
+          auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+          return lang::compose_cuda_while_tail(program, chunk, predicate, budget);
+        }, py::keep_alive<0, 1>());
+  m.def("_compose_cuda_guarded_iteration",
+        [](lang::Program &program, const lang::aot::CompiledGraph &chunk,
+           const std::string &predicate) {
+          auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+          return lang::compose_cuda_while_tail(program, chunk, predicate);
+        }, py::keep_alive<0, 1>());
+  m.def("_compose_cuda_while_tail",
+        [](lang::Program &program, const lang::aot::CompiledGraph &chunk) {
+          auto guard = program.acquire_snode_tree_lifecycle_read_guard();
+          return lang::compose_cuda_while_tail(program, chunk);
+        }, py::keep_alive<0, 1>());
+  m.def("_graph_overwrites_snapshot_scalars",
+        [](lang::Kernel *kernel, const std::vector<int> &outputs) {
+          if (!kernel || !kernel->program) {
+            return false;
+          }
+          auto guard = kernel->program->acquire_snode_tree_lifecycle_read_guard();
+          return lang::graph_overwrites_snapshot_scalars(
+              kernel->program->compile_config(), kernel, outputs);
+        });
   m.def("_graph_pointwise_value_program", [](lang::Kernel *kernel) {
     TI_ERROR_IF(kernel == nullptr, "Value-program query received a null kernel");
     auto tree_guard = kernel->program->acquire_snode_tree_lifecycle_read_guard();
@@ -7040,6 +7067,23 @@ void export_lang(py::module &m) {
   py::class_<aot::CompiledGraphJITCache>(m, "CompiledGraphJITCache",
                                       py::release_gil_before_calling_cpp_dtor())
       .def(py::init<>())
+      .def_static("_supports_conditional_loop_choice", [] { return true; })
+      .def_static("_for_masked_loop_choice",
+                  [](std::string selector, std::size_t before_arms,
+                     std::vector<int> counts, int kind, int fallback) {
+                    using Cache = aot::CompiledGraphJITCache;
+                    auto cache = std::make_unique<Cache>();
+                    cache->terminal_choice =
+                        std::make_unique<const Cache::TerminalChoice>(
+                            Cache::TerminalChoice{std::move(selector), before_arms,
+                                                  std::move(counts), kind, fallback});
+                    return cache;
+                  })
+      .def_static("_for_adaptive_arms", [] {
+        auto cache = std::make_unique<aot::CompiledGraphJITCache>();
+        cache->share_cuda_arm_kernels = true;
+        return cache;
+      })
       .def("clear_runtime_state",
            &aot::CompiledGraphJITCache::clear_runtime_state,
            py::call_guard<py::gil_scoped_release>())
@@ -7166,6 +7210,7 @@ void export_lang(py::module &m) {
         result["exact_replays"] = stats.exact_replays;
         result["patched_replays"] = stats.patched_replays;
         result["masked_captures"] = stats.masked_captures;
+        result["masked_direct_predicate"] = snapshot.masked_direct_predicate;
         result["masked_replays"] = stats.masked_replays;
         result["masked_patched_replays"] = stats.masked_patched_replays;
         result["recaptures"] = stats.recaptures;
@@ -7351,7 +7396,36 @@ void export_lang(py::module &m) {
     return sources;
   };
 
+  // A published binding owns one immutable set of Python values. Keep
+  // the borrowed storage descriptors alive, but never keep an executable
+  // alive through a retired binding. No device addresses are resolved here.
+  struct CudaLoopArguments {
+    py::weakref graph;
+    py::dict owners;
+    std::unordered_map<std::string, aot::IValue> values;
+  };
+  py::class_<CudaLoopArguments>(m, "_CudaLoopArguments");
+
   py::class_<aot::CompiledGraph>(m, "CompiledGraph")
+      .def("_prepare_cuda_loop_arguments",
+           [with_graph_arguments](aot::CompiledGraph *self,
+                                  const py::dict &pyargs)
+               -> std::unique_ptr<CudaLoopArguments> {
+             // Matrices and aggregate arguments can borrow per-call buffers.
+             for (const auto &[name, arg] : self->args) {
+               if (arg.tag != aot::ArgKind::kNdarray &&
+                   arg.tag != aot::ArgKind::kScalar)
+                 return nullptr;
+             }
+             auto frame = std::make_unique<CudaLoopArguments>();
+             frame->graph = py::weakref(
+                 py::cast(self, py::return_value_policy::reference));
+             frame->owners = pyargs.attr("copy")();
+             with_graph_arguments(self, frame->owners, [&](auto &args) {
+               frame->values = std::move(args);
+             });
+             return frame;
+           })
       .def("_logical_argument_bindings", [](const aot::CompiledGraph &graph,
                                             std::size_t index) {
         const auto &dispatch = graph.dispatches.at(index);
@@ -7585,6 +7659,53 @@ void export_lang(py::module &m) {
            py::arg("compile_config"), py::arg("args"), py::arg("cache"),
            py::arg("predicate"), py::arg("max_iterations"),
            py::arg("prefix_dispatch_count"), py::arg("suffix_dispatch_count"))
+      .def("jit_submit_masked_cuda_region_cached",
+           [with_graph_arguments](aot::CompiledGraph *self,
+                           const CompileConfig &compile_config,
+                           const py::dict &pyargs,
+                           aot::CompiledGraphJITCache &cache,
+                           Ndarray &predicate, int max_iterations,
+                           std::size_t prefix_dispatch_count,
+                           std::size_t suffix_dispatch_count) {
+             return with_graph_arguments(self, pyargs, [&](const auto &args) {
+               return self->jit_submit_bounded_cuda_region_cached(
+                   compile_config, args, cache, &predicate, max_iterations, true,
+                   prefix_dispatch_count, suffix_dispatch_count,
+                   /*shared_condition_count=*/0, /*masked=*/true);
+             });
+           },
+           py::arg("compile_config"), py::arg("args"), py::arg("cache"),
+           py::arg("predicate"), py::arg("max_iterations"),
+           py::arg("prefix_dispatch_count"), py::arg("suffix_dispatch_count"))
+      .def("jit_submit_adaptive_cuda_region_cached",
+           [](aot::CompiledGraph *self, const CompileConfig &compile_config,
+              const CudaLoopArguments &frame, aot::CompiledGraphJITCache &cache,
+              Ndarray &predicate, int max_iterations, std::size_t prefix,
+              std::size_t suffix, std::size_t condition_count, bool masked) {
+             TI_ERROR_IF(!frame.graph().is(
+                             py::cast(self, py::return_value_policy::reference)),
+                         "CUDA loop arguments belong to another Graph");
+             // Re-enter the normal resource guards and validate the current
+             // allocation signature on every launch, including exact replays.
+             py::gil_scoped_release release;
+             return self->jit_submit_bounded_cuda_region_cached(
+                 compile_config, frame.values, cache, &predicate, max_iterations,
+                 true, prefix, suffix, condition_count, masked);
+           })
+      .def("jit_submit_adaptive_cuda_region_cached",
+           [with_graph_arguments](aot::CompiledGraph *self,
+                                  const CompileConfig &compile_config,
+                                  const py::dict &pyargs,
+                                  aot::CompiledGraphJITCache &cache,
+                                  Ndarray &predicate, int max_iterations,
+                                  std::size_t prefix, std::size_t suffix,
+                                  std::size_t condition_count, bool masked) {
+             return with_graph_arguments(self, pyargs, [&](const auto &args) {
+               return self->jit_submit_bounded_cuda_region_cached(
+                   compile_config, args, cache, &predicate, max_iterations,
+                   true, prefix, suffix, condition_count, masked);
+             });
+           })
       .def("jit_run_bounded_cuda_masked_cached",
            [jit_run_graph](aot::CompiledGraph *self,
                            const CompileConfig &compile_config,

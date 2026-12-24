@@ -46,6 +46,7 @@ def test_default_runtime_recipe_families_have_independent_provider_ownership():
         "taichi_forge.graph.branch_join_schedule",
         "taichi_forge.graph.graph_memory",
         "taichi_forge.graph.graph_reduction",
+        "taichi_forge.graph.kernel_configuration",
         "taichi_forge.graph.map_fusion",
         "taichi_forge.graph.native_algorithm",
         "taichi_forge.graph.offload_phase_fusion",
@@ -541,13 +542,23 @@ def test_complete_recipe_composes_fusion_and_memory_without_environment(monkeypa
         stage="compatible-composition",
         parent_recipe_ids=(catalog.baseline.recipe.recipe_id,),
     )
+    # Kernel configurations can put the full domain above the exact
+    # enumeration bound. Let public staged search see both singleton
+    # families before checking the compositions it generates.
     public_session = definition.search_recipes(
         engine="compileiq",
         target=ti.graph.GraphOptimizationTarget(
-            objectives=(("device_time_ns", "min"),)
+            objectives=(("family_priority", "min"),)
         ),
         budget=ti.graph.GraphSearchBudget(evaluation_limit=64),
     )
+
+    def prioritize_families(graph, handle):
+        selected = set(handle.manifest.families)
+        preferred = selected.intersection({"map_fusion", "graph_memory"})
+        return {"family_priority": float(2 - len(preferred))}
+
+    public_session.run(prioritize_families)
     assert any(
         set(handle.manifest.families) == {"map_fusion", "graph_memory"}
         and handle.manifest.selected_fragment_count == 2
@@ -2023,6 +2034,7 @@ def test_complete_recipe_partitions_binding_churn_from_stable_cuda_recording():
         with context.materialize(catalog.baseline.recipe) as baseline:
             baseline_id = baseline.materialized_physical_id
             assert len(baseline.executor.execution_stats().segments) == 1
+            assert {cmd.recording_scope for cmd in baseline.manifest.commands} == {"graph"}
         with context.materialize(entry.recipe) as candidate:
             graph = candidate.executor
             bindings = tuple(graph.bind(frame) for frame in frames)
@@ -2034,6 +2046,10 @@ def test_complete_recipe_partitions_binding_churn_from_stable_cuda_recording():
             stats = graph.execution_stats()
 
             assert candidate.materialized_physical_id != baseline_id
+            assert tuple(cmd.recording_scope for cmd in candidate.manifest.commands) == (
+                ("cuda_cgraph:0",) * (total_dispatches - 1) + ("cuda_cgraph:1",)
+            )
+            assert not candidate.manifest.command_topology_exact
             assert tuple(segment.dispatch_count for segment in stats.segments) == (
                 total_dispatches - 1,
                 1,

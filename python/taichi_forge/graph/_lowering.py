@@ -787,7 +787,7 @@ def _while(context, node):
         lowering = dict(
             kind="vulkan_structured",
             version=1,
-            counter=context.binding(node.counter),
+            counter=context.binding(node._submission_counter),
             chunks=[
                 dict(iterations=count, strategy=names[strategy])
                 for count, strategy in zip(node._vulkan_chunk_iterations, strategies, strict=True)
@@ -880,7 +880,7 @@ def _parallel(context, node):
 
 
 def _branch(context, node):
-    from taichi_forge.graph._graph import _CompiledIfGraphNode
+    from taichi_forge.graph._graph import _CompiledIfGraphNode, _CompiledWhileGraphNode
 
     if context.arch == core.Arch.vulkan and node._vulkan_branch is not None:
         _node(context, node._condition)
@@ -930,7 +930,17 @@ def _branch(context, node):
         lowering = "cpu"
     else:
         raise TaichiRuntimeError("AOT Graph requires its selected backend branch recipe")
-    condition = context.region(_node, node._condition)
+    # CUDA requires a flat condition. If the loop itself supplied the
+    # decision, emit it once and latch the existing value without running
+    # its final check again (a check may have visible side effects).
+    if node._ordered_condition:
+        for part in node._ordered_condition[:-1]:
+            _node(context, part)
+    if isinstance(node._submission_condition, _CompiledWhileGraphNode):
+        _node(context, node._submission_condition)
+        condition = []
+    else:
+        condition = context.region(_node, node._submission_condition)
     if lowering == "cuda_masked" and any(op["kind"] != "kernel" or "launch" in op for op in condition):
         raise TaichiRuntimeError("AOT masked branch requires a flat kernel condition without launch overrides")
     context.operations.append(
@@ -1074,7 +1084,7 @@ def _node(context, node, *, dispatch_offsets=None, gated_body_begin=None):
         raise TaichiRuntimeError("AOT execution Graph has unreconstructed fixed bindings")
 
 
-def lower_frozen_graph(context, graph):
+def lower_frozen_graph(context, graph, *, observations=None):
     """Lower one complete selected recipe for either an artifact or a live loan.
 
     Both owners require the same control boundaries and reconstructed binding
@@ -1087,7 +1097,10 @@ def lower_frozen_graph(context, graph):
     context.declare_recipe_bindings(graph)
     operation_ends = []
     for node in spec.nodes:
-        _node(context, node)
+        if observations is None:
+            _node(context, node)
+        else:
+            observations.emit(context, node, _node)
         operation_ends.append(len(context.operations))
     context.source_arrays.validate_used(spec.runtime_arg_names)
     context.source_resources.validate_used()

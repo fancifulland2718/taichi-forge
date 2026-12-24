@@ -700,6 +700,7 @@ class BoundedPublicationTarget:
     packet_binding: object
     packet_storage: object
     packet_layout: str = "dispatch_indirect_u32x4"
+    intervening_dispatches: bool = False
 
     def __post_init__(self):
         if self.backend not in ("cpu", "cuda", "vulkan"):

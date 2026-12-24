@@ -3149,6 +3149,33 @@ DeviceAllocation resolved_graph_argpack(LaunchContextBuilder &context,
   return *static_cast<const DeviceAllocation *>(pointer->second);
 }
 
+// Completion alone does not make shader stores available to a host map.
+// Cover the backing allocation once even when several output views share it.
+// This is part of command recording, never the per-submit path.
+void record_graph_host_reads(
+    Device *device,
+    const std::vector<GfxRuntime::GraphReplayExecutable::PreparedDispatch> &prepared,
+    CommandList *commands) {
+#ifdef TI_WITH_VULKAN
+  auto *vk = dynamic_cast<vulkan::VulkanDevice *>(device);
+  if (!vk)
+    return;
+  std::unordered_set<DeviceAllocationId> recorded;
+  for (const auto &dispatch : prepared) {
+    for (const auto &[key, allocation] : *dispatch.any_arrays) {
+      if (allocation.device != device || !allocation.alloc_id ||
+          !vk->allocation_host_readable(allocation) ||
+          !recorded.insert(allocation.alloc_id).second)
+        continue;
+      commands->buffer_transition(
+          allocation.get_ptr(), std::numeric_limits<std::size_t>::max(),
+          {BufferBarrierStage::Compute, BufferBarrierAccess::ShaderWrite,
+           BufferBarrierStage::Host, BufferBarrierAccess::HostRead});
+    }
+  }
+#endif
+}
+
 void record_graph_argpack_reads(
     const GfxRuntime::GraphReplayExecutable::PreparedDispatch &dispatch,
     CommandList *commands,
@@ -4348,6 +4375,8 @@ GfxRuntime::GraphReplayState GfxRuntime::record_fixed_graph(
     }
     end_timing(operation_index, compute_timing_stream);
   }
+  if (!detached && !graphics_queue)
+    record_graph_host_reads(device_, prepared, commands.get());
   // Close the recorded layout cycle. The same immutable commands can then
   // replay without inspecting or changing per-image tracking on each launch.
   for (const auto &[image, layout] : entry_images) {
@@ -7113,6 +7142,8 @@ bool GfxRuntime::launch_graph_impl(
            BufferBarrierAccess::HostRead});
     }
     flush_structured_pending(/*exit_boundary=*/true);
+    if (prepare_only && !detached)
+      record_graph_host_reads(device_, prepared, cmdlist);
 
     close_image_layouts();
 

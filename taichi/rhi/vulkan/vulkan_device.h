@@ -1364,6 +1364,10 @@ class TI_DLL_EXPORT VulkanDevice : public GraphicsDevice {
     return get_alloc_internal(handle).generation;
   }
 
+  bool allocation_host_readable(DeviceAllocation handle) const {
+    return get_alloc_internal(handle).host_read;
+  }
+
   AllocUsage allocation_usage(DeviceAllocation handle) const {
     return get_alloc_internal(handle).usage;
   }

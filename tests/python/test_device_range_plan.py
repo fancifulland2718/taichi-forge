@@ -9,6 +9,7 @@ import zipfile
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.aot.utils import produce_injected_args_for_graph
 from taichi_forge.lang._offload_execution_plan import (
     _OffloadExecutionPlan, _bind_offload_execution_plan,
 )
@@ -36,7 +37,7 @@ def graph(kernel, plan, symbols):
 
 def consume(artifact):
     result = subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).with_name("aot_device_range_probe.py")), str(artifact)],
+        [sys.executable, "-I", "-B", str(Path(__file__).with_name("aot_device_range_probe.py")), str(artifact)],
         env=os.environ.copy(), capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -61,13 +62,15 @@ def test_range_plan_keeps_code_shared_and_snapshots_per_task(tmp_path):
 
     out = ti.ndarray(ti.i32, shape=66)
     limits = ti.ndarray(ti.i32, shape=1)
-    baseline, selected = select(sequence, out, limits)
-    assert len(selected.device_range_tasks) == 2
     symbols = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.i32, ndim=1) for n in ("out", "limits")]
+    # Graph kernels use runtime strides. A canonical array specialization
+    # cannot certify these tasks, even with the same ordinal and kind.
+    baseline, selected = select(sequence, *produce_injected_args_for_graph(sequence._primal, symbols))
+    assert len(selected.device_range_tasks) == 2
     program = ti.lang.impl.get_runtime()
     program.set_kernel_executable_lifecycle_telemetry_enabled(True)
     program.debug_kernel_executable_lifecycle_stats(True)
-    # select() already compiled the ordinary specialization to obtain its
+    # select() already compiled the Graph specialization to obtain its
     # proof. Neither a baseline plan nor its launch-only selection needs new code.
     fixed = graph(sequence, baseline, symbols)
     device = graph(sequence, selected, symbols)
@@ -96,7 +99,7 @@ def test_range_plan_keeps_code_shared_and_snapshots_per_task(tmp_path):
         module.archive(str(artifact))
         with zipfile.ZipFile(artifact) as archive:
             metadata = json.loads(archive.read("metadata.json"))
-        assert metadata["metadata_version"] == 15
+        assert metadata["metadata_version"] == 17
         assert len(metadata["kernels"]) == 1, "Launch-only selection duplicated shader payload"
         assert len(metadata["device_range_dispatch"]) == 1
         assert metadata["device_range_dispatch"][0]["tasks"] == list(selected.device_range_tasks)
@@ -124,8 +127,8 @@ def test_selected_range_primal_and_explicit_adjoint_in_borrowed_domain(tmp_path)
     limits = ti.ndarray(ti.i32, shape=1)
     symbols = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, dt, ndim=1)
                for n, dt in (("x", ti.f32), ("y", ti.f32), ("limits", ti.i32))]
-    _, forward = select(square, x, y, limits)
-    _, reverse = select(square.grad, x, y, limits)
+    _, forward = select(square, *produce_injected_args_for_graph(square._primal, symbols))
+    _, reverse = select(square.grad, *produce_injected_args_for_graph(square.grad, symbols))
     builder = ti.graph.GraphBuilder()
     builder.dispatch(_bind_offload_execution_plan(square, forward), *symbols)
     builder.dispatch(_bind_offload_execution_plan(square.grad, reverse), *symbols)
@@ -158,7 +161,8 @@ def test_selected_range_primal_and_explicit_adjoint_in_borrowed_domain(tmp_path)
     module.archive(str(artifact))
     with zipfile.ZipFile(artifact) as archive:
         metadata = json.loads(archive.read("metadata.json"))
-    assert metadata["metadata_version"] == 15
+    # Identical shaders in the primal and adjoint can share one payload.
+    assert metadata["metadata_version"] == (19 if metadata.get("shader_aliases") else 17)
     assert len(metadata["device_range_dispatch"]) == 2
     consume(artifact)
     selected.close()
@@ -171,10 +175,10 @@ def test_range_selection_rejects_unproven_task():
         for i in range(5):
             out[i] = i
 
-    out = ti.ndarray(ti.i32, shape=5)
-    tasks = constant.task_manifest(out)
+    symbols = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1)]
+    tasks = constant.task_manifest(*produce_injected_args_for_graph(constant._primal, symbols))
     plan = _OffloadExecutionPlan.from_task_manifests(tasks)
     index = next(t.task_index for t in tasks if t.task_type == "range_for")
     plan = plan.replace_task(index, range_dispatch="device")
     with pytest.raises(ValueError, match="no device range dispatch proof"):
-        graph(constant, plan, [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1)])
+        graph(constant, plan, symbols)

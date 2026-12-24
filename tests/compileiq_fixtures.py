@@ -44,3 +44,15 @@ def capability():
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     payload["capability_id"] = "ciq-forge-cap-v2:" + hashlib.sha256(encoded).hexdigest()
     return MappingProxyType(payload)
+
+
+def bounded_recipe_search(graph):
+    """Exercise the bounded-only contract even when other providers match."""
+    from taichi_forge.graph._compileiq_opaque import CompileIQCompleteGraphRecipeSearch
+    from taichi_forge.graph._recipes.families import GraphRuntimeAssemblyProvider
+    from taichi_forge.graph._recipes.semantic_families import GraphBoundedExecutionRecipeProvider
+
+    catalog = graph.definition.recipe_catalog(
+        providers=(GraphRuntimeAssemblyProvider(), GraphBoundedExecutionRecipeProvider())
+    )
+    return CompileIQCompleteGraphRecipeSearch(graph, catalog=catalog)

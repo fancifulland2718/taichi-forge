@@ -129,18 +129,12 @@ def test_legacy_matrix_symbolic_arg_adapter_is_bounded():
         flatten_args((entries,))
 
 
-def test_graph_struct_ndarray_descriptor_rejected_explicitly():
+def test_graph_struct_ndarray_descriptor_preserves_member_types():
     element = ti.types.struct(value=ti.f32, index=ti.i32)
-    with pytest.raises(
-        TaichiRuntimeError,
-        match="Graph StructNdarray arguments are not supported",
-    ):
-        ti.graph.Arg(
-            ti.graph.ArgKind.NDARRAY,
-            "struct_arg",
-            element,
-            ndim=1,
-        )
+    other = ti.types.struct(value=ti.f32, index=ti.u32)
+    arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "struct_arg", element, ndim=1)
+    assert arg.element_dtype() == element.dtype
+    assert arg.element_dtype() != other.dtype
 
 
 @test_utils.test(arch=supported_archs_cgraph)
@@ -2576,6 +2570,11 @@ def test_graph_observation_supports_diagnostic_deferred_readback(monkeypatch):
     state.fill(7)
     residual.fill(2.0)
 
+    with pytest.raises(TaichiRuntimeError, match="completion-attached"):
+        graph.request_observation()
+    with pytest.raises(TaichiRuntimeError, match="completion-attached"):
+        graph.submit({"state": state, "residual": residual}, observations="requested")
+    assert not graph.latest_observation_stats()["request_pending"]
     ticket = graph.submit({"state": state, "residual": residual})
     assert graph.execution_stats().memory.observation_readback_mode == (
         "deferred_device_copy"
@@ -2905,7 +2904,7 @@ def test_compiler_metadata_fails_closed_for_atomic_and_stencil_access():
     assert plan["eligible_dispatches"] == 0
     assert plan["blocked_dispatches"] == 2
     assert plan["blockers"] == {
-        "atomic_effect": 1,
+        "synchronization_boundary": 1,
         "non_pointwise_access": 1,
     }
     assert plan["applied_groups"] == 0
@@ -2915,7 +2914,12 @@ def test_compiler_metadata_fails_closed_for_atomic_and_stencil_access():
     dispatches = ir["pre_optimization_root"]["children"][0]["children"]
     # The gather's whole-array dependencies are known even though its access
     # pattern cannot be fused. The atomic reduction remains a boundary.
-    assert [dispatch["opaque"] for dispatch in dispatches] == [True, False]
+    assert [dispatch["opaque"] for dispatch in dispatches] == [False, False]
+    assert [dispatch["synchronization"] for dispatch in dispatches] == [True, False]
+    assert dispatches[0]["effects"] == (
+        {"resource": "source", "access": "read", "runtime_bound": True},
+        {"resource": "total", "access": "atomic", "runtime_bound": True},
+    )
     assert [dispatch["logical_dispatch_id"] for dispatch in dispatches] == [
         "dispatch:0",
         "dispatch:1",
@@ -3942,7 +3946,12 @@ def test_repeated_sequential_keeps_cpu_expanded_runtime_and_aot_graph():
     assert ir["analysis"]["node_count"] == 6
     assert ir["analysis"]["dispatch_nodes"] == 4
     assert ir["analysis"]["sequential_regions"] == 2
-    assert ir["analysis"]["opaque_nodes"] == 4
+    assert ir["analysis"]["opaque_nodes"] == 0
+    for node in ir["root"]["children"][0]["children"]:
+        assert node["synchronization"]
+        assert node["effects"] == (
+            {"resource": "arr", "access": "atomic", "runtime_bound": True},
+        )
     assert ir["analysis"]["runtime_bindings"] == 4
     assert ir["root"]["kind"] == "sequential_region"
     assert ir["root"]["children"][0]["kind"] == "sequential_region"
@@ -6786,9 +6795,13 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     assert default_ticket.telemetry() is None
     assert not graph._instance.structured_telemetry_arena_stats["materialized"]
 
+    # First telemetry use may flush setup commands. Measure a warm
+    # transaction and require its timestamp buffers to share the tail fence.
+    graph.submit(args, telemetry=True).telemetry()
     args["state"].fill(0)
     args["predicate"].fill(0)
     args["counter"].fill(0)
+    ti.sync()
     ticket = graph.submit(args, telemetry=True)
     report = ticket.telemetry()
     assert report.schema_version == 5
@@ -6813,8 +6826,10 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     assert report.queue.available
     assert report.queue.scope == "vulkan_device_transaction_window"
     assert not report.queue.exact
-    assert report.queue.queue_submit_calls >= 2
-    assert report.queue.batched_queue_submit_calls >= 1
+    assert report.queue.queue_submit_calls == 1
+    assert report.queue.batched_queue_submit_calls == 1
+    assert report.queue.batched_command_buffers >= 4
+    assert report.queue.submitted_command_buffers == report.queue.batched_command_buffers
     execution = report.execution
     assert execution.logical_graph_invocations == 1
     assert execution.logical_region_definitions == 1
@@ -6877,8 +6892,8 @@ def test_structured_graph_vulkan_ticket_reports_opt_in_region_telemetry():
     memory = graph.execution_stats().memory
     assert memory.persistent_telemetry_bytes == 24
     assert memory.telemetry_arena_slots == 1
-    assert memory.telemetry_materializations == 1
-    assert memory.telemetry_host_readback_bytes == 24
+    assert memory.telemetry_materializations == 2
+    assert memory.telemetry_host_readback_bytes == 48
 
 
 @test_utils.test(arch=ti.cuda)
@@ -7424,11 +7439,14 @@ def test_structured_graph_native_async_replay_is_bounded_across_drop_and_reset()
     graph._graph_stats
     retained = []
     all_arguments = []
+    uses = {}
     for submission in range(64):
         target = 1 + submission % 7
         arguments = _structured_while_args(target=target)
         all_arguments.append(arguments)
         ticket = graph.submit(arguments)
+        slot = ticket._observation._slot["index"]
+        uses[slot] = uses.get(slot, 0) + 1
         if submission % 8 == 0:
             retained.append((ticket, target))
         else:
@@ -7446,14 +7464,21 @@ def test_structured_graph_native_async_replay_is_bounded_across_drop_and_reset()
     ti.sync()
     assert not impl.pytaichi._runtime_submission_owners
 
-    native_stats = graph._graph_stats[0]
-    # Sixty-four distinct resource bindings rotate through two reusable MRU
-    # executables. Counters describe only the current slot, so each slot owns
-    # half of this sequence rather than reporting an aggregate of 64.
-    assert native_stats["asynchronous_control_updates"] == 32
-    assert native_stats["backend_replay_signature_slots"] == 2
-    assert 1 <= native_stats["peak_deferred_replay_batches"] <= 2
-    assert native_stats["deferred_replay_waits"] >= 0
+    # Each observed destination owns a lazy replay cache. The current
+    # MRU executable handles alternating bindings within that slot.
+    active = [stats for stats in graph._graph_stats if stats["captures"]]
+    assert len(active) == len(uses) <= graph.execution_stats().memory.observation_arena_slots
+    active.sort(key=lambda stats: (stats["asynchronous_control_updates"], stats["backend_replay_signature_slots"]))
+    for native_stats, count in zip(active, sorted(uses.values())):
+        updates = (count + 1) // 2
+        assert native_stats["diagnostics_counters_complete"]
+        assert native_stats["backend"] == "cuda"
+        assert native_stats["captures"] == 1
+        assert native_stats["patched_replays"] == updates - 1
+        assert native_stats["asynchronous_control_updates"] == updates
+        assert native_stats["backend_replay_signature_slots"] == min(2, count)
+        assert 1 <= native_stats["peak_deferred_replay_batches"] <= 2
+        assert native_stats["deferred_replay_waits"] >= 0
 
     live_arguments = _structured_while_args(target=20)
     live_ticket = graph.submit(live_arguments)
@@ -8895,4 +8920,41 @@ def test_timed_submission_abort_does_not_depend_on_traceback_destruction(monkeyp
     np.testing.assert_array_equal(out.to_numpy(), 2)
     assert retained.traceback
     ti.reset()
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_requested_observation_keeps_native_loop_budget_and_terminal_state():
+    device = ti.graph.structured_control_capabilities()["device_control"]
+    if not device["structured_submit"]:
+        pytest.skip(device["structured_submit_reason"])
+
+    graph = _build_structured_while_graph(
+        observe=True, max_iterations=8, chunk_size=4, lowering_mode="native_required"
+    )
+    # Vary the trip count and termination cause, independently of demand.
+    cases = [
+        (0, False, True, 0),
+        (5, False, False, 5),
+        (13, False, True, 8),
+        (6, True, False, 0),
+        (3, False, True, 3),
+    ]
+    for index, (target, breakdown, request, expected) in enumerate(cases, 1):
+        args = _structured_while_args(target=target, breakdown=breakdown)
+        if request:
+            graph.request_observation()
+        ticket = graph.submit(args, observations="requested")
+        ticket.wait()
+        sample = graph.poll_observations()
+        assert args["state"][None] == args["counter"][None] == expected
+        if request:
+            assert sample.index == index and sample.sequence == ticket.sequence
+            assert sample.values["terminal"] == {
+                "state": expected, "counter": expected, "predicate": int(target > 8)
+            }
+        else:
+            assert sample is None
+    assert graph.latest_observation_stats()["idle"] == 2
+    assert graph.execution_stats().memory.observation_materializations == 3
     graph.close()

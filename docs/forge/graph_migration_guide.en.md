@@ -147,6 +147,145 @@ writable Fields and submit independently. Simulation/render overlap still
 requires slot/epoch-owned snapshot Fields; Graph does not add data-hazard
 tracking.
 
+## Deploying a Graph with observations
+
+Keep `builder.observe(step, total, vertical, name="probe")` at the last point
+where the values are available, before destructive cleanup. Include an explicit
+step number to identify delayed results. Compile the Graph once in the producer.
+
+```python
+# Producer
+module.add_observed_graph("step", graph)
+module.archive("solver.tcm")
+
+# Independent consumer, with public arrays allocated on runtime
+from taichi_forge_runtime.aot import WorkspaceLease
+
+loaded = runtime.load_module("solver.tcm")
+with loaded.prepare_observed_graph("step", arguments, capacity=3) as step:
+    step.request_observation()
+    with step.submit(observations="requested") as ticket:
+        ticket.wait()
+        if isinstance(ticket, WorkspaceLease):
+            values = step.read(ticket)
+            print(values["probe.step"], values["probe.vertical"])
+```
+
+- The ordinary plans `step` and `step.observed` share kernel entries. Reserve
+  both names and deploy the complete module. Only the capture plan adds result
+  arrays. Keep persistent state in the same public bindings for both paths.
+- `submit()` runs one step and returns a completion ticket. With
+  `observations=True` it returns an exact lease or raises `WorkspaceBusyError`
+  before submission. With `"requested"`, multiple requests coalesce. A full
+  pool runs the payload and leaves the request armed. A request is consumed
+  only by a successful requested capture.
+- Wait or poll completion independently of consumption. Keep the lease until
+  done reading. `read` returns a host copy keyed by `observation.argument`.
+  Same-type values in each observation share storage. Release after use or
+  discard an unwanted lease. Discarded slots still require completion before reuse.
+- You can queue more steps before calling `step.read(lease)`. It waits for
+  that capture. With private host-visible outputs, reading a completed result
+  leaves later work pending. Wait for that work separately before using its
+  results. The standalone runtime uses host-readable storage on Vulkan and
+  pinned host storage on matching ordinary CUDA primary contexts with unified
+  addressing. Budget for driver allocation overhead per group in each slot.
+- Use `read` directly to preserve private ownership. Accessing `lease.arrays`
+  permits other writers, so that slot uses ordered transfers even on reuse.
+  Borrowed runtimes and unsupported storage paths also use ordered transfers,
+  which can wait for later submissions. Completion and mapping failures propagate.
+- Tested on CUDA and Vulkan with scalar ndarray observations, flat scalar
+  and ndarray kernels and selected single-level native while regions. Private
+  scalars must be fully overwritten before any use on each replay. A current
+  reader, including a loop condition, keeps its producer even without a sample.
+  Unsupported graphs and output name collisions fail at export. Existing
+  `add_execution_plan` and `add_graph` retain their original contracts.
+
+See the [MPM comparison](../../benchmarks/graph_observed_aot_bench.py) and
+[frontier traversal](../../benchmarks/graph_frontier_aot_bench.py). Compare
+complete steps including transfers and cold preparation. Each slot prepares
+its own resources. A short masked traversal may still favor static unrolling.
+With the same MPM export, run the [delayed read benchmark](../../benchmarks/graph_observation_tail_bench.py)
+using `python -I benchmarks/graph_observation_tail_bench.py cuda <directory> --independent`.
+Use `--defer` to omit the initial wait or `--expose` to exercise ordered reads.
+Compare pending counts before and after the read and include the final wait
+when measuring throughput.
+
+### Comparing CUDA loops in an observed AOT graph
+
+When the loop already permits `masked_execution=True`, keep the default
+chunk size and `lowering_mode="auto"`. Use `add_observed_graph` and
+`prepare_observed_graph` as above. No training run or second graph is needed.
+The ordinary payload and capture remain usable on their own.
+
+The same export accepts an ordered `Sequential` containing the loop. Keep
+the observation on the parent, for example between a solve and a kernel
+that publishes the result or clears temporary data. The planner visits
+sequence children in order. It treats each control region as a reader of
+all its inputs, including on zero-trip steps. A private scalar probe may
+be skipped only with matching dispatches, proven writes and no remaining
+reader. A current reader keeps the computation even with sampling off.
+
+For one eligible CUDA loop (1–16 iterations, up to 64 condition and body
+dispatches across the budget), the exporter can include a private payload
+plan with gated copies of the body and tail condition kernels. The runtime
+prepares one extra payload frame. For pools of up to four slots it also
+records the capture with those entries once per slot. Both writers use the
+same output arrays, lease generation and release rules. The extra argument
+and scratch bytes count toward the pool totals. Larger pools keep the
+original capture schedule. Failure to prepare an alternate due to missing
+support or memory leaves its original route available. Submission errors
+propagate without replay. Fixed recipes, selected device range dispatches,
+borrowed runtimes and Vulkan keep their existing control routes.
+
+Keep normal batch waits. The [shared policy](graph_runtime_optimization.en.md)
+compares submission through completion for matching batches of 4–128 steps,
+including capture positions. With both capture routes prepared, standalone
+AOT also groups matching 1–3 step batches that capture every step until
+they cover at least 16 steps per measurement. Each invocation runs once.
+Waiting on an older ticket does not close the current batch. Consumer work
+between waits is excluded. Include readback and preparation when evaluating
+total cost. A masked graph schedules tasks even after early exit. Short jobs
+may finish sooner with the default `masked_execution=False`.
+
+To compare, export the frontier benchmark with and without `--compare`
+to separate directories. Consume each with `--schedule mixed --batches 120`.
+Repeat with `--reverse` to prepare the hand control first. Use `--schedule shift`
+for long, empty and mixed phases on the same binding. The `masked` benchmark
+case is hand unrolling with guarded kernels. The automatic alternative gates
+the full physical loop, preserving condition effects and its terminal predicate.
+
+Use `--batch-size 1 --period 1 --batches 1920` for immediate consumption.
+Export with `--workload solve --side 256` for a projected red-black solve
+with visible condition counts. Its three cases use the same loads and
+snapshot cadence. Consume with `--only auto`, `--only conditional` or
+`--only hand` in separate processes for isolated preparation times.
+For a known CUDA target, compare default bitcode with `--artifact cuda-cubin
+--sm 120` (replace 120 with the deployment capability). This requires
+ptxas and moves work to export. The binary has no implicit PTX fallback.
+
+### Combining the serial end of an iteration with its check
+
+Use the same observed Graph API. When a single condition kernel uses scalar
+i32 arrays and the last body kernel ends in a serial task, the exporter can
+combine the ordered pair in the private gated CUDA candidate. An initial
+parallel range stays separate. The first check runs outside the loop.
+Each executed iteration updates the state before checking once, including
+the last iteration at the budget. Inactive iterations leave the check
+counter untouched but still incur scheduling and gating costs.
+
+The combined kernel must remove one compiled task and preserve the earlier
+task types. The pair takes ordinary public arrays. Distinct symbols need
+distinct owned storage at prepare time. Aliases, imports and uncertain
+separation retain the original conditional path. Explicit compile overrides,
+task policies, multiple condition kernels, labels and unknown effects retain
+separate dispatches. Hand schedules, fixed choices and the two public plans
+are unchanged. Older consumers can ignore the private candidate.
+
+For CUDA binaries and PTX the benchmark reports gated task entries and code
+bytes. Entries can be shared, so these counts do not measure driver submissions.
+The number of prepared frames and snapshot slots is unchanged. Include their
+preparation cost when comparing short runs.
+
 ## Native graph boundary
 
 Native graph support is intentionally narrow:

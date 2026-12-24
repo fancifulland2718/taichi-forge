@@ -21,6 +21,11 @@ class _Slot:
     ticket: object = None
     submission: int = 0
     exposed: bool = False
+    alternate: object = None
+
+    @property
+    def calls(self):
+        return (self.call,) if self.alternate is None else (self.call, self.alternate)
 
 
 class WorkspacePool:
@@ -72,7 +77,7 @@ class WorkspacePool:
                 call = None
                 try:
                     for name, spec in descriptions.items():
-                        owned[name] = module._runtime.ndarray(**spec)
+                        owned[name] = self._allocate_array(module._runtime, spec)
                     bindings = dict(shared, **owned)
                     bound_gradients = {
                         name: bindings[value] for name, value in gradient_names.items()
@@ -102,6 +107,10 @@ class WorkspacePool:
             except Exception:
                 pass
             raise
+
+    @staticmethod
+    def _allocate_array(runtime, spec):
+        return runtime.ndarray(**spec)
 
     def _admit(self):
         if self._closed:
@@ -211,7 +220,7 @@ class WorkspacePool:
         """Cold diagnostics; no native counters are queried on warm acquisition."""
         with self._lock:
             self._admit()
-            calls = tuple(slot.call.info for slot in self._slots)
+            calls = tuple(call.info for slot in self._slots for call in slot.calls)
             return dict(
                 capacity=len(self._slots),
                 available=len(self._free),
@@ -255,13 +264,13 @@ class WorkspacePool:
                 except BaseException as error:
                     if failure is None:
                         failure = error
-            try:
-                slot.call.close()
-            except BaseException as error:
-                if failure is None:
-                    failure = error
-            # Only this slot could use an unexposed private array. The
-            # domain call has just retired its exact last submission.
+            for call in slot.calls:
+                try:
+                    call.close()
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+            # All calls on this slot have retired their last submissions.
             private = (failure is None and self._execution_domain is not None
                        and not slot.exposed and self._module._runtime.arch == "cuda"
                        and self._module._runtime._borrower is None)
@@ -320,8 +329,10 @@ class WorkspaceLease:
 
     @property
     def arrays(self):
-        with self._pool._lock:
+        with self._lock, self._pool._lock:
             slot = self._slot()
+            # Raw arrays may acquire other writers. Never infer exclusivity
+            # again for this storage, even on a later acquisition.
             slot.exposed = True
             return slot.arrays
 
@@ -334,13 +345,16 @@ class WorkspaceLease:
 
     def submit(self):
         """Submit once. A busy domain leaves this lease available for retry."""
+        return self._submit(False)
+
+    def _submit(self, alternate):
         with self._lock, self._pool._lock:
             self._pool._admit()
             slot = self._slot()
             if slot.state != "leased":
                 raise RuntimeError("A workspace lease can submit only once")
             try:
-                ticket = slot.call.submit()
+                ticket = (slot.alternate if alternate else slot.call).submit()
             except BaseException as error:
                 slot.state = "failed"
                 self._pool._record_failure(error)

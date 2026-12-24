@@ -165,6 +165,7 @@ class Runtime:
         # Cyclic GC can finalize a runtime and its pending argument owners in
         # either order; every native child must still retire before the device.
         self._resources = set()
+        self._observation_pins = {}
         # Fixed calls observe resource retirement and changes to borrowed
         # component state under the submission lock.
         self._binding_epoch = 0
@@ -840,6 +841,11 @@ class Runtime:
         self._resources.remove((kind, handle))
         if kind != "prepared":
             self._binding_epoch += 1
+        if kind == "memory" and self._borrower is None:
+            pin = self._observation_pins.pop(handle, None)
+            if pin is not None:
+                driver, pointer = pin
+                driver.unpin(pointer)
 
     def __enter__(self):
         self._check()
@@ -928,13 +934,13 @@ def _array_usage(usage):
 class _Memory(_Resource):
     _kind = "memory"
 
-    def __init__(self, runtime, size, usage=("storage",)):
+    def __init__(self, runtime, size, usage=("storage",), *, host_read=False):
         self.size = size
         self.owns_allocation = True
         usage_bits = _array_usage(usage)
         # Empty logical arrays still need a valid native binding token. Reserve
         # one physical byte; no transfer or array access uses that byte.
-        host_read = runtime.arch in ("x64", "arm64")
+        host_read = host_read or runtime.arch in ("x64", "arm64")
         info = abi.MemoryAllocateInfo(max(size, 1), False, host_read, False, usage_bits)
         handle = runtime._api.call(runtime._api.ti_allocate_memory, runtime._handle, C.byref(info))
         super().__init__(runtime, handle)
@@ -1332,6 +1338,12 @@ class Module(_Resource):
             raise TypeError("Expected an ExecutionPlan or an exported plan name")
         return plan.prepare(self, arguments, gradients=gradients, execution_domain=execution_domain,
                             mutable_parameters=mutable_parameters, snode_instance=snode_instance)
+
+    def prepare_observed_graph(self, name, arguments, *, capacity):
+        """Prepare the plan pair from add_observed_graph with bounded result leases."""
+        from ._observations import ObservedGraph
+
+        return ObservedGraph(self, name, arguments, capacity)
 
     def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None,
                                execution_domain=None):

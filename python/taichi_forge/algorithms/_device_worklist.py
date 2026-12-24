@@ -3736,6 +3736,10 @@ class _DeviceWorklistSequenceExecutable(NativeGraphExecutable):
                 )
                 publication_kernel = _finalize_atomic_worklist_minimal_with_dispatch
         elif kind == "reset":
+            # Reset also normalizes the previous front. Moving that read ahead
+            # of a user dispatch could change what that dispatch observes.
+            if target.intervening_dispatches:
+                return None
             reset_target = options.get("target", "next")
             target_extent = self._args.next_extent if reset_target == "next" else self._args.current_extent
             source_extent = self._args.current_extent if reset_target == "next" else self._args.next_extent

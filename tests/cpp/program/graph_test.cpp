@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include "gtest/gtest.h"
 #include "taichi/ir/ir_builder.h"
 #include "taichi/ir/statements.h"
@@ -13,6 +15,21 @@
 
 using namespace taichi;
 using namespace lang;
+
+TEST(GraphTest, MaskedCudaEntryAddress) {
+  using Graph = aot::CompiledGraph;
+  using Args = std::unordered_map<std::string, aot::IValue>;
+  using Signature = bool (Graph::*)(const CompileConfig &, const Args &,
+                                    aot::CompiledGraphJITCache &, Ndarray *,
+                                    int, bool) const;
+  // A target type or a direct call would hide an ambiguous overload set.
+  auto entry = &Graph::jit_run_bounded_cuda_masked_cached;
+  static_assert(std::is_same_v<decltype(entry), Signature>);
+  const Graph graph{};
+  const CompileConfig config{};
+  aot::CompiledGraphJITCache cache;
+  EXPECT_FALSE((graph.*entry)(config, {}, cache, nullptr, 1, true));
+}
 
 TEST(GraphTest, TextureArgChannelAffectsEquality) {
   auto r32 = aot::Arg{
