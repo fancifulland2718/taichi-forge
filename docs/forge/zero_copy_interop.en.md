@@ -94,6 +94,48 @@ kernels. AOT plans, Vulkan and CUDA Graph capture are outside this interface.
 Run `python benchmarks/torch_cuda_exchange.py` to compare synchronized Host,
 resident serial, manual events and the prepared cycle with identical boundaries.
 
+### Application resets and actuator writes
+
+Run `python -m taichi_forge.examples.graph.torch_episodes` for a timeout between
+sampling and application. When the host already knows which worlds ended, call
+`exchange.reset_worlds(done, solver.reset)` once at that accepted boundary.
+Pass unique world IDs or a one-dimensional NumPy boolean mask covering **all**
+physical worlds in index order. Device tensors are rejected. The same inputs
+work for a scheduled reset. An empty group returns `()` without calling the
+solver. Otherwise the solver receives the validated IDs on the Forge stream.
+Only success updates selected generations and returns those IDs. Retry a failed
+reset after restoring application state. Do not also schedule or invalidate
+the same reset. Resolve pending retries and finish any command writer first.
+
+For actuators that require a transaction, replace the command Field declarations
+with positive widths and supply a single callback for the whole group.
+
+```python
+def apply(worlds, command):
+    actuators.set_speeds(worlds, command.speed)
+
+with ti.interop.TorchCudaExchange(
+    observations={"q": (position, 1)}, commands={"speed": 1},
+    worlds=(4, 1, 3), delay=2, apply=apply,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+At the target tick, before physics, `apply` borrows contiguous CUDA f32 tensors
+on the Forge stream. Each member has shape `(len(worlds), width)`. Only live
+rows arrive, in declaration order. An entirely stale command skips the callback.
+A contiguous range uses views. Disjoint ranges use one reusable device buffer
+per member, with the bytes copied on each attempt included in `copy_bytes`.
+There is no Field scatter in this mode. Any actuator-side transfers, validation,
+limits and physical side effects belong to the application.
+
+Read only on this stream and never retain or mutate the command. Return None
+or True to commit. False raises `RuntimeError`. A failure leaves the command
+queued. Restore any partial actuator changes and retry the cycle or `advance`.
+Once committed, a rejected physics step repeats only the step. No additional
+host observation or synchronization is required by the callback interface.
+
 ### A second consumer on another CUDA stream
 
 Pass `readers=((monitor, observe),)` to `prepare_cycle` or `controller`. Each

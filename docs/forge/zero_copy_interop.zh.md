@@ -78,6 +78,39 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 运行 `python benchmarks/torch_cuda_exchange.py` 可按相同完成边界对照同步 Host、设备串行、
 手写事件与预绑定周期。
 
+### 应用报告复位与接收命令
+
+运行 `python -m taichi_forge.examples.graph.torch_episodes` 可复现采样后、命令生效前的局部超时。
+主机已知哪些世界结束时，在对应的接受步边界调用一次 `exchange.reset_worlds(done, solver.reset)`。
+传入不重复的世界编号，或按物理编号排列、覆盖**全部**世界的一维 NumPy 布尔掩码。
+设备张量会被拒绝，按步安排的复位也支持上述两种主机输入。空集合直接返回 `()`。
+非空时，应用在 Forge 流上接收已校验的编号元组。成功后只增加选中行的代次，并返回该元组。
+失败时由应用恢复物理状态后重试。同一事件只报告一次，无需再安排复位或调用 `invalidate`。
+报告前先结束命令写入并完成重试。
+
+执行器需要自行提交整组命令时，可将所有命令成员改为声明正整数列宽，并提供一个回调。
+
+```python
+def apply(worlds, command):
+    actuators.set_speeds(worlds, command.speed)
+
+with ti.interop.TorchCudaExchange(
+    observations={"q": (position, 1)}, commands={"speed": 1},
+    worlds=(4, 1, 3), delay=2, apply=apply,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+目标步物理计算前，`apply` 在 Forge 流上借用连续的 CUDA f32 张量。
+每个成员形状为 `(len(worlds), width)`，只保留有效行，顺序与声明一致。
+全部过期时跳过回调。连续行直接借用视图，分散行使用每个成员各自的可复用设备缓冲，
+每次尝试的整理字节计入 `copy_bytes`。该模式不写回 Field。执行器端的搬运、校验、限幅和物理副作用由应用负责。
+
+只能在当前流上读取，禁止修改或保留命令。返回 None 或 True 表示成功，返回 False 会抛出
+`RuntimeError`。回调失败会保留排队的命令，应用恢复部分写入后可重试周期或 `advance`。
+提交成功后若物理步被拒绝，只重试物理步。回调接口无需增加主机观测或同步。
+
 ### 另一条 CUDA 流上的独立读者
 
 向 `prepare_cycle` 或 `controller` 传入 `readers=((monitor, observe),)`。每个回调获得同一帧的
