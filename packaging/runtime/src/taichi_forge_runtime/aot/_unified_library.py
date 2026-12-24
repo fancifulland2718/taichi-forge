@@ -173,12 +173,24 @@ class _HostSourceLoader(importlib.machinery.SourceFileLoader):
             return self.source_to_code(self._source[0], self.path)
         return super().get_code(fullname)
 
+    def path_stats(self, path):
+        if self._source is None or path != self.path:
+            return super().path_stats(path)
+        # The loader reads an immutable snapshot. Give importlib a stable
+        # version stamp even when publication changed the filesystem mtime.
+        # The full verified digest, not this 32-bit stamp, identifies the file.
+        data, digest = self._source
+        return {"mtime": int(digest[:8], 16), "size": len(data)}
+
     def _cache_path(self, path):
-        if self._source is None:
+        if self._source is None or sys.pycache_prefix is None:
             return path
-        # Scope external bytecode by verified content as well as Python's
-        # module path and cache tag. Same-size, same-time edits remain distinct.
-        return str(Path(path).parent / self._source[1] / Path(path).name)
+        # Keep Python's cache tag and optimization suffix. Only the verified
+        # source travels between publication directories. Importlib restores
+        # the current filename and executes code in a fresh module namespace.
+        digest = self._source[1]
+        return os.path.join(sys.pycache_prefix, "taichi-forge-host", digest[:2],
+                            digest + "." + os.path.basename(path))
 
     def get_data(self, path):
         path = os.fspath(path)
@@ -190,8 +202,9 @@ class _HostSourceLoader(importlib.machinery.SourceFileLoader):
         # Published Host files are inputs, including to a frozen build receipt.
         # Keep normal bytecode reads and an external sys.pycache_prefix, but do
         # not mutate the package by creating __pycache__ during consumption.
-        if not Path(path).resolve().is_relative_to(self._package_directory):
-            super().set_data(self._cache_path(path), data, **kwargs)
+        destination = self._cache_path(path)
+        if not Path(destination).resolve().is_relative_to(self._package_directory):
+            super().set_data(destination, data, **kwargs)
 
 
 class HostProjection:

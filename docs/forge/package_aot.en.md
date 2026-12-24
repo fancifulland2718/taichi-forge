@@ -236,11 +236,13 @@ The descriptor addresses eight sections by digest. Definitions use ordered refer
 
 To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
 
-On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source. External bytecode under `sys.pycache_prefix` is scoped by source digest.
+On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source.
+
+To reuse Host bytecode across releases, run `python -X pycache_prefix=/path/to/private-cache app.py`. Keep a trusted, writable directory outside the releases for each application. This Python setting is independent of the Forge numerical code cache. Verified source can reuse bytecode after a directory move or timestamp change. The cache key includes the source digest and retains Python's bytecode filename, cache tag and optimization suffix. Each package executes the module in its own namespace. Tracebacks use the current source path. The first run pays for writing bytecode. Restrict write access to trusted processes because the cache contains executable code.
 
 #### Delivering an update between indexed releases
 
-On the producer, keep the exact previous version 4 directory and finish the new version 4 export first. Write the packet to a new path outside both directories on a filesystem supporting hard links.
+On the producer, keep the exact previous release directory and finish the new export first. Both indexed libraries must use format version 4 or later and be supported by the runtime. Write the packet to a new path outside both directories on a filesystem supporting hard links.
 
 ```python
 from taichi_forge_runtime.aot import open_indexed_library
