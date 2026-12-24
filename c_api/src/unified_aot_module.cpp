@@ -1461,23 +1461,26 @@ class UnifiedModule final : public aot::Module {
         bitcode = directory_.root_unit(digest);
       return bitcode;
     };
-    auto read_source = [&] {
-      auto identity = directory_.identity(name);
-      const auto cuts = extent_cuts_.find(name);
-      Facts exact, intervals;
-      if (!unbound && cuts != extent_cuts_.end()) {
-        // The interval determines the tests, never the descriptor value.
-        // Separate this code identity from both unbound and exact shapes.
-        exact = facts;
-        for (const auto &item : cuts->second) {
-          if (auto value = exact.extract(item.first); !value.empty()) {
-            identity += fmt::format("|extent[{}]={}", fmt::join(item.first, ","), value.mapped());
-            intervals.insert(std::move(value));
-          }
+    auto identity = directory_.identity(name);
+    const auto cuts = extent_cuts_.find(name);
+    Facts exact, intervals;
+    if (!unbound && cuts != extent_cuts_.end()) {
+      // The interval determines the tests, never the descriptor value.
+      // Separate this code identity from both unbound and exact shapes.
+      exact = facts;
+      for (const auto &item : cuts->second) {
+        if (auto value = exact.extract(item.first); !value.empty()) {
+          identity += fmt::format("|extent[{}]={}", fmt::join(item.first, ","), value.mapped());
+          intervals.insert(std::move(value));
         }
       }
+    }
+    // The cached declaration and the materialized body must use the
+    // same interval identity and the same remaining exact facts.
+    const auto &bound_facts = intervals.empty() ? facts : exact;
+    auto read_source = [&] {
       auto entry = LLVM::read_bound_unified_kernel(program, name, root(),
-          *signature, intervals.empty() ? facts : exact, caps,
+          *signature, bound_facts, caps,
           [this](const std::string &hash) { return directory_.unit(hash); }, trees,
           absent, unbound ? &needs_bound_device : nullptr, identity,
           directory_.bindings(name), library_->product_mode(cfg));
@@ -1496,8 +1499,7 @@ class UnifiedModule final : public aot::Module {
     if (!unbound && (reusable_cpu || (immutable_vulkan && cfg.offline_cache)))
       restore_source = read_source;
     auto declare = [&] {
-      return LLVM::declare_unified_kernel(program, name, directory_.identity(name),
-                                          *signature, facts, caps, trees);
+      return LLVM::declare_unified_kernel(program, name, identity, *signature, bound_facts, caps, trees);
     };
     std::unique_ptr<Kernel> kernel;
     if (unbound) {

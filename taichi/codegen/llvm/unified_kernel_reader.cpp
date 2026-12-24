@@ -2231,7 +2231,12 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
       int(options["llvm_opt_level"]) > 0;
   import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
                  nullptr, share_cpu);
-  clean_body(entry, share_cpu);
+  // CPU literal calls and scalar reuse probes inline their frames even
+  // when sharing is disabled. Resolve their predicates before checking
+  // device-only operations or the live uses of an unfixed argument.
+  const bool cpu_frames = arch_is_cpu(arch) && !reverse &&
+                          bitcode.find("forge.fn.") != std::string::npos;
+  clean_body(entry, share_cpu || cpu_frames);
   restore_parallel_locals(*entry);
   if (!absent_inputs.empty()) {
     for (int slot : absent_inputs) {
