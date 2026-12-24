@@ -6,6 +6,7 @@ import weakref
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _control, _observations
 from taichi_forge.graph._control_policy import ControlPolicy
 from taichi_forge.graph._graph import _cuda_structured_control_routes
 from tests import test_utils
@@ -625,7 +626,7 @@ def test_joined_capture_groups_types_without_moving_reads(monkeypatch, choice):
             graph.request_observation()
         with monkeypatch.context() as patch:
             if i == 1:
-                patch.setattr(_graph, "ndarray_view", decline)
+                patch.setattr(_observations, "ndarray_view", decline)
             ticket = graph.submit(bound, observations="exact_and_requested" if i == 11 else True)
         value = -2.5 if i < 6 else 1.25
         marker = dict(scale=value, stamp=2**45 + 13)
@@ -982,7 +983,7 @@ def test_arm_trial_failure_runs_condition_and_selected_arm_once(monkeypatch, cho
         patch.setattr(policy, "begin", trial)
         # Isolate the segmented route even on builds with joined idle replay.
         patch.setattr(graph._instance._executable, "_masked_idle_region", None)
-        patch.setattr(_graph, "_try_trial_arms", fail)
+        patch.setattr(_control, "_try_trial_arms", fail)
         if launched:
             with pytest.raises(RuntimeError, match="after arm launch"):
                 graph.submit(bound, observations=False)

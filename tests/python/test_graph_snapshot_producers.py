@@ -3,6 +3,7 @@
 import pytest
 
 import taichi_forge as ti
+from taichi_forge.graph import _instances
 from tests import test_utils
 
 
@@ -534,7 +535,7 @@ def test_busy_display_uses_its_own_slot_and_recovers_demand(monkeypatch):
         raise MemoryError("probe allocation")
 
     with monkeypatch.context() as patch:
-        patch.setattr(_graph, "_materialize_graph_internal_bindings", fail_allocation)
+        patch.setattr(_instances, "_materialize_graph_internal_bindings", fail_allocation)
         with pytest.raises(MemoryError, match="probe allocation"):
             graph.submit(bound, observations="requested")
     assert graph.latest_observation_stats()["request_pending"]
@@ -958,7 +959,7 @@ def test_cuda_idle_scratch_respects_last_use_and_canonical_captures(monkeypatch,
             raise MemoryError("idle allocation")
 
         with monkeypatch.context() as patch:
-            patch.setattr(_graph, "_materialize_graph_internal_bindings", fail)
+            patch.setattr(_instances, "_materialize_graph_internal_bindings", fail)
             with pytest.raises(MemoryError, match="idle allocation"):
                 g.submit(bound, observations=False)
         assert "probe" not in slot and not pending.waits

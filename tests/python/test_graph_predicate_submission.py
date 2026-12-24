@@ -3,6 +3,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
+from taichi_forge.graph import _control
 from taichi_forge.graph import _graph
 from tests import test_utils
 
@@ -63,7 +64,7 @@ def test_predicate_only_replay_and_ticket_counts(monkeypatch, budget, prewarm):
     def forbidden(*args, **kwargs):
         pytest.fail("read control on host")
 
-    monkeypatch.setattr(_graph, "_control_scalar_values", forbidden)
+    monkeypatch.setattr(_control, "_control_scalar_values", forbidden)
     assert graph.request_observation()
     bad = frame(2)
     with pytest.raises(RuntimeError, match="distinct|alias|different"):
