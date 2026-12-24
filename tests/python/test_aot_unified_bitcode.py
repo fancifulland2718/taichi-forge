@@ -4206,6 +4206,64 @@ def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_inlined_frame_keeps_values_and_descriptor_identity(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    pair = ti.types.vector(2, ti.i32)
+
+    @ti.real_func
+    def update(v: pair, data: ti.types.ndarray(ti.i32, 1), i: ti.i32, shift: ti.i32) -> pair:
+        data[i] += v[0] + shift
+        return ti.Vector([data[i], v[1] - v[0]])
+
+    @ti.real_func
+    def combine(v: pair, a: ti.types.ndarray(ti.i32, 1), b: ti.types.ndarray(ti.i32, 1),
+                i: ti.i32, shift: ti.i32) -> ti.i32:
+        first = update(v, a, i, shift)
+        second = update(first, b, i, -shift)
+        return first[0] + second[0] * 3 + second[1] * 5 + a[i]
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1),
+             out: ti.types.ndarray(ti.i32, 1), shift: ti.i32, alias: ti.i32):
+        for i in out:
+            v = ti.Vector([x[i], y[i]])
+            if alias:
+                out[i] = combine(v, x, x, i, shift)
+            else:
+                out[i] = combine(v, y, x, i, shift)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "frames.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (17,))) as x, closing(runtime.ndarray("i32", (17,))) as y, closing(
+            runtime.ndarray("i32", (17,))
+        ) as out:
+            for alias, shift in ((0, 2), (1, 4), (0, -7), (1, -3)):
+                a = np.arange(17, dtype=np.int32) - shift
+                b = 3 * a + 9
+                x.from_numpy(a)
+                y.from_numpy(b)
+                bound = kernel.bind(x, y, out, Scalar("i32", shift), Scalar("i32", alias))
+                with bound.prepare(specialize=True, constant_args=(4,)) as call:
+                    call.submit().wait()
+                first = (a if alias else b) + a + shift
+                second = (first if alias else a) + first - shift
+                expected = first + second * 3 + (b - a - first) * 5 + (second if alias else first)
+                np.testing.assert_array_equal(out.to_numpy(), expected)
+                np.testing.assert_array_equal(x.to_numpy(), second)
+                np.testing.assert_array_equal(y.to_numpy(), b if alias else first)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_bound_predicates_keep_runtime_inputs_and_loop_state(tmp_path):
     from contextlib import closing
 

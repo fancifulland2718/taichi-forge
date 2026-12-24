@@ -204,6 +204,74 @@ TEST(ForwardPrivateValues, ForwardsOnlyProvenPrivateFrameMembers) {
   EXPECT_FALSE(llvm::verifyModule(*module));
 }
 
+TEST(ForwardPrivateValues, MatchesNestedFramePathsAndForwardsDescriptors) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    %Pair = type {i32, i32}
+    %Frame = type {%Pair, %Pair, ptr}
+    declare void @consume(ptr, i32, i32, i32)
+    define void @entry(i32 %x, i32 %y, i32 %z, ptr %data) {
+      %frame = alloca %Frame
+      store i32 %x, ptr %frame
+      %a = getelementptr %Pair, ptr %frame, i32 0, i32 1
+      store i32 %y, ptr %a
+      %b = getelementptr %Frame, ptr %frame, i32 0, i32 1
+      %c = getelementptr %Pair, ptr %b, i32 0, i32 1
+      store i32 %z, ptr %c
+      %d = getelementptr %Frame, ptr %frame, i32 0, i32 2
+      store ptr %data, ptr %d
+      br label %read
+    read:
+      %p = getelementptr %Frame, ptr %frame, i32 0, i32 0, i32 0
+      %q = getelementptr %Frame, ptr %frame, i32 0, i32 0, i32 1
+      %r = getelementptr %Frame, ptr %frame, i32 0, i32 1, i32 1
+      %u = load i32, ptr %p
+      %v = load i32, ptr %q
+      %w = load i32, ptr %r
+      %resource = load ptr, ptr %d
+      call void @consume(ptr %resource, i32 %u, i32 %v, i32 %w)
+      ret void
+    }
+    define i32 @escape(ptr %data) {
+      %frame = alloca %Frame
+      %field = getelementptr %Frame, ptr %frame, i32 0, i32 1
+      %d = getelementptr %Frame, ptr %frame, i32 0, i32 2
+      store ptr %data, ptr %d
+      call void @consume(ptr %field, i32 0, i32 1, i32 2)
+      %p = load ptr, ptr %d
+      %v = load i32, ptr %p
+      ret i32 %v
+    }
+    define i32 @overlap(i32 %x, i32 %y) {
+      %frame = alloca %Frame
+      store i32 %x, ptr %frame
+      %p = getelementptr %Frame, ptr %frame, i32 0, i32 0, i32 0
+      store i32 %y, ptr %p
+      %v = load i32, ptr %frame
+      ret i32 %v
+    }
+  )",
+                                          error, context);
+  ASSERT_NE(module, nullptr);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto &fn = *module->getFunction("entry");
+  forward_private_values(fn, true);
+  ASSERT_EQ(fn.getInstructionCount(), 3u);
+  auto *call = llvm::dyn_cast<llvm::CallInst>(&fn.back().front());
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->getArgOperand(0), fn.getArg(3));
+  for (unsigned i = 0; i < 3; ++i)
+    EXPECT_EQ(call->getArgOperand(i + 1), fn.getArg(i));
+  for (auto name : {"escape", "overlap"}) {
+    auto &guard = *module->getFunction(name);
+    auto count = guard.getInstructionCount();
+    forward_private_values(guard, true);
+    EXPECT_EQ(guard.getInstructionCount(), count);
+  }
+  EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
 TEST(ForwardPrivateValues, PublishesVectorLanesWithoutPrivateMemory) {
   llvm::LLVMContext context;
   llvm::SMDiagnostic error;

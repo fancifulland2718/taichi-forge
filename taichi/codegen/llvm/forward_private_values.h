@@ -44,68 +44,102 @@ inline void order_private_accesses(
   });
 }
 
-// After inlining, a helper's argument and return records can be private.
-// Resolve complete numeric fields before the reader allocates their lanes.
-// A remaining call, unsupported address calculation or observable access
-// leaves the whole record alone, including its descriptor identity.
+// Inlining makes a helper's argument and return records private. Follow
+// logical members, not byte offsets: the portable layout need not match
+// the host. An escaping address invalidates the whole proof.
 inline void forward_private_frame(llvm::AllocaInst *frame,
                                   llvm::StructType *type,
                                   std::optional<llvm::DominatorTree> &dom) {
+  if (type->isOpaque() || !type->getNumElements())
+    return;
   struct Field {
+    llvm::Type *type{};
+    size_t first_child{};
     llvm::StoreInst *store{};
     bool multiple{};
     llvm::SmallVector<llvm::LoadInst *, 2> loads;
   };
-  if (type->isOpaque() || !type->getNumElements())
-    return;
-  llvm::SmallVector<Field, 8> fields(type->getNumElements());
-  llvm::SmallVector<llvm::GetElementPtrInst *, 8> geps;
-  // Validate every address before changing any member of this frame.
-  auto record = [&](llvm::User *user, unsigned i, llvm::Value *address) {
-    auto *ty = type->getElementType(i);
-    auto &field = fields[i];
-    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(user)) {
-      if (!load->isSimple() || load->getType() != ty)
-        return false;
-      field.loads.push_back(load);
-      return true;
+  llvm::SmallVector<Field, 16> fields(1);
+  fields.front().type = type;
+  // Index zero is the frame itself. Every child has a positive index,
+  // including member zero. Grow the table only for visited records.
+  auto child = [&](size_t parent, unsigned member) -> size_t {
+    auto *record = llvm::dyn_cast<llvm::StructType>(fields[parent].type);
+    if (!record || record->isOpaque() || member >= record->getNumElements())
+      return 0;
+    if (!fields[parent].first_child) {
+      auto start = fields.size();
+      fields[parent].first_child = start;
+      fields.resize(start + record->getNumElements());
+      for (unsigned i = 0; i < record->getNumElements(); ++i)
+        fields[start + i].type = record->getElementType(i);
     }
-    auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
-    if (!store || !store->isSimple() || store->getPointerOperand() != address ||
-        store->getValueOperand() == address ||
-        store->getValueOperand()->getType() != ty)
-      return false;
-    if (field.store)
-      field.multiple = true;
-    field.store = store;
-    return true;
+    return fields[parent].first_child + member;
   };
-  for (auto *use : frame->users()) {
-    auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(use);
-    if (!gep) {
-      // LLVM can fold a zero-offset GEP into its base.
-      if (!record(use, 0, frame))
+
+  // LLVM may fold any number of zero-offset GEPs into the base address.
+  // Canonicalize both the producer's chained GEPs and a consumer's
+  // multi-index GEP to the same field before checking its writes.
+  llvm::SmallVector<std::pair<llvm::Instruction *, size_t>, 16> addresses;
+  addresses.emplace_back(frame, 0);
+  for (size_t n = 0; n < addresses.size(); ++n) {
+    auto [address, parent] = addresses[n];
+    for (auto *user : address->users()) {
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
+      auto *load = llvm::dyn_cast<llvm::LoadInst>(user);
+      auto *store = llvm::dyn_cast<llvm::StoreInst>(user);
+      llvm::Type *access;
+      if (gep) {
+        auto *base = gep->getNumIndices()
+                         ? llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))
+                         : nullptr;
+        if (!base || !base->isZero())
+          return;
+        access = gep->getSourceElementType();
+      } else if (load && load->isSimple()) {
+        access = load->getType();
+      } else if (store && store->isSimple() &&
+                 store->getPointerOperand() == address &&
+                 store->getValueOperand() != address) {
+        access = store->getValueOperand()->getType();
+      } else {
         return;
-      continue;
+      }
+      size_t index = parent;
+      while (fields[index].type != access) {
+        index = child(index, 0);
+        if (!index)
+          return;
+      }
+      if (gep) {
+        for (unsigned i = 2; i < gep->getNumOperands(); ++i) {
+          auto *member = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(i));
+          if (!member || !member->getType()->isIntegerTy(32))
+            return;
+          index = child(index, member->getZExtValue());
+          if (!index)
+            return;
+        }
+        addresses.emplace_back(gep, index);
+      } else if (access->isStructTy()) {
+        return;  // Whole-record access can overlap any nested field.
+      } else if (load) {
+        fields[index].loads.push_back(load);
+      } else {
+        auto &field = fields[index];
+        field.multiple |= field.store != nullptr;
+        field.store = store;
+      }
     }
-    if (gep->getSourceElementType() != type || gep->getNumIndices() != 2)
-      return;
-    auto *base = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
-    auto *index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(2));
-    if (!base || !base->isZero() || !index ||
-        index->getLimitedValue() >= fields.size())
-      return;
-    geps.push_back(gep);
-    for (auto *user : gep->users())
-      if (!record(user, index->getZExtValue(), gep))
-        return;
   }
-  for (unsigned i = 0; i < fields.size(); i++) {
-    auto &field = fields[i];
-    auto *ty = type->getElementType(i);
+
+  for (auto &field : fields) {
+    auto *ty = field.type;
+    // A descriptor is an SSA reference. Forward its identity, never
+    // the contents of the resource it points at.
     if (!field.store || field.multiple ||
         !(ty->isIntegerTy(32) || ty->isIntegerTy(64) || ty->isFloatTy() ||
-          ty->isDoubleTy()))
+          ty->isDoubleTy() || ty->isPointerTy()))
       continue;
     if (!llvm::all_of(field.loads, [&](llvm::LoadInst *load) {
           if (field.store->getParent() == load->getParent())
@@ -122,11 +156,9 @@ inline void forward_private_frame(llvm::AllocaInst *frame,
     }
     field.store->eraseFromParent();
   }
-  for (auto *gep : geps)
-    if (gep->use_empty())
-      gep->eraseFromParent();
-  if (frame->use_empty())
-    frame->eraseFromParent();
+  for (auto &item : llvm::reverse(addresses))
+    if (item.first->use_empty())
+      item.first->eraseFromParent();
 }
 
 // Follow the slot's users instead of scanning unrelated arithmetic after

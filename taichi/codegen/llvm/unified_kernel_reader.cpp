@@ -627,9 +627,16 @@ void restore_parallel_locals(llvm::Function &fn) {
   llvm::DominatorTree dominators(fn);
   llvm::LoopInfo loops(dominators);
   std::vector<llvm::AllocaInst *> locals;
-  for (auto &inst : fn.getEntryBlock())
-    if (auto *local = llvm::dyn_cast<llvm::AllocaInst>(&inst))
-      locals.push_back(local);
+  // Pruning a branch can orphan thousands of hoisted temporaries. Drop
+  // them before building parallel ownership lists or recreating IR slots.
+  for (auto &inst : llvm::make_early_inc_range(fn.getEntryBlock())) {
+    if (auto *local = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+      if (local->use_empty() && llvm::isInstructionTriviallyDead(local))
+        local->eraseFromParent();
+      else
+        locals.push_back(local);
+    }
+  }
   for (auto *local : locals) {
     llvm::Loop *range = nullptr;
     bool shared = false;
