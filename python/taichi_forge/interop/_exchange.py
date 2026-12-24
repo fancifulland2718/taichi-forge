@@ -29,12 +29,68 @@ def _rows(worlds, count):
     return rows
 
 
+def _check_name(name):
+    if not isinstance(name, str) or not name.isidentifier() or iskeyword(name) or name.startswith("_"):
+        raise ValueError("Expected public member names")
+
+
+def _slot(group, parts, **storage):
+    import torch
+
+    return SimpleNamespace(
+        parts=parts,
+        group=group(**parts),
+        ready=torch.cuda.Event(),
+        tails={},
+        reusable=[],
+        busy=False,
+        scattered=False,
+        on_owner=False,
+        **storage,
+    )
+
+
+class _ApplicationCommands:
+    """The application consumes compact CUDA tensors instead of a Field scatter."""
+
+    graph = None
+
+    def __init__(self, widths, size, count, device):
+        import torch
+
+        def allocate():
+            return {
+                name: torch.empty((size, width), device=device, dtype=torch.float32) for name, width in widths.items()
+            }
+
+        group = namedtuple("Command", widths)
+        self.slots = deque(_slot(group, allocate()) for _ in range(count))
+        for slot in self.slots:
+            # Even a first manual write may reuse memory from the owner's allocator.
+            slot.scattered = True
+        self.row_bytes = sum(widths.values()) * 4
+        self.scratch = group(**allocate())
+
+    def select(self, group, rows):
+        # One owner stream reads this scratch and orders all later overwrites.
+        # A contiguous selection needs no staging, including the common single row.
+        first, stop = rows[0], rows[-1] + 1
+        if stop - first == len(rows):
+            return type(group)(*(part[first:stop] for part in group)), 0
+        start = 0
+        for end in range(1, len(rows) + 1):
+            if end == len(rows) or rows[end] != rows[end - 1] + 1:
+                for dst, src in zip(self.scratch, group):
+                    dst[start:end].copy_(src[rows[start] : rows[end - 1] + 1])
+                start = end
+        return type(group)(*(part[: len(rows)] for part in self.scratch)), len(rows) * self.row_bytes
+
+
 class _Transfer:
     """Specialize one gather or scatter and bind every slot once."""
 
     def __init__(self, members, rows, count, *, scatter, graph):
         import taichi_forge as ti
-        import torch
 
         fields = tuple(field for field, _ in members.values())
         widths = tuple(width for _, width in members.values())
@@ -75,17 +131,11 @@ class _Transfer:
             view = torch_cuda_view(data)
             parts = {name: view[:, cols] for name, cols in self.columns.items()}
             self.slots.append(
-                SimpleNamespace(
+                _slot(
+                    group,
+                    parts,
                     data=data,
-                    parts=parts,
-                    group=group(**parts),
-                    scattered=False,
-                    on_owner=False,
                     binding=self.graph.bind({"ids": self.ids, "data": data}) if graph else None,
-                    ready=torch.cuda.Event(),
-                    tails={},
-                    reusable=[],
-                    busy=False,
                 )
             )
 
@@ -254,7 +304,13 @@ class TorchCudaExchange:
     World IDs specify row order. Use sample() once at each sampling tick, then
     write(frame) on the policy stream. advance(step) consumes the due command
     before step(). Returning False from step retries the same applied command.
-    Reset affected worlds via invalidate() after the application resets them,
+    For application-owned writes, declare commands as {name: width} and
+    supply apply(worlds, command). Read only the live rows on the owner
+    stream inside this callback. Return None or True on success. On failure
+    restore any partial changes and retry advance() with the same command.
+
+    Use reset_worlds(worlds, reset) when the application reports termination,
+    invalidate() after a separate physical reset,
     or pass reset_at(tick) and reset(worlds) to schedule application resets
     once per accepted boundary before sampling or applying a due command.
 
@@ -274,6 +330,7 @@ class TorchCudaExchange:
         command_slots=2,
         graph=True,
         strict_zero_copy=False,
+        apply=None,
         reset_at=None,
         reset=None,
     ):
@@ -283,7 +340,7 @@ class TorchCudaExchange:
         if type(graph) is not bool:
             raise ValueError("Expected graph=True for JIT Graph or graph=False for ordinary kernels")
         if strict_zero_copy:
-            raise ValueError("In-place Fields require a device gather and scatter")
+            raise ValueError("In-place observations require a device gather")
         import torch
 
         self._cuda = torch.cuda
@@ -299,15 +356,26 @@ class TorchCudaExchange:
             raise ValueError("Too few command slots for this delay")
         if not observations or not commands:
             raise ValueError("Expected non-empty observations and commands")
+        groups = (observations, commands)
+        self._apply = apply
+        if apply is not None:
+            if not callable(apply):
+                raise TypeError("Expected an apply callback")
+            for name, width in commands.items():
+                _check_name(name)
+                _index(width, "command width", 1)
+            groups = (observations,)
         runtime = impl.get_runtime()
         runtime.materialize()
         count = None
         used = set()
         self._lifetimes = []
-        for group in (observations, commands):
-            for name, (field, width) in group.items():
-                if not isinstance(name, str) or not name.isidentifier() or iskeyword(name) or name.startswith("_"):
-                    raise ValueError("Expected public member names")
+        for group in groups:
+            for name, spec in group.items():
+                _check_name(name)
+                if type(spec) is int:
+                    raise TypeError("Width-only commands require an apply callback")
+                field, width = spec
                 if not isinstance(field, ScalarField) or field.dtype != impl.f32 or len(field.shape) != 2:
                     raise TypeError("Expected 2D scalar f32 Fields")
                 if count is None:
@@ -336,9 +404,12 @@ class TorchCudaExchange:
         self._retrying = False
         self._generation = (0,) * len(self.worlds)
         self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
-        self._input = _Transfer(commands, self.worlds, command_slots, scatter=True, graph=graph)
-        self._gather_ids = torch_cuda_view(self._output.ids)
-        self._scatter_ids = torch_cuda_view(self._input.ids)
+        if apply is None:
+            self._input = _Transfer(commands, self.worlds, command_slots, scatter=True, graph=graph)
+            self._gather_ids = torch_cuda_view(self._output.ids)
+            self._scatter_ids = torch_cuda_view(self._input.ids)
+        else:
+            self._input = _ApplicationCommands(commands, len(self.worlds), command_slots, self._device)
         self._free = deque(self._input.slots)
         self._pending = {}
         self._event_order = itertools.count()
@@ -800,21 +871,49 @@ class TorchCudaExchange:
                 self._scatter_ids.copy_(self._gather_ids)
         return count
 
+    def _apply_command(self, slot, generation):
+        ids, command = self.worlds, slot.group
+        with self._cuda.stream(self._owner):
+            if generation != self.generation:
+                live = [i for i, (old, new) in enumerate(zip(generation, self.generation)) if old == new]
+                if not live:
+                    return 0
+                ids = tuple(self.worlds[i] for i in live)
+                command, copied = self._input.select(command, live)
+                self.copy_bytes += copied
+
+            # Leave the command queued if the application cannot commit it.
+            # A later physics rejection, in contrast, retries only the step.
+            self._retrying = self._in_callback = True
+            try:
+                result = self._apply(ids, command)
+                if result is not None:
+                    if not isinstance(result, (bool, np.bool_)):
+                        raise TypeError("Command application must return None or a bool")
+                    if not result:
+                        raise RuntimeError("Application rejected command")
+            finally:
+                self._in_callback = False
+        return len(ids)
+
     def _consume(self):
         command = self._pending[self.tick]
         if command is not None:
             slot, generation = command
             if not slot.on_owner:
                 self._owner.wait_event(slot.ready)
-            if generation == self.generation:
-                self._input.run(slot)
-                count = len(self.worlds)
+            if self._apply is not None:
+                count = self._apply_command(slot, generation)
             else:
-                count = self._scatter_current_rows(slot, generation)
+                if generation == self.generation:
+                    self._input.run(slot)
+                    count = len(self.worlds)
+                else:
+                    count = self._scatter_current_rows(slot, generation)
+                self.scatter_bytes += count * self._input.row_bytes
             slot.scattered = True
             self._free.append(slot)
             self.applied += int(count > 0)
-            self.scatter_bytes += count * self._input.row_bytes
         del self._pending[self.tick]
         self._applied = True
 
