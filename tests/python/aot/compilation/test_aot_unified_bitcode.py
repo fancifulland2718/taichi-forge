@@ -1344,6 +1344,7 @@ def test_unified_cpu_extent_decisions_keep_exact_capacity(tmp_path):
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_unified_vulkan_reuses_specialization_in_new_process(tmp_path, monkeypatch):
     import pytest
+    from taichi_forge_runtime.aot import AotError
     from taichi_forge_runtime.aot._unified_library import select_manifest
 
     source = tmp_path / "cached_portable.py"
@@ -1424,8 +1425,10 @@ def fill(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
     ti.reset()
     ti.init(arch=ti.vulkan, enable_fallback=False, offline_cache=True, offline_cache_file_path=str(cache))
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(damaged) as loaded:
-        with pytest.raises(RuntimeError, match="Missing unified LLVM library member"):
+        with pytest.raises(AotError, match="Incomplete unified LLVM library member") as error:
             loaded.kernel(symbol)
+        assert error.value.code == -2  # TI_ERROR_CORRUPTED_DATA
+        assert f"code_units/{root}.bc" in str(error.value)
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
