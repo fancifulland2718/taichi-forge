@@ -665,3 +665,112 @@ def test_mask_restored_after_failed_scatter(monkeypatch):
         assert link.advance(lambda: True)
         assert force[4, 0] == 7
         assert (link.tick, link.applied, link.pending) == (2, 2, 0)
+
+
+@pytest.mark.parametrize("delay", [0, 2])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scheduled_reset_before_sample_and_scatter_survives_retries(delay):
+    torch = _torch()
+    pair, force = _state(ti.Layout.AOS)
+    worker = torch.cuda.Stream()
+    monitor = torch.cuda.Stream()
+    schedule = {0: (4, 0), 1: (5,), 2: (1,), 4: (1, 4)}
+    queries, resets, attempts, observations = [], [], [], []
+
+    def reset_at(tick):
+        queries.append(tick)
+        return schedule.get(tick)
+
+    def reset(ids):
+        assert torch.cuda.current_stream() == torch.cuda.default_stream()
+        with pytest.raises(RuntimeError, match="physics step"):
+            link.sample()
+        resets.append(ids)
+        for w in ids:
+            pair.position[w, 0] = 100 + link.tick
+            force[w, 0] = -5
+
+    def step():
+        attempts.append((link.tick, force[4, 0], force[1, 0]))
+        return len(attempts) != 2 and len(attempts) != 4
+
+    def observe(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        observations.append((tick, generation, obs.q[:, 0].clone()))
+
+    policies = []
+
+    def policy(obs, cmd):
+        policies.append(link.tick)
+        cmd.u.copy_(obs.q[:, :1])
+        if len(policies) == 1:
+            raise RuntimeError("retry policy")
+
+    with ti.interop.TorchCudaExchange(
+        **_options(pair, force), delay=delay, reset_at=reset_at, reset=reset, observation_slots=1
+    ) as link:
+        cycle = link.prepare_cycle(policy, worker, step, readers=((monitor, observe),))
+        with pytest.raises(RuntimeError, match="retry policy"):
+            cycle()
+        assert not cycle()
+        assert link.tick == 1
+        with pytest.raises(RuntimeError, match="retry"):
+            link.invalidate((1,))
+        assert not cycle()
+        assert link.tick == 2
+        assert cycle() and cycle()
+        assert link.tick == 8 and link.submitted == link.applied == 2
+        assert link.scatter_bytes == (16 if delay == 0 else 12)
+    assert queries == list(range(8))
+    assert resets == list(schedule.values())
+    assert policies == [0, 0, 4]
+    assert attempts[0] == ((0, 100, 3) if delay == 0 else (0, -5, 0))
+    assert attempts[1] == attempts[2]
+    assert attempts[3] == attempts[4] == (2, 100, -5)
+    assert attempts[-1] == (7, 104, 104)
+    assert [(t, g) for t, g, _ in observations] == [(0, (1, 0)), (4, (2, 2))]
+    np.testing.assert_array_equal(observations[0][2].cpu(), [100, 3])
+    np.testing.assert_array_equal(observations[1][2].cpu(), [104, 104])
+    assert force[0, 0] == force[5, 0] == -5
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_scheduled_reset_preflight_and_missing_command():
+    torch = _torch()
+    pair, force = _state()
+    opts = _options(pair, force)
+    schedule = {0: (4, 4), 1: (4,)}
+    calls = []
+
+    def reset(ids):
+        calls.append(ids)
+        if len(calls) == 1:
+            raise ValueError("reset failed")
+        if len(calls) == 2:
+            return False
+
+    with pytest.raises(TypeError, match="both"):
+        ti.interop.TorchCudaExchange(**opts, reset=reset)
+    with ti.interop.TorchCudaExchange(**opts, delay=1, reset_at=schedule.get, reset=reset) as link:
+        for ids in ((4, 4), (4, 6), (-1,), (True,)):
+            schedule[0] = ids
+            with pytest.raises(ValueError):
+                link.sample()
+        assert not calls
+        schedule[0] = (1,)
+        with pytest.raises(ValueError, match="reset failed"):
+            link.sample()
+        with pytest.raises(RuntimeError, match="rejected"):
+            link.sample()
+        assert link.generation == (0, 0) and link.due and link.gather_bytes == 0
+        with link.sample() as frame:
+            assert frame.generation == (0, 1)
+            assert link.advance(lambda: None)
+            with pytest.raises(BlockingIOError):
+                link.advance(lambda: None)
+            assert link.generation == (0, 1)
+            with torch.cuda.stream(torch.cuda.Stream()), link.write(frame) as cmd:
+                cmd.u.fill_(7)
+            assert link.advance(lambda: None)
+        assert link.generation == (1, 1) and calls == [(1,)] * 3 + [(4,)]
+        assert force[4, 0] == 0 and force[1, 0] == 7

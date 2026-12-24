@@ -269,7 +269,9 @@ class TorchCudaExchange:
     World IDs specify row order. Use sample() once at each sampling tick, then
     write(frame) on the policy stream. advance(step) consumes the due command
     before step(). Returning False from step retries the same applied command.
-    Reset affected worlds via invalidate() after the application resets them.
+    Reset affected worlds via invalidate() after the application resets them,
+    or pass reset_at(tick) and reset(worlds) to schedule application resets
+    once per accepted boundary before sampling or applying a due command.
 
     Run physics on the Forge default stream. Borrowed views stay in their
     declared stream and scope, without autograd. Close before storage teardown.
@@ -287,7 +289,12 @@ class TorchCudaExchange:
         command_slots=2,
         graph=True,
         strict_zero_copy=False,
+        reset_at=None,
+        reset=None,
     ):
+        if reset_at is not None or reset is not None:
+            if not callable(reset_at) or not callable(reset):
+                raise TypeError("Provide both reset_at(tick) and reset(worlds)")
         if type(graph) is not bool:
             raise ValueError("Expected graph=True for JIT Graph or graph=False for ordinary kernels")
         if strict_zero_copy:
@@ -336,7 +343,12 @@ class TorchCudaExchange:
                 self._lifetimes.append(runtime.field_layout_lifetime(field))
         self._protected = used
         self._forge_readers = {}
+        self._world_count = count
         self._worlds = _rows(worlds, count)
+        self._reset_at = reset_at
+        self._reset = reset
+        self._reset_tick = -1
+        self._retrying = False
         self._generation = (0,) * len(self.worlds)
         self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
         self._input = _Transfer(commands, self.worlds, command_slots, scatter=True, graph=graph)
@@ -392,6 +404,8 @@ class TorchCudaExchange:
             slot = self._output.slots[0]
             self._output.slots.rotate(-1)
             if not slot.busy:
+                if self._reset_at is not None:
+                    self._begin_tick()
                 _join(slot, self._owner)
                 self._output.run(slot)
                 if record:
@@ -612,12 +626,35 @@ class TorchCudaExchange:
     def invalidate(self, worlds):
         """Drop old-generation rows only. The application owns physical reset."""
         self._check()
-        if self._writing or self._applied:
+        if self._writing or self._applied or self._retrying:
             raise RuntimeError("Finish the active command or retry first")
         rows = set(_rows(worlds, max(self.worlds) + 1))
         if not rows.issubset(self.worlds):
             raise ValueError("Expected selected worlds")
-        self._generation = tuple(g + (w in rows) for g, w in zip(self.generation, self.worlds))
+        self._generation = self._next_generation(rows)
+
+    def _next_generation(self, rows):
+        return tuple(g + (w in rows) for g, w in zip(self.generation, self.worlds))
+
+    def _begin_tick(self):
+        # The accepted boundary survives policy failures, exceptions in the
+        # readers and rejected physics. A failed reset must be retried first.
+        if self._reset_tick == self._tick:
+            return
+        self._stepping = True
+        try:
+            worlds = self._reset_at(self._tick)
+            ids = () if worlds is None else tuple(worlds)
+            if ids:
+                _rows(ids, self._world_count)
+                generation = self._next_generation(set(ids))
+                with self._cuda.stream(self._owner):
+                    if self._reset(ids) is False:
+                        raise RuntimeError("Application reset rejected")
+                self._generation = generation
+            self._reset_tick = self._tick
+        finally:
+            self._stepping = False
 
     def _scatter_current_rows(self, slot, generation):
         # Only the owner uses either index array. Keep the original binding
@@ -644,8 +681,6 @@ class TorchCudaExchange:
         return count
 
     def _consume(self):
-        if self.tick not in self._pending:
-            raise BlockingIOError("Command not submitted")
         command = self._pending[self.tick]
         if command is not None:
             slot, generation = command
@@ -671,11 +706,17 @@ class TorchCudaExchange:
     def _advance(self, step, *, checked=False):
         if self._writing or self.due:
             raise RuntimeError("Complete the sample or write first")
-        if not self._applied and self.tick >= self._delay and (self.tick - self._delay) % self._period == 0:
+        consume = not self._applied and self.tick >= self._delay and (self.tick - self._delay) % self._period == 0
+        if consume:
             if not checked:
                 self._check()
+            if self.tick not in self._pending:
+                raise BlockingIOError("Command not submitted")
+        if self._reset_at is not None:
+            self._begin_tick()
+        if consume:
             self._consume()
-        self._stepping = True
+        self._retrying = self._stepping = True
         try:
             result = step()
             if result is not None and type(result) is not bool:
@@ -685,7 +726,7 @@ class TorchCudaExchange:
         finally:
             self._stepping = False
         self._tick += 1
-        self._sampled = self._applied = False
+        self._sampled = self._applied = self._retrying = False
         return True
 
     def drain(self):
