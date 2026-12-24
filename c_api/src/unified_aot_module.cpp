@@ -19,6 +19,7 @@
 #include "taichi/program/kernel.h"
 #include "taichi/program/program.h"
 #include "taichi/runtime/llvm/aot_artifact_integrity.h"
+#include "taichi/runtime/llvm/aot_unit_blocks.h"
 #include "taichi/runtime/llvm/aot_graph_data.h"
 #include "taichi/runtime/llvm/aot_snode_relocation.h"
 #include "taichi/runtime/llvm/array_layout_abi.h"
@@ -184,7 +185,7 @@ class SelectedDirectory final : public VirtualDir {
         }
       }
       if (version >= 3)
-        index_unit_blocks(index["unit_blocks"]);
+        blocks_.index(index["unit_blocks"]);
       if (version == 1)
         apply_legacy_changes(index["targets"][arch_name(arch).c_str()]);
     }
@@ -218,48 +219,9 @@ class SelectedDirectory final : public VirtualDir {
   }
 
  private:
-  // V3 groups up to four roots, interleaved in 1 KiB stripes so Deflate
-  // can share its window. Decode just the selected block during prepare.
-  static constexpr size_t kUnitStripeSize = 1024;
-  struct UnitBlock {
-    std::string file;
-    std::vector<size_t> sizes;
-    size_t total{0};
-  };
-  struct UnitLocation {
-    size_t block;
-    size_t lane;
-  };
-  std::vector<UnitBlock> blocks_;
+  LLVM::AotUnitBlocks blocks_;
   std::set<std::string> value_units_;
   std::map<std::string, std::map<std::string, std::string>> helper_bindings_;
-  std::unordered_map<std::string, UnitLocation> packed_units_;
-
-  void index_unit_blocks(const liong::json::JsonValue &groups) {
-    if (!groups.is_arr())
-      throw aot::ArtifactLoadError("Invalid unified LLVM unit block table");
-    for (const auto &group : groups.elems()) {
-      if (!group.is_arr() || group.size() < 2 || group.size() > 4)
-        throw aot::ArtifactLoadError("Invalid unified LLVM unit block width");
-      UnitBlock block;
-      for (const auto &row : group.elems()) {
-        if (!row.is_arr() || row.size() != 2)
-          throw aot::ArtifactLoadError("Invalid unified LLVM unit block member");
-        auto digest = string_value(row[size_t(0)]);
-        const auto &size = row[size_t(1)];
-        if (!is_digest(digest) || size.ty != liong::json::L_JSON_INT ||
-            size.num_int <= 0 ||
-            static_cast<size_t>(size.num_int) > 512 * 1024 - block.total ||
-            !packed_units_.emplace(digest, UnitLocation{blocks_.size(), block.sizes.size()}).second)
-          throw aot::ArtifactLoadError("Invalid unified LLVM unit block layout");
-        if (block.sizes.empty())
-          block.file = "unit_blocks/" + digest + ".bin";
-        block.sizes.push_back(static_cast<size_t>(size.num_int));
-        block.total += static_cast<size_t>(size.num_int);
-      }
-      blocks_.push_back(std::move(block));
-    }
-  }
 
   void apply_legacy_changes(const liong::json::JsonValue &changes) {
     for (const auto &change : changes.elems()) {
@@ -323,31 +285,9 @@ class SelectedDirectory final : public VirtualDir {
   std::string unit(const std::string &digest) const {
     if (value_units_.count(digest))
       return read(*archive_, "value_functions/" + digest + ".bc");
-    auto found = packed_units_.find(digest);
-    if (found == packed_units_.end())
-      return read(*archive_, "code_units/" + digest + ".bc");
-    const auto &location = found->second;
-    const auto &block = blocks_[location.block];
-    size_t size;
-    if (!archive_->get_file_size(block.file, size) || size != block.total)
-      throw aot::ArtifactLoadError("Invalid unified LLVM unit block size");
-    auto bytes = read(*archive_, block.file);
-    if (bytes.size() != size)
-      throw aot::ArtifactLoadError("Incomplete unified LLVM unit block");
-    std::string result;
-    result.reserve(block.sizes[location.lane]);
-    size_t cursor = 0;
-    for (size_t offset = 0; cursor < size; offset += kUnitStripeSize) {
-      for (size_t lane = 0; lane < block.sizes.size(); ++lane) {
-        if (offset >= block.sizes[lane])
-          continue;
-        size_t span = std::min(kUnitStripeSize, block.sizes[lane] - offset);
-        if (lane == location.lane)
-          result.append(bytes, cursor, span);
-        cursor += span;
-      }
-    }
-    return result;
+    if (auto *loc = blocks_.find(digest))
+      return blocks_.read(*archive_, *loc);
+    return read(*archive_, "code_units/" + digest + ".bc");
   }
   // Imported helpers are verified by the LLVM reader against their call target.
   std::string root_unit(const std::string &digest) const {

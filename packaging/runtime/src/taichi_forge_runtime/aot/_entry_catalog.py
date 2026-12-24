@@ -1,4 +1,4 @@
-"""Source ownership and local contract ranges in a unified code.tcm.
+"""Source ownership and local contract ranges in code.tcm.
 
 A root ordinal refers to the sorted native symbol table. Each primary row is
 [root, block, offset, length]. Other definition names point to the same root,
@@ -151,6 +151,17 @@ class EntryCatalog:
         if len(data) != self.sizes[block]:
             raise ValueError("Invalid entry block size")
         return data[start:start + size]
+
+
+def device_catalog(members, read):
+    """Use the device module's own symbol inventory for ordinal resolution."""
+    lines = read("__content__").decode().splitlines()
+    symbols = [line.split(":", 1)[1] for line in lines if line.startswith("component_entry:")]
+    checks = [line.split(":", 1)[1] for line in lines if line.startswith("entry_catalog_sha256:")]
+    if len(symbols) != len(set(symbols)) or len(checks) != 1:
+        raise ValueError("Invalid device entry inventory")
+    return load_catalog(dict(entries=symbols, members={name: name for name in members},
+                             entry_catalog_sha256=checks[0]), read)
 
 
 def load_catalog(index, read):

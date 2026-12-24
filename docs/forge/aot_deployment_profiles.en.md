@@ -198,3 +198,45 @@ comparisons, where the NaN payload is unobservable. The result is widened
 back to FP64 for its consumers, including FP64 accumulators. Check warm step
 time and the cost of Prepare at the intended workload size. This experiment
 applies to CUDA consumption of the shared artifact.
+
+## CPU and CUDA device packages
+
+Device bitcode, PTX and cubin packages use schema 23 in `aot_metadata.json`.
+Re-export older LLVM device packages with the matching producer. The portable
+unified bitcode library keeps its own format.
+
+Within one `code.tcm`, `metadata.tcb` stores ordered signatures, Graph effects
+and task templates in separate tables. Entries reference these independently
+and retain their task symbols, task order, tree dependencies and register limits.
+On open, the loader checks the checksum, all table references and resource
+dependencies. It assembles each launch contract on lookup. Range selection
+checks need only task records. Sharing an ABI does not merge executable code
+or bind model resources.
+
+## Vulkan device packages
+
+A standalone `vulkan-spirv` package owns its entries, resource contracts and
+shader code within one `code.tcm`. Produce lowers `@ti.real_func`
+calls with values and whole ndarray arguments. Helpers can use conditionals,
+serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
+stores and supported atomics. Nested calls preserve the caller's descriptor
+paths. Distinct paths can require separate SPIR-V functions for one helper.
+
+A direct self-call such as `return fold(a, n - 1, acc + a[n - 1])` can lower
+to a loop when the ndarray bindings stay fixed and the caller returns the
+results unchanged and in order. This uses no recursive shader calls. Calls
+inside loops, mutual recursion, and work after a recursive call such as
+`return n + sum_to(n - 1)` are outside this subset.
+
+Ordinary Vulkan JIT can access dense fields inside a real function. Package
+export can turn declared model resources into explicit arguments. Static
+`SharedArray` storage belongs to the calling workgroup and counts against
+the task budget. Every lane must reach workgroup barriers in the same order.
+Keep parallel dispatch in the kernel and model-sized shared allocations
+in its parallel range. Sparse topology mutation is outside this subset.
+
+Produce shares equal ABI and dispatch records, instruction-aligned declarations
+and ordered lists of shader fragments within that package. Each task retains
+its name and distinct literals. Loading reconstructs the original SPIR-V words.
+Prepare still applies the selected specialization values and resource bindings
+for each instance. No other target package is needed.

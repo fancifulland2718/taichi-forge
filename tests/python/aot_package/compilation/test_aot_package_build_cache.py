@@ -276,9 +276,24 @@ def separate(x: ti.i32) -> ti.i32:
     changed = export('changed')
     assert sorted(captures) == ['left', 'right']
     with zipfile.ZipFile(cold / 'code.tcm') as before, zipfile.ZipFile(changed / 'code.tcm') as after:
-        unchanged = [name for name in before.namelist() if name.endswith('.bc') and name in after.namelist()]
-        assert len(unchanged) == 1
-        assert before.read(unchanged[0]) == after.read(unchanged[0])
+        # A changed neighbour may share a compressed block with the
+        # independent object. Compare its actual bytecode, including lanes.
+        from taichi_forge.aot._unified_unit_blocks import unpack_units, verify_unit
+        from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS, block_name
+
+        def roots(archive):
+            result = {key[:-3]: archive.read(key) for key in archive.namelist() if key.endswith(".bc") and "/" not in key}
+            if DEVICE_BLOCKS in archive.NameToInfo:
+                for rows in json.loads(archive.read(DEVICE_BLOCKS)):
+                    group = [(digest, size) for digest, size, _ in rows]
+                    units = unpack_units(group, archive.read(block_name(group)))
+                    for digest, _, suffix in rows:
+                        result["definition_" + suffix] = verify_unit(digest, units[digest])
+            return result
+
+        initial, updated = roots(before), roots(after)
+        assert len(initial) == len(updated) == 3
+        assert sum(updated.get(key) == value for key, value in initial.items()) == 1
     with Runtime(ti.lang.impl.current_cfg().arch.name) as runtime:
         with load_package(runtime, changed) as code:
             for x in (0, 7):

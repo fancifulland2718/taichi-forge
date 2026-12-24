@@ -33,6 +33,14 @@
 namespace taichi::lang {
 
 namespace {
+// Same ordinal table as unified unit_imports.json. The sorted physical
+// kernel keys own these rows. Aliases refer to the canonical key.
+struct DeviceImports {
+  std::vector<std::string> units;
+  std::vector<std::vector<int>> roots;
+  TI_IO_DEF(units, roots);
+};
+
 void prepare_cleanup_layout(llvm::Module &module, Arch arch) {
   const auto layout = TaichiLLVMContext::get_data_layout(arch);
   TI_ERROR_IF(
@@ -261,6 +269,7 @@ void LlvmAotModuleBuilder::dump(const std::string &output_dir,
     metadata.initial_root_data.push_back(std::move(local));
   }
   std::set<std::string> emitted_units;
+  std::map<std::string, std::vector<std::string>> imports;
   auto prepare_module = [&](LlvmOfflineCache::KernelCacheData &kernel) {
     auto module = load_kernel_module(kernel.kernel_key,
                                      kernel.compiled_data.module_context_owner);
@@ -298,6 +307,7 @@ void LlvmAotModuleBuilder::dump(const std::string &output_dir,
         LLVM::seal_cpu_chunk_counts(*module);
       ir_finalizer_->emit_dependencies(*module, [&](const std::string &name,
                                                     const std::string &bytes) {
+        imports[kernel.kernel_key].push_back(name);
         if (!emitted_units.insert(name).second)
           return;
         taichi::create_directories(taichi::join_path(output_dir, "code_units"));
@@ -374,6 +384,27 @@ void LlvmAotModuleBuilder::dump(const std::string &output_dir,
   } else {
     writer.dump(output_dir, LlvmOfflineCache::Format::BC, false, {},
                 prepare_module);
+    if (!emitted_units.empty()) {
+      DeviceImports table;
+      std::map<std::string, int> slots;
+      for (const auto &path : emitted_units) {
+        slots.emplace(path, static_cast<int>(table.units.size()));
+        table.units.push_back(path.substr(11, 64));
+      }
+      for (const auto &[symbol, kernel] : cache_.kernels)
+        imports.try_emplace(symbol);
+      for (const auto &[symbol, files] : imports) {
+        auto &row = table.roots.emplace_back();
+        for (const auto &file : files)
+          row.push_back(slots.at(file));
+        std::sort(row.begin(), row.end());
+      }
+      std::ofstream out(taichi::join_path(output_dir, "unit_imports.json"),
+                        std::ios::binary | std::ios::trunc);
+      out << liong::json::print(liong::json::serialize(table));
+      out.close();
+      TI_ERROR_IF(!out, "Cannot write device LLVM import table");
+    }
   }
   if (relocatable) {
     metadata.schema_version = LLVM::kRelocatableLlvmAotSchemaVersion;
@@ -426,7 +457,7 @@ void LlvmAotModuleBuilder::dump(const std::string &output_dir,
                 "AOT task launch policy requires the current CUDA launch ABI");
     metadata.schema_version = LLVM::kTaskLaunchPolicyAotSchemaVersion;
   }
-  metadata.schema_version = LLVM::kDynamicSharedAotSchemaVersion;
+  metadata.schema_version = LLVM::kLaunchTableAotSchemaVersion;
   if (metadata.abi_sha256.empty())
     metadata.abi_sha256 = LLVM::aot_artifact_sha256(LLVM::read_aot_artifact(
         taichi::join_path(output_dir, "metadata.tcb")));

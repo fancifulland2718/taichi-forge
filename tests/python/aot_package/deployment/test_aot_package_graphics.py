@@ -276,8 +276,8 @@ class Model:
     restored = []
     restore = PackageBuildCache.restore_capture
 
-    def observe(cache, *args):
-        result = restore(cache, *args)
+    def observe(cache, *args, **kwargs):
+        result = restore(cache, *args, **kwargs)
         if result is not None:
             restored.append(result.kernel.func.__name__)
         return result
@@ -508,6 +508,91 @@ def test_package_host_texture_constructs_without_frontend(tmp_path, monkeypatch)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_device_templates_keep_entry_identity(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from taichi_forge.aot.conventions.gfxruntime140.dr import _decode_kernel_rows
+    from taichi_forge_runtime.aot._native_records import DeviceIndex
+
+    source = """import taichi_forge as ti
+
+@ti.real_func
+def update(x: ti.i32) -> ti.i32:
+    y = x - 1
+    if x % 3 == 0:
+        y = x * 3 + 5
+    return y
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int):
+        self.n = n
+        scope = ti.experimental.ResourceScope(self)
+        scope.out = scope.field(ti.i32, shape=scope.dim("n"))
+"""
+    for bias in range(11, 23):
+        source += f"""
+    @ti.kernel
+    def step_{bias}(self, value: ti.i32):
+        for i in range(self.n):
+            self.out[i] = update(i + value + {bias})
+"""
+    source += """
+    @ti.kernel
+    def other(self, value: ti.f32):
+        for i in range(self.n):
+            self.out[i] = ti.cast(value, ti.i32)
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    path = tmp_path / "sdk"
+    ti.aot.export_package(package, path)
+    with zipfile.ZipFile(path / "code.tcm") as archive:
+        meta = json.loads(archive.read("metadata.json"))
+        rows = meta["kernels"]
+        steps = [row for row in rows if row["tasks_attribs"][0]["name"].startswith("step_")]
+        assert len(steps) == 12 and sum(row["row_storage"] == 1 for row in steps) == 1
+        other = next(row for row in rows if row["tasks_attribs"][0]["name"].startswith("other_"))
+        assert other["row_storage"] == 1
+        alias = next(i for i, row in enumerate(rows) if row["row_storage"] == 2)
+        template = rows[alias]["kernel_template"]
+        decoded = _decode_kernel_rows(meta)["kernels"]
+        assert len({row["name"] for row in decoded}) == len(rows)
+        assert decoded[alias]["tasks_attribs"][0]["name"] != decoded[template]["tasks_attribs"][0]["name"]
+        assert decoded[alias]["ctx_attribs"] == decoded[template]["ctx_attribs"]
+        assert decoded[alias]["ctx_attribs"] is not decoded[template]["ctx_attribs"]
+        links = meta["shader_functions"]
+        shared = next(i for i, row in enumerate(links) if type(row["value"]) is int)
+        assert any(ref["offset_words"] == 5 for ref in links[links[shared]["value"]]["value"])
+        native = DeviceIndex(archive, lambda name: json.loads(archive.read(name)), lambda: pytest.fail("eager slots"))
+        for name in native.entries.values():
+            assert native.imports[name] and set(native.imports[name]) <= archive.NameToInfo.keys()
+
+        def damaged(kind, mutate):
+            metadata = deepcopy(meta)
+            mutate(metadata)
+            broken = tmp_path / (kind + ".tcm")
+            with zipfile.ZipFile(broken, "w") as target:
+                for name in archive.namelist():
+                    target.writestr(name, json.dumps(metadata) if name == "metadata.json" else archive.read(name))
+            return broken
+
+        bad_ref = damaged("ref", lambda m: m["kernels"][alias].update(kernel_template=alias))
+        bad_task = damaged("task", lambda m: m["kernels"][alias].update(tasks_attribs=[]))
+        bad_links = damaged("links", lambda m: m["shader_functions"][shared].update(value=shared))
+
+    with Runtime("vulkan") as runtime, load_package(runtime, path) as library:
+        a, b = library.host.Model(19), library.host.Model(5)
+        b.other(3.25)
+        for bias in range(11, 23):
+            getattr(a, f"step_{bias}")(6)
+            x = np.arange(19) + 6 + bias
+            np.testing.assert_array_equal(a.out.to_numpy(), np.where(x % 3 == 0, x * 3 + 5, x - 1))
+        np.testing.assert_array_equal(b.out.to_numpy(), np.full(5, 3))
+        for broken in (bad_ref, bad_task, bad_links):
+            with pytest.raises(RuntimeError):
+                runtime.load_module(broken).kernel(rows[alias]["name"])
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_aliases_keep_consumer_specialization(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, '''import taichi_forge as ti
 @ti.data_oriented
@@ -539,6 +624,12 @@ class Model:
         metadata = json.loads(archive.read('metadata.json'))
         assert metadata['kernel_aliases']
         assert metadata['shader_aliases']
+        from taichi_forge_runtime.aot._native_records import DeviceIndex
+
+        native = DeviceIndex(archive, lambda name: json.loads(archive.read(name)), lambda: pytest.fail("expanded slots"))
+        for unit in native.entries.values():
+            shaders = native.imports[unit]
+            assert shaders and all(name in archive.NameToInfo for name in shaders)
         split = {entry['key'] for entry in metadata.get('shader_functions', ())}
         names = {name.removesuffix('.b4') for name in archive.namelist()}
         assert len(names) == len(archive.infolist())

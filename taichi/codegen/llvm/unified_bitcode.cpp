@@ -143,8 +143,9 @@ void simplify_private_computations(llvm::Module &module) {
   // Publish the same private value once, before any caller imports this
   // function. Keep floating point operations opaque until forwarding ends.
   forward_private_values(entry);
-  forward_private_vector_lanes(entry);
   simplify_private_paths(entry);
+  compact_private_paths(entry);
+  forward_private_vector_lanes(entry);
   publish_private_joins(entry);
   // Forwarding exposes constants and duplicate expressions. Reuse the
   // protected pipeline before restoring FP operations and device accesses.
@@ -746,8 +747,15 @@ class UnitWriter final : public IRVisitor {
     for (unsigned i = 0; i < inputs->getNumElements(); ++i) {
       auto *dst = b_.CreateStructGEP(inputs, args, i);
       const auto &parameter = fn.parameter_list.at(i);
-      if (parameter.ptype != ParameterType::kNdarray || fn.backend_inline()) {
+      if (parameter.ptype != ParameterType::kNdarray) {
         fill_frame(inputs->getElementType(i), dst, s->args, next);
+        continue;
+      }
+      // Capture can originate from either frontend ABI. Normalize both to
+      // one descriptor address, independently of the inlining policy.
+      if (next < s->args.size() && irpass::analysis::whole_ndarray_argument(
+              parameter, s->args[next]->cast<ArgLoadStmt>())) {
+        b_.CreateStore(value(s->args[next++]), dst);
         continue;
       }
       const int ndim = parameter.total_dim - parameter.element_shape.size();

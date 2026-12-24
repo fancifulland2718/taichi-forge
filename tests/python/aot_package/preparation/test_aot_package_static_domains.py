@@ -466,8 +466,6 @@ class Equivalent(Model):
 def test_package_specializes_only_observed_static_dependencies(tmp_path, monkeypatch, helper_kind):
     import itertools
 
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Real functions require LLVM; the separate rejection test covers Vulkan")
     source = STATIC_DOMAIN_SOURCE
     if helper_kind == "real_func":
         source = source.replace("@ti.func\n    def mode(self):", "@ti.real_func\n    def mode(self) -> ti.i32:")

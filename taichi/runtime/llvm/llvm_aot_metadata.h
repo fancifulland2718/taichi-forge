@@ -34,8 +34,9 @@ inline constexpr std::uint32_t kDeviceRangeProofAotSchemaVersion = 19;
 // Entry aliases and selected range policies reference shared code metadata.
 inline constexpr std::uint32_t kKernelEntryPolicyAotSchemaVersion = 20;
 // Schema 22 adds model block expressions and conditional host-range programs.
-// All new LLVM artifacts use this layout; older artifacts must be rebuilt.
-inline constexpr std::uint32_t kDynamicSharedAotSchemaVersion = 22;
+// Schema 23 stores signatures, graph effects and task templates separately.
+// Gate the new metadata.tcb layout before decoding any variable-length rows.
+inline constexpr std::uint32_t kLaunchTableAotSchemaVersion = 23;
 
 inline bool is_cuda_aot_artifact_format(const std::string &format) {
   return format == "ptx" || format == "cubin";
@@ -139,7 +140,7 @@ inline void validate_llvm_aot_metadata(const LlvmAotMetadata &metadata) {
   auto base_schema = metadata.schema_version;
   const bool has_entry_policy = !metadata.kernel_aliases.empty() ||
                                 !metadata.device_range_dispatch.empty();
-  const bool shared_layout = base_schema == kDynamicSharedAotSchemaVersion;
+  const bool shared_layout = base_schema == kLaunchTableAotSchemaVersion;
   const bool entry_policy = base_schema == kKernelEntryPolicyAotSchemaVersion ||
                             (shared_layout && has_entry_policy);
   TI_ERROR_IF(entry_policy != has_entry_policy ||

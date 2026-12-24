@@ -1,6 +1,7 @@
 #pragma once
 
 #include <limits>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -41,46 +42,77 @@ inline bool is_relocatable_aot_task(OffloadedTaskType type, bool lists) {
 // A list task identifies one tree even when its kernel reads other dense roots.
 // Older artifacts can lack task identities; conservatively cover their declared
 // dependencies without weakening the exact contract of new list_v1 exports.
-inline std::unordered_set<int> aot_element_list_tree_ids(
-    const LlvmOfflineCache &cache,
-    bool exact) {
-  std::unordered_map<int, int> node_trees;
-  std::unordered_set<int> result;
-  for (const auto &[id, field] : cache.fields) {
-    TI_ERROR_IF(field.tree_id != id, "Inconsistent LLVM AOT tree {}", id);
-    for (const auto &node : field.snode_metas) {
-      TI_ERROR_IF(!node_trees.emplace(node.id, id).second,
-                  "Duplicate LLVM AOT SNode id {}", node.id);
-      if (!is_dense_aot_snode(node.type))
-        result.insert(id);
+class AotElementListTrees {
+ public:
+  using Fields = decltype(LlvmOfflineCache::fields);
+  AotElementListTrees(const Fields &fields, bool exact)
+      : fields_(fields), exact_(exact) {
+    for (const auto &[id, field] : fields) {
+      TI_ERROR_IF(field.tree_id != id, "Inconsistent LLVM AOT tree {}", id);
+      for (const auto &node : field.snode_metas) {
+        TI_ERROR_IF(!node_trees_.emplace(node.id, id).second,
+                    "Duplicate LLVM AOT SNode id {}", node.id);
+        if (!is_dense_aot_snode(node.type))
+          trees_.insert(id);
+      }
     }
   }
-  for (const auto &[name, kernel] : cache.kernels) {
+
+  // The writer owns full tasks. A cold reader resolves each reference to
+  // a shared task and its entry-specific symbol without expanding the ABI.
+  template <typename Tasks, typename Resolve>
+  void add_kernel(const std::string &name,
+                  const std::vector<int> &trees,
+                  const Tasks &tasks,
+                  Resolve resolve) {
     std::unordered_set<int> dependencies;
-    for (int id : kernel.used_snode_tree_ids) {
-      TI_ERROR_IF(!cache.fields.count(id),
+    for (int id : trees) {
+      TI_ERROR_IF(!fields_.count(id),
                   "LLVM AOT kernel {} is missing SNodeTree {}", name, id);
       dependencies.insert(id);
     }
-    for (const auto &task : kernel.compiled_data.tasks) {
+    for (const auto &item : tasks) {
+      const auto &[task, symbol] = resolve(item);
       if (task.task_type != OffloadedTaskType::listgen &&
           task.task_type != OffloadedTaskType::struct_for &&
           task.sparse_list_op == OffloadedTask::kSparseListOpNone)
         continue;
       if (task.sparse_list_snode_id < 0) {
-        TI_ERROR_IF(exact || dependencies.empty(),
-                    "LLVM AOT list task {} has no tree identity", task.name);
-        result.insert(dependencies.begin(), dependencies.end());
+        TI_ERROR_IF(exact_ || dependencies.empty(),
+                    "LLVM AOT list task {} has no tree identity", symbol);
+        trees_.insert(dependencies.begin(), dependencies.end());
         continue;
       }
-      const auto owner = node_trees.find(task.sparse_list_snode_id);
-      TI_ERROR_IF(owner == node_trees.end() ||
+      const auto owner = node_trees_.find(task.sparse_list_snode_id);
+      TI_ERROR_IF(owner == node_trees_.end() ||
                       !dependencies.count(owner->second),
-                  "LLVM AOT list task {} has an undeclared tree", task.name);
-      result.insert(owner->second);
+                  "LLVM AOT list task {} has an undeclared tree", symbol);
+      trees_.insert(owner->second);
     }
   }
-  return result;
+
+  std::unordered_set<int> take() && {
+    return std::move(trees_);
+  }
+
+ private:
+  const Fields &fields_;
+  bool exact_;
+  std::unordered_map<int, int> node_trees_;
+  std::unordered_set<int> trees_;
+};
+
+inline std::unordered_set<int> aot_element_list_tree_ids(
+    const LlvmOfflineCache &cache,
+    bool exact) {
+  AotElementListTrees result(cache.fields, exact);
+  for (const auto &[name, kernel] : cache.kernels) {
+    result.add_kernel(name, kernel.used_snode_tree_ids,
+                      kernel.compiled_data.tasks, [](const auto &task) {
+                        return std::tie(task, task.name);
+                      });
+  }
+  return std::move(result).take();
 }
 
 inline void validate_relocatable_aot_field(const LLVM::SNodeTreeLayout &field,

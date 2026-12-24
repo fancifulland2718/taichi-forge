@@ -15,6 +15,7 @@ using ShaderFunctionRefs =
 uint32_t write_aot_shaders(const std::string &directory,
                            const StoredShaders &shaders,
                            bool share_functions,
+                           bool share_declarations,
                            ShaderFunctionRefs &result);
 
 }  // namespace taichi::lang::gfx

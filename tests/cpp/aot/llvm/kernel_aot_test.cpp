@@ -60,7 +60,7 @@ TEST(LlvmAotMetadataTest, DeferredRegistrationCanRetryAcrossAliases) {
 
 TEST(LlvmAotMetadataTest, CurrentTaskSchemaSupportsOptionalEntryPolicies) {
   LLVM::LlvmAotMetadata metadata;
-  metadata.schema_version = LLVM::kDynamicSharedAotSchemaVersion;
+  metadata.schema_version = LLVM::kLaunchTableAotSchemaVersion;
   metadata.kernel_format = "ptx";
   metadata.abi_sha256 = std::string(64, 'a');
   EXPECT_NO_THROW(LLVM::validate_llvm_aot_metadata(metadata));

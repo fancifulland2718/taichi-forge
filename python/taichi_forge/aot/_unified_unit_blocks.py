@@ -1,4 +1,4 @@
-"""Bounded storage blocks for unified LLVM roots."""
+"""Bounded storage blocks for unified and device LLVM roots."""
 
 from collections import defaultdict
 import hashlib
@@ -31,7 +31,7 @@ def _sibling_blocks(rows):
         pending.append([row for row in group if not row[0] & mask])
 
 
-def block_candidates(entries, roots, sizes):
+def block_candidates(entries, roots, sizes, *, sibling_limit=SIBLING_LIMIT):
     # A shared physical root has one deterministic owner even across aliases.
     owners = {}
     for symbol, header in entries.items():
@@ -48,9 +48,9 @@ def block_candidates(entries, roots, sizes):
         units = families[name]
         if len(units) == 1:
             # Keep existing variant blocks intact. For small standalone roots
-            # use the catalog's module or receiver boundary and at most 16 KiB.
+            # use the catalog's module or receiver boundary.
             scope, _, leaf = name.rpartition(".")
-            if scope and units[0][1] <= SIBLING_LIMIT:
+            if scope and units[0][1] <= sibling_limit:
                 siblings[scope].append((leaf, units[0]))
             continue
         group, total = [], 0
@@ -95,3 +95,55 @@ def verify_unit(digest, data):
     if not data.startswith(b"BC\xc0\xde") or hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"Invalid unified LLVM unit: {digest}")
     return data
+
+
+def pack_device_units(directory, entries, *, level):
+    """Group device roots within a receiver, leaving imports and aliases alone.
+
+    Compare actual Deflate costs including both ZIP headers, the lane names
+    and their integrity records. Hold at most one block of bitcode at a time.
+    """
+    import json
+    import re
+
+    from taichi_forge_runtime.aot._native_records import DEVICE_BLOCKS
+
+    roots = {key: key[11:] for key in entries if re.fullmatch(r"definition_[0-9a-f]{64}", key)
+             and (directory / (key + ".bc")).is_file()}
+    sizes = {key: (directory / (symbol + ".bc")).stat().st_size for symbol, key in roots.items()}
+    rows = {key: entries[key] for key in roots}
+
+    def overhead(name):
+        return 76 + 2 * len(name)  # local and central headers, ASCII names
+
+    def encode(data):
+        return json.dumps(data, separators=(",", ":")).encode()
+
+    def name(key):
+        return "definition_" + key + ".bc"
+
+    savings, groups = 0, []
+    for group in block_candidates(rows, roots, sizes, sibling_limit=BLOCK_LIMIT // 4):
+        lanes = [(directory / name(key)).read_bytes() for key, _ in group]
+        direct = sum(deflate_size(data, level) + overhead(name(key)) for (key, _), data in zip(group, lanes))
+        table = [(hashlib.sha256(data).hexdigest(), size, key) for (key, size), data in zip(group, lanes)]
+        block = stripe_units(lanes)
+        member = block_name(table)
+        gain = direct - deflate_size(block, level) - overhead(member)
+        if gain <= deflate_size(encode(table), level):
+            continue
+        path = directory / member
+        path.parent.mkdir(exist_ok=True)
+        # The same digest may also be the first lane of another candidate.
+        if path.exists():
+            continue
+        path.write_bytes(block)
+        groups.append(table)
+        savings += gain
+    if not groups:
+        return set()
+    data = encode(groups)
+    if savings <= deflate_size(data, level) + overhead(DEVICE_BLOCKS):
+        return {block_name(group) for group in groups}
+    (directory / DEVICE_BLOCKS).write_bytes(data)
+    return {name(key) for group in groups for _, _, key in group}

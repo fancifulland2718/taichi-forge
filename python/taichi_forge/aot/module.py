@@ -970,7 +970,7 @@ class Module:
             # Capture restoration may visit entries in a different order.
             # This member inventories names; execution order lives in the plans.
             (output_dir / "__content__").write_bytes("\n".join(sorted(self._content)).encode("utf8"))
-        else:
+        elif not defer_entries:
             with open(f"{filepath}/__content__", "w") as f:
                 f.write("\n".join(self._content))
         with open(f"{filepath}/__version__", "w") as f:
@@ -982,7 +982,7 @@ class Module:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
 
-    def _encode_component_entries(self, shared, *, imports=None):
+    def _encode_component_entries(self, shared, *, imports=None, device=False):
         contracts = {"component_entries/" + quote(name, safe="-_.") + ".json": contract
                      for name, contract in self._component_entries.items()}
         if shared:
@@ -990,12 +990,42 @@ class Module:
 
             if imports is None:
                 return encode_entry_documents(contracts)
-            return encode_entry_documents(contracts, imports=imports)
+            return encode_entry_documents(contracts, imports=imports, device=device)
         return {name: json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf8")
                 for name, contract in contracts.items()}
 
+    def _archive_device_entries(self, archive, entries):
+        from taichi_forge_runtime.aot._entry_catalog import CATALOG, pack_entries
+        from taichi_forge_runtime.aot._native_records import pack_entry_imports
+
+        def emit(name, data):
+            info = ZipInfo(name, date_time=(2000, 12, 1, 0, 0, 0))
+            archive.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=1)
+
+        if self._component_entries.keys() != entries.keys():
+            raise ValueError("Device entry inventory differs from exported definitions")
+        imports = {}
+        documents = self._encode_component_entries(True, imports=imports, device=True)
+        # Keep long source scopes inside the archive. Each contract is
+        # consumed once and never needs a temporary file of its own.
+        for name, data in pack_entries(entries, entries, documents.pop):
+            emit(name, data)
+            if name == CATALOG:
+                checksum = hashlib.sha256(data).hexdigest()
+        for name in sorted(documents):
+            emit(name, documents[name])
+        if any(imports.values()):
+            edges = pack_entry_imports(entries, documents, imports)
+            emit("entry_imports.json", json.dumps(edges, separators=(",", ":")).encode())
+        # A component entry already identifies its kernel. Keep residual
+        # accessors and other module members, without a second symbol table.
+        content = [line for line in self._content
+                   if not (line.startswith("kernel:") and line[7:] in entries)]
+        content.append("entry_catalog_sha256:" + checksum)
+        emit("__content__", "\n".join(sorted(content)).encode())
+
     def archive(self, filepath: str, *, include_debug_metadata: bool = False, shared_component_contracts=False,
-                shared_execution_plans=False, _pack_shader_members=False, _entry_block_order=None):
+                shared_execution_plans=False, _pack_shader_members=False, _device_entries=None):
         """
         Args:
           filepath (str): path to the stored archive of aot artifacts, MUST
@@ -1035,23 +1065,21 @@ class Module:
         with TemporaryDirectory(prefix="tcm_") as temp_dir:
             pack_vulkan_tasks = (_pack_shader_members and self._arch == _ti_core.vulkan
                                  and self._artifact_format != "unified-bc-library")
-            self.save(temp_dir, shared_component_contracts=shared_component_contracts,
-                      shared_execution_plans=shared_execution_plans,
-                      _share_kernel_rows=pack_vulkan_tasks)
-            with ZipFile(tcm_path, "w", compression=ZIP_DEFLATED, compresslevel=1) as z:
-                packed_entries = set()
-                has_entry_blocks = False
-                if _entry_block_order:
-                    from taichi_forge_runtime.aot._entry_blocks import BLOCK_PREFIX, ENTRY_PREFIX, pack_entry_blocks
+            catalog = bool(_device_entries and len(_device_entries) > 1)
+            self._save(temp_dir, shared_component_contracts=shared_component_contracts,
+                       shared_execution_plans=shared_execution_plans,
+                       share_kernel_rows=pack_vulkan_tasks, defer_entries=catalog)
+            directory = Path(temp_dir)
+            packed_entries = set()
+            if (catalog and self._arch in (_ti_core.x64, _ti_core.cuda)
+                    and self._artifact_format in (None, "bc", "bc-library")):
+                from ._unified_unit_blocks import pack_device_units
 
-                    names = [ENTRY_PREFIX + quote(name, safe="-_.") + ".json" for name in _entry_block_order
-                             if name in self._component_entries]
-                    packed_entries.update(names)
-                    for name, data in pack_entry_blocks(names, lambda key: (Path(temp_dir) / key).read_bytes(), level=1):
-                        has_entry_blocks |= name.startswith(BLOCK_PREFIX)
-                        info = ZipInfo(name, date_time=(2000, 12, 1, 0, 0, 0))
-                        z.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=1)
-                for path in sorted(Path(temp_dir).rglob("*")):
+                packed_entries = pack_device_units(directory, _device_entries, level=1)
+            with ZipFile(tcm_path, "w", compression=ZIP_DEFLATED, compresslevel=1) as z:
+                if catalog:
+                    self._archive_device_entries(z, _device_entries)
+                for path in sorted(directory.rglob("*")):
                     if not path.is_file():
                         continue
                     relative = path.relative_to(temp_dir)
@@ -1067,5 +1095,5 @@ class Module:
                         z.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=1)
                         continue
                     z.write(path, relative)
-        if _entry_block_order is not None:
-            return has_entry_blocks
+        if _device_entries is not None:
+            return catalog

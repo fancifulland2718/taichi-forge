@@ -1924,19 +1924,22 @@ std::optional<Expr> ASTBuilder::insert_func_call(Function *func,
                                                  const ExprGroup &args,
                                                  const DebugInfo &dbg_info) {
   ExprGroup expanded_args;
-  if (func->backend_inline()) {
+  // Descriptor operands express the calling convention independently of
+  // the inlining policy. Other array ABIs already pass individual leaves.
+  if (std::none_of(args.exprs.begin(), args.exprs.end(), [](const Expr &arg) {
+        return arg.is<ExternalTensorExpression>();
+      })) {
+    expanded_args.exprs = expand_exprs(args.exprs);
+  } else {
     for (const auto &arg : args.exprs) {
       if (arg.is<ExternalTensorExpression>()) {
-        // The task binds this descriptor. Keep its origin as one operand
-        // while flattening ordinary scalar, vector and structure values.
         expanded_args.exprs.push_back(arg);
       } else {
         auto values = expand_exprs({arg});
-        expanded_args.exprs.insert(expanded_args.exprs.end(), values.begin(), values.end());
+        expanded_args.exprs.insert(expanded_args.exprs.end(), values.begin(),
+                                   values.end());
       }
     }
-  } else {
-    expanded_args.exprs = expand_exprs(args.exprs);
   }
   if (!func->rets.empty()) {
     auto var = Expr(std::make_shared<IdExpression>(get_next_id()));

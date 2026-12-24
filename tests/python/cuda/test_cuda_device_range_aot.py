@@ -10,8 +10,15 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 from taichi_forge.lang._offload_execution_plan import _bind_offload_execution_plan
+from taichi_forge.graph._graph import _kernel_task_manifests, gen_cpp_kernel
 from tests import test_utils
-from tests.python.algorithms.test_device_range_plan import graph, select
+from tests.python.algorithms.test_device_range_plan import graph, select_tasks
+
+
+def select_graph_tasks(kernel, symbols):
+    # Symbolic Graph arguments can select a different ABI from live JIT
+    # arrays. Bind the plan to the same specialization as builder.dispatch.
+    return select_tasks(_kernel_task_manifests(gen_cpp_kernel(kernel, symbols)))
 
 
 def consume(artifact, mode="range"):
@@ -39,9 +46,9 @@ def test_cuda_aot_range_entry_shares_payload_and_survives_export(tmp_path, artif
         out[65] = 17
 
     out, limits = ti.ndarray(ti.i32, 66), ti.ndarray(ti.i32, 1)
-    baseline, selected = select(sequence, out, limits)
     symbols = [ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, ti.i32, ndim=1)
                for name in ("out", "limits")]
+    baseline, selected = select_graph_tasks(sequence, symbols)
     fixed, device = graph(sequence, baseline, symbols), graph(sequence, selected, symbols)
     module = ti.aot.Module(artifact_format=artifact_format)
     entries = {}
@@ -55,7 +62,7 @@ def test_cuda_aot_range_entry_shares_payload_and_survives_export(tmp_path, artif
     directory = tmp_path / "module"
     module.save(directory)
     metadata = json.loads((directory / "aot_metadata.json").read_text())
-    assert metadata["schema_version"] == 20
+    assert metadata["schema_version"] == 23
     assert len(list(directory.glob("*." + artifact_format))) == 1
     assert len(metadata["kernel_aliases"]) == 1
     assert metadata["device_range_dispatch"] == [
@@ -107,7 +114,7 @@ def test_cuda_aot_range_primal_and_explicit_adjoint(tmp_path):
                for name, dtype in (("x", ti.f32), ("y", ti.f32), ("limits", ti.i32))]
     builder = ti.graph.GraphBuilder()
     for kernel in (square, square.grad):
-        _, selection = select(kernel, x, y, limits)
+        _, selection = select_graph_tasks(kernel, symbols)
         builder.dispatch(_bind_offload_execution_plan(kernel, selection), *symbols)
     source = builder.compile()
     module = ti.aot.Module()
@@ -143,7 +150,7 @@ def test_cpu_aot_aliases_share_code_and_keep_module_state(tmp_path):
     assert len(dependencies) == 1
     module.save(tmp_path)
     assert len(list(tmp_path.glob("*.bc"))) == 1
-    assert json.loads((tmp_path / "aot_metadata.json").read_text())["schema_version"] == 20
+    assert json.loads((tmp_path / "aot_metadata.json").read_text())["schema_version"] == 23
     with ti.aot.borrow_runtime() as runtime:
         modules = [runtime.load_module(tmp_path) for _ in range(2)]
         output = runtime.ndarray("i32", (1,))

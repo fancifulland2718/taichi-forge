@@ -2286,6 +2286,9 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     discovery only. Without this option existing imports and defaults remain.
     Set ``files_only=True`` to return the targets, module roots and file inventory
     used for distribution. The output directory always contains the full package.
+    Device exports store an indexed directory when it reduces delivery size.
+    Copy the full inventory, including catalog and section files when present.
+    The returned manifest keeps the logical device entries in either layout.
     """
     from ._package_export.compilation.compiler import PackageCompilation
     from ._artifact_format import normalize_artifact_format
@@ -3743,12 +3746,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     staging = Path(tempfile.mkdtemp(prefix=".forge-package-", dir=output.parent))
     complete = False
     try:
-        # Adjacent definitions tend to share capture schemas across kernels and
-        # variants. Ordering only changes the compression window in the TCM.
-        entry_order = sorted(manifest["entries"], key=lambda name: (manifest["entries"][name]["definition"], name))
+        # Entry contracts and numerical blocks share source ownership.
         if module.archive(str(staging / "code.tcm"), shared_component_contracts=True, _pack_shader_members=True,
-                          _entry_block_order=entry_order):
-            from taichi_forge_runtime.aot._entry_blocks import RUNTIME_REQUIREMENT
+                          _device_entries=manifest["entries"]):
+            from taichi_forge_runtime.aot._entry_catalog import REQUIREMENT as RUNTIME_REQUIREMENT
 
             requirements = set(manifest.get("runtime_requirements", ()))
             manifest["runtime_requirements"] = sorted(requirements | {RUNTIME_REQUIREMENT})
@@ -3769,11 +3770,9 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             for name, path, *_ in sources
         ):
             raise PackageExportError("Source changed during export")
-        from taichi_forge_runtime.aot._package_manifest import encode_manifest
+        from taichi_forge_build._indexed import write_device_index
 
-        (staging / "package.json").write_text(
-            json.dumps(encode_manifest(manifest), separators=(",", ":")), encoding="utf8"
-        )
+        write_device_index(staging, manifest)
         if log:
             log.stage("publish package and cache")
         complete = True

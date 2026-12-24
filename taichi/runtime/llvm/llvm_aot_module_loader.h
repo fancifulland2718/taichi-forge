@@ -126,6 +126,9 @@ class LlvmAotModule final : public aot::Module {
   DeviceCapabilityConfig required_caps_;
   std::shared_ptr<const io::VirtualDir> directory_;
   LlvmAotMetadata metadata_;
+  // Single-use handoff, scoped to this module's bindings and LLVM context.
+  std::string pending_name_;
+  std::unique_ptr<LlvmOfflineCache::KernelCacheData> pending_payload_;
   std::unordered_map<std::string, std::string> payload_failures_;
   std::unordered_map<std::string, std::unique_ptr<llvm_aot::KernelImpl>> payload_kernels_;
   std::unordered_map<std::string, std::unique_ptr<llvm_aot::KernelImpl>> specialized_kernels_;

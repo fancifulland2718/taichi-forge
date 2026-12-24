@@ -42,6 +42,7 @@ inline void forward_private_vector_lanes(llvm::Function &fn) {
     llvm::SmallVector<llvm::GetElementPtrInst *, 4> addresses;
     llvm::SmallVector<Read, 4> reads;
     llvm::SmallVector<llvm::StoreInst *, 2> stores;
+    bool indexed = false;
     auto collect = [&](llvm::User *user) {
       if (auto *write = llvm::dyn_cast<llvm::StoreInst>(user)) {
         if (!write->isSimple() || write->getPointerOperand() != slot ||
@@ -75,15 +76,19 @@ inline void forward_private_vector_lanes(llvm::Function &fn) {
       }
       auto *index = llvm::dyn_cast<llvm::ConstantInt>(
           gep->getOperand(gep->getNumIndices()));
-      if (!index || index->isNegative() ||
-          index->getLimitedValue() >= type->getNumElements())
+      if (index && (index->isNegative() ||
+                    index->getLimitedValue() >= type->getNumElements()))
         return false;
       for (auto *use : gep->users()) {
         auto *read = llvm::dyn_cast<llvm::LoadInst>(use);
         if (!read || !read->isSimple() || read->getType() != element)
           return false;
-        reads.push_back({read, static_cast<unsigned>(index->getZExtValue())});
+        if (index)
+          reads.push_back({read, static_cast<unsigned>(index->getZExtValue())});
+        else
+          indexed = true;
       }
+      // A dynamic address may be dead already. Drop it with the slot.
       addresses.push_back(gep);
       return true;
     };
@@ -142,17 +147,27 @@ inline void forward_private_vector_lanes(llvm::Function &fn) {
           previous = store;
           current = index;
           scalar = llvm::findScalarElement(source, index);
-          if (!scalar || llvm::isa<llvm::UndefValue>(scalar))
-            scalar = llvm::ExtractElementInst::Create(
-                source, llvm::ConstantInt::get(i32, index), "",
-                store->getIterator());
+          if (!scalar || llvm::isa<llvm::UndefValue>(scalar)) {
+            // A dynamic read still requires the original storage. Only
+            // substitute lanes already available as values in this case.
+            scalar = nullptr;
+            if (!indexed)
+              scalar = llvm::ExtractElementInst::Create(
+                  source, llvm::ConstantInt::get(i32, index), "",
+                  store->getIterator());
+          }
         }
+        if (!scalar)
+          continue;
         load->replaceAllUsesWith(scalar);
       }
       load->eraseFromParent();
     }
     for (auto *gep : addresses)
-      gep->eraseFromParent();
+      if (gep->use_empty())
+        gep->eraseFromParent();
+    if (indexed)
+      continue;
     for (auto *store : stores) {
       auto *source = store->getValueOperand();
       store->eraseFromParent();

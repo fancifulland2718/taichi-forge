@@ -25,6 +25,52 @@ from tests.python.aot.components.test_aot_component_configuration import _Nested
 from tests.python.aot.components.test_aot_component_dense import _environment
 
 
+def test_device_entry_templates_validate_source_and_slot_without_sharing_mutations():
+    rng = random.Random(411)
+    layout = rng.randbytes(420).hex()
+    entries = {}
+    for i in range(40):
+        name = "definition_" + rng.randbytes(32).hex()
+        entries[name] = dict(version=1, entry=name, target="vulkan", semantic_key=rng.randbytes(32).hex(),
+                             contract=dict(entry=["owner", "step_" + str(i), rng.randbytes(32).hex()],
+                                           groups={"x": layout}, captures=[["x", ["array"]]]))
+    distinct = deepcopy(next(iter(entries.values())))
+    distinct["entry"] = "other"
+    distinct["contract"]["resource_conditions"] = ["has_x"]
+    entries["other"] = distinct
+
+    imports = {}
+    docs = encode_entry_documents(entries, imports=imports, device=True)
+    member, = set(docs) - entries.keys()
+    assert not imports["other"] and json.loads(docs["other"]) == distinct
+    cache, reads = {}, []
+
+    def read(name):
+        reads.append(name)
+        return docs[name]
+
+    for name, expected in entries.items():
+        if name != "other":
+            assert imports[name] == {member}
+        decoded = decode_entry_document(json.loads(docs[name]), read, row_cache=cache, symbol=name)
+        assert decoded == expected
+        decoded["contract"]["captures"][0][1].clear()
+    assert reads == [member]
+    name = next(iter(entries))
+    doc = json.loads(docs[name])
+    with pytest.raises(ValueError, match="catalog slot"):
+        decode_entry_document(doc, read, symbol="other")
+    with pytest.raises(ValueError, match="catalog slot"):
+        decode_entry_document(dict(doc, source=[]), read, symbol=name)
+    with pytest.raises(ValueError, match="Changed device entry template"):
+        decode_entry_document(doc, lambda _: b"{}", symbol=name)
+    with pytest.raises(KeyError):
+        decode_entry_document(doc, {}.__getitem__, symbol=name)
+    assert encode_entry_documents(entries, imports={}).keys() == entries.keys()
+    pair = dict(list(entries.items())[:2])
+    assert encode_entry_documents(pair, imports={}, device=True).keys() == pair.keys()
+
+
 def _documents():
     # A long compiler record separates repeated occurrences beyond deflate's
     # window. Keep the same strings at every occurrence, with nested metadata

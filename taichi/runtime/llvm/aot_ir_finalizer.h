@@ -9,7 +9,7 @@
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
-#include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Scalar/SROA.h"
 #include "taichi/runtime/llvm/aot_code_units.h"
 
 namespace taichi::lang::LLVM {
@@ -159,7 +159,7 @@ class AotIRFinalizer {
   }
   static std::string input_key(const std::string &bytes, bool optimize) {
     return aot_artifact_sha256(
-        std::string(optimize ? "aot-local-v2:" : "aot-unchanged:") +
+        std::string(optimize ? "aot-local-v3:" : "aot-unchanged:") +
         LLVM_VERSION_STRING + ":" + bytes);
   }
   static std::set<std::string> referenced_symbols(const llvm::Module &module) {
@@ -183,7 +183,9 @@ class AotIRFinalizer {
     passes.registerLoopAnalyses(lam);
     passes.crossRegisterProxies(lam, fam, cgam, mam);
     llvm::FunctionPassManager pipeline;
-    pipeline.addPass(llvm::PromotePass());
+    // Split private aggregates and promote their scalar pieces while the
+    // body is still shared. Escaping storage and dynamic ABI loads survive.
+    pipeline.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
     pipeline.addPass(llvm::EarlyCSEPass());
     pipeline.addPass(llvm::InstCombinePass());
     pipeline.addPass(llvm::SimplifyCFGPass());
@@ -197,7 +199,7 @@ class AotIRFinalizer {
     policy->addOperand(llvm::MDNode::get(
         module.getContext(),
         {llvm::MDString::get(module.getContext(),
-                             "mem2reg-earlycse-instcombine-simplifycfg-dce-v1"),
+                             "sroa-earlycse-instcombine-simplifycfg-dce-v2"),
          llvm::MDString::get(module.getContext(), LLVM_VERSION_STRING)}));
   }
   std::map<std::string, Unit> units_;

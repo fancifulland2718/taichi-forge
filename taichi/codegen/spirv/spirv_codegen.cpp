@@ -15,7 +15,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 
+#include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/codegen/codegen_utils.h"
 #include "taichi/analysis/range_for_bounds.h"
 #include "taichi/analysis/range_dispatch.h"
@@ -522,7 +524,7 @@ class TaskCodegen : public IRVisitor {
     invoke_default_visitor = true;
 
     collect_ray_query_result_masks();
-    collect_resource_usage();
+    collect_resource_usage(task_ir_);
     ir_ = std::make_shared<spirv::IRBuilder>(
         arch_, caps_, params.omit_value_names, params.cas32_add_zero);
   }
@@ -556,6 +558,8 @@ class TaskCodegen : public IRVisitor {
 
   Result run() {
     ir_->init_header();
+    // Helper workgroup allocations are part of the calling task too.
+    task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
     emit_function_units(task_ir_);
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
@@ -563,7 +567,6 @@ class TaskCodegen : public IRVisitor {
     task_attribs_.requested_block_dim = task_ir_->block_dim;
     task_attribs_.source_block_dim_explicit =
         task_ir_->source_block_dim_explicit;
-    task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
 
     if (task_ir_->task_type == OffloadedTaskType::serial) {
       generate_serial_kernel(task_ir_);
@@ -5076,8 +5079,8 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
-  void collect_resource_usage() {
-    const auto ops = irpass::analysis::gather_statements(task_ir_, [&](Stmt *item) {
+  void collect_resource_usage(IRNode *body) {
+    const auto ops = irpass::analysis::gather_statements(body, [&](Stmt *item) {
       if (const auto *atomic = item->cast<AtomicOpStmt>()) {
         const auto *alloca = shared_allocation(atomic->dest);
         const auto *dynamic = atomic->dest->cast<DynamicSharedPtrStmt>();
@@ -6370,6 +6373,17 @@ class TaskCodegen : public IRVisitor {
         arguments.push_back(ir_->query_value(stmt->args[i]->raw_name()));
     }
     const auto bindings = call_descriptors(stmt, layout, function_descriptors_);
+    if (stmt->func == current_function_) {
+      TI_ERROR_IF(bindings != function_descriptors_,
+                  "Vulkan recursive real_func cannot switch ndarray bindings");
+      TI_ASSERT(tail_loop_ && arguments.size() == tail_loop_->slots.size());
+      // Evaluate all arguments first, including permutations such as f(b, a).
+      for (size_t i = 0; i < arguments.size(); ++i)
+        ir_->store_variable(tail_loop_->slots[i], arguments[i]);
+      ir_->make_inst(spv::OpBranch, tail_loop_->again);
+      gen_label_ = true;
+      return;
+    }
     auto value = ir_->make_value(spv::OpFunctionCall,
                                  function_result_type(stmt->func),
                                  function_units_.at({stmt->func, bindings}), arguments);
@@ -6438,36 +6452,176 @@ class TaskCodegen : public IRVisitor {
                                           const DescriptorPaths &caller) {
     DescriptorPaths bindings;
     for (const auto &[operand, parameter] : layout.descriptor_operands) {
-      auto *origin = call->args.at(operand)->as<ArgLoadStmt>();
+      auto *origin = call->args.at(operand)->cast<ArgLoadStmt>();
+      const auto &formal = call->func->parameter_list.at(parameter);
+      TI_ERROR_IF(
+          !irpass::analysis::whole_ndarray_argument(formal, origin),
+          "SPIR-V array function arguments require matching whole ndarray bindings");
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
   }
 
-  void emit_function_units(IRNode *root, const DescriptorPaths &caller = {}) {
+  // Vulkan shaders must have an acyclic call graph. A direct tail call
+  // needs no return stack. Prove that the suffix only forwards its results
+  // through new private temporaries, in order, with no pending operations.
+  static bool returns_call_result(FuncCallStmt *call) {
+    auto *block = call->parent;
+    for (auto *parent = block->parent_stmt(); parent;
+         parent = parent->parent->parent_stmt()) {
+      if (!parent->is<IfStmt>())
+        return false;  // Cannot branch out of an enclosing SPIR-V loop.
+    }
+    std::unordered_map<Stmt *, int> result;
+    std::unordered_set<Stmt *> slots;
+    for (size_t i = block->locate(call) + 1; i < block->size(); ++i) {
+      auto *stmt = block->statements[i].get();
+      if (auto *slot = stmt->cast<AllocaStmt>(); slot && !slot->is_shared) {
+        slots.insert(slot);
+      } else if (auto *element = stmt->cast<GetElementStmt>()) {
+        if (element->src != call || element->index.size() != 1)
+          return false;
+        result[stmt] = element->index[0];
+      } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
+        if (!result.count(load->src))
+          return false;
+        result[stmt] = result.at(load->src);
+      } else if (auto *store = stmt->cast<LocalStoreStmt>()) {
+        if (!slots.count(store->dest) || !result.count(store->val) ||
+            store->dest->ret_type.ptr_removed() != store->val->ret_type)
+          return false;
+        result[store->dest] = result.at(store->val);
+      } else if (auto *ret = stmt->cast<ReturnStmt>()) {
+        if (ret->values.size() != call->func->rets.size())
+          return false;
+        for (size_t j = 0; j < ret->values.size(); ++j) {
+          auto value = result.find(ret->values[j]);
+          if (value == result.end() || value->second != static_cast<int>(j))
+            return false;
+        }
+        return true;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  bool emit_function_units(IRNode *root,
+                           const DescriptorPaths &caller = {},
+                           Function *owner = nullptr) {
+    bool tail = false;
+    auto emit = [&](FuncCallStmt *call) {
+      if (call->func == owner) {
+        TI_ERROR_IF(!returns_call_result(call),
+                    "Vulkan recursive real_func requires a direct tail return");
+        tail = true;
+      } else {
+        emit_function_unit(call, caller);
+      }
+    };
     if (compact_aot_) {
       const auto &plan = body_plans_.at(root);
       for (auto *slot : plan.scalar_slots)
         local_values_.try_emplace(slot);
       for (auto *call : plan.calls)
-        emit_function_unit(call, caller);
+        emit(call);
     } else {
       for (auto *stmt : irpass::analysis::gather_statements(
                root, [](Stmt *s) { return s->is<FuncCallStmt>(); }))
-        emit_function_unit(stmt->as<FuncCallStmt>(), caller);
+        emit(stmt->as<FuncCallStmt>());
     }
+    return tail;
   }
 
-  // Explicit real_func does not carry the frontend's auto-inline proof.
-  // Its arguments must be values, and the only addressable storage in
-  // its lowered body must be invocation-local. Validate each callee when
-  // it is emitted, keeping the caller's helper collection unchanged.
-  static bool nonlocal_value_op(Stmt *s) {
+  struct TailLoop {
+    spirv::Label head, again, merge;
+    std::vector<Value> slots;
+  };
+
+  void begin_tail_loop(std::vector<Value> &arguments) {
+    auto &loop = tail_loop_.emplace();
+    loop.head = ir_->new_label();
+    loop.again = ir_->new_label();
+    loop.merge = ir_->new_label();
+    for (auto argument : arguments) {
+      auto slot = ir_->alloca_variable(argument.stype);
+      ir_->store_variable(slot, argument);
+      loop.slots.push_back(slot);
+    }
+    auto body = ir_->new_label();
+    ir_->make_inst(spv::OpBranch, loop.head);
+    ir_->start_label(loop.head);
+    ir_->make_inst(spv::OpLoopMerge, loop.merge, loop.again,
+                   spv::LoopControlMaskNone);
+    ir_->make_inst(spv::OpBranch, body);
+    ir_->start_label(body);
+    for (size_t i = 0; i < arguments.size(); ++i)
+      arguments[i] = ir_->load_variable(loop.slots[i], arguments[i].stype);
+  }
+
+  // Field paths use this task's root bindings. Sparse activation and list
+  // mutation need separate task-level tracking, so only admit dense paths.
+  // A forwarded ndarray must still originate in an explicit parameter.
+  static bool unsupported_function_op(Stmt *s, const Function &function) {
+    auto array = [&](const std::vector<int> &path) {
+      return path.size() == 1 && path[0] >= 0 &&
+             size_t(path[0]) < function.parameter_list.size() &&
+             function.parameter_list[path[0]].ptype == ParameterType::kNdarray;
+    };
+    auto dense = [](const SNode *node) {
+      return node && (node->type == SNodeType::root ||
+                      node->type == SNodeType::dense ||
+                      node->type == SNodeType::place);
+    };
+    auto addressable = [&](Stmt *ptr) {
+      while (auto *component = ptr->cast<MatrixPtrStmt>())
+        ptr = component->origin;
+      if (auto *field = ptr->cast<GetChStmt>())
+        return dense(field->output_snode);
+      if (auto *slot = ptr->cast<AllocaStmt>())
+        return slot->is_shared;
+      if (auto *address = ptr->cast<ExternalPtrStmt>()) {
+        auto *base = address->base_ptr->cast<ArgLoadStmt>();
+        return base && array(base->arg_id);
+      }
+      return false;
+    };
     if (auto *arg = s->cast<ArgLoadStmt>())
-      return arg->is_ptr;
-    if (auto *slot = s->cast<AllocaStmt>())
-      return slot->is_shared;
-    return !(s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
+      return arg->is_ptr && !array(arg->arg_id);
+    // A helper can walk its own serial range. It cannot refer to a
+    // caller's offloaded loop index or introduce another parallel task.
+    if (auto *index = s->cast<LoopIndexStmt>())
+      return !index->loop->is<RangeForStmt>();
+    if (auto *next = s->cast<ContinueStmt>())
+      return !next->scope || !(next->scope->is<RangeForStmt>() ||
+                               next->scope->is<WhileStmt>());
+    if (auto *root = s->cast<GetRootStmt>())
+      return !dense(root->root());
+    if (auto *lookup = s->cast<SNodeLookupStmt>())
+      return !dense(lookup->snode);
+    if (auto *child = s->cast<GetChStmt>())
+      return !dense(child->input_snode) || !dense(child->output_snode);
+    if (auto *op = s->cast<InternalFuncStmt>()) {
+      const auto &name = op->func_name;
+      return op->with_runtime_context ||
+             !(name == "workgroupBarrier" || name == "workgroupMemoryBarrier" ||
+               name == "localInvocationId" || name == "vkGlobalThreadIdx" ||
+               name.rfind("subgroup", 0) == 0);
+    }
+    if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
+      return !array(shape->arg_id);
+    if (s->is<ExternalPtrStmt>())
+      return !addressable(s);
+    if (auto *load = s->cast<GlobalLoadStmt>())
+      return !addressable(load->src);
+    if (auto *store = s->cast<GlobalStoreStmt>())
+      return !addressable(store->dest);
+    if (auto *atomic = s->cast<AtomicOpStmt>())
+      return !addressable(atomic->dest);
+    return !(s->is<RangeForStmt>() || s->is<WhileStmt>() ||
+             s->is<WhileControlStmt>() || s->is<LinearizeStmt>() ||
+             s->is<AllocaStmt>() || s->is<ConstStmt>() || s->is<UnaryOpStmt>() ||
              s->is<BinaryOpStmt>() || s->is<TernaryOpStmt>() ||
              s->is<LocalLoadStmt>() || s->is<LocalStoreStmt>() ||
              s->is<MatrixInitStmt>() || s->is<MatrixPtrStmt>() ||
@@ -6483,16 +6637,23 @@ class TaskCodegen : public IRVisitor {
     if (inserted) {
       if (!function->backend_inline()) {
         for (const auto &parameter : function->parameter_list) {
-          TI_ERROR_IF(parameter.ptype != ParameterType::kScalar,
-                      "SPIR-V real_func requires value arguments. "
-                      "Use ti.func for resource parameters.");
+          TI_ERROR_IF(parameter.ptype != ParameterType::kScalar &&
+                          parameter.ptype != ParameterType::kNdarray,
+                      "SPIR-V real_func requires values or whole ndarrays. "
+                      "Use ti.func for other resources.");
         }
-        TI_ERROR_IF(!irpass::analysis::gather_statements(function->ir.get(),
-                                                        nonlocal_value_op)
-                         .empty(),
-                    "SPIR-V real_func supports thread-local arithmetic and "
-                    "conditionals. Use ti.func for resource access or loops.");
+        const auto unsupported = irpass::analysis::gather_statements(
+            function->ir.get(), [&](Stmt *stmt) {
+              return unsupported_function_op(stmt, *function);
+            });
+        TI_ERROR_IF(!unsupported.empty(),
+                    "SPIR-V real_func does not support {}. Use ti.func for "
+                    "other control flow or resource operations.",
+                    unsupported.front()->type());
       }
+      // Decide the physical type before emitting any workgroup load/store.
+      // Every descriptor specialization of this body uses the same decision.
+      collect_resource_usage(function->ir.get());
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
         if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
           auto operand =
@@ -6508,9 +6669,9 @@ class TaskCodegen : public IRVisitor {
     auto key = std::make_pair(function, bindings);
     if (function_units_.count(key))
       return;
-    TI_ASSERT_INFO(active_functions_.insert(function).second,
-                   "Recursive SPIR-V function units are not supported");
-    emit_function_units(function->ir.get(), bindings);
+    TI_ERROR_IF(!active_functions_.insert(function).second,
+                "Vulkan recursive real_func cannot form a mutual call cycle");
+    const bool tail = emit_function_units(function->ir.get(), bindings, function);
     active_functions_.erase(function);
     TI_COMPILE_PROFILER("cpp.compile.spirv.function_body_emit");
     const auto &parameters = layout.value_types;
@@ -6519,6 +6680,8 @@ class TaskCodegen : public IRVisitor {
     function_units_[std::move(key)] = symbol;
     auto arguments = ir_->start_function(symbol, result, parameters,
                                          function->backend_inline());
+    if (tail)
+      begin_tail_loop(arguments);
     current_function_ = function;
     function_descriptors_ = std::move(bindings);
     size_t index = 0;
@@ -6535,6 +6698,14 @@ class TaskCodegen : public IRVisitor {
       gen_label_ = true;
     }
     TI_ASSERT_INFO(gen_label_, "SPIR-V value helper must end with a return");
+    if (tail) {
+      ir_->start_label(tail_loop_->again);
+      ir_->make_inst(spv::OpBranch, tail_loop_->head);
+      // All exits return directly. A structured loop still needs a merge.
+      ir_->start_label(tail_loop_->merge);
+      ir_->make_inst(spv::OpUnreachable);
+      tail_loop_.reset();
+    }
     ir_->make_inst(spv::OpFunctionEnd);
     current_function_ = nullptr;
     function_descriptors_.clear();
@@ -8977,6 +9148,7 @@ class TaskCodegen : public IRVisitor {
   std::vector<spirv::Value> shared_array_binds_;
   spirv::Value kernel_function_;
   Function *current_function_{nullptr};
+  std::optional<TailLoop> tail_loop_;
   DescriptorPaths function_descriptors_;
   std::unordered_map<Function *, FunctionLayout> function_layouts_;
   std::map<std::pair<Function *, DescriptorPaths>, Value> function_units_;

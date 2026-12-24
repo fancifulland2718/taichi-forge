@@ -523,8 +523,6 @@ def relative_late(x):
 def test_package_inheritance_uses_actual_method_dependencies_and_shared_code(
     tmp_path, monkeypatch, storage, helper_kind
 ):
-    if helper_kind == "real_func" and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
     source = """
 import taichi_forge as ti
 constructors = 0
