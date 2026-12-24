@@ -162,6 +162,50 @@ Compare the `window` numbers for `exchange_owner` (ordered on-device) and
 Compare with resident serial on the actual workload. A host wait at every
 sample can erase the benefit of asynchronous submission.
 
+### Run a dependent reader while physics advances
+
+For a result derived entirely from the accepted input sample, declare a
+final reader with `after_readers=(stream, callback)`. It may borrow the
+same observation and use the outputs of the other declared readers. The
+exchange orders its work after those readers and the policy, and before the
+next publication. An independent stream can overlap the physical steps.
+Use `read_results` after the cycle for results that require those steps to
+finish.
+
+```python
+def summarize(state, tick, generation):
+    history[tick // 32].copy_(energy)
+
+cycle = exchange.prepare_cycle(
+    policy, worker, step, readers=((monitor, observe),),
+    after_readers=(monitor, summarize), summary_every=8,
+)
+for _ in range(32):
+    cycle()  # assumes each step accepts
+exchange.drain()
+```
+
+With a four-step control period and cadence eight, the first two summaries
+use samples at ticks 28 and 60. The cadence starts at tick zero, independent
+of retries. The default is every sample. A failed reader suppresses that
+sample's summary. If the summary itself raises, the submitted command and
+its return dependencies survive. Resuming the cycle finishes physics without
+repeating the callbacks. The application must recover any partial output.
+
+The policy can use the previous summary for feedback. See
+`python -m taichi_forge.examples.graph.torch_feedback` for a velocity
+filter with row-wise generation checks. An empty `readers` list is valid.
+The callback still follows the policy. Keep the result alive, use only the
+declared streams, and never retain borrowed views. Do not touch mutable
+solver state from the callback. Writes by independent producers, including
+reset or step code, require their own ordering.
+
+For `--summary-every`, compare `exchange_sample` (separate summary stream)
+and `exchange_local` (map stream) to their `events_` counterparts. Both
+summarize exactly the same reader outputs as `exchange_owner`, which waits
+for physics first. Include `serial` when deciding whether work warrants
+another stream.
+
 ### Read the same frame in a Forge kernel
 
 Add a kernel directly to `readers` on a CUDA exchange. The exchange matches

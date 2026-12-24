@@ -132,6 +132,39 @@ exchange.drain()
 请用实际负载对照设备串行路径，
 每次采样都让主机等待可能抵消异步提交的收益。
 
+### 在物理推进期间汇总本次采样
+
+如果结果完全来自本次已接受状态的采样，可用 `after_readers=(stream, callback)`
+声明最后一位读者。它可以借用同一帧和读取其他已声明读者的输出。交换让它在策略和这些读者
+之后、下次发布之前运行。在独立流上可与物理计算重叠。需要物理步结束后才能读取的结果，
+仍在周期结束后用 `read_results`。
+
+```python
+def summarize(state, tick, generation):
+    history[tick // 32].copy_(energy)
+
+cycle = exchange.prepare_cycle(
+    policy, worker, step, readers=((monitor, observe),),
+    after_readers=(monitor, summarize), summary_every=8,
+)
+for _ in range(32):
+    cycle()  # 假设各步均接受
+exchange.drain()
+```
+
+每四步采样、每八次采样汇总时，前两次汇总对应步号 28 和 60。从步号 0 起计数，重试不改变相位。
+默认每次采样都汇总。任一读者失败时跳过该次汇总。若汇总本身抛错，保留已提交命令和返回依赖。
+恢复调用会继续物理步，不重放回调。应用负责处理部分写入的结果。
+
+策略也可读取上次汇总。运行 `python -m taichi_forge.examples.graph.torch_feedback`，
+可查看按行检查复位代次的速度滤波示例。`readers` 为空时仍等待策略完成。
+应用须保持结果有效，只在声明流上操作，不得保留借用视图，汇总时不得访问可变的求解器状态。
+独立写者（含复位和物理步代码）若会改写结果，须另行排序。
+
+使用 `--summary-every` 时，`exchange_sample` 用独立汇总流，`exchange_local` 复用速度图流，
+对应的手写路径以 `events_` 开头。它们和物理步结束后再汇总的 `exchange_owner` 读取相同的读者输出。
+判断是否值得引入多流时也要对照 `serial`。
+
 ### 在 Forge 内核中读取同一帧
 
 把内核直接放进 CUDA 交换的 `readers`。交换器按形参名称匹配观测成员，为每个槽准备只含有效列的
