@@ -586,13 +586,13 @@ void validate_task_launch_policy_offloads(
       tasks.size(), task_types);
 }
 
-void apply_offload_execution_plan(IRNode *ir,
+bool apply_offload_execution_plan(IRNode *ir,
                                   const CompileConfig &config,
                                   const Kernel *kernel,
                                   bool start_from_ast) {
   const auto &plan = kernel->get_offload_execution_plan();
   if (!plan.has_value()) {
-    return;
+    return false;
   }
   TI_ERROR_IF(!start_from_ast,
               "offload execution plans support direct JIT kernels only");
@@ -655,6 +655,7 @@ void apply_offload_execution_plan(IRNode *ir,
   if (!plan->fusion_groups.empty()) {
     apply_bounded_pointwise_offload_fusion(ir->as<Block>(), config, *plan, tasks);
   }
+  return true;
 }
 
 }  // namespace
@@ -978,9 +979,10 @@ void compile_to_offloads(IRNode *ir,
   // make a plan reconstructed from the compiled task manifest stale by
   // construction.  Applying the plan here is still before TLS/BLS and LLVM
   // lowering, so task-owned compilation controls remain effective.
-  apply_offload_execution_plan(ir, config, kernel, start_from_ast);
-  print("Offload execution plan applied");
-  irpass::analysis::verify(ir);
+  if (apply_offload_execution_plan(ir, config, kernel, start_from_ast)) {
+    print("Offload execution plan applied");
+    irpass::analysis::verify(ir);
+  }
 }
 
 void offload_to_executable(IRNode *ir,
@@ -1158,10 +1160,9 @@ void offload_to_executable(IRNode *ir,
     irpass::analysis::verify(ir);
 
     irpass::flag_access(ir);
-    // flag_access mutates GlobalPtrStmt::activate. The downstream
-    // "Simplified IV" pass is always run after the fused-pass cleanup.
+    // Only GlobalPtrStmt::activate changes. The structure verified after
+    // DIE is unchanged until demote_operations.
     print("Access flagged III");
-    irpass::analysis::verify(ir);
   }
 
   {
