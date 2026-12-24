@@ -1,5 +1,7 @@
 #include "taichi/runtime/llvm/llvm_offline_cache.h"
 
+#include <algorithm>
+#include <cstring>
 #include <queue>
 
 #include "llvm/IR/Module.h"
@@ -37,6 +39,161 @@ static std::string get_llvm_cache_metadata_json_file_path(
   return taichi::join_path(dir, std::string(kMetadataFilename) + ".json");
 }
 
+// Each launch refers independently to its ordered ABI, graph effects and
+// task templates. In particular, ABI equality says nothing about aliasing,
+// access effects, resource ownership or the number and order of tasks.
+struct LaunchSignature {
+  using Contract = LLVM::KernelCallContract;
+  decltype(Contract::args) args;
+  decltype(Contract::rets) rets;
+  const StructType *args_type{};
+  const StructType *ret_type{};
+  size_t args_size{};
+  size_t ret_size{};
+
+  TI_IO_DEF(args, rets, args_type, ret_type, args_size, ret_size);
+};
+
+struct LaunchEntry {
+  std::string name;
+  uint32_t signature{};
+  uint32_t effects{};
+  std::vector<std::pair<uint32_t, std::string>> tasks;
+  std::vector<int> trees;
+  int cuda_max_registers{};
+  size_t size{};
+  std::time_t created_at{}, last_used_at{};
+
+  TI_IO_DEF(name, signature, effects, tasks, trees, cuda_max_registers, size,
+            created_at, last_used_at);
+};
+
+struct LaunchTable {
+  LlvmOfflineCache::Version version{};
+  uint32_t schema{};
+  size_t size{};
+  decltype(LlvmOfflineCache::fields) fields;
+  std::vector<LaunchSignature> signatures;
+  std::vector<GraphKernelMetadata> effects;
+  std::vector<OffloadedTask> tasks;
+  std::vector<LaunchEntry> entries;
+
+  TI_IO_DEF(version, schema, size, fields, signatures, effects, tasks, entries);
+};
+
+// Use the actual wire fields for equality. Pointer types are serialized by
+// value, and transient compiler state is deliberately absent.
+template <typename T>
+class LaunchRows {
+ public:
+  uint32_t intern(T row, std::vector<T> &rows) {
+    BinaryOutputSerializer key;
+    key.initialize();
+    key(row);
+    key.finalize();
+    std::string bytes(reinterpret_cast<const char *>(key.data.data()), key.head);
+    auto [it, added] = index_.try_emplace(std::move(bytes), rows.size());
+    if (added)
+      rows.emplace_back(std::move(row));
+    return it->second;
+  }
+
+ private:
+  std::unordered_map<std::string, uint32_t> index_;
+};
+
+void write_launch_table(const LlvmOfflineCache &data, const std::string &path) {
+  LaunchTable table;
+  std::copy_n(data.version, 3, table.version);
+  table.schema = LLVM::kLaunchTableAotSchemaVersion;
+  table.size = data.size;
+  table.fields = data.fields;
+  LaunchRows<LaunchSignature> signatures;
+  LaunchRows<GraphKernelMetadata> effects;
+  LaunchRows<OffloadedTask> tasks;
+  // Ordinals are assigned by first use in stable symbol order.
+  std::map<std::string, const LlvmOfflineCache::KernelCacheData *> ordered;
+  for (const auto &[name, kernel] : data.kernels)
+    ordered.emplace(name, &kernel);
+  for (const auto &[name, source] : ordered) {
+    const auto &kernel = *source;
+    TI_ERROR_IF(kernel.kernel_key != name, "Inconsistent LLVM kernel name");
+    auto &entry = table.entries.emplace_back();
+    entry.name = name;
+    entry.signature = signatures.intern(
+        {kernel.args, kernel.rets, kernel.args_type, kernel.ret_type,
+         kernel.args_size, kernel.ret_size}, table.signatures);
+    entry.effects = effects.intern(kernel.graph_metadata, table.effects);
+    entry.trees = kernel.used_snode_tree_ids;
+    entry.cuda_max_registers = kernel.compiled_data.cuda_max_registers;
+    entry.size = kernel.size;
+    entry.created_at = kernel.created_at;
+    entry.last_used_at = kernel.last_used_at;
+    for (auto task : kernel.compiled_data.tasks) {
+      std::string symbol;
+      symbol.swap(task.name);
+      entry.tasks.emplace_back(tasks.intern(std::move(task), table.tasks),
+                               std::move(symbol));
+    }
+  }
+  write_to_binary_file(table, path);
+}
+
+bool read_launch_table(LlvmOfflineCache &data,
+                       const std::vector<uint8_t> &bytes) {
+  constexpr size_t offset = sizeof(size_t) + sizeof(LlvmOfflineCache::Version);
+  if (bytes.size() < offset + sizeof(uint32_t))
+    return false;
+  uint32_t schema;
+  std::memcpy(&schema, bytes.data() + offset, sizeof(schema));
+  if (schema != LLVM::kLaunchTableAotSchemaVersion)
+    return false;
+  LaunchTable table;
+  if (!read_from_binary(table, bytes.data(), bytes.size()) ||
+      table.version[0] != TI_VERSION_MAJOR ||
+      table.version[1] != TI_VERSION_MINOR ||
+      table.version[2] != TI_VERSION_PATCH)
+    return false;
+  std::copy_n(table.version, 3, data.version);
+  data.size = table.size;
+  data.fields = std::move(table.fields);
+  data.kernels.reserve(table.entries.size());
+  for (auto &entry : table.entries) {
+    if (entry.signature >= table.signatures.size() ||
+        entry.effects >= table.effects.size() || entry.name.empty() ||
+        entry.name.find('\0') != std::string::npos)
+      return false;
+    auto [it, added] = data.kernels.try_emplace(entry.name);
+    if (!added)
+      return false;
+    auto &kernel = it->second;
+    kernel.kernel_key = std::move(entry.name);
+    kernel.size = entry.size;
+    kernel.created_at = entry.created_at;
+    kernel.last_used_at = entry.last_used_at;
+    kernel.used_snode_tree_ids = std::move(entry.trees);
+    kernel.graph_metadata = table.effects[entry.effects];
+    const auto &signature = table.signatures[entry.signature];
+    kernel.args = signature.args;
+    kernel.rets = signature.rets;
+    kernel.args_type = signature.args_type;
+    kernel.ret_type = signature.ret_type;
+    kernel.args_size = signature.args_size;
+    kernel.ret_size = signature.ret_size;
+    auto &compiled = kernel.compiled_data;
+    compiled.cuda_max_registers = entry.cuda_max_registers;
+    compiled.tasks.reserve(entry.tasks.size());
+    for (auto &[index, name] : entry.tasks) {
+      if (index >= table.tasks.size() || !table.tasks[index].name.empty() ||
+          name.empty() || name.find('\0') != std::string::npos)
+        return false;
+      auto &task = compiled.tasks.emplace_back(table.tasks[index]);
+      task.name = std::move(name);
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 // static
@@ -64,20 +221,14 @@ std::unique_ptr<LlvmOfflineCacheFileReader> LlvmOfflineCacheFileReader::make(
     const std::string &metadata_sha256) {
   std::vector<uint8_t> bytes;
   LlvmOfflineCache data;
-  LlvmOfflineCache::Version version{};
   if (!directory || !directory->load_file("metadata.tcb", bytes))
     return nullptr;
   TI_ERROR_IF(!metadata_sha256.empty() &&
                   LLVM::aot_artifact_sha256(llvm::StringRef(
                       reinterpret_cast<const char *>(bytes.data()), bytes.size())) != metadata_sha256,
               "LLVM AOT launch ABI checksum mismatch");
-  if (bytes.size() < sizeof(size_t) + sizeof(version) ||
-      !read_from_binary(version, bytes.data(), bytes.size(), false) ||
-      version[0] != TI_VERSION_MAJOR || version[1] != TI_VERSION_MINOR ||
-      version[2] != TI_VERSION_PATCH ||
-      !read_from_binary(data, bytes.data(), bytes.size())) {
+  if (!read_launch_table(data, bytes))
     return nullptr;
-  }
   return std::unique_ptr<LlvmOfflineCacheFileReader>(
       new LlvmOfflineCacheFileReader(std::move(directory), std::move(data),
                                      format));
@@ -87,8 +238,6 @@ bool LlvmOfflineCacheFileReader::load_meta_data(
     LlvmOfflineCache &data,
     const std::string &cache_file_path,
     bool with_lock) {
-  using offline_cache::load_metadata_with_checking;
-  using Error = offline_cache::LoadMetadataError;
   const auto tcb_path = get_llvm_cache_metadata_file_path(cache_file_path);
 
   if (!taichi::path_exists(tcb_path)) {
@@ -96,15 +245,21 @@ bool LlvmOfflineCacheFileReader::load_meta_data(
     return false;
   }
 
-  if (!with_lock) {
-    return Error::kNoError == load_metadata_with_checking(data, tcb_path);
-  }
+  auto load = [&] {
+    LlvmOfflineCache decoded;
+    if (!read_launch_table(decoded, read_data_from_file(tcb_path)))
+      return false;
+    data = std::move(decoded);
+    return true;
+  };
+  if (!with_lock)
+    return load();
 
   std::string lock_path =
       taichi::join_path(cache_file_path, kMetadataFileLockName);
   if (offline_cache::lock_metadata_file(lock_path)) {
     auto _ = offline_cache::make_metadata_unlocker(lock_path);
-    return Error::kNoError == load_metadata_with_checking(data, tcb_path);
+    return load();
   }
   TI_WARN("Offline-cache metadata lock {} is busy; skipping metadata load "
           "from {}.",
@@ -475,7 +630,7 @@ void LlvmOfflineCacheFileWriter::dump(
 
     // Dump metadata
     std::string target_path = get_llvm_cache_metadata_file_path(path);
-    write_to_binary_file(data_, target_path);
+    write_launch_table(data_, target_path);
   }
   // For debugging (Not safe: without locking)
   TextSerializer ts;

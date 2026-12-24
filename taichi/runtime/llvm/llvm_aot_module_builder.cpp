@@ -457,7 +457,7 @@ void LlvmAotModuleBuilder::dump(const std::string &output_dir,
                 "AOT task launch policy requires the current CUDA launch ABI");
     metadata.schema_version = LLVM::kTaskLaunchPolicyAotSchemaVersion;
   }
-  metadata.schema_version = LLVM::kDynamicSharedAotSchemaVersion;
+  metadata.schema_version = LLVM::kLaunchTableAotSchemaVersion;
   if (metadata.abi_sha256.empty())
     metadata.abi_sha256 = LLVM::aot_artifact_sha256(LLVM::read_aot_artifact(
         taichi::join_path(output_dir, "metadata.tcb")));

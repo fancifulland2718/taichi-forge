@@ -199,6 +199,18 @@ back to FP64 for its consumers, including FP64 accumulators. Check warm step
 time and the cost of Prepare at the intended workload size. This experiment
 applies to CUDA consumption of the shared artifact.
 
+## CPU and CUDA device packages
+
+Device bitcode, PTX and cubin packages use schema 23 in `aot_metadata.json`.
+Re-export older LLVM device packages with the matching producer. The portable
+unified bitcode library keeps its own format.
+
+Within one `code.tcm`, `metadata.tcb` stores ordered signatures, Graph effects
+and task templates in separate tables. Entries reference these independently
+and retain their task symbols, task order, tree dependencies and register limits.
+The loader checks the binary checksum and table references before using them.
+Sharing an ABI does not merge executable code or bind model resources.
+
 ## Vulkan device packages
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and

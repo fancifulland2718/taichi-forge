@@ -144,10 +144,10 @@ LlvmAotModule::LlvmAotModule(
   auto json = liong::json::parse(contents.data(),
                                  contents.data() + contents.size());
   liong::json::deserialize(json, metadata);
-  TI_ERROR_IF(metadata.schema_version != kDynamicSharedAotSchemaVersion,
+  TI_ERROR_IF(metadata.schema_version != kLaunchTableAotSchemaVersion,
               "LLVM AOT task layout requires schema {}. Rebuild the artifact "
               "with the current Forge AOT compiler.",
-              kDynamicSharedAotSchemaVersion);
+              kLaunchTableAotSchemaVersion);
   {
     bool aliases = false, ranges = false, checksum = false;
     for (const auto &[name, value] : json.fields()) {
@@ -197,7 +197,7 @@ LlvmAotModule::LlvmAotModule(
       !metadata.kernel_launch_abis.empty() ||
       !metadata.kernel_runtime_state.empty() ||
       !metadata.kernel_runtime_affine_arrays.empty() ||
-      metadata.schema_version == kDynamicSharedAotSchemaVersion;
+      metadata.schema_version == kLaunchTableAotSchemaVersion;
   TI_ERROR_IF(verify_metadata && metadata.abi_sha256.size() != 64,
               "LLVM AOT launch ABI checksum mismatch");
 
@@ -432,10 +432,10 @@ LlvmOfflineCache::KernelCacheData LlvmAotModule::load_kernel_from_cache(
     if ((task.requested_grid_residency_waves != 0 ||
          task.requested_range_work_per_thread_target != 1) &&
         (arch() != Arch::cuda ||
-         metadata_.schema_version != kDynamicSharedAotSchemaVersion))
+         metadata_.schema_version != kLaunchTableAotSchemaVersion))
       throw aot::ArtifactLoadError(fmt::format(
           "Persisted CUDA task launch policy requires AOT schema {}: {}",
-          kDynamicSharedAotSchemaVersion, name));
+          kLaunchTableAotSchemaVersion, name));
   }
   for (int tree_id : loaded.used_snode_tree_ids) {
     if (!std::binary_search(snode_tree_ids_.begin(), snode_tree_ids_.end(),
