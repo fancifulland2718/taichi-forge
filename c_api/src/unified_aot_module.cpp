@@ -1581,7 +1581,10 @@ class UnifiedModule final : public aot::Module {
               TI_ERROR_IF(axis < 0 || axis >= rank, "Invalid unified array axis");
               std::vector<int> path{slot, TypeFactory::SHAPE_POS_IN_NDARRAY, axis};
               reads.insert(path);
-              if (!cfg.debug && ports.prove_strides)
+              // Only Vulkan has a deferred dispatch proof. Keep helper
+              // inputs exact, including an axis also read by the caller.
+              if (immutable_vulkan && !cfg.debug && ports.prove_strides &&
+                  !array.helper_axes.count(axis))
                 first_dispatch_counts_[name].try_emplace(path);
             }
             bool supported = ports.prove_strides;

@@ -383,6 +383,7 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
             return false;
           auto &dst = arrays[slot];
           dst.axes.insert(usage.axes.begin(), usage.axes.end());
+          dst.helper_axes.insert(usage.axes.begin(), usage.axes.end());
           dst.addresses.insert(usage.addresses.begin(), usage.addresses.end());
         }
       } else if (port.starts_with("forge.array.base.")) {

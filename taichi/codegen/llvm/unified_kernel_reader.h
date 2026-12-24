@@ -36,6 +36,8 @@ enum class ExactProductMode { off, terminal, include_ordered_sums };
 struct UnifiedArgumentReads {
   struct Array {
     std::set<int> axes;
+    // A forwarded extent can contribute to a helper's numerical result.
+    std::set<int> helper_axes;
     // rank, gradient, accepts runtime strides
     std::set<std::tuple<int, bool, bool>> addresses;
   };
