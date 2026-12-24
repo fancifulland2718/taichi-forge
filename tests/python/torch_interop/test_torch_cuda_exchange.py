@@ -419,3 +419,142 @@ def test_mixed_policy_streams_reuse_one_command_and_one_observation():
     assert len(history) == 8
     for i, tensor in enumerate(history):
         np.testing.assert_array_equal(tensor.cpu(), i)
+
+
+@pytest.mark.parametrize("graph", [True, False])
+@pytest.mark.parametrize("layout", [ti.Layout.SOA, ti.Layout.AOS])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_named_forge_readers_share_one_frame_across_retry_and_reset(graph, layout):
+    torch = _torch()
+    worker, monitor = torch.cuda.Stream(), torch.cuda.Stream()
+    state = ti.types.struct(speed=ti.f32, pad=ti.f32, position=ti.f32, force=ti.f32).field(shape=(6, 3), layout=layout)
+    state.position.from_numpy(np.arange(18, dtype=np.float32).reshape(6, 3))
+    state.speed.fill(1)
+    state.pad.fill(23)
+    state.force.fill(-1)
+    sums = ti.field(ti.f32, (2, 2))
+    last = ti.field(ti.f32, 2)
+    history = []
+
+    @ti.kernel
+    def accumulate(v: ti.types.ndarray(ti.f32, 2), q: ti.types.ndarray(ti.f32, 2)):
+        for i, j in q:
+            sums[i, j] += q[i, j] + v[i, 0]
+
+    @ti.kernel
+    def save(q: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            last[i] = q[i, 1]
+
+    def slow(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        history.append((tick, generation, obs.q.clone()))
+
+    def policy(obs, dst):
+        torch.add(obs.q[:, :1], obs.v, out=dst.u)
+
+    opts = _options(state, state.force)
+    with ti.interop.TorchCudaExchange(**opts, period=2, delay=1, observation_slots=1, graph=graph) as link:
+        readers = (accumulate, (monitor, slow), save)
+        control = link.controller(policy, worker, readers=readers)
+        cycle = link.prepare_cycle(policy, worker, lambda: True, readers=readers)
+        assert not history and link.due
+        control()
+        link.invalidate([4])
+        assert link.advance(lambda: True)
+        assert not link.advance(lambda: False)
+        assert link.applied == 1 and link.tick == 1
+        assert state.force[4, 0] == -1 and state.force[1, 0] == 4
+        assert cycle()
+        for n in range(1, 8):
+            state.position.fill(n)
+            assert cycle()
+        assert (link.tick, link.submitted, link.applied, link.pending) == (16, 8, 8, 0)
+        assert (link.gather_bytes, link.scatter_bytes, link.copy_bytes) == (192, 60, 0)
+    assert len(history) == 8
+    for n, (tick, generation, obs) in enumerate(history):
+        assert tick == n * 2 and generation == (int(n != 0), 0)
+        np.testing.assert_array_equal(obs.cpu(), n if n else [[12, 13], [3, 4]])
+    np.testing.assert_array_equal(last.to_numpy(), [7, 7])
+    np.testing.assert_array_equal(sums.to_numpy(), [[48, 49], [39, 40]])
+    np.testing.assert_array_equal(state.pad.to_numpy(), 23)
+    expected = np.full((6, 3), -1, np.float32)
+    expected[[4, 1], 0] = 8
+    np.testing.assert_array_equal(state.force.to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_forge_reader_rejects_unknowns_and_writes_before_policy():
+    torch = _torch()
+    pair, force = _state(ti.Layout.AOS)
+    owner = torch.cuda.default_stream()
+
+    @ti.kernel
+    def missing(no_such_name: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            force[i, 1] = no_such_name[i, 0]
+
+    @ti.kernel
+    def wrong(q: ti.types.ndarray(ti.f32, 1)):
+        for i in q:
+            q[i] = 0
+
+    @ti.kernel
+    def mutate(q: ti.types.ndarray(ti.f32, 2), v: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            v[i, 0] += q[i, 0]
+
+    @ti.kernel
+    def corrupt(q: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            force[i, 0] = q[i, 0]
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force)) as link:
+        for reader, error, match in (
+            (missing, ValueError, "Unknown observation"),
+            (wrong, TypeError, "2D f32"),
+            (mutate, ValueError, "read-only"),
+            (corrupt, ValueError, "separate output"),
+            (lambda: None, TypeError, "reader kernel"),
+        ):
+            with pytest.raises(error, match=match):
+                link.controller(pytest.fail, owner, readers=(reader,))
+        assert link.due and link.submitted == link.gather_bytes == 0
+    np.testing.assert_array_equal(force.to_numpy(), 0)
+
+
+@pytest.mark.parametrize("graph", [True, False])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_forge_reader_failure_and_output_retirement(graph):
+    torch = _torch()
+    pair, force = _state()
+    total = ti.field(ti.f32)
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.i, 2).place(total)
+    tree = builder.finalize()
+    total.fill(0)
+
+    @ti.kernel
+    def save(v: ti.types.ndarray(ti.f32, 2)):
+        for i in range(2):
+            total[i] += v[i, 0]
+
+    def broken(obs, tick, generation):
+        raise RuntimeError("failed monitor")
+
+    def policy(obs, cmd):
+        cmd.u.copy_(obs.v)
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), graph=graph) as link:
+        worker = torch.cuda.Stream()
+        cycle = link.prepare_cycle(policy, worker, lambda: True, readers=((worker, broken), save))
+        with pytest.raises(RuntimeError, match="failed monitor"):
+            cycle()
+        assert link.submitted == 1 and link.tick == 0 and cycle()
+        link.drain()
+        np.testing.assert_array_equal(total.to_numpy(), [1, 1])
+        tree.destroy()
+        with pytest.raises(RuntimeError, match="retired"):
+            cycle()
+        assert link.due and link.submitted == link.applied == 1
+        assert link.prepare_cycle(policy, worker, lambda: True)()

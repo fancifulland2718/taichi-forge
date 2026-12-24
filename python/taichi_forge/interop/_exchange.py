@@ -39,6 +39,7 @@ class _Transfer:
         widths = tuple(width for _, width in members.values())
         starts = tuple(sum(widths[:i]) for i in range(len(widths)))
         size = len(rows)
+        self.columns = {name: slice(start, start + width) for name, start, width in zip(members, starts, widths)}
         self.row_bytes = sum(widths) * 4
         self.ids = ti.ndarray(ti.i32, size)
         self.ids.from_numpy(np.asarray(rows, dtype=np.int32))
@@ -71,7 +72,7 @@ class _Transfer:
         for _ in range(count):
             data = ti.ndarray(ti.f32, (size, sum(widths)))
             view = torch_cuda_view(data)
-            parts = {name: view[:, start : start + width] for name, start, width in zip(members, starts, widths)}
+            parts = {name: view[:, cols] for name, cols in self.columns.items()}
             self.slots.append(
                 SimpleNamespace(
                     data=data,
@@ -130,6 +131,73 @@ def _retire(slot, stream):
         slot.tails.pop(handle, None)
         stream.synchronize()
         raise
+
+
+class _ForgeReader:
+    """Project the requested members once per slot. Only the owner stream uses them."""
+
+    def __init__(self, kernel, transfer, protected):
+        import taichi_forge as ti
+        from taichi_forge.lang.kernel_impl import Kernel
+        from taichi_forge.types.ndarray_type import NdarrayType
+
+        primal = getattr(kernel, "_primal", None)
+        if not isinstance(primal, Kernel) or not primal.arguments or primal.return_type:
+            raise TypeError("Expected a Forge reader kernel with observation arguments and no return")
+        names = tuple(arg.name for arg in primal.arguments)
+        for arg in primal.arguments:
+            if arg.name not in transfer.columns:
+                raise ValueError(f"Unknown observation member {arg.name}")
+            annotation = arg.annotation
+            if not isinstance(annotation, NdarrayType) or annotation.ndim != 2 or annotation.dtype != ti.f32:
+                raise TypeError("Forge readers require 2D f32 ndarray arguments")
+
+        def views(slot):
+            return tuple(
+                ti.experimental.ndarray_view(slot.data, slices=(slice(None), transfer.columns[name])) for name in names
+            )
+
+        self.kernel = kernel
+        self.graph = None
+        self.frames = {id(slot): views(slot) for slot in transfer.slots}
+        first = next(iter(self.frames.values()))
+        compiled = primal.compiled_kernels[primal.ensure_compiled(*first)]
+        runtime = impl.get_runtime()
+        effects = runtime.prog._kernel_resource_effects(compiled)
+        # An ndarray_view itself is writable. Verify the actual specialization
+        # before permitting concurrent Torch uses of its underlying storage.
+        if not effects.get("available") or effects.get("opaque", True) or primal.has_print:
+            raise ValueError("Cannot prove a read-only Forge observation")
+        lifetimes = set()
+        for effect in effects["effects"]:
+            if effect["resource_kind"] == "argument" and effect["access"] == "read":
+                continue
+            if effect["resource_kind"] != "snode" or effect["snode_id"] in protected:
+                raise ValueError("Forge readers require read-only observations and separate output Fields")
+            lifetimes.add(runtime._field_layout_lifetimes[effect["snode_tree_id"]])
+        self.lifetimes = tuple(lifetimes)
+        if transfer.graph is not None:
+            builder = ti.graph.GraphBuilder()
+            builder.dispatch(kernel, *(ti.graph.Arg(ti.graph.ArgKind.NDARRAY, n, ti.f32, ndim=2) for n in names))
+            graph = builder.compile()
+            try:
+                self.frames = {key: graph.bind(dict(zip(names, args))) for key, args in self.frames.items()}
+            except BaseException:
+                graph.close()
+                raise
+            self.graph = graph
+
+    def __call__(self, slot):
+        frame = self.frames[id(slot)]
+        if self.graph is None:
+            self.kernel(*frame)
+        else:
+            self.graph.run(frame)
+
+    def close(self):
+        if self.graph is not None:
+            self.graph.close()
+        self.frames.clear()
 
 
 class _Frame:
@@ -266,6 +334,8 @@ class TorchCudaExchange:
                     raise ValueError("Aliased exchange members")
                 used.add(key)
                 self._lifetimes.append(runtime.field_layout_lifetime(field))
+        self._protected = used
+        self._forge_readers = {}
         self._worlds = _rows(worlds, count)
         self._generation = (0,) * len(self.worlds)
         self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
@@ -331,10 +401,16 @@ class TorchCudaExchange:
         raise BufferError("All observation slots leased")
 
     def _prepare_readers(self, readers):
-        """Bind one read-only callback per stream, in declaration order."""
+        """Bind Forge kernels and Torch callbacks in declaration order."""
         prepared = []
         streams = set()
-        for stream, callback in readers:
+        for entry in readers:
+            if callable(entry):
+                if entry not in self._forge_readers:
+                    self._forge_readers[entry] = _ForgeReader(entry, self._output, self._protected)
+                prepared.append((self._owner, None, self._forge_readers[entry]))
+                continue
+            stream, callback = entry
             if (
                 not callable(callback)
                 or not isinstance(stream, self._cuda.Stream)
@@ -355,8 +431,11 @@ class TorchCudaExchange:
             if external:
                 stream.wait_event(slot.ready)
             try:
-                with scope:
-                    callback(slot.group, self.tick, self.generation)
+                if scope is None:
+                    callback(slot)
+                else:
+                    with scope:
+                        callback(slot.group, self.tick, self.generation)
             except Exception as exc:
                 if error is None:
                     error = exc
@@ -370,7 +449,9 @@ class TorchCudaExchange:
         """Prepare a policy and optional independent readers of its observation.
 
         Each (stream, callback) receives (observation, tick, generation) once
-        per submitted command. No view may escape. A policy failure allows
+        per submitted command. A Forge kernel in the same list borrows 2D f32
+        ndarrays by observation name on the default stream, writing only to
+        separate output Fields. No view may escape. A policy failure allows
         resampling at the same tick. A reader failure leaves the submitted
         command intact. Resume with advance() or the prepared cycle.
         """
@@ -378,12 +459,15 @@ class TorchCudaExchange:
         if not callable(policy) or not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
             raise ValueError("Expected a policy and a CUDA stream on the exchange device")
         readers = self._prepare_readers(readers)
+        lifetimes = tuple(token for _, scope, reader in readers if scope is None for token in reader.lifetimes)
         scope = self._cuda.stream(stream)
         external = stream != self._owner
         signal = external or any(reader != self._owner for reader, _, _ in readers)
 
         def control():
             self._check()
+            if lifetimes and any(not token.live for token in lifetimes):
+                raise RuntimeError("Forge reader Field storage retired")
             if not self._free:
                 raise BufferError("All command slots busy")
             command = self._free[0]
@@ -600,6 +684,9 @@ class TorchCudaExchange:
         if self._closed:
             return
         self.drain()
+        for reader in self._forge_readers.values():
+            reader.close()
+        self._forge_readers.clear()
         for transfer in (self._output, self._input):
             if transfer.graph is not None:
                 transfer.graph.close()
