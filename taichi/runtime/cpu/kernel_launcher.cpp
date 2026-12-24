@@ -1,10 +1,12 @@
 #include "taichi/runtime/cpu/kernel_launcher.h"
+#include "taichi/runtime/cpu/registration_object.h"
 #include "taichi/runtime/cpu/sparse_runtime_view.h"
 #include "taichi/runtime/llvm/runtime_context_abi.h"
 #include "taichi/runtime/native_kernel_result.h"
 
 #include <chrono>
 #include <ctime>
+#include <optional>
 #include <utility>
 
 #include "taichi/rhi/arch.h"
@@ -417,6 +419,10 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
     ctx->sparse_runtime_view_abi = LLVM::sparse_runtime_view_abi(*data.module);
     ctx->runtime_state = LLVM::runtime_state_use(*data.module);
     auto parameters = internal_data.args;
+    std::optional<RegistrationObject> object;
+    const auto &key = compiled.kernel_identity();
+    if (!key.empty() && key.front() == 'U')
+      object.emplace(data.module.get(), compiled);
     auto *jit_module = executor->create_jit_module(std::move(data.module));
 
     try {

@@ -120,14 +120,25 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
                                 env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         with trace.with_suffix(".csv").open(encoding="utf8", newline="") as stream:
-            return sum(int(row["calls"]) for row in csv.DictReader(stream)
-                       if row["path"].split("/")[-1] == "cpp.compile.kernel")
+            rows = list(csv.DictReader(stream))
+
+        def count(stage):
+            return sum(int(row["calls"]) for row in rows if row["path"].split("/")[-1] == stage)
+
+        compiled = count("cpp.compile.kernel")
+        active = enabled == "1" and bool(directory)
+        assert count("cpp.unified.cpu.capture_object") == int(active and compiled)
+        assert count("cpp.unified.cpu.restore_object") == int(active and not compiled)
+        return compiled
 
     assert consume("default", 7, None) == 1
+    assert consume("empty-path", 7, directory="") == 1
     assert not list(cache.rglob("*.tic"))
     assert consume("seed", 7) == 1
     original, = cache.rglob("*.tic")
+    intact = original.read_bytes()
     assert consume("repeat", 7) == 0
+    assert original.read_bytes() == intact
     assert consume("changed", 13) == int(specialize)
     assert consume("disabled", 7, "0") == 1
     assert consume("isolated", 7, directory=tmp_path / "second") == 1
@@ -136,6 +147,11 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
         other, = set(cache.rglob("*.tic")) - {original}
         original.write_bytes(other.read_bytes())
         assert consume("swapped", 7) == 1
+    # Flip a byte in the trailing object, ahead of the two digest fields.
+    damaged_bytes = bytearray(intact)
+    damaged_bytes[-144] ^= 1
+    original.write_bytes(damaged_bytes)
+    assert consume("damaged-object", 7) == 1
     original.write_bytes(b"incomplete")
     assert consume("repair", 7) == 1
     assert consume("repaired", 7) == 0

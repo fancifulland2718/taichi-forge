@@ -6,7 +6,7 @@
 #include <unordered_map>
 
 #include "llvm/Config/llvm-config.h"
-#include "llvm/TargetParser/Host.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
@@ -1256,11 +1256,22 @@ class UnifiedModule final : public aot::Module {
       // The reader names a kernel by its verified closure, ABI and substituted
       // facts. The compilation manager adds config, capabilities and schema.
       // Never persist resource owners, launch handles or instance bindings.
-      static const auto target = fmt::format(
-          "forge-unified-cpu-v1/{}/{}/{}/{}/{}/{}/{}/", taichi::get_version_string(),
-          taichi::get_commit_hash(), taichi::get_forge_native_abi_revision(),
-          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
-          llvm::sys::getProcessTriple(), llvm::sys::getHostCPUName().str());
+      static const auto target = [] {
+        auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+        if (!host) {
+          llvm::consumeError(host.takeError());
+          return std::string{};
+        }
+        return fmt::format(
+            "forge-unified-cpu-v2/{}/{}/{}/{}/{}/{}/{}/{}/",
+            taichi::get_version_string(), taichi::get_commit_hash(),
+            taichi::get_forge_native_abi_revision(),
+            taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+            host->getTargetTriple().str(), host->getCPU(),
+            host->getFeatures().getString());
+      }();
+      if (target.empty())
+        return program.compile_kernel_execution_handle(cfg, caps, kernel, restore);
       kernel.set_persistent_ir_identity(target + kernel.get_name());
       if (restore) {
         restore = [read = std::move(restore)] {

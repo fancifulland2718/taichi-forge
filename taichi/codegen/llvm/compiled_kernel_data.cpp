@@ -231,8 +231,22 @@ CompiledKernelData::Err CompiledKernelData::load_impl(
   if (!arch_uses_llvm(arch_)) {
     return Err::kArchNotMatched;
   }
+  auto bitcode = llvm::StringRef(file.src_code());
   try {
-    liong::json::deserialize(liong::json::parse(file.metadata()), data_, true);
+    auto metadata = liong::json::parse(file.metadata());
+    if (!metadata.is_obj())
+      return Err::kParseMetadataFailed;
+    auto found = metadata.obj.inner.find("cpu_object_size");
+    if (found != metadata.obj.inner.end()) {
+      const auto &size = found->second;
+      if (!arch_is_cpu(arch_) || size.ty != liong::json::L_JSON_INT ||
+          size.num_int <= 0 || uint64_t(size.num_int) >= bitcode.size())
+        return Err::kCompiledKernelDataBroken;
+      set_cpu_object(bitcode.take_back(size.num_int).str());
+      bitcode = bitcode.drop_back(size.num_int);
+      metadata.obj.inner.erase(found);
+    }
+    liong::json::deserialize(metadata, data_, true);
   } catch (const liong::json::JsonException &) {
     return Err::kParseMetadataFailed;
   }
@@ -243,7 +257,7 @@ CompiledKernelData::Err CompiledKernelData::load_impl(
       return Err::kCompiledKernelDataBroken;
     }
   }
-  const llvm::MemoryBufferRef buffer(file.src_code(), "<string>");
+  const llvm::MemoryBufferRef buffer(bitcode, "<string>");
   auto context = std::make_shared<llvm::LLVMContext>();
   auto ret = decode_llvm_module(buffer, *context,
                                 detect_llvm_module_encoding(buffer));
@@ -265,8 +279,13 @@ CompiledKernelData::Err CompiledKernelData::dump_impl(
     return Err::kCompiledKernelDataBroken;
   }
   file.set_arch(arch_);
+  auto object = cpu_object();
   try {
-    file.set_metadata(liong::json::print(liong::json::serialize(data_)));
+    auto metadata = liong::json::serialize(data_);
+    if (object)
+      metadata.obj.inner.emplace("cpu_object_size",
+                                 liong::json::serialize(object->size()));
+    file.set_metadata(liong::json::print(metadata));
   } catch (const liong::json::JsonException &) {
     return Err::kSerMetadataFailed;
   }
@@ -274,6 +293,8 @@ CompiledKernelData::Err CompiledKernelData::dump_impl(
   llvm::raw_string_ostream oss(str);
   encode_llvm_module(*data_.compiled_data.module, oss,
                      LLVMModuleEncoding::bitcode);
+  if (object)
+    str.append(*object);
   file.set_src_code(std::move(str));
   return Err::kNoError;
 }

@@ -267,7 +267,9 @@ KernelCompilationManager::load_or_compile_execution_handle(
           persisted_size = size;
         }
       }
-      if (persisted_size == 0) {
+      // A new standalone CPU result gets its relocatable object at
+      // registration. Publish the complete record once at owner teardown.
+      if (persisted_size == 0 && kernel_key.front() != 'U') {
         // Serialize only the new artifact, outside cache_mutex_. Do not
         // rewrite the growing metadata index after every kernel (O(N^2)).
         persisted_size =
@@ -381,6 +383,15 @@ void KernelCompilationManager::dump() {
     return;
   }
 
+  // Keep serialization outside the cross-process metadata lock. Unused
+  // entries can still supply verified bitcode if no object was requested.
+  for (auto &[key, kernel] : caching_kernels_) {
+    if (key.front() == 'U' && kernel.cache_mode == CacheData::MemAndDiskCache &&
+        kernel.size == 0) {
+      kernel.size = persist_kernel(make_filename(key), key,
+                                   *kernel.compiled_kernel_data);
+    }
+  }
   taichi::create_directories(config_.offline_cache_path);
   auto filepath = join_path(config_.offline_cache_path, metadata_filename_);
   auto lock_path = join_path(config_.offline_cache_path, metadata_lock_name_);

@@ -57,6 +57,17 @@ class CompiledKernelData : public lang::CompiledKernelData {
 
   Err check() const override;
 
+  // Optional unlinked ORC object for a verified standalone CPU entry.
+  // Several launches can register the same immutable compilation result.
+  std::shared_ptr<const std::string> cpu_object() const {
+    return std::atomic_load(&cpu_object_);
+  }
+
+  void set_cpu_object(std::string bytes) const {
+    std::atomic_store(&cpu_object_,
+                      std::make_shared<const std::string>(std::move(bytes)));
+  }
+
   const InternalData &get_internal_data() const {
     return data_;
   }
@@ -69,6 +80,7 @@ class CompiledKernelData : public lang::CompiledKernelData {
  private:
   Arch arch_;
   InternalData data_;
+  mutable std::shared_ptr<const std::string> cpu_object_;
 };
 
 }  // namespace LLVM
