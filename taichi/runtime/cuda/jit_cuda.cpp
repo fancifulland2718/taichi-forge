@@ -1,6 +1,8 @@
 #include "taichi/runtime/cuda/jit_cuda.h"
 #include "taichi/runtime/cuda/cuda_artifact_provider.h"
 #include "taichi/runtime/cuda/runtime_module.h"
+#include "taichi/codegen/llvm/compiled_kernel_data.h"
+#include "taichi/runtime/llvm/registration_object.h"
 #include "taichi/runtime/llvm/llvm_context.h"
 #include "taichi/runtime/llvm/llvm_opt_pipeline.h"
 #include "taichi/runtime/llvm/llvm_module_options.h"
@@ -311,8 +313,22 @@ CUDAKernelArtifact compile_cuda_kernel_artifact(
   }
   artifact.entry_names = cuda_kernel_entry_names(*module);
   const auto options = LLVMModuleOptions::read(*module, config);
-  artifact.payload =
-      emit_module_to_ptx(module, config, target, artifact.aot_tree_relocations);
+  // Reuse only LLVM's output. Keep target checks, symbol discovery, provider
+  // selection, driver loading and launch bindings local to this registration.
+  const auto *compiled = LLVM::RegistrationObject::lookup(module.get());
+  auto ptx = compiled ? compiled->registration_code() : nullptr;
+  if (ptx) {
+    TI_COMPILE_PROFILER("cpp.unified.cuda.restore_ptx");
+    artifact.payload.assign(ptx->begin(), ptx->end());
+  } else {
+    artifact.payload =
+        emit_module_to_ptx(module, config, target, artifact.aot_tree_relocations);
+    if (compiled && artifact.aot_tree_relocations.empty()) {
+      TI_COMPILE_PROFILER("cpp.unified.cuda.capture_ptx");
+      compiled->set_registration_code(
+          std::string(artifact.payload.begin(), artifact.payload.end()));
+    }
+  }
   artifact.target_identity = target.identity();
   artifact.provider_identity = "llvm_nvptx";
   artifact.max_registers = max_reg;

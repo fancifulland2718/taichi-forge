@@ -27,7 +27,7 @@ std::size_t persist_kernel(const std::string &filename,
 
 // A valid .tic for a different specialization must also be a miss. Check
 // the complete file (including its length fields) before decoding any LLVM.
-std::string unified_cpu_digest(const std::string &key, std::string_view bytes) {
+std::string deployment_digest(const std::string &key, std::string_view bytes) {
   picosha2::hash256_one_by_one hash;
   hash.process(key.begin(), key.end());
   hash.process(bytes.begin(), bytes.end());
@@ -36,12 +36,12 @@ std::string unified_cpu_digest(const std::string &key, std::string_view bytes) {
 }
 
 // The full ABI and graph metadata can dwarf the numerical code. Compress
-// one verified CPU record at a time, keeping plain TIC for incompressible
+// one verified deployment record at a time, keeping plain TIC for incompressible
 // or oversized entries. The outer digest covers the header and payload.
 constexpr uint32_t kMaxPackedEntry = 64u << 20;
 constexpr size_t kPackedHeader = 1 + sizeof(uint32_t);
 
-void pack_cpu_entry(std::string &bytes) {
+void pack_deployment_entry(std::string &bytes) {
   if (bytes.size() <= kPackedHeader || bytes.size() > kMaxPackedEntry)
     return;
   const auto size = static_cast<uint32_t>(bytes.size());
@@ -57,7 +57,7 @@ void pack_cpu_entry(std::string &bytes) {
   }
 }
 
-bool unpack_cpu_entry(std::string &bytes) {
+bool unpack_deployment_entry(std::string &bytes) {
   if (bytes.empty() || bytes.front() != 'Z')
     return !bytes.empty();
   if (bytes.size() <= kPackedHeader)
@@ -311,7 +311,7 @@ KernelCompilationManager::load_or_compile_execution_handle(
           persisted_size = size;
         }
       }
-      // A new standalone CPU result gets its relocatable object at
+      // A new standalone entry gets its final code at
       // registration. Publish the complete record once at owner teardown.
       if (persisted_size == 0 && kernel_key.front() != 'U') {
         // Serialize only the new artifact, outside cache_mutex_. Do not
@@ -1031,10 +1031,10 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return ckd;
   };
 
-  // CPU deployment caches are application-local. Do not mirror their
+  // Deployment caches are application-local. Do not mirror their
   // serialized bytes across separately owned Programs and directories.
-  const bool unified_cpu = kernel_key.front() == 'U';
-  if (!unified_cpu) {
+  const bool deployment = kernel_key.front() == 'U';
+  if (!deployment) {
     if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
       std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
       if (auto ckd = deserialize_from(iss)) {
@@ -1054,16 +1054,16 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
   std::string bytes{std::istreambuf_iterator<char>(ifs),
                     std::istreambuf_iterator<char>()};
   ifs.close();
-  if (unified_cpu) {
+  if (deployment) {
     constexpr size_t digest_size = 64;
     if (bytes.size() < digest_size)
       return nullptr;
     const auto length = bytes.size() - digest_size;
-    if (unified_cpu_digest(kernel_key, std::string_view(bytes).substr(0, length)) !=
+    if (deployment_digest(kernel_key, std::string_view(bytes).substr(0, length)) !=
         std::string_view(bytes).substr(length))
       return nullptr;
     bytes.resize(length);
-    if (!unpack_cpu_entry(bytes))
+    if (!unpack_deployment_entry(bytes))
       return nullptr;
   }
 
@@ -1074,7 +1074,7 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return nullptr;
   }
   // Only cache well-formed bytes so that mirror hits are always valid.
-  if (!unified_cpu)
+  if (!deployment)
     InprocDiskMirror::put(kernel_key, std::move(bytes));
   return ckd;
 }
@@ -1090,10 +1090,10 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   auto bytes = stream.str();
-  const bool unified_cpu = kernel_key.front() == 'U';
-  if (unified_cpu) {
-    pack_cpu_entry(bytes);
-    bytes += unified_cpu_digest(kernel_key, bytes);
+  const bool deployment = kernel_key.front() == 'U';
+  if (deployment) {
+    pack_deployment_entry(bytes);
+    bytes += deployment_digest(kernel_key, bytes);
   }
   const auto destination = std::filesystem::u8path(filename);
   std::error_code error;
@@ -1141,7 +1141,7 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   const auto size = bytes.size();
-  if (!unified_cpu)
+  if (!deployment)
     InprocDiskMirror::put(kernel_key, std::move(bytes));
   return size;
 }

@@ -142,6 +142,15 @@ Unified libraries specialize on array dimensions the kernel reads and on support
 
 The standalone Vulkan Runtime uses the Forge offline cache by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a local directory or `TI_OFFLINE_CACHE=0` to disable it before launching the process. A borrowed Runtime follows the existing Program configuration. Only kernels with a persistent identity can reuse device code across processes. Array bindings, offsets and graphs still belong to the current instance.
 
+Standalone CPU and CUDA runtimes keep Forge compilation results in memory by default. To reuse them across processes, set both `TI_OFFLINE_CACHE=1` and `TI_OFFLINE_CACHE_FILE_PATH` before creating the Runtime. Give each application a trusted, writable local directory. It holds executable code. Checksums detect damage or misplaced files but cannot authenticate writers. You can delete the cache and prepare again from the package.
+
+The runtime still verifies the new payload and the selected dependencies. For immutable packages with all inputs present and no instance storage dependencies, an entry can reuse LLVM bitcode and the following compilation results across release directories.
+
+- CPU entries retain unlinked object code for matching host features. Each process still resolves symbols and relocates the object.
+- CUDA entries retain LLVM-generated PTX for the current target and features. Provider selection, driver module loading and resource binding still run on the current device. The driver manages its own cache and may compile PTX again on a miss. Experimental exact-product lowering bypasses this Forge cache.
+
+The key covers the selected implementation, signature, specialized facts, effective compiler configuration, target and toolchain. Dynamic values still come from each submission. Instances, bindings and handles remain local. New records are written on normal Runtime shutdown. Early exit can require recompilation. Debug builds, mutable directories and ineligible entries keep their existing paths. The consumer cache is separate from `code.tcm` and the producer cache.
+
 For Vulkan entries in immutable archives without SNode storage or absent resources, Prepare can summarize shape, layout and stride accesses along the selected helper calls. Loading still verifies the root and the helpers it uses. When the accesses are resolved, the compiler can look up device code before inlining helpers and rebuilding numerical IR. Unresolved forwarding and raw pointer access use the full reader.
 
 See [Producing and consuming a package](#producing-and-consuming-a-package) for multiple source roots, target capabilities and incremental build details.

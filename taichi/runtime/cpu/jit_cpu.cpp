@@ -47,7 +47,7 @@
 #include "llvm/TargetParser/Host.h"
 
 #include "taichi/codegen/llvm/compiled_kernel_data.h"
-#include "taichi/runtime/cpu/registration_object.h"
+#include "taichi/runtime/llvm/registration_object.h"
 #endif
 
 #include "taichi/jit/jit_module.h"
@@ -280,8 +280,8 @@ class JITModuleCPU : public JITModule {
 class RegistrationCache final : public llvm::ObjectCache {
  public:
   std::unique_ptr<MemoryBuffer> getObject(const llvm::Module *module) override {
-    if (auto *compiled = cpu::RegistrationObject::lookup(module)) {
-      if (auto bytes = compiled->cpu_object()) {
+    if (auto *compiled = LLVM::RegistrationObject::lookup(module)) {
+      if (auto bytes = compiled->registration_code()) {
         TI_COMPILE_PROFILER("cpp.unified.cpu.restore_object");
         return MemoryBuffer::getMemBufferCopy(*bytes);
       }
@@ -291,9 +291,9 @@ class RegistrationCache final : public llvm::ObjectCache {
 
   void notifyObjectCompiled(const llvm::Module *module,
                             MemoryBufferRef object) override {
-    if (auto *compiled = cpu::RegistrationObject::lookup(module)) {
+    if (auto *compiled = LLVM::RegistrationObject::lookup(module)) {
       TI_COMPILE_PROFILER("cpp.unified.cpu.capture_object");
-      compiled->set_cpu_object(object.getBuffer().str());
+      compiled->set_registration_code(object.getBuffer().str());
     }
   }
 };

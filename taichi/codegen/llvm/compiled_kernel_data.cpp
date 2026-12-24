@@ -236,13 +236,17 @@ CompiledKernelData::Err CompiledKernelData::load_impl(
     auto metadata = liong::json::parse(file.metadata());
     if (!metadata.is_obj())
       return Err::kParseMetadataFailed;
-    auto found = metadata.obj.inner.find("cpu_object_size");
+    const bool ptx = arch_ == Arch::cuda;
+    auto found = metadata.obj.inner.find(ptx ? "cuda_ptx_size" : "cpu_object_size");
     if (found != metadata.obj.inner.end()) {
       const auto &size = found->second;
-      if (!arch_is_cpu(arch_) || size.ty != liong::json::L_JSON_INT ||
+      if ((!ptx && !arch_is_cpu(arch_)) || size.ty != liong::json::L_JSON_INT ||
           size.num_int <= 0 || uint64_t(size.num_int) >= bitcode.size())
         return Err::kCompiledKernelDataBroken;
-      set_cpu_object(bitcode.take_back(size.num_int).str());
+      auto code = bitcode.take_back(size.num_int);
+      if (ptx && (code.size() < 2 || code.find('\0') != code.size() - 1))
+        return Err::kCompiledKernelDataBroken;
+      set_registration_code(code.str());
       bitcode = bitcode.drop_back(size.num_int);
       metadata.obj.inner.erase(found);
     }
@@ -279,12 +283,13 @@ CompiledKernelData::Err CompiledKernelData::dump_impl(
     return Err::kCompiledKernelDataBroken;
   }
   file.set_arch(arch_);
-  auto object = cpu_object();
+  auto object = registration_code();
   try {
     auto metadata = liong::json::serialize(data_);
-    if (object)
-      metadata.obj.inner.emplace("cpu_object_size",
-                                 liong::json::serialize(object->size()));
+    if (object) {
+      const auto *field = arch_ == Arch::cuda ? "cuda_ptx_size" : "cpu_object_size";
+      metadata.obj.inner.emplace(field, liong::json::serialize(object->size()));
+    }
     file.set_metadata(liong::json::print(metadata));
   } catch (const liong::json::JsonException &) {
     return Err::kSerMetadataFailed;

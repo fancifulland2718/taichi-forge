@@ -2,6 +2,7 @@
 #include "taichi/runtime/native_kernel_result.h"
 #include "taichi/runtime/cuda/jit_cuda.h"
 #include "taichi/codegen/llvm/cuda_graph_gate.h"
+#include "taichi/runtime/llvm/registration_object.h"
 #include "taichi/runtime/llvm/runtime_context_abi.h"
 #include "taichi/runtime/cuda/sparse_runtime_view.h"
 #include "taichi/rhi/cuda/cuda_context.h"
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <unordered_map>
 
 namespace taichi::lang {
@@ -2040,6 +2042,10 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel(
     ctx->runtime_state = LLVM::runtime_state_use(*data.module);
     executor->prepare_runtime_state(ctx->runtime_state);
     auto parameters = compiled.get_internal_data().args;
+    std::optional<LLVM::RegistrationObject> object;
+    const auto &key = compiled.kernel_identity();
+    if (!key.empty() && key.front() == 'U' && launch_abi == KernelLaunchABI::ordinary)
+      object.emplace(data.module.get(), compiled);
     auto *jit_module = executor->create_jit_module(std::move(data.module),
                                                    data.cuda_max_registers);
     try {

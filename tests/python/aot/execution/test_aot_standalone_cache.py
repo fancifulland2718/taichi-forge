@@ -75,9 +75,9 @@ def test_standalone_vulkan_reuses_unified_code_by_default(tmp_path, specialize):
     assert consume(5) == 0
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 @pytest.mark.parametrize("specialize", [True, False])
-def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, specialize):
+def test_standalone_llvm_reuses_only_verified_code_in_private_cache(tmp_path, specialize):
     @ti.real_func
     def value(i: ti.i32, bias: ti.i32) -> ti.i32:
         return i + bias
@@ -91,6 +91,20 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
     module.add_kernel(fill)
     archive = tmp_path / "fill.tcm"
     module.archive(str(archive))
+
+    @ti.kernel
+    def revised(data: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
+        for i in range(data.shape[0]):
+            data[i] = value(i, bias) + 3
+
+    # Republish the old implementation under a new name and replace the old
+    # public name. Identity follows the implementation and its bound facts.
+    moved = tmp_path / "next.tcm"
+    update = ti.aot.Module(artifact_format="unified-bc-library")
+    update.add_kernel(fill, name="retained")
+    update.add_kernel(revised, name="fill")
+    update.archive(str(moved))
+    arch = "cuda" if ti.cfg.arch == ti.cuda else "cpu"
     ti.reset()
 
     consumer = textwrap.dedent("""
@@ -101,25 +115,25 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
 
         path, bias = sys.argv[1], int(sys.argv[2])
         specialize = sys.argv[3] == "True"
-        with Runtime("cpu") as runtime, runtime.load_module(path) as library:
+        with Runtime(sys.argv[4]) as runtime, runtime.load_module(path) as library:
             with closing(runtime.ndarray("i32", (4,))) as data:
-                bound = library.kernel("fill").bind(data, Scalar("i32", bias))
+                bound = library.kernel(sys.argv[5]).bind(data, Scalar("i32", bias))
                 with bound.prepare(specialize=specialize, constant_args=(1,) if specialize else ()) as ready:
                     ready.submit().wait()
-                assert array("i", data.read()).tolist() == [bias + i for i in range(4)]
+                assert array("i", data.read()).tolist() == [bias + i + int(sys.argv[6]) for i in range(4)]
         assert not {"taichi", "taichi_forge"}.intersection(sys.modules)
     """)
     cache = tmp_path / "consumer cache"
 
-    def consume(tag, bias, enabled="1", directory=cache):
+    def consume(tag, bias, enabled="1", directory=cache, source=archive, name="fill", offset=0):
         trace = tmp_path / tag
         env = dict(os.environ, TI_OFFLINE_CACHE_FILE_PATH=str(directory), TI_COMPILE_PROFILE=str(trace))
         if enabled is None:
             env.pop("TI_OFFLINE_CACHE", None)
         else:
             env["TI_OFFLINE_CACHE"] = enabled
-        result = subprocess.run([sys.executable, "-c", consumer, str(archive), str(bias), str(specialize)],
-                                env=env, capture_output=True, text=True, timeout=90)
+        args = [sys.executable, "-c", consumer, str(source), str(bias), str(specialize), arch, name, str(offset)]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         with trace.with_suffix(".csv").open(encoding="utf8", newline="") as stream:
             rows = list(csv.DictReader(stream))
@@ -129,8 +143,9 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
 
         compiled = count("cpp.compile.kernel")
         active = enabled == "1" and bool(directory)
-        assert count("cpp.unified.cpu.capture_object") == int(active and compiled)
-        assert count("cpp.unified.cpu.restore_object") == int(active and not compiled)
+        stage = "cuda.{}_ptx" if arch == "cuda" else "cpu.{}_object"
+        assert count("cpp.unified." + stage.format("capture")) == int(active and compiled)
+        assert count("cpp.unified." + stage.format("restore")) == int(active and not compiled)
         return compiled
 
     assert consume("default", 7, None) == 1
@@ -139,7 +154,7 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
     assert consume("seed", 7) == 1
     original, = cache.rglob("*.tic")
     intact = original.read_bytes()
-    assert consume("repeat", 7) == 0
+    assert consume("repeat", 7, source=moved, name="retained") == 0
     assert original.read_bytes() == intact
     assert consume("changed", 13) == int(specialize)
     assert consume("disabled", 7, "0") == 1
@@ -150,7 +165,7 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
         original.write_bytes(other.read_bytes())
         assert consume("swapped", 7) == 1
     # An otherwise well-formed record with an inconsistent expansion size
-    # must miss before allocating a large buffer or handing bytes to ORC.
+    # must miss before allocating a large buffer or handing code to the backend.
     assert intact[:1] == b"Z"
     raw = zlib.decompress(intact[5:-64])
     assert len(raw) == int.from_bytes(intact[1:5], sys.byteorder) > len(intact) - 64
@@ -169,6 +184,7 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
     assert consume("damaged-object", 7) == 1
     original.write_bytes(b"incomplete")
     assert consume("repair", 7) == 1
+    assert consume("revised", 7, source=moved, offset=3) == 1
     assert consume("repaired", 7) == 0
 
     # Neither a warm entry nor an intact default implementation can vouch
@@ -184,7 +200,7 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
         reject = textwrap.dedent("""
             import sys
             from taichi_forge_runtime.aot import AotError, Runtime
-            with Runtime("cpu") as runtime, runtime.load_module(sys.argv[1]) as library:
+            with Runtime(sys.argv[2]) as runtime, runtime.load_module(sys.argv[1]) as library:
                 try:
                     library.kernel("fill")
                 except AotError as exc:
@@ -193,4 +209,4 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
                     raise AssertionError("warm compiler accepted a damaged helper")
         """)
         env = dict(os.environ, TI_OFFLINE_CACHE_FILE_PATH=str(cache), TI_OFFLINE_CACHE="1")
-        subprocess.run([sys.executable, "-c", reject, str(damaged)], env=env, check=True, timeout=90)
+        subprocess.run([sys.executable, "-c", reject, str(damaged), arch], env=env, check=True, timeout=90)

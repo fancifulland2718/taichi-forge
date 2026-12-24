@@ -30,6 +30,7 @@
 #include "taichi/system/profiler.h"
 #include "taichi/util/environ_config.h"
 #ifdef TI_WITH_CUDA
+#include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/runtime/cuda/kernel_launcher.h"
 #endif
 #ifdef TI_WITH_VULKAN
@@ -1244,37 +1245,63 @@ class UnifiedModule final : public aot::Module {
     nodes_.merge(nodes);
   }
 
+  std::string deployment_target() const {
+#ifdef TI_WITH_CUDA
+    if (arch() == Arch::cuda) {
+      auto &device = CUDAContext::get_instance();
+      return fmt::format(
+          "forge-unified-cuda-v1/{}/{}/{}/{}/{}/{}/{}/",
+          taichi::get_version_string(), taichi::get_commit_hash(),
+          taichi::get_forge_native_abi_revision(),
+          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+          device.get_mcpu(), device.get_mattrs());
+    }
+#endif
+    if (!arch_is_cpu(arch()))
+      return {};
+    static const auto host_target = [] {
+      auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+      if (!host) {
+        llvm::consumeError(host.takeError());
+        return std::string{};
+      }
+      return fmt::format(
+          "forge-unified-cpu-v3/{}/{}/{}/{}/{}/{}/{}/{}/",
+          taichi::get_version_string(), taichi::get_commit_hash(),
+          taichi::get_forge_native_abi_revision(),
+          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+          host->getTargetTriple().str(), host->getCPU(),
+          host->getFeatures().getString());
+    }();
+    return host_target;
+  }
+
+  bool reusable_llvm(const CompileConfig &cfg) const {
+    // Experimental product lowering changes the materialized IR. Leave its
+    // source reconstruction and validation on the ordinary path.
+    return arch_is_cpu(arch()) ||
+           (arch() == Arch::cuda && !library_->exact_products &&
+            cfg.offline_cache && !cfg.debug && runtime_.owns_unified_compiler());
+  }
+
   std::shared_ptr<KernelExecutionHandle> compile_entry(
       Program &program,
       const CompileConfig &cfg,
       const DeviceCapabilityConfig &caps,
       Kernel &kernel,
-      bool reusable_cpu,
+      bool reusable,
       std::function<std::unique_ptr<Kernel>()> restore) {
-    if (reusable_cpu && cfg.offline_cache && !cfg.debug &&
+    if (reusable && cfg.offline_cache && !cfg.debug &&
         runtime_.owns_unified_compiler()) {
       // The reader names a kernel by its verified closure, ABI and substituted
       // facts. The compilation manager adds config, capabilities and schema.
       // Never persist resource owners, launch handles or instance bindings.
-      static const auto target = [] {
-        auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
-        if (!host) {
-          llvm::consumeError(host.takeError());
-          return std::string{};
-        }
-        return fmt::format(
-            "forge-unified-cpu-v3/{}/{}/{}/{}/{}/{}/{}/{}/",
-            taichi::get_version_string(), taichi::get_commit_hash(),
-            taichi::get_forge_native_abi_revision(),
-            taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
-            host->getTargetTriple().str(), host->getCPU(),
-            host->getFeatures().getString());
-      }();
+      const auto target = deployment_target();
       if (target.empty())
         return program.compile_kernel_execution_handle(cfg, caps, kernel, restore);
       kernel.set_persistent_ir_identity(target + kernel.get_name());
       if (restore) {
-        restore = [read = std::move(restore)] {
+        restore = [read = std::move(restore), target] {
           auto full = read();
           full->set_persistent_ir_identity(target + full->get_name());
           return full;
@@ -1300,10 +1327,10 @@ class UnifiedModule final : public aot::Module {
     // Direct calls use the verified generic interface as well. A different
     // cache key retains its dynamic arguments instead of a bound fact set.
     if (trees.empty() && directory_.is_immutable() && absent.empty() && !cfg.print_ir &&
-        (arch_is_cpu(arch()) || (arch() == Arch::vulkan && cfg.offline_cache))) {
+        (reusable_llvm(cfg) || (arch() == Arch::vulkan && cfg.offline_cache))) {
       auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
                                                  *signature, {}, caps, trees);
-      return compile_entry(program, cfg, caps, *kernel, arch_is_cpu(arch()), read_source);
+      return compile_entry(program, cfg, caps, *kernel, reusable_llvm(cfg), read_source);
     }
     auto kernel = read_source();
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
@@ -1492,11 +1519,11 @@ class UnifiedModule final : public aot::Module {
     const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
     // Lookup already verified the immutable closure for this module. Probe
-    // the CPU compiler's code key (including selected helpers, ABI and
+    // the compiler's code key (including selected helpers, ABI and
     // bound facts) before expanding it again. Storage and unavailable inputs
     // still require instance-specific validation. Launch state stays local.
-    const bool reusable_cpu = arch_is_cpu(arch()) && inspectable && trees.empty();
-    if (!unbound && (reusable_cpu || (immutable_vulkan && cfg.offline_cache)))
+    const bool reusable = inspectable && trees.empty() && reusable_llvm(cfg);
+    if (!unbound && (reusable || (immutable_vulkan && cfg.offline_cache)))
       restore_source = read_source;
     auto declare = [&] {
       return LLVM::declare_unified_kernel(program, name, identity, *signature, bound_facts, caps, trees);
@@ -1685,7 +1712,7 @@ class UnifiedModule final : public aot::Module {
     } else {
       kernel = restore_source ? declare() : read_source();
     }
-    auto execution = compile_entry(program, cfg, caps, *kernel, reusable_cpu,
+    auto execution = compile_entry(program, cfg, caps, *kernel, reusable,
                                    std::move(restore_source));
     if (launcher_) {
       auto &data = dynamic_cast<const LLVM::CompiledKernelData &>(execution->compiled());

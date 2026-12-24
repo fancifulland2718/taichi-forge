@@ -207,9 +207,10 @@ std::string Kernel::get_or_create_kernel_key_for_cache(
                  ? get_hashed_offline_cache_key(config, caps,
                                                 const_cast<Kernel *>(this))
                  : "N" + context + "_" + get_name();
-  // Unified CPU cache files bind their contents to the request key. Keep
+  // Unified CPU and CUDA cache files bind their contents to the request key. Keep
   // this namespace separate from ordinary offline and producer objects.
-  if (source_ == Source::content_addressed_ir && arch_is_cpu(config.arch))
+  if (source_ == Source::content_addressed_ir &&
+      (arch_is_cpu(config.arch) || config.arch == Arch::cuda))
     key.front() = 'U';
   auto snapshot = std::make_unique<CacheKeyContext>(config, caps, *this);
   kernel_key_ = std::move(key);
