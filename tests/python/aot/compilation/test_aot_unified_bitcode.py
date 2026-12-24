@@ -5092,8 +5092,17 @@ def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
                 np.testing.assert_array_equal(values.to_numpy(), expected)
 
 
-@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, fast_math=True)
 def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
+    _check_guarded_helper_expansion(tmp_path, defer=True)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, fast_math=False)
+def test_unified_strict_gpu_keeps_helper_expansion_order(tmp_path):
+    _check_guarded_helper_expansion(tmp_path, defer=False)
+
+
+def _check_guarded_helper_expansion(tmp_path, *, defer):
     from contextlib import closing
 
     import numpy as np
@@ -5135,18 +5144,21 @@ def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
     with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
         kernel = loaded.kernel("step")
         with closing(runtime.ndarray("i32", (24,))) as x:
-            inlines = []
-            for epoch, (active, gain) in enumerate(((0, 2), (0, 3), (0, 4), (1, 5), (1, 6))):
+            def run(epoch, active, gain, constants):
                 values = np.arange(24, dtype=np.int32) + epoch
                 x.from_numpy(values)
                 bound = kernel.bind(x, Scalar("i32", active), Scalar("i32", gain))
-                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1, 2)) as call:
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=constants) as call:
                     call.submit().wait()
                 if active:
                     values[0] = gain + 40 * values.sum()
                 values[1] = values[0] if active else 7
                 np.testing.assert_array_equal(x.to_numpy(), values)
-                records = profile.records(include_python=False)
+                return profile.records(include_python=False)
+
+            inlines = []
+            for epoch, (active, gain) in enumerate(((0, 2), (0, 3), (0, 4), (1, 5), (1, 6))):
+                records = run(epoch, active, gain, (1, 2))
 
                 def calls(name):
                     return sum(int(row["calls"]) for row in records if row["path"].endswith(name))
@@ -5155,12 +5167,86 @@ def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
                     assert calls("cpp.unified.prepare.compile") == int(epoch in (0, 3, 4))
                     assert calls("check_forwarded_scalar") == int(epoch in (1, 4))
                 inlines.append(calls("cpp.unified.prepare.inline_helper"))
-            # Only the active path should inline the large effectful callee.
-            assert 0 < inlines[0] < inlines[3]
+            if defer:
+                # Only the active path should inline the large effectful callee.
+                assert 0 < inlines[0] < inlines[3]
+            else:
+                # Strict GPU calls expand the same helpers before folding either branch.
+                assert 0 < inlines[0] == inlines[3]
             if cpu:
                 # The CPU reuse proof observes the same disabled branch.
                 assert inlines[0] == inlines[1]
                 assert inlines[2] == 0
+
+            # Fix only gain. The same specialization must still respect a live flag
+            # and perform the write to x[0] exactly when the caller requests it.
+            for epoch, active in enumerate((0, 1, 0), start=5):
+                run(epoch, active, 7, (2,))
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False, fast_math=True)
+def test_unified_guarded_gpu_updates_keep_shared_atomics(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def update(rows: ti.types.ndarray(ti.i32, 2), lane: ti.i32):
+        # Unroll enough loads for the nested call to reach the deferral threshold.
+        value = rows[lane, 0]
+        for j in ti.static(range(1, 25)):
+            value += rows[lane, j]
+        rows[lane, 0] = value
+
+    @ti.real_func
+    def accumulate(rows: ti.types.ndarray(ti.i32, 2), counts: ti.types.ndarray(ti.i32, 1), lane: ti.i32):
+        for j in ti.static(range(40)):
+            update(rows, lane)
+        # Each lane owns its row, but all lanes contend for the same counter.
+        ticket = ti.atomic_add(counts[0], 1)
+        rows[lane, 0] += ticket
+
+    @ti.real_func
+    def guarded(rows: ti.types.ndarray(ti.i32, 2), counts: ti.types.ndarray(ti.i32, 1), lane: ti.i32, active: ti.i32):
+        if active:
+            accumulate(rows, counts, lane)
+
+    @ti.kernel
+    def step(rows: ti.types.ndarray(ti.i32, 2), counts: ti.types.ndarray(ti.i32, 1), active: ti.i32):
+        for lane in range(rows.shape[0]):
+            guarded(rows, counts, lane, active)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "atomic.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    n = 1024
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (n, 25))) as rows, closing(runtime.ndarray("i32", (1,))) as counts:
+            initial = np.arange(n * 25, dtype=np.int32).reshape(n, 25)
+            inlines = []
+            for active in (0, 1, 0):
+                rows.from_numpy(initial)
+                counts.from_numpy(np.array([5], dtype=np.int32))
+                bound = kernel.bind(rows, counts, Scalar("i32", active))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                inlines.append(sum(int(row["calls"]) for row in profile.records(include_python=False)
+                                   if row["path"].endswith("cpp.unified.prepare.inline_helper")))
+                assert counts.to_numpy()[0] == 5 + n * active
+                if active:
+                    result = rows.to_numpy()
+                    np.testing.assert_array_equal(result[:, 1:], initial[:, 1:])
+                    tickets = result[:, 0] - initial[:, 0] - 40 * initial[:, 1:].sum(axis=1)
+                    np.testing.assert_array_equal(np.sort(tickets), np.arange(n) + 5)
+                else:
+                    np.testing.assert_array_equal(rows.to_numpy(), initial)
+            assert 0 < inlines[0] < inlines[1]
 
 
 @pytest.mark.parametrize("writes", [False, True])
