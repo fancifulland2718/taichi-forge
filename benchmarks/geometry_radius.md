@@ -266,6 +266,38 @@ position upload, movement, construction, both accumulations, confirmation
 and synchronization. Per-row inspection and numeric checks run outside
 timing. These measurements cover same-cell motion after warm-up.
 
+## Estimating directory rebuild cost
+
+Run `python -m benchmarks.geometry_radius_rebuild cuda --reps 24` with
+cuda, cpu or vulkan. The 1,024-point cycle starts at the last frame and
+uses 16 frames. Eight independent groups each have a center that crosses
+x = 0 every frame and two fixed endpoints at x = −1 and x = 1. The
+center alternates between ±1/64, so its open unit ball switches endpoints.
+The remaining 1,000 points move within their cells. Group labels, signed
+source IDs, input order and weights are identical across both runs.
+
+Both runs upload each frame and call `move` normally. The control then
+repeats the directory installation on the current snapshot. This repeats
+encoding, sorting and range construction without another position copy.
+Each run builds ordered rows once, executes the same two accumulations and
+checks the final status. The benchmark counts actual installations. It
+checks every row against all pairs during warm-up and checks every frame's
+total and both outputs after each timed cycle. The retained output arrays
+are for verification only and require 2 × 16 × 1,024 × 4 bytes.
+
+After warm-up the benchmark alternates execution order between pairs.
+It reports the extra time divided by normal time **within each pair**.
+The second installation can benefit from warm data or change the cost of
+later work. This difference estimates the marginal cost of a redundant
+installation. It cannot establish what a reuse policy would save.
+
+Revisit bounded reuse only if rebuilding consistently dominates a
+representative full cycle in both execution orders. Include checks for
+motion of both endpoints, radius growth, reordering and group changes,
+extra candidate storage, and filtering at the current positions in the
+caller's arithmetic. Any proposed policy needs its own end-to-end
+comparison and the same rejection and recovery checks.
+
 ## Occupied voxels
 
 `v = m.voxel_groups()` reads the current directory into independent,
