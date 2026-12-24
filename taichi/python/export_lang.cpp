@@ -70,6 +70,7 @@
 #include "taichi/program/storage_view.h"
 #include "taichi/python/export_storage_view.h"
 #include "taichi/python/export_vulkan_ray_program.h"
+#include "taichi/python/export_torch_cuda.h"
 #include "taichi/python/export_torch_vulkan.h"
 #include "taichi/python/export_external_cuda_call.h"
 #include "taichi/program/vulkan_ray_program.h"
@@ -1677,6 +1678,7 @@ void export_lang(py::module &m) {
               has_snode_tree_dependencies);
 
   export_vulkan_ray_program(m);
+  export_torch_cuda(m);
   export_torch_vulkan(m);
   export_external_cuda_call(m);
   py::class_<VulkanRayInstanceInfo>(m, "VulkanRayInstanceInfo")
@@ -8202,6 +8204,13 @@ void export_lang(py::module &m) {
            &LaunchContextBuilder::set_struct_arg<double>)
       .def("set_arg_external_array_with_shape",
            &LaunchContextBuilder::set_arg_external_array_with_shape)
+      .def("_set_arg_cuda_array",
+           [](LaunchContextBuilder &ctx, const std::vector<int> &arg_id,
+              uintptr_t ptr, uint64 size, const std::vector<int64> &shape) {
+             ctx.set_arg_external_array_with_shape(arg_id, ptr, size, shape, 0);
+             ctx.set_array_device_allocation_type(
+                 arg_id, LaunchContextBuilder::DevAllocType::kCudaDevicePointer);
+           })
       .def("set_arg_external_array_fortran",
            &LaunchContextBuilder::set_arg_external_array_fortran)
       .def("set_arg_argpack", &LaunchContextBuilder::set_arg_argpack)

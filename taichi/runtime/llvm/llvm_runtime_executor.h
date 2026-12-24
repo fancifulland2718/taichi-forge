@@ -156,6 +156,13 @@ class LlvmRuntimeExecutor {
 
   Device *get_compute_device();
 
+#ifdef TI_WITH_CUDA
+  // Under the Program submission guard. The alias keeps the allocation
+  // generation and its CUDA device alive independently of this executor.
+  std::shared_ptr<void> retain_cuda_array(DeviceAllocation allocation,
+                                          std::size_t bytes);
+#endif
+
   HostMemoryPoolStats get_host_memory_pool_stats() const;
 
   // Lazily creates the host scheduler for CPU execution. CUDA/AMDGPU callers

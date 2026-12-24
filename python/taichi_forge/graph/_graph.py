@@ -23,7 +23,7 @@ from taichi_forge._contracts import (
 from taichi_forge.aot.utils import produce_injected_args_for_graph
 from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy, _RotatingChoicePolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
-from taichi_forge.lang import enums, impl, kernel_impl, ops
+from taichi_forge.lang import _torch_saved, enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
 from taichi_forge.lang._storage_view import (
     DenseNdarrayView,
@@ -5946,6 +5946,13 @@ class _GraphRunContext:
                             "on CPU, CUDA, and Vulkan"
                         )
                     view = v if isinstance(v, DenseNdarrayView) else ndarray_view(v)
+                    # Managed CUDA imports are replay-only. Asking for capture
+                    # first would raise on every one-shot borrow.
+                    if getattr(view, "_cuda_dlpack", False):
+                        flattened[k] = (
+                            view, view._runtime_storage_argument("graph_replay", "replay")
+                        )
+                        continue
                     try:
                         runtime_argument = view._runtime_storage_argument(
                             ndarray_consumer, ndarray_mode
@@ -13002,6 +13009,65 @@ class _GraphBindingVersion:
     submission_guards: tuple = ()
 
 
+def _saved_collective_reader(nodes, name):
+    """Prove a flat CUDA argument read-only for the save guard alone."""
+    if len(nodes) != 1 or not isinstance(nodes[0], _CompiledCGraphNode):
+        return False
+    node = nodes[0]
+    if (
+        node.parallel_backend != "cuda"
+        or node.source_native_count
+        or node.temporary_actions
+        or node.composer_applied_groups
+        or node.parallel_dispatch_groups
+        or node.physical_dispatch_count != node.dispatch_count
+        or len(node.recording_dispatches) != node.dispatch_count
+        or not isinstance(node.ir_node, SequentialRegion)
+        or len(node.ir_node.children) != node.dispatch_count
+    ):
+        return False
+    # A local collective can obscure reads in Graph IR. Use the same
+    # per-slot write proof as eager borrowing, across *every* occurrence.
+    # Never change IR effects, parallel admission or scheduling metadata.
+    opaque_use = False
+    prog = impl.get_runtime().prog
+    for ir, record in zip(node.ir_node.children, node.recording_dispatches):
+        if (
+            not isinstance(ir, DispatchNode)
+            or record.dispatch_packet is not None
+            or ir.bounded_domain is not None
+            or len(ir.bindings) != len(record.args)
+        ):
+            return False
+        for slot, (binding, arg) in enumerate(zip(ir.bindings, record.args)):
+            if binding.name != arg.name or arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR):
+                return False
+            if arg.name != name:
+                continue
+            if arg.tag != ArgKind.NDARRAY or not _torch_saved.read_only(prog, record.kernel, (slot,)):
+                return False
+            opaque_use |= ir.opaque
+    return opaque_use
+
+
+def _check_saved_graph_value(value, *, reader=False):
+    from taichi_forge.lang.device_extent import DeviceExtent
+
+    if isinstance(value, Ndarray):
+        _torch_saved.check_array(value, reader=reader)
+    elif isinstance(value, DenseNdarrayView):
+        _torch_saved.check_view(value, value._runtime_prog, reader=reader)
+    elif isinstance(value, DeviceExtent):
+        _torch_saved.check_array(value.state, reader=reader)
+    elif isinstance(value, ArgPack):
+        for _, member in value.items:
+            _check_saved_graph_value(member, reader=reader)
+    elif isinstance(value, ProviderOwnedNdarrayBinding):
+        if value._runtime_prog.config().arch == _ti_core.Arch.cuda:
+            start, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
+            _torch_saved.check((start, start + size), reader=reader)
+
+
 def _graph_submission_guards(arguments):
     # Only volatile access rights are checked at replay. Stable storage/shape
     # proofs remain in the BindingVersion. Shared aliases deduplicate by owner.
@@ -13994,6 +14060,7 @@ class _GraphSpec:
                 for node in self.nodes
             )
         )
+        self._saved_read_only = None
         self.runtime_arg_names = all_runtime_arg_names.difference(
             (
                 *self.fixed_runtime_args,
@@ -14413,7 +14480,7 @@ class _GraphSpec:
             return ()
         return tuple(observations)
 
-    def _binding_value_volatile_reason(self, name, value):
+    def _binding_value_volatile_reason(self, name, value, *, allow_dlpack=False):
         from taichi_forge.lang.device_extent import DeviceExtent
 
         if isinstance(value, ArgPack):
@@ -14453,21 +14520,31 @@ class _GraphSpec:
             # Compact program-owned storage has an immutable descriptor and
             # native owner-generation checks, just like GraphMemory bindings.
             # Freeze its flattened argument at publication instead of rebuilding
-            # Field layout metadata on every replay. Affine/external cases keep
-            # the existing conservative path.
+            # Field layout metadata on every replay.
             description = (
                 value.description
                 if isinstance(value, DenseNdarrayView)
                 else describe_storage(value)
             )
             descriptor = description.descriptor
+            props = description.properties
             if (
                 descriptor is not None
-                and descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload")
-                and description.properties["compact_contiguous"]
-                and description.properties["ndarray_abi_compatible"]
+                and props["compact_contiguous"]
+                and props["ndarray_abi_compatible"]
             ):
-                return None
+                if descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload"):
+                    return None
+                if allow_dlpack and descriptor.owner_kind == "kExternalManaged":
+                    from taichi_forge.interop._dlpack import ExternalDenseView
+
+                    # The import pins a generation and layout, not live access.
+                    # Keep both the close guard and per-launch native lease.
+                    if (
+                        type(value) is ExternalDenseView
+                        and value._graph_submission_guard is not None
+                    ):
+                        return None
             return f"volatile_dense_storage:{name}"
         if isinstance(value, Matrix) and value.is_host_access:
             return f"volatile_host_matrix:{name}"
@@ -14611,8 +14688,16 @@ class _GraphSpec:
                 reason = self._binding_value_volatile_reason(name, value)
                 if reason is not None:
                     blockers.append(reason)
+        # Only ordinary single invocations consume the checked replay
+        # argument. Retained capture executors require a stronger contract.
+        allow_dlpack = (
+            entrypoint in ("Graph.bind", "GraphBindingSet.update")
+            and getattr(self, "_binding_executor_factory", None) is None
+        )
         for name, value in zip(self.binding_plan.public_names, slot_values):
-            reason = self._binding_value_volatile_reason(name, value)
+            reason = self._binding_value_volatile_reason(
+                name, value, allow_dlpack=allow_dlpack
+            )
             if reason is not None:
                 blockers.append(reason)
 
@@ -14723,6 +14808,32 @@ class _GraphSpec:
         self._binding_statistics["raw_replay_validations"] += 1
         self._validate_runtime_arg_names(args, entrypoint)
 
+    def _check_saved_writes(self, arguments):
+        # Publish-time validation cannot see future autograd saves. Cache
+        # names only, then resolve aliases from this exact invocation frame.
+        if self._saved_read_only is None:
+            accesses = _graph_public_resource_accesses(
+                self.pre_optimization_ir_root,
+                self.runtime_arg_names.union(self.fixed_runtime_args, self.derived_runtime_arg_names),
+            )
+            self._saved_read_only = frozenset(
+                name for name, access in accesses.items() if access == (True, False)
+            )
+        for name, value in arguments.items():
+            if name not in self._saved_read_only:
+                try:
+                    _check_saved_graph_value(value)
+                except _torch_saved.ReservedWriteError:
+                    if not isinstance(value, (Ndarray, DenseNdarrayView)) or not _saved_collective_reader(
+                        self.nodes, name
+                    ):
+                        raise
+                    # Active external writers exclude even proven readers.
+                    _check_saved_graph_value(value, reader=True)
+                    self._saved_read_only = self._saved_read_only.union((name,))
+            elif _torch_saved._external_writes:
+                _check_saved_graph_value(value, reader=True)
+
     def prepare_invocation(
         self,
         args,
@@ -14742,6 +14853,8 @@ class _GraphSpec:
                 raise TaichiRuntimeError(
                     "Fast Graph BindingVersion unexpectedly requires a lane overlay"
                 )
+            if _torch_saved._live and entrypoint != "Graph.submit_batch":
+                self._check_saved_writes(binding_version.execution_arguments)
             self._binding_statistics["version_fast_replays"] += 1
             return _PreparedGraphInvocation(
                 binding_version.execution_arguments,
@@ -14771,6 +14884,8 @@ class _GraphSpec:
         self._validate_bound_runtime_args(prepared.arguments)
         for guard in _graph_submission_guards(prepared.arguments):
             guard()
+        if _torch_saved._live:
+            self._check_saved_writes(prepared.arguments)
         if binding_version is None:
             return prepared
         return _PreparedGraphInvocation(
@@ -23870,6 +23985,11 @@ class Graph:
                 else:
                     instances = (self._instance, self._instance)
                     lane_indices = (0, 0)
+                # Both published frames are immutable and fast-qualified.
+                # Reject a conflict in the second before launching the first.
+                if _torch_saved._live:
+                    for version in batch.versions:
+                        self._spec._check_saved_writes(version.execution_arguments)
                 for instance in dict.fromkeys(instances):
                     lease = instance.acquire_exclusive_internal_storage()
                     if lease is not None:

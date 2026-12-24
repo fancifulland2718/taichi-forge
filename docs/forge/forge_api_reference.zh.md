@@ -1024,6 +1024,28 @@ compiled Graph 可安全绑定两种合格 layout。
 
 返回 view 可作为兼容 ndarray kernel argument，支持 `close()` 与 context-manager 协议。它会让 DLPack capsule owner 在 in-flight work 完成前保持存活，runtime reset 后调用 `close()` 仍然安全。
 
+### `ti.interop.launch_torch_batch(commands)`
+
+按顺序提交一组 `(kernel, args)`。无返回值的普通 CUDA 内核借用当前设备上由 Torch 分配的连续张量。每批在调用流与 Forge 默认流间建立双向依赖。调用方负责打包、自动微分和保存反向所需状态。不支持的布局和图捕获会报错。
+
+Forge 指针写入不会更新 Torch 版本计数。反向所需的字节在最后一次使用前须保持只读，包括无梯度输入与其别名。详见[何时可以复用存储](zero_copy_interop.zh.md#什么时候能再次写入视图)。
+
+### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
+
+用在 Torch 前向操作周围，保护反向所需的 CUDA 存储。默认借用，只有命中显式指定缓冲区的保存值才会复制。用返回对象的 `consume()` 或 `consume(pipeline=pipe)` 交接反向读取。用 `reads=(late,)` 在同一阶段借用后到的标签或上游梯度。额外输入只在该阶段读取，不会加入保存值快照。Python JIT Graph 提交会检查当前绑定中的潜在写入。等待执行票据不会解除保存值保护。见[保存值和流依赖](zero_copy_interop.zh.md#自动保护反向所需的值)。
+
+### `ti.interop.torch_cuda_view(array)`
+
+为合格的 Forge CUDA ndarray 创建固定的 Torch 别名，绑定原分配，不复制数据。准备视图不安排流等待。非默认流请配合交接作用域，存储替换后重新准备。见[生命周期和支持范围](zero_copy_interop.zh.md#用-torch-处理-forge-自有数组)。
+
+### `ti.interop.torch_cuda_access(*tensors)`
+
+在普通 Forge CUDA 提交之间使用 Torch 消费结果。可传入 Torch 张量、已准备的 Forge 视图或合格的原生数组。若包含原生数组，进入时按参数顺序返回 Torch 张量元组。把全部外部工作提交到当前 Torch 流。退出作用域时，后续 Forge 工作等待该流，包括异常退出前已提交的工作。
+
+### `ti.interop.torch_cuda_pipeline()`
+
+在一个作用域内按张量字节范围安排跨流等待。使用 `pipe.launch_batch(commands)` 提交严格借用的内核，`pipe.apply(operation, *inputs)` 接收只读 Torch 算子新分配的单个张量，`pipe.access(reads=(), writes=())` 声明已有缓冲区的访问。退出时将完成依赖交给 Forge 和调用流。见[分阶段提交示例与限制](zero_copy_interop.zh.md#只在数据冲突时等待外部阶段)。
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor 入口。当前 `provider=None` 与

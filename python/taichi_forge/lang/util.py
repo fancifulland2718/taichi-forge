@@ -1,6 +1,8 @@
 import functools
+from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+from threading import local
 import traceback
 import warnings
 
@@ -377,11 +379,50 @@ def warning(msg, warning_type=UserWarning, stacklevel=1, print_stack=True):
 _declaration_traceback = ContextVar("_declaration_traceback", default=None)
 
 
+_traceback_state = local()
+
+
+@contextmanager
+def _reuse_traceback_formatting():
+    """Share formatted lines only within one synchronous batch on this thread."""
+    previous = getattr(_traceback_state, "cache", None)
+    cache = {}
+    _traceback_state.cache = cache
+    try:
+        yield
+    finally:
+        _traceback_state.cache = previous
+        cache.clear()
+
+
+class _BatchStack(traceback.StackSummary):
+    def __init__(self, frames, cache):
+        super().__init__(frames)
+        self._cache = cache
+
+    def format_frame_summary(self, frame_summary, **kwargs):
+        # extract_stack supplies a single source line, no locals or column
+        # ranges. Include the current text even for generated code. Never
+        # retain a frame, code object or FrameSummary in the batch cache.
+        frame = frame_summary
+        key = (frame.filename, frame.lineno, frame.name, frame.line)
+        text = self._cache.get(key)
+        if text is None:
+            text = super().format_frame_summary(frame, **kwargs)
+            if text is not None and len(text) <= 4096 and len(self._cache) < 128:
+                self._cache[key] = text
+        return text
+
+
 def get_traceback(stacklevel=1):
     declaration = _declaration_traceback.get()
     if declaration is not None:
         return declaration
     s = traceback.extract_stack()[: -1 - stacklevel]
+    cache = getattr(_traceback_state, "cache", None)
+    if cache is not None and hasattr(traceback.StackSummary, "format_frame_summary"):
+        # Keep extraction, ordering and repeated-frame folding in traceback.
+        return "".join(_BatchStack(s, cache).format())
     return "".join(traceback.format_list(s))
 
 

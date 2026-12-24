@@ -1277,6 +1277,28 @@ Imports a qualified DLPack producer as a managed, strict zero-copy `ExternalDens
 
 The returned view can be used as a compatible ndarray kernel argument and supports `close()` plus the context-manager protocol. It keeps the DLPack capsule owner alive through in-flight work and remains safe to close after runtime reset.
 
+### `ti.interop.launch_torch_batch(commands)`
+
+Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow compact Torch-owned tensors on the current device. Each batch orders the caller stream and the Forge default stream in both directions. The caller handles packing, autograd and saved values. Unsupported layouts and capture raise.
+
+Forge pointer writes bypass Torch version counters. Keep every alias of bytes needed by backward read-only until the last use, including non-gradient inputs. See [when storage can be reused](zero_copy_interop.en.md#when-can-i-write-to-a-view-again).
+
+### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
+
+Wrap Torch forward operations to protect CUDA storage needed by backward. Borrow by default, or snapshot saves overlapping explicitly selected buffers. Use the returned object's `consume()` or `consume(pipeline=pipe)` for backward reads. Pass `reads=(late,)` to borrow late labels or upstream gradients in the same stage. These inputs are read only during this stage and add no snapshots. Python JIT Graph submissions check possible writes through the current bindings. Waiting on a ticket does not release a saved value. See [saved values and stream dependencies](zero_copy_interop.en.md#protecting-values-needed-for-backward).
+
+### `ti.interop.torch_cuda_view(array)`
+
+Prepare a fixed Torch alias of an eligible Forge CUDA ndarray without copying. This pins the original allocation and does not order streams. Use a handoff scope on non-default streams. Prepare a new view after storage replacement. See [lifetime and supported storage](zero_copy_interop.en.md#using-torch-on-forge-owned-arrays).
+
+### `ti.interop.torch_cuda_access(*tensors)`
+
+Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass Torch tensors, prepared views or eligible native arrays. With any native array, entry yields a tuple of Torch tensors in argument order. Keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
+
+### `ti.interop.torch_cuda_pipeline()`
+
+Order cross-stream dependencies by tensor byte range within a scope. Use `pipe.launch_batch(commands)` for strict kernel borrowing, `pipe.apply(operation, *inputs)` for a read-only Torch operation returning one fresh tensor, and `pipe.access(reads=(), writes=())` to declare access to existing buffers. Exit joins outstanding work on Forge and the entering stream. See [staged submission and limitations](zero_copy_interop.en.md#deferring-waits-until-stages-conflict).
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor entry point. `provider=None` and
