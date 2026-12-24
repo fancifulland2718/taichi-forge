@@ -1561,6 +1561,13 @@ class UnifiedModule final : public aot::Module {
             if (guard)
               inputs.guards.emplace(slot, *guard);
           }
+          if (arch_is_cpu(arch()) && !cfg.debug &&
+              declaration->autodiff_mode == AutodiffMode::kNone &&
+              !ports.forwarded_scalars.empty()) {
+            auto &hints = forwarded_[name];
+            for (int slot : ports.forwarded_scalars)
+              hints.try_emplace(std::vector<int>{slot});
+          }
           for (const auto &[slot, array] : ports.arrays) {
             const auto it = declaration->nested_parameters.find({slot});
             TI_ERROR_IF(it == declaration->nested_parameters.end(),

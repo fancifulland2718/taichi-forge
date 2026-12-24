@@ -335,6 +335,14 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
         if (!call->use_empty()) {
           const int slot = literal(call->getArgOperand(2));
           const auto guard = fn.arg_size() == 1 ? scalar_guard(bb) : std::nullopt;
+          // Inspect the call frame before private stores are promoted to SSA.
+          // This also covers deferred entries with no unbound numerical IR.
+          if (fn.arg_size() == 1)
+            for (auto *user : call->users())
+              if (llvm::isa<llvm::StoreInst>(user)) {
+                summary.forwarded_scalars.insert(slot);
+                break;
+              }
           auto [it, first] = summary.scalars.emplace(slot, guard);
           if (!first && it->second != guard)
             it->second.reset();

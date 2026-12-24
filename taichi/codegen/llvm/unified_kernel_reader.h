@@ -45,6 +45,8 @@ struct UnifiedArgumentReads {
   // guard means the argument must participate whenever selected.
   using Guard = std::pair<int, bool>;
   std::map<int, std::optional<Guard>> scalars;
+  // Cost hint only. Reuse still requires a proof on the bound body.
+  std::set<int> forwarded_scalars;
   std::map<int, Array> arrays;
 };
 
