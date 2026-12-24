@@ -1271,3 +1271,138 @@ def test_after_policy_borrows_frame_until_actual_last_read(placement, delay):
     assert monitor.query() and len(held) == 9
     for i, obs in enumerate(held):
         np.testing.assert_array_equal(obs.cpu(), i)
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reported_reset_preserves_live_frames_and_overlapping_commands(graph):
+    torch = _torch()
+    pair, force = _state()
+    worker, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    calls, observations = [], []
+
+    def reset(ids):
+        assert torch.cuda.current_stream() == torch.cuda.default_stream()
+        calls.append(ids)
+        for i in ids:
+            force[i, 0] = -7
+            pair.position[i, 0] = 40 + i
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, delay=2, command_slots=3, graph=graph) as link:
+        for i in range(2):
+            with link.sample() as frame:
+                with torch.cuda.stream(worker), link.write(frame) as cmd:
+                    cmd.u.fill_(i + 1)
+                with torch.cuda.stream(reader), frame.read() as obs:
+                    torch.cuda._sleep(1_000_000)
+                    observations.append(obs.q.clone())
+            assert link.advance(lambda: None)
+        with torch.cuda.stream(worker):
+            done = np.array([False, False, True, False, True, False])
+            assert link.reset_worlds(done, reset) == (2, 4)
+            assert torch.cuda.current_stream() == worker
+        assert (link.tick, link.pending, link.generation) == (2, 2, (1, 0))
+        with link.sample() as frame:
+            with link.write(frame) as cmd:
+                cmd.u.fill_(3)
+        assert not link.advance(lambda: False)
+        assert (force[4, 0], force[1, 0], force[2, 0]) == (-7, 1, -7)
+        with pytest.raises(RuntimeError, match="retry"):
+            link.reset_worlds((1,), reset)
+        assert link.advance(lambda: True)
+        assert link.reset_worlds(np.array([5, 1], dtype=np.int32), reset) == (5, 1)
+        assert link.generation == (1, 1)
+        for _ in range(2):
+            with link.sample() as frame:
+                link.cancel(frame)
+            assert link.advance(lambda: None)
+        assert (force[4, 0], force[1, 0]) == (3, -7)
+        assert (link.applied, link.scatter_bytes, link.submitted) == (2, 8, 3)
+    assert calls == [(2, 4), (5, 1)]
+    for observed in observations:
+        np.testing.assert_array_equal(observed.cpu(), [[12, 13], [3, 4]])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reported_reset_validates_before_mutation_and_never_polls_devices():
+    torch = _torch()
+    pair, force = _state()
+    calls = []
+
+    class DeviceOnly:
+        @property
+        def device(self):
+            return "cuda"
+
+        def __iter__(self):
+            pytest.fail("must not iterate device data")
+
+    def reset(ids):
+        calls.append(ids)
+        with pytest.raises(RuntimeError, match="reset"):
+            link.reset_worlds(ids, reset)
+        if len(calls) == 1:
+            raise LookupError("restore")
+        return len(calls) > 2
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force)) as link:
+        for bad in (
+            np.ones(2, bool),
+            np.zeros((6, 1), bool),
+            np.array([1.0, 4.0]),
+            np.array([4, 4]),
+            np.ma.array([1], mask=True),
+            np.array([3, 6]),
+            [True, False],
+            [-1],
+        ):
+            with pytest.raises(ValueError):
+                link.reset_worlds(bad, reset)
+        for bad in (
+            DeviceOnly(),
+            torch.ones(6, device="cuda", requires_grad=True),
+            torch.zeros(6, device="cuda", dtype=torch.bool),
+        ):
+            with pytest.raises(TypeError, match="host"):
+                link.reset_worlds(bad, reset)
+        with pytest.raises(TypeError, match="callback"):
+            link.reset_worlds([1], None)
+        assert link.reset_worlds(np.zeros(6, bool), reset) == link.reset_worlds([], reset) == ()
+        assert calls == []
+        with pytest.raises(LookupError):
+            link.reset_worlds([1], reset)
+        with pytest.raises(RuntimeError, match="rejected"):
+            link.reset_worlds([1], reset)
+        with pytest.raises(RuntimeError, match="rejected"):
+            link.reset_worlds([1], lambda group: np.bool_(False))
+        assert link.generation == (0, 0)
+        with link.sample() as frame:
+            assert link.reset_worlds([1], reset) == (1,)
+            with pytest.raises(ValueError, match="Stale"), link.write(frame):
+                pass
+            link.cancel(frame)
+        assert link.generation == (0, 1)
+        assert link.advance(lambda: None)
+        assert calls == [(1,)] * 3
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reset_schedule_accepts_host_mask_and_retries_same_boundary():
+    _torch()
+    pair, force = _state()
+    ids = []
+    queries = []
+
+    def report(tick):
+        queries.append(tick)
+        return np.array([False, True, True, False, False, False]) if tick == 0 else None
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), reset_at=report, reset=ids.append) as link:
+        with link.sample() as frame:
+            with link.write(frame) as cmd:
+                with pytest.raises(RuntimeError, match="active"):
+                    link.reset_worlds([1], ids.append)
+                cmd.u.fill_(3)
+        assert not link.advance(lambda: False)
+        assert link.advance(lambda: True)
+        assert (ids, queries, link.generation) == ([(1, 2)], [0], (0, 1))

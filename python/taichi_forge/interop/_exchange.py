@@ -702,11 +702,14 @@ class TorchCudaExchange:
         self._pending[target] = None
         self.cancelled += 1
 
-    def invalidate(self, worlds):
-        """Drop old-generation rows only. The application owns physical reset."""
+    def _check_reset(self):
         self._check()
         if self._writing or self._applied or self._retrying:
             raise RuntimeError("Finish the active command or retry first")
+
+    def invalidate(self, worlds):
+        """Drop old-generation rows only. The application owns physical reset."""
+        self._check_reset()
         rows = set(_rows(worlds, max(self.worlds) + 1))
         if not rows.issubset(self.worlds):
             raise ValueError("Expected selected worlds")
@@ -714,6 +717,50 @@ class TorchCudaExchange:
 
     def _next_generation(self, rows):
         return tuple(g + (w in rows) for g, w in zip(self.generation, self.worlds))
+
+    def reset_worlds(self, worlds, reset):
+        """Apply a host-reported reset at an accepted boundary, without polling.
+
+        Pass unique world IDs or a NumPy boolean mask in physical world
+        order. The application callback receives a tuple on the owner stream.
+        Only a successful reset advances selected generations. Return the IDs
+        passed to the callback, or () for an empty group. Deliver each event
+        once, outside callbacks and retries. No command or tick is consumed.
+        """
+        self._check_reset()
+        if not callable(reset):
+            raise TypeError("Expected a reset callback")
+        self._in_callback = True
+        try:
+            return self._apply_reset(worlds, reset)
+        finally:
+            self._in_callback = False
+
+    def _apply_reset(self, worlds, reset):
+        if isinstance(worlds, np.ndarray):
+            if worlds.ndim != 1 or np.ma.isMaskedArray(worlds):
+                raise ValueError("Expected one-dimensional world IDs or a full boolean mask")
+            if worlds.dtype.kind == "b":
+                if len(worlds) != self._world_count:
+                    raise ValueError("Expected a boolean mask in physical world order")
+                worlds = np.flatnonzero(worlds)
+            elif worlds.dtype.kind not in "iu":
+                raise ValueError("Expected integer world IDs or a boolean mask")
+            ids = tuple(worlds.tolist())
+        else:
+            if hasattr(worlds, "device") or hasattr(worlds, "__cuda_array_interface__"):
+                raise TypeError("Expected host world IDs or a NumPy mask")
+            ids = tuple(worlds)
+        if not ids:
+            return ()
+        _rows(ids, self._world_count)
+        generation = self._next_generation(set(ids))
+        with self._cuda.stream(self._owner):
+            result = reset(ids)
+            if result is False or (isinstance(result, np.bool_) and not result):
+                raise RuntimeError("Application reset rejected")
+        self._generation = generation
+        return ids
 
     def _begin_tick(self):
         # The accepted boundary survives policy failures, exceptions in the
@@ -723,14 +770,8 @@ class TorchCudaExchange:
         self._in_callback = True
         try:
             worlds = self._reset_at(self._tick)
-            ids = () if worlds is None else tuple(worlds)
-            if ids:
-                _rows(ids, self._world_count)
-                generation = self._next_generation(set(ids))
-                with self._cuda.stream(self._owner):
-                    if self._reset(ids) is False:
-                        raise RuntimeError("Application reset rejected")
-                self._generation = generation
+            if worlds is not None:
+                self._apply_reset(worlds, self._reset)
             self._reset_tick = self._tick
         finally:
             self._in_callback = False
