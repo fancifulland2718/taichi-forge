@@ -17,10 +17,11 @@ Storage description 不承诺每个 consumer 都能执行所有 layout。每个 
 | 入口 | 用途 | Copy 策略 |
 | --- | --- | --- |
 | `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | 通过 ndarray kernel ABI 查看合格的 Forge Ndarray 或 root-dense Field storage。 | 严格 zero-copy；layout 不支持时失败。 |
-| `ti.interop.from_external(source, provider="dlpack", ...)` | 通过通用 managed-storage 协议适配 external tensor。 | 严格 zero-copy；当前 tensor provider 为 DLPack。 |
+| `ti.interop.from_external(source, ...)` | CPU 和 CUDA 适配 DLPack 张量，Vulkan 适配已打开共享会话中的 Torch 别名。 | 严格零复制。 |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | 受管 DLPack import 的兼容名称。 | 与 `from_external()` 相同的严格合同；拒绝 `copy=True` 和跨设备 materialization。 |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | 把 Vulkan 导出的 memory 与 binary semaphore 导入 CUDA runtime。 | 严格 zero-copy；没有 staging fallback。 |
 | `ti.interop.import_vulkan_cuda_allocation(...)` | 上述入口的 provider-specific 兼容名称。 | 合同相同。 |
+| `ti.interop.import_external_allocation("vulkan", descriptor, ready_gate=gate)` | 导入 Win32 Vulkan 生产者的缓冲区，供固定的独立 Vulkan 执行域使用。 | 需要原生就绪检查和两个二进制信号量，不回退到暂存。 |
 | `ti.interop.capabilities()` | 同时查询旧 DLPack capability shape 与 provider-scoped capability。 | 只读 capability query。 |
 | 既有 NumPy、PyTorch、Paddle kernel 参数 | 保持已有应用源码兼容。 | 可资格验证时使用 direct path，否则保留既有 copy fallback 行为。 |
 | `canvas.set_image(image)` | 提交普通图像输入。 | 合格的 CUDA 图像自动使用 CUDA-Vulkan shared storage，否则使用既有 device/host staging。 |
@@ -76,6 +77,22 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 使用同一主机线程与同一 CUDA 设备，运行时重置前关闭交换。传输默认使用预绑定的 JIT Graph，
 `graph=False` 使用普通 Kernel。两者都可配合[独立 CUDA 物理执行域](#在独立-cuda-执行域中推进物理)，
 包括同一 Program 上准备好的 AOT 计划。仍不支持 Vulkan 和外部 CUDA Graph 捕获。
+
+### 如何选择 Vulkan 交接方式
+
+可以在初始化前声明 `TorchCudaExchangeSpec`。绑定需要 CUDA Program 和相容的 Field。
+即使选中同一块 GPU，Vulkan Program 也会拒绝此绑定。指定后端时可用
+`enable_fallback=False`，初始化后查询 `ti.interop.capabilities()["providers"]`。
+
+| 接口 | 交接范围 | 应用责任与限制 |
+| --- | --- | --- |
+| `torch_vulkan` | Vulkan Program 向一条非捕获的 Torch CUDA 流共享专用缓冲区，一对二进制信号量为整组排序。在 `session.vulkan_access()` 内可把预备别名用于 Program 队列上的普通内核或 Graph 回放。 | 先查 `candidate`，打开缓冲区时再验证句柄、设备 UUID 和上下文。归还前须汇合其他使用流。独立 Graph 执行域拒绝这些别名。 |
+| `vulkan_cuda` | CUDA Program 导入外部 Vulkan 生产者的专用内存。同步模式下，每块导入分配的类型视图共用一对信号量。 | 提供匹配的生产者句柄，逐次安排复用。即使 Forge 自身关闭 Vulkan 后端，CUDA 导入接口也可能可用。 |
+| `vulkan` | [固定的独立 Vulkan 执行域](vulkan_external_buffers.zh.md) 使用 Win32 描述符、二进制信号量对和原生就绪检查。 | 按每次握手的序号提交生产者信号，复用前等归还信号。普通调用和默认队列回放拒绝这些视图。 |
+
+这些协议只负责存储访问顺序。应用仍需选择世界、保护观测直至末读、安排命令生效并判断物理步
+是否接受。信号量本身不能作出这些决定。需要 Vulkan 主机快照时可显式使用 `readback_batch`。
+Canvas 的暂存回退仅适用于显示。
 
 ### 如何测量控制周期
 
@@ -297,6 +314,12 @@ exchange.drain()
 可查看按行检查复位代次的速度滤波示例。`readers` 为空时仍等待策略完成。
 应用须保持结果有效，只在声明流上操作，不得保留借用视图，汇总时不得访问可变的求解器状态。
 独立写者（含复位和物理步代码）若会改写结果，须另行排序。
+
+运行 `python -m taichi_forge.examples.graph.torch_alternating_feedback` 可查看两条 CUDA 流轮换的例子。
+两条流分别保存一次速度采样，每两次采样在汇总流上求平均，并替换下一组策略使用的反馈。
+即使本周期换了控制器，汇总也会按记录的事件等待各控制器流尚未完成的最后一次使用，包括先前
+策略对旧反馈的读取。汇总只借用当前观测。应用须自行保存较早的结果，多条流若写入同一位置，
+还需另行排序。手工 `frame.read()` 租约保留自身的复用依赖。物理拒绝时先重试同一周期，再切换策略流。
 
 使用 `--summary-every` 时，`exchange_sample` 用独立汇总流，`exchange_local` 复用速度图流，
 对应的手写路径以 `events_` 开头。它们和物理步结束后再汇总的 `exchange_owner` 读取相同的读者输出。
@@ -2757,10 +2780,8 @@ Torch 别名全部退休，并通过原有流顺序或完成事件保护最后�
 
 ## 支持边界
 
-当前合同不提供 raw Vulkan DLPack import、Vulkan-on-Vulkan raw allocation import、
-离散显存上的 CPU-GPU zero-copy、与任意 external stream 的自动同步、一般 external
-affine view、所有 Forge storage 的 DLPack export，也不公开允许用户自行构造 custom
-synchronization provider。当前公开的 synchronization domain 是内置 Vulkan-CUDA
-binary-semaphore 协议。
+Vulkan 可使用上文的作用域内 Torch 别名和固定执行域导入。仅凭 DLPack 裸指针无法建立
+Vulkan 所有权。其他未支持项包括离散显存上的 CPU-GPU 零复制、与任意外部流自动同步、
+一般外部仿射视图、从所有 Forge 存储导出 DLPack，以及用户自定义同步协议。
 
 另见 [Dense storage view](storage_views.zh.md)、[显示帧提交](display_frame.zh.md)和 [Forge API 参考](forge_api_reference.zh.md)。

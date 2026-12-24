@@ -17,10 +17,11 @@ A storage description does not promise that every consumer can execute every lay
 | Entry point | Purpose | Copy policy |
 | --- | --- | --- |
 | `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | View qualified Forge Ndarray or root-dense Field storage through the ndarray kernel ABI. | Strict zero-copy; raises on unsupported layout. |
-| `ti.interop.from_external(source, provider="dlpack", ...)` | Adapt an external tensor through the common managed-storage protocol. | Strict zero-copy; DLPack is the current tensor provider. |
+| `ti.interop.from_external(source, ...)` | Adapt a DLPack tensor on CPU or CUDA, or a Torch alias from an open shared session on Vulkan. | Strict zero-copy. |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | Compatibility spelling for managed DLPack import. | Same strict contract as `from_external()`; `copy=True` and cross-device materialization are rejected. |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | Import Vulkan-exported memory and binary semaphores into a CUDA runtime. | Strict zero-copy; no staging fallback. |
 | `ti.interop.import_vulkan_cuda_allocation(...)` | Provider-specific compatibility spelling for the preceding entry point. | Same strict contract. |
+| `ti.interop.import_external_allocation("vulkan", descriptor, ready_gate=gate)` | Import a Win32 Vulkan producer buffer for a fixed independent Vulkan execution domain. | Requires a native gate and two binary semaphores. No staging fallback. |
 | `ti.interop.capabilities()` | Query both the legacy DLPack capability shape and provider-scoped capabilities. | Read-only capability query. |
 | Historical NumPy, PyTorch, and Paddle kernel arguments | Preserve existing application source compatibility. | Uses a qualified direct path where available and preserves established copy fallback behavior otherwise. |
 | `canvas.set_image(image)` | Submit ordinary image inputs. | Automatically uses CUDA-Vulkan shared storage for qualified CUDA images; otherwise uses the established device or host staging path. |
@@ -93,6 +94,25 @@ The default is a bound JIT Graph per transfer. `graph=False` uses ordinary
 kernels. Both can drive [independent CUDA physics](#independent-cuda-physics),
 including a prepared AOT plan on the same Program. Vulkan and external CUDA
 Graph capture remain unsupported.
+
+### Choosing a Vulkan handoff
+
+`TorchCudaExchangeSpec` can be declared before initialization. Binding it
+requires a CUDA Program and compatible Fields. A Vulkan Program rejects the
+binding even on the same GPU. Use `enable_fallback=False` when selecting a
+backend and inspect `ti.interop.capabilities()["providers"]` after initialization.
+
+| Provider | Scope of the handoff | What the application still owns |
+| --- | --- | --- |
+| `torch_vulkan` | A Vulkan Program shares dedicated buffers with one eager Torch CUDA stream. A binary semaphore pair orders the group. Borrow prepared aliases for ordinary kernels or Graph replay on the Program queue inside `session.vulkan_access()`. | Check `candidate`, then open the buffers to qualify handles, device UUID and context. Join side streams before returning ownership. Independent Graph domains reject these aliases. |
+| `vulkan_cuda` | A CUDA Program imports an external Vulkan producer's dedicated memory. Synchronized access uses one semaphore pair per imported allocation, shared by its typed views. | Supply matching producer handles and order each reuse. The CUDA adapter can be available even when Forge's own Vulkan backend is disabled. |
+| `vulkan` | [Fixed independent Vulkan execution](vulkan_external_buffers.en.md) uses a Win32 descriptor, binary semaphore pair and a native readiness gate. | Enqueue the producer signal for each handshake ordinal and wait for the return signal before reuse. Ordinary launches and default-queue replay reject these views. |
+
+These protocols order access to storage. The application still has to select
+worlds, preserve observations through the last read and decide when commands
+take effect and physics steps are accepted. A semaphore signal alone cannot
+make those decisions. For a host snapshot on Vulkan, request `readback_batch`
+explicitly. Canvas staging applies only to display.
 
 ### Measuring a control period
 
@@ -380,6 +400,17 @@ The callback still follows the policy. Keep the result alive, use only the
 declared streams, and never retain borrowed views. Do not touch mutable
 solver state from the callback. Writes by independent producers, including
 reset or step code, require their own ordering.
+
+Run `python -m taichi_forge.examples.graph.torch_alternating_feedback` for
+two workers taking turns. Each writes a separate velocity sample. Every second
+sample, the summary stream averages both and replaces the feedback for the next
+pair. A summary waits for the latest outstanding use on each participating
+controller stream, including earlier policies still reading the old feedback.
+It uses the recorded events even if a different controller runs this period.
+Only the current observation is borrowed. Keep older results in application
+storage and order any writes to the same location across workers. Manual
+`frame.read()` leases keep their own reuse fences. After a rejected step,
+retry the same cycle before changing workers.
 
 For `--summary-every`, compare `exchange_sample` (separate summary stream)
 and `exchange_local` (map stream) to their `events_` counterparts. Both
@@ -4442,11 +4473,10 @@ exceptions, reset, retirement and Graph rejection in `test_torch_vulkan_buffer.p
 
 ## Support boundary
 
-The current contract does not provide raw Vulkan DLPack import, Vulkan-on-Vulkan
-raw allocation import, CPU-GPU zero-copy across discrete memory, automatic
-synchronization with arbitrary external streams, general affine external
-views, DLPack export from every Forge storage object, or public construction
-of custom synchronization providers. The exposed synchronization domain is
-the built-in Vulkan-CUDA binary-semaphore protocol.
+Vulkan accepts the scoped Torch aliases and fixed-domain imports described
+above. A raw DLPack pointer cannot establish Vulkan ownership. Other exclusions
+include CPU-GPU zero-copy across discrete memory, automatic synchronization
+with arbitrary external streams, general affine external views, universal
+DLPack export and user-defined synchronization providers.
 
 See also [Dense storage views](storage_views.en.md), [Display frame submission](display_frame.en.md), and the [Forge API reference](forge_api_reference.en.md).
