@@ -1182,7 +1182,8 @@ class UnifiedModule final : public aot::Module {
         program, name, directory_.root_unit(directory_.entries.at(name)),
         *directory_.signature(name), common, runtime_.get().get_caps(),
         [this](const std::string &hash) { return directory_.unit(hash); },
-        {}, {}, &needs_device, directory_.identity(name), directory_.bindings(name));
+        {}, {}, &needs_device, directory_.identity(name), directory_.bindings(name),
+        LLVM::ExactProductMode::off);  // CPU-only proof, as for the compiled variant.
     if (needs_device)
       return false;
     // Dead frame stores can leave an unused argument declaration. Inspect
