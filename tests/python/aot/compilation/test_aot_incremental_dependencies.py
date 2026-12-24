@@ -1572,6 +1572,109 @@ def test_active_route_proof_requires_the_same_caller_abi_and_unit():
         assert not _applied_calls(original, view({}, fresh), mapping)
 
 
+def test_element_formula_requires_the_same_typed_access():
+    import ast
+    from taichi_forge.aot._package_export.compilation.declaration_replay import _recording_body
+    from taichi_forge_build._kernel_edits import dsl_modules, formula_kernel_module, local_formulas
+
+    def binding(value, *, rank="1", dst="dst[i]", limit="n", arg="ti.i32", extra=""):
+        tree = ast.parse(f"""import taichi_forge as ti
+@ti.real_func
+def adjust(x: {arg}) -> ti.i32:
+    return x + 1
+{extra}
+@ti.kernel
+def copy(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim={rank}), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range({limit}):
+        {dst} = {value}
+""")
+        _, stable = dsl_modules(tree.body)
+        kernel = tree.body[-1]
+        if formula_kernel_module(kernel, stable):
+            return _recording_body(kernel, stable, local_formulas(tree.body, stable))
+        return None
+
+    direct = binding("src[i]")
+    assert direct and binding("adjust(src[i])") == direct
+    for value in ("adjust(src[0])", "adjust(src[i+1])", "adjust(dst[i])", "adjust(other[i])",
+                  "adjust(adjust(src[i]))", "adjust(x=src[i])", "opaque(src[i])"):
+        assert binding(value) != direct
+    for options in (dict(rank="2"), dict(dst="src[i]"), dict(limit="n+1"), dict(arg="ti.template()"),
+                    dict(extra="adjust = other")):
+        assert binding("adjust(src[i])", **options) != direct
+
+
+def test_real_function_rejoins_a_single_array_caller(tmp_path, monkeypatch, capfd):
+    import zipfile
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    cache = tmp_path / "cache"
+    path = src / "array_call.py"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    helper = path.stem + ".adjust"
+
+    def build(label, bias, connected):
+        path.write_text(f"""import taichi_forge as ti
+@ti.real_func
+def adjust(x: ti.i32) -> ti.i32:
+    return x + {bias}
+
+@ti.kernel
+def stable(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range(n):
+        dst[i] = adjust(src[i])
+
+@ti.kernel
+def edited(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range(n):
+        dst[i] = {"adjust(src[i])" if connected else "src[i]"}
+""")
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label != "seed":
+            assert "continuing with the package producer" not in log
+            if label in ("remove", "restore"):
+                assert stats.get("rebuilt_kernel") == path.stem + ".edited", log
+                assert stats["reused_declaration_modules"] == [path.stem]
+                assert stats["unified_root_emissions"] == 1
+            else:
+                assert stats["standalone_value_functions"] == [helper]
+                assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+        with zipfile.ZipFile(dest / "code.tcm") as archive:
+            routes, = json.loads(archive.read("value_routes.json"))[helper].values()
+            assert sum(map(len, routes.values())) == 1 + connected
+            entries = json.loads(archive.read("unified_llvm.json"))["entries"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            data = np.arange(5, dtype=np.int32)
+            out = np.full_like(data, -1)
+            package.host.stable(4, data, out)
+            package.host.edited(2, data, out)
+            rt.wait()
+            delta = bias if connected else 0
+            assert out.tolist() == [delta, 1 + delta, 2 + bias, 3 + bias, -1]
+        return set(entries.items())
+
+    seed = build("seed", 7, True)
+    assert build("both", 11, True) == seed
+    one = build("remove", 11, False)
+    assert len(seed & one) == 1
+    assert build("single", 13, False) == one
+    both = build("restore", 13, True)
+    assert len(seed & one & both) == 1
+    assert build("again", 9, True) == both
+
+
 def test_local_formula_calls_require_value_inputs():
     import ast
     from taichi_forge.aot._package_export.compilation.declaration_replay import _bindings

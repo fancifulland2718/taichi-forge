@@ -90,13 +90,16 @@ def _restore_scalar_imports(view, deps, objects, selected):
                 deps["imports"][symbol] = native["imports"]
 
 
-def _scalar_formula_entry(view, deps, symbol, formulas):
+def _standalone_formula_entry(view, deps, symbol, formulas):
     """Remove only verified direct arithmetic edges from a standalone ABI comparison."""
     from ._helper_relink import _entry_dependencies
 
     entry = view.manifest["entries"][symbol]
-    if any(arg["kind"] != "value" for arg in entry["arguments"]):
-        raise SliceUnavailable("Expected scalar arguments for a formula edit")
+    arrays = [arg for arg in entry["arguments"] if arg["kind"] != "value"]
+    if arrays and (entry.get("resource_effects", {}).get("precision") != "compiler_proven"
+                   or any(arg["kind"] != "ndarray" or arg["ndim"] != 1
+                          or arg["element"]["kind"] != "scalar" for arg in arrays)):
+        raise SliceUnavailable("Expected scalar values or verified array elements for a formula edit")
     remaining = _entry_dependencies(entry, (), formula_calls=formulas)
     if any(remaining.values()):
         raise SliceUnavailable("Additional dependencies in a standalone formula caller")
@@ -851,10 +854,10 @@ def rebuild(work, request, recovery):
                     row = old.manifest["entries"][symbol]
                     replacement = part.manifest["entries"][new]
                     if formula_calls:
-                        row = _scalar_formula_entry(old, deps, symbol, formula_calls)
-                        replacement = _scalar_formula_entry(part, current_deps, new, formula_calls)
+                        row = _standalone_formula_entry(old, deps, symbol, formula_calls)
+                        replacement = _standalone_formula_entry(part, current_deps, new, formula_calls)
                         if dict(row, symbol=new) != replacement or (symbol != new and new in old.manifest["entries"]):
-                            raise SliceUnavailable("Changed scalar caller contract")
+                            raise SliceUnavailable("Changed standalone caller contract")
                         continue
                     if (not _same_array_slots(row["arguments"], replacement["arguments"])
                             or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
