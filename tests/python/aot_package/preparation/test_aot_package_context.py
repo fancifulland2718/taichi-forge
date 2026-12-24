@@ -50,7 +50,7 @@ def test_unified_capture_survives_dense_placement_source_move(tmp_path, monkeypa
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_explicit_groups_preserve_placement_and_lifetime(tmp_path, monkeypatch):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     # The current Vulkan AOT target does not enable f64; retain f64 coverage
     # on LLVM and exercise the same placement/ownership rules with f32 there.

@@ -99,7 +99,7 @@ With local movement 32 suffice in both tests. There is no optimality
 claim for the guides.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_acd_fit.py
+python -m pytest -q tests/python/geometry/test_geometry_acd_fit.py
 python -m benchmarks.geometry_acd_fit
 python -m benchmarks.geometry_acd_fit_profile A
 python -m benchmarks.geometry_acd_fit_device cuda --repeat 30

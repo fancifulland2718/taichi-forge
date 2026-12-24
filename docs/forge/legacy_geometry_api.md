@@ -23,7 +23,7 @@ patch offsets and index maps. Run them on a mesh-capable backend.
 ```python
 import taichi_forge as ti
 ti.init(arch=ti.cpu)
-meta = ti.geometry.Mesh.load_meta("tests/python/ell.json")
+meta = ti.geometry.Mesh.load_meta("tests/python/assets/ell.json")
 model = ti.Mesh._create_instance(meta)
 model.verts.place({"x": ti.i32}, reorder=True)
 

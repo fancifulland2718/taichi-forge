@@ -112,7 +112,7 @@ quantization or an untested fast-math lowering.
 ## Reproduce
 
 ```
-python -m pytest -q tests/python/test_geometry_compound.py
+python -m pytest -q tests/python/geometry/test_geometry_compound.py
 python -m benchmarks.geometry_compound cuda --seed 5840017 --asset seat --workers 8 --repeats 60
 ```
 

@@ -1,7 +1,7 @@
 # What survives spatial grouping of point loads?
 
 Run `python -m benchmarks.geometry_group_moments` and
-`python -m pytest -q tests/python/test_geometry_group_moments.py`.
+`python -m pytest -q tests/python/geometry/test_geometry_group_moments.py`.
 This NumPy example takes explicit integer group IDs and world coordinates.
 It neither assigns bins nor changes a solver. Choose the window and its
 boundary convention once. Filter the input before grouping. Keep each

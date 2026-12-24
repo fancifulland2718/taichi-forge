@@ -78,7 +78,7 @@ Exhausting a search budget provides no infeasibility proof.
 ## Reproduction
 
 ```sh
-python -m pytest -q tests/python/test_geometry_acd_cross.py
+python -m pytest -q tests/python/geometry/test_geometry_acd_cross.py
 python -m benchmarks.geometry_acd_cross
 python -m benchmarks.geometry_acd_cross --profile shifted --repeat 10
 python -m benchmarks.geometry_acd_cross_projection cpu

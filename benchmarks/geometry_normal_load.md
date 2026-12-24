@@ -87,7 +87,7 @@ separation.
 
 Run `python -m benchmarks.geometry_normal_load cpu` from the source root,
 or use `cuda` or `vulkan`. Run
-`python -m pytest -q tests/python/test_geometry_normal_load.py` for layer
+`python -m pytest -q tests/python/geometry/test_geometry_normal_load.py` for layer
 identity, grouping, units, changed diagonals, direction reversal and the
 corner transpose.
 

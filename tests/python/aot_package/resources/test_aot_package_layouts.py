@@ -454,7 +454,7 @@ class Expanded(Methods):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_layout_contracts_do_not_duplicate_compatible_numerical_code(tmp_path, monkeypatch):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     package = _source_package(
         tmp_path, monkeypatch, LAYOUT_SHARING_SOURCE, initializer="from .model import Model, Expanded\n"
@@ -677,7 +677,7 @@ def _conditional_struct_source(layout):
 @pytest.mark.parametrize("layout", ["AOS", "SOA"])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_conditional_struct_fields_preserve_layout_and_independent_code(tmp_path, monkeypatch, layout):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     package = _source_package(tmp_path, monkeypatch, _conditional_struct_source(layout))
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
@@ -785,7 +785,7 @@ def test_package_conditional_struct_requires_valid_presence(tmp_path, monkeypatc
 @pytest.mark.parametrize("layout,record", [("AOS", False), ("AOS", True), ("SOA", True), ("placement", False)])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_conditional_model_tensors_preserve_native_layout(tmp_path, monkeypatch, layout, record):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = (
         _conditional_struct_source(layout)

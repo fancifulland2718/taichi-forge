@@ -52,8 +52,8 @@ jobs:
         env:
           PYTHONPATH: python:packaging/runtime/src
         run: |
-          python -m pytest --noconftest -q tests/python/test_frozen_build_inputs.py \
-            tests/python/test_aot_execution_plan.py tests/python/test_aot_value_encoding.py
+          python -m pytest --noconftest -q tests/python/distribution/test_frozen_build_inputs.py \
+            tests/python/aot/execution/test_aot_execution_plan.py tests/python/aot/execution/test_aot_value_encoding.py
 
   host:
     needs: contracts

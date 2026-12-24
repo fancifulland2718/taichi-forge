@@ -67,7 +67,7 @@ boundary. Sampling alone does not establish the bound.
 ## Reproduction and limits
 
 ```sh
-python -m pytest -q tests/python/test_geometry_heightfield_display.py
+python -m pytest -q tests/python/geometry/test_geometry_heightfield_display.py
 python -m benchmarks.geometry_heightfield_display_reference
 python -m benchmarks.geometry_heightfield_display
 ```

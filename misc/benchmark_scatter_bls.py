@@ -1,8 +1,9 @@
 import sys
+from pathlib import Path
 
 import taichi_forge as ti
 
-sys.path.append("../tests/python/")
+sys.path.append(str(Path(__file__).resolve().parents[1] / "tests/python/compilation"))
 
 from bls_test_template import bls_particle_grid
 

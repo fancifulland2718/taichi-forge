@@ -710,7 +710,7 @@ def test_package_field_order_rejects_unproven_layout_selection(tmp_path, monkeyp
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_order_selection_retains_model_tensor_recipe_members(tmp_path, monkeypatch):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = """
 import taichi_forge as ti

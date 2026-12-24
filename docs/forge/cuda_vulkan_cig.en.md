@@ -237,8 +237,8 @@ With matching native, shim, bitcode and Python SDK:
 ```powershell
 $env:TI_TEST_CIG_FIXTURE = '<build>/taichi_vulkan_cig_fixture.dll'
 $env:TI_TEST_CPP_EXECUTABLE = '<build>/taichi_cuda_execution_domain_tests.exe'
-python tests/python/cuda_cig_test_owner.py tests/python/test_cuda_cig_context.py tests/python/test_cuda_cig_aot.py -v
-python -S tests/python/cuda_cig_lifetime_probe.py <AOT module> result.json 10000
+python tests/python/cuda/cuda_cig_test_owner.py tests/python/cuda/test_cuda_cig_context.py tests/python/cuda/test_cuda_cig_aot.py -v
+python -S tests/python/cuda/cuda_cig_lifetime_probe.py <AOT module> result.json 10000
 ```
 
 `test_cuda_cig_aot.py` checks BC, implicit/explicit target PTX and cubin across
@@ -250,7 +250,7 @@ and dynamically loading the CUDA driver. Arguments: allocation kind 0/device,
 1/managed, 2/async, optionally followed by `graph` and `ordinary`. Run async
 qualification in a fresh process because it can fault the context.
 
-`taichi_vulkan_cig_fixture` and `tests/python/cuda_cig_test_owner.py` implement
+`taichi_vulkan_cig_fixture` and `tests/python/cuda/cuda_cig_test_owner.py` implement
 an independent test Vulkan owner, not a Flora API. Set `TI_TEST_CIG_FIXTURE` to
 the DLL to run startup contract tests. The fixture entry can configure CiG
 before running the JIT/AOT suites. Native, Forge, lifetime/steady-state and

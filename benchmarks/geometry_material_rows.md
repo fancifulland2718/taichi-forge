@@ -92,5 +92,5 @@ Run `python -m benchmarks.geometry_material_rows cuda` or substitute
 include clearing and returning one vec3. The separate apply timing excludes
 those two operations. Use `--reuse --reps 12` for alternating complete
 8- and 128-use lifetimes, including construction of the grouping plan.
-Run `python -m pytest -q tests/python/test_geometry_material_rows.py`
+Run `python -m pytest -q tests/python/geometry/test_geometry_material_rows.py`
 for physical mapping, virtual work, response and invalidation checks.

@@ -77,7 +77,7 @@ distribution. Equal net force and moment alone do not determine one.
 ## Checks and costs
 
 Run `python -m benchmarks.geometry_tet_embedding cpu --reps 32` or substitute
-`cuda` or `vulkan`. Run `python -m pytest -q tests/python/test_geometry_tet_embedding.py`
+`cuda` or `vulkan`. Run `python -m pytest -q tests/python/geometry/test_geometry_tet_embedding.py`
 for the contract tests.
 
 The two-cell test gives midpoint values 0 and 1/2, and work 1/6 and 1/3,

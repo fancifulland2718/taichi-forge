@@ -713,7 +713,7 @@ def test_package_sequential_scope_aliases_reject_ambiguous_lifetimes(tmp_path, m
 @pytest.mark.parametrize("construction_method", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_scope_fields_share_dimension_and_native_layout_rules(tmp_path, monkeypatch, construction_method):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = SCOPE_FIELDS_SOURCE
     if construction_method:
@@ -792,7 +792,7 @@ def test_package_scope_fields_share_dimension_and_native_layout_rules(tmp_path, 
 @pytest.mark.parametrize("declaration", ["direct", "scope", "builder", "selected"])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_field_index_order_uses_original_native_layout(tmp_path, monkeypatch, declaration):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source = """
 import taichi_forge as ti

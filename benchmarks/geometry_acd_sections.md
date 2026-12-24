@@ -87,7 +87,7 @@ bounded heuristic and can miss feasible partitions.
 ## Reproduction
 
 ```sh
-python -m pytest -q tests/python/test_geometry_acd_sections.py
+python -m pytest -q tests/python/geometry/test_geometry_acd_sections.py
 python -m benchmarks.geometry_acd_sections --repeat 20
 python -m benchmarks.geometry_acd_sections_audit
 python -m benchmarks.geometry_acd_sections --arch cuda --repeat 30

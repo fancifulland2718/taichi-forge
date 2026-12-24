@@ -94,7 +94,7 @@ H-10 可在 H-05 的 reset 前保存 `node = old.snode`，reset 后改为访问
 `/workspace/scratch/saved-snode-after-reset.log`。
 
 H-11 的现有回归为
-`tests/python/test_struct_for.py::test_cpu_sparse_struct_for_uneven_splits`。
+`tests/python/language/test_struct_for.py::test_cpu_sparse_struct_for_uneven_splits`。
 使用 `ti.root.pointer(ti.i, 125).bitmasked(ti.i, 512)`，激活首个 leaf 全部单元和
 第二个 leaf 的奇数索引，再对活动 field 遍历计数；上游及发行 Forge 均遗漏上述三项。
 `/workspace/scratch/probe_sparse_uneven_iteration.py` 是可切换包名的独立复现，
@@ -140,7 +140,7 @@ H-12：`fb.pointer(ti.i, 4).dense(ti.i, 8).place(x)` 后保存 pointer 节点，
 - H-14 初始回归修复前 3 失败、2 通过；修复后数组／NumPy IO、ArgPack 及注解检查
   49 通过、2 跳过，日志 `external-array-aliases-related-after.log`。
   增补同一数组同时绑定为标量／向量注解、ArgPack 两成员，完整定向回归见
-  `tests/python/test_external_array_aliases.py` 和 `external-array-aliases-final.log`，7 项通过。
+  `tests/python/interop/test_external_array_aliases.py` 和 `external-array-aliases-final.log`，7 项通过。
 - H-15 的 4 项回归修复前全部失败；修复后与函数参数、装饰器、初始化、按值传递及
   real_func field 绑定共 **80 项通过**，日志 `scalar-alias-and-callable-after.log`。
   可切换包名的 `probe_scalar_alias_errors.py` 覆盖 16 种调用情况，记录在
@@ -169,13 +169,13 @@ Forge 对应复现通过，现有 `test_function.py::test_real_func_cache_invali
 
 ```bash
 PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
-  tests/python/test_field_runtime_errors.py \
-  tests/python/test_snode_tree_lifetime.py \
-  tests/python/test_external_array_aliases.py \
-  tests/python/test_scalar_annotation_errors.py \
-  tests/python/test_init_dtype_validation.py \
-  tests/python/test_struct_constructor_arguments.py \
-  tests/python/test_matrix.py::test_matrix_ndarray_non_constant_index -q
+  tests/python/storage/test_field_runtime_errors.py \
+  tests/python/storage/test_snode_tree_lifetime.py \
+  tests/python/interop/test_external_array_aliases.py \
+  tests/python/language/test_scalar_annotation_errors.py \
+  tests/python/runtime/test_init_dtype_validation.py \
+  tests/python/language/test_struct_constructor_arguments.py \
+  tests/python/numerics/test_matrix.py::test_matrix_ndarray_non_constant_index -q
 ```
 
 ## H-06：只读读取、共享存储与 CPU 函数效果传播
@@ -198,7 +198,7 @@ PYTHONPATH=python TI_WANTED_ARCHS=cpu python -m pytest \
 H-14 阶段在摘要完整的 CPU 路径直接绑定真实存储；同样保证 kernel 经可写参数更新后，
 从只读参数读取能看到修改，且与参数顺序无关。独立输出和 `mmap_mode="r"` 文件输入也已实测。
 
-`tests/python/test_readonly_numpy_inputs.py` 覆盖 C/F 输入、ArgPack/template 参数编号、
+`tests/python/interop/test_readonly_numpy_inputs.py` 覆盖 C/F 输入、ArgPack/template 参数编号、
 归约到 field、向量元素的只读 mmap、两种别名顺序，以及失败前的数据保留和同一 kernel
 随后使用可写参数继续执行。原 10 项中 **8 失败、2 通过**，
 `readonly-numpy-tests-before.log`；扩展后 **11 项通过**，`readonly-numpy-tests-final.log`。
@@ -232,7 +232,7 @@ H-14 阶段在摘要完整的 CPU 路径直接绑定真实存储；同样保证 
 最终 **7 通过**。原生测试确认返回读、写、原子操作不会丢失，断言保留内存效果并阻止组合，
 未知效果和 AD 保持保守；未链接发行 runtime 或替换其内部符号。
 
-公共回归 `tests/python/test_readonly_numpy_kernel_boundaries.py` 包含返回求和／独立输出、
+公共回归 `tests/python/interop/test_readonly_numpy_kernel_boundaries.py` 包含返回求和／独立输出、
 debug 断言读取，以及返回写入失败后原 field／数组保留并用可写实参继续执行。
 旧发行 runtime 的 **4 项全部失败**，日志 `readonly-boundaries-released-native.log`；
 H-14 阶段取得匹配的 CPU 原生产物后，这 **4 项公共回归全部通过**，默认／full 档均覆盖。
@@ -353,7 +353,7 @@ GPU 的既有别名判定未改变，没有降低 `full` 的优化设置来绕�
 级别和后端选择；准备成功后才替换 runtime。提交时保留编译选项来源，跳过只读的设备
 属性以及未显式设置的编译选项，避免把默认值变成用户覆盖。没有改变成功初始化的默认配置。
 
-`tests/python/test_init_state_preservation.py` 验证：
+`tests/python/runtime/test_init_state_preservation.py` 验证：
 
 - 八类配置失败前后的 runtime、generation、dtype 和选项来源保持一致；已有 field 和
   ndarray 的非零数据保留，同一 kernel 继续更新它们，新建 field 仍可用。
@@ -399,7 +399,7 @@ fresh = ti.field(ti.f32, shape=2)
 fresh.fill(3)
 ```
 
-`tests/python/test_field_creation_recovery.py` 检查原 runtime、成员登记及 pending root
+`tests/python/storage/test_field_creation_recovery.py` 检查原 runtime、成员登记及 pending root
 不变，然后实际继续执行 kernel、读写旧数据、放置新字段。成功的未放置声明不会被清掉；
 仍可稍后显式 place。另验证 NumPy 整数／`__index__`、ordered SOA、混合量化成员，以及
 Tape 和 FwdMode 中构造失败后的 loss=9、梯度=6。

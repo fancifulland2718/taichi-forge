@@ -9,7 +9,7 @@ needed. The caller owns pair generation and decides what to do with contact.
 python -m taichi_forge.examples.features.segment_contact cpu
 python -m benchmarks.geometry_segment_contact cpu segments.json
 python -m benchmarks.geometry_segment_contact cpu strict.json --strict
-python -m pytest -q tests/python/test_geometry_segment_contact.py
+python -m pytest -q tests/python/geometry/test_geometry_segment_contact.py
 ```
 
 Replace `cpu` with `cuda` or `vulkan` in a fresh process. The benchmark

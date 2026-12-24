@@ -3,7 +3,7 @@
 Run `python -m benchmarks.geometry_area_window cuda` with this checkout on
 PYTHONPATH. Use cpu or vulkan to select another backend. The private
 implementation requires native f64 and fast math disabled. Run
-`python -m pytest tests/python/test_geometry_area_window.py` for the
+`python -m pytest tests/python/geometry/test_geometry_area_window.py` for the
 independent reference, failure cases and transpose checks.
 
 ```python

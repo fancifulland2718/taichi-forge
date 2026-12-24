@@ -31,16 +31,16 @@ UUID is the check. Adapter order may change between processes.
 ```powershell
 $env:TI_VISIBLE_DEVICE = "0"
 $env:TI_VULKAN_EXPECTED_UUID = "<deviceUUID from the target's inventory row>"
-python -m tests.python.vulkan_primitive_probe
-python -m tests.python.vulkan_primitive_probe --operation chain
-python -m tests.python.vulkan_primitive_probe --operation chain --profile
+python -m tests.python.vulkan.vulkan_primitive_probe
+python -m tests.python.vulkan.vulkan_primitive_probe --operation chain
+python -m tests.python.vulkan.vulkan_primitive_probe --operation chain --profile
 python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 128 --rounds 7
 python benchmarks/execution_diagnostics_bench.py vulkan off --workload graph --calls 8 --rounds 7 --compare-dir vk-first
 $env:TI_VULKAN_SCAN_ENABLE_SUBGROUP = "1"
-python -m tests.python.vulkan_primitive_probe --profile
+python -m tests.python.vulkan.vulkan_primitive_probe --profile
 $env:TI_VULKAN_SCAN_SMALL_SUBGROUP_MAX_N = "0"
 $env:TI_VULKAN_SCAN_SUBGROUP_BLOCK_MIN_N = "256"
-python -m tests.python.vulkan_primitive_probe --operation scan --profile
+python -m tests.python.vulkan.vulkan_primitive_probe --operation scan --profile
 ```
 
 Run from the checkout with matching frontend and native builds. Choose a new

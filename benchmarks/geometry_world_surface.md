@@ -78,7 +78,7 @@ print(summary.to_numpy())  # gap, speed component and reference x for two worlds
 
 ## Reproduce
 
-Run `python -m pytest -q tests/python/test_geometry_world_surface.py`
+Run `python -m pytest -q tests/python/geometry/test_geometry_world_surface.py`
 and `python -m benchmarks.geometry_world_surface cuda --reps 32` (also
 cpu or vulkan). The benchmark rotates method order and synchronizes at
 both ends. Full frames deform, clear the destination, publish, query

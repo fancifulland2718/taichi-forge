@@ -141,8 +141,8 @@ x64 CPU，Cloud 限额 4 CPU／16 GiB，无 GPU。原生宿主库沿用本工作
 
 ```bash
 bash /workspace/artifacts/cpu-aot-validation/run-validation.sh -m pytest -q \
-  tests/python/test_aot_helper_source_lifetime.py \
-  tests/python/test_aot_runtime_consumer.py::test_cpu_aot_real_function_references_in_standalone_process
+  tests/python/aot/compilation/test_aot_helper_source_lifetime.py \
+  tests/python/aot/execution/test_aot_runtime_consumer.py::test_cpu_aot_real_function_references_in_standalone_process
 bash /workspace/artifacts/h24-definition-fix/check-incremental.sh
 ```
 

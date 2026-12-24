@@ -4,7 +4,7 @@ Run from the repository root with the matching Python and native runtime.
 
 ```sh
 python python/taichi_forge/examples/features/surface_side.py cpu
-python -m pytest -q tests/python/test_geometry_side.py
+python -m pytest -q tests/python/geometry/test_geometry_side.py
 python -m benchmarks.geometry_side cuda side.json
 python -m benchmarks.geometry_side cuda strict.json --strict
 ```

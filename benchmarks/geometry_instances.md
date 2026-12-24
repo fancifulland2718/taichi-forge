@@ -5,7 +5,7 @@ Run in the source environment. Substitute `cuda` or `vulkan` for `cpu`. The benc
 ```sh
 python -m taichi_forge.examples.features.mesh_instances cpu
 python -m benchmarks.geometry_instances cpu instances.json
-python -m pytest -q tests/python/test_geometry_instances.py
+python -m pytest -q tests/python/geometry/test_geometry_instances.py
 ```
 
 ## What to share

@@ -59,7 +59,7 @@ class Model:
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_conditional_contexts_prepare_only_enabled_native_groups(tmp_path, monkeypatch):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     package, _ = _resource_context_fixture(tmp_path, monkeypatch, model=CONDITIONAL_CONTEXT_SOURCE)
     manifest = ti.aot.export_package(package, tmp_path / "sdk")
@@ -307,7 +307,7 @@ class Model:
 )
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_literal_field_name_loops_preserve_layout_and_host_order(tmp_path, monkeypatch, names):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     source, prefix = FIELD_LOOP_SOURCE, "" if names == "literal" else "state_"
     if prefix:

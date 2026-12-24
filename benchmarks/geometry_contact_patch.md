@@ -75,7 +75,7 @@ scan per distinct axis. The query makes a synchronous host snapshot.
 
 Run `python -m benchmarks.geometry_contact_patch cpu --reps 32` from the
 source root, substituting `cuda` or `vulkan` for the other backends.
-Run `python -m pytest -q tests/python/test_geometry_contact_patch.py`
+Run `python -m pytest -q tests/python/geometry/test_geometry_contact_patch.py`
 for the contract tests.
 
 On x64 CPU and RTX 4060 Laptop CUDA and Vulkan, the same 96 spatial pairs

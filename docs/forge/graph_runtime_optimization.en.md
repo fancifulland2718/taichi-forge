@@ -500,7 +500,7 @@ with CUDA and Vulkan. Even `repeat` failed. Independent scatters can
 differ before the first observation. Keep the application's qualified
 solver for uses that depend on this tolerance.
 
-The [shared-grid test](../../tests/python/test_graph_mpm_impulse.py)
+The [shared-grid test](../../tests/python/graph/test_graph_mpm_impulse.py)
 supplies identical grid inputs after one scatter per step. It checks
 the update, particle state, optional readers and clearing against a
 direct path for 25 steps. This isolates the observation schedule.

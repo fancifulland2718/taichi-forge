@@ -8,7 +8,7 @@ required.
 
 ```sh
 python -m taichi_forge.examples.features.reference_visibility
-python -m pytest -q tests/python/test_geometry_reference_visibility.py
+python -m pytest -q tests/python/geometry/test_geometry_reference_visibility.py
 python -m benchmarks.geometry_reference_visibility cpu
 python -m benchmarks.geometry_reference_visibility cuda
 python -m benchmarks.geometry_reference_visibility vulkan

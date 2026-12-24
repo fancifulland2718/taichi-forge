@@ -6,7 +6,7 @@ It has no effect on default mesh queries.
 
 ```sh
 python python/taichi_forge/examples/features/mesh_distance_grid.py cpu
-python -m pytest -q tests/python/test_geometry_distance_grid.py tests/python/test_geometry_grid.py
+python -m pytest -q tests/python/geometry/test_geometry_distance_grid.py tests/python/geometry/test_geometry_grid.py
 python -m benchmarks.geometry_distance_grid cuda audit.json
 ```
 

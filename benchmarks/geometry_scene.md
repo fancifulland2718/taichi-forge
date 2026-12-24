@@ -3,7 +3,7 @@
 Private experiment. Run from the source checkout with the matching runtime on the import path.
 
 ```sh
-python -m pytest -q tests/python/test_geometry_scene.py
+python -m pytest -q tests/python/geometry/test_geometry_scene.py
 python benchmarks/geometry_sweep_store.py
 python benchmarks/geometry_scene.py cpu
 python benchmarks/geometry_scene.py cuda

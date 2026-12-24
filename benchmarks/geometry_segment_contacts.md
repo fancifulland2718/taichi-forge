@@ -69,7 +69,7 @@ reference checks the row. A zero-length path is conservatively a touch.
 ## Reproduction
 
 ```sh
-python -m pytest -q tests/python/test_geometry_segment_contacts.py tests/python/test_geometry_reference_visibility.py
+python -m pytest -q tests/python/geometry/test_geometry_segment_contacts.py tests/python/geometry/test_geometry_reference_visibility.py
 python -m benchmarks.geometry_segment_contacts cpu
 python -m benchmarks.geometry_segment_contacts cuda --strict
 python -m benchmarks.geometry_segment_contacts vulkan

@@ -6,7 +6,7 @@ Python path. The example uses NumPy on the host and needs no device setup.
 ```sh
 python -m taichi_forge.examples.features.volume_representatives
 python -m benchmarks.geometry_volume_representatives
-python -m pytest -q tests/python/test_geometry_volume_representatives.py tests/python/test_geometry_surface_moments.py
+python -m pytest -q tests/python/geometry/test_geometry_volume_representatives.py tests/python/geometry/test_geometry_surface_moments.py
 ```
 
 ## How much can one point represent?

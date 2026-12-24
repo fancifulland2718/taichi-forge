@@ -5,7 +5,7 @@ ci:
 default_language_version:
     python: python3.12
 
-exclude: ^((tests/python/test_exception)\.py$|external/)
+exclude: ^((tests/python/language/test_exception)\.py$|external/)
 repos:
   - repo: https://github.com/psf/black
     rev: 25.1.0

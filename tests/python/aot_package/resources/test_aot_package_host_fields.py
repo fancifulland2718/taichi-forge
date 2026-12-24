@@ -44,7 +44,7 @@ class Model:
 @pytest.mark.parametrize("real_helper", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_dense_fields_use_native_group_layout_and_dynamic_instances(tmp_path, monkeypatch, real_helper):
-    from tests.python.test_aot_dense_snode_group import _compiled_nodes
+    from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
     if real_helper and ti.cfg.arch == ti.vulkan:
         pytest.skip("Vulkan does not support real functions")
