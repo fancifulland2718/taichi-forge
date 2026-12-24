@@ -57,6 +57,10 @@ Torch 借用有步幅的槽视图，再由设备成组写回。`strict_zero_copy
 True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调用重试该步且不重复写回。
 重试结束后可局部复位，再用 `invalidate(worlds)` 屏蔽队列中旧代的相应行。
 
+局部复位时在原有设备行号数组中暂时屏蔽旧代行，写回后在同一流上用提取行号恢复。
+每一段等间距旧代行需要一次填充。恢复时每个选中世界在设备内复制 4 字节，行号流量与载荷计数分开。
+整组命令已过期时跳过写回。
+
 有额外读者时，在 `due` 为真时用 `sample()` 获取帧并持有。在每条 Torch 消费流上进入
 `frame.read()`，或在 Forge 默认流上用 `frame.read_forge()` 读取按声明顺序拼接的 ndarray。
 用 `write(frame)` 直接填写命令，或用 `cancel(frame)` 明确保持原值。每次尝试调用一次
@@ -94,6 +98,39 @@ exchange.drain()
 
 运行 `python benchmarks/torch_cuda_exchange.py --map-size 768` 比较独立流速度分布图、完全串行和手写事件。
 带 `_owner` 的路径把策略留在 Forge 流，分布图仍在独立流。加 `--reverse` 可反转起始顺序。
+
+### 在 Forge 内核中读取同一帧
+
+把内核直接放进 CUDA 交换的 `readers`。交换器按形参名称匹配观测成员，为每个槽准备只含有效列的
+ndarray 视图。可只读部分成员，形参顺序可以不同于声明顺序。源从 SoA 换成交错 AoS 时沿用相同内核。
+下面保留上面的 Torch 速度监测，同时在 Forge 默认流上累计位置。
+
+```python
+position_sum = ti.field(ti.f32, (len(exchange.worlds), nq))
+position_sum.fill(0)
+
+@ti.kernel
+def accumulate(qpos: ti.types.ndarray(ti.f32, 2)):
+    for i, j in qpos:
+        position_sum[i, j] += qpos[i, j]
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe), accumulate))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+使用独立的 `@ti.kernel`，只接收二维标量 f32 ndarray 参数，无返回值和打印。结果写入单独的 Field，
+并保持到执行完成。准备阶段会拒绝未知成员名、可能写入借用参数的内核、直接访问交换字段的内核及
+无法确认读写范围的内核。Torch 回调可获得步号和代次，Forge 内核按 `exchange.worlds` 的顺序读取各行。
+统计量的复位由应用负责。
+
+不同周期复用视图和 JIT Graph 绑定，`graph=False` 时直接调用内核。Forge 读者在命令提交后、
+物理步前排入默认流。计算耗时计入完整周期，无需额外跨流等待或复制帧。
+
+运行 `python benchmarks/torch_cuda_exchange.py --aos --forge-reader` 可与固定列偏移的手写 Graph 绑定对照。
+加 `--map-size 768` 可同时启用独立流 Torch 监测。分别比较持续周期和逐周期排空的用时，短策略可能在
+同一流上串行执行最快。
 
 ## DLPack 导入
 

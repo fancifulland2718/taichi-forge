@@ -33,9 +33,18 @@ def main():
     def observe(state, tick, generation):
         energy.addcmul_(state.qvel, state.qvel)
 
+    position_sum = ti.field(ti.f32, (len(selected), 2))
+
+    @ti.kernel
+    def accumulate(qpos: ti.types.ndarray(ti.f32, 2)):
+        # This parameter selects just qpos, regardless of its packed offset.
+        for i, j in qpos:
+            position_sum[i, j] += qpos[i, j]
+
     energy = torch.empty((len(selected), 2), device=device)
     for delay in (0, 2):
         energy.zero_()
+        position_sum.fill(0)
         joints.qpos.fill(0.25)
         joints.qvel.fill(0)
         force.fill(0)
@@ -46,13 +55,15 @@ def main():
             period=4,
             delay=delay,
         ) as exchange:
-            cycle = exchange.prepare_cycle(policy, worker, physics, readers=((monitor, observe),))
+            cycle = exchange.prepare_cycle(policy, worker, physics, readers=((monitor, observe), accumulate))
             for _ in range(32):
                 cycle()
             assert exchange.pending == 0 and exchange.tick == 128
         # Closing the exchange also drains the independent monitor.
         assert torch.isfinite(energy).all() and (energy > 0).all()
+        mean_position = position_sum.to_numpy() / 32
         positions = joints.qpos.to_numpy()
+        assert np.all((mean_position < 0.25) & (mean_position > positions[list(selected)]))
         np.testing.assert_array_equal(positions[::2], 0.25)
         assert np.all(positions[1::2] < 0.25)
         print(f"delay={delay}, steps={exchange.tick}, qpos={positions[1, 0]:.8f}")

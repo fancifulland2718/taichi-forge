@@ -2,6 +2,7 @@
 
 Run from a CUDA build with python benchmarks/torch_cuda_exchange.py.
 Add --map-size 512 for a velocity map on a second CUDA stream.
+Add --aos --forge-reader for interleaved joints and a Forge statistics kernel.
 The hand path intentionally uses the same gather/scatter kernels as the
 public exchange, with a fixed reader and no exceptions or rejections.
 """
@@ -41,7 +42,29 @@ class _VelocityMap:
         self.total.addcmul_(self.weight, obs.qvel[:, 0, None, None])
 
 
-def _reference(kind, options, delay, stream, step, reader, monitor):
+def _joint_stats(n):
+    """Per-joint sums of squares, with the same arithmetic for both bindings."""
+    total = ti.field(ti.f32, (n, 4))
+
+    @ti.func
+    def update(i, j, q, v):
+        total[i, j] += q * q
+        total[i, j + 2] += v * v
+
+    @ti.kernel
+    def named(qvel: ti.types.ndarray(ti.f32, 2), qpos: ti.types.ndarray(ti.f32, 2)):
+        for i, j in ti.ndrange(n, 2):
+            update(i, j, qpos[i, j], qvel[i, j])
+
+    @ti.kernel
+    def packed(frame: ti.types.ndarray(ti.f32, 2)):
+        for i, j in ti.ndrange(n, 2):
+            update(i, j, frame[i, j], frame[i, j + 2])
+
+    return SimpleNamespace(total=total, named=named, packed=packed)
+
+
+def _reference(kind, options, delay, stream, step, reader, monitor, stats=None):
     rows = options["worlds"]
     owner = torch.cuda.default_stream()
     asynchronous = kind in ("events", "events_owner")
@@ -52,6 +75,12 @@ def _reference(kind, options, delay, stream, step, reader, monitor):
     scope = torch.cuda.stream(stream)
     reading = torch.cuda.stream(monitor)
     tails = [torch.cuda.Event() for _ in read.slots]
+    if stats is not None:
+        # A specialized reference knows the exact packed column order.
+        builder = ti.graph.GraphBuilder()
+        builder.dispatch(stats.packed, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "frame", ti.f32, ndim=2))
+        graph = builder.compile()
+        bindings = [graph.bind({"frame": slot.data}) for slot in read.slots]
     index = 0
 
     def cycle():
@@ -83,6 +112,8 @@ def _reference(kind, options, delay, stream, step, reader, monitor):
                 tails[row].record(monitor)
             else:
                 reader(a.group, 4 * index, None)
+        if stats is not None:
+            graph.run(bindings[row])
         for _ in range(delay):
             step()
         if kind == "events":
@@ -100,22 +131,27 @@ def _reference(kind, options, delay, stream, step, reader, monitor):
 
     def close():
         drain()
+        if stats is not None:
+            graph.close()
         read.graph.close()
         write.graph.close()
 
     return cycle, drain, close
 
 
-def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size=0, reverse=False):
+def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size=0, reverse=False, forge_reader=False):
     stream, monitor = torch.cuda.Stream(), torch.cuda.Stream()
     owner = torch.cuda.default_stream()
     reader = _VelocityMap(len(options["worlds"]), map_size) if map_size else None
+    stats = _joint_stats(len(options["worlds"])) if forge_reader else None
     paths = {}
     results = {}
     expected = None
     names = ["host", "serial", "events", "exchange"]
     if reader is not None:
         names.extend(["events_owner", "exchange_owner"])
+    elif stats is not None:
+        names.append("exchange_owner")
     if reverse:
         names.reverse()
 
@@ -123,6 +159,8 @@ def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size
         reset()
         if reader is not None:
             reader.total.zero_()
+        if stats is not None:
+            stats.total.fill(0)
         owner.synchronize()
 
     try:
@@ -133,10 +171,12 @@ def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size
                 exchange = ti.interop.TorchCudaExchange(**options, delay=delay)
                 policy_stream = owner if name == "exchange_owner" else stream
                 readers = ((monitor, reader),) if reader is not None else ()
+                if stats is not None:
+                    readers += (stats.named,)
                 cycle = exchange.prepare_cycle(_policy, policy_stream, step, readers=readers)
                 paths[name] = cycle, exchange.drain, exchange.close
             else:
-                paths[name] = _reference(name, options, delay, stream, step, reader, monitor)
+                paths[name] = _reference(name, options, delay, stream, step, reader, monitor, stats)
             owner.synchronize()
             prep = (perf_counter_ns() - start) / 1e6
             cycle, drain, _ = paths[name]
@@ -154,11 +194,16 @@ def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size
             if expected is None:
                 expected = np.array(states)
                 assert np.isfinite(expected).all()
+                if stats is not None:
+                    expected_stats = stats.total.to_numpy()
+                    assert np.isfinite(expected_stats).all() and expected_stats.any()
                 if reader is not None:
                     reference = reader.total.cpu()
                     assert torch.isfinite(reference).all() and torch.count_nonzero(reference)
             else:
                 np.testing.assert_array_equal(states, expected)
+                if stats is not None:
+                    np.testing.assert_array_equal(stats.total.to_numpy(), expected_stats)
                 if reader is not None:
                     torch.testing.assert_close(reader.total.cpu(), reference, rtol=0, atol=0)
 
@@ -183,7 +228,7 @@ def measure(options, reset, step, snapshot, *, delay, windows, periods, map_size
                 drain()
                 batches.append((perf_counter_ns() - start) / periods / 1e6)
 
-        print(f"delay={delay}, map={map_size}, milliseconds, median and p95")
+        print(f"delay={delay}, map={map_size}, forge_reader={forge_reader}, milliseconds, median and p95")
         for name, (prep, first, batches, latencies) in results.items():
             print(
                 name,
@@ -216,16 +261,26 @@ def main():
     parser.add_argument("--periods", type=int, default=128)
     parser.add_argument("--map-size", type=int, default=0, help="Width per world, zero disables the second reader")
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--aos", action="store_true", help="Interleave state, unused padding and commands")
+    parser.add_argument("--forge-reader", action="store_true", help="Also accumulate joint statistics in Forge")
     args = parser.parse_args()
     if args.map_size and args.map_size < 4:
         parser.error("Use zero or a map size of at least four")
     if min(args.worlds, args.windows, args.periods) <= 0:
         parser.error("All sizes must be positive")
     ti.init(arch=ti.cuda, enable_fallback=False)
-    state = ti.types.struct(qpos=ti.f32, qvel=ti.f32).field(shape=(args.worlds, 2), layout=ti.Layout.SOA)
-    force = ti.field(ti.f32, (args.worlds, 2))
+    shape = (args.worlds, 2)
+    if args.aos:
+        state = ti.types.struct(speed=ti.f32, pad=ti.f32, drive=ti.f32, angle=ti.f32).field(
+            shape=shape, layout=ti.Layout.AOS
+        )
+        state.pad.fill(17)
+        qpos, qvel, force = state.angle, state.speed, state.drive
+    else:
+        state = ti.types.struct(qpos=ti.f32, qvel=ti.f32).field(shape=shape, layout=ti.Layout.SOA)
+        qpos, qvel, force = state.qpos, state.qvel, ti.field(ti.f32, shape)
     options = dict(
-        observations={"qpos": (state.qpos, 2), "qvel": (state.qvel, 2)},
+        observations={"qpos": (qpos, 2), "qvel": (qvel, 2)},
         commands={"force": (force, 2)},
         worlds=tuple(range(args.worlds - 1, -1, -2)),
     )
@@ -233,18 +288,19 @@ def main():
     @ti.kernel
     def physics():
         for w, j in force:
-            state.qvel[w, j] += 0.0005 * force[w, j]
-            state.qpos[w, j] += 0.0005 * state.qvel[w, j]
+            qvel[w, j] += 0.0005 * force[w, j]
+            qpos[w, j] += 0.0005 * qvel[w, j]
 
     def reset():
-        state.qpos.fill(0.25)
-        state.qvel.fill(0)
+        qpos.fill(0.25)
+        qvel.fill(0)
         force.fill(0)
 
     def snapshot():
-        return np.stack([f.to_numpy() for f in (state.qpos, state.qvel, force)])
+        return np.stack([f.to_numpy() for f in (qpos, qvel, force)])
 
-    for delay in (0, 2):
+    print("layout", "AoS" if args.aos else "SoA")
+    for delay in (2, 0) if args.reverse else (0, 2):
         measure(
             options,
             reset,
@@ -255,7 +311,10 @@ def main():
             periods=args.periods,
             map_size=args.map_size,
             reverse=args.reverse,
+            forge_reader=args.forge_reader,
         )
+        if args.aos:
+            np.testing.assert_array_equal(state.pad.to_numpy(), 17)
 
 
 if __name__ == "__main__":

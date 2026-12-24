@@ -63,7 +63,11 @@ command waits on the device. Between targets the previous input holds.
 `step()` returns None or True to accept. Return False after restoring rejected
 physics state. The next call retries without repeating the write. On local reset
 call `invalidate(worlds)` to mask stale rows of queued commands. Finish retries
-before reset.
+before reset. A partial reset temporarily masks stale rows of the existing
+device index array, then restores it from the gather indices on the same
+stream. Each run of equally spaced stale rows takes one fill. Restoration
+copies four bytes per selected row on-device. This metadata traffic is
+separate from the payload counters. A fully stale command skips the scatter.
 
 For additional readers use `sample()` when `due` and keep its frame open.
 Use `frame.read()` on each consuming Torch stream, or `frame.read_forge()` for a
@@ -112,6 +116,47 @@ Run `python benchmarks/torch_cuda_exchange.py --map-size 768` to compare a
 velocity map on a separate stream with full serialization and manual events.
 The `_owner` cases run the policy on the Forge stream and keep the map independent.
 Use `--reverse` to reverse the initial path order.
+
+### Read the same frame in a Forge kernel
+
+Add a kernel directly to `readers` on a CUDA exchange. The exchange matches
+each parameter name to one observation member and prepares an ndarray view of
+its valid columns for every slot. A kernel can select a subset in any order.
+The same kernel works when the source changes from SoA to interleaved AoS.
+For example, keep the Torch velocity monitor above and also sum positions
+on the Forge default stream.
+
+```python
+position_sum = ti.field(ti.f32, (len(exchange.worlds), nq))
+position_sum.fill(0)
+
+@ti.kernel
+def accumulate(qpos: ti.types.ndarray(ti.f32, 2)):
+    for i, j in qpos:
+        position_sum[i, j] += qpos[i, j]
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe), accumulate))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+Use a standalone `@ti.kernel` with 2D scalar f32 ndarray arguments, no return
+value and no printing. Write results to separate Fields that stay live through
+completion. Preparation rejects unknown names, possible writes to borrowed
+arguments, direct access to exchange Fields and opaque effects. Torch callbacks
+receive tick and generation metadata. Forge kernels see the selected rows in
+`exchange.worlds` order. The application owns reset of its statistics.
+
+The exchange reuses the views and JIT Graph bindings across cycles. With
+`graph=False` it calls the kernel directly. The Forge reader follows command
+publication and precedes the physics step on the same stream. Its work counts
+towards the period. It adds no cross-stream fence or extra frame copy.
+
+Run `python benchmarks/torch_cuda_exchange.py --aos --forge-reader` to compare
+against a hand-bound Graph with fixed column offsets. Add `--map-size 768` for
+a concurrent Torch monitor. Compare sustained periods and individually drained
+periods separately. A short policy can be fastest with all work on one stream.
 
 ## DLPack import
 
