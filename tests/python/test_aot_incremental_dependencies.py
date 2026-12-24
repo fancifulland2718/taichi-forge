@@ -1294,7 +1294,7 @@ def size(x: ti.i32) -> ti.i32:
         elif label == "edit":
             # The longer Host call shifted the symbol of size. The first
             # Program has imported the model, so retry in a fresh producer.
-            assert "produce selected definitions in incremental worker" in log
+            assert "replay declarations in isolated linker" in log
             assert "refreshing selected declarations" in log and "run producer worker" in log
             counts = json.loads((index / "unified/latest.json").read_bytes())["produce"]
             assert counts["rebuilt_kernel"] == "reroute.size"
@@ -1444,7 +1444,7 @@ def wide(x: ti.f64) -> ti.f64:
         else:
             assert "run producer worker" not in log
             if type(literal) is int:
-                assert "produce selected definitions in incremental worker" in log
+                assert "discover selected declarations in isolated linker" in log
             else:
                 assert "reused all caller entries" in log
                 if label == "back":
@@ -1483,7 +1483,7 @@ def wide(x: ti.f64) -> ti.f64:
                 sys.modules.pop(model.stem, None)
             assert not failed.exists()
             log = capfd.readouterr().err
-            assert "produce selected definitions in incremental worker" in log
+            assert "discover selected declarations in isolated linker" in log
             assert "run producer worker" not in log
             assert "full declaration scope" not in log
 
@@ -1826,7 +1826,7 @@ def independent(x: ti.f32) -> ti.f32:
         log = capfd.readouterr().err
         if label in ("integer", "restore"):
             assert "run producer worker" not in log
-            assert "produce selected definitions in incremental worker" in log
+            assert "discover selected declarations in isolated linker" in log
             assert "continuing with the package producer" not in log
             assert stats["unified_root_emissions"] == 2
         if label == "restore":
@@ -1904,7 +1904,9 @@ class Derived(State):
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
         if label == "seed":
             records = json.loads((cache / "portable/declarations/latest.json").read_bytes())["resolved_sources"]
-            manifest = decode_manifest(json.loads((dest / "package.json").read_bytes())["base"])
+            from taichi_forge_runtime.aot import open_indexed_library
+
+            manifest = decode_manifest(open_indexed_library(dest).unified_document()["base"])
             assert select(records, [model.stem], [], src, manifest, helper="neighbors.cap")
             # Even when the edited function has the same scalar ABI, an
             # unproven peer tuple must force normal declaration resolution.

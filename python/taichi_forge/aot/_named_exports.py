@@ -77,7 +77,10 @@ class _NamedExports:
             raise ValueError("Keep named export output and cache outside the source tree and separate")
         options = _init_options()
         options["_named_exports"] = [module.__name__, dict(sorted(self._calls.items()))]
-        return export_library(module, output, arch, None, root, build_cache, options=options)
+        from taichi_forge_build._indexed import export_result
+
+        descriptor = export_library(module, output, arch, None, root, build_cache, options=options)
+        return export_result(output, descriptor, files_only=False)
 
 
 def project_inputs(inputs, request):

@@ -5056,7 +5056,9 @@ class Model:
 """)
     out = tmp_path / "sdk"
     ti.aot.export_package(package, out, arch=[ti.cfg.arch], artifact_format="unified-bc-library")
-    manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    manifest = decode_manifest(open_indexed_library(out).unified_document()["base"])
     entries = [manifest["entries"][key] for key, h in entry_headers(manifest).items()
                if any(name.endswith(".Model.step") for name in h["definitions"])]
     assert len(entries) == 1
@@ -10941,7 +10943,7 @@ def cap(x):
                 assert stats.get("rebuilt_public_root") == name, log
                 assert "run producer worker" not in log
                 assert log.count("[AOT incremental] load baseline and select affected definitions") == 1
-                assert "produce selected definitions in incremental worker" in log
+                assert "discover selected declarations in isolated linker" in log
             else:
                 assert stats.get("rebuilt_kernel") == name + ".Model.step", log
                 assert stats["reused_declaration_modules"] == [name]
@@ -11075,7 +11077,9 @@ def choose(out: ti.types.ndarray(ti.i32, 1), active: ti.i32, mode: ti.i32, live:
             counts = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
             assert counts["value_function_emissions"] == 1 and counts["unified_root_emissions"] == 0
 
-        manifest = decode_manifest(json.loads((out / "package.json").read_bytes())["base"])
+        from taichi_forge_runtime.aot import open_indexed_library
+
+        manifest = decode_manifest(open_indexed_library(out).unified_document()["base"])
         symbol, = manifest["entries"]
         with Runtime("x64") as runtime, runtime.load_module(out / "code.tcm") as module, closing(
                 runtime.ndarray("i32", (1,))) as data:
