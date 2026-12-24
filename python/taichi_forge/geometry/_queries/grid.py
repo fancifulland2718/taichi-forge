@@ -9,6 +9,11 @@ from .._core.scalar import finite_f32 as _finite
 def grid_stencil(p, first, spacing, shape, side: ti.template() = None):
     """Locate a clamped XYZ stencil. first is the position of sample [0,0,0].
 
+    For a grid with lower cell corner o and steps h, set first to
+    o + 0.5 * h for cell centers. For faces normal to axis a, keep
+    first[a] = o[a] and add one to the sample count along a. Use the
+    stored f32 first and spacing for both sample generation and lookup.
+
     Pass vec3f positions and positive steps and an ivec3 shape. Each axis
     needs at least two distinct, representable samples. covered refers to
     the closed sample hull. valid also permits finite points outside it.
