@@ -5,7 +5,8 @@ import taichi_forge as ti
 from taichi_forge_runtime.aot import Runtime, load_package
 
 from tests import test_utils
-from tests.python.test_aot_package import _resource_context_fixture, _source_package
+from tests.python.aot_package_fixtures import _source_package
+from tests.python.aot_package_resources import _resource_context_fixture
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

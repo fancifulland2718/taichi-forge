@@ -5,7 +5,8 @@ import pytest
 import taichi_forge as ti
 
 from tests import test_utils
-from tests.python.test_aot_package import _source_package, TYPED_FIELD_INPUT_SOURCE
+from tests.python.aot_package_fixtures import _source_package
+from tests.python.aot_package_owners import TYPED_FIELD_INPUT_SOURCE
 from taichi_forge.aot._component import _Capture
 from taichi_forge_runtime.aot import Runtime, load_package
 
