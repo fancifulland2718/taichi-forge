@@ -410,10 +410,11 @@ bool frame_input(llvm::Type *type) {
 
 // Keep only numerical subroutines with a single scalar result. Array
 // descriptors are read-only. Local reductions cannot escape this frame.
+constexpr unsigned min_body_instructions = 4096;
+
 bool shareable_cpu_body(llvm::Function &fn) {
   // Measure after expanding small descendants. Avoid paying the CPU
   // runtime-context and descriptor marshaling costs for small arithmetic.
-  constexpr unsigned min_body_instructions = 4096;
   if (fn.getInstructionCount() < min_body_instructions || fn.hasOptNone() ||
       fn.arg_size() != 3 || !fn.getArg(0)->use_empty() ||
       !fn.getArg(2)->hasOneUse())
@@ -520,6 +521,32 @@ void select_cpu_calls(llvm::Function &entry,
     inline_helper(call);
 }
 
+void resolve_bound_predicates(llvm::Function &fn);
+
+// Import and verify every referenced definition first. For a large
+// descendant, let the enclosing calls expose bound guards before copying
+// that descendant into the root. Re-scan after each pruning step because
+// whole call sites (and their argument records) may have disappeared.
+void expand_bound_calls(
+    llvm::Function &entry,
+    const std::unordered_set<llvm::Function *> &deferred) {
+  while (true) {
+    forward_private_values(entry, true);
+    resolve_bound_predicates(entry);
+    fold_empty_ranges(entry);
+    llvm::SmallVector<llvm::CallInst *, 16> calls;
+    for (auto &bb : entry)
+      for (auto &inst : bb)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (deferred.count(call->getCalledFunction()))
+            calls.push_back(call);
+    if (calls.empty())
+      return;
+    for (auto *call : calls)
+      inline_helper(call);
+  }
+}
+
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
 // calls do not cause repeated reads.
@@ -529,7 +556,7 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const std::map<std::string, std::string> &bindings,
                     UnifiedArgumentReads *summary = nullptr, bool share_cpu = false) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
-  std::unordered_set<llvm::Function *> shared;
+  std::unordered_set<llvm::Function *> shared, deferred;
   ReadTable summaries;
   bool resolved = true;
   std::unordered_set<std::string> active;
@@ -597,7 +624,12 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         if (share_cpu && shareable_cpu_body(*target))
           shared.insert(target);
       }
-      if (!summary && (!share_cpu || !shared.count(target)))
+      if (summary || shared.count(target))
+        continue;
+      if (share_cpu && &fn != &entry &&
+          target->getInstructionCount() >= min_body_instructions)
+        deferred.insert(target);
+      else
         inline_helper(call);
     }
     if (summary && resolved) {
@@ -607,6 +639,8 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
     }
   };
   visit(entry);
+  if (!deferred.empty())
+    expand_bound_calls(entry, deferred);
   if (!shared.empty())
     select_cpu_calls(entry, shared);
   if (summary && resolved)

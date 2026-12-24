@@ -4163,13 +4163,24 @@ def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
             values[row, 0] = v
         return v
 
+    @ti.real_func
+    def guarded(values: ti.types.ndarray(ti.f32, 2), row: ti.i32, enabled: ti.i32) -> ti.f32:
+        result = 0.0
+        if enabled:
+            result = reduce_tiles(values, row)
+        return result
+
     @ti.kernel
     def step(x: ti.types.ndarray(ti.f32, 2), y: ti.types.ndarray(ti.f32, 2),
              out: ti.types.ndarray(ti.f32, 1), paired: ti.i32):
         for i in range(4):
             v = reduce_tiles(x, i)
-            if paired:
-                v += reduce_tiles(y, i)
+            if ti.static(writes):
+                # The guard only becomes constant after binding the wrapper.
+                v += guarded(y, i, paired)
+            else:
+                if paired:
+                    v += reduce_tiles(y, i)
             out[i] = v
 
     module = ti.aot.Module(artifact_format="unified-bc-library")
@@ -4181,7 +4192,8 @@ def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
         kernel = loaded.kernel("step")
         with closing(runtime.ndarray("f32", (4, 24))) as x, closing(runtime.ndarray("f32", (4, 27))) as y:
             with closing(runtime.ndarray("f32", (4,))) as out:
-                # Two read-only calls, one live call, then a cached pair with new data.
+                # Both calls, one live call, then a cached pair with new data.
+                inlines = []
                 for epoch, mode in enumerate((1, 0, 1)):
                     a = np.arange(96, dtype=np.float32).reshape(4, 24) + epoch
                     b = np.arange(108, dtype=np.float32).reshape(4, 27) + 31 + epoch
@@ -4203,6 +4215,11 @@ def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
                     assert calls("cpp.unified.prepare.shared_cpu_function") == shared
                     assert calls("cpp.compile.llvm.function_body_emit") == shared
                     assert calls("cpp.unified.prepare.compile") == int(epoch != 2)
+                    inlines.append(calls("cpp.unified.prepare.inline_helper"))
+                if writes:
+                    # The second effectful body is copied only for the live call.
+                    assert inlines[0] == inlines[1] + 1
+                    assert inlines[2] == 0
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
