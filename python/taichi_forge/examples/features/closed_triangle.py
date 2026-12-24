@@ -5,55 +5,74 @@ the returned weights can depend on corner order even for the same point.
 """
 
 import taichi_forge as ti
+from taichi_forge.geometry._queries.triangle_feature import triangle_feature
+from taichi_forge.geometry.experimental import sliding
 
 
 @ti.func
-def dimensions(a, b, c, hit):
-    """Dimensions of the hull and its smallest feature containing hit.point.
+def material_frame(a, b, c, hit, local, stamp, selected):
+    """Use one snapshot. The caller excludes ties between different faces."""
+    frame = sliding.contact_frame(a, b, c, hit.weights, -hit.delta, stamp, selected and local.hull == 2)
+    if frame.status == sliding.OK:
+        # A derivative must follow the same support as the feature query.
+        if frame.feature != local.feature + 1:
+            frame.status = sliding.UNCERTAIN
+        for i in ti.static(range(3)):
+            if local.index == i and (hit.weights[i] > 0.0) != (local.feature == 0):
+                frame.status = sliding.UNCERTAIN
+    return frame
 
-    2, 1 and 0 mean face, edge and vertex. This CPU example requires f64
-    for the rank check. Features use computed weights and can change within
-    rounding error of a boundary. They do not certify differentiability.
-    """
-    # A plain f32 cross product can vanish on thin triangles even when
-    # the compensated projection resolves all three positive weights.
-    x, y, z = ti.cast(a, ti.f64), ti.cast(b, ti.f64), ti.cast(c, ti.f64)
-    hull = 2
-    feature = ti.cast(hit.weights > 0.0, ti.i32).sum() - 1
-    if ((y - x).cross(z - x) == 0.0).all():
-        # A collinear middle vertex may carry unit weight yet lie strictly
-        # inside the segment. Test the projected position along the hull.
-        lo, hi = ti.min(a, b, c), ti.max(a, b, c)
-        hull = ti.cast((lo < hi).any(), ti.i32)
-        feature = ti.cast(((lo < hit.point) & (hit.point < hi)).any(), ti.i32)
-    return hull, feature
+
+@ti.func
+def material_jvp(frame, stamp, rest, dx, dp):
+    """Rate of the nearest material point, with fixed rest positions as rows."""
+    j = sliding.contact_jvp(frame, stamp, dx, dp, 0.0)
+    return ti.Struct(status=j.status, value=rest.transpose() @ j.weights)
+
+
+@ti.func
+def material_vjp(frame, stamp, rest, seed):
+    """Use x and center for vertex and query adjoints only when status is OK."""
+    zero = ti.math.vec3(0.0)
+    return sliding.contact_vjp(frame, stamp, rest @ seed, zero, zero, 0.0)
 
 
 Sample = ti.types.struct(
-    point=ti.math.vec3, weights=ti.math.vec3, delta=ti.math.vec3, distance_squared=ti.f32, hull=ti.i32, feature=ti.i32
+    point=ti.math.vec3,
+    weights=ti.math.vec3,
+    delta=ti.math.vec3,
+    distance_squared=ti.f32,
+    hull=ti.i32,
+    feature=ti.i32,
+    index=ti.i32,
+    unique=ti.i32,
 )
 
 
 @ti.kernel
 def sample(p: ti.math.vec3, a: ti.math.vec3, b: ti.math.vec3, c: ti.math.vec3) -> Sample:
     h = ti.geometry.closest_point_triangle(p, a, b, c)
-    hull, feature = dimensions(a, b, c, h)
+    local = triangle_feature(p, a, b, c)
     # Keep the direct residual. Subtracting a rounded world point can lose a small gap.
-    return Sample(h.point, h.weights, h.delta, h.distance_squared, hull, feature)
+    return Sample(h.point, h.weights, h.delta, h.distance_squared, local.hull, local.feature, local.index, local.unique)
 
 
 if __name__ == "__main__":
     ti.init(arch=ti.cpu, cpu_max_num_threads=1)
     a, b, c = [0, 0, 0], [2, 0, 0], [0, 2, 0]
-    # A unit sphere touches the face even though all three corners are outside.
+    u, v = [-15, 15, 0], [12, -9, 0]
+    offset = 2.0**-26
+    print("case, point, weights, squared distance, hull, feature, local index, unique weights")
     for name, p, tri in (
         ("tangent", [0.5, 0.5, 1], (a, b, c)),
-        ("shared edge", [0.5, 0, 1], (a, b, c)),
-        ("other side", [0.5, 0, 1], (b, a, [0, -2, 0])),
+        ("shared edge", [-6, 7, 1], ([2, 2, 0], u, v)),
+        ("other side", [-6, 7, 1], (v, u, [-5, 4, 0])),
+        ("xy face", [0.5, offset, offset], (a, b, c)),
+        ("xz face", [0.5, offset, offset], (b, a, [0, 0, 2])),
         ("vertex", [-1, -1, 1], (a, b, c)),
         ("segment", [1, 0, 1], (a, [1, 0, 0], b)),
         ("same segment", [1, 0, 1], (a, b, [1, 0, 0])),
         ("point", [1, 0, 1], (a, a, a)),
     ):
         h = sample(p, *tri)
-        print(name, h.point, h.weights, h.distance_squared, h.hull, h.feature)
+        print(name, h.point, h.weights, h.distance_squared, h.hull, h.feature, h.index, h.unique)
