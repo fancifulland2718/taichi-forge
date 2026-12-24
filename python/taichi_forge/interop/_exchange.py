@@ -78,6 +78,7 @@ class _Transfer:
                     parts=parts,
                     group=group(**parts),
                     scattered=False,
+                    on_owner=False,
                     binding=self.graph.bind({"ids": self.ids, "data": data}) if graph else None,
                     ready=torch.cuda.Event(),
                     tails={},
@@ -109,6 +110,12 @@ def _record(event, stream):
     except BaseException:
         stream.synchronize()
         raise
+
+
+def _command_ready(slot, stream, owner):
+    slot.on_owner = stream == owner
+    if not slot.on_owner:
+        _record(slot.ready, stream)
 
 
 def _retire(slot, stream):
@@ -306,7 +313,7 @@ class TorchCudaExchange:
         self._check()
         return _Frame(self, self._publish())
 
-    def _publish(self):
+    def _publish(self, *, record=True):
         if self._writing or not self.due:
             raise RuntimeError("No sample due")
         for _ in range(len(self._output.slots)):
@@ -315,69 +322,113 @@ class TorchCudaExchange:
             if not slot.busy:
                 _join(slot, self._owner)
                 self._output.run(slot)
-                _record(slot.ready, self._owner)
+                if record:
+                    _record(slot.ready, self._owner)
                 slot.busy = True
                 self._sampled = True
                 self.gather_bytes += self._output.row_bytes * len(self.worlds)
                 return slot
         raise BufferError("All observation slots leased")
 
-    def controller(self, policy, stream):
-        """Prepare a single-reader policy(observation, command) for repeated sampling.
+    def _prepare_readers(self, readers):
+        """Bind one read-only callback per stream, in declaration order."""
+        prepared = []
+        streams = set()
+        for stream, callback in readers:
+            if (
+                not callable(callback)
+                or not isinstance(stream, self._cuda.Stream)
+                or stream.device != self._device
+                or stream.cuda_stream in streams
+            ):
+                raise ValueError("Expected one reader per CUDA stream on the exchange device")
+            streams.add(stream.cuda_stream)
+            prepared.append((stream, self._cuda.stream(stream), callback))
+        return tuple(prepared)
 
-        Invoke the returned function at each due tick. No references may escape
-        the callback. Raise on any incomplete write. On failure the same tick
-        can be sampled again before physics advances.
+    def _dispatch_readers(self, readers, slot):
+        # The command has already been published. A throwing reader must not
+        # leave its last read untracked or cause a second policy submission.
+        error = None
+        for stream, scope, callback in readers:
+            external = stream != self._owner
+            if external:
+                stream.wait_event(slot.ready)
+            try:
+                with scope:
+                    callback(slot.group, self.tick, self.generation)
+            except Exception as exc:
+                if error is None:
+                    error = exc
+            finally:
+                if external:
+                    _retire(slot, stream)
+        if error is not None:
+            raise error
+
+    def controller(self, policy, stream, *, readers=()):
+        """Prepare a policy and optional independent readers of its observation.
+
+        Each (stream, callback) receives (observation, tick, generation) once
+        per submitted command. No view may escape. A policy failure allows
+        resampling at the same tick. A reader failure leaves the submitted
+        command intact. Resume with advance() or the prepared cycle.
         """
-        import torch
-
         self._check()
-        if not callable(policy) or not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
+        if not callable(policy) or not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
             raise ValueError("Expected a policy and a CUDA stream on the exchange device")
-
-        scope = torch.cuda.stream(stream)
+        readers = self._prepare_readers(readers)
+        scope = self._cuda.stream(stream)
+        external = stream != self._owner
+        signal = external or any(reader != self._owner for reader, _, _ in readers)
 
         def control():
             self._check()
             if not self._free:
                 raise BufferError("All command slots busy")
             command = self._free[0]
-            obs = self._publish()
+            obs = self._publish(record=signal)
             self._writing = True
             try:
                 # This sample follows every previous scatter on the owner.
                 # Its ready edge covers command reuse as well as the gather.
                 _join(command, stream)
-                stream.wait_event(obs.ready)
+                if external:
+                    stream.wait_event(obs.ready)
                 command.scattered = False
                 with scope:
                     policy(obs.group, command.group)
-                _record(command.ready, stream)
+                _command_ready(command, stream, self._owner)
             except BaseException:
-                # No command was published, but either buffer may be in flight.
                 self._sampled = False
-                _retire(command, stream)
-                _retire(obs, stream)
+                try:
+                    _retire(command, stream)
+                finally:
+                    _retire(obs, stream)
                 raise
             else:
-                # Before the next sample, consume waits for the whole policy,
-                # including its last observation read. Longer delays require
-                # an independent edge. close() also joins pending commands.
-                if self._delay >= self._period:
+                # When the delay is shorter than the period, consumption
+                # already orders the next gather after the policy. This says
+                # nothing about any reader launched after command.ready.
+                self._commit(self.tick + self._delay, command, self.generation)
+                if external and self._delay >= self._period:
                     _retire(obs, stream)
+                if readers:
+                    self._dispatch_readers(readers, obs)
             finally:
                 obs.busy = self._writing = False
-            self._commit(self.tick + self._delay, command, self.generation)
 
         return control
 
-    def prepare_cycle(self, policy, stream, step):
-        """Bind a policy and step callback, returning one control period per call.
+    def prepare_cycle(self, policy, stream, step, *, readers=()):
+        """Bind a policy, optional readers and step, returning one period per call.
 
         On rejection, return False immediately. The next call retries that step
         and finishes the remaining period without sampling or applying twice.
+        Readers may still be executing after this call. Use drain() at the
+        completion boundary to include them.
         """
-        control = self.controller(policy, stream)
+        control = self.controller(policy, stream, readers=readers)
         if not callable(step):
             raise TypeError("Expected a physics step")
 
@@ -420,12 +471,13 @@ class TorchCudaExchange:
         _join(slot, stream)
         if slot.scattered:
             # An older frame can be written after a more recent scatter.
-            stream.wait_stream(self._owner)
+            if stream != self._owner:
+                stream.wait_stream(self._owner)
             slot.scattered = False
         self._writing = True
         try:
             yield slot.group
-            _record(slot.ready, stream)
+            _command_ready(slot, stream, self._owner)
         except BaseException:
             _retire(slot, stream)
             raise
@@ -496,7 +548,8 @@ class TorchCudaExchange:
                 count -= rows.count(-1)
                 ids = ti.ndarray(ti.i32, len(rows))
                 ids.from_numpy(np.asarray(rows, dtype=np.int32))
-            self._owner.wait_event(slot.ready)
+            if not slot.on_owner:
+                self._owner.wait_event(slot.ready)
             self._input.run(slot, ids)
             slot.scattered = True
             self._free.append(slot)
@@ -530,19 +583,23 @@ class TorchCudaExchange:
         self._sampled = self._applied = False
         return True
 
+    def drain(self):
+        """Finish all submitted device uses without consuming queued commands."""
+        self._check(releasing=True)
+        if self._writing or any(slot.busy for slot in self._output.slots):
+            raise RuntimeError("Return all leases before draining")
+        for slot in (*self._output.slots, *self._input.slots):
+            _join(slot, self._owner)
+        for command in self._pending.values():
+            if command is not None and not command[0].on_owner:
+                self._owner.wait_event(command[0].ready)
+        self._owner.synchronize()
+
     def close(self):
         """Join outstanding device uses before releasing Graph bindings."""
         if self._closed:
             return
-        self._check(releasing=True)
-        if self._writing or any(slot.busy for slot in self._output.slots):
-            raise RuntimeError("Return all leases before closing")
-        for slot in (*self._output.slots, *self._input.slots):
-            _join(slot, self._owner)
-        for command in self._pending.values():
-            if command is not None:
-                self._owner.wait_event(command[0].ready)
-        self._owner.synchronize()
+        self.drain()
         for transfer in (self._output, self._input):
             if transfer.graph is not None:
                 transfer.graph.close()

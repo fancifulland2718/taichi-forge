@@ -288,3 +288,134 @@ def test_exchange_slow_due_command_and_late_reader():
             assert link.advance(lambda: pair.position.fill(-1))
         assert link.submitted == link.applied == 12
     np.testing.assert_array_equal(snapshot.cpu(), [[12, 13], [3, 4]])
+
+
+@pytest.mark.parametrize("owner_policy", [True, False])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_prepared_readers_wait_only_at_slot_reuse_and_drain(monkeypatch, owner_policy):
+    torch = _torch()
+    pair, force = _state()
+    owner, slow, second = torch.cuda.default_stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    worker = owner if owner_policy else torch.cuda.Stream()
+    waits = []
+    real_wait = torch.cuda.Stream.wait_event
+    reads = []
+
+    def wait(stream, event):
+        if stream == owner:
+            waits.append(event)
+        real_wait(stream, event)
+
+    def policy(obs, out):
+        out.u.copy_(obs.q[:, :1])
+
+    def first(obs, tick, generation):
+        assert torch.cuda.current_stream() == slow
+        torch.cuda._sleep(2_000_000)
+        reads.append((tick, generation, obs.q.clone()))
+
+    def other(obs, tick, generation):
+        assert torch.cuda.current_stream() == second
+        reads.append((tick, generation, obs.q.clone()))
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, observation_slots=2) as link:
+        cycle = link.prepare_cycle(policy, worker, lambda: None, readers=((slow, first), (second, other)))
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "wait_event", wait)
+            for i in range(6):
+                pair.position.fill(i)
+                assert cycle()
+                # The owner waits for independent readers only on overwrite.
+                assert len(waits) == (not owner_policy) * (i + 1) + 2 * max(i - 1, 0)
+            link.drain()
+            assert len(waits) == (not owner_policy) * 6 + 12
+            link.drain()
+            assert len(waits) == (not owner_policy) * 6 + 12
+        assert force[4, 0] == 5
+        assert link.pending == 0
+    assert len(reads) == 12
+    for idx, (tick, generation, view) in enumerate(reads):
+        assert tick == idx // 2 and generation == (0, 0)
+        np.testing.assert_array_equal(view.cpu(), tick)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reader_exception_preserves_submission_and_remaining_callbacks():
+    torch = _torch()
+    pair, force = _state()
+    worker, reader, other = torch.cuda.Stream(), torch.cuda.Stream(), torch.cuda.Stream()
+    active = []
+    saved = []
+    attempts = []
+
+    def policy(obs, cmd):
+        cmd.u.fill_(8)
+
+    def partial(obs, tick, generation):
+        if tick == 0:
+            torch.cuda._sleep(2_000_000)
+            saved.append(obs.q.clone())
+            raise ValueError("partial read")
+
+    def audit(obs, tick, generation):
+        active.append((tick, generation))
+
+    def step():
+        attempts.append(link.tick)
+        return len(attempts) != 3
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), delay=2, observation_slots=1) as link:
+        with pytest.raises(ValueError, match="one reader"):
+            link.controller(policy, worker, readers=((reader, partial), (reader, audit)))
+        cycle = link.prepare_cycle(policy, worker, step, readers=((reader, partial), (other, audit)))
+        with pytest.raises(ValueError, match="partial read"):
+            cycle()
+        assert (link.tick, link.submitted, link.applied, link.pending) == (0, 1, 0, 1)
+        assert active == [(0, (0, 0))] and not attempts
+        link.invalidate([4])
+        link.drain()
+        assert (link.tick, link.pending, link.applied) == (0, 1, 0)
+        assert not cycle()
+        assert (link.tick, link.applied, link.submitted) == (2, 1, 1)
+        assert force[4, 0] == 0 and force[1, 0] == 8
+        assert cycle()
+        assert attempts == [0, 1, 2, 2, 3]
+        pair.position.fill(99)
+        assert cycle()
+        assert active == [(0, (0, 0)), (4, (1, 0))]
+        assert force[4, 0] == 8
+    np.testing.assert_array_equal(saved[0].cpu(), [[12, 13], [3, 4]])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mixed_policy_streams_reuse_one_command_and_one_observation():
+    torch = _torch()
+    pair, force = _state()
+    worker, owner = torch.cuda.Stream(), torch.cuda.default_stream()
+    history = []
+    calls = []
+
+    def policy(obs, out):
+        calls.append(link.tick)
+        out.u.copy_(obs.q[:, :1])
+        if len(calls) == 1:
+            raise RuntimeError("cancelled")
+
+    def audit(obs, tick, generation):
+        torch.cuda._sleep(1_000_000)
+        history.append(obs.q.clone())
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1, observation_slots=1, command_slots=1) as link:
+        cycles = [
+            link.prepare_cycle(policy, stream, lambda: None, readers=((worker, audit),)) for stream in (worker, owner)
+        ]
+        with pytest.raises(RuntimeError, match="cancelled"):
+            cycles[0]()
+        assert not history and link.due
+        for tick in range(8):
+            pair.position.fill(tick)
+            assert cycles[tick % 2]()
+        assert link.submitted == link.applied == 8
+    assert len(history) == 8
+    for i, tensor in enumerate(history):
+        np.testing.assert_array_equal(tensor.cpu(), i)
