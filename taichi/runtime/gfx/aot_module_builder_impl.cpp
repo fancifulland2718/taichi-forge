@@ -112,7 +112,8 @@ void AotModuleBuilderImpl::dump_impl(const std::string &output_dir,
     artifact.shader_aliases = std::move(shader_aliases);
     artifact.task_shader_sources = std::move(task_shader_sources);
     const auto shader_version = write_aot_shaders(
-        output_dir, stored_shaders, config_.arch == Arch::vulkan && !config_.debug, artifact.shader_functions);
+        output_dir, stored_shaders, config_.arch == Arch::vulkan && !config_.debug,
+        share_kernel_rows, artifact.shader_functions);
     artifact.fields = ti_aot_data_.fields;
     artifact.required_caps = ti_aot_data_.required_caps;
     const auto module_ids = exported_snode_tree_bindings();

@@ -176,7 +176,18 @@ class DeviceIndex(NativeIndex):
                    for row in metadata.get("kernel_aliases", ())}
         self.entries = {symbol: aliases.get(symbol, symbol) for symbol in symbols}
         self.units = dict.fromkeys(self.entries.values(), "metadata.json")
-        functions = table(metadata.get("shader_functions", ()))
+        functions = {}
+        links = metadata.get("shader_functions", ())
+        for i, row in enumerate(links):
+            refs = row["value"]
+            if not isinstance(refs, list):
+                if (metadata.get("metadata_version") != 25 or type(refs) is not int or not 0 <= refs < i
+                        or not isinstance(links[refs]["value"], list) or not links[refs]["value"]):
+                    raise ValueError("Invalid GFX shader link reference")
+                refs = links[refs]["value"]
+            if row["key"] in functions:
+                raise ValueError("Duplicate GFX shader link")
+            functions[row["key"]] = refs
         overrides = table(metadata.get("task_shader_sources", ()))
         sources = table(metadata.get("shader_aliases", ()))
         for index, kernel in enumerate(kernels):

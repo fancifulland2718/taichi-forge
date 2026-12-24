@@ -162,6 +162,60 @@ void collect_fragments(std::string_view shader,
   emit(end);
 }
 
+// Small entry points often differ only in a late OpConstant. Share the
+// identical declarations, leaving the module header, literals and all
+// remaining instructions in their original order. Large declarations are
+// already handled by collect_fragments().
+class DeclarationPrefixes {
+ public:
+  void observe(std::string_view declarations) {
+    if (declarations.size() < kMinimum || declarations.size() >= 4096)
+      return;
+    auto &group = groups_[declarations.substr(0, kMinimum)];
+    if (++group.uses == 1) {
+      group.prefix = declarations;
+      return;
+    }
+    const auto *words =
+        reinterpret_cast<const uint32_t *>(group.prefix.data());
+    const auto end = std::mismatch(group.prefix.begin(), group.prefix.end(),
+                                   declarations.begin(), declarations.end())
+                         .first;
+    const size_t common = end - group.prefix.begin();
+    size_t offset = 0;
+    while (offset < common) {
+      const size_t next = offset + (words[offset / 4] >> 16) * 4;
+      if (next > common)
+        break;
+      offset = next;
+    }
+    group.prefix = group.prefix.substr(0, offset);
+  }
+
+  void collect(std::string_view shader,
+               BodyMap &fragments,
+               std::vector<Region> &regions) const {
+    constexpr size_t start = 5 * sizeof(uint32_t);
+    const auto found = groups_.find(shader.substr(start, kMinimum));
+    if (found == groups_.end() || found->second.uses < 4)
+      return;
+    const auto prefix = found->second.prefix;
+    if (prefix.size() < kMinimum || shader.substr(start, prefix.size()) != prefix)
+      return;
+    auto &body = fragments[prefix];
+    ++body.uses;
+    regions.push_back({start, prefix, &body, true});
+  }
+
+ private:
+  static constexpr size_t kMinimum = 1024;
+  struct Group {
+    size_t uses = 0;
+    std::string_view prefix;
+  };
+  std::unordered_map<std::string_view, Group> groups_;
+};
+
 void write_bytes(const std::filesystem::path &path, std::string_view bytes) {
   std::ofstream out(path, std::ios::binary);
   out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -173,9 +227,11 @@ void write_bytes(const std::filesystem::path &path, std::string_view bytes) {
 uint32_t write_aot_shaders(const std::string &directory,
                            const StoredShaders &shaders,
                            bool share_functions,
+                           bool share_declarations,
                            ShaderFunctionRefs &result) {
   std::filesystem::path base(directory);
   BodyMap bodies;
+  DeclarationPrefixes declarations;
   std::unordered_map<std::string_view, std::vector<Region>> functions;
   if (!share_functions) {
     for (const auto &[bytes, name] : shaders)
@@ -190,12 +246,17 @@ uint32_t write_aot_shaders(const std::string &directory,
     const auto *words = reinterpret_cast<const uint32_t *>(bytes.data());
     const size_t size = bytes.size() / sizeof(uint32_t);
     size_t start = 0;
+    bool first_function = share_declarations;
     for (size_t i = 5; i < size;) {
       const size_t count = words[i] >> 16;
       const uint32_t op = words[i] & 0xffff;
       TI_ERROR_IF(!count || count > size - i,
                   "Invalid SPIR-V instruction in {}", name);
       if (op == spv::OpFunction) {
+        if (first_function) {
+          declarations.observe(bytes.substr(5 * 4, (i - 5) * 4));
+          first_function = false;
+        }
         start = i;
       } else if (op == spv::OpFunctionEnd) {
         TI_ERROR_IF(!start, "Unmatched SPIR-V function end in {}", name);
@@ -217,7 +278,11 @@ uint32_t write_aot_shaders(const std::string &directory,
   for (const auto &[bytes, name] : shaders) {
     auto &regions = functions.at(name);
     std::vector<Region> retained;
+    if (share_declarations)
+      declarations.collect(bytes, fragments, retained);
     size_t cursor = 5 * sizeof(uint32_t);
+    if (!retained.empty())
+      cursor += retained.front().bytes.size();
     for (const auto &region : regions) {
       if (region.shared()) {
         collect_fragments(bytes, cursor, region.offset, fragments, retained);

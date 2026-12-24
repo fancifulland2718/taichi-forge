@@ -198,3 +198,17 @@ comparisons, where the NaN payload is unobservable. The result is widened
 back to FP64 for its consumers, including FP64 accumulators. Check warm step
 time and the cost of Prepare at the intended workload size. This experiment
 applies to CUDA consumption of the shared artifact.
+
+## Vulkan device packages
+
+A standalone `vulkan-spirv` package owns its entries, resource contracts and
+shader code within one `code.tcm`. Produce lowers value-only `@ti.real_func`
+calls with invocation-local arithmetic and conditionals. Recursion, resource
+arguments and loops in the explicit function body are outside this subset.
+Keep resource access in the calling kernel or use an inline helper.
+
+Produce shares equal ABI and dispatch records, instruction-aligned declarations
+and ordered lists of shader fragments within that package. Each task retains
+its name and distinct literals. Loading reconstructs the original SPIR-V words.
+Prepare still applies the selected specialization values and resource bindings
+for each instance. No other target package is needed.

@@ -3,6 +3,7 @@ Data representation of all JSON data structures following the GfxRuntime140
 convention.
 """
 
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 from taichi_forge.aot.utils import dump_json_data_model, json_data_model
@@ -225,8 +226,24 @@ def _decode_kernel_rows(document):
         raise ValueError("Unsupported GFX source metadata version")
     kernels = []
     for kernel in document["kernels"]:
-        if type(kernel.get("row_storage")) is not int or kernel["row_storage"] != 1:
+        if type(kernel.get("row_storage")) is not int or kernel["row_storage"] not in (1, 2):
             raise ValueError("Invalid GFX kernel row storage")
+        if kernel["row_storage"] == 2:
+            ref = kernel.get("kernel_template")
+            tasks = kernel.get("tasks_attribs")
+            if (set(kernel) != {"name", "row_storage", "kernel_template", "tasks_attribs"}
+                    or not isinstance(kernel["name"], str) or type(ref) is not int or not 0 <= ref < len(kernels)
+                    or document["kernels"][ref]["row_storage"] != 1 or not isinstance(tasks, list)
+                    or len(tasks) != len(kernels[ref]["tasks_attribs"])):
+                raise ValueError("Invalid GFX kernel template reference")
+            decoded = deepcopy(kernels[ref])
+            decoded["name"] = kernel["name"]
+            for task, local in zip(decoded["tasks_attribs"], tasks):
+                if not isinstance(local, dict) or set(local) != {"name"} or not isinstance(local["name"], str):
+                    raise ValueError("Invalid GFX kernel template task")
+                task["name"] = local["name"]
+            kernels.append(decoded)
+            continue
         ctx = kernel["ctx_attribs"].copy()
         for key in ("arg_attribs_vec_", "ret_attribs_vec_", "arr_access", "grad_arr_access"):
             ctx[key] = rows(ctx[key], key)
