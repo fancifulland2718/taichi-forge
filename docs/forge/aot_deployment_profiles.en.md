@@ -208,8 +208,10 @@ unified bitcode library keeps its own format.
 Within one `code.tcm`, `metadata.tcb` stores ordered signatures, Graph effects
 and task templates in separate tables. Entries reference these independently
 and retain their task symbols, task order, tree dependencies and register limits.
-The loader checks the binary checksum and table references before using them.
-Sharing an ABI does not merge executable code or bind model resources.
+On open, the loader checks the checksum, all table references and resource
+dependencies. It assembles each launch contract on lookup. Range selection
+checks need only task records. Sharing an ABI does not merge executable code
+or bind model resources.
 
 ## Vulkan device packages
 

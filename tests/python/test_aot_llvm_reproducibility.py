@@ -98,18 +98,20 @@ def test_device_launch_tables_bind_ordered_signatures_and_reject_bad_slots(tmp_p
         def encode(name):
             return json.dumps(metadata[name], separators=(",", ":"))
 
-        for offset in (0, 4, 16):  # ABI, graph effects, first task
-            damaged = bytearray(original)
-            struct.pack_into("<I", damaged, row("ordered_a") + offset, 0xffffffff)
-            binary.write_bytes(damaged)
-            digest = metadata["abi_sha256"] = hashlib.sha256(damaged).hexdigest()
-            if metadata["kernel_launch_abis"]:
-                metadata["launch_abi_sha256"] = checksum(digest, encode("kernel_launch_abis"))
-            if metadata["kernel_runtime_state"]:
-                fields = [digest, encode("kernel_runtime_state")]
-                if metadata["kernel_sparse_runtime_view_abis"]:
-                    fields.extend(["sparse_runtime_view", encode("kernel_sparse_runtime_view_abis")])
-                metadata["runtime_state_sha256"] = checksum(*fields)
-            manifest.write_text(json.dumps(metadata))
-            with pytest.raises(RuntimeError, match="corrupt or incompatible"):
-                runtime.load_module(tmp_path)
+        # Even the last unopened entry must pass all reference checks.
+        for name in ("ordered_a", "reversed"):
+            for offset in (0, 4, 16):  # ABI, graph effects, first task
+                damaged = bytearray(original)
+                struct.pack_into("<I", damaged, row(name) + offset, 0xffffffff)
+                binary.write_bytes(damaged)
+                digest = metadata["abi_sha256"] = hashlib.sha256(damaged).hexdigest()
+                if metadata["kernel_launch_abis"]:
+                    metadata["launch_abi_sha256"] = checksum(digest, encode("kernel_launch_abis"))
+                if metadata["kernel_runtime_state"]:
+                    fields = [digest, encode("kernel_runtime_state")]
+                    if metadata["kernel_sparse_runtime_view_abis"]:
+                        fields.extend(["sparse_runtime_view", encode("kernel_sparse_runtime_view_abis")])
+                    metadata["runtime_state_sha256"] = checksum(*fields)
+                manifest.write_text(json.dumps(metadata))
+                with pytest.raises(RuntimeError, match="corrupt or incompatible"):
+                    runtime.load_module(tmp_path)

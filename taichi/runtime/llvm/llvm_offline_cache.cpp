@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <queue>
+#include <string_view>
 
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -139,39 +140,62 @@ void write_launch_table(const LlvmOfflineCache &data, const std::string &path) {
   write_to_binary_file(table, path);
 }
 
-bool read_launch_table(LlvmOfflineCache &data,
-                       const std::vector<uint8_t> &bytes) {
-  constexpr size_t offset = sizeof(size_t) + sizeof(LlvmOfflineCache::Version);
-  if (bytes.size() < offset + sizeof(uint32_t))
-    return false;
-  uint32_t schema;
-  std::memcpy(&schema, bytes.data() + offset, sizeof(schema));
-  if (schema != LLVM::kLaunchTableAotSchemaVersion)
-    return false;
+}  // namespace
+
+// Own the decoded tables for the lifetime of the reader. The entry vector
+// never moves after indexing. Only requested launches own a mutable copy.
+struct LlvmLaunchIndex {
+  using Kernel = LlvmOfflineCache::KernelCacheData;
+  struct Slot {
+    const LaunchEntry *entry;
+    std::unique_ptr<Kernel> kernel;
+  };
   LaunchTable table;
-  if (!read_from_binary(table, bytes.data(), bytes.size()) ||
-      table.version[0] != TI_VERSION_MAJOR ||
-      table.version[1] != TI_VERSION_MINOR ||
-      table.version[2] != TI_VERSION_PATCH)
-    return false;
-  std::copy_n(table.version, 3, data.version);
-  data.size = table.size;
-  data.fields = std::move(table.fields);
-  data.kernels.reserve(table.entries.size());
-  for (auto &entry : table.entries) {
-    if (entry.signature >= table.signatures.size() ||
-        entry.effects >= table.effects.size() || entry.name.empty() ||
-        entry.name.find('\0') != std::string::npos)
+  std::unordered_map<std::string_view, Slot> slots;
+
+  bool read(const std::vector<uint8_t> &bytes) {
+    constexpr size_t offset = sizeof(size_t) + sizeof(LlvmOfflineCache::Version);
+    if (bytes.size() < offset + sizeof(uint32_t))
       return false;
-    auto [it, added] = data.kernels.try_emplace(entry.name);
-    if (!added)
+    uint32_t schema;
+    std::memcpy(&schema, bytes.data() + offset, sizeof(schema));
+    if (schema != LLVM::kLaunchTableAotSchemaVersion ||
+        !read_from_binary(table, bytes.data(), bytes.size()) ||
+        table.version[0] != TI_VERSION_MAJOR ||
+        table.version[1] != TI_VERSION_MINOR ||
+        table.version[2] != TI_VERSION_PATCH)
       return false;
-    auto &kernel = it->second;
-    kernel.kernel_key = std::move(entry.name);
+    slots.reserve(table.entries.size());
+    for (const auto &entry : table.entries) {
+      if (entry.signature >= table.signatures.size() ||
+          entry.effects >= table.effects.size() || entry.name.empty() ||
+          entry.name.find('\0') != std::string::npos ||
+          !slots.emplace(entry.name, Slot{&entry, nullptr}).second)
+        return false;
+      for (const auto &[index, name] : entry.tasks) {
+        if (index >= table.tasks.size() || !table.tasks[index].name.empty() ||
+            name.empty() || name.find('\0') != std::string::npos)
+          return false;
+      }
+    }
+    return true;
+  }
+
+  std::vector<OffloadedTask> tasks(const LaunchEntry &entry) const {
+    std::vector<OffloadedTask> result;
+    result.reserve(entry.tasks.size());
+    for (const auto &[index, name] : entry.tasks)
+      result.emplace_back(table.tasks[index]).name = name;
+    return result;
+  }
+
+  Kernel expand(const LaunchEntry &entry) const {
+    Kernel kernel;
+    kernel.kernel_key = entry.name;
     kernel.size = entry.size;
     kernel.created_at = entry.created_at;
     kernel.last_used_at = entry.last_used_at;
-    kernel.used_snode_tree_ids = std::move(entry.trees);
+    kernel.used_snode_tree_ids = entry.trees;
     kernel.graph_metadata = table.effects[entry.effects];
     const auto &signature = table.signatures[entry.signature];
     kernel.args = signature.args;
@@ -182,31 +206,54 @@ bool read_launch_table(LlvmOfflineCache &data,
     kernel.ret_size = signature.ret_size;
     auto &compiled = kernel.compiled_data;
     compiled.cuda_max_registers = entry.cuda_max_registers;
-    compiled.tasks.reserve(entry.tasks.size());
-    for (auto &[index, name] : entry.tasks) {
-      if (index >= table.tasks.size() || !table.tasks[index].name.empty() ||
-          name.empty() || name.find('\0') != std::string::npos)
-        return false;
-      auto &task = compiled.tasks.emplace_back(table.tasks[index]);
-      task.name = std::move(name);
-    }
+    compiled.tasks = tasks(entry);
+    return kernel;
   }
-  return true;
+
+  Kernel *lookup(const std::string &key) {
+    auto found = slots.find(key);
+    if (found == slots.end())
+      return nullptr;
+    auto &slot = found->second;
+    if (!slot.kernel)
+      slot.kernel = std::make_unique<Kernel>(expand(*slot.entry));
+    return slot.kernel.get();
+  }
+};
+
+static std::unique_ptr<LlvmLaunchIndex> load_launch_index(
+    const std::string &path, bool with_lock) {
+  const auto tcb = get_llvm_cache_metadata_file_path(path);
+  if (!taichi::path_exists(tcb))
+    return nullptr;
+
+  auto load = [&]() -> std::unique_ptr<LlvmLaunchIndex> {
+    auto index = std::make_unique<LlvmLaunchIndex>();
+    if (!index->read(read_data_from_file(tcb)))
+      return nullptr;
+    return index;
+  };
+  if (!with_lock)
+    return load();
+  const auto lock_path = taichi::join_path(path, kMetadataFileLockName);
+  if (!offline_cache::lock_metadata_file(lock_path)) {
+    TI_WARN("Offline-cache metadata lock {} is busy. Skipping metadata load from {}.",
+            lock_path, path);
+    return nullptr;
+  }
+  auto unlock = offline_cache::make_metadata_unlocker(lock_path);
+  return load();
 }
 
-}  // namespace
-
-// static
 std::unique_ptr<LlvmOfflineCacheFileReader> LlvmOfflineCacheFileReader::make(
     const std::string &path,
     LlvmOfflineCache::Format format) {
-  LlvmOfflineCache data;
-  if (!load_meta_data(data, path)) {
+  auto index = load_launch_index(path, true);
+  if (!index)
     return nullptr;
-  }
   return std::unique_ptr<LlvmOfflineCacheFileReader>(
       new LlvmOfflineCacheFileReader(io::VirtualDir::from_fs_dir(path),
-                                     std::move(data), format));
+                                     std::move(index), format));
 }
 
 std::unique_ptr<LlvmOfflineCacheFileReader> LlvmOfflineCacheFileReader::make(
@@ -220,17 +267,17 @@ std::unique_ptr<LlvmOfflineCacheFileReader> LlvmOfflineCacheFileReader::make(
     LlvmOfflineCache::Format format,
     const std::string &metadata_sha256) {
   std::vector<uint8_t> bytes;
-  LlvmOfflineCache data;
+  auto index = std::make_unique<LlvmLaunchIndex>();
   if (!directory || !directory->load_file("metadata.tcb", bytes))
     return nullptr;
   TI_ERROR_IF(!metadata_sha256.empty() &&
                   LLVM::aot_artifact_sha256(llvm::StringRef(
                       reinterpret_cast<const char *>(bytes.data()), bytes.size())) != metadata_sha256,
               "LLVM AOT launch ABI checksum mismatch");
-  if (!read_launch_table(data, bytes))
+  if (!index->read(bytes))
     return nullptr;
   return std::unique_ptr<LlvmOfflineCacheFileReader>(
-      new LlvmOfflineCacheFileReader(std::move(directory), std::move(data),
+      new LlvmOfflineCacheFileReader(std::move(directory), std::move(index),
                                      format));
 }
 
@@ -238,52 +285,40 @@ bool LlvmOfflineCacheFileReader::load_meta_data(
     LlvmOfflineCache &data,
     const std::string &cache_file_path,
     bool with_lock) {
-  const auto tcb_path = get_llvm_cache_metadata_file_path(cache_file_path);
-
-  if (!taichi::path_exists(tcb_path)) {
-    TI_DEBUG("File {} not found", tcb_path);
+  // Only an offline merge needs the entire editable inventory.
+  auto index = load_launch_index(cache_file_path, with_lock);
+  if (!index)
     return false;
-  }
-
-  auto load = [&] {
-    LlvmOfflineCache decoded;
-    if (!read_launch_table(decoded, read_data_from_file(tcb_path)))
-      return false;
-    data = std::move(decoded);
-    return true;
-  };
-  if (!with_lock)
-    return load();
-
-  std::string lock_path =
-      taichi::join_path(cache_file_path, kMetadataFileLockName);
-  if (offline_cache::lock_metadata_file(lock_path)) {
-    auto _ = offline_cache::make_metadata_unlocker(lock_path);
-    return load();
-  }
-  TI_WARN("Offline-cache metadata lock {} is busy; skipping metadata load "
-          "from {}.",
-          lock_path, cache_file_path);
-  return false;
+  LlvmOfflineCache decoded;
+  std::copy_n(index->table.version, 3, decoded.version);
+  decoded.size = index->table.size;
+  decoded.fields = std::move(index->table.fields);
+  decoded.kernels.reserve(index->table.entries.size());
+  for (const auto &entry : index->table.entries)
+    decoded.kernels.emplace(entry.name, index->expand(entry));
+  data = std::move(decoded);
+  return true;
 }
 
 LlvmOfflineCacheFileReader::LlvmOfflineCacheFileReader(
     std::shared_ptr<const io::VirtualDir> directory,
-    LlvmOfflineCache &&data,
+    std::unique_ptr<LlvmLaunchIndex> index,
     LlvmOfflineCache::Format format)
     : directory_(std::move(directory)),
-      data_(std::move(data)),
+      index_(std::move(index)),
       format_(format) {
 }
 
+LlvmOfflineCacheFileReader::~LlvmOfflineCacheFileReader() = default;
+
 size_t LlvmOfflineCacheFileReader::get_num_snode_trees() {
-  return data_.fields.size();
+  return index_->table.fields.size();
 }
 
 std::vector<int> LlvmOfflineCacheFileReader::get_snode_tree_ids() const {
   std::vector<int> ids;
-  ids.reserve(data_.fields.size());
-  for (const auto &[id, field] : data_.fields) {
+  ids.reserve(index_->table.fields.size());
+  for (const auto &[id, field] : index_->table.fields) {
     ids.push_back(id);
   }
   std::sort(ids.begin(), ids.end());
@@ -292,8 +327,8 @@ std::vector<int> LlvmOfflineCacheFileReader::get_snode_tree_ids() const {
 
 bool LlvmOfflineCacheFileReader::get_field_cache(LLVM::SNodeTreeLayout &res,
                                                  int snode_tree_id) {
-  auto itr = data_.fields.find(snode_tree_id);
-  if (itr == data_.fields.end()) {
+  auto itr = index_->table.fields.find(snode_tree_id);
+  if (itr == index_->table.fields.end()) {
     TI_DEBUG("Cannot find field with snode_tree_id={}", snode_tree_id);
     return false;
   }
@@ -305,17 +340,33 @@ bool LlvmOfflineCacheFileReader::get_field_cache(LLVM::SNodeTreeLayout &res,
 
 std::unordered_set<int> LlvmOfflineCacheFileReader::get_element_list_tree_ids(
     bool exact) const {
-  return LLVM::aot_element_list_tree_ids(data_, exact);
+  LLVM::AotElementListTrees result(index_->table.fields, exact);
+  for (const auto &[key, slot] : index_->slots) {
+    const auto &entry = *slot.entry;
+    result.add_kernel(entry.name, entry.trees, entry.tasks, [&](const auto &ref) {
+      return std::tie(index_->table.tasks[ref.first], ref.second);
+    });
+  }
+  return std::move(result).take();
 }
 
 bool LlvmOfflineCacheFileReader::has_kernel(const std::string &key) const {
-  return data_.kernels.find(key) != data_.kernels.end();
+  return index_->slots.count(key) != 0;
+}
+
+std::vector<OffloadedTask> LlvmOfflineCacheFileReader::kernel_tasks(
+    const std::string &key) const {
+  return index_->tasks(*index_->slots.at(key).entry);
+}
+
+void LlvmOfflineCacheFileReader::release_kernel_metadata(
+    const std::string &key) {
+  index_->slots.erase(key);
 }
 
 const LlvmOfflineCache::KernelCacheData *
 LlvmOfflineCacheFileReader::kernel_metadata(const std::string &key) const {
-  const auto found = data_.kernels.find(key);
-  return found == data_.kernels.end() ? nullptr : &found->second;
+  return index_->lookup(key);
 }
 
 bool LlvmOfflineCacheFileReader::take_kernel_cache(
@@ -330,9 +381,10 @@ bool LlvmOfflineCacheFileReader::take_kernel_cache(
     const std::string &key,
     llvm::LLVMContext &llvm_ctx,
     bool retain_metadata) {
-  auto it = data_.kernels.find(key);
-  if (it == data_.kernels.end() || failed_kernels_.count(key)) return false;
-  auto &cache = it->second;
+  auto *metadata_ptr = index_->lookup(key);
+  if (!metadata_ptr || failed_kernels_.count(key))
+    return false;
+  auto &cache = *metadata_ptr;
   auto &compiled = cache.compiled_data;
   if (!validate_task_metadata(key, cache))
     return false;
@@ -367,15 +419,15 @@ bool LlvmOfflineCacheFileReader::take_kernel_cache(
   if (retain_metadata)
     cache = std::move(metadata);
   else
-    data_.kernels.erase(it);
+    release_kernel_metadata(key);
   return true;
 }
 
 std::map<std::string, std::vector<int>>
 LlvmOfflineCacheFileReader::get_kernel_tree_dependencies() const {
   std::map<std::string, std::vector<int>> result;
-  for (const auto &[name, kernel] : data_.kernels)
-    result.emplace(name, kernel.used_snode_tree_ids);
+  for (const auto &[name, slot] : index_->slots)
+    result.emplace(slot.entry->name, slot.entry->trees);
   return result;
 }
 
@@ -402,7 +454,7 @@ bool LlvmOfflineCacheFileReader::validate_task_metadata(
     }
   }
   for (int tree_id : cache.used_snode_tree_ids) {
-    if (data_.fields.find(tree_id) == data_.fields.end()) {
+    if (index_->table.fields.find(tree_id) == index_->table.fields.end()) {
       failed_kernels_.emplace(
           key, fmt::format("Missing SNodeTree {} in kernel metadata", tree_id));
       return false;
@@ -414,12 +466,15 @@ bool LlvmOfflineCacheFileReader::validate_task_metadata(
 bool LlvmOfflineCacheFileReader::read_kernel_metadata(
     LlvmOfflineCache::KernelCacheData &res,
     const std::string &key) {
-  auto it = data_.kernels.find(key);
-  if (it == data_.kernels.end() || failed_kernels_.count(key))
+  auto it = index_->slots.find(key);
+  if (it == index_->slots.end() || failed_kernels_.count(key))
     return false;
-  if (!validate_task_metadata(key, it->second))
+  // PTX and cubin transfer a private contract to the executable. Avoid
+  // constructing a second mutable copy in the reader just to release it.
+  auto metadata = index_->expand(*it->second.entry);
+  if (!validate_task_metadata(key, metadata))
     return false;
-  res = it->second.clone_metadata();
+  res = std::move(metadata);
   return true;
 }
 
@@ -428,18 +483,18 @@ bool LlvmOfflineCacheFileReader::get_kernel_cache(
     const std::string &key,
     llvm::LLVMContext &llvm_ctx) {
   TI_AUTO_PROF;
-  auto itr = data_.kernels.find(key);
-  if (itr == data_.kernels.end()) {
+  auto *cached = index_->lookup(key);
+  if (!cached) {
     TI_DEBUG("Cannot find kernel={}", key);
     return false;
   }
 
-  auto &kernel_data = itr->second;
+  auto &kernel_data = *cached;
   auto &data = kernel_data.compiled_data;
   if (!data.module) {
     data.module = load_module(key, llvm_ctx);
     if (!data.module) {
-      data_.kernels.erase(itr);
+      release_kernel_metadata(key);
       return false;  // Must return
     }
   }

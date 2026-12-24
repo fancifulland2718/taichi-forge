@@ -250,16 +250,15 @@ LlvmAotModule::LlvmAotModule(
   for (const auto &entry : metadata.device_range_dispatch) {
     const auto alias = metadata.kernel_aliases.find(entry.name);
     const auto &code = alias == metadata.kernel_aliases.end() ? entry.name : alias->second;
-    const auto *contract = cache_reader_->kernel_metadata(code);
     const auto abi = metadata.kernel_launch_abis.find(code);
     TI_ERROR_IF(arch() != Arch::cuda || entry.name.empty() ||
                     entry.name.find('\0') != std::string::npos || entry.version != 1 ||
-                    entry.tasks.empty() || !contract ||
+                    entry.tasks.empty() || !cache_reader_->has_kernel(code) ||
                     abi == metadata.kernel_launch_abis.end() ||
                     abi->second != cuda::kContextLaunchABI ||
                     !range_selections_.emplace(entry.name, entry.tasks).second,
                 "Invalid LLVM AOT range dispatch entry: {}", entry.name);
-    validate_device_range_selection(contract->compiled_data.tasks, entry.tasks,
+    validate_device_range_selection(cache_reader_->kernel_tasks(code), entry.tasks,
                                      taichi_global_tmp_buffer_size);
   }
 

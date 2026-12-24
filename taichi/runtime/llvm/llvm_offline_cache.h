@@ -91,8 +91,11 @@ struct LlvmOfflineCache {
   TI_IO_DEF(version, size, fields, kernels);
 };
 
+struct LlvmLaunchIndex;
+
 class LlvmOfflineCacheFileReader {
  public:
+  ~LlvmOfflineCacheFileReader();
   bool get_kernel_cache(LlvmOfflineCache::KernelCacheData &res,
                         const std::string &key,
                         llvm::LLVMContext &llvm_ctx);
@@ -111,10 +114,10 @@ class LlvmOfflineCacheFileReader {
                          bool retain_metadata);
   bool has_kernel(const std::string &key) const;
   std::string kernel_failure_reason(const std::string &key) const;
-  void release_kernel_metadata(const std::string &key) {
-    data_.kernels.erase(key);
-  }
-  // Cold entry validation without loading executable payloads.
+  void release_kernel_metadata(const std::string &key);
+  // Validate range selections without expanding signatures or graph effects.
+  std::vector<OffloadedTask> kernel_tasks(const std::string &key) const;
+  // Look up a single entry without loading executable payloads.
   const LlvmOfflineCache::KernelCacheData *kernel_metadata(
       const std::string &key) const;
 
@@ -150,7 +153,7 @@ class LlvmOfflineCacheFileReader {
 
  private:
   LlvmOfflineCacheFileReader(std::shared_ptr<const io::VirtualDir> directory,
-                             LlvmOfflineCache &&data,
+                             std::unique_ptr<LlvmLaunchIndex> index,
                              LlvmOfflineCache::Format format);
 
   std::unique_ptr<llvm::Module> load_module(
@@ -161,7 +164,7 @@ class LlvmOfflineCacheFileReader {
                               const LlvmOfflineCache::KernelCacheData &cache);
 
   std::shared_ptr<const io::VirtualDir> directory_;
-  LlvmOfflineCache data_;
+  std::unique_ptr<LlvmLaunchIndex> index_;
   LlvmOfflineCache::Format format_;
   std::unordered_map<std::string, std::string> failed_kernels_;
 };
