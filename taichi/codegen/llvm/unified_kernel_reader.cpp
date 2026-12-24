@@ -269,11 +269,13 @@ void expose_branch_predicates(llvm::Function &fn) {
         llvm::isAllocaPromotable(slot))
       flags.push_back(slot);
   }
-  if (flags.empty())
-    return;
+  // A published predicate can already be in SSA. Discard impossible
+  // incoming edges even when there are no private flags left to promote.
   for (auto &bb : fn)
     llvm::ConstantFoldTerminator(&bb, true);
   llvm::removeUnreachableBlocks(fn);
+  if (flags.empty())
+    return;
   llvm::DominatorTree dom(fn);
   llvm::PromoteMemToReg(flags, dom);
 }
@@ -749,6 +751,21 @@ void clean_body(llvm::Function *entry, bool inline_frames) {
   if (inline_frames)
     resolve_bound_predicates(*entry);
   fold_empty_ranges(*entry);
+  // A bound branch can discard an entire arm, including its private
+  // value. Only surviving merges need storage in structured Taichi IR.
+  // Keep the range induction variables in their original representation.
+  llvm::SmallVector<llvm::PHINode *, 16> joins;
+  for (auto &bb : *entry)
+    for (auto &phi : bb.phis())
+      if (phi.getMetadata("forge.join"))
+        joins.push_back(&phi);
+  for (auto *phi : joins) {
+    if (phi->getNumIncomingValues() != 2 ||
+        !(phi->getType()->isIntegerTy() || phi->getType()->isFloatingPointTy()) ||
+        phi->getParent()->getTerminator()->getMetadata("forge.range"))
+      throw aot::ArtifactLoadError("Invalid unified private value join");
+    llvm::DemotePHIToStack(phi);
+  }
 }
 
 class KernelReader {

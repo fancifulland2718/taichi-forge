@@ -529,5 +529,216 @@ TEST(ForwardPrivateValues, KeepsGuardedAndObservableOperationsConditional) {
   EXPECT_EQ(llvm::cast<llvm::StoreInst>(write).getPointerOperand(), fn.getArg(1));
 }
 
+TEST(ForwardPrivateValues, ForwardsEachVectorDefinitionAndStaticLane) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define float @snapshot(ptr %device, <2 x float> %replacement) {
+      %v = alloca <2 x float>
+      %input = load <2 x float>, ptr %device
+      store <2 x float> %input, ptr %v
+      %p = getelementptr <2 x float>, ptr %v, i64 0, i32 1
+      %first = load float, ptr %p
+      %copy = load <2 x float>, ptr %v
+      store <2 x float> zeroinitializer, ptr %device
+      store <2 x float> %copy, ptr %v
+      %second = load float, ptr %p
+      store <2 x float> %replacement, ptr %v
+      %third = load float, ptr %p
+      br label %done
+    done:
+      %q = getelementptr float, ptr %v, i32 1
+      %fourth = load float, ptr %q
+      %a = fadd float %first, %second
+      %b = fadd float %third, %fourth
+      %result = fsub float %a, %b
+      ret float %result
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("snapshot");
+  forward_private_vector_lanes(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto &entry = fn.getEntryBlock();
+  auto *input = llvm::dyn_cast<llvm::LoadInst>(&entry.front());
+  ASSERT_NE(input, nullptr);
+  EXPECT_EQ(input->getPointerOperand(), fn.getArg(0));
+  unsigned writes = 0;
+  for (auto &block : fn) {
+    for (auto &inst : block) {
+      EXPECT_FALSE(llvm::isa<llvm::AllocaInst>(&inst));
+      EXPECT_FALSE(llvm::isa<llvm::GetElementPtrInst>(&inst));
+      if (auto *write = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        ++writes;
+        EXPECT_EQ(write->getPointerOperand(), fn.getArg(0));
+        EXPECT_TRUE(input->comesBefore(write));
+      }
+    }
+  }
+  EXPECT_EQ(writes, 1u);
+  auto *result = llvm::cast<llvm::BinaryOperator>(
+      fn.back().getTerminator()->getOperand(0));
+  for (unsigned i = 0; i < 2; ++i) {
+    auto *sum = llvm::cast<llvm::BinaryOperator>(result->getOperand(i));
+    for (auto &operand : sum->operands()) {
+      auto *lane = llvm::dyn_cast<llvm::ExtractElementInst>(operand.get());
+      ASSERT_NE(lane, nullptr);
+      llvm::Value *expected = input;
+      if (i)
+        expected = fn.getArg(1);
+      EXPECT_EQ(lane->getVectorOperand(), expected);
+      auto *index = llvm::cast<llvm::ConstantInt>(lane->getIndexOperand());
+      EXPECT_EQ(index->getZExtValue(), 1u);
+    }
+    if (i)
+      EXPECT_EQ(sum->getOperand(0), sum->getOperand(1));
+  }
+}
+
+TEST(ForwardPrivateValues, RejectsAmbiguousVectorDefinitions) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define void @guard(<2 x i32> %source, i1 %cond, i32 %i) {
+      %early = alloca <2 x i32>
+      %mixed = alloca <2 x i32>
+      %unknown = alloca <2 x i32>
+      %outer = alloca <2 x i32>
+      %dynamic = alloca <2 x i32>
+      %before = load i32, ptr %early
+      store <2 x i32> %source, ptr %early
+      store <2 x i32> zeroinitializer, ptr %early
+      store <2 x i32> %source, ptr %mixed
+      store <2 x i32> %source, ptr %unknown
+      store <2 x i32> poison, ptr %unknown
+      %bad = load i32, ptr %unknown
+      store <2 x i32> %source, ptr %outer
+      %p = getelementptr <2 x i32>, ptr %outer, i32 1, i32 0
+      %offset = load i32, ptr %p
+      store <2 x i32> %source, ptr %dynamic
+      %q = getelementptr <2 x i32>, ptr %dynamic, i32 0, i32 %i
+      %indexed = load i32, ptr %q
+      br i1 %cond, label %update, label %join
+    update:
+      store <2 x i32> zeroinitializer, ptr %mixed
+      br label %join
+    join:
+      %after = load i32, ptr %mixed
+      ret void
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("guard");
+  auto count = fn.getInstructionCount();
+  forward_private_vector_lanes(fn);
+  EXPECT_EQ(fn.getInstructionCount(), count);
+  EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
+TEST(ForwardPrivateValues, RemovesAnImpossibleBypassBeforePublishingFlags) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i1 @test(i32 %value) {
+    entry:
+      %flag = alloca i1
+      store i1 true, ptr %flag
+      br i1 true, label %evaluate, label %join
+    evaluate:
+      %condition = icmp eq i32 %value, 0
+      store i1 %condition, ptr %flag
+      br label %join
+    join:
+      %result = load i1, ptr %flag
+      ret i1 %result
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("test");
+  simplify_private_paths(fn);
+  publish_private_joins(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  EXPECT_EQ(fn.getInstructionCount(), 4u);
+  EXPECT_TRUE(llvm::isa<llvm::ICmpInst>(fn.back().getTerminator()->getOperand(0)));
+}
+
+TEST(ForwardPrivateValues, PublishesGuardedScalarsWithAReachingDefault) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @choose(i1 %cond, ptr %device) {
+    entry:
+      %value = alloca i32
+      %unsafe = alloca i32
+      store i32 7, ptr %value
+      br i1 %cond, label %read, label %done
+    read:
+      %selected = load i32, ptr %device
+      store i32 %selected, ptr %value
+      store i32 5, ptr %unsafe
+      br label %done
+    done:
+      %v = load i32, ptr %value
+      %also = load i32, ptr %unsafe
+      %sum = add i32 %v, %v
+      ret i32 %sum
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("choose");
+  publish_private_joins(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto &entry = fn.getEntryBlock();
+  ASSERT_EQ(entry.front().getName(), "unsafe");
+  auto *phi = llvm::dyn_cast<llvm::PHINode>(&fn.back().front());
+  ASSERT_NE(phi, nullptr);
+  ASSERT_NE(phi->getMetadata("forge.join"), nullptr);
+  EXPECT_EQ(phi->getNumUses(), 2u);
+  EXPECT_EQ(phi->getIncomingValueForBlock(&entry),
+            llvm::ConstantInt::get(phi->getType(), 7));
+  auto *guarded = entry.getTerminator()->getSuccessor(0);
+  EXPECT_TRUE(llvm::isa<llvm::LoadInst>(guarded->front()));
+  EXPECT_EQ(phi->getIncomingValueForBlock(guarded), &guarded->front());
+}
+
+TEST(ForwardPrivateValues, ExcludesLoopCarriedAndVisibleMerges) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    declare void @escape(ptr)
+    define i32 @state(i1 %cond) {
+    entry:
+      %state = alloca i32
+      %visible = alloca i32
+      store i32 0, ptr %state
+      br label %loop
+    loop:
+      %n = load i32, ptr %state
+      %test = icmp slt i32 %n, 8
+      br i1 %test, label %inc, label %exit
+    inc:
+      %x = add i32 %n, 1
+      store i32 %x, ptr %state
+      br label %loop
+    exit:
+      store i32 3, ptr %visible
+      br i1 %cond, label %yes, label %end
+    yes:
+      store i32 4, ptr %visible
+      br label %end
+    end:
+      call void @escape(ptr %visible)
+      %v = load i32, ptr %visible
+      ret i32 %v
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("state");
+  auto count = fn.getInstructionCount();
+  publish_private_joins(fn);
+  EXPECT_EQ(fn.getInstructionCount(), count);
+  EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
 }  // namespace taichi::lang::LLVM
 #endif
