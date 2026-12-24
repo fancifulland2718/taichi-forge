@@ -4,7 +4,9 @@ Run from a CUDA build with python benchmarks/torch_cuda_exchange.py.
 Add --map-size 512 for a velocity map on a second CUDA stream.
 Add --aos --forge-reader for interleaved joints and a Forge statistics kernel.
 Use --map-size 768 --extra-reader --summary-every 8 to read both Torch
-totals every eight periods with and without a host wait.
+totals every eight periods with and without a host wait. The _sample
+and _local paths reduce reader outputs before the next publication, on
+a separate stream or the velocity map stream. Neither needs post-step state.
 The hand path intentionally uses the same gather/scatter kernels as the
 public exchange, with a fixed reader and no exceptions or rejections.
 """
@@ -102,15 +104,22 @@ class _Summaries:
         self.values.fill_(float("nan"))
         self.index = 0
 
+    def sample(self, obs, tick, generation):
+        self.index += self.every
+        self.reduce()
+
+    def reduce(self):
+        result = self.values[self.index // self.every - 1]
+        torch.sum(self.reader.total, dim=(1, 2), out=result)
+        result.add_(self.audit.total[:, 0])
+
     def wrap(self, cycle, scope):
         def run():
             cycle()
             self.index += 1
             if self.index % self.every == 0:
-                result = self.values[self.index // self.every - 1]
                 with scope(self.stream):
-                    torch.sum(self.reader.total, dim=(1, 2), out=result)
-                    result.add_(self.audit.total[:, 0])
+                    self.reduce()
 
         return run
 
@@ -129,7 +138,15 @@ def _with_drain(exchange):
 def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, audit=None, summaries=None):
     rows = options["worlds"]
     owner = torch.cuda.default_stream()
-    asynchronous = kind in ("events", "events_owner")
+    early = kind in ("events_sample", "events_local")
+    asynchronous = early or kind in ("events", "events_owner")
+    if early:
+        summary_stream = monitor if kind == "events_local" else summaries.stream
+        summary_scope = torch.cuda.stream(summary_stream)
+        summary_done = torch.cuda.Event()
+        if stats is not None:
+            stats_done = torch.cuda.Event()
+    pending_summary = False
     read = _Transfer(options["observations"], rows, 3 if asynchronous else 1, scatter=False, graph=True)
     write = _Transfer(options["commands"], rows, 2 if asynchronous else 1, scatter=True, graph=True)
     host = SimpleNamespace(force=torch.empty_like(write.slots[0].group.force, device="cpu"))
@@ -166,8 +183,16 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
         bindings = [graph.bind({"frame": slot.data}) for slot in read.slots]
     index = completed = 0
 
+    def join_summary():
+        nonlocal completed, pending_summary
+        owner.wait_event(summary_done)
+        pending_summary = False
+        completed = index
+
     def cycle():
-        nonlocal index
+        nonlocal index, pending_summary
+        if pending_summary:
+            join_summary()
         row = index % len(read.slots)
         a = read.slots[row]
         b = write.slots[index % len(write.slots)]
@@ -211,6 +236,17 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
                 audit(a.group, 4 * index, None)
         if stats is not None:
             graph.run(bindings[row])
+        if early and (index + 1) % summaries.every == 0:
+            if stats is not None:
+                stats_done.record(owner)
+                summary_stream.wait_event(stats_done)
+            if summary_stream != monitor:
+                summary_stream.wait_event(tails[row])
+            summary_stream.wait_event(audit_tails[row])
+            with summary_scope:
+                summaries.sample(a.group, 4 * index, None)
+            summary_done.record(summary_stream)
+            pending_summary = True
         masked = False
         for offset in range(1, delay + 1):
             step()
@@ -229,6 +265,8 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
 
     def drain():
         nonlocal completed
+        if pending_summary:
+            join_summary()
         if asynchronous and index > completed:
             last = (index - 1) % len(tails)
             if reader is not None:
@@ -245,7 +283,7 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
         read.graph.close()
         write.graph.close()
 
-    if summaries is not None:
+    if summaries is not None and not early:
         if asynchronous:
             produced, returned = torch.cuda.Event(), torch.cuda.Event()
 
@@ -300,7 +338,7 @@ def measure(
     elif stats is not None:
         names.append("exchange_owner")
     if summaries is not None:
-        names.append("exchange_drain")
+        names.extend(["exchange_drain", "events_sample", "exchange_sample", "events_local", "exchange_local"])
     if reverse:
         names.reverse()
 
@@ -330,8 +368,20 @@ def measure(
                     readers += ((stream, audit),)
                 if stats is not None:
                     readers += (stats.named,)
-                cycle = exchange.prepare_cycle(_policy, policy_stream, step, readers=readers)
-                if summaries is not None:
+                early = name in ("exchange_sample", "exchange_local")
+                if early:
+                    target = monitor if name == "exchange_local" else summaries.stream
+                    cycle = exchange.prepare_cycle(
+                        _policy,
+                        policy_stream,
+                        step,
+                        readers=readers,
+                        after_readers=(target, summaries.sample),
+                        summary_every=summary_every,
+                    )
+                else:
+                    cycle = exchange.prepare_cycle(_policy, policy_stream, step, readers=readers)
+                if summaries is not None and not early:
                     scope = _with_drain(exchange) if name == "exchange_drain" else exchange.read_results
                     cycle = summaries.wrap(cycle, scope)
                 paths[name] = cycle, exchange.drain, exchange.close
@@ -344,6 +394,11 @@ def measure(
             cycle()
             drain()
             first = (perf_counter_ns() - start) / 1e6
+            if summary_every > 1:
+                # All compared windows must start on the same sample phase.
+                for _ in range(summary_every - 1):
+                    cycle()
+                drain()
             results[name] = prep, first, [], []
             states = []
             initialize()
