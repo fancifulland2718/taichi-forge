@@ -208,6 +208,14 @@ Program::Program(Arch desired_arch, bool compile_only)
     config.offline_cache = !enabled || !*enabled || std::stoi(enabled) != 0;
     if (const char *path = std::getenv("TI_OFFLINE_CACHE_FILE_PATH"); path && *path)
       config.offline_cache_file_path = path;
+  } else if (compile_only && arch_is_cpu(desired_arch)) {
+    // Standalone CPU consumers opt in to a private deployment cache.
+    // Never infer permission to persist executable code from a default path.
+    const char *enabled = std::getenv("TI_OFFLINE_CACHE");
+    const char *path = std::getenv("TI_OFFLINE_CACHE_FILE_PATH");
+    config.offline_cache = enabled && std::string(enabled) == "1" && path && *path;
+    if (config.offline_cache)
+      config.offline_cache_file_path = path;
   }
   config.fit();
 

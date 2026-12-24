@@ -5,6 +5,8 @@
 #include <set>
 #include <unordered_map>
 
+#include "llvm/Config/llvm-config.h"
+#include "llvm/TargetParser/Host.h"
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
@@ -1242,6 +1244,35 @@ class UnifiedModule final : public aot::Module {
     nodes_.merge(nodes);
   }
 
+  std::shared_ptr<KernelExecutionHandle> compile_entry(
+      Program &program,
+      const CompileConfig &cfg,
+      const DeviceCapabilityConfig &caps,
+      Kernel &kernel,
+      bool reusable_cpu,
+      std::function<std::unique_ptr<Kernel>()> restore) {
+    if (reusable_cpu && cfg.offline_cache && !cfg.debug &&
+        runtime_.owns_unified_compiler()) {
+      // The reader names a kernel by its verified closure, ABI and substituted
+      // facts. The compilation manager adds config, capabilities and schema.
+      // Never persist resource owners, launch handles or instance bindings.
+      static const auto target = fmt::format(
+          "forge-unified-cpu-v1/{}/{}/{}/{}/{}/{}/{}/", taichi::get_version_string(),
+          taichi::get_commit_hash(), taichi::get_forge_native_abi_revision(),
+          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+          llvm::sys::getProcessTriple(), llvm::sys::getHostCPUName().str());
+      kernel.set_persistent_ir_identity(target + kernel.get_name());
+      if (restore) {
+        restore = [read = std::move(restore)] {
+          auto full = read();
+          full->set_persistent_ir_identity(target + full->get_name());
+          return full;
+        };
+      }
+    }
+    return program.compile_kernel_execution_handle(cfg, caps, kernel, restore);
+  }
+
   std::shared_ptr<KernelExecutionHandle> materialize(const std::string &name,
                                                      const CompileConfig &cfg) {
     auto &program = runtime_.get_unified_compiler();
@@ -1261,7 +1292,7 @@ class UnifiedModule final : public aot::Module {
         (arch_is_cpu(arch()) || (arch() == Arch::vulkan && cfg.offline_cache))) {
       auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
                                                  *signature, {}, caps, trees);
-      return program.compile_kernel_execution_handle(cfg, caps, *kernel, read_source);
+      return compile_entry(program, cfg, caps, *kernel, arch_is_cpu(arch()), read_source);
     }
     auto kernel = read_source();
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
@@ -1450,7 +1481,7 @@ class UnifiedModule final : public aot::Module {
     const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
     // Lookup already verified the immutable closure for this module. Probe
-    // the CPU compiler's in-memory key (including selected helpers, ABI and
+    // the CPU compiler's code key (including selected helpers, ABI and
     // bound facts) before expanding it again. Storage and unavailable inputs
     // still require instance-specific validation. Launch state stays local.
     const bool reusable_cpu = arch_is_cpu(arch()) && inspectable && trees.empty();
@@ -1643,7 +1674,8 @@ class UnifiedModule final : public aot::Module {
     } else {
       kernel = restore_source ? declare() : read_source();
     }
-    auto execution = program.compile_kernel_execution_handle(cfg, caps, *kernel, restore_source);
+    auto execution = compile_entry(program, cfg, caps, *kernel, reusable_cpu,
+                                   std::move(restore_source));
     if (launcher_) {
       auto &data = dynamic_cast<const LLVM::CompiledKernelData &>(execution->compiled());
       const auto &abi = data.get_internal_data();

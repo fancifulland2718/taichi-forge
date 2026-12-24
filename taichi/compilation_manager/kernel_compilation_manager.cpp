@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "external/PicoSHA2/picosha2.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/codegen/compiled_kernel_data.h"
 #include "taichi/compilation_manager/inproc_disk_mirror.h"
@@ -21,6 +22,16 @@ namespace {
 std::size_t persist_kernel(const std::string &filename,
                           const std::string &kernel_key,
                           const CompiledKernelData &compiled);
+
+// A valid .tic for a different specialization must also be a miss. Check
+// the complete file (including its length fields) before decoding any LLVM.
+std::string unified_cpu_digest(const std::string &key, std::string_view bytes) {
+  picosha2::hash256_one_by_one hash;
+  hash.process(key.begin(), key.end());
+  hash.process(bytes.begin(), bytes.end());
+  hash.finish();
+  return picosha2::get_hash_hex_string(hash);
+}
 
 std::string cache_prefix_from_metadata_filename(
     const std::string &metadata_filename) {
@@ -965,14 +976,17 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return ckd;
   };
 
-  if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
-    std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
-    if (auto ckd = deserialize_from(iss)) {
-      return ckd;
+  // CPU deployment caches are application-local. Do not mirror their
+  // serialized bytes across separately owned Programs and directories.
+  const bool unified_cpu = kernel_key.front() == 'U';
+  if (!unified_cpu) {
+    if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
+      std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
+      if (auto ckd = deserialize_from(iss)) {
+        return ckd;
+      }
+      // Fall through to disk on corrupt mirror bytes.
     }
-    // If the mirrored bytes are somehow corrupt, fall through to disk —
-    // don't propagate the error as a hard miss. The disk copy (if any)
-    // will also re-populate the mirror below.
   }
 
   const auto filename = make_filename(kernel_key);
@@ -985,6 +999,16 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
   std::string bytes{std::istreambuf_iterator<char>(ifs),
                     std::istreambuf_iterator<char>()};
   ifs.close();
+  if (unified_cpu) {
+    constexpr size_t digest_size = 64;
+    if (bytes.size() < digest_size)
+      return nullptr;
+    const auto length = bytes.size() - digest_size;
+    if (unified_cpu_digest(kernel_key, std::string_view(bytes).substr(0, length)) !=
+        std::string_view(bytes).substr(length))
+      return nullptr;
+    bytes.resize(length);
+  }
 
   std::istringstream iss(bytes, std::ios::in | std::ios::binary);
   auto ckd = deserialize_from(iss);
@@ -993,7 +1017,8 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return nullptr;
   }
   // Only cache well-formed bytes so that mirror hits are always valid.
-  InprocDiskMirror::put(kernel_key, std::move(bytes));
+  if (!unified_cpu)
+    InprocDiskMirror::put(kernel_key, std::move(bytes));
   return ckd;
 }
 
@@ -1008,6 +1033,9 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   auto bytes = stream.str();
+  const bool unified_cpu = kernel_key.front() == 'U';
+  if (unified_cpu)
+    bytes += unified_cpu_digest(kernel_key, bytes);
   const auto destination = std::filesystem::u8path(filename);
   std::error_code error;
   std::filesystem::create_directories(destination.parent_path(), error);
@@ -1054,7 +1082,8 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   const auto size = bytes.size();
-  InprocDiskMirror::put(kernel_key, std::move(bytes));
+  if (!unified_cpu)
+    InprocDiskMirror::put(kernel_key, std::move(bytes));
   return size;
 }
 
