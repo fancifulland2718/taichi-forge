@@ -1108,7 +1108,8 @@ def _spawn_worker(request):
     request_path = workspace / "request.json"
     env = os.environ.copy()
     if "toolchain_files" in request:
-        env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
+        prefix = request.pop("tool_bytecode", str(workspace / "bytecode"))
+        env.update(PYTHONPYCACHEPREFIX=prefix, PYTHONDONTWRITEBYTECODE="1")
     env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
     # A Program owns the frontend's field trees, kernel factories and target
     # selection. Isolate those lifetimes from the caller and from one another.
@@ -1152,7 +1153,11 @@ def _produce(output, root_files, targets, capability_sets, options, source_root,
             request["staging"] = str(staging)
             if log:
                 log.stage("run producer worker")
-            run_worker(request)
+            if frozen is not None and frozen.key is not None:
+                with frozen.preparing_tool_bytecode(workspace) as prefix:
+                    run_worker(dict(request, tool_bytecode=prefix))
+            else:
+                run_worker(request)
             if log:
                 log.stage("publish package and cache")
             document = json.loads((staging / "package.json").read_bytes())

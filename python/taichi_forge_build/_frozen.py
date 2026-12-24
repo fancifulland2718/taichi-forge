@@ -1,4 +1,5 @@
 """Optional, local whole-result cache for explicitly frozen producer recipes."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -464,44 +465,68 @@ class FrozenBuildCache:
 
         return public_host_wheel(spec, output, self)
 
-    def _tool_bytecode(self, work):
-        """Seed an isolated prefix with checked-hash bytecode for loaded tools only."""
+    def _compile_tools(self, prefix, work):
         import subprocess
 
+        # The parent has already imported the frontend. Use the exact files it
+        # loaded, intersected with this build's declared toolchain snapshot.
+        from types import ModuleType
+
+        loaded = {os.path.normcase(os.path.abspath(path)) for module in tuple(sys.modules.values())
+                  if isinstance(module, ModuleType) and isinstance(path := vars(module).get("__file__"), str)
+                  and path.endswith(".py")}
+        paths = []
+        for root in self.toolchain:
+            resolved, rows = self.snapshot_files[str(root)]
+            for name, digest in rows.items():
+                path = os.path.join(resolved, name) if name else resolved
+                if digest and os.path.normcase(path) in loaded and not any(
+                    Path(path).is_relative_to(source) for source in self.inputs
+                ):
+                    paths.append(path)
+        prefix.mkdir(parents=True, exist_ok=True)
+        # CPython chooses the platform-specific cache path and publishes each
+        # file atomically. Workers read this prefix with automatic writes off.
+        program = ("import json, py_compile, sys; "
+                   "mode = py_compile.PycInvalidationMode.CHECKED_HASH; "
+                   "[py_compile.compile(p, doraise=True, invalidation_mode=mode) for p in json.load(sys.stdin)]")
+        if not paths:
+            return None
+        # Do not block on a pipe when the inventory exceeds the OS pipe buffer.
+        with tempfile.TemporaryFile(dir=work) as inventory:
+            inventory.write(json.dumps(paths).encode())
+            inventory.seek(0)
+            return subprocess.Popen(
+                [sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c", program],
+                stdin=inventory,
+            )
+
+    @contextmanager
+    def preparing_tool_bytecode(self, work):
+        """Let production import tools while the checked-hash prefix is populated."""
         prefix = self.directory / "tool-pyc"
+        marker = prefix / "prepared"
+        compiler = None
         try:
             identity = self.toolchain_identity(include_wheel_tools=False)
-            marker = prefix / "prepared"
-            if marker.is_file() and marker.read_text("ascii") == identity:
-                return str(prefix)
-            # The parent has already imported the frontend. Use the exact files it
-            # loaded, intersected with this build's declared toolchain snapshot.
-            from types import ModuleType
+            if identity and not (marker.is_file() and marker.read_text("ascii") == identity):
+                compiler = self._compile_tools(prefix, work)
+        except (OSError, UnicodeError):
+            prefix = work / "bytecode"
+        try:
+            # A missing file is an ordinary source import. The compiler can
+            # publish only complete, source-checked tools, never application code.
+            yield str(prefix)
+        finally:
+            if compiler is not None and compiler.wait() == 0:
+                try:
+                    marker.write_text(identity, encoding="ascii")
+                except OSError:
+                    pass  # Optional acceleration. Retry on a later request.
 
-            loaded = {os.path.normcase(os.path.abspath(path)) for module in tuple(sys.modules.values())
-                      if isinstance(module, ModuleType) and isinstance(path := vars(module).get("__file__"), str)
-                      and path.endswith(".py")}
-            paths = []
-            for root in self.toolchain:
-                resolved, rows = self.snapshot_files[str(root)]
-                for name, digest in rows.items():
-                    path = os.path.join(resolved, name) if name else resolved
-                    if digest and os.path.normcase(path) in loaded and not any(
-                        Path(path).is_relative_to(source) for source in self.inputs
-                    ):
-                        paths.append(path)
-            prefix.mkdir(parents=True, exist_ok=True)
-            # CPython chooses the platform-specific cache path and publishes each
-            # file atomically. Workers read this prefix with automatic writes off.
-            program = ("import json, py_compile, sys; "
-                       "mode = py_compile.PycInvalidationMode.CHECKED_HASH; "
-                       "[py_compile.compile(p, doraise=True, invalidation_mode=mode) for p in json.load(sys.stdin)]")
-            subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c", program],
-                           input=json.dumps(paths).encode(), check=True)
-            marker.write_text(identity, encoding="ascii")
-            return str(prefix)
-        except (OSError, subprocess.CalledProcessError):
-            return str(work / "bytecode")
+    def _tool_bytecode(self, work):
+        with self.preparing_tool_bytecode(work) as prefix:
+            return prefix
 
     def _local_edits(self, previous, previous_context=None):
         """Identify the complete set of local edits relative to a verified output."""

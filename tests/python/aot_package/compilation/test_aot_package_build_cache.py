@@ -734,7 +734,12 @@ def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkey
         monkeypatch.setitem(sys.modules, name, module)
     frozen = FrozenBuildCache(tmp_path / "cache", inputs=[app], toolchain=[tools], settings="unit")
     frozen.reuse(tmp_path / "previous")
-    prefix = Path(frozen._tool_bytecode(tmp_path))
+    with frozen.preparing_tool_bytecode(tmp_path) as folder:
+        prefix = Path(folder)
+        assert not (prefix / "prepared").exists()
+    assert (prefix / "prepared").read_text("ascii") == frozen.toolchain_identity(include_wheel_tools=False)
+    monkeypatch.setattr(frozen, "_compile_tools", lambda *_: pytest.fail("recompiled the same toolchain"))
+    assert Path(frozen._tool_bytecode(tmp_path)) == prefix
     pyc, = prefix.rglob("*.pyc")
     assert pyc.name.startswith("cached_tool.") and int.from_bytes(pyc.read_bytes()[4:8], "little") == 3
     for source in (tools / "cached_tool.py", app / "edited_app.py"):
@@ -744,6 +749,40 @@ def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkey
     subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c",
                     "import sys; sys.path[:0]=sys.argv[1:]; import cached_tool, edited_app; "
                     "assert cached_tool.value == edited_app.value == 2", str(tools), str(app)], check=True)
+
+
+def test_frozen_tool_preparation_is_optional_and_joined(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    frozen = FrozenBuildCache(tmp_path / "cache", inputs=[], toolchain=[tools], settings="unit")
+    frozen.reuse(tmp_path / "missing")
+    events = []
+
+    class Failed:
+        def wait(self):
+            events.append("joined")
+            return 1
+
+    def start(prefix, work):
+        events.append("started")
+        return Failed()
+
+    monkeypatch.setattr(frozen, "_compile_tools", start)
+    with pytest.raises(OSError, match="producer failed"):
+        with frozen.preparing_tool_bytecode(tmp_path) as folder:
+            assert events == ["started"]
+            raise OSError("producer failed")
+    assert events == ["started", "joined"]
+    assert not (Path(folder) / "prepared").exists()
+
+    def unavailable(*args):
+        raise PermissionError("optional cache unavailable")
+
+    monkeypatch.setattr(frozen, "_compile_tools", unavailable)
+    with frozen.preparing_tool_bytecode(tmp_path) as fallback:
+        assert Path(fallback) == tmp_path / "bytecode"
 
 
 def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, monkeypatch):
