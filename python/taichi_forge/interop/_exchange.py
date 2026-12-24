@@ -1,0 +1,556 @@
+"""CUDA control loops over selected rows of in-place scalar fields."""
+
+from collections import deque, namedtuple
+from contextlib import contextmanager
+from keyword import iskeyword
+from threading import get_ident
+from types import SimpleNamespace
+
+import numpy as np
+
+from taichi_forge._lib import core
+from taichi_forge.lang import impl
+from taichi_forge.lang.field import ScalarField
+
+from ._torch_cuda import _streams, torch_cuda_view
+
+
+def _index(value, name, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _rows(worlds, count):
+    rows = tuple(worlds)
+    if not rows or any(_index(w, "world") >= count for w in rows) or len(set(rows)) != len(rows):
+        raise ValueError("Expected unique in-range world indices")
+    return rows
+
+
+class _Transfer:
+    """Specialize one gather or scatter and bind every slot once."""
+
+    def __init__(self, members, rows, count, *, scatter, graph):
+        import taichi_forge as ti
+        import torch
+
+        fields = tuple(field for field, _ in members.values())
+        widths = tuple(width for _, width in members.values())
+        starts = tuple(sum(widths[:i]) for i in range(len(widths)))
+        size = len(rows)
+        self.row_bytes = sum(widths) * 4
+        self.ids = ti.ndarray(ti.i32, size)
+        self.ids.from_numpy(np.asarray(rows, dtype=np.int32))
+
+        @ti.kernel
+        def transfer(ids: ti.types.ndarray(ti.i32, ndim=1), data: ti.types.ndarray(ti.f32, ndim=2)):
+            for i in range(size):
+                world = ids[i]
+                if world >= 0:
+                    for m in ti.static(range(len(fields))):
+                        for j in range(ti.static(widths[m])):
+                            if ti.static(scatter):
+                                fields[m][world, j] = data[i, starts[m] + j]
+                            else:
+                                data[i, starts[m] + j] = fields[m][world, j]
+
+        self.kernel = transfer
+        self.graph = None
+        if graph:
+            builder = ti.graph.GraphBuilder()
+            builder.dispatch(
+                transfer,
+                ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "ids", ti.i32, ndim=1),
+                ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "data", ti.f32, ndim=2),
+            )
+            self.graph = builder.compile()
+
+        group = namedtuple("Command" if scatter else "Observation", members.keys())
+        self.slots = deque()
+        for _ in range(count):
+            data = ti.ndarray(ti.f32, (size, sum(widths)))
+            view = torch_cuda_view(data)
+            parts = {name: view[:, start : start + width] for name, start, width in zip(members, starts, widths)}
+            self.slots.append(
+                SimpleNamespace(
+                    data=data,
+                    parts=parts,
+                    group=group(**parts),
+                    scattered=False,
+                    binding=self.graph.bind({"ids": self.ids, "data": data}) if graph else None,
+                    ready=torch.cuda.Event(),
+                    tails={},
+                    reusable=[],
+                    busy=False,
+                )
+            )
+
+    def run(self, slot, ids=None):
+        if self.graph is not None and ids is None:
+            self.graph.run(slot.binding)
+        else:
+            self.kernel(self.ids if ids is None else ids, slot.data)
+
+
+def _join(slot, stream):
+    if not slot.tails:
+        return
+    for other, tail in slot.tails.items():
+        if other != stream.cuda_stream:
+            stream.wait_event(tail)
+    slot.reusable.extend(slot.tails.values())
+    slot.tails.clear()
+
+
+def _record(event, stream):
+    try:
+        event.record(stream)
+    except BaseException:
+        stream.synchronize()
+        raise
+
+
+def _retire(slot, stream):
+    import torch
+
+    handle = stream.cuda_stream
+    try:
+        if handle not in slot.tails:
+            slot.tails[handle] = slot.reusable.pop() if slot.reusable else torch.cuda.Event()
+        slot.tails[handle].record(stream)
+    except BaseException:
+        slot.tails.pop(handle, None)
+        stream.synchronize()
+        raise
+
+
+class _Frame:
+    def __init__(self, link, slot):
+        self._link = link
+        self._slot = slot
+        self._readers = 0
+        self._tick = link.tick
+        self._generation = link.generation
+
+    @property
+    def tick(self):
+        return self._tick
+
+    @property
+    def generation(self):
+        return self._generation
+
+    @contextmanager
+    def read_forge(self):
+        """Borrow the packed ndarray on Forge's default stream, in declaration order."""
+        self._link._check()
+        if self._slot is None:
+            raise RuntimeError("Frame closed")
+        self._readers += 1
+        try:
+            # Both gather and all later overwrites run on this stream.
+            yield self._slot.data
+        finally:
+            self._readers -= 1
+
+    @contextmanager
+    def read(self):
+        """Borrow on the current Torch stream. Do not mutate or retain these views."""
+        self._link._check()
+        stream = self._link._cuda.current_stream()
+        slot = self._slot
+        if slot is None:
+            raise RuntimeError("Frame closed")
+        stream.wait_event(slot.ready)
+        self._readers += 1
+        try:
+            yield slot.group
+        finally:
+            try:
+                _retire(slot, stream)
+            finally:
+                self._readers -= 1
+
+    def close(self):
+        self._link._check(releasing=True)
+        if self._readers:
+            raise RuntimeError("Frame still has active readers")
+        if self._slot is not None:
+            self._slot.busy = False
+            self._slot = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class TorchCudaExchange:
+    """Single-host-thread, lossless CUDA exchange at accepted physics boundaries.
+
+    Declare non-aliasing scalar f32 Fields as {name: (field, valid_columns)}.
+    World IDs specify row order. Use sample() once at each sampling tick, then
+    write(frame) on the policy stream. advance(step) consumes the due command
+    before step(). Returning False from step retries the same applied command.
+    Reset affected worlds via invalidate() after the application resets them.
+
+    Run physics on the Forge default stream. Borrowed views stay in their
+    declared stream and scope, without autograd. Close before storage teardown.
+    """
+
+    def __init__(
+        self,
+        *,
+        observations,
+        commands,
+        worlds,
+        period=4,
+        delay=0,
+        observation_slots=3,
+        command_slots=2,
+        graph=True,
+        strict_zero_copy=False,
+    ):
+        if type(graph) is not bool:
+            raise ValueError("Expected graph=True for JIT Graph or graph=False for ordinary kernels")
+        if strict_zero_copy:
+            raise ValueError("In-place Fields require a device gather and scatter")
+        import torch
+
+        self._cuda = torch.cuda
+        _, self._device, current, self._owner = _streams()
+        if current != self._owner:
+            raise RuntimeError("Prepare on the Forge default stream")
+        self._thread = get_ident()
+        self._epoch = impl.runtime_generation()
+        self._period = _index(period, "period", 1)
+        self._delay = _index(delay, "delay")
+        _index(observation_slots, "observation_slots", 1)
+        if _index(command_slots, "command_slots", 1) <= delay // period:
+            raise ValueError("Too few command slots for this delay")
+        if not observations or not commands:
+            raise ValueError("Expected non-empty observations and commands")
+        runtime = impl.get_runtime()
+        runtime.materialize()
+        count = None
+        used = set()
+        self._lifetimes = []
+        for group in (observations, commands):
+            for name, (field, width) in group.items():
+                if not isinstance(name, str) or not name.isidentifier() or iskeyword(name) or name.startswith("_"):
+                    raise ValueError("Expected public member names")
+                if not isinstance(field, ScalarField) or field.dtype != impl.f32 or len(field.shape) != 2:
+                    raise TypeError("Expected 2D scalar f32 Fields")
+                if count is None:
+                    count = field.shape[0]
+                if count != field.shape[0] or _index(width, "width", 1) > field.shape[1]:
+                    raise ValueError("Inconsistent Field extent")
+                node = field.snode.ptr
+                if (
+                    any(node.offset)
+                    or node.parent.type != core.SNodeType.dense
+                    or node.parent.parent.type != core.SNodeType.root
+                ):
+                    raise ValueError("Expected zero-based dense Fields with one dense level")
+                key = node.id
+                if key in used:
+                    raise ValueError("Aliased exchange members")
+                used.add(key)
+                self._lifetimes.append(runtime.field_layout_lifetime(field))
+        self._worlds = _rows(worlds, count)
+        self._generation = (0,) * len(self.worlds)
+        self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
+        self._input = _Transfer(commands, self.worlds, command_slots, scatter=True, graph=graph)
+        self._free = deque(self._input.slots)
+        self._pending = {}
+        self._tick = 0
+        self._sampled = self._applied = self._closed = self._writing = self._stepping = False
+        self.submitted = self.applied = self.cancelled = 0
+        self.gather_bytes = self.scatter_bytes = self.copy_bytes = 0
+
+    @property
+    def tick(self):
+        return self._tick
+
+    @property
+    def worlds(self):
+        return self._worlds
+
+    @property
+    def generation(self):
+        return self._generation
+
+    @property
+    def due(self):
+        return self.tick % self._period == 0 and not self._sampled
+
+    @property
+    def pending(self):
+        return len(self._pending)
+
+    def _check(self, *, releasing=False):
+        if self._closed or self._thread != get_ident() or self._epoch != impl.runtime_generation():
+            raise RuntimeError("Exchange closed, wrong thread or runtime generation")
+        if self._stepping or (not releasing and any(not token.live for token in self._lifetimes)):
+            raise RuntimeError("Exchange in physics step or Field storage retired")
+        if self._cuda.current_device() != self._device.index or self._cuda.is_current_stream_capturing():
+            raise RuntimeError("Expected the exchange device outside CUDA Graph capture")
+        runtime = impl.get_runtime()
+        if runtime.target_tape is not None or runtime.fwd_mode_manager is not None or runtime.grad_replaced:
+            raise RuntimeError("Exchange does not support automatic differentiation")
+
+    def sample(self):
+        """Publish a lossless group at the start of an accepted-state tick."""
+        self._check()
+        return _Frame(self, self._publish())
+
+    def _publish(self):
+        if self._writing or not self.due:
+            raise RuntimeError("No sample due")
+        for _ in range(len(self._output.slots)):
+            slot = self._output.slots[0]
+            self._output.slots.rotate(-1)
+            if not slot.busy:
+                _join(slot, self._owner)
+                self._output.run(slot)
+                _record(slot.ready, self._owner)
+                slot.busy = True
+                self._sampled = True
+                self.gather_bytes += self._output.row_bytes * len(self.worlds)
+                return slot
+        raise BufferError("All observation slots leased")
+
+    def controller(self, policy, stream):
+        """Prepare a single-reader policy(observation, command) for repeated sampling.
+
+        Invoke the returned function at each due tick. No references may escape
+        the callback. Raise on any incomplete write. On failure the same tick
+        can be sampled again before physics advances.
+        """
+        import torch
+
+        self._check()
+        if not callable(policy) or not isinstance(stream, torch.cuda.Stream) or stream.device != self._device:
+            raise ValueError("Expected a policy and a CUDA stream on the exchange device")
+
+        scope = torch.cuda.stream(stream)
+
+        def control():
+            self._check()
+            if not self._free:
+                raise BufferError("All command slots busy")
+            command = self._free[0]
+            obs = self._publish()
+            self._writing = True
+            try:
+                # This sample follows every previous scatter on the owner.
+                # Its ready edge covers command reuse as well as the gather.
+                _join(command, stream)
+                stream.wait_event(obs.ready)
+                command.scattered = False
+                with scope:
+                    policy(obs.group, command.group)
+                _record(command.ready, stream)
+            except BaseException:
+                # No command was published, but either buffer may be in flight.
+                self._sampled = False
+                _retire(command, stream)
+                _retire(obs, stream)
+                raise
+            else:
+                # Before the next sample, consume waits for the whole policy,
+                # including its last observation read. Longer delays require
+                # an independent edge. close() also joins pending commands.
+                if self._delay >= self._period:
+                    _retire(obs, stream)
+            finally:
+                obs.busy = self._writing = False
+            self._commit(self.tick + self._delay, command, self.generation)
+
+        return control
+
+    def prepare_cycle(self, policy, stream, step):
+        """Bind a policy and step callback, returning one control period per call.
+
+        On rejection, return False immediately. The next call retries that step
+        and finishes the remaining period without sampling or applying twice.
+        """
+        control = self.controller(policy, stream)
+        if not callable(step):
+            raise TypeError("Expected a physics step")
+
+        def cycle():
+            if self.due:
+                control()
+            else:
+                self._check()
+            while True:
+                if not self._advance(step):
+                    return False
+                if self.due:
+                    return True
+
+        return cycle
+
+    def _target(self, frame, target):
+        if not isinstance(frame, _Frame) or frame._link is not self or frame._slot is None:
+            raise ValueError("Expected a live frame from this exchange")
+        if self._writing:
+            raise RuntimeError("Command writer active")
+        expected = frame.tick + self._delay
+        if target is not None and _index(target, "target") != expected:
+            raise ValueError("Unexpected target tick")
+        if expected < self.tick or (expected == self.tick and self._applied) or expected in self._pending:
+            raise ValueError("Late or duplicate command")
+        return expected
+
+    @contextmanager
+    def write(self, frame, *, target=None):
+        """Write the entire command directly on the current stream, or raise to abort."""
+        self._check()
+        stream = self._cuda.current_stream()
+        target = self._target(frame, target)
+        if frame.generation != self.generation:
+            raise ValueError("Stale generation")
+        if not self._free:
+            raise BufferError("All command slots busy")
+        slot = self._free[0]
+        _join(slot, stream)
+        if slot.scattered:
+            # An older frame can be written after a more recent scatter.
+            stream.wait_stream(self._owner)
+            slot.scattered = False
+        self._writing = True
+        try:
+            yield slot.group
+            _record(slot.ready, stream)
+        except BaseException:
+            _retire(slot, stream)
+            raise
+        finally:
+            self._writing = False
+        self._commit(target, slot, frame.generation)
+
+    def _commit(self, target, slot, generation):
+        self._free.popleft()
+        self._pending[target] = slot, generation
+        self.submitted += 1
+
+    def submit(self, frame, *, target=None, **values):
+        """Stage a complete group of current-stream tensors with an explicit device copy."""
+        import torch
+
+        self._check()
+        schema = self._input.slots[0].parts
+        if values.keys() != schema.keys():
+            raise ValueError("Expected every command member")
+        for name, value in values.items():
+            dst = schema[name]
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.layout != torch.strided
+                or value.requires_grad
+                or value.device != dst.device
+                or value.dtype != dst.dtype
+                or value.shape != dst.shape
+            ):
+                raise ValueError(f"Invalid command tensor {name}")
+        with self.write(frame, target=target) as out:
+            stream = torch.cuda.current_stream()
+            for name, value in values.items():
+                value.record_stream(stream)
+                getattr(out, name).copy_(value)
+                self.copy_bytes += value.numel() * value.element_size()
+
+    def cancel(self, frame):
+        """Explicitly hold the previous command at this target."""
+        self._check()
+        target = self._target(frame, None)
+        self._pending[target] = None
+        self.cancelled += 1
+
+    def invalidate(self, worlds):
+        """Drop old-generation rows only. The application owns physical reset."""
+        self._check()
+        if self._writing or self._applied:
+            raise RuntimeError("Finish the active command or retry first")
+        rows = set(_rows(worlds, max(self.worlds) + 1))
+        if not rows.issubset(self.worlds):
+            raise ValueError("Expected selected worlds")
+        self._generation = tuple(g + (w in rows) for g, w in zip(self.generation, self.worlds))
+
+    def _consume(self):
+        if self.tick not in self._pending:
+            raise BlockingIOError("Command not submitted")
+        command = self._pending[self.tick]
+        if command is not None:
+            slot, generation = command
+            ids = None
+            count = len(self.worlds)
+            if generation != self.generation:
+                import taichi_forge as ti
+
+                rows = [w if old == new else -1 for w, old, new in zip(self.worlds, generation, self.generation)]
+                count -= rows.count(-1)
+                ids = ti.ndarray(ti.i32, len(rows))
+                ids.from_numpy(np.asarray(rows, dtype=np.int32))
+            self._owner.wait_event(slot.ready)
+            self._input.run(slot, ids)
+            slot.scattered = True
+            self._free.append(slot)
+            self.applied += int(count > 0)
+            self.scatter_bytes += count * self._input.row_bytes
+        del self._pending[self.tick]
+        self._applied = True
+
+    def advance(self, step):
+        """Apply once and call physics. A rejection or exception leaves the tick unchanged."""
+        self._check()
+        return self._advance(step, checked=True)
+
+    def _advance(self, step, *, checked=False):
+        if self._writing or self.due:
+            raise RuntimeError("Complete the sample or write first")
+        if not self._applied and self.tick >= self._delay and (self.tick - self._delay) % self._period == 0:
+            if not checked:
+                self._check()
+            self._consume()
+        self._stepping = True
+        try:
+            result = step()
+            if result is not None and type(result) is not bool:
+                raise TypeError("Physics step must return None or a bool")
+            if result is False:
+                return False
+        finally:
+            self._stepping = False
+        self._tick += 1
+        self._sampled = self._applied = False
+        return True
+
+    def close(self):
+        """Join outstanding device uses before releasing Graph bindings."""
+        if self._closed:
+            return
+        self._check(releasing=True)
+        if self._writing or any(slot.busy for slot in self._output.slots):
+            raise RuntimeError("Return all leases before closing")
+        for slot in (*self._output.slots, *self._input.slots):
+            _join(slot, self._owner)
+        for command in self._pending.values():
+            if command is not None:
+                self._owner.wait_event(command[0].ready)
+        self._owner.synchronize()
+        for transfer in (self._output, self._input):
+            if transfer.graph is not None:
+                transfer.graph.close()
+        self._pending.clear()
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

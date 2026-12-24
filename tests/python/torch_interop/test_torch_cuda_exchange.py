@@ -1,0 +1,290 @@
+"""Selected-row state exchange on independent streams, including slot wrap."""
+
+import numpy as np
+import pytest
+
+import taichi_forge as ti
+from tests import test_utils
+
+
+def _torch():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    return torch
+
+
+def _state(layout=ti.Layout.SOA):
+    pair = ti.types.struct(position=ti.f32, speed=ti.f32).field(shape=(6, 3), layout=layout)
+    force = ti.field(ti.f32, shape=(6, 3))
+    pair.position.from_numpy(np.arange(18, dtype=np.float32).reshape(6, 3))
+    pair.speed.fill(1)
+    force.fill(0)
+    return pair, force
+
+
+def _options(pair, force):
+    return dict(
+        observations={"q": (pair.position, 2), "v": (pair.speed, 1)},
+        commands={"u": (force, 1)},
+        worlds=(4, 1),
+    )
+
+
+@pytest.mark.parametrize("graph,layout", [(False, ti.Layout.SOA), (True, ti.Layout.AOS)])
+@pytest.mark.parametrize("delay", [0, 2])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_drives_only_selected_worlds(graph, layout, delay):
+    torch = _torch()
+    worker, slow = torch.cuda.Stream(), torch.cuda.Stream()
+    pair, force = _state(layout)
+    q, v, u = pair.position.to_numpy(), pair.speed.to_numpy(), force.to_numpy()
+    rows = [4, 1]
+    commands = {}
+
+    @ti.kernel
+    def physics():
+        for w in range(6):
+            pair.speed[w, 0] += force[w, 0]
+            pair.position[w, 0] += pair.speed[w, 0]
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), graph=graph, delay=delay) as link:
+        for k in range(32):
+            if link.due:
+                frame = link.sample()
+                commands[k + delay] = q[rows, 0] - v[rows, 0]
+                with torch.cuda.stream(worker), frame.read() as obs, link.write(frame, target=k + delay) as cmd:
+                    torch.sub(obs.q[:, :1], obs.v, out=cmd.u)
+                if k == 0:
+                    first = frame
+                else:
+                    frame.close()
+            link.advance(physics)
+            if k in commands:
+                u[rows, 0] = commands[k]
+            v[:, 0] += u[:, 0]
+            q[:, 0] += v[:, 0]
+            if k == 19:
+                with torch.cuda.stream(slow), first.read() as old:
+                    torch.cuda._sleep(2_000_000)
+                    saved = old.q.clone()
+                first.close()
+
+        assert link.tick == 32 and link.submitted == link.applied == 8 and link.pending == 0
+        assert (link.gather_bytes, link.scatter_bytes, link.copy_bytes) == (192, 64, 0)
+    np.testing.assert_array_equal(saved.cpu(), [[12, 13], [3, 4]])
+    np.testing.assert_array_equal(force.to_numpy(), u)
+    np.testing.assert_array_equal(pair.position.to_numpy(), q)
+    np.testing.assert_array_equal(pair.speed.to_numpy(), v)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_retry_cancel_reset_and_atomic_failure():
+    torch = _torch()
+    pair, force = _state()
+    other = ti.field(ti.f32, (6, 2))
+    other.fill(11)
+    opts = _options(pair, force)
+    opts["commands"]["aux"] = (other, 2)
+    worker = torch.cuda.Stream()
+    with ti.interop.TorchCudaExchange(**opts, period=2, delay=1) as link:
+        held = link.sample()
+        assert link.advance(lambda: True)
+        with pytest.raises(BlockingIOError):
+            link.advance(lambda: pytest.fail("must not step without input"))
+        with torch.cuda.stream(worker):
+            with pytest.raises(ValueError, match="target"):
+                with link.write(held, target=0):
+                    pytest.fail()
+            with pytest.raises(ValueError, match="aux"):
+                link.submit(held, u=torch.ones((2, 1), device="cuda"), aux=torch.zeros((1, 2), device="cuda"))
+            with pytest.raises(RuntimeError, match="aborted"), link.write(held) as partial:
+                partial.u.fill_(91)
+                raise RuntimeError("aborted")
+            assert link.submitted == 0 and link.pending == 0
+            link.submit(held, u=torch.ones((2, 1), device="cuda"), aux=torch.zeros((2, 2), device="cuda"))
+        with pytest.raises(ValueError, match="duplicate"):
+            link.cancel(held)
+        link.invalidate([4])
+        assert not link.advance(lambda: False)
+        assert (link.tick, link.applied, link.copy_bytes, link.scatter_bytes) == (1, 1, 24, 12)
+        assert force[4, 0] == 0 and other[4, 0] == 11
+        assert force[1, 0] == 1 and other[1, 0] == 0
+        with pytest.raises(ValueError, match="duplicate"):
+            link.cancel(held)
+        with pytest.raises(RuntimeError, match="retry"):
+            link.invalidate([1])
+        force[1, 0] = 7
+        with pytest.raises(RuntimeError, match="sample"):
+            link.sample()
+        assert link.advance(lambda: None)
+        assert force[1, 0] == 7 and link.applied == 1
+        with link.sample() as second:
+            link.invalidate([1])
+            with pytest.raises(ValueError, match="generation"), link.write(second):
+                pytest.fail()
+            link.cancel(second)
+        for _ in range(2):
+            link.advance(lambda: True)
+        with pytest.raises(ValueError, match="Late"):
+            link.cancel(held)
+        held.close()
+        assert link.tick == 4 and link.pending == 0 and force[1, 0] == 7
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_all_readers_must_return_and_storage_must_stay_live():
+    torch = _torch()
+    pair, force = _state()
+    opts = _options(pair, force)
+    with pytest.raises(ValueError, match="Aliased"):
+        ti.interop.TorchCudaExchange(**dict(opts, commands={"out": (pair.position, 1)}))
+    for rows in ((1, 1), (), (-1, 0), (2, 6), (1, True)):
+        with pytest.raises(ValueError):
+            ti.interop.TorchCudaExchange(**dict(opts, worlds=rows))
+    with pytest.raises(ValueError, match="Too few"):
+        ti.interop.TorchCudaExchange(**opts, delay=8)
+    with pytest.raises(ValueError, match="gather"):
+        ti.interop.TorchCudaExchange(**opts, strict_zero_copy=True)
+
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.TorchCudaExchange(**opts, period=1) as link:
+        frames = []
+        for i in range(3):
+            frames.append(link.sample())
+            link.cancel(frames[-1])
+            link.advance(lambda: pair.position.fill(12))
+        with pytest.raises(BufferError):
+            link.sample()
+        with torch.cuda.stream(s1), frames[0].read() as a:
+            with torch.cuda.stream(s2), frames[0].read() as b:
+                torch.cuda._sleep(3_000_000)
+                x = b.q.clone()
+            with pytest.raises(RuntimeError, match="active"):
+                frames[0].close()
+            y = a.q.clone()
+        frames[0].close()
+        with link.sample() as frame:
+            link.cancel(frame)
+        with pytest.raises(RuntimeError, match="closed"), frames[0].read():
+            pytest.fail()
+        frames[2].close()
+        frames[1].close()
+    for value in (x, y):
+        np.testing.assert_array_equal(value.cpu(), [[12, 13], [3, 4]])
+
+
+@pytest.mark.parametrize("delay", [0, 2, 4])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_prepared_cycle_retries_and_failed_policy(delay):
+    torch = _torch()
+    pair, force = _state()
+    attempts = []
+    launches = []
+    stream = torch.cuda.Stream()
+
+    def step():
+        attempts.append(float(force[4, 0]))
+        return len(attempts) != delay + 1
+
+    def policy(obs, out):
+        launches.append(link.tick)
+        out.u.fill_(len(launches))
+        if len(launches) == 1:
+            torch.cuda._sleep(1_000_000)
+            out.u.fill_(99)
+            raise RuntimeError("failed policy")
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), delay=delay) as link:
+        cycle = link.prepare_cycle(policy, stream, step)
+        with pytest.raises(RuntimeError, match="failed policy"):
+            cycle()
+        assert link.due and link.submitted == link.applied == link.tick == 0
+        if delay == 4:
+            assert cycle()
+        assert not cycle()
+        assert link.tick == delay and link.applied == 1
+        assert cycle()
+        assert attempts == [0.0] * delay + [2.0] * (link.tick - delay + 1)
+        assert launches == [0, *range(0, link.tick, 4)]
+        assert force[1, 0] == 2 and force[0, 0] == 0
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_two_consumers_and_generation():
+    torch = _torch()
+    pair, force = _state()
+    field = ti.field(ti.f32)
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.ij, (6, 3)).place(field)
+    tree = builder.finalize()
+    field.fill(17)
+    result = ti.ndarray(ti.f32, 2)
+
+    @ti.kernel
+    def sum_row(values: ti.types.ndarray(ti.f32, 2), out: ti.types.ndarray(ti.f32, 1)):
+        for i in range(2):
+            out[i] = values[i, 0] + values[i, 1] + values[i, 2]
+
+    args = _options(pair, force)
+    args["observations"]["v"] = (field, 1)
+    with ti.interop.TorchCudaExchange(**args) as link:
+        with link.sample() as frame:
+            with torch.cuda.stream(torch.cuda.Stream()), frame.read() as obs:
+                saved = obs.v.clone()
+            with frame.read_forge() as packed:
+                sum_row(packed, result)
+            link.cancel(frame)
+        for _ in range(4):
+            link.advance(lambda: None)
+        tree.destroy()
+        with pytest.raises(RuntimeError, match="retired"):
+            link.sample()
+    np.testing.assert_array_equal(result.to_numpy(), [42, 24])
+    np.testing.assert_array_equal(saved.cpu(), [[17], [17]])
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_rejects_unsupported_modes_and_rebinding():
+    torch = _torch()
+    pair, force = _state()
+    options = _options(pair, force)
+    with pytest.raises(ValueError, match="JIT Graph"):
+        ti.interop.TorchCudaExchange(**options, graph="aot")
+    for invalid in ((pair.position, 4), (pair.position, 0), (pair.position, True)):
+        with pytest.raises(ValueError):
+            ti.interop.TorchCudaExchange(**dict(options, observations={"x": invalid}))
+    with ti.interop.TorchCudaExchange(**options) as link:
+        with link.sample() as frame:
+            with pytest.raises(AttributeError), link.write(frame) as dst:
+                dst.u = torch.zeros_like(dst.u)
+            with pytest.raises(ValueError, match="Invalid command"):
+                link.submit(frame, u=torch.zeros((2, 1), dtype=torch.float64, device="cuda"))
+            assert link.pending == 0
+            link.cancel(frame)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_exchange_slow_due_command_and_late_reader():
+    torch = _torch()
+    pair, force = _state()
+    stream, observer = torch.cuda.Stream(), torch.cuda.Stream()
+    with ti.interop.TorchCudaExchange(**_options(pair, force), delay=2, observation_slots=1) as link:
+        for k in range(12):
+            with link.sample() as frame:
+                with torch.cuda.stream(observer), frame.read() as view:
+                    if k == 0:
+                        torch.cuda._sleep(3_000_000)
+                        snapshot = view.q.clone()
+                assert link.advance(lambda: None)
+                assert link.advance(lambda: None)
+                with pytest.raises(BlockingIOError):
+                    link.advance(lambda: pytest.fail("late command"))
+                with torch.cuda.stream(stream), link.write(frame) as out:
+                    torch.cuda._sleep(1_000_000)
+                    out.u.fill_(k + 1)
+            assert link.advance(lambda: None)
+            assert force[4, 0] == k + 1
+            assert link.advance(lambda: pair.position.fill(-1))
+        assert link.submitted == link.applied == 12
+    np.testing.assert_array_equal(snapshot.cpu(), [[12, 13], [3, 4]])
