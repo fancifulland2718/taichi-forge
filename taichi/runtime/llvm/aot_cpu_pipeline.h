@@ -13,7 +13,7 @@ inline void tune_cpu_aot_imports(llvm::Module &module,
   if (opts.opt_level != llvm::OptimizationLevel::O3)
     return;
   for (auto &fn : module) {
-    if (fn.size() >= 4096 && fn.getInstructionCount() >= 32768 &&
+    if (fn.size() >= 1024 && fn.getInstructionCount() >= 8192 &&
         !fn.hasOptNone()) {
       fn.addFnAttr(llvm::Attribute::OptimizeForSize);
       fn.addFnAttr(llvm::Attribute::MinSize);

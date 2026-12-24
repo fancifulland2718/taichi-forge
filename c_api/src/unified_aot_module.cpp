@@ -1263,7 +1263,7 @@ class UnifiedModule final : public aot::Module {
           return std::string{};
         }
         return fmt::format(
-            "forge-unified-cpu-v2/{}/{}/{}/{}/{}/{}/{}/{}/",
+            "forge-unified-cpu-v3/{}/{}/{}/{}/{}/{}/{}/{}/",
             taichi::get_version_string(), taichi::get_commit_hash(),
             taichi::get_forge_native_abi_revision(),
             taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
