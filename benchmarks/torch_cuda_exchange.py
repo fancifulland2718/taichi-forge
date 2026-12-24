@@ -7,12 +7,15 @@ Use --map-size 768 --extra-reader --summary-every 8 to read both Torch
 totals every eight periods with and without a host wait. The _sample
 and _local paths reduce reader outputs before the next publication, on
 a separate stream or the velocity map stream. Neither needs post-step state.
-The hand path intentionally uses the same gather/scatter kernels as the
-public exchange, with a fixed reader and no exceptions or rejections.
+Use --domain-capacity 32 to prepare the same physics on an independent
+CUDA domain (matching split runtime required). --diagnose adds an untimed
+pass with device completion markers. The hand path uses the same gather
+and scatter kernels as the public exchange with a fixed set of readers.
+Prepared runs retry queue admission. Physics itself never rejects a step.
 """
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from time import perf_counter_ns
 from types import SimpleNamespace
 
@@ -47,9 +50,12 @@ class _VelocityMap:
         self.total.addcmul_(self.weight, obs.qvel[:, 0, None, None])
 
 
-def _joint_stats(n):
-    """Per-joint sums of squares, with the same arithmetic for both bindings."""
-    total = ti.field(ti.f32, (n, 4))
+def _joint_stats(n, total=None):
+    """Accept an application-owned output allocated before storage freeze."""
+    if total is None:
+        total = ti.field(ti.f32, (n, 4))
+    elif total.shape != (n, 4) or total.dtype != ti.f32:
+        raise ValueError("Expected an f32 statistics Field with four columns per selected world")
 
     @ti.func
     def update(i, j, q, v):
@@ -307,6 +313,80 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
     return cycle, drain, close
 
 
+def _manual_step(execution, owner, retries):
+    """Reference only. Each admitted submission accepts exactly one physics step."""
+    domain = execution._prepared._execution_domain
+    stream = torch.cuda.ExternalStream(domain.info["stream"], device=owner.device)
+    before, after = torch.cuda.Event(), torch.cuda.Event()
+
+    def step():
+        before.record(owner)
+        stream.wait_event(before)
+        # Retry the missing submission, never the earlier steps in this period.
+        try:
+            ticket = execution.submit()
+            while ticket is None:
+                retries[0] += 1
+                ticket = execution.submit()
+            ticket.close()
+        finally:
+            after.record(stream)
+            owner.wait_event(after)
+
+    return step
+
+
+def _finish_period(advance, retries):
+    """A full domain can return halfway through the period, after applying a command."""
+
+    def cycle():
+        while advance() is False:
+            retries[0] += 1
+
+    return cycle
+
+
+def _measure_window(cycle, drain, periods, *, single):
+    """Keep the terminal drain inside both boundaries. Return elapsed and drain in ms."""
+    elapsed, waits = [], []
+    for _ in range(periods if single else 1):
+        start = perf_counter_ns()
+        if single:
+            cycle()
+        else:
+            for _ in range(periods):
+                cycle()
+        issued = perf_counter_ns()
+        drain()
+        stop = perf_counter_ns()
+        elapsed.append((stop - start) / 1e6)
+        waits.append((stop - issued) / 1e6)
+    return elapsed, waits
+
+
+def _completion_gaps(cycle, drain, periods, streams):
+    """Separate CUDA diagnostic. Mark all participating stream tails without joining them."""
+    # The owner's tail includes the due policy and all four accepted steps,
+    # even for independent physics. Side readers can still be outstanding.
+    marks = [[torch.cuda.Event(enable_timing=True) for _ in streams] for _ in range(periods)]
+    # Materialize event handles before the diagnostic. Never insert a wait
+    # between periods, or feed marker events back to any participating stream.
+    for row in marks:
+        for event in row:
+            event.record(streams[0])
+    streams[0].synchronize()
+    for row in marks:
+        cycle()
+        for stream, event in zip(streams, row):
+            event.record(stream)
+    drain()
+    for event in marks[-1]:
+        event.synchronize()
+    base = marks[0][0]
+    completed = [max(base.elapsed_time(event) for event in row) for row in marks]
+    return np.diff(completed).tolist()
+
+
 def measure(
     options,
     reset,
@@ -319,13 +399,37 @@ def measure(
     map_size=0,
     reverse=False,
     forge_reader=False,
+    stats_field=None,
     extra_reader=False,
     summary_every=0,
+    execution=None,
+    diagnose=False,
+    samples=None,
 ):
+    if diagnose and periods < 2:
+        raise ValueError("Need two or more periods to measure completion gaps")
     stream, monitor = torch.cuda.Stream(), torch.cuda.Stream()
     owner = torch.cuda.default_stream()
+    # Only one path runs at a time. Count refusals within each timed region,
+    # excluding any encountered during warmup, validation and diagnostics.
+    retries = [0]
+    if execution is not None:
+        execution.initialize()
+        step = _manual_step(execution, owner, retries)
+    if samples is None:
+        samples = {}
     reader = _VelocityMap(len(options["worlds"]), map_size) if map_size else None
-    stats = _joint_stats(len(options["worlds"])) if forge_reader else None
+    if stats_field is not None:
+        from taichi_forge.lang.field import ScalarField
+
+        if not forge_reader or not isinstance(stats_field, ScalarField):
+            raise ValueError("stats_field requires forge_reader=True and a scalar Field")
+        # Initialization clears the output before the first reference run.
+        # Reject a solver member here, even on paths without a named reader.
+        for group in (options["observations"], options["commands"]):
+            if any(field.snode.ptr.id == stats_field.snode.ptr.id for field, _ in group.values()):
+                raise ValueError("Expected a separate statistics Field")
+    stats = _joint_stats(len(options["worlds"]), stats_field) if forge_reader else None
     audit = _CrossMoment(len(options["worlds"])) if extra_reader else None
     summaries = _Summaries(reader, audit, periods, summary_every) if summary_every else None
     schedule = options.get("reset_at")
@@ -356,6 +460,12 @@ def measure(
             stats.total.fill(0)
         owner.synchronize()
 
+    def check_end():
+        if len(expected) == periods:
+            np.testing.assert_array_equal(snapshot(), expected[-1])
+        if summaries is not None:
+            torch.testing.assert_close(summaries.values.cpu(), expected_summaries, rtol=0, atol=0)
+
     try:
         for name in names:
             initialize()
@@ -368,19 +478,24 @@ def measure(
                     readers += ((stream, audit),)
                 if stats is not None:
                     readers += (stats.named,)
+                physical = step if execution is None else exchange.prepare_step(execution)
                 early = name in ("exchange_sample", "exchange_local")
                 if early:
                     target = monitor if name == "exchange_local" else summaries.stream
                     cycle = exchange.prepare_cycle(
                         _policy,
                         policy_stream,
-                        step,
+                        physical,
                         readers=readers,
                         after_readers=(target, summaries.sample),
                         summary_every=summary_every,
                     )
                 else:
-                    cycle = exchange.prepare_cycle(_policy, policy_stream, step, readers=readers)
+                    cycle = exchange.prepare_cycle(_policy, policy_stream, physical, readers=readers)
+                if execution is not None:
+                    # Count and reduce only finished periods, including when
+                    # a retry resumes an already published sample.
+                    cycle = _finish_period(cycle, retries)
                 if summaries is not None and not early:
                     scope = _with_drain(exchange) if name == "exchange_drain" else exchange.read_results
                     cycle = summaries.wrap(cycle, scope)
@@ -400,6 +515,7 @@ def measure(
                     cycle()
                 drain()
             results[name] = prep, first, [], []
+            samples[name] = dict(single_drain_ms=[], window_drain_ms=[], single_retries=0, window_retries=0)
             states = []
             initialize()
             for _ in range(periods if schedule is not None or summaries is not None else 32):
@@ -432,6 +548,21 @@ def measure(
                 if reader is not None:
                     torch.testing.assert_close(reader.total.cpu(), reference, rtol=0, atol=0)
 
+        if diagnose:
+            for name in names:
+                cycle, drain, _ = paths[name]
+                streams = [owner]
+                if name not in ("host", "serial"):
+                    if reader is not None:
+                        streams.append(monitor)
+                    if audit is not None:
+                        streams.append(stream)
+                    if name.endswith("_sample"):
+                        streams.append(summaries.stream)
+                initialize()
+                samples[name]["completion_gap_ms"] = _completion_gaps(cycle, drain, periods, streams)
+                check_end()
+
         for n in range(windows):
             k = n % len(names)
             order = names[k:] + names[:k]
@@ -441,22 +572,22 @@ def measure(
                 cycle, drain, _ = paths[name]
                 _, _, batches, latencies = results[name]
                 initialize()
-                for _ in range(periods if schedule is not None or summaries is not None else 16):
-                    start = perf_counter_ns()
-                    cycle()
-                    drain()
-                    latencies.append((perf_counter_ns() - start) / 1e6)
+                retries[0] = 0
+                elapsed, waits = _measure_window(cycle, drain, periods, single=True)
+                samples[name]["single_retries"] += retries[0]
+                latencies.extend(elapsed)
+                samples[name]["single_drain_ms"].extend(waits)
+                check_end()
                 initialize()
-                start = perf_counter_ns()
-                for _ in range(periods):
-                    cycle()
-                drain()
-                batches.append((perf_counter_ns() - start) / periods / 1e6)
-                if summaries is not None:
-                    # Also check the history from the uninterrupted timed run.
-                    torch.testing.assert_close(summaries.values.cpu(), expected_summaries, rtol=0, atol=0)
+                retries[0] = 0
+                elapsed, waits = _measure_window(cycle, drain, periods, single=False)
+                samples[name]["window_retries"] += retries[0]
+                batches.append(elapsed[0] / periods)
+                samples[name]["window_drain_ms"].extend(waits)
+                check_end()
 
-        print(f"delay={delay}, map={map_size}, forge_reader={forge_reader}, milliseconds, median and p95")
+        print(f"delay={delay}, map={map_size}, forge_reader={forge_reader}, milliseconds, median / p95 / p99")
+        quantiles = [50, 95, 99]
         for name, (prep, first, batches, latencies) in results.items():
             print(
                 name,
@@ -464,13 +595,28 @@ def measure(
                 round(prep, 4),
                 "first",
                 round(first, 4),
-                "one",
-                np.percentile(latencies, [50, 95]),
-                "window",
-                np.percentile(batches, [50, 95]),
+                "single",
+                np.percentile(latencies, quantiles),
+                "single-drain",
+                np.percentile(samples[name]["single_drain_ms"], quantiles),
+                "window-mean",
+                np.percentile(batches, quantiles),
+                "window-final-drain",
+                np.percentile(samples[name]["window_drain_ms"], quantiles),
                 "periods/s",
                 round(1000 / np.mean(batches)),
             )
+            if execution is not None:
+                print(
+                    name,
+                    "admission retries (single / window)",
+                    samples[name]["single_retries"],
+                    samples[name]["window_retries"],
+                )
+            if diagnose:
+                print(
+                    name, "diagnostic GPU completion gaps", np.percentile(samples[name]["completion_gap_ms"], quantiles)
+                )
         for name in names:
             if name.startswith("exchange"):
                 link = paths[name][1].__self__
@@ -491,12 +637,18 @@ def main():
     parser.add_argument("--periods", type=int, default=128)
     parser.add_argument("--map-size", type=int, default=0, help="Width per world, zero disables the second reader")
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--domain-capacity", type=int, help="Use independent prepared physics with this queue capacity")
+    parser.add_argument("--diagnose", action="store_true", help="Mark stream tails in a separate continuous window")
     parser.add_argument("--summary-every", type=int, default=0, help="Read both Torch totals every N periods")
     parser.add_argument("--extra-reader", action="store_true", help="Also accumulate position times velocity in Torch")
     parser.add_argument("--resets", action="store_true", help="Replay irregular partial resets in every window")
     parser.add_argument("--aos", action="store_true", help="Interleave state, unused padding and commands")
     parser.add_argument("--forge-reader", action="store_true", help="Also accumulate joint statistics in Forge")
     args = parser.parse_args()
+    if args.domain_capacity is not None and args.domain_capacity < 1:
+        parser.error("--domain-capacity must be positive")
+    if args.diagnose and args.periods < 2:
+        parser.error("--diagnose requires at least two periods")
     if args.map_size and args.map_size < 4:
         parser.error("Use zero or a map size of at least four")
     if min(args.worlds, args.windows, args.periods) <= 0:
@@ -507,6 +659,8 @@ def main():
         parser.error("--summary-every requires --map-size, --extra-reader and a positive divisor of --periods")
     ti.init(arch=ti.cuda, enable_fallback=False)
     shape = (args.worlds, 2)
+    worlds = tuple(range(args.worlds - 1, -1, -2))
+    stats_field = ti.field(ti.f32, (len(worlds), 4)) if args.forge_reader else None
     if args.aos:
         state = ti.types.struct(speed=ti.f32, pad=ti.f32, drive=ti.f32, angle=ti.f32).field(
             shape=shape, layout=ti.Layout.AOS
@@ -519,7 +673,7 @@ def main():
     options = dict(
         observations={"qpos": (qpos, 2), "qvel": (qvel, 2)},
         commands={"force": (force, 2)},
-        worlds=tuple(range(args.worlds - 1, -1, -2)),
+        worlds=worlds,
     )
 
     @ti.kernel
@@ -557,23 +711,37 @@ def main():
         return np.stack([f.to_numpy() for f in (qpos, qvel, force)])
 
     print("layout", "AoS" if args.aos else "SoA")
-    for delay in (2, 0) if args.reverse else (0, 2):
-        measure(
-            options,
-            reset,
-            physics,
-            snapshot,
-            delay=delay,
-            windows=args.windows,
-            periods=args.periods,
-            map_size=args.map_size,
-            reverse=args.reverse,
-            forge_reader=args.forge_reader,
-            extra_reader=args.extra_reader,
-            summary_every=args.summary_every,
-        )
-        if args.aos:
-            np.testing.assert_array_equal(state.pad.to_numpy(), 17)
+    with ExitStack() as stack:
+        execution = None
+        if args.domain_capacity is not None:
+            start = perf_counter_ns()
+            domain = stack.enter_context(ti.graph.execution_domain(capacity=args.domain_capacity))
+            builder = ti.graph.GraphBuilder()
+            builder.dispatch(physics)
+            graph = stack.enter_context(closing(builder.compile()))
+            execution = stack.enter_context(graph.prepare({}, execution_domain=domain))
+            execution.initialize()
+            print("domain capacity", args.domain_capacity, "physics preparation ms", (perf_counter_ns() - start) / 1e6)
+        for delay in (2, 0) if args.reverse else (0, 2):
+            measure(
+                options,
+                reset,
+                physics,
+                snapshot,
+                delay=delay,
+                windows=args.windows,
+                periods=args.periods,
+                map_size=args.map_size,
+                reverse=args.reverse,
+                forge_reader=args.forge_reader,
+                stats_field=stats_field,
+                extra_reader=args.extra_reader,
+                summary_every=args.summary_every,
+                execution=execution,
+                diagnose=args.diagnose,
+            )
+            if args.aos:
+                np.testing.assert_array_equal(state.pad.to_numpy(), 17)
 
 
 if __name__ == "__main__":
