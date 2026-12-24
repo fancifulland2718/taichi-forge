@@ -32,6 +32,53 @@ Display borrowing instead uses Canvas-owned reusable allocations. See
 [Display frame submission](display_frame.en.md) for completion and cached
 redisplay; source-consumption completion and display-reader completion differ.
 
+## CUDA control at accepted step boundaries
+
+Run `python -m taichi_forge.examples.graph.torch_control` for a complete example.
+The application owns the physical update, constraints and reset. The policy fills
+all command members on its current stream and raises on incomplete writes.
+
+```python
+with ti.interop.TorchCudaExchange(
+    observations={"qpos": (qpos, nq), "qvel": (qvel, nv)},
+    commands={"force": (applied, nv)},
+    worlds=(4, 1), period=4, delay=2,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, torch.cuda.Stream(), step)
+    while exchange.tick < 128:
+        cycle()
+```
+
+Each pair declares a dense, zero-based 2D scalar f32 Field and its valid column
+count. Members may come from SoA or AoS structs with one dense level.
+Rows preserve the given order. The default three observation slots and two
+command slots store just these prefixes. A device gather takes place before the
+source changes. The policy borrows strided Torch views of that storage. A device
+scatter applies the group. `strict_zero_copy=True` rejects the Field transfers.
+For explicit tensor copies use `submit(frame, **values)` on the producing stream.
+
+Tick zero samples the initial state. A command from tick k applies before step
+k + delay. A missing command blocks advancement with `BlockingIOError`. A queued
+command waits on the device. Between targets the previous input holds.
+`step()` returns None or True to accept. Return False after restoring rejected
+physics state. The next call retries without repeating the write. On local reset
+call `invalidate(worlds)` to mask stale rows of queued commands. Finish retries
+before reset.
+
+For additional readers use `sample()` when `due` and keep its frame open.
+Use `frame.read()` on each consuming Torch stream, or `frame.read_forge()` for a
+packed ndarray in declaration order on the default stream. Use `write(frame)`
+for a direct command or `cancel(frame)` to explicitly hold. Call `advance(step)`
+once per attempt. Return every frame with `close()`. Exhaustion raises
+`BufferError` without dropping observations. Never retain, resize or rebind views,
+mutate observations, record gradients, or launch work on undeclared streams.
+
+Use one host thread and one matching CUDA device. Close before runtime reset.
+The default is a bound JIT Graph per transfer. `graph=False` uses ordinary
+kernels. AOT plans, Vulkan and CUDA Graph capture are outside this interface.
+Run `python benchmarks/torch_cuda_exchange.py` to compare synchronized Host,
+resident serial, manual events and the prepared cycle with identical boundaries.
+
 ## DLPack import
 
 ```python

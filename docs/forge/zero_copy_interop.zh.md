@@ -31,6 +31,43 @@ storage-view API 返回 metadata object，不创建新的 payload allocation，�
 显示借用则使用 Canvas 管理的可复用 allocation。完成通知与缓存重显见[显示帧提交](display_frame.zh.md)；
 source 消费完成与 display reader 完成是不同的边界。
 
+## 按物理接受步交换 CUDA 数据
+
+运行 `python -m taichi_forge.examples.graph.torch_control` 可复现双向闭环。
+应用负责物理更新、限幅和复位。策略在当前流上填满所有命令成员，写入未完成时抛出异常。
+
+```python
+with ti.interop.TorchCudaExchange(
+    observations={"qpos": (qpos, nq), "qvel": (qvel, nv)},
+    commands={"force": (applied, nv)},
+    worlds=(4, 1), period=4, delay=2,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, torch.cuda.Stream(), step)
+    while exchange.tick < 128:
+        cycle()
+```
+
+每项声明一个零起点、单层 dense 的二维 f32 标量 Field 及有效列数，支持 SoA 和 AoS 成员。
+按给定世界顺序保存各列前缀，默认观测三槽、命令双槽。原地数据覆盖前在设备上提取，
+Torch 借用有步幅的槽视图，再由设备成组写回。`strict_zero_copy=True` 会拒绝所需的提取和写回。
+已有张量可在生产流上调用 `submit(frame, **values)` 显式复制。
+
+第零步先采初值，第 k 步命令在第 k + delay 步物理计算前生效。目标步缺少提交时抛出
+`BlockingIOError` 并保留当前步，已提交则由设备等待，其余步保持原值。`step()` 返回 None 或
+True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调用重试该步且不重复写回。
+重试结束后可局部复位，再用 `invalidate(worlds)` 屏蔽队列中旧代的相应行。
+
+有额外读者时，在 `due` 为真时用 `sample()` 获取帧并持有。在每条 Torch 消费流上进入
+`frame.read()`，或在 Forge 默认流上用 `frame.read_forge()` 读取按声明顺序拼接的 ndarray。
+用 `write(frame)` 直接填写命令，或用 `cancel(frame)` 明确保持原值。每次尝试调用一次
+`advance(step)`。所有读者提交完毕后用 `close()` 归还帧。满槽抛出 `BufferError` 并保留观测。
+禁止保存、变形、重新绑定借用视图，禁止修改观测、记录梯度或在未声明的流上使用它们。
+
+使用同一主机线程与同一 CUDA 设备，运行时重置前关闭交换。默认使用预绑定的 JIT Graph，
+`graph=False` 使用普通 Kernel。本接口不支持 AOT 计划、Vulkan 和 CUDA Graph 捕获。
+运行 `python benchmarks/torch_cuda_exchange.py` 可按相同完成边界对照同步 Host、设备串行、
+手写事件与预绑定周期。
+
 ## DLPack 导入
 
 ```python
