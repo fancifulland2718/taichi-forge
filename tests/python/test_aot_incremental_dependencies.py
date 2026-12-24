@@ -1448,7 +1448,8 @@ def wide(x: ti.f64) -> ti.f64:
         else:
             assert "run producer worker" not in log
             if type(literal) is int:
-                assert "discover selected declarations in isolated linker" in log
+                assert "replay declarations in isolated linker" in log
+                assert "compile 2 of 3 definitions; relink 1 sealed caller records" in log
             else:
                 assert "reused all caller entries" in log
                 if label == "back":
