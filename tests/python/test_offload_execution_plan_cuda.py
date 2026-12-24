@@ -27,7 +27,12 @@ def test_aot_graph_keeps_distinct_launch_only_entries(tmp_path, artifact_format)
             out[i] *= 5
 
     values = ti.ndarray(ti.i32, shape=count)
-    baseline = _OffloadExecutionPlan.from_task_manifests(stages.task_manifest(values))
+    from taichi_forge.graph._graph import _kernel_task_manifests, gen_cpp_kernel
+
+    argument = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1)
+    baseline = _OffloadExecutionPlan.from_task_manifests(
+        _kernel_task_manifests(gen_cpp_kernel(stages, [argument]))
+    )
     fixed, dynamic = tuple(task for task in baseline.tasks if task.task_kind == "range_for")
     baseline = baseline.replace_task(fixed.task_index, workgroup_size=64)
     plans = tuple(
@@ -37,7 +42,6 @@ def test_aot_graph_keeps_distinct_launch_only_entries(tmp_path, artifact_format)
     )
     assert plans[0].compilation_identity == plans[1].compilation_identity
     builder = ti.graph.GraphBuilder()
-    argument = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1)
     for plan in plans:
         builder.dispatch(_bind_offload_execution_plan(stages, plan), argument)
     graph = builder.compile()
@@ -48,7 +52,7 @@ def test_aot_graph_keeps_distinct_launch_only_entries(tmp_path, artifact_format)
     assert len(entries) == 2 and len(set(entries)) == 2
     assert len(module._exported_kernels) == 2
     module.save(str(tmp_path))
-    assert json.loads((tmp_path / "aot_metadata.json").read_text())["schema_version"] == 19
+    assert json.loads((tmp_path / "aot_metadata.json").read_text())["schema_version"] == 23
     # LLVM metadata.json is a diagnostic TextSerializer dump, not JSON.
     diagnostic = (tmp_path / "metadata.json").read_text()
     requests = re.findall(
@@ -135,11 +139,12 @@ def test_aot_graph_keeps_distinct_launch_only_entries(tmp_path, artifact_format)
         # reader version must still fail before registering a selected entry.
         metadata_path = tmp_path / "aot_metadata.json"
         metadata = json.loads(metadata_path.read_text())
-        metadata["schema_version"] = 8
-        metadata_path.write_text(json.dumps(metadata))
-        with pytest.raises(AotError, match="task layout requires schema 11"):
-            runtime.load_module(tmp_path)
-        assert telemetry() == warm
+        for old_schema in (8, 22):
+            metadata["schema_version"] = old_schema
+            metadata_path.write_text(json.dumps(metadata))
+            with pytest.raises(AotError, match="task layout requires schema 23"):
+                runtime.load_module(tmp_path)
+            assert telemetry() == warm
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False, kernel_profiler=True)

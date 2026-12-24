@@ -1232,7 +1232,8 @@ def test_aot_ptx_contract(tmp_path):
     ptx = (tmp_path / "fill.ptx").read_bytes()
     assert artifact["sha256"] == hashlib.sha256(ptx).hexdigest()
     assert artifact["size"] == len(ptx)
-    assert artifact["target_identity"] == "sm_70|+ptx60"
+    assert artifact["target_identity"] == "sm_70|+ptx62"
+    assert b".version 6.2" in ptx
     assert not artifact["fast_math"]
     assert artifact["llvm_opt_level"] == 1
     assert artifact["entry_names"]
