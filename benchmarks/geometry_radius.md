@@ -204,6 +204,68 @@ uploads, one traversal, final count and status, scratch readback and
 copying the valid prefix. The benchmark sizes scratch from an exhaustive
 reference before timing. It checks complete sorted lists after timing.
 
+## Ordered device rows
+
+Use `OrderedRows` from `benchmarks.geometry_radius_rows` when multiple
+kernels need the same neighbors in **current input row order**. Supply
+a directory without CSR storage, a pure `@ti.func` predicate and one
+flat i32 device array. The predicate sees only distinct rows in the same
+group and stencil, after full cell matching. It decides which pairs count.
+It must reject all pairs outside that stencil. The f32 open-ball predicate
+below uses the bounds and rounding assumptions above.
+
+```python
+from benchmarks.geometry_radius_direct import open_ball
+from benchmarks.geometry_radius_rows import OrderedRows, sum_values, sum_differences
+
+directory = RadiusIndex(4, 2, 0.5)
+directory.rebuild(x, np.array([1, 1, 1, 2], "i"), np.array([7, 8, 9, 7], "i"))
+ordered_rows = OrderedRows(directory, open_ball)
+indices = ti.ndarray(ti.i32, shape=2)
+weights, sums, differences = [ti.ndarray(ti.f32, shape=4) for _ in range(3)]
+weights.from_numpy(np.array([3, 5, 7, 11], "f"))
+
+def consume_rows():
+    sum_values(ordered_rows, indices, weights, sums)
+    sum_differences(ordered_rows, indices, sums, differences)
+
+assert ordered_rows.run(indices, consume_rows) == 2
+assert sums.to_numpy().tolist() == [5, 3, 0, 0]
+assert differences.to_numpy().tolist() == [-2, 2, 0, 0]
+```
+
+In each kernel use `lo, hi = ordered_rows.span(i)`. For k in [lo, hi),
+`j = indices[k]` increases strictly. Identify j across reorders by the
+pair `directory.group[j]`, `directory.source[j]`. Row segments are disjoint,
+but allocation order across centers is unspecified. Only the order within
+a segment is defined. The two kernels above run in sequence because the
+second reads first-pass sums from other rows.
+
+Serialize updates and consumption. Do not change any inputs between
+count and fill, or update the directory in the callback. The callback
+may run with empty spans on failure. Use separate disposable outputs,
+keep indices read-only during consumption and discard outputs on error.
+The final check includes errors recorded during consumption. Spans close
+on return or exception. Never interpret the raw buffer outside the callback.
+After `PairCapacityError`, retry with room for `exc.required` entries.
+An optional `capacity` argument to `run` limits the usable prefix to
+between zero and the array length, strictly below 2³⁰.
+
+Each row reserves its exact count. Two u32 words record the total, including
+carries. The fill starts only if the entire result fits. In-place insertion
+uses no second edge array and can take quadratic work in the row degree.
+For N points and capacity C the payload is 4C bytes of caller storage,
+8N bytes for spans and 12 bytes for counters and validity. This excludes
+the directory, consumer inputs and outputs, runtime and allocator overhead.
+
+Run `python -m benchmarks.geometry_radius_rows cuda --reps 12` with cuda,
+cpu or vulkan. Both paths update the same directory. The control builds
+rows by scanning all input rows in order. The other path traverses buckets
+and inserts hits into their final segments. The timed sequence includes
+position upload, movement, construction, both accumulations, confirmation
+and synchronization. Per-row inspection and numeric checks run outside
+timing. These measurements cover same-cell motion after warm-up.
+
 ## Occupied voxels
 
 `v = m.voxel_groups()` reads the current directory into independent,
