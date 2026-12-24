@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from taichi_forge.tools import _executables, _ngp_model, image, video
-from taichi_forge_runtime.aot import _archive
+from taichi_forge_runtime.aot import _archive, _plan
 
 
 def test_no_format_service():
@@ -148,3 +148,22 @@ def test_shared_expansion_budget(tmp_path, monkeypatch):
             local.setattr(_archive, name, 1)
             with pytest.raises(ValueError):
                 _archive.Archive(path)
+
+
+def test_plan_snapshot_and_retry(monkeypatch):
+    text = '{"version":1,"operations":[{"kind":"kernel","entry":"k","arguments":["a"]}]}'
+    with monkeypatch.context() as local:
+        local.setattr(_plan, "_MAX_PLAN_BYTES", len(text) - 1)
+        with pytest.raises(ValueError, match="large"):
+            _plan.ExecutionPlan.from_json(text)
+    with pytest.raises(ValueError, match="nesting"):
+        _plan.ExecutionPlan.from_json("[" * 129 + "]" * 129)
+    plan = _plan.ExecutionPlan.from_json(text)
+    monkeypatch.setattr(_plan.json, "loads", lambda *args: pytest.fail("parsed twice"))
+
+    class Module:
+        def kernel(self, name):
+            return name
+
+    for _ in range(2):
+        assert list(plan._kernel_argument_uses(Module())) == [("k", ("a",))]

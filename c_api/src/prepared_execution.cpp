@@ -1,3 +1,4 @@
+#include "taichi/common/json.h"
 #include "argument_binding.h"
 #include "execution_resources.h"
 #include "execution_binding_family.h"
@@ -1548,7 +1549,7 @@ static TiPreparedExecution prepare_execution_plan_impl(
   TI_CAPI_ARGUMENT_NULL_RV(description);
   if ((arg_count && !args) || (binding_count && !bindings) ||
       (parameter_count && !parameter_names) ||
-      description_size > std::numeric_limits<std::size_t>::max())
+      description_size > liong::json::kMaxDocumentBytes)
     throw MemoryBindingError("Invalid execution plan input descriptors");
   auto &rt = *reinterpret_cast<Runtime *>(runtime);
   std::lock_guard<std::recursive_mutex> lock(rt.submission_mutex());

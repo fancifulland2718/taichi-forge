@@ -79,7 +79,6 @@ struct Tokenizer {
     return true;
   }
   bool next_token(JsonToken &out) {
-    std::stringstream ss;
     while (pos != end) {
       char c = *pos;
 
@@ -173,6 +172,7 @@ struct Tokenizer {
       // Try parse strings.
       if (c == '"') {
         out.ty = L_JSON_TOKEN_STRING;
+        out.str.clear();
         bool escape = false;
         while (++pos != end) {
           c = *pos;
@@ -211,18 +211,19 @@ struct Tokenizer {
               if (escape != false) {
                 throw JsonException("incomplete escape sequence");
               }
-              out.str = ss.str();
               pos += 1;
               return true;
             }
           }
-          ss.put(c);
+          if (!c)
+            throw JsonException("NUL in json string");
+          out.str.push_back(c);
         }
         throw JsonException("unexpected end of string");
       }
 
       // Try parse literals.
-      if (pos + 4 <= end) {
+      if (end - pos >= 4) {
         if (unsafe_starts_with("null")) {
           out.ty = L_JSON_TOKEN_NULL;
           pos += 4;
@@ -234,7 +235,7 @@ struct Tokenizer {
           return true;
         }
       }
-      if (pos + 5 <= end) {
+      if (end - pos >= 5) {
         if (unsafe_starts_with("false")) {
           out.ty = L_JSON_TOKEN_FALSE;
           pos += 5;
@@ -252,11 +253,15 @@ bool try_parse_impl(Tokenizer &tokenizer,
                     JsonValue &out,
                     bool unique_keys = false,
                     const StreamedArrayField *root_field = nullptr,
-                    const StreamedArrayField *array = nullptr) {
+                    const StreamedArrayField *array = nullptr,
+                    unsigned depth = 0) {
   JsonToken token;
   while (tokenizer.next_token(token)) {
     if (array && token.ty != L_JSON_TOKEN_OPEN_BRACKET)
       throw JsonException("expected an array for " + array->name);
+    if ((token.ty == L_JSON_TOKEN_OPEN_BRACKET ||
+         token.ty == L_JSON_TOKEN_OPEN_BRACE) && depth >= kMaxDepth)
+      throw JsonException("json nesting limit exceeded");
     switch (token.ty) {
       case L_JSON_TOKEN_TRUE:
         out.ty = L_JSON_BOOLEAN;
@@ -287,7 +292,7 @@ bool try_parse_impl(Tokenizer &tokenizer,
           array->begin();
         for (;;) {
           JsonValue val;
-          if (!try_parse_impl(tokenizer, val, unique_keys)) {
+          if (!try_parse_impl(tokenizer, val, unique_keys, nullptr, nullptr, depth + 1)) {
             // When the array has no element.
             break;
           }
@@ -336,7 +341,7 @@ bool try_parse_impl(Tokenizer &tokenizer,
           JsonValue val;
           const auto *selected = root_field && key == root_field->name
                                      ? root_field : nullptr;
-          if (!try_parse_impl(tokenizer, val, unique_keys, nullptr, selected)) {
+          if (!try_parse_impl(tokenizer, val, unique_keys, nullptr, selected, depth + 1)) {
             throw JsonException("unexpected end of object");
           }
           if (unique_keys && out.obj.inner.count(key))
@@ -372,6 +377,8 @@ static JsonValue parse_document(const char *beg, const char *end,
     throw JsonException("json text is empty");
   }
   JsonValue rv;
+  if (static_cast<size_t>(end - beg) > kMaxDocumentBytes)
+    throw JsonException("json document too large");
   Tokenizer tokenizer(beg, end);
   if (!try_parse_impl(tokenizer, rv, false, field)) {
     throw JsonException("unexpected close token");
@@ -389,8 +396,10 @@ JsonValue parse(const std::string &json_lit) {
 }
 static JsonValue parse_complete_document(const char *beg, const char *end,
                                          const StreamedArrayField *field) {
-  if (!beg || beg >= end || std::find(beg, end, '\0') != end)
-    throw JsonException("json text is empty or contains NUL");
+  if (!beg || !end || beg >= end)
+    throw JsonException("json text is empty");
+  if (static_cast<size_t>(end - beg) > kMaxDocumentBytes)
+    throw JsonException("json document too large");
   Tokenizer tokenizer(beg, end);
   JsonValue result;
   if (!try_parse_impl(tokenizer, result, true, field))

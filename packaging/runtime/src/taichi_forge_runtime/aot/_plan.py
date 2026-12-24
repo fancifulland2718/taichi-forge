@@ -9,6 +9,38 @@ import weakref
 from pathlib import Path
 
 _MAX_EXECUTION_PLAN_VERSION = 29
+_MAX_PLAN_BYTES = 256 << 20
+
+
+def _decode_plan(document):
+    if len(document) > _MAX_PLAN_BYTES:
+        raise ValueError("Execution plan too large")
+    if isinstance(document, str):
+        document = document.encode("utf-8")
+        if len(document) > _MAX_PLAN_BYTES:
+            raise ValueError("Execution plan too large")
+
+    # Use the standard JSON grammar, counting containers at parser entry.
+    # A decoder is private to one load, including failed or nested calls.
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_fields)
+    depth = 0
+
+    def bounded(parse):
+        def enter(*args, **kwargs):
+            nonlocal depth
+            if depth >= 128:
+                raise ValueError("Execution plan nesting limit exceeded")
+            depth += 1
+            try:
+                return parse(*args, **kwargs)
+            finally:
+                depth -= 1
+        return enter
+
+    decoder.parse_object = bounded(decoder.parse_object)
+    decoder.parse_array = bounded(decoder.parse_array)
+    decoder.scan_once = json.scanner.py_make_scanner(decoder)
+    return decoder.decode(document.decode("utf-8-sig"))
 
 
 def _resource_version(resources):
@@ -151,11 +183,13 @@ class ExecutionPlan:
         # Own a snapshot, including nested arrays; caller mutations cannot alter
         # a saved plan. This module remains usable without a native library.
         self._json = json.dumps(document, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(self._json) > _MAX_PLAN_BYTES:
+            raise ValueError("Execution plan too large")
         self._validate(json.loads(self._json))
 
     @classmethod
     def from_json(cls, document):
-        value = json.loads(document, object_pairs_hook=_unique_fields)
+        value = _decode_plan(document)
         if (
             not isinstance(value, dict)
             or not {"version", "operations"} <= set(value)
@@ -206,20 +240,21 @@ class ExecutionPlan:
             required = max(required, storage_recipe_version(value["storage_recipe"]))
         if value["version"] < required:
             raise ValueError(f"Execution features require execution plan version {required}")
-        return cls(
-            value["operations"],
-            resources=value.get("resources"),
-            gradients=value.get("gradients"),
-            initialization=value.get("initialization"),
-            constraints=value.get("constraints"),
-            binding_strategy=value.get("binding_strategy"),
-            submission_recipe=value.get("submission_recipe"),
-            storage_recipe=value.get("storage_recipe"),
-        )
+        # The decoder already owns every nested value. Canonicalize the
+        # version just as the public constructor does, without decoding again.
+        value["version"] = max(required, 2 if "initialization" in value else 1)
+        result = cls.__new__(cls)
+        result._json = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(result._json) > _MAX_PLAN_BYTES:
+            raise ValueError("Execution plan too large")
+        result._validate(value)
+        return result
 
     @classmethod
     def load(cls, path):
-        return cls.from_json(Path(path).read_bytes())
+        from ._archive import read_bytes
+
+        return cls.from_json(read_bytes(Path(path), _MAX_PLAN_BYTES))
 
     def save(self, path):
         Path(path).write_bytes(self._json)
@@ -244,6 +279,7 @@ class ExecutionPlan:
 
         self._vulkan_regions = []
         kernels = []
+        uses = []
         arguments = set()
         operations = document["operations"]
         if not operations:
@@ -564,6 +600,7 @@ class ExecutionPlan:
                         _name(name)
                         arguments.add(name)
                     kernels.append(op["entry"])
+                    uses.append((op["entry"], tuple(op["arguments"])))
                 elif kind == "fill32":
                     if type(op["value"]) is not int or not 0 <= op["value"] <= 0xFFFFFFFF:
                         raise ValueError("fill32 value must be a uint32 bit pattern")
@@ -610,6 +647,7 @@ class ExecutionPlan:
             # Drop its self-reference even when a nested region is rejected.
             del validate_steps
         self.kernel_entries = tuple(dict.fromkeys(kernels))
+        self._uses = tuple(uses)
         self.argument_names = external_arguments(
             document.get("resources", []), document.get("gradients", {}), arguments
         )
@@ -688,26 +726,11 @@ class ExecutionPlan:
 
     def _kernel_argument_uses(self, module):
         """Query actual entry uses in all regions; never execute plan control."""
-        document = json.loads(self._json)
-        pending = list(document["operations"]) + document.get("initialization", [])
         kernels = {}
-        while pending:
-            operation = pending.pop()
-            kind = operation["kind"]
-            if kind == "while":
-                pending.extend(operation["condition"] + operation["body"])
-            elif kind == "branch":
-                pending.extend(operation["condition"])
-                for region in operation["bodies"]:
-                    pending.extend(region)
-            elif kind in ("cuda_parallel", "vulkan_parallel"):
-                for region in operation["branches"]:
-                    pending.extend(region)
-            elif kind == "kernel":
-                name = operation["entry"]
-                if name not in kernels:
-                    kernels[name] = module.kernel(name)
-                yield kernels[name], operation["arguments"]
+        for name, arguments in self._uses:
+            if name not in kernels:
+                kernels[name] = module.kernel(name)
+            yield kernels[name], arguments
 
     def argpack(self, module, name, values, *, gradients=None):
         """Create a public immutable pack without exposing generated kernel names.

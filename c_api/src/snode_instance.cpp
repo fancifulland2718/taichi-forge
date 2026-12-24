@@ -1,3 +1,4 @@
+#include "taichi/common/json.h"
 #include "snode_instance.h"
 
 #include <algorithm>
@@ -200,6 +201,8 @@ TiNativeResource ti_create_aot_snode_instance_for_plan_ext(
   auto *owner = reinterpret_cast<AotModule *>(module);
   if (!rt.owns_module(owner))
     throw MemoryBindingError("SNode instance module is not live in this runtime");
+  if (description_size > liong::json::kMaxDocumentBytes)
+    throw MemoryBindingError("Execution plan too large");
   const auto plan = taichi::lang::aot::ExecutionPlan::parse(
       std::string(description, description_size));
   const auto entries = plan.kernel_entries();
@@ -223,6 +226,8 @@ void ti_get_aot_snode_plan_layouts_ext(
   auto *owner = reinterpret_cast<AotModule *>(module);
   if (!rt.owns_module(owner))
     throw MemoryBindingError("SNode layout module is not live in this runtime");
+  if (description_size > liong::json::kMaxDocumentBytes)
+    throw MemoryBindingError("Execution plan too large");
   const auto plan = taichi::lang::aot::ExecutionPlan::parse(std::string(description, description_size));
   const auto entries = plan.kernel_entries();
   std::string text;

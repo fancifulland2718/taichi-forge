@@ -4,6 +4,29 @@
 #include <utility>
 
 namespace liong::json {
+TEST(Json, ContainerDepthIsSharedWithStreamedElements) {
+  const StreamedArrayField field{"rows", [] {}, [](JsonValue &) {}};
+  for (auto n : {kMaxDepth - 2, kMaxDepth - 1}) {
+    auto input = std::string("{\"rows\":[") + std::string(n, '[') +
+                 "0" + std::string(n, ']') + "]}";
+    auto *p = input.data();
+    auto *end = p + input.size();
+    if (n + 2 == kMaxDepth) {
+      EXPECT_NO_THROW(parse(input));
+      EXPECT_NO_THROW(parse_complete(input));
+      EXPECT_NO_THROW(parse(p, end, field));
+      EXPECT_NO_THROW(parse_complete(p, end, field));
+    } else {
+      EXPECT_THROW(parse(input), JsonException);
+      EXPECT_THROW(parse_complete(input), JsonException);
+      EXPECT_THROW(parse(p, end, field), JsonException);
+      EXPECT_THROW(parse_complete(p, end, field), JsonException);
+    }
+  }
+  EXPECT_THROW(parse_complete(std::string("\"a\0b\"", 5)), JsonException);
+  EXPECT_NO_THROW(parse_complete("{}"));
+}
+
 TEST(Json, StreamsOnlyTheSelectedTopLevelArray) {
   std::vector<std::string> elements;
   const StreamedArrayField field{

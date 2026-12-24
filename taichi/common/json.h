@@ -38,6 +38,9 @@
 namespace liong {
 namespace json {
 
+inline constexpr size_t kMaxDocumentBytes = size_t{256} << 20;
+inline constexpr unsigned kMaxDepth = 128;
+
 // Any error occured during JSON serialization/deserialization.
 class JsonException : public std::exception {
  private:
