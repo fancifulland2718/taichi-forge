@@ -88,8 +88,51 @@ class _InventoryIteration(_SourceProjection):
 
     def visit_Name(self, part):
         if isinstance(part.ctx, ast.Load) and part.id in self.bindings:
-            return ast.copy_location(self.projector.syntax(self.bindings[part.id]), part)
+            result = ast.copy_location(self.projector.syntax(self.bindings[part.id]), part)
+            if self._row(result):
+                result._package_static_row = True
+            return result
         return part
+
+    @staticmethod
+    def _literal(node):
+        return (isinstance(node, ast.Constant) and type(node.value) in (int, float, bool, str)
+                and not hasattr(node, "_package_input_fact"))
+
+    @classmethod
+    def _row(cls, node):
+        return (isinstance(node, ast.Tuple) and not getattr(node, "_package_source_domain", False)
+                and all(cls._literal(item) for item in node.elts))
+
+    def visit_Subscript(self, part):
+        result = self.generic_visit(part)
+        if (isinstance(part.ctx, ast.Load) and isinstance(part.value, ast.Name)
+                and part.value.id in self.bindings and self._row(result.value)
+                and self._literal(result.slice) and type(result.slice.value) is int):
+            index = result.slice.value
+            if 0 <= index < len(result.value.elts):
+                return ast.copy_location(copy.copy(result.value.elts[index]), part)
+        return result
+
+    def statement(self, part, lexical):
+        """Carry straight-line scalar bindings only within this iteration."""
+        result = self.visit(part)
+        if not (isinstance(part, ast.Assign) and len(part.targets) == 1
+                and (self._literal(result.value) or self._row(result.value))):
+            return result
+        names = lexical.names(part.value)
+        if not names or not names <= self.bindings.keys():
+            return result
+        from ._package_source_sequences import UnprovenSourceSequence
+
+        local = {}
+        try:
+            self.projector.bind(part.targets[0], result.value, local)
+        except UnprovenSourceSequence:
+            return result
+        if all(lexical.stores.get(name) == 1 and name not in lexical.imports for name in local):
+            self.bindings.update(local)
+        return result
 
     def visit_FunctionDef(self, part):
         return part
@@ -284,8 +327,8 @@ class _Choice:
 
 
 @dataclass(frozen=True)
-class _FieldTuple:
-    """An immutable sequence of already-proven Field sources."""
+class _FixedTuple:
+    """An ordered tuple of proven Field sources or a literal iteration row."""
 
     items: tuple
 
@@ -355,6 +398,8 @@ def _literal_key(value):
         return static_key(None)
     if isinstance(value, _Literal):
         return static_key(value.value)
+    if isinstance(value, _FixedTuple):
+        value = value.items
     if type(value) is tuple:
         return ("tuple", tuple(_literal_key(item) for item in value))
     raise ValueError("Template value has no immutable definition source")
@@ -458,6 +503,16 @@ class _FunctionSyntax:
             pending.extend((child, child_region) for child in reversed(list(ast.iter_child_nodes(part))))
 
         self.stores, self.imports, self.aliases, self.reads = {}, {}, {}, {}
+        # Only a direct unpack of an incoming parameter can project a
+        # caller-proven row. Keep its arity and check it in each context.
+        self.row_unpacks = {}
+        for statement in node.body:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.value, ast.Name)):
+                target = statement.targets[0]
+                if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(t, ast.Name) for t in target.elts):
+                    for index, item in enumerate(target.elts):
+                        self.row_unpacks[item.id] = (statement.value.id, index, len(target.elts), statement.end_lineno)
         self.calls, self.writes = [], set()
         self.owner_iterations = {}
         for part in nodes:
@@ -1100,6 +1155,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 syntax(_Choice(fact.source, tuple(item[index] for item in fact.alternatives)))
                                 for index in range(len(fact.alternatives[0]))
                             ], ast.Load())
+                        if isinstance(fact, _FixedTuple):
+                            return ast.Tuple([syntax(item) for item in fact.items], ast.Load())
                         if isinstance(fact, (tuple, _SourceDomain)):
                             expression = ast.Tuple([syntax(item) for item in (fact.items if isinstance(fact, _SourceDomain) else fact)], ast.Load())
                             if isinstance(fact, _SourceDomain):
@@ -1109,7 +1166,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         expression._package_input_fact = fact
                         return expression
                     try:
-                        return {name: syntax(fact) if isinstance(fact, (tuple, _SourceDomain)) else ast.Name(name, ast.Load())
+                        return {name: syntax(fact) if isinstance(fact, (tuple, _SourceDomain, _FixedTuple)) else ast.Name(name, ast.Load())
                                 for name, fact in arguments.items()}
                     finally:
                         syntax = None
@@ -1183,8 +1240,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 bindings = {}
                                 sequence_projector.bind(statement.target, item, bindings)
 
+                                iteration = _InventoryIteration(sequence_projector, bindings)
                                 for body in statement.body:
-                                    walk(_InventoryIteration(sequence_projector, bindings).visit(body))
+                                    walk(iteration.statement(body, lexical))
                             for body in statement.orelse:
                                 walk(body)
                             return
@@ -1450,6 +1508,15 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 )
                                 else item
                             )
+                        if name in lexical.row_unpacks and stores.get(name) == 1 and name not in lexical.imports:
+                            parameter, index, width, end = lexical.row_unpacks[name]
+                            if parameter not in stores and getattr(expression, "lineno", 0) > end:
+                                row = arguments.get(parameter)
+                                if isinstance(row, _UnboundInput):
+                                    return row
+                                if (isinstance(row, _FixedTuple) and len(row.items) == width
+                                        and all(isinstance(v, _Literal) for v in row.items)):
+                                    return row.items[index]
                         if name in aliases and stores.get(name) == 1 and name not in visiting:
                             item = value(aliases[name], (*visiting, name), bindings)
                             return (
@@ -1508,9 +1575,11 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 return cached_inventories[key]
                     if isinstance(expression, (ast.Tuple, ast.List)):
                         items = tuple(child(item) for item in expression.elts)
-                        if (resource_inventory is None and isinstance(expression, ast.Tuple)
-                                and items and all(isinstance(v, (_Resource, _FieldABI)) for v in items)):
-                            return _FieldTuple(items)
+                        if (resource_inventory is None and isinstance(expression, ast.Tuple) and items
+                                and (all(isinstance(v, (_Resource, _FieldABI)) for v in items)
+                                     or getattr(expression, "_package_static_row", False)
+                                     and all(isinstance(v, _Literal) for v in items))):
+                            return _FixedTuple(items)
                         return (_SourceDomain(items) if resource_inventory is not None
                                 and getattr(expression, '_package_source_domain', False) else items)
                     if isinstance(expression, ast.Constant) and (
@@ -1530,7 +1599,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 # projection at the very same kernel call site.
                                 return parent
                             try:
-                                if isinstance(parent, _FieldTuple):
+                                if isinstance(parent, _FixedTuple):
                                     return parent.items[index.value]
                                 if resource_inventory is not None and isinstance(parent, _Literal) and type(parent.value) is tuple:
                                     return _Literal(parent.value[index.value])
@@ -2071,7 +2140,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     for argument in call.args:
                         if isinstance(argument, ast.Starred):
                             items = value(argument.value)
-                            if isinstance(items, _FieldTuple):
+                            if isinstance(items, _FixedTuple):
                                 items = items.items
                             if isinstance(items, tuple) and not unknown_position:
                                 values.extend(items)

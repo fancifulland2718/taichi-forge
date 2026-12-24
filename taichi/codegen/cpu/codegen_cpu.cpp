@@ -1,4 +1,5 @@
 #include "taichi/codegen/cpu/codegen_cpu.h"
+#include "taichi/codegen/llvm/promote_task_locals.h"
 #include "taichi/runtime/llvm/aot_cpu_range.h"
 
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
@@ -496,7 +497,19 @@ LLVMCompiledTask KernelCodeGenCPU::compile_task(
     IRNode *block) {
   TaskCodeGenCPU gen(task_codegen_id, config, get_taichi_llvm_context(), kernel,
                      block);
-  return gen.run_compilation();
+  auto task = gen.run_compilation();
+  // Lowering a reconstructed body introduces private slots for frames
+  // and scalarized locals. Resolve them in their own task before transferring
+  // bitcode to the linking context. Keep normal LLVM optimization intact.
+  if (!kernel->ir_is_ast() && !config.debug && config.llvm_opt_level > 0) {
+    TI_COMPILE_PROFILER("cpp.compile.llvm.forward_private_values");
+    for (auto &fn : *task.module)
+      if (!fn.isDeclaration()) {
+        LLVM::forward_private_values(fn);
+        LLVM::promote_task_locals(fn);
+      }
+  }
+  return task;
 }
 
 void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
@@ -547,6 +560,17 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
     opts.loop_vectorize = true;
     opts.slp_vectorize = true;
     opts.run_post_gep_passes = true;
+    // For very large, branch-heavy imported functions, further code
+    // duplication during unrolling can dominate both optimization and
+    // instruction selection. Ask LLVM to weigh code size for that
+    // function alone. Leave the scheduler and small helpers unchanged.
+    if (!kernel->ir_is_ast() && !compile_config.debug &&
+        opts.opt_level == llvm::OptimizationLevel::O3) {
+      for (auto &fn : *module)
+        if (fn.size() >= 4096 && fn.getInstructionCount() >= 32768 &&
+            !fn.hasOptNone())
+          fn.addFnAttr(llvm::Attribute::OptimizeForSize);
+    }
     // Keep AOT numerical helpers callable while optimizing the CPU scheduler
     // and sealing its range operands. IPO can replace functions, so remember
     // the inline intent on the function rather than saving raw pointers.

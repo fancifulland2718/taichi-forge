@@ -175,6 +175,41 @@ def test_audit_cli_is_advisory_unless_explicitly_strict(tmp_path, audit, capsys)
     assert "missing" in json.loads(capsys.readouterr().out)["missing_modules"]
 
 
+def test_consumer_audit_distinguishes_namespace_children_and_module_attributes(tmp_path, audit):
+    client = tmp_path / "client.py"
+    client.write_text("""from typing import TYPE_CHECKING
+from importlib import import_module
+if TYPE_CHECKING:
+    import geom.hints
+from family import step
+from family import Solver
+from geom import Box, parts
+import geom.parts
+import outside
+import_module("geom.hidden")
+import_module(variable)
+from . import nearby
+raise AssertionError("must not run")
+""")
+    routes = {"geom": "geom", "family.step": "internal.compute", "alias.parts": "geom.parts"}
+    result = audit["audit_public_imports"]([client], routes, retained={"geom.hidden", "geom.parts"},
+                                           host_modules={"geom.parts", "outside"})
+    blocked = {row["requested"]: row for row in result["blocked"]}
+    assert set(blocked) == {"family.Solver", "geom.parts", "geom.hidden"}
+    assert blocked["geom.parts"] == dict(file=str(client), line=8, kind="import", requested="geom.parts",
+                                         host_file=True, retained=True, owner="blocked", aliases=["alias.parts"])
+    assert blocked["geom.hidden"]["kind"] == "literal_dynamic"
+    owners = {row["requested"]: row["owner"] for row in result["imports"]}
+    assert owners["family"] == "namespace" and owners["family.step"] == "distribution"
+    assert owners["outside"] == "python"
+    assert {row["kind"] for row in result["review"]} == {"from_member", "relative", "dynamic"}
+    assert {row["requested"] for row in result["review"] if row["kind"] == "from_member"} == {
+        "geom.Box", "geom.parts"}
+    client.write_text("from geom import *\n")
+    wildcard = audit["audit_public_imports"]([client], routes)
+    assert not wildcard["blocked"] and wildcard["review"][0]["kind"] == "wildcard"
+
+
 def test_audit_rejects_ambiguous_module_and_package_candidates(tmp_path, audit):
     spec = fixture_spec(tmp_path, {"entry.py": "", "other.py": "", "other/__init__.py": ""}, {"entry": "entry.py"})
     with pytest.raises(ValueError, match="Ambiguous module/package candidate: other"):

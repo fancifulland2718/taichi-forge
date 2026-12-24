@@ -309,6 +309,33 @@ def test_unified_host_projection_preserves_external_bytecode_cache(tmp_path, mon
     assert (cached.read_bytes(), cached.stat().st_mtime_ns) == before
 
 
+def test_unified_declaration_publication_preserves_identical_pins(tmp_path):
+    import json
+    from taichi_forge.aot._unified_package import _publish_declarations
+    from taichi_forge_build._toolchain import source_records
+
+    stamp = dict(stamp=[2, 3], sha256="tool", forge_syntax_v1=["source", "capture"])
+    memo = {"tool.py": stamp}
+    reloaded = json.loads(json.dumps(memo, sort_keys=True))
+    assert json.dumps(source_records(memo)) == json.dumps(source_records(reloaded))
+
+    latest, staged, pin = (tmp_path / name for name in ("latest", "staged", "pin"))
+    data = b"x" * (1 << 20) + b"1"
+    latest.write_bytes(data)
+    pin.hardlink_to(latest)
+    staged.write_bytes(data)
+    _publish_declarations(staged, latest)
+    assert latest.samefile(pin)
+    # Equal length, with a difference after the first comparison block.
+    updated = data[:-1] + b"2"
+    staged.write_bytes(updated)
+    _publish_declarations(staged, latest)
+    assert latest.read_bytes() == updated and pin.read_bytes() == data
+    staged.write_bytes(data)
+    _publish_declarations(staged, latest)
+    assert latest.read_bytes() == data
+
+
 def test_incremental_catalog_publication_repairs_only_changed_files(tmp_path, monkeypatch):
     from taichi_forge.aot import _unified_package as producer
 
@@ -619,10 +646,19 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
     from array import array
     from contextlib import closing
 
+    @ti.real_func
+    def increment(i: ti.i32) -> ti.i32:
+        return i + 1
+
     @ti.kernel
     def dispatch_only(data: ti.types.ndarray(ti.i32, 1)):
         for i in range(data.shape[0]):
             data[i] = i + 1
+
+    @ti.kernel
+    def dispatch_with_helper(data: ti.types.ndarray(ti.i32, 1)):
+        for i in range(data.shape[0]):
+            data[i] = increment(i)
 
     @ti.kernel
     def also_used_in_body(data: ti.types.ndarray(ti.i32, 1)):
@@ -631,19 +667,20 @@ def test_unified_cpu_reuses_varying_dispatch_extents(tmp_path):
 
     producer = ti.aot.Module(artifact_format="unified-bc-library")
     producer.add_kernel(dispatch_only)
+    producer.add_kernel(dispatch_with_helper)
     producer.add_kernel(also_used_in_body)
     path = tmp_path / "dispatch.tcm"
     producer.archive(str(path))
 
     with ti.aot.borrow_runtime() as runtime, runtime.load_module(path) as module:
-        for name in ("dispatch_only", "also_used_in_body"):
+        for name in ("dispatch_only", "dispatch_with_helper", "also_used_in_body"):
             kernel = module.kernel(name)
             for size in (4, 11, 23, 4):
                 with closing(runtime.ndarray("i32", (size,))) as data:
                     bound = kernel.bind(data)
                     with ti.compile_profile() as profile, bound.prepare(specialize=True) as call:
                         call.submit().wait()
-                    offset = 1 if name == "dispatch_only" else size
+                    offset = size if name == "also_used_in_body" else 1
                     assert array("i", data.read()).tolist() == [i + offset for i in range(size)]
                     if size == 23:
                         materialized = any("cpp.unified.prepare.compile" in row["path"]
@@ -979,17 +1016,21 @@ def test_grouped_unified_roots_verify_the_requested_lane(tmp_path):
             module.kernel("second")
 
 
-def test_grouped_unified_units_relink_only_changed_blocks(tmp_path):
+@pytest.mark.parametrize("siblings", [False, True])
+def test_grouped_unified_units_relink_only_changed_blocks(tmp_path, siblings):
     from contextlib import nullcontext
     from random import Random
     from taichi_forge.aot._unified_package import _CompressedMembers, _write_member, _write_units
     from taichi_forge.aot._unified_unit_blocks import BLOCK_LIMIT, block_name, unpack_units
 
     # Several non-identical variants share incompressible bytes with their siblings.
-    common = Random(13).randbytes(8100)
+    common = Random(13).randbytes(3000 if siblings else 8100)
     bodies = {str(i): b"BC\xc0\xde" + common + bytes([i]) * (100 + i) for i in range(8)}
     bodies["large"] = b"BC\xc0\xde" + bytes(BLOCK_LIMIT)
     manifest = {"entries": {name: {"definition": "fixture.variant"} for name in bodies}}
+    if siblings:
+        for i in range(8):
+            manifest["entries"][str(i)]["definition"] = f"fixture.owner{i // 4}.step{i}"
 
     def link(name, baseline_path=None, changed=()):
         path = tmp_path / name
@@ -1026,6 +1067,65 @@ def test_grouped_unified_units_relink_only_changed_blocks(tmp_path):
     seed = link("initial.tcm")
     bodies["0"] = bodies["0"][:-1] + b"x"
     assert link("incremental.tcm", seed, {"0"}).read_bytes() == link("clean.tcm").read_bytes()
+
+
+def test_small_unit_blocks_keep_insertions_local_and_aliases_unique():
+    from taichi_forge.aot._unified_unit_blocks import SIBLING_LIMIT, block_candidates
+
+    entries, roots, sizes = {}, {}, {}
+
+    def add(name, unit, size=1700):
+        entries[name] = {"definition": name}
+        roots[name] = unit
+        sizes[unit] = size
+
+    def groups():
+        return set(block_candidates(entries, roots, sizes))
+
+    for i in range(64):
+        add(f"sim.solver.step{i}", str(i))
+    add("sim.solver.huge", "large", SIBLING_LIMIT + 1)
+    add("sim.other.alias", "0")
+    add("sim.other.only", "other")
+    before = groups()
+    lanes = [key for group in before for key, _ in group]
+    assert len(set(lanes)) == len(lanes)
+    assert "large" not in lanes
+    assert (("0", 1700), ("other", 1700)) in before
+    assert len(before) > 2 and all(2 <= len(group) <= 4 for group in before)
+    # A new early name must not shift all later groups. Neither symbol
+    # traversal order nor changes to a body determine the partition.
+    add("sim.solver.advance", "new")
+    after = groups()
+    assert len(before - after) <= 1
+    entries = dict(reversed(entries.items()))
+    assert groups() == after
+    add("sim.solver.step5", "revised", 1600)
+    assert len(after - groups()) <= 1
+
+
+def test_damaged_baseline_recovers_only_requested_intact_roots(tmp_path):
+    import os
+    from contextlib import ExitStack
+    from taichi_forge.aot._unified_package import _packed_root_recovery
+    from taichi_forge.aot._unified_unit_blocks import block_name, stripe_units
+
+    units = [b"BC\xc0\xde" + bytes([n]) * 1400 for n in range(5)]
+    rows = [(hashlib.sha256(raw).hexdigest(), len(raw)) for raw in units]
+    groups = [rows[:2], rows[2:]]
+    damaged = tmp_path / "old.tcm"
+    with zipfile.ZipFile(damaged, "w") as archive:
+        archive.writestr("unified_llvm.json", json.dumps(dict(version=3, unit_blocks=groups)))
+        # First block gone, second block still has valid ZIP size and CRC.
+        archive.writestr(block_name(groups[1]), stripe_units([units[2], units[3][:-1] + b"x", units[4]]))
+    (tmp_path / "baseline-path").write_bytes(os.fsencode(damaged))
+    with ExitStack() as files:
+        recover = _packed_root_recovery(tmp_path, files)
+        for number in (0, 3, 2):
+            recover(json.dumps(dict(unit=rows[number][0])))
+    saved = tmp_path / "relinked"
+    assert {path.name: path.read_bytes() for path in saved.iterdir()} == {rows[2][0]: units[2]}
+    assert not (tmp_path / "baseline-members.index").exists()
 
 
 def test_slice_cache_restores_packed_units_without_authorizing_archive_reuse(tmp_path):
@@ -1562,6 +1662,14 @@ def test_unused_helper_requires_complete_device_and_host_evidence(tmp_path):
     # A previously inlined call can survive in an old entry without a typed route.
     entry = dict(definitions=["consumer.run"], dependencies={"functions": [["scale", ["mathlib", "scale"]]]})
     assert unreferenced_helpers(dict(manifest, entries={"run": entry}), deps, {name, "mathlib.other"}) == {"mathlib.other"}
+    observed = dict(deps, users={name: ["run"]})
+    previous = dict(manifest, entries={"run": entry})
+    assert unreferenced_helpers(previous, observed, {name}, removed={"run"}) == {name}
+    for blocked in (dict(users={name: ["run", "other"]}), dict(rejected={name: ["failed"]}),
+                    dict(unreplayable_callables=[name]), dict(uncaptured_imports=["opaque"])):
+        assert not unreferenced_helpers(previous, {**observed, **blocked}, {name}, removed={"run"})
+    assert not unreferenced_helpers(dict(manifest, entries={"run": entry, "inlined": entry}),
+                                    observed, {name}, removed={"run"})
     (src / "consumer.py").write_text("from mathlib import scale as graph_callback")
     assert not unused()
     (src / "consumer.py").write_text("import mathlib as lib")
@@ -1738,7 +1846,13 @@ def test_unified_helper_value_abi_controls_caller_relocation(tmp_path, monkeypat
                 manifest = ti.aot.export_package(importlib.import_module(path.stem), output, arch=[ti.cpu],
                                                  artifact_format="unified-bc-library", source_root=src,
                                                  build_cache=index, files_only=files_only)
-            published = json.loads((output / "package.json").read_bytes())
+            from taichi_forge_runtime.aot import open_indexed_library
+
+            reader = open_indexed_library(output)
+            published = reader.unified_document()
+            published["base"]["files"]["catalog.json"] = reader.document["catalog_sha256"]
+            published["base"]["files"].update({"objects/" + key + ".json.z": key
+                                                for key in reader.document["sections"].values()})
             _, raw = (index.directory / "last-build").read_bytes().split(b"\n", 1)
             recorded = json.loads(raw)["files"]["code.tcm"]
             assert recorded == published["tcm_sha256"] == hashlib.sha256((output / "code.tcm").read_bytes()).hexdigest()
@@ -1827,12 +1941,25 @@ def test_unified_changed_inferred_result_type_recompiles_callers(tmp_path, monke
             else:
                 assert stats["helper_caller_relinks"] == 1
     stats = json.loads((tmp_path / "cache/unified/latest.json").read_bytes())["produce"]
-    if tuple_result:
-        # This changes the result structure and entry bindings. The recorded
-        # isolated public root owns both callers.
-        assert stats["rebuilt_public_root"] == path.stem
-    elif frozen:
+    if frozen:
         assert stats["rebuilt_helpers"] == [path.stem + ".scale"] and "sealed_caller_relinks" not in stats
+    if tuple_result:
+        # Both consumers need the new result structure. No other public
+        # declaration changed, so check the linked package against a cold one.
+        assert set(stats["rebuilt_kernels"]) == {path.stem + ".first", path.stem + ".second"}
+        cold = tmp_path / "cold"
+        fresh = FrozenBuildCache(tmp_path / "fresh-receipt", inputs=[src], toolchain=[], settings="inferred",
+                                 unified_library=(src, tmp_path / "fresh-cache"))
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), cold, arch=[ti.cpu],
+                                  artifact_format="unified-bc-library", source_root=src, build_cache=fresh)
+        finally:
+            sys.modules.pop(path.stem, None)
+
+        def contents(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        assert contents(tmp_path / "hot") == contents(cold)
     assert stats["helper_caller_relinks"] == 0 and stats["unified_root_emissions"] == 2
     ti.init(arch=ti.cpu, enable_fallback=False)
     try:
@@ -2022,7 +2149,8 @@ def test_unified_value_edits_bind_equal_implementations_independently(tmp_path, 
             assert roots == original_roots
             assert fixed == original_fixed
             assert stats["value_function_emissions"] == 1
-            published = json.loads((output / "package.json").read_bytes())["base"]
+            from taichi_forge_runtime.aot import open_indexed_library
+            published = open_indexed_library(output).unified_document()["base"]
             assert published["sources"][path.stem] == hashlib.sha256(text.encode("utf8")).hexdigest()
             assert list(selected) == ["separate_values.left"]
             assert len(selected["separate_values.left"]) == 1
@@ -2110,6 +2238,23 @@ def test_unified_serial_and_parallel_calls_share_an_editable_value_function(tmp_
             ti.reset()
 
 
+def _logical_units(archive, index):
+    from taichi_forge.aot._unified_unit_blocks import block_name, index_blocks, unpack_units, verify_unit
+
+    names = [name for name in archive.namelist() if name.startswith("code_units/")]
+    units = {name[11:-3]: archive.read(name) for name in names}
+    assert len(units) == len(names)
+    if "unit_blocks" in index:
+        locations = index_blocks(archive, index)
+        assert not units.keys() & locations.keys()
+        for group in index["unit_blocks"]:
+            units.update(unpack_units(group, archive.read(block_name(group))))
+    assert set(index["entries"].values()) <= units.keys()
+    for digest, raw in units.items():
+        verify_unit(digest, raw)
+    return units
+
+
 def test_unified_incremental_capture_preserves_helper_closures(tmp_path, monkeypatch):
     import pytest
     from taichi_forge_runtime.aot import load_package
@@ -2169,7 +2314,10 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             0 if name in ("cold", "fresh") else 2 if name == "warm" else 1)
         assert record["produce"]["unified_archive_reuses"] == int(name == "warm")
         with zipfile.ZipFile(output / "code.tcm") as archive:
-            unit_count = sum(key.startswith("code_units/") for key in archive.namelist())
+            # Capture statistics count logical units even when several roots
+            # share a compressed record. Each root must have exactly one home.
+            index = json.loads(archive.read("unified_llvm.json"))
+            unit_count = len(_logical_units(archive, index))
         referenced = record["produce"]["unified_referenced_units"]
         if name in ("warm", "recapture"):
             assert referenced == unit_count
@@ -2182,9 +2330,13 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             assert referenced == 0
         for target in targets:
             ti.init(arch=target, enable_fallback=False)
-            with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
-                assert pkg.host.apply(7) == expected
-                assert pkg.host.vector([9, 4]) == 5
+            try:
+                with ti.aot.borrow_runtime() as runtime, load_package(runtime, output) as pkg:
+                    assert pkg.host.apply(7) == expected
+                    assert pkg.host.vector([9, 4]) == 5
+            finally:
+                # A live runtime contributes compile options to the next export.
+                ti.reset()
         if name == "warm":
             assert (tmp_path / "cold/code.tcm").read_bytes() == (output / "code.tcm").read_bytes()
             assert (tmp_path / "cold/package.json").read_bytes() == (output / "package.json").read_bytes()
@@ -2195,6 +2347,97 @@ def vector(x: ti.types.vector(2, ti.i32)) -> ti.i32:
             assert (tmp_path / "repaired/package.json").read_bytes() == (output / "package.json").read_bytes()
         if name == "edited":
             edited_digest = record["tcm_sha256"]
+
+
+def test_periodic_retry_keeps_later_candidates_during_recovery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taichi_forge.aot import _unified_package as producer
+
+    cache = SimpleNamespace(previous={"captures": {"a": {"x": {}, "y": {}}}}, captures={"a": {"x": {}}})
+    compilation = SimpleNamespace(module=SimpleNamespace(_aot_builder=None))
+    writes = []
+    monkeypatch.setattr(producer, "_save_retry", lambda *args: writes.append(tuple(cache.captures)))
+    save = producer._retry_writer(tmp_path, tmp_path, cache, compilation, None, interval=0)
+    save()
+    cache.captures["a"]["y"] = {}
+    save()
+    assert not writes
+    cache.captures["b"] = {"z": {}}
+    save()
+    assert writes == [("a", "b")]
+    save(force=True)
+    assert len(writes) == 2
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_interrupted_cold_export_only_recovers_completed_captures(tmp_path, monkeypatch):
+    from taichi_forge.aot import _unified_package as producer
+
+    source = tmp_path / "src/interrupted_engine.py"
+    source.parent.mkdir()
+    source.write_text("""import taichi_forge as ti
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.cells = scope.field(ti.i32, shape=1, initialization='zero')
+    @ti.kernel
+    def first(self, x: ti.i32):
+        self.cells[0] += x
+    @ti.kernel
+    def second(self, x: ti.i32):
+        self.cells[0] += x + 1
+    @ti.kernel
+    def third(self) -> ti.i32:
+        return self.cells[0]
+""", encoding="utf8")
+    cache = tmp_path / "cache"
+
+    def export(name, index):
+        return ti.aot.export_package([source.stem], tmp_path / name, source_root=source.parent, arch=[ti.cpu],
+                                     distribution=dict(name="demo", default="model", exports={"model": source.stem}),
+                                     artifact_format="unified-bc-library", build_cache=index)
+
+    def interrupt_worker(request):
+        # Control only the worker's retry clock. Stop after its second write,
+        # without giving the PackageExportError handler a chance to save.
+        worker = textwrap.dedent("""
+            import sys, time
+            from functools import partial
+            from types import SimpleNamespace
+            from pathlib import Path
+            from taichi_forge.aot import _unified_package as producer
+            producer.time = SimpleNamespace(perf_counter=time.perf_counter, monotonic=lambda: 0)
+            producer._retry_writer = partial(producer._retry_writer, interval=0)
+            original = producer._save_retry
+            def save(directory, *args):
+                previous = (directory / 'retry.json').exists()
+                original(directory, *args)
+                if previous:
+                    raise SystemExit(7)
+            producer._save_retry = save
+            producer._run_worker(Path(sys.argv[1]))
+        """)
+        request_path = Path(request["directory"]) / "request.json"
+        request_path.write_text(json.dumps(request), encoding="utf8")
+        subprocess.run([sys.executable, "-c", worker, str(request_path)], check=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(producer, "_spawn_worker", interrupt_worker)
+        with pytest.raises(subprocess.CalledProcessError) as stopped:
+            export("interrupted", cache)
+        assert stopped.value.returncode == 7
+    assert not (tmp_path / "interrupted").exists()
+    assert not (cache / "unified/latest.json").exists()
+    assert (cache / "unified/retry.json").exists()
+    source.write_text(source.read_text(encoding="utf8").replace("x + 1", "x + 3"), encoding="utf8")
+    export("resumed", cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["unified_capture_restores"] == 1 and stats["unified_root_emissions"] == 2
+    assert not (cache / "unified/retry.zip").exists()
+    export("fresh", tmp_path / "fresh-cache")
+    for name in ("code.tcm", "package.json"):
+        assert (tmp_path / "fresh" / name).read_bytes() == (tmp_path / "resumed" / name).read_bytes()
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -2546,7 +2789,7 @@ class Model:
 @test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=False)
 def test_unified_lookup_rejects_changed_helper(tmp_path):
     import pytest
-    from taichi_forge_runtime.aot import AotError
+    from taichi_forge_runtime.aot import AotError, Scalar
 
     @ti.real_func
     def advance(x: ti.i32) -> ti.i32:
@@ -2570,10 +2813,73 @@ def test_unified_lookup_rejects_changed_helper(tmp_path):
             data = source.read(root_path if member == helper else member)
             dest.writestr(member, data)
 
-    with ti.aot.borrow_runtime() as runtime, runtime.load_module(damaged) as module:
-        with pytest.raises(AotError, match="Changed unified LLVM helper") as error:
-            module.kernel("step")
-        assert error.value.code == -2  # TI_ERROR_CORRUPTED_DATA
+    with ti.aot.borrow_runtime() as runtime:
+        # A warm compiler entry must never vouch for another archive.
+        with runtime.load_module(path) as good:
+            with good.kernel("step").bind(Scalar("i32", 5)).prepare(specialize=True, constant_args=(0,)) as call:
+                call.submit().wait()
+        with runtime.load_module(damaged) as module:
+            with pytest.raises(AotError, match="Changed unified LLVM helper") as error:
+                module.kernel("step")
+            assert error.value.code == -2  # TI_ERROR_CORRUPTED_DATA
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_reopen_verifies_calls_before_reusing_cpu_code(tmp_path):
+    from contextlib import closing
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def advance(x: ti.i32, delta: ti.i32) -> ti.i32:
+        return x + delta
+
+    @ti.kernel
+    def step(data: ti.types.ndarray(ti.i32, 1), delta: ti.i32):
+        data[0] = advance(data[0], delta)
+
+    producer = ti.aot.Module(artifact_format="unified-bc-library")
+    producer.add_kernel(step)
+    path = tmp_path / "step.tcm"
+    producer.archive(str(path))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def count(profile, stage):
+        return sum(int(r["calls"]) for r in profile.records(include_python=False) if r["path"].endswith(stage))
+
+    with Runtime("cpu") as runtime:
+        # A new module and allocation each time. Direct launches keep delta
+        # dynamic and must not select either of the two bound variants.
+        for initial, delta, fixed, miss in (
+            (10, 2, True, True),
+            (20, 2, True, False),
+            (30, 3, True, True),
+            (40, 2, False, True),
+            (50, 4, False, False),
+            (60, 2, True, False),
+        ):
+            with runtime.load_module(path) as loaded, closing(runtime.ndarray("i32", (1,))) as data:
+                data.from_numpy(np.array([initial], dtype=np.int32))
+                with ti.compile_profile() as lookup:
+                    kernel = loaded.kernel("step")
+                assert count(lookup, "cpp.unified.prepare.inspect_arguments") == 1
+                bound = kernel.bind(data, Scalar("i32", delta))
+                with ti.compile_profile() as prepare:
+                    with bound.prepare(specialize=fixed, constant_args=(1,) if fixed else ()) as call:
+                        call.submit().wait()
+                assert data.to_numpy()[0] == initial + delta
+                assert count(prepare, "cpp.unified.prepare.read_kernel") == int(miss)
+                assert count(prepare, "cpp.compile.kernel") == int(miss)
+
+        # The same code and ABI cannot override resource availability.
+        missing = tmp_path / "unavailable.tcm"
+        with zipfile.ZipFile(path) as source, zipfile.ZipFile(missing, "w") as dest:
+            for member in source.namelist():
+                dest.writestr(member, source.read(member))
+            dest.writestr("unified_absent_inputs.json", json.dumps({arch: {"step": [0]}}))
+        with runtime.load_module(missing) as loaded, pytest.raises(RuntimeError, match="unavailable resource slot"):
+            loaded.kernel("step")
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -3110,12 +3416,14 @@ def scheduled(data: ti.types.ndarray(dtype=ti.i32, ndim=1)):
         sys.modules.pop(root.__name__, None)
     with zipfile.ZipFile(output / "code.tcm") as archive:
         table = json.loads(archive.read("unified_llvm.json"))
-        assert set(table) == {"version", "entries", "members"} and table["version"] == 2
+        assert table["version"] == (3 if "unit_blocks" in table else 2)
+        assert table["entry_catalog_sha256"] == hashlib.sha256(archive.read("entry_catalog.json")).hexdigest()
+        units = _logical_units(archive, table)
         with zipfile.ZipFile(restricted / "code.tcm") as subset:
-            assert json.loads(subset.read("unified_llvm.json"))["entries"] == table["entries"]
-            units = {item for item in archive.namelist() if item.startswith("code_units/")}
-            assert units == {item for item in subset.namelist() if item.startswith("code_units/")}
-            assert all(archive.read(unit) == subset.read(unit) for unit in units)
+            selected = json.loads(subset.read("unified_llvm.json"))
+            assert selected["entries"] == table["entries"]
+            assert selected.get("unit_blocks") == table.get("unit_blocks")
+            assert units == _logical_units(subset, selected)
         functions = {}
         for target in targets:
             manifest = select_manifest(document, target.name)
@@ -3613,8 +3921,8 @@ def test_unified_vulkan_projects_layout_per_control_flow(tmp_path):
                     np.testing.assert_array_equal(data.to_numpy(), expected)
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_unified_vulkan_inspects_nested_descriptor_forwarding(tmp_path):
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
     from contextlib import closing
     import numpy as np
     from taichi_forge_runtime.aot import Runtime
@@ -3636,18 +3944,439 @@ def test_unified_vulkan_inspects_nested_descriptor_forwarding(tmp_path):
     module.add_kernel(step)
     archive = tmp_path / "forwarded.tcm"
     module.archive(str(archive))
+    arch = ti.cfg.arch.name
     ti.reset()
-    with Runtime("vulkan") as runtime, runtime.load_module(archive) as loaded:
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
         with ti.compile_profile() as profile:
             kernel = loaded.kernel("step")
         stages = {row["path"].split("/")[-1] for row in profile.records(include_python=False)}
         assert "cpp.unified.prepare.inspect_arguments" in stages
         assert "cpp.unified.prepare.read_kernel" not in stages
-        for a, b in ((3, 2), (3, 5), (2, 3)):
+        for a, b, miss in ((3, 2, True), (3, 5, True), (2, 3, True), (3, 2, False)):
             with closing(runtime.ndarray("i32", (2, a))) as x, closing(runtime.ndarray("i32", (2, b))) as y:
                 with closing(runtime.ndarray("i32", (2,))) as out:
                     x.from_numpy(np.arange(2 * a, dtype=np.int32).reshape(2, a))
                     y.from_numpy(np.arange(2 * b, dtype=np.int32).reshape(2, b) + 7)
-                    with kernel.bind(x, y, out).prepare(specialize=True) as ready:
+                    with ti.compile_profile() as prepare, kernel.bind(x, y, out).prepare(specialize=True) as ready:
                         ready.submit().wait()
+                    reads = sum(int(row["calls"]) for row in prepare.records(include_python=False)
+                                if row["path"].endswith("cpp.unified.prepare.read_kernel"))
+                    assert reads == int(miss)
                     np.testing.assert_array_equal(out.to_numpy(), [200 * a + 2 * b + 7, 202 * a])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_vector_lanes_preserve_snapshots(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    vec = ti.types.vector(3, ti.i32)
+
+    @ti.real_func
+    def project(v: vec, scale: ti.i32) -> ti.i32:
+        a = v * scale
+        b = v + ti.Vector([3, 5, 7])
+        return a[2] - a[0] + b[1] * 2 + a[2]
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(vec, 1), out: ti.types.ndarray(ti.i32, 1), mode: ti.i32):
+        for i in out:
+            original = values[i]
+            values[i] = ti.Vector([0, 0, 0])
+            if mode:
+                out[i] = project(original, 3) + original[0]
+            else:
+                out[i] = original[1] - project(original, 2)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "lanes.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (19,), element_shape=(3,))) as values, closing(
+            runtime.ndarray("i32", (19,))
+        ) as out:
+            for batch, mode in enumerate((1, 0, 1)):
+                inputs = np.arange(57, dtype=np.int32).reshape(19, 3) - batch * 11
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, out, Scalar("i32", mode))
+                with bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                x, y, z = inputs.T
+                p = (2 * z - x) * (3 if mode else 2) + (y + 5) * 2
+                np.testing.assert_array_equal(out.to_numpy(), p + x if mode else y - p)
+                np.testing.assert_array_equal(values.to_numpy(), np.zeros_like(inputs))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_joins_keep_guarded_reads_and_loop_state(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def choose(x: ti.i32, y: ti.i32, enable: ti.i32) -> ti.i32:
+        u = x
+        v = y
+        if enable != 0:
+            u = y
+            v = x
+        if u < v:
+            v = 7
+        k = 0
+        while k < 3:
+            if k == 1 and enable != 0:
+                u = u + k
+            else:
+                u = u - v
+            k += 1
+        return 3 * u + v
+
+    @ti.kernel
+    def probe(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1), mode: ti.i32):
+        for i in dst:
+            x = src[i]
+            y = src[i] + 9
+            a = ti.Vector([x, y, x + y]) * 2
+            u = choose(a[0], a[1], mode ^ (i & 1))
+            if i > 0:
+                u += src[i-1]
+            for j in range(3):
+                if j < mode:
+                    u += a[2]
+            dst[i] = u
+
+    inputs = np.arange(-60, 61, dtype=np.int32)
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(probe)
+    archive = tmp_path / "joins.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(i, mode):
+        x = int(inputs[i])
+        u, v = 2 * x, 2 * (x + 9)
+        enable = mode ^ (i & 1)
+        if enable:
+            u, v = v, u
+        if u < v:
+            v = 7
+        for k in range(3):
+            u = u + k if k == 1 and enable else u - v
+        return 3 * u + v + (int(inputs[i - 1]) if i else 0) + mode * (4 * x + 18)
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("probe")
+        with closing(runtime.ndarray("i32", inputs.shape)) as src, closing(
+            runtime.ndarray("i32", inputs.shape)
+        ) as dst:
+            src.from_numpy(inputs)
+            for mode in (0, 1, 2, 3, 0):
+                bound = kernel.bind(src, dst, Scalar("i32", mode))
+                with bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                np.testing.assert_array_equal(dst.to_numpy(), [reference(i, mode) for i in range(len(inputs))])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def accumulate(x: ti.i32, n: ti.i32) -> ti.i32:
+        total = x
+        for j in range(n):
+            v = x + j
+            if (j + x) % 2 == 0:
+                v = v * 3
+            else:
+                v = v + 5
+            total = total * 2 + v
+        return total
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(ti.i32, 1), n: ti.i32):
+        for i in values:
+            x = values[i]
+            values[i] = accumulate(x, n) + accumulate(x + 1, n)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "locals.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(x, n):
+        total = x
+        for j in range(n):
+            v = x + j
+            total = total * 2 + (3 * v if v % 2 == 0 else v + 5)
+        return total
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (19,))) as values:
+            for batch, n in enumerate((4, 0, 1, 4)):
+                inputs = np.arange(19, dtype=np.int32) + batch
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, Scalar("i32", n))
+                with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                expected = [reference(x, n) + reference(x + 1, n) for x in inputs]
+                np.testing.assert_array_equal(values.to_numpy(), expected)
+
+
+@pytest.mark.parametrize("writes", [False, True])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def tile(values: ti.types.ndarray(ti.f32, 2), row: ti.i32, scale: ti.f32) -> ti.f32:
+        v = scale
+        for j in ti.static(range(24)):
+            v = v + values[row, j]
+        return v
+
+    @ti.real_func
+    def reduce_tiles(values: ti.types.ndarray(ti.f32, 2), row: ti.i32) -> ti.f32:
+        v = 0.0
+        # The repeated leaf becomes large only after expanding its nested calls.
+        for j in ti.static(range(32)):
+            v = tile(values, row, v)
+        if ti.static(writes):
+            values[row, 0] = v
+        return v
+
+    @ti.real_func
+    def guarded(values: ti.types.ndarray(ti.f32, 2), row: ti.i32, enabled: ti.i32) -> ti.f32:
+        result = 0.0
+        if enabled:
+            result = reduce_tiles(values, row)
+        return result
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.f32, 2), y: ti.types.ndarray(ti.f32, 2),
+             out: ti.types.ndarray(ti.f32, 1), paired: ti.i32):
+        for i in range(4):
+            v = reduce_tiles(x, i)
+            if ti.static(writes):
+                # The guard only becomes constant after binding the wrapper.
+                v += guarded(y, i, paired)
+            else:
+                if paired:
+                    v += reduce_tiles(y, i)
+            out[i] = v
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "tiles.tcm"
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("f32", (4, 24))) as x, closing(runtime.ndarray("f32", (4, 27))) as y:
+            with closing(runtime.ndarray("f32", (4,))) as out:
+                # Both calls, one live call, then a cached pair with new data.
+                inlines = []
+                for epoch, mode in enumerate((1, 0, 1)):
+                    a = np.arange(96, dtype=np.float32).reshape(4, 24) + epoch
+                    b = np.arange(108, dtype=np.float32).reshape(4, 27) + 31 + epoch
+                    x.from_numpy(a)
+                    y.from_numpy(b)
+                    bound = kernel.bind(x, y, out, Scalar("i32", mode))
+                    with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(3,)) as call:
+                        call.submit().wait()
+                    first, second = 32 * a.sum(1), 32 * b[:, :24].sum(1)
+                    np.testing.assert_array_equal(out.to_numpy(), first + mode * second)
+                    np.testing.assert_array_equal(x.to_numpy()[:, 0], first if writes else a[:, 0])
+                    np.testing.assert_array_equal(y.to_numpy()[:, 0], second if writes and mode else b[:, 0])
+                    stages = profile.records(include_python=False)
+
+                    def calls(stage):
+                        return sum(int(row["calls"]) for row in stages if row["path"].endswith(stage))
+
+                    shared = int(epoch == 0 and not writes)
+                    assert calls("cpp.unified.prepare.shared_cpu_function") == shared
+                    assert calls("cpp.compile.llvm.function_body_emit") == shared
+                    assert calls("cpp.unified.prepare.compile") == int(epoch != 2)
+                    inlines.append(calls("cpp.unified.prepare.inline_helper"))
+                if writes:
+                    # The second effectful body is copied only for the live call.
+                    assert inlines[0] == inlines[1] + 1
+                    assert inlines[2] == 0
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_inlined_frame_keeps_values_and_descriptor_identity(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    pair = ti.types.vector(2, ti.i32)
+
+    @ti.real_func
+    def update(v: pair, data: ti.types.ndarray(ti.i32, 1), i: ti.i32, shift: ti.i32) -> pair:
+        data[i] += v[0] + shift
+        return ti.Vector([data[i], v[1] - v[0]])
+
+    @ti.real_func
+    def combine(v: pair, a: ti.types.ndarray(ti.i32, 1), b: ti.types.ndarray(ti.i32, 1),
+                i: ti.i32, shift: ti.i32) -> ti.i32:
+        first = update(v, a, i, shift)
+        second = update(first, b, i, -shift)
+        return first[0] + second[0] * 3 + second[1] * 5 + a[i]
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, 1), y: ti.types.ndarray(ti.i32, 1),
+             out: ti.types.ndarray(ti.i32, 1), shift: ti.i32, alias: ti.i32):
+        for i in out:
+            v = ti.Vector([x[i], y[i]])
+            if alias:
+                out[i] = combine(v, x, x, i, shift)
+            else:
+                out[i] = combine(v, y, x, i, shift)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "frames.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (17,))) as x, closing(runtime.ndarray("i32", (17,))) as y, closing(
+            runtime.ndarray("i32", (17,))
+        ) as out:
+            for alias, shift in ((0, 2), (1, 4), (0, -7), (1, -3)):
+                a = np.arange(17, dtype=np.int32) - shift
+                b = 3 * a + 9
+                x.from_numpy(a)
+                y.from_numpy(b)
+                bound = kernel.bind(x, y, out, Scalar("i32", shift), Scalar("i32", alias))
+                with bound.prepare(specialize=True, constant_args=(4,)) as call:
+                    call.submit().wait()
+                first = (a if alias else b) + a + shift
+                second = (first if alias else a) + first - shift
+                expected = first + second * 3 + (b - a - first) * 5 + (second if alias else first)
+                np.testing.assert_array_equal(out.to_numpy(), expected)
+                np.testing.assert_array_equal(x.to_numpy(), second)
+                np.testing.assert_array_equal(y.to_numpy(), b if alias else first)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_bound_predicates_keep_runtime_inputs_and_loop_state(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def update(x: ti.i32, mode: ti.i32, live: ti.i32) -> ti.i32:
+        value = x
+        if ((mode & 3) ^ 2) == 0:
+            for j in range(3):
+                if (live & 1) == (j & 1):
+                    value = value * 2 + j
+        elif mode < 0:
+            value += live
+        else:
+            value -= live
+        return value
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(ti.i32, 1), mode: ti.i32, live: ti.i32):
+        for i in values:
+            values[i] = update(values[i], mode, live) + update(i, live, mode)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "guarded_integer.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(x, mode, live):
+        if ((mode & 3) ^ 2) == 0:
+            for j in range(3):
+                if (live & 1) == (j & 1):
+                    x = x * 2 + j
+            return x
+        return x + live if mode < 0 else x - live
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (17,))) as values:
+            # The same helper is called with the fixed and live slots reversed.
+            for mode, live in ((2, 0), (2, 1), (-3, 2), (0, -2), (-2, -1), (2, 3)):
+                inputs = np.arange(17, dtype=np.int32) - live
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, Scalar("i32", mode), Scalar("i32", live))
+                with bound.prepare(specialize=True, constant_args=(1,)) as call:
+                    call.submit().wait()
+                expected = [reference(x, mode, live) + reference(i, live, mode) for i, x in enumerate(inputs)]
+                np.testing.assert_array_equal(values.to_numpy(), expected)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_only_specializes_scalars_in_selected_helper_calls(tmp_path):
+    from contextlib import closing
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def combine(value: ti.i32, shared: ti.i32) -> ti.i32:
+        return 10 * value + shared
+
+    @ti.kernel
+    def choose(out: ti.types.ndarray(ti.i32, 1), mode: ti.i32, x: ti.i32, y: ti.i32, common: ti.i32):
+        if mode == 0:
+            out[0] = combine(x, common)
+        else:
+            out[0] = combine(y, common + 1)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(choose)
+    archive = tmp_path / "guarded.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded, closing(runtime.ndarray("i32", (1,))) as out:
+        kernel = loaded.kernel("choose")
+
+        def run(mode, x, y, common, miss, *, fixed=True):
+            args = (1, 2, 3, 4) if fixed else (2, 3, 4)
+            bound = kernel.bind(out, *(Scalar("i32", v) for v in (mode, x, y, common)))
+            with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=args) as call:
+                call.submit().wait()
+            assert out.to_numpy()[0] == (10 * x + common if mode == 0 else 10 * y + common + 1)
+            compiled = any(row["path"].endswith("cpp.unified.prepare.compile")
+                           for row in profile.records(include_python=False))
+            assert compiled == miss, (mode, x, y, common, fixed)
+
+        run(0, 2, 3, 4, True)
+        run(0, 2, 9, 4, False)  # y is only read in the inactive arm
+        run(0, 2, 9, 6, True)   # common is read in both arms
+        run(-3, 2, 9, 6, True)
+        run(-3, 7, 9, 6, False)
+        run(-3, 7, 8, 6, True)
+        run(0, 2, 8, 4, False)
+        # A live predicate cannot justify dropping either selected scalar.
+        run(0, 2, 9, 4, True, fixed=False)
+        run(0, 2, 8, 4, True, fixed=False)
+        run(1, 2, 8, 4, False, fixed=False)

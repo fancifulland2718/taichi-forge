@@ -1,7 +1,5 @@
 """A declared model predicate is resolved at Prepare, including through an imported helper."""
 
-import json
-
 import pytest
 import taichi_forge as ti
 from taichi_forge_runtime.aot import Runtime, load_package
@@ -53,8 +51,8 @@ class Model:
     with pytest.raises(ti.TaichiCompilationError, match="Expected an opaque surface"):
         package.Model(True, True).step()
     path = tmp_path / 'sdk'
-    ti.aot.export_package(package, path, artifact_format='unified-bitcode-library')
-    manifest = decode_manifest(json.loads((path / 'package.json').read_bytes())['base'])
+    document = ti.aot.export_package(package, path, artifact_format='unified-bitcode-library')
+    manifest = decode_manifest(document['base'])
     steps = [entry for entry in manifest['entries'].values() if entry['definition'].endswith("Model.step")]
     assert len(steps) == 1
     assert {item['name'] for item in steps[0]['captures'] if item.get('prepare_static')} == {'enabled', 'transparent'}

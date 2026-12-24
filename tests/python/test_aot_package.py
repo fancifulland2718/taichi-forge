@@ -7020,7 +7020,8 @@ def second() -> ti.i32:
         assert code.host.second() == 11
 
 
-def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch):
+@pytest.mark.parametrize("expressions", [600, 7, 1])
+def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch, expressions):
     from types import SimpleNamespace
     from taichi_forge.aot._package import _host_projection
     from taichi_forge_runtime.aot import _package as runtime_package
@@ -7032,9 +7033,10 @@ def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch
     tree._package_input_families = {"Model": families}
     tree._package_factory_declarations = []
     schemas = {f"Source{i}": {"values": dict(kind="dense_field", allocation=[site.lineno, site.col_offset],
-                                             dimension_sources={"n": f"self.n{i}"})} for i in range(600)}
-    source, _, _ = _host_projection(module, tree, lambda node: None, schemas, [], {},
-                                    module, set(), False, {}, None)
+                                             dimension_sources={"n": f"self.n{i % expressions}"})} for i in range(600)}
+    source, _, _, _ = _host_projection(module, tree, lambda node: None, schemas, [], {},
+                                       module, set(), False, {}, None)
+    assert source.count("_forge_package_runtime.field(") == expressions
     calls = []
     runtime = SimpleNamespace(
         managed_class=lambda cls: cls,
@@ -7047,7 +7049,7 @@ def test_package_host_allocation_family_does_not_nest_source_choices(monkeypatch
     for index in (0, 299, 599):
         owner = namespace["Model"]()
         owner.selected = families[index]["owner"]
-        setattr(owner, f"n{index}", index + 3)
+        setattr(owner, f"n{index % expressions}", index + 3)
         owner.allocate()
         assert owner.values == index + 3
         assert calls[-1] == (owner.selected, "values", {"n": index + 3})
@@ -9206,6 +9208,35 @@ def test_package_write_inspection_returns_model_members_not_abi_views(tmp_path, 
             assert rows.rows.J._forge_package_model_scalar_view not in fields
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_catalog_resolves_each_typed_owner_input(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    package = _source_package(tmp_path, monkeypatch, TYPED_OWNER_INPUT_SOURCE)
+    out = tmp_path / "sdk"
+    ti.aot.export_package(package, out, artifact_format="unified-bitcode-library", arch=["x64"], files_only=True)
+    library = open_indexed_library(out)
+    owner = "definition_fixture.model.Reader"
+    assert library.browse(owner) == {"inputs": 2, "methods": {"common": 1, "step": 2}}
+    assert not library._sections
+    choices = library.input_bindings(owner)
+    assert len(choices) == 2
+    for method in ("common", "step"):
+        implementations = library.implementations(owner + "." + method)
+        selected = set()
+        for choice in choices:
+            concrete = choice["owner"]
+            trace = library.trace(owner + "." + method, "x64", owner=concrete)
+            assert trace == library.trace(concrete + "." + method, "x64", owner=concrete)
+            selected.update(trace["implementations"])
+        assert set(implementations) == selected
+    ti.reset()
+    with Runtime("cpu") as runtime, load_package(runtime, out) as code:
+        model = code.host.Model(13, 11)
+        model.first.step(-2.0)
+        np.testing.assert_array_equal(model.first.output.to_numpy(), -6.0)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_typed_owner_inputs_share_host_and_keep_method_dependencies(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, TYPED_OWNER_INPUT_SOURCE)
@@ -10260,6 +10291,254 @@ class Model:
     def record_unrelated(self, builder):
         builder.dispatch(self.unrelated)
 '''
+
+
+def _recorded_value_source(write_input, vector):
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
+@ti.func
+def cap(x):
+    return ti.min(x, 1.0)
+""").replace("ti.i32", "ti.f32")
+    body = "self.values[i] += self.unused[i] + cap(3.0)"
+    if vector:
+        source = source.replace("def cap(x):\n    return ti.min(x, 1.0)", """def project(v) -> (ti.f32, ti.types.vector(2, ti.f32)):
+    length = v.norm()
+    unit = ti.Vector.zero(ti.f32, 2)
+    if length > 0:
+        if ti.static(ti.lang.misc.is_extension_supported(ti.lang.impl.current_cfg().arch, ti.extension.data64)):
+            wide = v.cast(ti.f64)
+            unit = (wide / wide.norm()).cast(ti.f32)
+        else:
+            unit = v / length
+    return length, unit""")
+        body = """length, unit = project(ti.Vector([self.unused[i], 0.0]))
+            self.values[i] += length + unit[0]"""
+    if write_input:
+        body += "\n            self.mutate(i)"
+        source = source.replace("def update(self, i):", "def mutate(self, i):").replace(
+            "self.values[i] += 1", "self.unused[i] += 1")
+    return source.replace("self.update(i)", body)
+
+
+@pytest.mark.parametrize("write_input", [False, True])
+@pytest.mark.parametrize("vector", [False, True])
+def test_unified_recording_preserves_value_call_write_set(tmp_path, monkeypatch, write_input, vector):
+    src = tmp_path / "src"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    name = "recorded_values"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    (src / (name + ".py")).write_text(_recorded_value_source(write_input, vector))
+    dest = tmp_path / "out"
+
+    def check(model):
+        copies = model.checkpoint.copies
+        expected = [model.values, model.unused] if write_input else [model.values]
+        assert len(copies) == len(expected)
+        assert {id(c.source) for c in copies} == set(map(id, expected))
+        model.unused[0] = 0.5
+        for copy in copies:
+            copy.save()
+        model.step()
+        assert model.values[0] == 1.5
+        assert model.unused[0] == 0.5 + write_input
+        for copy in copies:
+            copy.restore()
+        assert model.values[0] == 0 and model.unused[0] == 0.5
+
+    ti.init(arch=ti.cpu, offline_cache=False)
+    try:
+        module = importlib.import_module(name)
+        ti.aot.export_package(module, dest, arch=[ti.cpu], source_root=src, artifact_format="unified-bc-library",
+                              build_cache=tmp_path / "cache")
+        check(module.Model(5))
+    finally:
+        ti.reset()
+        sys.modules.pop(name, None)
+    with Runtime("cpu") as rt, load_package(rt, dest) as package:
+        check(package.host.Model(5))
+
+
+def test_indexed_recording_invalidates_value_call_proof(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    name = "recorded_projection"
+    src = tmp_path / "src"
+    src.mkdir()
+    cache = tmp_path / "cache"
+    pure = _recorded_value_source(write_input=False, vector=True)
+    # Leave the caller, ABI and observed positive input unchanged. Another
+    # input may now draw a random number, so the old proof must not survive.
+    opaque = pure.replace("    length = v.norm()", """    length = v.norm()
+    if v[0] < 0.0:
+        length += ti.random(ti.f32)""")
+
+    def build(label, source, index):
+        (src / (name + ".py")).write_text(source)
+        out = tmp_path / label
+        export_indexed_library([name], out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name=name, default=name, exports=[name]))
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            model = package.host.Model(5)
+            expected = [model.values, model.unused] if source == opaque else [model.values]
+            copies = model.checkpoint.copies
+            assert len(copies) == len(expected)
+            assert {id(c.source) for c in copies} == set(map(id, expected))
+            model.unused[0] = 0.5
+            model.step()
+            assert model.values[0] == 1.5 and model.unused[0] == 0.5
+        return open_indexed_library(out).document
+
+    original = build("original", pure, cache)
+    changed = build("changed", opaque, cache)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_kernels"] == [name + ".Model.step"]
+    assert changed == build("cold", opaque, tmp_path / "fresh")
+    assert original == build("restored", pure, cache)
+
+
+def test_rebuilt_recording_recovers_shared_value_routes(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "shared_recording"
+    cache = tmp_path / "cache"
+    helper = name + ".gain"
+    callers = {name + ".Model.step", name + ".Model.unrelated"}
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("ti.i32", "ti.f32").replace(
+        "self.update(i)", "self.values[i] += gain(self.unused[i])").replace(
+        "self.unused[i] += 3", "self.unused[i] += gain(self.unused[i])")
+
+    def build(label, delta, *, opaque=False, index=cache):
+        body = "    if x < 0.0:\n        x += ti.random(ti.f32)\n" if opaque else ""
+        function = f"@ti.func\ndef gain(x):\n{body}    return x + {delta}.0\n"
+        (src / (name + ".py")).write_text(source.replace("constructors = 0", "constructors = 0\n" + function))
+        out = tmp_path / label
+        export_indexed_library([name], out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name=name, default=name, exports=[name]))
+        library = open_indexed_library(out)
+        assert set(library.consumers(helper)) == (set() if opaque else callers)
+        assert set().union(*library.source_consumers(helper).values()) == callers
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            m = package.host.Model(4)
+            assert len(m.checkpoint.copies) == (2 if opaque else 1)
+            m.unused[0] = 0.5
+            m.step()
+            m.unrelated()
+            assert m.values[0] == delta + 0.5 and m.unused[0] == delta + 1.0
+        return library
+
+    build("opaque", 1, opaque=True)
+    restored = build("pure", 2)
+    assert restored.document == build("cold", 2, index=tmp_path / "fresh").document
+    edited = build("edited", 3)
+    assert edited.consumers(helper) == restored.consumers(helper)
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["value_function_emissions"] == 1 and not stats["unified_root_emissions"]
+
+
+@pytest.mark.parametrize("dtype,emissions", [("ti.f32", 1), ("ti.i32", 3)])
+def test_recorded_write_expansion_rebuilds_only_the_owning_root(tmp_path, monkeypatch, capfd, dtype, emissions):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    src = tmp_path / "src"
+    src.mkdir()
+    name = "write_scope"
+    roots = [name, "independent"]
+    (src / "independent.py").write_text(
+        "import taichi_forge as ti\n@ti.kernel\ndef twice(x: ti.i32) -> ti.i32:\n    return 2*x\n")
+    cache = tmp_path / "cache"
+
+    def build(label, source, index):
+        (src / (name + ".py")).write_text(source)
+        out = tmp_path / label
+        export_indexed_library(roots, out, source_root=src, arch=["x64"], build_cache=index,
+                               distribution=dict(name="inventory", default=name, exports=roots))
+        return open_indexed_library(out)
+
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("self.update(i)", "self.values[i] += 1.0")
+    source = source.replace("ti.i32", dtype)
+    original = build("original", source, cache)
+    capfd.readouterr()
+    changed = source.replace("self.values[i] += 1.0", "self.values[i] += 1.0\n            self.unused[i] += 2")
+    linked = build("linked", changed, cache)
+    log = capfd.readouterr().err
+    initial, reason, _ = log.partition("Projected Host changed in write_scope.py")
+    assert reason and "emitted=" not in initial
+    # Different element types also require a new save and restore implementation.
+    assert log.count("emitted=1") == emissions
+    assert "local rebuild declined" not in log and "WinError" not in log
+    stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+    assert stats["rebuilt_public_root"] == name
+    assert stats["unified_root_emissions"] == emissions
+    assert original.implementations("independent.twice") == linked.implementations("independent.twice")
+    assert linked.document == build("cold", changed, tmp_path / "fresh").document
+    with Runtime("cpu") as rt, load_package(rt, tmp_path / "linked") as package:
+        model = package.host.Model(3)
+        copies = model.checkpoint.copies
+        assert len(copies) == 2 and {id(c.source) for c in copies} == {id(model.values), id(model.unused)}
+        for copy in copies:
+            copy.save()
+        model.step()
+        assert (model.values[0], model.unused[0]) == (1.0, 2)
+        for copy in copies:
+            copy.restore()
+        assert (model.values[0], model.unused[0]) == (0.0, 0)
+
+
+def test_replacing_recording_recomputes_package_version(tmp_path):
+    from taichi_forge_build import export_indexed_library
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    src = tmp_path / "src"
+    src.mkdir()
+    roots = ["record_left", "record_right"]
+    cache = tmp_path / "cache"
+    contract = dict(name="recording", default=roots[0], exports=roots)
+    source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("ti.i32", "ti.f32").replace(
+        "self.update(i)", "self.values[i] += self.unused[i] + 1.0")
+    changed = source.replace("builder.dispatch(solver.step)", "builder.dispatch(solver.unrelated)")
+
+    def build(label, index):
+        out = tmp_path / label
+        export_indexed_library(roots, out, source_root=src, arch=["x64"], build_cache=index, distribution=contract)
+        return open_indexed_library(out)
+
+    for name in roots:
+        (src / (name + ".py")).write_text(source)
+    original = build("original", cache)
+    assert original.build_metadata()["version"] == 84
+    for i, name in enumerate(roots):
+        (src / (name + ".py")).write_text(changed)
+        linked = build("linked" + str(i), cache)
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert stats["rebuilt_public_root"] == name
+        clean = build("clean" + str(i), tmp_path / ("fresh" + str(i)))
+        assert linked.document == clean.document
+        # The second source still needs logical capture bindings after the first replacement.
+        assert linked.build_metadata()["version"] == (84 if i == 0 else 48)
+        with Runtime("cpu") as rt, load_package(rt, tmp_path / ("linked" + str(i))) as package:
+            model = package.host.Model(3)
+            backup, = model.checkpoint.copies
+            assert backup.source is model.unused
+
+    for name in roots:
+        (src / (name + ".py")).write_text(source)
+    assert build("restored", cache).document == original.document
+
+
+@pytest.mark.parametrize("requirements", [None, {}, {"left": 48}, {"left": 84, "right": True},
+                                         {"left": 48, "right": 48}, {"left": 84, "right": 0}])
+def test_source_version_proof_requires_complete_coverage(requirements):
+    from taichi_forge_build._root_update import _source_versions
+
+    with pytest.raises(ValueError, match="version requirements"):
+        _source_versions(dict(sources={"left": "a", "right": "b"}, version=84, source_versions=requirements))
 
 
 @pytest.mark.parametrize("selected", [None, "model", "side"])
@@ -18357,6 +18636,27 @@ def test_package_specialization_policy_uses_native_task_and_format_contract(tmp_
     assert not specialization_entries(tmp_path, "x64", entries)
 
 
+def test_package_prepare_consults_declarations_only_for_integer_scalars():
+    from taichi_forge_runtime.aot._package_calls import specialization_constant_args
+
+    class Schema(dict):
+        def items(self):
+            raise AssertionError("unexpected nested declaration search")
+
+    schema = Schema(flag=dict(kind="value", dtype="u8", input_presence=True))
+    contract = dict(arguments=[dict(name="n", kind="value", dtype="i32")], captures=[
+        dict(name="rows", kind="dimension", dtype="i32"),
+        dict(name="field", kind="dense_field", path=["child", "field"]),
+        dict(name="gain", kind="value", dtype="f32", path=["child", "gain"]),
+        dict(name="vector", kind="value", dtype="i32", element_shape=[2]),
+        dict(name="fixed", kind="value", dtype="i32", prepare_static=[["int", 1]]),
+        dict(name="flag", kind="value", dtype="u8"),
+    ])
+    assert specialization_constant_args(contract, schema, {}) == (1, 5, 6)
+    schema["flag"]["input_presence"] = False
+    assert specialization_constant_args(contract, schema, {}) == (1, 5)
+
+
 def test_package_fixed_policy_requires_matching_scalar_declaration():
     from taichi_forge_runtime.aot._package_calls import specialization_constant_args
 
@@ -19399,6 +19699,14 @@ class Model:
             self.out[0] = 1
         else:
             self.out[0] = 0
+    @ti.kernel
+    def reset_input(self):
+        if ti.static(self.a is not None):
+            self.a[0] = 1
+    def reset_graph(self):
+        builder = ti.graph.GraphBuilder()
+        builder.dispatch(self.reset_input)
+        return builder.compile()
     def graph(self):
         builder = ti.graph.GraphBuilder()
         builder.dispatch(self.step)
@@ -19431,6 +19739,11 @@ class Model:
                 a.write(av.tobytes()); b.write(bv.tobytes())
                 for pa,pb in ((False,False),(True,False),(False,True),(True,True)):
                     model.prepare(a if pa else None, b if pb else None)
+                    reset = model.reset_graph()
+                    before = len(code._empty_inputs)
+                    assert reset.written_resources() == ((a,) if pa else ())
+                    assert len(code._empty_inputs) == before
+                    reset.close()
                     model.step()
                     np.testing.assert_array_equal(model.out.to_numpy(), (av if pa else 0) + (2*bv if pb else 0))
                     model.both()
@@ -19749,6 +20062,45 @@ def test_package_requires_inputs_only_on_distinct_reachable_paths():
             return any(all(values[expr[1]] == truth for expr, truth in path) for path in conditions)
 
         assert required(paths) == required(reduced)
+
+
+def test_package_owner_guard_resolves_dimension_once_per_expression_tree():
+    from types import SimpleNamespace
+
+    from taichi_forge_runtime.aot._package_calls import OwnerGuard
+
+    class Paths(dict):
+        def get(self, name, default):
+            lookups.append(name)
+            return super().get(name, default)
+
+    def record(name):
+        return dict(dimensions={"n": {"path": [name]}}, required_when=conditions)
+
+    lookups = []
+    expr = ["add", ["dim", "n"], ["dim", "n"]]
+    conditions = [[[expr, True]], [[expr, False]]]
+    # A relation is local to its own declaration. The unqualified expression
+    # must still observe the current owner's path, even after a qualified one.
+    admission = dict(input_records=dict(left=record("a"), right=record("b"),
+                                        plain=dict(required_when=conditions)),
+                     optional=dict(presence_conditions=[dict(path=["active"])],
+                                   required_when=[[[["dim", "unused"], True]]]))
+    contract = dict(admission=admission, captures=[])
+    package = SimpleNamespace(_manifest={})
+    for fallback in ("c", "d"):
+        owner = SimpleNamespace(a=1, b=2, c=3, d=4, active=False,
+                                _forge_package_dimension_paths=Paths(n=(fallback,)))
+        lookups.clear()
+        guard = OwnerGuard.for_graph(package, owner, [contract])
+        assert lookups == ["n"]
+        assert guard.matches(owner)
+        for name in ("a", "b", fallback, "active"):
+            original = getattr(owner, name)
+            setattr(owner, name, True if name == "active" else original + 1)
+            assert not guard.matches(owner)
+            setattr(owner, name, original)
+            assert guard.matches(owner)
 
 
 def test_package_admission_reads_record_guards_only_on_reached_branches():
@@ -24450,6 +24802,51 @@ def copy_even(source: ti.types.ndarray(ti.f32, 1), output: ti.types.ndarray(ti.f
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_temporary_host_shapes_keep_live_extents(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    package = _source_package(tmp_path, monkeypatch, """
+import taichi_forge as ti
+
+@ti.kernel
+def sample(src: ti.types.ndarray(ti.i32, 2), out: ti.types.ndarray(ti.i32, 1), bias: ti.i32):
+    for i in range(out.shape[0]):
+        out[i] = src[i, src.shape[1] - 1] + bias * src.shape[1]
+""", initializer="from .model import sample\n")
+    path = tmp_path / "dynamic"
+    ti.aot.export_package(package, path, arch=[ti.cfg.arch], artifact_format="unified-bc-library")
+    arch = ti.cfg.arch.name
+    ti.reset()
+    with Runtime(arch) as runtime, load_package(runtime, path) as code:
+        sample = code.host.sample
+        for step, (rows, width) in enumerate(((7, 4), (3, 11), (7, 4), (2, 1))):
+            src = np.arange(rows * width, dtype=np.int32).reshape(rows, width) + step
+            out = np.empty(rows, dtype=np.int32)
+            with ti.compile_profile() as profile:
+                sample(src, out, step)
+            np.testing.assert_array_equal(out, src[:, -1] + step * width)
+            compiled = any(row["path"].endswith("cpp.compile.kernel")
+                           for row in profile.records(include_python=False))
+            assert compiled == (step == 0)
+        with pytest.raises(ValueError, match="overlapping"):
+            sample(src, src.ravel(), 1)
+        # A persistent input still selects the usual specialized path. Its
+        # changing numerical width must not inherit a stale Host binding.
+        for width in (4, 11):
+            src = np.arange(5 * width, dtype=np.int32).reshape(5, width)
+            out = np.empty(5, dtype=np.int32)
+            with closing(runtime.ndarray("i32", src.shape)) as device:
+                device.from_numpy(src)
+                with ti.compile_profile() as profile:
+                    sample(device, out, 2)
+                assert any(row["path"].endswith("cpp.unified.prepare.compile")
+                           for row in profile.records(include_python=False))
+                np.testing.assert_array_equal(out, src[:, -1] + 2 * width)
+            sample(src, out, -1)
+            np.testing.assert_array_equal(out, src[:, -1] - width)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_host_buffers_preserve_types_and_reject_unproved_aliases(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, HOST_BUFFER_SOURCE, initializer="from . import model\n")
     original = sys.modules["definition_fixture.model"]
@@ -27432,6 +27829,37 @@ def resource_group(owner, name, *, initialization='consumer_explicit'):
 """
 
 
+def test_package_selected_host_preserves_shared_context_imports():
+    import hashlib
+    from taichi_forge.aot._package_contexts import HostContexts
+    from taichi_forge_build._numerical_slice import SliceUnavailable
+
+    # The declaring with-statement lives outside this slice. Use a real
+    # module-level function, just as a consumer's renamed import would.
+    alias = _resource_context_fixture
+    module = alias.__module__
+    text = "current context source"
+    published = {module: dict(module=module, application_module=True,
+                              definitions=[alias.__name__, "other"],
+                              source_sha256=hashlib.sha256(text.encode()).hexdigest())}
+    sources = [(module, None, None, text)]
+    contexts = HostContexts([module])
+    assert not contexts.contains(alias)
+    contexts.retain_imports(published, sources)
+    assert contexts.contains(alias) and not contexts.contains(hashlib.sha256)
+    assert contexts.select(alias) == (module, alias.__name__)
+    payloads, manifest = contexts.render()
+    assert not payloads and manifest == {module: dict(published[module], definitions=[alias.__name__])}
+    import ast
+    definition = ast.parse("def other(): pass").body[0]
+    assert contexts.project_definition(module, definition) is definition
+    external = HostContexts()
+    external.retain_imports(published, sources)
+    assert not external.contains(alias)
+    with pytest.raises(SliceUnavailable, match="Changed shared Host context"):
+        HostContexts([module]).retain_imports(published, [(module, None, None, text + "!")])
+
+
 def _resource_context_fixture(
     tmp_path, monkeypatch, *, helper=RESOURCE_CONTEXT_SOURCE, model=CONTEXT_FIELDS_SOURCE, extra_modules=None
 ):
@@ -28505,6 +28933,12 @@ def test_package_discovers_context_group_without_discarding_host_lifecycle(
     assert schema["values"]["group"] == schema["weights"]["group"]
     assert schema["values"]["placement"] == schema["weights"]["placement"]
     assert len(tree._package_resource_contexts) == 1
+    moved = source.read_text().replace("        with resource_group(", "        # Host documentation\n\n        with resource_group(")
+    assert moved != source.read_text()
+    _, _, shifted, _ = _analyze(module.__name__, moved, vars(module), "x64")
+    assert shifted["Model"]["values"]["group"] == schema["values"]["group"]
+    method = "_allocate" if construction_method else "__init__"
+    assert schema["values"]["group"].startswith(f"context.{module.__name__}.Model.{method}.")
     recipe = tree._package_resource_contexts[0]
     assert recipe["lifecycle"] == "original_host_generator_required"
     assert len(recipe["finalization_lines"]) == 2  # Success and failure stay distinct.
@@ -36000,7 +36434,8 @@ def update(x, y, z):
     assert shape(kernel) != shape(kernel.replace("    for i", "    def nested():\n        return 1\n    for i"))
 
 
-def test_frozen_kernel_formula_reuses_owner_declarations(tmp_path, monkeypatch):
+def test_frozen_kernel_formula_reuses_owner_declarations(tmp_path, monkeypatch, capfd):
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
     src = tmp_path / "app"
     src.mkdir()
     base = src / "base.py"
@@ -36056,6 +36491,7 @@ ti.aot.export_package([derived, base, peer], out, arch=[ti.cpu], build_cache=bui
         if tag == "comment":
             assert not counts["rebuilt_kernels"] and not counts["unified_root_emissions"]
         if tag in ("formula", "repeat"):
+            assert "replay declarations in isolated linker" in capfd.readouterr().err
             assert counts["reused_declaration_modules"] == ["base", "derived"]
             assert counts["rebuilt_kernel"] == "base.Base.write"
             assert counts["unified_root_emissions"] == 1
@@ -36546,9 +36982,20 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             assert "[AOT producer]" not in run.stderr
         with zipfile.ZipFile(output / "code.tcm") as archive:
             code[name] = json.loads(archive.read("unified_llvm.json"))["entries"]
-        receipts = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+        declaration_file = cache / "portable/declarations/latest.json"
+        if name == "back":
+            # A restored tree has its own pinned rejection proofs. The live
+            # producer still describes the last actual compilation.
+            from taichi_forge_build import FrozenBuildCache
+
+            restored = FrozenBuildCache(tmp_path / "frozen", inputs=[src], toolchain=[], settings="pipeline",
+                                        unified_library=(src, cache))
+            assert restored.is_recorded_output(output)
+            assert Path(restored.last["producer_output"]) == tmp_path / "seed"
+            _, declaration_file = restored._producer_inputs()
+        receipts = json.loads(declaration_file.read_bytes())
         rejections[name] = {digest for group in receipts["rejections"].values() for digest in group}
-        if name in ("edited", "back"):
+        if name == "edited":
             stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
             assert stats["rebuilt_kernel"] == "pipeline.Pipeline.write"
         with Runtime("cpu") as runtime, load_package(runtime, output) as package:
@@ -36557,7 +37004,8 @@ def test_frozen_upstream_body_reuses_downstream_kernel(tmp_path, monkeypatch):
             obj.write(2)
             assert obj.read() == (12 if source == changed else 6)
             assert package.module("scene").Scene().sample() == 7
-    seed = select_manifest(json.loads((tmp_path / "seed/package.json").read_bytes()), "x64")
+    from taichi_forge_runtime.aot import open_indexed_library
+    seed = select_manifest(open_indexed_library(tmp_path / "seed").unified_document(), "x64")
     reader, = (s for s, row in seed["entries"].items() if row["definition"] == "pipeline.Pipeline.read")
     assert code["edited"][reader] == code["seed"][reader]
     assert rejections["seed"] and rejections["edited"] and rejections["seed"].isdisjoint(rejections["edited"])
@@ -36912,6 +37360,8 @@ def test_frozen_structural_edits_replace_a_public_root(tmp_path, monkeypatch):
     assert not report["compiled_definitions"]
     assert report["unified_root_emissions"] == 0
     source.write_text(host, encoding="utf8")
+    # Force the inverse structural update when the old package is no longer retained.
+    baseline = baseline.rename(tmp_path / "retired")
     reverted, report = export("reverted")
     assert report["rebuilt_public_root"] == "first"
     assert files(reverted) == files(baseline)
@@ -37056,7 +37506,7 @@ class Meter:
     else:
         meter.write_text(baseline.replace("value = self.left", "value = self.right"))
     edited = export("edited", cache)
-    action, target = ("rebuilt_kernel", "meter.Meter.read") if public_variants else ("rebuilt_public_root", "meter")
+    action, target = "rebuilt_kernel", "meter.Meter.read"
     if helper:
         name = "controls.Controls.evaluate" if helper == "inherited" else "meter.Meter.evaluate"
         action, target = "rebuilt_helpers", [name]

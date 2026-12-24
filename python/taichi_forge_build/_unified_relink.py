@@ -7,38 +7,44 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 import zipfile
 import zlib
 
 from taichi_forge.aot import _unified_package as linker
-from taichi_forge_runtime.aot._entry_blocks import ENTRY_PREFIX, pack_entry_blocks, read_entry
+from taichi_forge_runtime.aot._entry_blocks import BLOCK_LIMIT, ENTRY_PREFIX, entry_location, read_entry
+from taichi_forge_runtime.aot._entry_catalog import load_catalog, pack_entries
 from taichi_forge_runtime.aot._package_manifest import (
-    decode_manifest, encode_manifest, entry_headers, materialize_manifest, with_entry_headers,
+    entry_headers, materialize_manifest, with_entry_headers,
 )
-from ._digests import file_digest
-from ._frozen import manifest_for_files
+from taichi_forge_runtime.aot._indexed_library import IndexedLibrary
 
 
 def encoded(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-def write_linked_manifest(document, manifest, out):
-    result = dict(document, base=encode_manifest(manifest), tcm_sha256=file_digest(out / "code.tcm"))
-    (out / "package.json").write_bytes(encoded(result))
-    return manifest_for_files(result)
+def write_linked_manifest(view, manifest, out, *, distribution=None):
+    from ._indexed import write_production_index
+
+    document = view.document
+    return write_production_index(out, manifest, document["targets"], document["target_capabilities"],
+                                  prior=view.library, distribution=distribution)
 
 
 class View:
+    value_edits = None
+
     def __init__(self, path, archive, *, editable=False):
         self.path = path
-        self.document = json.loads((path / "package.json").read_bytes())
-        self.manifest = decode_manifest(self.document["base"])
+        self.library = IndexedLibrary(path)
+        self.document = self.library.document
+        self.manifest = self.library.relink_manifest()
         if editable:
             materialize_manifest(self.manifest)
         self.archive = linker._CompressedMembers(archive)
         self.index = json.loads(archive.read("unified_llvm.json"))
+        self.catalog = load_catalog(self.index, archive.read)
         self._logical = {}
 
     def read(self, name):
@@ -47,6 +53,11 @@ class View:
         return self._logical[name]
 
     def entry_document(self, name):
+        # Sealed callers are staged after the partial archive was written.
+        if name in self._logical:
+            return self._logical[name]
+        if self.catalog is not None:
+            return self.catalog.read(name, self.read)
         return read_entry(name, self.read, self.index["members"].__contains__)
 
 
@@ -285,22 +296,51 @@ def _units(view):
         n[len("code_units/"):-3] for n in view.archive.spans if n.startswith("code_units/") and n.endswith(".bc")}
 
 
-def _stage_units(old, part, new_units, retired, directory):
+def _stage_units(old, part, new_units, retired, directory, defaults):
     existing = _units(old)
     with (directory / "units.bin").open("wb") as body, (directory / "units.index").open("w", encoding="ascii") as index:
         for digest in sorted((existing - retired) | new_units):
             if digest in existing:
                 index.write(f"{digest} baseline\n")
-            else:
+                continue
+            raw = defaults.get(digest)
+            if raw is None:
                 relocated = getattr(part, "relocated_units", None)
                 path = relocated / digest if relocated is not None else None
                 raw = path.read_bytes() if path is not None and path.is_file() else part.archive.read_unit(digest)
-                index.write(f"{digest} {body.tell()} {len(raw)}\n")
-                body.write(raw)
+            index.write(f"{digest} {body.tell()} {len(raw)}\n")
+            body.write(raw)
 
 
 def _entry_records(raw):
     return {"component_contracts/" + digest + ".json" for _, digest in json.loads(raw).get("references", ())}
+
+
+def entry_imports(view):
+    """Recover missing evidence from the pinned archive, never from a new symbol."""
+    from taichi_forge_runtime.aot._native_records import read_entry_imports
+
+    imports = read_entry_imports(view.archive.source, view.index)
+    for symbol in view.library._symbols:
+        name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+        if name not in imports:
+            imports[name] = _entry_records(view.entry_document(name))
+    return imports
+
+
+def _entry_span(view, name, indexes):
+    members = view.index["members"]
+    if view.catalog is None:
+        logical, offset, size = entry_location(name, view.read, members.__contains__, indexes)
+    else:
+        logical, offset, size = view.catalog.location(name)
+    physical = members[logical]
+    total = view.archive.spans[physical][0].file_size
+    if view.catalog is not None and total != view.catalog.sizes[logical]:
+        raise ValueError("Invalid retained entry block size")
+    if size is not None and (offset + size > total or (logical != name and total > BLOCK_LIMIT)):
+        raise ValueError("Invalid packed component entry block")
+    return physical.removeprefix("records/"), offset, total if size is None else size, total
 
 
 def _linked_signatures(rows, current, mapping, *, changed_arguments):
@@ -335,12 +375,35 @@ def _write_archive(old, part, mapping, deps, current_deps, out, *, changed_argum
     extra = {"value_parameters.json", "unified_absent_inputs.json"} & part.index["members"].keys() if additions else ()
     _write_entries(old, part, roots, old.manifest, set(mapping), new_symbols | set(additions), signatures,
                    lambda name: _native_metadata(name, old, part, mapping, sealed, additions), deps, current_deps, out,
-                   extra_tables=extra)
+                   extra_tables=extra, replacements=mapping)
+
+
+def _signature_records(old, part, signatures):
+    """Retain a verified parameter closure while all its signatures remain live."""
+    required = {"signatures/" + row["value"] + ".json" for row in signatures}
+    previous = {name for name in old.index["members"] if name.startswith("signatures/")}
+    parameters = {name for name in previous if name.startswith("signatures/parameters/")}
+    # Changing symbols, order or multiplicity cannot retire a type until the
+    # last use of a signature goes away. Only additions need new references.
+    if previous - parameters <= required:
+        inspect = required - previous
+        required.update(parameters)
+    else:
+        # A removed signature can share types with any surviving signature.
+        inspect = required.copy()
+    for name in sorted(inspect):
+        view = old if name in previous else part
+        required.update("signatures/parameters/" + digest + ".json"
+                        for digest in json.loads(view.read(name)).get("parameter_types", ()))
+    return previous, required
 
 
 def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures, metadata, deps, current_deps, out,
-                   *, extra_tables=()):
+                   *, extra_tables=(), replacements=None):
     """Seal a complete library from retained and freshly produced entry records."""
+    from taichi_forge_runtime.aot._component_storage import reuse_entry_rows
+    from taichi_forge_runtime.aot._entry_catalog import entry_name
+
     index = old.index
     old_units = {index["entries"][s] for s in removed}
     old_units.update(unit for s in removed for unit in deps["imports"][s])
@@ -353,22 +416,37 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
     elif index["entries"].keys() - deps["imports"].keys() and any(
             unit not in live for s in removed for unit in deps["imports"][s]):
         raise ValueError("Missing native import inventory for retained roots")
-    required_records = {"signatures/" + row["value"] + ".json" for row in signatures}
-    previous_records = {"signatures/" + r["value"] + ".json" for r in json.loads(old.read("unified_abi.json"))
-                        if r["key"] in removed}
+    previous_records, required_records = _signature_records(old, part, signatures)
+    prior = entry_imports(old)
+    contract_imports = {}
     for symbol in removed:
         name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
-        previous_records.update(_entry_records(old.entry_document(name)))
+        previous_records.update(prior[name])
 
     def records():
+        retained, indexes, row_cache = {}, {}, {}
+        predecessors = {entry_name(new): entry_name(original) for original, new in (replacements or {}).items()}
+
         def read_entry_document(name):
-            symbol = unquote(name[len(ENTRY_PREFIX):-5])
-            raw = part.entry_document(name) if symbol in new_symbols else old.entry_document(name)
-            required_records.update(_entry_records(raw))
+            if name in retained:
+                return old.entry_document(name)
+            raw = part.entry_document(name)
+            previous = predecessors.get(name, name)
+            if len(raw) >= 1024 and previous in prior and not prior[previous].isdisjoint(required_records):
+                raw = reuse_entry_rows(raw, old.entry_document(previous), old.read, required_records, row_cache,
+                                       part.read)
+            contract_imports[name] = _entry_records(raw)
+            required_records.update(contract_imports[name])
             return raw
 
-        ordered = [ENTRY_PREFIX + quote(s, safe="-_.") + ".json" for s in linker._ordered_entries(manifest)]
-        yield from pack_entry_blocks(ordered, read_entry_document, level=linker._COMPRESSION_LEVEL)
+        headers = entry_headers(manifest)
+        for symbol in headers:
+            name = ENTRY_PREFIX + quote(symbol, safe="-_.") + ".json"
+            if symbol not in new_symbols:
+                retained[name] = _entry_span(old, name, indexes)
+                contract_imports[name] = prior[name]
+                required_records.update(contract_imports[name])
+        yield from pack_entries(headers, roots, read_entry_document, retained=retained)
         names = (index["members"].keys() - (previous_records - required_records)) | required_records | set(extra_tables)
         for name in sorted(names):
             if not name.startswith(("component_entry_blocks/", ENTRY_PREFIX)):
@@ -384,7 +462,6 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
 
     with tempfile.TemporaryDirectory(dir=out.parent) as directory, zipfile.ZipFile(out, "w") as target:
         directory = Path(directory)
-        _stage_units(old, part, new_units, old_units - live, directory)
         bindings = {}
         for name, rows in old.index.get("value_bindings", {}).items():
             for slot, digest, symbols in rows:
@@ -407,8 +484,27 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             merge_routes(routes, removed | new_symbols, current_routes, new_symbols, implementations,
                          sealed=getattr(part, "sealed_call_sites", (None, {})))
             part.linked_value_types = value_types(routes)
+        from taichi_forge_runtime.aot._native_records import read_imports
+
+        # Retain native-only accessors. New and replaced roots must come from
+        # the incoming slice, even when an entry keeps the same symbol.
+        imports = read_imports(old.archive.source, index["entries"])
+        for symbol, unit in roots.items():
+            source = current_deps if symbol in new_symbols else deps
+            if symbol in source["imports"]:
+                imports[unit] = source["imports"][symbol]
+        from ._value_functions import restore_direct_units, superseded_units
+
+        fresh, defaults = {}, {}
+        if part.value_edits:
+            fresh, defaults = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
+        restore_direct_units(routes, implementations, old.archive, defaults)
+        retired = superseded_units(roots, imports, routes, implementations)
+        _stage_units(old, part, (new_units | defaults.keys()) - retired, (old_units - live) | retired,
+                     directory, defaults)
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
-                              value_routes=routes, implementations=implementations)
+                              value_routes=routes, implementations=implementations, fresh_values=fresh,
+                              root_imports=imports, entry_imports=contract_imports)
 
 
 def link_replacements(old, part, mapping, targets, changed_modules, out, deps, current_deps, *, sealed=(), additions=()):
@@ -458,4 +554,4 @@ def link_replacements(old, part, mapping, targets, changed_modules, out, deps, c
         shutil.copyfile(src, dest)
     _write_archive(old, part, mapping, deps, current_deps, out / "code.tcm",
                    changed_arguments=changed_arguments, sealed=sealed, additions=additions)
-    return write_linked_manifest(old.document, old.manifest, out)
+    return write_linked_manifest(old, old.manifest, out)

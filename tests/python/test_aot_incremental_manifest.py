@@ -89,3 +89,92 @@ def test_binding_recipes_share_rules_without_sharing_mutable_state():
     row["captures"][0]["dtype"] = "i32"
     with pytest.raises(ValueError, match="numerical parameter contract"):
         _entry_contract(manifest, "0")
+
+
+def test_retained_rules_are_remapped_once_per_pool(monkeypatch):
+    from collections import Counter
+    from taichi_forge_runtime.aot import _package_manifest as storage
+
+    def package(prefix):
+        rule = {"paths": {prefix + str(k): [k] for k in range(400)}}
+        entries = {str(i): dict(admission=rule) for i in range(64)}
+        bindings = {"alias": dict(code="1", admission=rule)}
+        return dict(version=98, entries=entries, entry_bindings=bindings)
+
+    left, right = package("a"), package("b")
+    first = decode_manifest(encode_manifest(left))
+    second = decode_manifest(encode_manifest(right))
+    pieces = storage._EntryRecords.pieces
+    visits = Counter()
+
+    def count(table, index):
+        visits[id(table._recipes), index] += 1
+        return pieces(table, index)
+
+    monkeypatch.setattr(storage._EntryRecords, "pieces", count)
+    first["entries"].headers["0"]["definition"] = "edited"
+    left["entries"]["0"]["definition"] = "edited"
+    assert encode_manifest(first) == encode_manifest(left)
+    assert list(visits.values()) == [1]
+    visits.clear()
+    first["entry_bindings"] = second["entry_bindings"]
+    left["entry_bindings"] = right["entry_bindings"]
+    assert encode_manifest(first) == encode_manifest(left)
+    assert list(visits.values()) == [1, 1]
+    assert not first["entries"]._cache and not first["entry_bindings"]._cache
+
+
+def test_compact_manifest_checks_unselected_fragment_references_before_use():
+    import pytest
+
+    for invalid in (False, True, 0.0, -1, 2, "1", None):
+        pool = dict(version=98, fragments=["{", "}"], recipes=[[0, 1], [0, invalid]])
+        document = dict(version=99, entries={"used": {"admission": 0}}, entry_contract_records=pool)
+        with pytest.raises(ValueError, match="fragment reference"):
+            decode_manifest(document)
+
+
+def test_open_validates_shared_binding_sections_without_retaining_rows(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    import pytest
+    from taichi_forge_runtime.aot._package import LoadedPackage
+
+    (tmp_path / "host").mkdir()
+    files = {}
+    for name in ("code.tcm", "host/__init__.py"):
+        (tmp_path / name).write_bytes(b"")
+        files[name] = hashlib.sha256(b"").hexdigest()
+    runtime = SimpleNamespace(arch="x64", load_module=lambda _: object())
+
+    def manifest(rule='{"paths":{"body":[]}}', version=106):
+        return decode_manifest(dict(
+            version=99, kind="forge_definition_package_prototype", target="x64", files=files,
+            entries={"physical": dict(symbol="physical", arguments=[], captures=[], dependencies=1)},
+            entry_bindings={str(i): dict(code="physical", admission=0) for i in range(256)},
+            entry_contract_records=dict(version=version, fragments=[rule, "{}"], recipes=[[0], [1]]),
+            owners={}, field_groups={},
+        ))
+
+    for version in (98, 106):
+        doc = manifest(version=version)
+        rows = doc["entry_bindings"]
+        visits = []
+        pieces = rows.pieces
+        monkeypatch.setattr(rows, "pieces", lambda i: visits.append(i) or pieces(i))
+        package = LoadedPackage(runtime, tmp_path, _projection=doc)
+        assert visits == [0]
+        assert not rows._cache and not doc["entries"]._cache
+        rows["1"]["admission"]["paths"].clear()
+        assert rows["2"]["admission"]["paths"] == {"body": []}
+        assert package.manifest["entry_bindings"]["1"]["admission"]["paths"] == {}
+
+    with pytest.raises(ValueError, match="contract object"):
+        LoadedPackage(runtime, tmp_path, _projection=manifest("[]"))
+    with pytest.raises(ValueError, match="static assertions"):
+        LoadedPackage(runtime, tmp_path, _projection=manifest('{"static_assertions":[1]}', 105))
+    broken = manifest(version=98)
+    broken["entries"].headers["physical"]["dependencies"] = 999
+    with pytest.raises(ValueError, match="contract reference"):
+        LoadedPackage(runtime, tmp_path, _projection=broken)

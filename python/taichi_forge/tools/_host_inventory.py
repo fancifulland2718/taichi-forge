@@ -179,6 +179,9 @@ def _import_requests(tree, name, package, *, initializer, runtime_only):
                         requests.append(("import_parent", parent, line, lazy))
                         parent = parent.rpartition(".")[0]
         elif isinstance(node, ast.ImportFrom):
+            if node.level and package is None:
+                requests.append(("relative", "." * node.level + (node.module or ""), line, lazy))
+                continue
             base = (importlib.util.resolve_name("." * node.level + (node.module or ""), package)
                     if node.level else node.module)
             if base and base != "__future__":
@@ -199,6 +202,8 @@ def _import_requests(tree, name, package, *, initializer, runtime_only):
                 continue
             target = node.args[0].value
             if target.startswith("."):
+                if package is None:
+                    continue
                 anchor = (node.args[1] if len(node.args) > 1 else
                           next((k.value for k in node.keywords if k.arg == "package"), None))
                 if isinstance(anchor, ast.Name) and anchor.id in ("__name__", "__package__"):
@@ -323,6 +328,75 @@ def audit_source_imports(available, *, roots=(), selected=None, aliases=None, in
     )
 
 
+def audit_public_imports(consumers, exports, *, retained=(), host_modules=()):
+    """Compare absolute consumer imports with one explicit pure AOT distribution.
+
+    Inspect only the consumer files. Imports inside a projected Host module
+    use its private closure and must not become public requirements.
+    """
+    parents = set()
+    names = {}
+    for public, source in exports.items():
+        names.setdefault(source, []).append(public)
+        parent = public.rpartition(".")[0]
+        while parent:
+            parents.add(parent)
+            parent = parent.rpartition(".")[0]
+    namespaces = parents.difference(exports)
+    claimed = {name.partition(".")[0] for name in exports}
+    retained, host_modules = set(retained), set(host_modules)
+    sites, blocked, review = [], [], []
+    for path in consumers:
+        tree = ast.parse(Path(path).read_bytes(), filename=str(path))
+        requests = _import_requests(tree, None, None, initializer=False,
+                                    runtime_only="typing" not in claimed | host_modules)
+        for operation, target, line, _ in requests:
+            site = dict(file=str(path), line=line, kind=operation, requested=target)
+            if operation == "import_parent":
+                continue
+            if operation in ("dynamic", "relative", "wildcard"):
+                review.append(site)
+                continue
+            if operation == "from_member":
+                parent, _, member = target.rpartition(".")
+                # Only a synthetic namespace resolves members exclusively
+                # as public children. A real module can provide attributes,
+                # re-exports and lazy values even without a child route.
+                if parent not in namespaces or member.startswith("__"):
+                    if parent in exports or parent in namespaces:
+                        review.append(site)
+                    continue
+            site.update(host_file=target in host_modules, retained=target in retained)
+            if target in exports:
+                site.update(owner="distribution", source=exports[target])
+            elif target in namespaces:
+                site.update(owner="namespace")
+            elif target.partition(".")[0] in claimed:
+                site.update(owner="blocked", aliases=sorted(names.get(target, ())))
+                blocked.append(site)
+                continue
+            else:
+                # Normal Python import resolution is outside this audit.
+                site.update(owner="python")
+            sites.append(site)
+    return dict(coverage="One explicit pure AOT distribution. Static consumer sites only. "
+                         "Optional branches may not run. Check attributes, dynamic imports and Python paths separately.",
+                imports=sites, blocked=blocked, review=review)
+
+
+def _audit_release(spec, directory, consumers):
+    from taichi_forge_runtime.aot import open_indexed_library
+
+    library = open_indexed_library(directory)
+    base = library.discovery_manifest(library.document["targets"][0])
+    contract = base.get("distribution")
+    if not contract or contract["visibility"] != "explicit":
+        raise ValueError("Expected an explicit indexed distribution")
+    _, modules, _, _ = read_spec(spec)
+    return audit_public_imports(consumers, contract["exports"], retained=base["application_modules"],
+                                host_modules=modules)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--spec", required=True)
@@ -333,7 +407,15 @@ def main(argv=None):
     parser.add_argument(
         "--fail-on-missing", action="store_true", help="Return 1 for missing or unresolved local imports"
     )
+    parser.add_argument("--library", help="Check consumers against one explicit indexed AOT distribution")
+    parser.add_argument("--consumer", action="append", help="Python client file to inspect without running it")
     args = parser.parse_args(argv)
+    if args.library or args.consumer:
+        if not (args.library and args.consumer) or args.root or args.source_root:
+            parser.error("Use --library and --consumer together without --root or --source-root")
+        report = _audit_release(args.spec, args.library, args.consumer)
+        print(json.dumps(report, indent=2, ensure_ascii=True))
+        return int(args.fail_on_missing and bool(report["blocked"]))
     report = audit_imports(args.spec, source_root=args.source_root, roots=args.root)
     print(json.dumps(report, indent=2, ensure_ascii=True))
     return int(args.fail_on_missing and bool(report["missing_modules"] or report["unresolved_local_imports"]))

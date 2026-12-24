@@ -10,6 +10,7 @@ import json
 import zlib
 from collections.abc import Mapping
 from copy import copy
+from functools import lru_cache
 
 
 _SECTIONS = ("admission", "dependencies")
@@ -57,12 +58,10 @@ def encode_manifest(manifest):
     """Select compact storage when its table and references pay for themselves."""
     fragments = {}
     recipes = {}
-    original = zlib.compressobj(1)
-    original_size = 0
+    retained = {}
     references = []
 
     def encode_table(records, sections):
-        nonlocal original_size
         headers = {}
         lazy = isinstance(records, _EntryRecords)
         for symbol, entry in (records.headers if lazy else records).items():
@@ -71,7 +70,15 @@ def encode_manifest(manifest):
             header = entry.copy()
             for field in sections:
                 section = entry.get(field)
+                source = None
                 if lazy and type(section) is int:
+                    # Entries and logical bindings may share a pool. Independent
+                    # relink inputs can also use the same number for different rules.
+                    source = (id(records._recipes), section)
+                    if source in retained:
+                        header[field] = retained[source]
+                        references.append(header[field])
+                        continue
                     # Retained declarations already have ordered fragments.
                     pieces = records.pieces(section)
                 elif isinstance(section, dict) and section:
@@ -85,7 +92,8 @@ def encode_manifest(manifest):
                 index = recipes.setdefault(recipe, len(recipes))
                 header[field] = index
                 references.append(index)
-                original_size += len(original.compress("".join(pieces).encode("ascii")))
+                if source is not None:
+                    retained[source] = index
             headers[symbol] = header
         return headers
 
@@ -96,7 +104,19 @@ def encode_manifest(manifest):
         return materialize_manifest(manifest)
     pool = dict(version=manifest["version"], fragments=list(fragments), recipes=[list(recipe) for recipe in recipes])
     storage_cost = len(zlib.compress(_json({_POOL: pool, "references": references}).encode("ascii"), 1))
-    if storage_cost >= original_size + len(original.flush()):
+    # Preserve the original, order-sensitive compression comparison. Cache
+    # only a small working set of joined rules and stop once compact wins.
+    @lru_cache(maxsize=8)
+    def encoded(index):
+        return "".join(pool["fragments"][i] for i in pool["recipes"][index]).encode("ascii")
+
+    original = zlib.compressobj(1)
+    original_size = 0
+    for index in references:
+        original_size += len(original.compress(encoded(index)))
+        if original_size > storage_cost:
+            break
+    if original_size <= storage_cost and storage_cost >= original_size + len(original.flush()):
         return materialize_manifest(manifest)
     return {**manifest, **tables, "version": _STORAGE_VERSION, _POOL: pool}
 
@@ -109,9 +129,13 @@ class _EntryRecords(Mapping):
         fragments = pool["fragments"]
         if not isinstance(fragments, list) or not all(type(x) is str for x in fragments):
             raise ValueError("Invalid package contract fragments")
+        limit = len(fragments)
         for recipe in pool["recipes"]:
-            if not isinstance(recipe, list) or not all(type(i) is int and 0 <= i < len(fragments) for i in recipe):
+            if not isinstance(recipe, list):
                 raise ValueError("Invalid package contract fragment reference")
+            for i in recipe:
+                if type(i) is not int or not 0 <= i < limit:
+                    raise ValueError("Invalid package contract fragment reference")
         self._fragments = fragments
         self._recipes = pool["recipes"]
 
@@ -135,6 +159,13 @@ class _EntryRecords(Mapping):
             raise ValueError("Expected a definition package contract object")
         return value
 
+    def validation_reader(self, *, check_only=False):
+        """Return a reader scoped to one read-only admission scan."""
+        return self.section
+
+    def _binding_captures(self, index):
+        return self.section(index, list)
+
     def binding_header(self, symbol):
         # Linking needs code and capture slots, but not the admission tree.
         if symbol in self._cache:
@@ -143,7 +174,7 @@ class _EntryRecords(Mapping):
         if not isinstance(row, dict):
             raise ValueError("Invalid logical entry binding")
         if type(row.get("captures")) is int:
-            row["captures"] = self.section(row["captures"], list)
+            row["captures"] = self._binding_captures(row["captures"])
         index = row.get("admission")
         if type(index) is int:
             if not 0 <= index < len(self._recipes):
@@ -225,6 +256,42 @@ def entry_dependencies(manifest, exclude=()):
             dependencies = entries.section(dependencies)
         if dependencies:
             yield dependencies
+
+
+def checked_admissions(records, *, check_only=False):
+    """Check the same sections as values() without retaining every logical row.
+
+    A pool index is local to the table and may occur with different expected
+    types. Decoded or replaced rows always participate with their live values.
+    In check-only mode exhaust the scan without yielding admission objects.
+    """
+    if not isinstance(records, _EntryRecords):
+        for row in records.values():
+            value = row.get("admission")
+            if not check_only:
+                yield value
+        return
+    read = records.validation_reader(check_only=check_only)
+    seen = set()
+    for symbol, header in records.headers.items():
+        if symbol in records._cache:
+            value = records._cache[symbol].get("admission")
+            if not check_only:
+                yield value
+            continue
+        for field in records._sections:
+            value = header.get(field)
+            expected = list if field == "captures" else dict
+            if type(value) is int:
+                key = field, value
+                if key in seen:
+                    continue
+                seen.add(key)
+                value = read(value, expected)
+            elif value is not None and not isinstance(value, expected):
+                raise ValueError("Invalid package entry contract reference")
+            if field == "admission" and not check_only:
+                yield value
 
 
 def materialize_manifest(manifest):

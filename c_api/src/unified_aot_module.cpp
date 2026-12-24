@@ -335,12 +335,46 @@ class SelectedDirectory final : public VirtualDir {
       throw aot::ArtifactLoadError("Changed unified LLVM numerical unit " + digest);
     return bytes;
   }
-  std::string signature(const std::string &name) const {
+  std::shared_ptr<const LLVM::UnifiedSignature> signature(const std::string &name) const {
     const auto &digest = signatures.at(name);
+    std::lock_guard<std::mutex> lock(signature_mutex_);
+    const bool cache = is_immutable();
+    auto found = decoded_.find(digest);
+    if (found != decoded_.end())
+      return found->second;
     auto bytes = read(*this, "signatures/" + digest + ".json");
-    if (direct_ && LLVM::aot_artifact_sha256(bytes) != digest)
+    if (LLVM::aot_artifact_sha256(bytes) != digest)
       throw aot::ArtifactLoadError("Changed unified LLVM entry signature");
-    return bytes;
+    auto result = std::make_shared<LLVM::UnifiedSignature>();
+    result->digest = digest;
+    auto &description = result->description;
+    description = liong::json::parse_complete(bytes);
+    if (description.obj.inner.count("parameter_types")) {
+      const auto &types = description["parameter_types"];
+      if (!types.is_arr())
+        throw aot::ArtifactLoadError("Invalid unified parameter dictionary");
+      for (const auto &ref : types.elems()) {
+        const auto &key = string_value(ref);
+        if (!is_digest(key))
+          throw aot::ArtifactLoadError("Invalid unified parameter digest");
+        auto parameter = parameters_.find(key);
+        if (parameter != parameters_.end()) {
+          result->parameters.push_back(parameter->second);
+          continue;
+        }
+        auto raw = read(*this, "signatures/parameters/" + key + ".json");
+        if (LLVM::aot_artifact_sha256(raw) != key)
+          throw aot::ArtifactLoadError("Changed unified parameter description");
+        auto value = std::make_shared<CallableBase::Parameter>();
+        liong::json::deserialize(liong::json::parse_complete(raw), *value, true);
+        if (cache)
+          parameters_.emplace(key, value);
+        result->parameters.push_back(std::move(value));
+      }
+    }
+    if (cache)
+      decoded_.emplace(digest, result);
+    return result;
   }
   std::map<std::string, std::string> entries, signatures;
   const std::map<std::string, std::string> &bindings(const std::string &name) const {
@@ -362,6 +396,9 @@ class SelectedDirectory final : public VirtualDir {
     return it == absent_inputs_.end() ? empty : it->second;
   }
  private:
+  mutable std::mutex signature_mutex_;
+  mutable std::map<std::string, std::shared_ptr<const CallableBase::Parameter>> parameters_;
+  mutable std::map<std::string, std::shared_ptr<const LLVM::UnifiedSignature>> decoded_;
   bool direct_{false};
   std::map<std::string, std::vector<int>> absent_inputs_;
   std::shared_ptr<const VirtualDir> archive_;
@@ -370,6 +407,11 @@ class SelectedDirectory final : public VirtualDir {
 
 using Facts = std::map<std::vector<int>, int>;
 using LayoutWords = std::map<uint32_t, uint32_t>;
+
+struct SpecializationReads {
+  std::set<std::vector<int>> paths;
+  std::map<int, LLVM::UnifiedArgumentReads::Guard> guards;
+};
 
 // A control-flow specialization produces one shader interface. Only the
 // layout words that its tasks actually bind distinguish subsequent variants.
@@ -554,7 +596,8 @@ class UnifiedModule final : public aot::Module {
   aot::Kernel *specialize_kernel(aot::Kernel &kernel, LaunchContextBuilder &context,
                                  const std::vector<uint32_t> &indices,
                                  const std::vector<uint32_t> &) override {
-    const auto &reads = specialization_reads_.at(kernel.name);
+    const auto &inputs = specialization_reads_.at(kernel.name);
+    const auto &reads = inputs.paths;
     // Only read the paths found in the unbound IR. An arbitrary array can
     // have shape and stride slots in its ABI without using them as constants.
     Facts facts;
@@ -570,6 +613,14 @@ class UnifiedModule final : public aot::Module {
       std::vector<int> path{int(index)};
       if (reads.count(path))
         bind(path);
+    }
+    // A live (unselected) predicate may change between submissions. Only
+    // omit a constant when this specialization fixes its branch as dead.
+    for (const auto &[slot, guard] : inputs.guards) {
+      const auto &[predicate, nonzero] = guard;
+      auto value = facts.find({predicate});
+      if (value != facts.end() && (value->second != 0) != nonzero)
+        facts.erase({slot});
     }
     for (const auto &path : reads) {
       // A root scalar is eligible only when explicitly selected above.
@@ -752,16 +803,16 @@ class UnifiedModule final : public aot::Module {
     const auto &absent = directory_.absent_inputs(name);
     auto read_source = [&] {
       return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
-          signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); },
+          *signature, {}, caps, [this](const std::string &hash) { return directory_.unit(hash); },
           trees, absent, nullptr, directory_.identity(name),
           directory_.bindings(name), library_->product_mode(cfg));
     };
     // Direct calls use the verified generic interface as well. A different
     // cache key retains its dynamic arguments instead of a bound fact set.
-    if (arch() == Arch::vulkan && trees.empty() && directory_.is_immutable() &&
-        absent.empty() && cfg.offline_cache && !cfg.print_ir) {
+    if (trees.empty() && directory_.is_immutable() && absent.empty() && !cfg.print_ir &&
+        (arch_is_cpu(arch()) || (arch() == Arch::vulkan && cfg.offline_cache))) {
       auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
-                                                 signature, {}, caps, trees);
+                                                 *signature, {}, caps, trees);
       return program.compile_kernel_execution_handle(cfg, caps, *kernel, read_source);
     }
     auto kernel = read_source();
@@ -832,7 +883,7 @@ class UnifiedModule final : public aot::Module {
       const auto signature = directory_.signature(name);
       bool needs_binding = false;
       auto generic = LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(directory_.entries.at(name)),
-          signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
+          *signature, {}, target_caps, [this](const std::string &digest) { return directory_.unit(digest); },
           storage(name), directory_.absent_inputs(name), &needs_binding, directory_.identity(name),
           directory_.bindings(name), library_->product_mode(cfg));
       return program.unified_kernel_affine_arguments(cfg, target_caps, *generic);
@@ -873,7 +924,7 @@ class UnifiedModule final : public aot::Module {
     TI_COMPILE_PROFILER("cpp.unified.prepare.compile");
     auto &program = runtime_.get_unified_compiler();
     auto signature = directory_.signature(name);
-    auto options = liong::json::parse(signature);
+    const auto &options = signature->description;
     CompileConfig cfg = program.compile_config();
     cfg.fast_math = bool(options["fast_math"]);
     cfg.debug = bool(options["debug"]);
@@ -900,24 +951,36 @@ class UnifiedModule final : public aot::Module {
     const auto &absent = directory_.absent_inputs(name);
     const auto trees = storage(name);
     cfg.llvm_aot_relocatable_roots = !trees.empty();
+    std::string bitcode;
+    auto root = [&]() -> const std::string & {
+      if (bitcode.empty())
+        bitcode = directory_.root_unit(digest);
+      return bitcode;
+    };
     auto read_source = [&] {
-      return LLVM::read_bound_unified_kernel(program, name, directory_.root_unit(digest),
-          signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
+      return LLVM::read_bound_unified_kernel(program, name, root(),
+          *signature, facts, caps, [this](const std::string &hash) { return directory_.unit(hash); }, trees,
           absent, unbound ? &needs_bound_device : nullptr, directory_.identity(name),
           directory_.bindings(name), library_->product_mode(cfg));
     };
-    const bool immutable_vulkan = arch() == Arch::vulkan &&
-        directory_.is_immutable() && absent.empty() && !cfg.print_ir;
+    const bool inspectable = directory_.is_immutable() && absent.empty() && !cfg.print_ir;
+    const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
-    if (!unbound && immutable_vulkan && cfg.offline_cache)
+    // Lookup already verified the immutable closure for this module. Probe
+    // the CPU compiler's in-memory key (including selected helpers, ABI and
+    // bound facts) before expanding it again. Storage and unavailable inputs
+    // still require instance-specific validation. Launch state stays local.
+    const bool reusable_cpu = arch_is_cpu(arch()) && inspectable && trees.empty();
+    if (!unbound && (reusable_cpu || (immutable_vulkan && cfg.offline_cache)))
       restore_source = read_source;
     auto declare = [&] {
       return LLVM::declare_unified_kernel(program, name, directory_.identity(name),
-                                          signature, facts, caps, trees);
+                                          *signature, facts, caps, trees);
     };
     std::unique_ptr<Kernel> kernel;
     if (unbound) {
-      auto &reads = specialization_reads_[name];
+      auto &inputs = specialization_reads_[name];
+      auto &reads = inputs.paths;
       auto &layout_reads = layout_reads_[name];
       const bool descriptor_offsets = arch() == Arch::vulkan &&
           !caps.get(DeviceCapability::spirv_has_physical_storage_buffer);
@@ -960,16 +1023,22 @@ class UnifiedModule final : public aot::Module {
       };
       // A verified immutable closure can describe an unbound call without
       // building the full numerical IR. Materialize only on a target miss.
-      if (immutable_vulkan && trees.empty()) {
+      if (inspectable && trees.empty()) {
         LLVM::UnifiedArgumentReads ports;
-        if (LLVM::inspect_unified_arguments(name, directory_.root_unit(digest), caps,
+        // LLVM leaf kernels have no helper expansion to avoid. The string
+        // table is only a cost hint; the reader verifies all actual calls.
+        if ((immutable_vulkan || root().find("forge.fn.") != std::string::npos) &&
+            LLVM::inspect_unified_arguments(name, root(), arch(), caps,
                 [this](const std::string &hash) { return directory_.unit(hash); },
                 directory_.bindings(name), ports)) {
           auto declaration = declare();
           note_gradients(*declaration);
           ArrayPaths proven;
-          for (int slot : ports.scalars)
+          for (const auto &[slot, guard] : ports.scalars) {
             reads.insert({slot});
+            if (guard)
+              inputs.guards.emplace(slot, *guard);
+          }
           for (const auto &[slot, array] : ports.arrays) {
             const auto it = declaration->nested_parameters.find({slot});
             TI_ERROR_IF(it == declaration->nested_parameters.end(),
@@ -985,7 +1054,8 @@ class UnifiedModule final : public aot::Module {
             for (const auto &[ndim, grad, affine] : array.addresses) {
               TI_ERROR_IF(ndim != rank, "Invalid unified array rank");
               note_descriptor({slot}, grad);
-              note_layout({slot}, ndim, affine);
+              if (arch() == Arch::vulkan)
+                note_layout({slot}, ndim, affine);
               supported &= affine;
             }
             if (supported)
@@ -1098,7 +1168,7 @@ class UnifiedModule final : public aot::Module {
   std::vector<int> physical_trees_;
   std::vector<LLVM::SNodeTreeLayout> llvm_layouts_;
   std::atomic<bool> used_{false};
-  std::map<std::string, std::set<std::vector<int>>> specialization_reads_;
+  std::map<std::string, SpecializationReads> specialization_reads_;
   std::map<std::string, std::map<std::vector<int>, std::optional<int>>> first_dispatch_counts_;
   std::map<std::string, std::set<std::vector<int>>> layout_reads_;
   std::map<std::string, std::set<std::vector<int>>> descriptor_reads_;

@@ -33,17 +33,21 @@ def affected_entries(manifest, deps, kernels, helpers):
     return {s: entries[s]["definition"] for s in sorted(symbols)}
 
 
-def unreferenced_helpers(manifest, deps, candidates):
-    """Names without device users in the published baseline, including rejected choices."""
+def unreferenced_helpers(manifest, deps, candidates, *, removed=()):
+    """Names without surviving device users, including rejected choices."""
     if not candidates or deps["uncaptured_imports"] != [] or deps["unreplayable_callables"] is None:
         return set()
-    remaining = set(candidates).difference(deps["users"], deps["rejected"], deps["unreplayable_callables"],
+    remaining = set(candidates).difference(deps["rejected"], deps["unreplayable_callables"],
                                            manifest.get("function_entries", {}), manifest["closure_entries"])
-    for entry in entry_headers(manifest).values():
+    remaining = {name for name in remaining if name not in deps["users"]
+                 or (deps["users"][name] and set(deps["users"][name]).issubset(removed))}
+    for symbol, entry in entry_headers(manifest).items():
+        if symbol in removed:
+            continue
         if not remaining or "dependencies" not in entry:
             return set()
         remaining.difference_update(entry["definitions"])
-    for dependencies in entry_dependencies(manifest):
+    for dependencies in entry_dependencies(manifest, exclude=removed):
         remaining.difference_update(".".join(ref[:2]) for refs in dependencies.values() for _, ref in refs)
         if not remaining:
             break
@@ -227,6 +231,50 @@ def _entry_dependencies(entry, helpers):
     return dependencies
 
 
+def _same_call_dependencies(old, part, left, right, helpers):
+    """Compare a rebuilt entry with the implementations its predecessor actually used."""
+    prior = _entry_dependencies(left, helpers)
+    current = _entry_dependencies(right, helpers)
+    if prior == current:
+        return True
+    # Only a standalone value edit leaves the producer's source observation
+    # behind. Keep lexical names, order, receiver bindings and all other facts.
+    if (helpers or getattr(part, "sealed_call_sites", None)
+            or old.index["version"] != 5 or part.index["version"] != 5):
+        return False
+    before = prior.pop("functions", ())
+    after = current.pop("functions", ())
+    if prior != current or len(before) != len(after):
+        return False
+    changed = set()
+    for (alias, a), (other, b) in zip(before, after):
+        if alias != other:
+            return False
+        if a == b:
+            continue
+        if len(a) != 3 or len(b) != 3 or a[:2] != b[:2]:
+            return False
+        changed.add(".".join(a[:2]))
+    if not changed:
+        return False
+
+    def calls(view, entry):
+        symbol = entry["symbol"]
+        row = view.library.implementations(entry["definition"], symbol=symbol)[symbol]
+        return [call for call in row["calls"] if call["helper"] in changed]
+
+    previous = calls(old, left)
+    incoming = calls(part, right)
+    redirected = {c["helper"] for c in previous if c["original"] != c["selected"]}
+    if redirected != changed or any(c["original"] != c["selected"] for c in incoming):
+        return False
+
+    def active(rows):
+        return sorted((c["helper"], c["signature"], c["selected"]) for c in rows)
+
+    return active(previous) == active(incoming)
+
+
 def _public_variants(view, definitions, deps, kernels):
     paths = _selection_paths(view.manifest, set(definitions))
     variants = {}
@@ -282,7 +330,7 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             if _same_field_slots(left["captures"], right["captures"], schema):
                 replaced.add("captures")
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
-                or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)
+                or not _same_call_dependencies(old, part, left, right, helpers)
                 or new != s and new in old.manifest["entries"]):
             raise SliceUnavailable("Changed entry binding: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

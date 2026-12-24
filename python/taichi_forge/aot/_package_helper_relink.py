@@ -115,8 +115,14 @@ def method_call_key(function, args, context, state):
         return None
 
 
+def value_proof(ref, syntax, variants):
+    """Bind one independent definition to all its published typed units."""
+    return value_digest((ref, _syntax_key(syntax), sorted(variants.items())))
+
+
 class HelperRelinker:
-    def __init__(self, workspace, syntax, files):
+    def __init__(self, workspace, syntax, files, *, value_proofs=None):
+        self.value_proofs = value_proofs.copy() if isinstance(value_proofs, dict) else {}
         self.workspace = workspace
         self.syntax = syntax
         self.files = files
@@ -188,16 +194,19 @@ class HelperRelinker:
             source, _ = _syntax(wrapper._definition, self.syntax, portable=True)
             ref = _definition(wrapper.func)
             variants = sorted({(abi, digest) for _, abi, digest in calls})
-            for abi, digest in variants:
-                if digest:
-                    key = ref, _syntax_key(source), abi
-                    if self.compiled.setdefault(key, digest) != digest:
-                        self.compiled[key] = None
+            self._remember_variants(ref, source, variants)
             (method_records if ident in methods else records).append([ref, source, variants])
         if method_records:
             facts["method_units"] = sorted(method_records)
             self._record_method_calls(facts)
         return sorted(records)
+
+    def _remember_variants(self, ref, source, variants):
+        for abi, digest in variants:
+            if digest:
+                key = tuple(ref), _syntax_key(source), abi
+                if self.compiled.setdefault(key, digest) != digest:
+                    self.compiled[key] = None
 
     def _record_method_calls(self, facts):
         calls = {abi: self.method_calls[abi] for _, _, variants in facts.get("method_units", ())
@@ -231,6 +240,22 @@ class HelperRelinker:
             self.offsets[digest] = {}
         return digest
 
+    def _reuse_published(self, ref, syntax):
+        name = ".".join(ref[:2])
+        proof = self.value_proofs.get(name)
+        if not proof or not (self.workspace / "baseline.tcm").is_file():
+            return
+        if "value_implementations.json" not in self.baseline.spans:
+            return
+        variants = self._published.get(name)
+        if variants and proof == value_proof(ref, syntax, variants):
+            self._remember_variants(ref, syntax, variants.items())
+            del self.value_proofs[name]
+
+    @cached_property
+    def _published(self):
+        return json.loads(self.baseline.source.read("value_implementations.json"))
+
     def changes(self, facts, code, binding=None):
         """Commit substitutions only when every edited callee has a compatible implementation."""
         if not self.compiled and binding is None:
@@ -246,6 +271,8 @@ class HelperRelinker:
             current_key = _syntax_key(current_syntax)
             if new == tuple(old) and current_key == _syntax_key(syntax):
                 continue
+            if self.value_proofs and binding is not None and row not in methods:
+                self._reuse_published(new, current_syntax)
             successors = []
             for variant in variants:
                 abi, unit = variant
@@ -375,7 +402,12 @@ class HelperRelinker:
                 facts["method_calls"] = {abi: call for abi, call in facts["method_calls"].items() if abi in active}
         return True
 
-    def retain(self, native, previous, current):
+    def retain(self, native, previous, current, *, restored_leaves=()):
+        # A validated restored caller proves the same independent value bodies
+        # as a freshly emitted one. Never infer a contextual method from it.
+        for ref, source, variants in restored_leaves:
+            if all(unit in native["imports"] for _, unit in variants):
+                self._remember_variants(ref, source, variants)
         for unit in (native["unit"], *native["imports"]):
             if unit in current:
                 continue

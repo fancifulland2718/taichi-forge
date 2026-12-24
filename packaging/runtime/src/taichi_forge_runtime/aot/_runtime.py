@@ -1232,7 +1232,9 @@ class Module(_Resource):
             relative = "component_entries/" + quote(name, safe="-_.") + ".json"
             with _document_reader(self._source_path, module=self) as read:
                 document = json.loads(read(relative), object_pairs_hook=_unique_record_fields)
-                value = decode_entry_document(document, read)
+                if not hasattr(self, "_entry_row_cache"):
+                    self._entry_row_cache = {}
+                value = decode_entry_document(document, read, row_cache=self._entry_row_cache)
             if value.get("version") != 1 or value.get("entry") != name:
                 raise ValueError("Unknown or mismatched component entry contract")
             return value

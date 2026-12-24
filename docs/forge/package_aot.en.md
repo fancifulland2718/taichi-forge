@@ -41,6 +41,10 @@ For incremental exports, keep the previous output and select a new destination. 
 
 With `source_root` and a directory cache, unified exports use the last successful build record by default. An unchanged tree, compiler and request can reuse the package before declaration analysis. Local changes first select affected functions and entries. Adding or removing a module in an isolated, fully exported subpackage can rebuild just that subtree and relink it. Shared dependencies and resource changes can widen the scope. Set `TI_AOT_BUILD_LOG=1` to see the selected path and timings.
 
+When switching configurations, retain a separate output directory for each one. The frozen index checks the latest build and up to three earlier receipts. It verifies the requested tree or copies a retained tree to a fresh destination while checking file digests. The index keeps build metadata and producer references. It cannot restore deleted outputs on its own. Eviction leaves application directories untouched. Local edits still use the latest published baseline.
+
+The producer keeps a complete current declaration file. When a new build is published, the index can store older declarations of at least 1 MiB as exact byte ranges from a retained file plus the remaining bytes, if this saves space. A whole-package hit does not expand them. The first edit after a switch can reconstruct a file and checks its digest against the receipt before reuse. A missing or damaged reference invalidates that shortcut. Before evicting a referenced file, the index restores any surviving records that depend directly on it. These files stay in the build cache.
+
 Direct reuse assumes deterministic inputs from the source tree and active Forge toolchain. Keep the cache and output outside that tree. Use the explicit recipe below for additional configuration files, external installations or generators.
 
 The frozen cache ignores the scratch directory variables `TEMP`, `TMP` and `TMPDIR`, and the stream encoding `PYTHONIOENCODING`. Workers still inherit these settings. If your generator uses any of them to select content, include the values in the recipe's `settings` and declare the files it reads in `inputs`.
@@ -68,9 +72,30 @@ The factory tracks the interpreter, Forge, visible `site-packages`, explicit `PY
 
 The exporter checks the requested roots, targets, capabilities and compile options. A shared calculation can use an ordinary module-level `@ti.func`, for example `step(alpha: ti.f32) -> ti.f32` returning `alpha * 0.5`. When the unified library stores that function separately and records its typed calls, changing the factor compiles one replacement per concrete signature and reuses the caller entries. A new independent kernel can establish the first such call during an incremental export. The resulting package is the baseline for the next edit.
 
+Suppose the library already contains a separately compiled `geometry.point` function. To use it in an existing module-level kernel in `sampling`, add `from geometry import point as make_point` on its own line and call `make_point` in the kernel. Adding or removing this import and its calls can rebuild just the affected independent kernels when the module inventory stays fixed, only those kernels use the binding, and the producer can verify their typed calls. The exporter checks the source import graph again. Use `consumers("geometry.point")` to find the current callers. Other readers of the name, inlined calls or missing dependency records may require a wider build.
+
+The indexed build cache can restrict declaration records for local relinking to the sources visited by the export and the projected Host modules. Input validation still covers the full declared recipe. Changes to inputs outside the package can also invalidate a retained result.
+
 For a device method that reads fields through `self`, the captured resources are also part of its call interface. For supported floating-point coefficient edits to an independently stored `@ti.func` or `@ti.real_func` method, the unified producer can compile the body using its recorded argument types, return types and field bindings, then relink existing entries. Changing the field being read or the return type requires revisiting the affected calls.
 
+An independent arithmetic edit can leave caller code and its original import keys intact. Use `implementations` to find the selected function body. The linker omits the original body only when every importing entry is known to use a replacement. Reverting the formula can restore the original body without rebuilding those entries. A clean build may give the same computation different caller symbols. When a change affects resources or invalidates the proof of local arithmetic, the producer checks the affected callers again. An independent route can be established again once all earlier uses are replaced and the new typed calls are covered.
+
 Changes to argument or result types, or edits to a helper already inlined into a caller, can require rebuilding affected entries. Class kernel edits can reuse recorded receiver and template bindings. Resource declarations and template choices can require a full build. If the recipe fixes the entire invocation, it can call `recipe.reuse(previous_output)` before importing the engine. On a miss, pass the same recipe to the exporter at the new destination. Recipes that use numerical source text or annotations to configure other entries should pass a cache directory for those builds.
+
+A Host loop can enumerate legal template combinations as immutable tuples. With template parameters `scale` and `negate` and an ordinary scalar `x`, these calls declare two combinations.
+
+```python
+def collect(self, x):
+    result = []
+    for row in ((2, True), (3, False), (2, True)):
+        scale, negate = row
+        result.append(self.evaluate(x, scale, negate))
+    return result
+```
+
+All three calls execute in order. A Host method receiving a whole row can unpack it at the same arity or read a fixed index. Unless another call declares `(2, False)`, the package rejects it. Swapping the two distinct rows' flags changes the allowed combinations even though each column has the same set of values. Multiple legal combinations can share a numerical implementation.
+
+Changing only `self.evaluate(5, 2, True)` to `self.evaluate(7, 2, True)` in a Host method can update just Host code and provenance. The exporter verifies the previous package, compares the whole module syntax tree with the old literal restored, and checks the ordinary scalar type by parameter name in each published implementation. This works for positional and keyword arguments. A change to a template value, an ambiguous receiver or inconsistent argument types requires checking the declarations again.
 
 Edits can span public roots. With a stable module inventory, the unified linker can rebuild existing modules together with consumers of their compile-time bindings. The `rebuilt_modules` producer statistic lists the selection. A Host-only projection keeps the complete `code.tcm` unchanged. A private update can contribute zero numerical entries. The published package still requires at least one supported kernel. A change to shared storage, cross-module dispatch or the import scope can still require the full producer.
 
@@ -122,6 +147,137 @@ For Vulkan entries in immutable archives without SNode storage or absent resourc
 See [Producing and consuming a package](#producing-and-consuming-a-package) for multiple source roots, target capabilities and incremental build details.
 
 ## Producing and consuming a package
+
+### Inspect and deliver a unified library
+
+Unified package exports write an indexed directory (version 5 with an explicit distribution, version 4 otherwise). Deploy the whole directory with a matching runtime. The same directory works with ordinary imports in an AOT execution session and with explicit loading. Existing version 2 directories can still be opened or migrated.
+
+For a unified export with an explicit `distribution` and `source_root`, pass
+a module name or a list of module names as the first argument. For example,
+discover `["solver", "sampling.backend"]` and publish only `["solver", "sampling"]`
+if clients import the solver and the sampling package. The package must be a
+discovered Host module. Export submodules individually when clients import
+them directly. A package *discovery* root includes its descendants.
+
+The caller does not need to import the application or change its search path.
+The producer still runs the application imports when needed. Use exact names
+from the source tree. Existing calls with imported modules remain valid.
+Keep one form per call. Check the public contract in `base.distribution` of
+the `files_only=True` result. The sorted discovery inputs are available from
+`open_indexed_library(path).build_metadata()["module_roots"]`.
+
+Both spellings of the unified format use the same producer, index and incremental records. The return value of `export_package` remains a logical manifest. Its file inventory now includes the section objects. Use `files_only=True` to package files without expanding definitions. Use `taichi_forge_build.export_indexed_library` when the small descriptor itself is the desired return value.
+
+```python
+import small_engine
+import taichi_forge as ti
+
+ti.aot.export_package(
+    small_engine, "dist/indexed", source_root="src",
+    arch=["x64"], build_cache="build/indexed-cache",
+    artifact_format="unified-bitcode-library", files_only=True,
+)
+```
+
+For a subsequent edit, run in a fresh process with the same cache and a new output path. Retain previous outputs for verified whole-package hits. Declare additional recipe inputs with `FrozenBuildCache.for_unified` when required. A Host argument change can update only Host files and provenance. A compatible typed edit can update the archive and provenance while preserving the caller definitions. A changed binding can require rebuilding callers. The selected compiler may use a temporary unified slice. If a local update is declined, the producer can rebuild the full package. Set `TI_AOT_BUILD_LOG=1` to distinguish those paths.
+
+**Migration.** If you already have a complete unified version 2 directory, keep it for comparison and rollback and publish from it instead.
+
+```python
+from taichi_forge_build import publish_indexed_library
+
+publish_indexed_library("dist/small-engine", "dist/indexed")
+```
+
+Ship the resulting directory including `catalog.json`, `objects/`, `host/` and `code.tcm`. Use the normal `load_package(runtime, "dist/indexed")` context with a runtime that supports indexed version 4. Existing unified packages still load directly. Older runtimes and tools that parse the unified JSON structure should use the original directory.
+
+The runtime can also inspect the package before opening a device.
+
+The provenance section stores the minimum definition package version for
+each emitted source module. Replacing a whole module recomputes the highest
+requirement across the resulting library. A method update retains the
+module's prior minimum because it sees only part of that module. Missing or
+inconsistent version evidence requires full production for a module replacement.
+
+Open `catalog.json` to browse modules, classes, methods and functions. The `variants` count includes shared physical entries. Several classes can refer to the same entry. Each `id` is local to one distribution. Use qualified names across builds. The `browse` method reads only the descriptor and catalog. Request `trace` to inspect implementations and admission rules.
+
+The catalog groups concrete owners only when the input family declares the relationship. An `inputs` count on a class gives its number of concrete owners. Use `library.input_bindings(class_name)` for the input records. Pass the selected record’s `owner` to `trace` to inspect its layouts. A method shared by multiple inputs counts each distinct symbol once.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+library = open_indexed_library("dist/indexed")
+print(library.browse()["exports"])
+print(library.browse("small_engine"))
+entry = library.trace("small_engine.twice", "x64")
+print(entry["implementations"], entry["contracts"])
+```
+
+For a method, pass the concrete schema name as `owner=` to inspect target layouts, provider paths and field groups. Each logical entry uses its own owner bindings along the full capture path, including child choices and owners supplied as arguments. Ambiguous paths stay unresolved. A missing declaration can indicate an external or dynamic binding. Actual inputs and resource presence are checked during preparation. `source_consumers(qualified_name)` groups recorded source dependencies by revision. `consumers(qualified_name)` reports typed routes in the archive. A source observation can be inlined or have no separately recorded implementation. After a typed replacement the original source observation can remain intact. Check the selected digest under `implementations` for the effective typed body. Neither query authorizes incremental reuse.
+
+Use `symbol=` on `implementations`, `trace` or `storage` to select a physical variant within the definition. The example takes the first symbol for inspection. It makes no prediction about dispatch. The trace keeps logical aliases of that variant and the surrounding selection rules.
+
+```python
+name = "small_engine.twice"
+symbol = next(iter(library.implementations(name)))
+detail = library.trace(name, "x64", symbol=symbol)
+storage = library.storage(name, symbol=symbol)
+print(storage["imports"], storage["unindexed"])
+print(sum(record["size"] for record in storage["records"].values()))
+```
+
+With native capture evidence, the producer records imported units once per distinct root. `storage` follows these references and the active typed replacements per symbol. `unindexed` lists symbols without a recorded import set, including older exports. For those symbols only roots and recorded typed calls are known. An empty import list by itself cannot establish that a kernel is a leaf.
+
+The byte total counts distinct local records in `code.tcm`, including compressed data and local headers. Several units may share one block. This excludes the directory, contracts, resources and Host files. The first lookup verifies the entire archive. These ranges alone cannot be executed.
+
+For shared entry contracts, `contract_imports` maps each recorded symbol to its physical records. An empty list means that all sections are inline. A missing symbol means the edges are unknown. Sum `size` in `contract_records` to count distinct external contract bytes separately from code. This excludes the inline entry document and its block. On relink the same edges keep shared sections live. The linker copies a retained block only if the new entries cover its entire byte range in order. Without these edges it recovers references from the previous entry documents.
+
+The descriptor addresses eight sections by digest. Definitions use ordered references to shared argument and capture slots. Logical bindings retain their overrides. Opening verifies the payloads and keeps source discovery data compressed until `package.manifest` is requested. That property materializes the complete mutable view and may use substantially more memory.
+
+To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
+
+On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source. External bytecode under `sys.pycache_prefix` is scoped by source digest.
+
+#### Delivering an update between indexed releases
+
+On the producer, keep the exact previous version 4 directory and finish the new version 4 export first. Write the packet to a new path outside both directories on a filesystem supporting hard links.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+current = open_indexed_library("dist/current")
+stats = current.write_update("dist/previous", "out/step.update")
+print(stats["size"], stats["native_bytes"])
+```
+
+Transfer the packet over a trusted channel. The receiver needs the matching installation and a runtime with update support. Choose a fresh destination outside the previous installation.
+
+```python
+from taichi_forge_runtime.aot import open_indexed_library
+
+installed = open_indexed_library("releases/previous")
+installed.apply_update("inbox/step.update", "releases/current")
+```
+
+The installer accepts update versions 1 through 3. Compressed section ranges and batched archive offsets require version 2 or later. The installer copies the compressed bytes directly. Changes to the source inventory can reuse an unchanged import audit.
+
+An update that copies an unchanged prefix or suffix of a Host Python file requires version 3. The writer uses this option only for a file at the same path in both releases when the estimated compressed savings cover the range description. Installation verifies even the replaced bytes of the old file and writes an ordinary complete Python file. This affects only the update packet. Ship the full directory if the installer cannot read the packet version.
+
+Open `releases/current` normally. Installation verifies the previous files and the reconstructed target before publishing a complete independent directory. Keep space for both releases until consumers switch. The packet contains changed Host and index objects, plus instructions for copying matching native records and the remaining literal bytes. `size` measures the whole packet on disk. `native_bytes` counts literal archive bytes before packet compression.
+
+Digests check integrity and do not authenticate a publisher. Keep both inputs immutable during publication and installation. A mismatched or damaged base requires the correct base or a full distribution. The procedure reduces transfer when records survive a rebuild. It still reads complete releases, writes a complete installation and preserves normal opening checks.
+
+When the native archive changes, both the writer and the installer verify the entire previous archive while reading reusable ranges. Verification includes skipped and retired bytes. Reordered records can require additional range reads. A frozen update limited to Host files or provenance also verifies replaced and retired files while staging only the final contents. A later cache hit still checks the retained directory.
+
+For a release with a separate Host wheel, check client imports against one explicit indexed distribution before starting a device. Run the existing inventory tool in the Forge checkout with the matching Runtime available.
+
+```sh
+python python/taichi_forge/tools/_host_inventory.py --spec host.json --library dist/indexed --consumer example.py --fail-on-missing
+```
+
+Repeat `--consumer` for other scripts. In a pure AOT session an exported top-level name reserves its subtree. A wheel file or a private dependency alone cannot provide a public path there. A namespace such as `engine` with only `engine.solve` published supplies children, so `from engine import Solver` needs a real parent providing that attribute. Publish the parent when that is the intended API. An ordinary module attribute can itself point to another module. Use direct module imports to test path revocation.
+
+The audit checks static absolute imports without executing the clients. Only blocked paths set the strict exit status. Optional branches can appear in the results. Review dynamic imports, relative paths, wildcard imports and module attributes in an independent consumer. Paths outside the reserved roots use normal Python lookup and can still fail. This check does not validate the whole wheel or authorize additional exports.
 
 ### One LLVM library for x64, CUDA and Vulkan
 

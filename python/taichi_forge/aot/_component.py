@@ -3752,6 +3752,17 @@ class _ComponentCode:
             }
         return _digest(identity)
 
+    @staticmethod
+    def _package_contract(contract):
+        # Normalize the mutable observations once, as for an ordinary JSON
+        # export. Dense recipes are already immutable strings shared by the
+        # layout projection. Keep each binding map private to this entry.
+        if any(type(name) is not str or type(value) is not str for name, value in contract["groups"].items()):
+            return json.loads(json.dumps(contract))
+        snapshot = json.loads(json.dumps(dict(contract, groups={})))
+        snapshot["groups"] = dict(contract["groups"])
+        return snapshot
+
     def __init__(self, kernel, key, context):
         self.kernel = kernel
         self.key = key
@@ -3797,7 +3808,10 @@ class _ComponentCode:
         self.model_static_ranges = tuple(context.model_static_ranges)
         self.resource_templates = dict(context.resource_templates)
         self.static_templates = frozenset(context.static_templates)
-        self._contract = json.dumps(context.contract)
+        if compilation and compilation.portable:
+            self._contract = self._package_contract(context.contract)
+        else:
+            self._contract = json.dumps(context.contract)
         self._bind_arguments(context.declarations)
 
     def _bind_arguments(self, declarations):
@@ -4021,7 +4035,9 @@ class _ComponentCode:
             "entry": name,
             "target": module._arch.name,
             "semantic_key": self.semantic_key,
-            "contract": self.contract,
+            # A private package code and its sealed entry share a snapshot,
+            # just as on restoration. The public accessor still returns a copy.
+            "contract": self._contract if isinstance(self._contract, dict) else self.contract,
             "initialization": {"group_storage": "zero", "model_data": "consumer",
                                **({"fixed_snode": "empty_activation_and_zero_values"} if self.fixed_groups else {})},
         }

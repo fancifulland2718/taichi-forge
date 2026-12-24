@@ -192,6 +192,39 @@ def test_local_matrix_non_constant_index_real_matrix():
     _test_local_matrix_non_constant_index()
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_local_and_external_matrix_pointers_across_offloads():
+    # A dynamic component keeps one vector addressable. The other can split
+    # into scalar locals. Use the same constant slots in both offloads.
+    @ti.kernel
+    def update(a: ti.types.ndarray(dtype=ti.types.vector(2, ti.i32))):
+        for i in range(8):
+            local = a[i]
+            pair = ti.Vector([i + 1, i + 2])
+            local[i % 2] += pair[0]
+            if local[0] > 2:
+                local[1] += pair[1]
+            a[i][1] = local[1] + local[0]
+        for i in range(8):
+            local = a[i]
+            local[1 - i % 2] -= local[0]
+            a[i][0] = local[1] + local[0]
+
+    actual = np.arange(16, dtype=np.int32).reshape(8, 2)
+    expected = actual.copy()
+    for i, row in enumerate(expected):
+        local = row.copy()
+        local[i % 2] += i + 1
+        if local[0] > 2:
+            local[1] += i + 2
+        row[1] = local[1] + local[0]
+        local = row.copy()
+        local[1 - i % 2] -= local[0]
+        row[0] = local[1] + local[0]
+    update(actual)
+    np.testing.assert_array_equal(actual, expected)
+
+
 @test_utils.test()
 def test_matrix_ndarray_non_constant_index():
     @ti.kernel

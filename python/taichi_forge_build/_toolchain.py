@@ -97,7 +97,9 @@ _SYNTAX_KEY = "forge_syntax_v1"
 
 def source_records(memo):
     """Share only reusable source observations with the isolated worker."""
-    return {path: row for path, row in memo.items() if _SYNTAX_KEY in row}
+    # The frozen receipt sorts keys. Match that order on cold builds too
+    # so a reload alone cannot change the serialized declaration evidence.
+    return {path: dict(sorted(row.items())) for path, row in memo.items() if _SYNTAX_KEY in row}
 
 
 def source_identity(path, name, digest, memo, *, capture=False):
