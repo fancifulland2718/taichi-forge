@@ -22074,12 +22074,46 @@ def test_package_rejects_recursive_real_function_hidden_captures(tmp_path, monke
     assert not (tmp_path / "sdk").exists()
 
 
+@pytest.mark.parametrize("recursive", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_package_diagnoses_real_function_backend_before_publication(tmp_path, monkeypatch):
-    package = _source_package(tmp_path, monkeypatch, REAL_SOURCE)
-    with pytest.raises(ti.aot.PackageExportError, match="real_func AOT requires an LLVM backend"):
+def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch, recursive):
+    source = REAL_SOURCE if recursive else REAL_SOURCE.replace("n + sum_to(n - 1)", "n * 2")
+    package = _source_package(tmp_path, monkeypatch, source)
+    diagnostic = "recursive real_func" if recursive else "SPIR-V real_func requires value arguments"
+    with pytest.raises(ti.aot.PackageExportError, match=diagnostic):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert not (tmp_path / "sdk").exists()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_values(tmp_path, monkeypatch):
+    source = REAL_SOURCE.split("    @ti.real_func")[0].replace("n + sum_to(n - 1)", "n * 2") + """
+    @ti.real_func
+    def nested(self, i: ti.i32) -> ti.f32:
+        return sum_to(i) * self.gain
+
+    @ti.kernel
+    def run(self, offset: ti.i32):
+        for i in range(self.values.shape[0]):
+            self.values[i] = self.nested(i + offset)
+
+    @ti.kernel
+    def shifted(self, offset: ti.i32):
+        for i in range(self.values.shape[0]):
+            self.values[i] = self.nested(i + offset + 7)
+"""
+    package = _source_package(tmp_path, monkeypatch, source)
+    result = ti.aot.export_package(package, tmp_path / "sdk")
+    assert sys.modules["definition_fixture.model"].sum_kernel(6) == 12
+    with Runtime(result["target"]) as runtime, load_package(runtime, tmp_path / "sdk") as library:
+        a, b = library.host.Model(7, 2.0), library.host.Model(19, -3.0)
+        a.run(-2)
+        b.shifted(1)
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), np.maximum(np.arange(7) - 2, 0) * 4)
+        a.gain = 4.0
+        a.shifted(0)
+        np.testing.assert_array_equal(np.frombuffer(a.values.read(), np.float32), (np.arange(7) + 7) * 8)
+        np.testing.assert_array_equal(np.frombuffer(b.values.read(), np.float32), (np.arange(19) + 8) * -6)
 
 
 PYFUNC_SOURCE = """
