@@ -92,6 +92,31 @@ print(m.cache())          # 6 directed neighbors
   Longer buckets are traversed again without truncation. CPU, 2D and
   smaller block limits retain the serial traversal per center.
 
+## Occupied voxels
+
+`v = m.voxel_groups()` reads the current directory into independent,
+read-only i32 host arrays. It works without a neighbor cache and leaves a
+valid cache intact. No extra fields or grouping passes run on ordinary
+updates. Request a fresh result after movement or reordering. A failed
+update or cache build blocks new exports until recovery.
+
+Each key is the signed group ID followed by all cell coordinates. The
+origin is zero. Cells use floor of the stored f32 position divided in f64
+by `m.width`, including for negative coordinates. The width is a power of
+two and can exceed the query radius. Hash slots do not enter the keys.
+Voxel numbers follow first occurrence in the current input. Members
+within each voxel follow input order. After a reorder, associate rows
+using group and source ID, since voxel numbers can change.
+
+```python
+v = m.voxel_groups()
+rows = v.members[v.offsets[0]:v.offsets[1]]
+source_ids = v.sources[rows]
+counts = np.diff(v.offsets)
+population_per_input = counts[v.inverse]
+assert np.array_equal(v.keys[v.inverse, 0], m.group.to_numpy())
+```
+
 ## Checks and decision boundary
 
 Run `python -m benchmarks.geometry_radius_motion cuda --reps 12` to

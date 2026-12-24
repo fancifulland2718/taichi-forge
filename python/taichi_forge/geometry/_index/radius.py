@@ -1,18 +1,28 @@
 """Fixed-size snapshots for nonperiodic, grouped radius queries."""
 
 from operator import index
+from typing import NamedTuple
 
 import numpy as np
 
 import taichi_forge as ti
 
 from .._core.capabilities import has_f64, has_i64
+from .._core.topology import _frozen, _inverse
 
 
 # Per-copy reduction priorities, distinct from published snapshot errors.
 _REINDEX = 1
 _INVALID_POSITION = 2
 _MASK_BITS = 32  # One u32 per lane, independent of the workgroup width.
+
+
+class _VoxelGroups(NamedTuple):
+    keys: np.ndarray
+    offsets: np.ndarray
+    members: np.ndarray
+    inverse: np.ndarray
+    sources: np.ndarray
 
 
 @ti.data_oriented
@@ -99,6 +109,32 @@ class RadiusIndex:
         self.source.from_numpy(s)
         self._install()
         self._bound = True
+
+    def voxel_groups(self):
+        """Return a detached read-only host snapshot of the occupied cells.
+
+        Keys are (group, *cell) in first input occurrence order. Members of
+        voxel v are input rows members[offsets[v]:offsets[v+1]], in order.
+        For input row i, inverse[i] is its voxel and sources[i] its source ID.
+        Serialize with updates and request another snapshot after a change.
+        """
+        self.check()
+        # Hash collisions are harmless here. Read the full signed keys from
+        # the current directory without changing its sort or cached edges.
+        rows = np.column_stack((self.group.to_numpy(), self.cell.to_numpy()))
+        _, first, labels = np.unique(rows, axis=0, return_index=True, return_inverse=True)
+        order = np.argsort(first)
+        rank = np.empty(len(first), dtype=np.int32)
+        rank[order] = np.arange(len(first), dtype=np.int32)
+        inverse = rank[labels.ravel()]
+        offsets, members = _inverse(inverse, len(first))
+        return _VoxelGroups(
+            _frozen(rows[first[order]]),
+            _frozen(offsets.astype(np.int32)),
+            _frozen(members),
+            _frozen(inverse),
+            _frozen(self.source.to_numpy()),
+        )
 
     def move(self, positions):
         """Update only coordinates from a same-order vec field. Preserve group and ID."""
