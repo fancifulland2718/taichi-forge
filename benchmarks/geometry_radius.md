@@ -92,6 +92,52 @@ print(m.cache())          # 6 directed neighbors
   Longer buckets are traversed again without truncation. CPU, 2D and
   smaller block limits retain the serial traversal per center.
 
+## Consume and confirm the count together
+
+If the consumer can use preallocated output, pass a zero-argument callable
+to `cache`. It can launch one or more kernels. Only use the output after
+`cache` returns successfully. For the four rows above, each row can sum
+the source IDs of its neighbors.
+
+```python
+scratch = ti.field(ti.i32, shape=m.n)
+
+@ti.kernel
+def sum_sources():
+    for i in range(m.n):
+        lo, hi = m.neighbors(i)
+        value = 0
+        for z in range(lo, hi):
+            value += m.source[m.ids[z]]
+        scratch[i] = value
+
+total = m.cache(consume=sum_sources)
+assert total == 6
+assert scratch.to_numpy().tolist() == [17, 16, 15, 0]
+```
+
+The device checks the scanned total against capacity before writing any
+IDs. A failed build can still call the consumer with empty ranges. Always
+use `neighbors` to read ranges. Never treat raw offsets as permission to
+read IDs. Keep writes in disposable scratch storage. An error raised by
+the callback or recorded on the index during consumption invalidates the
+result. Discard scratch on failure and refresh the snapshot. Serialize
+access and keep the snapshot and radii fixed throughout the call.
+
+The final report checks index status and returns the edge count together.
+It covers only the work launched inside the callback. Keep the separate
+`cache()` and post-consumption `check(cached=True)` calls if the host needs
+the count to allocate output first. The motion check and the pre-scan
+overflow check for large inputs remain separate in both paths.
+
+Run `python -m benchmarks.geometry_radius_motion cuda --compare-count --reps 24`
+with cuda, cpu or vulkan. Each paired sample times a full 16-frame cycle
+starting from the last frame's bound directory. It includes upload, move,
+any directory rebuild, CSR construction, consumption, confirmation and
+per-frame output readback. The test alternates execution order after warm-up
+and checks every directed pair against integer coordinates outside timing.
+One cycle keeps cells fixed and the other crosses cells on every frame.
+
 ## Occupied voxels
 
 `v = m.voxel_groups()` reads the current directory into independent,

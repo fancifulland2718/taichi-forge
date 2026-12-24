@@ -10,17 +10,23 @@ import taichi_forge as ti
 from benchmarks.geometry_ray_precision import identity
 
 
-def motion(shape):
-    # Unit = 1/64. Spacing 54, maximum excursion 12 along x. Rows two
+def motion(shape, *, same_cell=False):
+    # Unit = 1/64. Spacing >= 54, maximum excursion 12 per axis. Rows two
     # sites apart stay at least 84 units apart, outside even the 80-unit
     # candidate radius. Hence each site has at most 26 possible neighbors.
     grid = np.indices(shape, dtype=np.int32).reshape(3, -1).T.copy()
     rows = np.arange(len(grid), dtype=np.int32)
     wave = np.array([0, 4, 8, 12, 12, 8, 4, 0, 0, -4, -8, -12, -12, -8, -4, 0], "i")
     frames, truth = [], []
+    phase = grid @ [5, 3, 7]
     for t in range(len(wave)):
-        ticks = 54 * grid
-        ticks[:, 0] += wave[(grid @ [5, 3, 7] + t) % len(wave)]
+        if same_cell:
+            # Oscillate about cell centers. Adjacent rows repeatedly
+            # cross the distance cutoff without any change of cell.
+            ticks = 64 * grid + 32 + wave[(phase[:, None] + t + [0, 3, 7]) % len(wave)]
+        else:
+            ticks = 54 * grid
+            ticks[:, 0] += wave[(phase + t) % len(wave)]
         frames.append(ticks.astype("f") / 64)
         expected = np.full((len(rows), 26), -1, "i")
         for k, step in enumerate(s for s in product((-1, 0, 1), repeat=3) if any(s)):
@@ -137,14 +143,73 @@ def compare(shape, reps):
         print(mode, "CSR builds", builds[mode], "ms/frame p50 p90", np.percentile(samples, [50, 90]).round(4))
 
 
+def compare_count(shape, reps, same_cell):
+    frames, truth = motion(shape, same_cell=same_cell)
+    n = len(frames[0])
+    index = ti.geometry.RadiusIndex(n, 3, 1, closed=False, capacity=26 * n)
+    current = ti.Vector.field(3, ti.f32, shape=n)
+    out = ti.ndarray(ti.i32, shape=(n, 27))
+    kernel = query(index, current, True, False)
+
+    def consume():
+        kernel(out)
+
+    # Every timed sequence starts and ends at the same bound snapshot.
+    index.rebuild(frames[-1], np.zeros(n, "i"), np.arange(n, dtype="i"))
+    crossings = sum(np.any(np.floor(x) != np.floor(frames[t - 1])) for t, x in enumerate(frames))
+    changed = [np.any(rows != truth[t - 1], axis=1).sum() for t, rows in enumerate(truth)]
+    assert (crossings == 0) == same_cell and min(changed) > 0
+
+    def sequence(combined):
+        snapshots = []
+        ti.sync()
+        start = perf_counter()
+        for x in frames:
+            current.from_numpy(x)
+            index.move(current)
+            if combined:
+                total = index.cache(consume=consume)
+            else:
+                total = index.cache()
+                consume()
+                index.check(cached=True)
+            snapshots.append((total, out.to_numpy()))
+        ti.sync()
+        elapsed = (perf_counter() - start) * 1000 / len(frames)
+        for (total, got), want in zip(snapshots, truth):
+            assert total == (want >= 0).sum()
+            np.testing.assert_array_equal(got[:, 26], (want >= 0).sum(axis=1))
+            np.testing.assert_array_equal(np.sort(got[:, :26], axis=1), want)
+        return elapsed
+
+    samples = np.empty((reps, 2))
+    for combined in (False, True):
+        sequence(combined)
+    for trial in range(reps):
+        for combined in ((True, False) if trial % 2 else (False, True)):
+            samples[trial, int(combined)] = sequence(combined)
+    saved = samples[:, 0] - samples[:, 1]
+    print(n, "frames", len(frames), "cell crossings (frames)", crossings, "changed rows", min(changed), max(changed))
+    for name, times in zip(("separate", "combined"), samples.T):
+        print(name, "ms/frame p50 p90", np.percentile(times, [50, 90]).round(4))
+    print("paired median saved ms/frame", round(np.median(saved), 4), "wins", np.sum(saved > 0), reps)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("arch", choices=("cpu", "cuda", "vulkan"))
     parser.add_argument("--reps", type=int, default=12)
+    parser.add_argument("--compare-count", action="store_true", help="compare separate and combined CSR reports")
     args = parser.parse_args()
+    if args.reps < 1:
+        parser.error("--reps must be positive")
     backend = getattr(ti, args.arch)
     ti.init(arch=backend, fast_math=False, enable_fallback=False, offline_cache=False)
     assert ti.cfg.arch == backend
     print(identity(backend))
     for size in ((4, 4, 4), (8, 8, 16)):
-        compare(size, args.reps)
+        if args.compare_count:
+            for same_cell in (True, False):
+                compare_count(size, args.reps, same_cell)
+        else:
+            compare(size, args.reps)

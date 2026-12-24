@@ -41,12 +41,33 @@ def source_pairs(m):
     )
 
 
+def pair_consumer(m):
+    counts = ti.field(ti.i32, shape=m.n)
+    rows = ti.field(ti.i32, shape=m.capacity)
+
+    @ti.kernel
+    def consume():
+        for i in range(m.n):
+            lo, hi = m.neighbors(i)
+            counts[i] = hi - lo
+            for z in range(lo, hi):
+                rows[z] = m.source[m.ids[z]]
+
+    def read():
+        centers = np.repeat(np.arange(m.n), counts.to_numpy())
+        groups, sources = m.group.to_numpy(), m.source.to_numpy()
+        return sorted(zip(groups[centers], sources[centers], rows.to_numpy()[: len(centers)]))
+
+    return consume, read
+
+
 @test_utils.test(arch=ARCHS, fast_math=False)
 def test_open_ball_motion_rollback_and_short_capacity():
     x = np.array([[0.25, 0, 0], [1.375, 0, 0]], "f")
     g, ids = np.zeros(2, "i"), np.array([17, -5], "i")
     field = ti.Vector.field(3, ti.f32, shape=2)
     m = RadiusIndex(2, 3, 1, closed=False, capacity=2)
+    consume, read = pair_consumer(m)
     m.rebuild(x, g, ids)
     assert m.cache() == 0
     saved = []
@@ -58,6 +79,8 @@ def test_open_ball_motion_rollback_and_short_capacity():
             m.check(cached=True)
         assert m.cache() == (2 if position < 1.25 else 0)
         saved.append(source_pairs(m))
+        assert m.cache(consume=consume) == len(saved[-1])
+        assert read() == saved[-1]
     both = [(0, -5, 17), (0, 17, -5)]
     assert saved == [both, [], [], both]
 
@@ -86,18 +109,30 @@ def test_unordered_sphere_pairs_reorder_and_failure():
     expected = [(7, -3, 9), (7, 4, 8), (7, 4, 9)]
     for closed in (True, False):
         m = RadiusIndex(len(x), 3, 1, unordered=True, closed=closed, buckets=1, capacity=6)
+        consume, read = pair_consumer(m)
         for order in (np.arange(5), np.array([4, 2, 1, 3, 0])):
             m.rebuild(x[order], g[order], ids[order])
             assert m.cache() == 6
             candidates = source_pairs(m)
-            field.from_numpy(r[order])
-            assert m.cache(radii=field) == (3 if closed else 2)
-            assert source_pairs(m) == (expected if closed else expected[:2])
             assert len(set(candidates)) == 6 and all(a < b for _, a, b in candidates)
+            assert m.cache(consume=consume) == 6 and read() == candidates
+            cases = [(r[order], expected if closed else expected[:2]), (np.full_like(r, 0.125), expected[:2])]
+            for values, want in cases:
+                field.from_numpy(values)
+                assert m.cache(radii=field) == len(want)
+                assert source_pairs(m) == want
+                assert m.cache(radii=field, consume=consume) == len(want)
+                assert read() == want
         field[0] = 0.75  # Invalid even though this group has no other row.
+        with pytest.raises(ValueError, match="invalid"):
+            m.cache(radii=field, consume=consume)
+        assert not read() and not m.cached[None]
+        m.rebuild(x[order], g[order], ids[order])
         with pytest.raises(ValueError, match="invalid"):
             m.cache(radii=field)
         assert visible_edges(m) == 0
+        m.rebuild(x, np.arange(len(x), dtype="i"), ids)
+        assert m.cache(consume=consume) == 0 and not read()
     with pytest.raises(ValueError, match="exclude self"):
         RadiusIndex(2, 3, 1, unordered=True, include_self=True)
 
@@ -119,6 +154,11 @@ def test_open_spheres_require_resolved_radius_sum():
     assert visible_edges(m) == 0
     with pytest.raises(ValueError, match="unresolved"):
         m.check(cached=True)
+    m.rebuild(x, np.zeros(2, "i"), np.array([0, 1], "i"))
+    consume, read = pair_consumer(m)
+    with pytest.raises(ValueError, match="unresolved"):
+        m.cache(radii=r, consume=consume)
+    assert not read() and not m.cached[None]
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
@@ -142,6 +182,89 @@ def test_short_capacity_hides_previously_nonempty_rows():
     field.from_numpy(x)
     m.move(field)
     assert m.cache() == 10 and source_pairs(m) == saved
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_consumption_checks_late_errors():
+    # The sphere cache is exact. A subsequent fixed-cutoff comparison is
+    # unresolved, so returning the successful build count would be wrong.
+    x = np.array([[0, 0], [1, 2.0**-40], [0.25, 0]], "f")
+    m = RadiusIndex(3, 2, 1, capacity=2)
+    radii = ti.field(ti.f32, shape=3)
+    radii.fill(0.25)
+    marker = ti.field(ti.i32, shape=())
+    g, ids = np.zeros(3, "i"), np.arange(3, dtype="i")
+
+    @ti.kernel
+    def refine():
+        lo, hi = m.neighbors(0)
+        marker[None] = hi - lo + m.within(0, 1)
+
+    m.rebuild(x, g, ids)
+    calls = []
+    report = m._cache_report
+
+    def record_report(require_cached):
+        calls.append(require_cached)
+        return report(require_cached)
+
+    m._cache_report = record_report
+    assert m.cache(radii=radii) == 2
+    refine()
+    with pytest.raises(ValueError, match="unresolved"):
+        m.check(cached=True)
+    assert calls == [0, 1]
+    calls.clear()
+    m.rebuild(x, g, ids)
+    marker[None] = 0
+    with pytest.raises(ValueError, match="unresolved"):
+        m.cache(radii=radii, consume=refine)
+    assert calls == [1]
+    assert marker[None] == 1 and visible_edges(m) == 0
+    m.rebuild(x, g, ids)
+    with pytest.raises(RuntimeError, match="during CSR consumption"):
+        m.cache(radii=radii, consume=lambda: m.rebuild(x, g, ids))
+    assert visible_edges(m) == 0
+    m.rebuild(x, g, ids)
+    consume, read = pair_consumer(m)
+    assert m.cache(radii=radii, consume=consume) == 2
+    assert read() == [(0, 0, 2), (0, 2, 0)]
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_consumption_capacity_and_recovery():
+    for dim in (2, 3):
+        x = np.zeros((4, dim), "f")
+        x[:, 0] = [0, 0.25, 0.5, 1.25]
+        field = ti.Vector.field(dim, ti.f32, shape=4)
+        m = RadiusIndex(4, dim, 1, capacity=11)
+        m.rebuild(x, np.zeros(4, "i"), np.arange(4, dtype="i"))
+        consume, read = pair_consumer(m)
+        assert m.cache(consume=consume) == 10
+        saved = read()
+        assert saved == source_pairs(m)
+        x[3, 0] = 1  # Twelve edges, one more than fits.
+        field.from_numpy(x)
+        m.move(field)
+        m.ids.fill(-7)
+        with pytest.raises(ValueError, match="capacity"):
+            m.cache(consume=consume)
+        assert not read() and not m.cached[None] and visible_edges(m) == 0
+        assert np.all(m.ids.to_numpy() == -7)
+        with pytest.raises(ValueError, match="capacity"):
+            m.check(cached=True)
+        x[3, 0] = np.inf
+        field.from_numpy(x)
+        with pytest.raises(ValueError, match="invalid"):
+            m.move(field)
+        with pytest.raises(ValueError, match="invalid"):
+            m.cache(consume=consume)
+        assert not read()
+        x[3, 0] = 1.25
+        field.from_numpy(x)
+        m.move(field)
+        assert m.cache(consume=consume) == 10
+        assert read() == saved
 
 
 def verify(m, x, g, ids):
@@ -294,6 +417,17 @@ def test_nonperiodic_grid_capacity_boundary():
             d2 = np.einsum("ij,ij->i", delta, delta)
             assert np.all((d2 == 1) | (d2 == 2))
             assert len(np.unique(centers.astype(np.int64) * n + rows)) == total
+            seen = ti.field(ti.i32, shape=n)
+
+            @ti.kernel
+            def consume():
+                for i in range(n):
+                    lo, hi = m.neighbors(i)
+                    seen[i] = hi - lo
+
+            assert m.cache(consume=consume) == total
+            np.testing.assert_array_equal(seen.to_numpy(), degree)
+            np.testing.assert_array_equal(m.ids.to_numpy(), rows)
         else:
             m.ids.fill(-1)
             with pytest.raises(ValueError, match="capacity"):
@@ -303,6 +437,10 @@ def test_nonperiodic_grid_capacity_boundary():
             np.testing.assert_array_equal(m.offset.to_numpy()[1:], degree)
             with pytest.raises(ValueError, match="capacity"):
                 m.check(cached=True)
+            m.rebuild(x.astype("f"), g, ids)
+            with pytest.raises(ValueError, match="capacity"):
+                m.cache(consume=lambda: pytest.fail("scan guard must reject before consumption"))
+            assert visible_edges(m) == 0 and np.all(m.ids.to_numpy() == -1)
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)

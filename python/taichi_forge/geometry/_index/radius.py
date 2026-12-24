@@ -84,9 +84,15 @@ class RadiusIndex:
                 self._edge_count = ti.field(ti.u32, shape=())
         self.status[None] = 1
         self._bound = False
+        self._consuming = False
+
+    def _require_idle(self):
+        if self._consuming:
+            raise RuntimeError("cannot replace a snapshot during CSR consumption")
 
     def rebuild(self, positions, groups, sources):
         """Invalidate the previous cache even on bad input. Copy one snapshot."""
+        self._require_idle()
         self.status[None] = 1
         self.cached[None] = 0
         self._bound = False
@@ -129,6 +135,7 @@ class RadiusIndex:
 
     def move(self, positions):
         """Update only coordinates from a same-order vec field. Preserve group and ID."""
+        self._require_idle()
         if (
             not self._bound
             or not isinstance(positions, ti.Field)
@@ -318,9 +325,8 @@ class RadiusIndex:
         return count, mask
 
     @ti.kernel
-    def _edges(self, write: ti.template(), radii: ti.template()):
-        # Do not traverse a poisoned snapshot. Counts remain zero and
-        # the report below returns the original error before any fill.
+    def _edges(self, write: ti.template(), radii: ti.template(), guard_fill: ti.template()):
+        # Do not traverse a poisoned snapshot. Preserve the original error.
         ready = True
         if ti.static(not write):
             self.cached[None] = 0
@@ -334,6 +340,12 @@ class RadiusIndex:
                     invalid = bits >= ti.u32(0x7F800000) or (bits != 0 and bits < ti.u32(0x00800000))
                     if invalid or r < 0 or r > self.radius * 0.5:
                         ti.atomic_max(self.status[None], 1)
+            ready = self.status[None] == 0
+        elif ti.static(guard_fill):
+            # The consumer path has no host read between scan and fill.
+            # Gate the whole fill, including the first row that would fit.
+            if self.status[None] == 0 and self.offset[self.n] > self.capacity:
+                self.status[None] = 3
             ready = self.status[None] == 0
         if ti.static(self._lanes > 1):
             # A full workgroup owns one center. Padding lanes contribute
@@ -375,7 +387,7 @@ class RadiusIndex:
                 if ti.static(not write):
                     self.offset[i + 1] = count
         if ti.static(write):
-            self.cached[None] = 1
+            self.cached[None] = ti.cast(self.status[None] == 0, ti.i32)
 
     @ti.kernel
     def _check_counts(self) -> ti.i32:
@@ -394,7 +406,7 @@ class RadiusIndex:
             self.status[None] = 3
         return self.status[None]
 
-    def cache(self, *, radii=None):
+    def cache(self, *, radii=None, consume=None):
         """Publish a complete CSR and return its edge count.
 
         By default use the fixed cutoff. For sphere pairs pass a same-order
@@ -402,7 +414,13 @@ class RadiusIndex:
         the sum of the two radii with the same open/closed convention.
         Serialize writes to the input until completion and recache on change.
         Direct traversal with accepts() always uses the fixed cutoff.
+
+        Optionally pass a zero-argument callable launching consumers of
+        neighbors(). It may run with empty ranges on failure. Write scratch
+        results only. The count is returned after the final status check.
+        Discard all outputs on error. Do not update or recache in consume.
         """
+        self._require_idle()
         if not self.capacity:
             raise ValueError("CSR disabled")
         if radii is not None and (
@@ -415,7 +433,7 @@ class RadiusIndex:
             self.status[None] = 1
             raise ValueError("expected one f32 radius per row")
         try:
-            self._edges(False, radii)
+            self._edges(False, radii, False)
         except Exception:
             self.cached[None] = 0
             self.status[None] = 1
@@ -425,11 +443,23 @@ class RadiusIndex:
             if code:
                 self._error(code)
         self.scan.run(self.offset)
+        if consume is not None:
+            self._edges(True, radii, True)
+            self._consuming = True
+            try:
+                consume()
+            except Exception:
+                self.cached[None] = 0
+                self.status[None] = 1
+                raise
+            finally:
+                self._consuming = False
+            return self._check_cache(True)
         total = self._check_cache(False)
         if total > self.capacity:
             self.status[None] = 3
             self._error(3)
-        self._edges(True, radii)
+        self._edges(True, radii, False)
         return total
 
     @ti.func
