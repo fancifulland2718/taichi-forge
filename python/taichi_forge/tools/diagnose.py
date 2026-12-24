@@ -4,6 +4,8 @@ import platform
 import subprocess
 import sys
 
+from taichi_forge.tools._executables import executable as installed_tool
+
 
 def main():
     print("Taichi system diagnose:")
@@ -23,7 +25,7 @@ def main():
     print("")
 
     try:
-        lsb_release = subprocess.check_output(["lsb_release", "-a"])
+        lsb_release = subprocess.check_output([installed_tool("lsb_release"), "-a"])
     except Exception as e:
         print(f"`lsb_release` not available: {e}")
     else:
@@ -37,7 +39,7 @@ def main():
     def try_print(tag, expr):
         try:
             cmd = f'import taichi_forge as ti; print("===="); print({expr}, end="")'
-            ret = subprocess.check_output([executable, "-c", cmd]).decode()
+            ret = subprocess.check_output([executable, "-I", "-c", cmd]).decode()
             ret = ret.split("====" + os.linesep, maxsplit=1)[1]
             print(f"{tag}: {ret}")
         except Exception as e:
@@ -51,7 +53,7 @@ def main():
     print("")
 
     try:
-        glewinfo = subprocess.check_output(["glewinfo"])
+        glewinfo = subprocess.check_output([installed_tool("glewinfo")])
     except Exception as e:
         print(f"`glewinfo` not available: {e}")
     else:
@@ -72,42 +74,42 @@ def main():
 
     print("")
     try:
-        nvidia_smi = subprocess.check_output(["nvidia-smi"])
+        nvidia_smi = subprocess.check_output([installed_tool("nvidia-smi")])
     except Exception as e:
         print(f"`nvidia-smi` not available: {e}")
     else:
         print(f"{nvidia_smi.decode()}")
 
     try:
-        ti_header = subprocess.check_output([executable, "-c", "import taichi_forge"])
+        ti_header = subprocess.check_output([executable, "-I", "-c", "import taichi_forge"])
     except Exception as e:
         print(f"`import taichi_forge` failed: {e}")
     else:
         print(f"{ti_header.decode()}")
 
     try:
-        ti_init_test = subprocess.check_output([executable, "-c", "import taichi_forge as ti; ti.init()"])
+        ti_init_test = subprocess.check_output([executable, "-I", "-c", "import taichi_forge as ti; ti.init()"])
     except Exception as e:
         print(f"`ti.init()` failed: {e}")
     else:
         print(f"{ti_init_test.decode()}")
 
     try:
-        ti_opengl_test = subprocess.check_output([executable, "-c", "import taichi_forge as ti; ti.init(arch=ti.opengl)"])
+        ti_opengl_test = subprocess.check_output([executable, "-I", "-c", "import taichi_forge as ti; ti.init(arch=ti.opengl)"])
     except Exception as e:
         print(f"Taichi OpenGL test failed: {e}")
     else:
         print(f"{ti_opengl_test.decode()}")
 
     try:
-        ti_cuda_test = subprocess.check_output([executable, "-c", "import taichi_forge as ti; ti.init(arch=ti.cuda)"])
+        ti_cuda_test = subprocess.check_output([executable, "-I", "-c", "import taichi_forge as ti; ti.init(arch=ti.cuda)"])
     except Exception as e:
         print(f"Taichi CUDA test failed: {e}")
     else:
         print(f"{ti_cuda_test.decode()}")
 
     try:
-        ti_laplace = subprocess.check_output([executable, "-m", "taichi_forge", "example", "minimal"])
+        ti_laplace = subprocess.check_output([executable, "-I", "-m", "taichi_forge", "example", "minimal"])
     except Exception as e:
         print(f"`python/taichi/examples/algorithm/laplace.py` failed: {e}")
     else:

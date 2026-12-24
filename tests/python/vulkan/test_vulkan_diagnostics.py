@@ -216,7 +216,7 @@ def test_export_bound_kernel_and_retain_validation_failure(tmp_path, monkeypatch
     owner = Owner()
     first = ti.tools.export_vulkan_kernel(owner.fill, directory=tmp_path / "bound")
     assert first["shaders"]
-    monkeypatch.setattr(vulkan_diagnostics.shutil, "which", lambda _: "spirv-val")
+    monkeypatch.setattr(vulkan_diagnostics, "executable", lambda _: str(tmp_path / "spirv-val"))
     monkeypatch.setattr(
         vulkan_diagnostics.subprocess,
         "run",

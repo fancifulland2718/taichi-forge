@@ -4,11 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
+from taichi_forge.tools._executables import executable
 
 
 def _compute_capabilities(prog):
@@ -87,7 +87,7 @@ def export_vulkan_kernel(kernel, *args, directory, validate=False):
     """Write the actual JIT SPIR-V, layout and resolved configuration to a new directory.
 
     Arguments specialize the kernel but are not executed or copied to the host.
-    ``validate=True`` requires the SDK's ``spirv-val`` on PATH. Pipeline-time
+    ``validate=True`` requires a system installation of the SDK's ``spirv-val``. Pipeline-time
     validation instead uses the bundled validator with TI_VULKAN_VALIDATE_SPIRV=1.
     AOT output and GPU execution are separate operations.
     """
@@ -102,9 +102,10 @@ def export_vulkan_kernel(kernel, *args, directory, validate=False):
         owner = kernel._kernel_owner
     if owner is not None:
         args = (owner, *args)
-    validator = shutil.which("spirv-val") if validate else None
-    if validate and validator is None:
-        raise RuntimeError("validate=True requires spirv-val on PATH")
+    try:
+        validator = executable("spirv-val") if validate else None
+    except FileNotFoundError as exc:
+        raise RuntimeError("validate=True requires a trusted spirv-val installation") from exc
     key = primal.ensure_compiled(*args)
     raw = impl.get_runtime().prog._kernel_vulkan_artifacts(primal.compiled_kernels[key])
     config = raw["resolved_config"]
@@ -139,8 +140,8 @@ def export_vulkan_kernel(kernel, *args, directory, validate=False):
         if validator:
             version = runtime_info["device"]["api_version"]
             minor = min(3, (version >> 12) & 1023)
-            command = [validator, "--target-env", f"vulkan1.{minor}", str(path)]
-            check = subprocess.run(command, capture_output=True, text=True, check=False)
+            command = [validator, "--target-env", f"vulkan1.{minor}", str(path.absolute())]
+            check = subprocess.run(command, shell=False, capture_output=True, text=True, check=False)
             shader["validation"] = {
                 "command": command,
                 "returncode": check.returncode,
