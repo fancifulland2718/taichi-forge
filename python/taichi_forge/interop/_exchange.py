@@ -343,8 +343,9 @@ class TorchCudaExchange:
         self._pending = {}
         self._event_order = itertools.count()
         self._owner_done = self._cuda.Event()
+        self._results_done = self._cuda.Event()
         self._tick = 0
-        self._sampled = self._applied = self._closed = self._writing = self._stepping = False
+        self._sampled = self._applied = self._closed = self._writing = self._in_callback = False
         self.submitted = self.applied = self.cancelled = 0
         self.gather_bytes = self.scatter_bytes = self.copy_bytes = 0
 
@@ -371,8 +372,8 @@ class TorchCudaExchange:
     def _check(self, *, releasing=False):
         if self._closed or self._thread != get_ident() or self._epoch != impl.runtime_generation():
             raise RuntimeError("Exchange closed, wrong thread or runtime generation")
-        if self._stepping or (not releasing and any(not token.live for token in self._lifetimes)):
-            raise RuntimeError("Exchange in physics step or Field storage retired")
+        if self._in_callback or (not releasing and any(not token.live for token in self._lifetimes)):
+            raise RuntimeError("Exchange in physics step, reset or result scope, or Field storage retired")
         if self._cuda.current_device() != self._device.index or self._cuda.is_current_stream_capturing():
             raise RuntimeError("Expected the exchange device outside CUDA Graph capture")
         runtime = impl.get_runtime()
@@ -650,7 +651,7 @@ class TorchCudaExchange:
         # readers and rejected physics. A failed reset must be retried first.
         if self._reset_tick == self._tick:
             return
-        self._stepping = True
+        self._in_callback = True
         try:
             worlds = self._reset_at(self._tick)
             ids = () if worlds is None else tuple(worlds)
@@ -663,7 +664,7 @@ class TorchCudaExchange:
                 self._generation = generation
             self._reset_tick = self._tick
         finally:
-            self._stepping = False
+            self._in_callback = False
 
     def _scatter_current_rows(self, slot, generation):
         # Only the owner uses either index array. Keep the original binding
@@ -725,7 +726,7 @@ class TorchCudaExchange:
             self._begin_tick()
         if consume:
             self._consume()
-        self._retrying = self._stepping = True
+        self._retrying = self._in_callback = True
         try:
             result = step()
             if result is not None and type(result) is not bool:
@@ -733,7 +734,7 @@ class TorchCudaExchange:
             if result is False:
                 return False
         finally:
-            self._stepping = False
+            self._in_callback = False
         self._tick += 1
         self._sampled = self._applied = self._retrying = False
         return True
@@ -764,13 +765,8 @@ class TorchCudaExchange:
         for _, event in latest.values():
             stream.wait_event(event)
 
-    def wait_on(self, stream):
-        """Order a CUDA stream after work submitted so far, without a host wait.
-
-        Return all leases first. This orders access to application-owned
-        results. It neither leases a frame nor protects results from future
-        writes. Reuse on the owner still observes all original slot fences.
-        """
+    @contextmanager
+    def _result_stream(self, stream):
         self._check()
         if not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
             raise ValueError("Expected a CUDA stream on the exchange device")
@@ -778,6 +774,40 @@ class TorchCudaExchange:
             if self._cuda.is_current_stream_capturing():
                 raise RuntimeError("Expected a stream outside CUDA Graph capture")
             self._join_uses(stream)
+            yield
+
+    def wait_on(self, stream):
+        """Order a CUDA stream after work submitted so far, without a host wait.
+
+        Return all leases first. This orders access to application-owned
+        results. It neither leases a frame nor protects results from future
+        writes. Reuse on the owner still observes all original slot fences.
+        """
+        with self._result_stream(stream):
+            pass
+
+    @contextmanager
+    def read_results(self, stream):
+        """Read application-owned results before the next cycle overwrites them.
+
+        Return all leases first. Enqueue reads only on the supplied stream,
+        made current here. Even after an exception, the next gather on the
+        owner and all its readers follow those reads. Independent writers
+        outside the exchange still need application-provided ordering.
+        """
+        with self._result_stream(stream):
+            self._in_callback = True
+            try:
+                yield
+            finally:
+                self._in_callback = False
+                if stream != self._owner:
+                    _record(self._results_done, stream)
+                    try:
+                        self._owner.wait_event(self._results_done)
+                    except BaseException:
+                        stream.synchronize()
+                        raise
 
     def drain(self):
         """Finish all submitted device uses without consuming queued commands."""

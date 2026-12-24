@@ -918,3 +918,92 @@ def test_reusing_policy_stream_keeps_later_reader_fence(monkeypatch):
         assert waits.count(owner.cuda_stream) == 8
     for k, observed in enumerate(history):
         np.testing.assert_array_equal(observed.cpu(), k)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_result_scope_protects_repeated_updates_even_on_exception(monkeypatch):
+    torch = _torch()
+    pair, force = _state()
+    owner = torch.cuda.default_stream()
+    worker, monitor, downstream = (torch.cuda.Stream() for _ in range(3))
+    a, b = (torch.empty((2, 2), device="cuda") for _ in range(2))
+    history = torch.empty((12, 2, 2), device="cuda")
+
+    def no_wait(*args):
+        pytest.fail("Unexpected host synchronization in the result scope")
+
+    def observe(obs, tick, generation):
+        a.copy_(obs.q)
+
+    def audit(obs, tick, generation):
+        b.fill_(tick)
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1) as link:
+        cycle = link.prepare_cycle(
+            lambda obs, cmd: cmd.u.fill_(1), owner, lambda: None, readers=((worker, observe), (monitor, audit))
+        )
+        with pytest.raises(ValueError, match="CUDA stream"), link.read_results(None):
+            pass
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Stream, "synchronize", no_wait)
+            patch.setattr(torch.cuda.Event, "synchronize", no_wait)
+            patch.setattr(torch.cuda, "synchronize", no_wait)
+            for i, stream in enumerate((downstream, owner, monitor, worker) * 3):
+                pair.position.fill(i + 5)
+                assert cycle()
+                try:
+                    with link.read_results(stream):
+                        assert torch.cuda.current_stream() == stream
+                        with pytest.raises(RuntimeError, match="result scope"):
+                            cycle()
+                        torch.cuda._sleep(2_000_000)
+                        torch.add(a, b, out=history[i])
+                        if i == 4:
+                            raise LookupError("after enqueue")
+                except LookupError:
+                    assert i == 4
+                assert torch.cuda.current_stream() == owner
+            assert link.tick == link.applied == link.submitted == 12
+        link.drain()
+        assert downstream.query()
+    for i, value in enumerate(history.cpu()):
+        np.testing.assert_array_equal(value, i * 2 + 5)
+
+
+@pytest.mark.parametrize("failure", ["record", "wait"])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_result_scope_failed_return_finishes_only_consumer(monkeypatch, failure):
+    torch = _torch()
+    pair, force = _state()
+    owner = torch.cuda.default_stream()
+    downstream = torch.cuda.Stream()
+    finished = []
+    sync = torch.cuda.Stream.synchronize
+    record = torch.cuda.Event.record
+    wait = torch.cuda.Stream.wait_event
+
+    def on_record(event, stream):
+        if stream == downstream and failure == "record":
+            raise ValueError("record")
+        return record(event, stream)
+
+    def on_wait(stream, event):
+        if stream == owner and failure == "wait":
+            raise ValueError("wait")
+        return wait(stream, event)
+
+    def on_finish(stream):
+        finished.append(stream)
+        return sync(stream)
+
+    with ti.interop.TorchCudaExchange(**_options(pair, force)) as link:
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda.Event, "record", on_record)
+            patch.setattr(torch.cuda.Stream, "wait_event", on_wait)
+            patch.setattr(torch.cuda.Stream, "synchronize", on_finish)
+            with pytest.raises(ValueError, match=failure), link.read_results(downstream):
+                torch.cuda._sleep(2_000_000)
+            assert finished == [downstream] and downstream.query()
+        with link.read_results(owner):
+            assert torch.cuda.current_stream() == owner
+        assert link.tick == link.submitted == 0
