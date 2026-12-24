@@ -88,11 +88,11 @@ class _Transfer:
                 )
             )
 
-    def run(self, slot, ids=None):
-        if self.graph is not None and ids is None:
+    def run(self, slot):
+        if self.graph is not None:
             self.graph.run(slot.binding)
         else:
-            self.kernel(self.ids if ids is None else ids, slot.data)
+            self.kernel(self.ids, slot.data)
 
 
 def _join(slot, stream):
@@ -340,6 +340,8 @@ class TorchCudaExchange:
         self._generation = (0,) * len(self.worlds)
         self._output = _Transfer(observations, self.worlds, observation_slots, scatter=False, graph=graph)
         self._input = _Transfer(commands, self.worlds, command_slots, scatter=True, graph=graph)
+        self._gather_ids = torch_cuda_view(self._output.ids)
+        self._scatter_ids = torch_cuda_view(self._input.ids)
         self._free = deque(self._input.slots)
         self._pending = {}
         self._tick = 0
@@ -617,24 +619,43 @@ class TorchCudaExchange:
             raise ValueError("Expected selected worlds")
         self._generation = tuple(g + (w in rows) for g, w in zip(self.generation, self.worlds))
 
+    def _scatter_current_rows(self, slot, generation):
+        # Only the owner uses either index array. Keep the original binding
+        # and order mask, scatter and restore on that same stream. Recreating
+        # the array with from_numpy() would synchronize the CUDA runtime.
+        stale = [i for i, (old, new) in enumerate(zip(generation, self.generation)) if old != new]
+        count = len(self.worlds) - len(stale)
+        if not count:
+            return 0
+        with self._cuda.stream(self._owner):
+            try:
+                # One fill per run, including regularly interleaved resets.
+                i = 0
+                while i < len(stale):
+                    start = stale[i]
+                    i += 1
+                    stride = stale[i] - start if i < len(stale) else 1
+                    while i < len(stale) and stale[i] - stale[i - 1] == stride:
+                        i += 1
+                    self._scatter_ids[start : stale[i - 1] + 1 : stride].fill_(-1)
+                self._input.run(slot)
+            finally:
+                self._scatter_ids.copy_(self._gather_ids)
+        return count
+
     def _consume(self):
         if self.tick not in self._pending:
             raise BlockingIOError("Command not submitted")
         command = self._pending[self.tick]
         if command is not None:
             slot, generation = command
-            ids = None
-            count = len(self.worlds)
-            if generation != self.generation:
-                import taichi_forge as ti
-
-                rows = [w if old == new else -1 for w, old, new in zip(self.worlds, generation, self.generation)]
-                count -= rows.count(-1)
-                ids = ti.ndarray(ti.i32, len(rows))
-                ids.from_numpy(np.asarray(rows, dtype=np.int32))
             if not slot.on_owner:
                 self._owner.wait_event(slot.ready)
-            self._input.run(slot, ids)
+            if generation == self.generation:
+                self._input.run(slot)
+                count = len(self.worlds)
+            else:
+                count = self._scatter_current_rows(slot, generation)
             slot.scattered = True
             self._free.append(slot)
             self.applied += int(count > 0)

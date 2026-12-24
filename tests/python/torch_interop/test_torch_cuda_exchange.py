@@ -558,3 +558,110 @@ def test_forge_reader_failure_and_output_retirement(graph):
             cycle()
         assert link.due and link.submitted == link.applied == 1
         assert link.prepare_cycle(policy, worker, lambda: True)()
+
+
+@pytest.mark.parametrize("graph", [True, False])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reset_masks_reuse_device_rows_without_sync_or_cross_frame_leaks(monkeypatch, graph):
+    from taichi_forge.lang import impl
+
+    torch = _torch()
+    pair, force = _state(ti.Layout.AOS)
+    worker = torch.cuda.Stream()
+    worlds = (3, 0, 5, 1, 2)
+    opts = dict(_options(pair, force), worlds=worlds)
+    expected = np.zeros(force.shape, np.float32)
+
+    def policy(obs, cmd):
+        cmd.u.fill_(link.submitted + 1)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unexpected host synchronization or allocation during reset")
+
+    with ti.interop.TorchCudaExchange(**opts, period=2, delay=1, graph=graph) as link:
+        control = link.controller(policy, worker)
+        # Warm both transfers, then reject the old allocation/upload path.
+        control()
+        for _ in range(2):
+            assert link.advance(lambda: True)
+        expected[list(worlds), 0] = 1
+        rows = len(worlds)
+        masks = ((3, 0, 1), worlds, (0, 5, 2), (3, 2), ())
+        for k, mask in enumerate(masks, 2):
+            with monkeypatch.context() as patch:
+                patch.setattr(impl.get_runtime(), "sync", unexpected)
+                patch.setattr(ti, "ndarray", unexpected)
+                patch.setattr(torch.cuda, "synchronize", unexpected)
+                patch.setattr(torch.cuda.Stream, "synchronize", unexpected)
+                control()
+                if mask:
+                    link.invalidate(mask)
+                assert link.advance(lambda: True)
+                with torch.cuda.stream(worker):
+                    assert not link.advance(lambda: False)
+                assert link.advance(lambda: True)
+            for w in worlds:
+                if w not in mask:
+                    expected[w, 0] = k
+                    rows += 1
+            np.testing.assert_array_equal(force.to_numpy(), expected)
+        assert link.submitted == 6 and link.applied == 5 and link.pending == 0
+        assert link.scatter_bytes == rows * 4
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_reset_keeps_distinct_masks_for_overlapping_future_commands():
+    torch = _torch()
+    pair, force = _state(ti.Layout.AOS)
+    worker = torch.cuda.Stream()
+    seen = []
+
+    def policy(obs, cmd):
+        torch.cuda._sleep(500_000)
+        cmd.u.copy_(obs.q[:, :1])
+
+    def observe(obs, tick, generation):
+        seen.append((tick, generation))
+
+    opts = dict(_options(pair, force), worlds=(4, 1, 3))
+    with ti.interop.TorchCudaExchange(**opts, period=1, delay=2, command_slots=3, observation_slots=1) as link:
+        control = link.controller(policy, worker, readers=((worker, observe),))
+        for k in range(5):
+            pair.position.fill(k + 1)
+            control()
+            if k == 0:
+                link.invalidate([4])
+            if k == 1:
+                link.invalidate([1])
+            assert link.advance(lambda: True)
+            expected = ([0, 0, 0], [0, 0, 0], [0, 0, 1], [2, 0, 2], [3, 3, 3])[k]
+            np.testing.assert_array_equal(force.to_numpy()[[4, 1, 3], 0], expected)
+        link.drain()
+        assert (link.pending, link.applied, link.submitted) == (2, 3, 5)
+        assert link.scatter_bytes == 24
+    assert seen == [(0, (0, 0, 0)), (1, (1, 0, 0))] + [(i, (1, 1, 0)) for i in range(2, 5)]
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_mask_restored_after_failed_scatter(monkeypatch):
+    torch = _torch()
+    pair, force = _state()
+    with ti.interop.TorchCudaExchange(**_options(pair, force), period=1) as link:
+        control = link.controller(lambda obs, cmd: cmd.u.fill_(7), torch.cuda.Stream())
+        control()
+        link.invalidate([4])
+
+        def fail(slot):
+            raise RuntimeError("scatter not launched")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(link._input, "run", fail)
+            with pytest.raises(RuntimeError, match="not launched"):
+                link.advance(lambda: pytest.fail("must not step"))
+        assert (link.tick, link.applied, link.pending) == (0, 0, 1)
+        assert link.advance(lambda: True)
+        assert force[1, 0] == 7 and force[4, 0] == 0
+        control()
+        assert link.advance(lambda: True)
+        assert force[4, 0] == 7
+        assert (link.tick, link.applied, link.pending) == (2, 2, 0)
