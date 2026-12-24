@@ -1,11 +1,13 @@
 """Cross-process cache policy of the standalone unified compiler."""
 import csv
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import textwrap
 import zipfile
+import zlib
 
 import pytest
 import taichi_forge as ti
@@ -147,10 +149,23 @@ def test_standalone_cpu_reuses_only_verified_code_in_private_cache(tmp_path, spe
         other, = set(cache.rglob("*.tic")) - {original}
         original.write_bytes(other.read_bytes())
         assert consume("swapped", 7) == 1
-    # Flip a byte in the trailing object, ahead of the two digest fields.
-    damaged_bytes = bytearray(intact)
-    damaged_bytes[-144] ^= 1
-    original.write_bytes(damaged_bytes)
+    # An otherwise well-formed record with an inconsistent expansion size
+    # must miss before allocating a large buffer or handing bytes to ORC.
+    assert intact[:1] == b"Z"
+    raw = zlib.decompress(intact[5:-64])
+    assert len(raw) == int.from_bytes(intact[1:5], sys.byteorder) > len(intact) - 64
+    key = original.stem.split("_")[-1].encode()
+
+    def replace_record(data):
+        original.write_bytes(data + hashlib.sha256(key + data).hexdigest().encode())
+
+    replace_record(b"Z" + bytes([255]) * 4 + intact[5:-64])
+    assert consume("invalid-size", 7) == 1
+    # Corrupt the object in a plain TIC. Retain a valid outer binding but
+    # leave the original inner checksum, just as on a failed conversion.
+    damaged_bytes = bytearray(raw)
+    damaged_bytes[-80] ^= 1
+    replace_record(damaged_bytes)
     assert consume("damaged-object", 7) == 1
     original.write_bytes(b"incomplete")
     assert consume("repair", 7) == 1

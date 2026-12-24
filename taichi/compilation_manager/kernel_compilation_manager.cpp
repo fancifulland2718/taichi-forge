@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -12,6 +13,7 @@
 #include "external/PicoSHA2/picosha2.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/codegen/compiled_kernel_data.h"
+#include "taichi/common/miniz.h"
 #include "taichi/compilation_manager/inproc_disk_mirror.h"
 #include "taichi/util/offline_cache.h"
 
@@ -31,6 +33,48 @@ std::string unified_cpu_digest(const std::string &key, std::string_view bytes) {
   hash.process(bytes.begin(), bytes.end());
   hash.finish();
   return picosha2::get_hash_hex_string(hash);
+}
+
+// The full ABI and graph metadata can dwarf the numerical code. Compress
+// one verified CPU record at a time, keeping plain TIC for incompressible
+// or oversized entries. The outer digest covers the header and payload.
+constexpr uint32_t kMaxPackedEntry = 64u << 20;
+constexpr size_t kPackedHeader = 1 + sizeof(uint32_t);
+
+void pack_cpu_entry(std::string &bytes) {
+  if (bytes.size() <= kPackedHeader || bytes.size() > kMaxPackedEntry)
+    return;
+  const auto size = static_cast<uint32_t>(bytes.size());
+  std::string packed(size, '\0');
+  packed[0] = 'Z';
+  std::memcpy(packed.data() + 1, &size, sizeof(size));
+  mz_ulong capacity = size - kPackedHeader;
+  if (mz_compress2(reinterpret_cast<unsigned char *>(packed.data() + kPackedHeader),
+                   &capacity, reinterpret_cast<const unsigned char *>(bytes.data()),
+                   size, 1) == MZ_OK && capacity + kPackedHeader < size) {
+    packed.resize(capacity + kPackedHeader);
+    bytes.swap(packed);
+  }
+}
+
+bool unpack_cpu_entry(std::string &bytes) {
+  if (bytes.empty() || bytes.front() != 'Z')
+    return !bytes.empty();
+  if (bytes.size() <= kPackedHeader)
+    return false;
+  uint32_t size;
+  std::memcpy(&size, bytes.data() + 1, sizeof(size));
+  if (size <= bytes.size() || size > kMaxPackedEntry)
+    return false;
+  std::string raw(size, '\0');
+  mz_ulong written = size, consumed = bytes.size() - kPackedHeader;
+  const auto *src = reinterpret_cast<const unsigned char *>(bytes.data());
+  if (mz_uncompress2(reinterpret_cast<unsigned char *>(raw.data()), &written,
+                     src + kPackedHeader, &consumed) != MZ_OK ||
+      written != size || consumed != bytes.size() - kPackedHeader)
+    return false;
+  bytes.swap(raw);
+  return true;
 }
 
 std::string cache_prefix_from_metadata_filename(
@@ -1019,6 +1063,8 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
         std::string_view(bytes).substr(length))
       return nullptr;
     bytes.resize(length);
+    if (!unpack_cpu_entry(bytes))
+      return nullptr;
   }
 
   std::istringstream iss(bytes, std::ios::in | std::ios::binary);
@@ -1045,8 +1091,10 @@ std::size_t persist_kernel(const std::string &filename,
   }
   auto bytes = stream.str();
   const bool unified_cpu = kernel_key.front() == 'U';
-  if (unified_cpu)
+  if (unified_cpu) {
+    pack_cpu_entry(bytes);
     bytes += unified_cpu_digest(kernel_key, bytes);
+  }
   const auto destination = std::filesystem::u8path(filename);
   std::error_code error;
   std::filesystem::create_directories(destination.parent_path(), error);
