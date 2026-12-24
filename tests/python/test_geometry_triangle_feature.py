@@ -14,6 +14,9 @@ from tests import test_utils
 demo = run_path(str(Path(ti.__file__).parent / "examples/features/closed_triangle.py"))
 sample = demo["sample"]
 sample_witness = demo["sample_witness"]
+sample_displacement = demo["sample_displacement"]
+displacement_jvp = demo["displacement_jvp"]
+displacement_vjp = demo["displacement_vjp"]
 material_frame = demo["material_frame"]
 material_jvp = demo["material_jvp"]
 material_vjp = demo["material_vjp"]
@@ -164,6 +167,11 @@ def test_direct_gap_and_rounded_point():
             np.testing.assert_array_equal(h.point, p)
             np.testing.assert_allclose(h.delta, [offset / 3] * 3, atol=0, rtol=2e-7)
             np.testing.assert_allclose(h.distance_squared, offset**2 / 3, atol=0, rtol=2e-7)
+            # p - h.point is zero, so only the direct gap gives a normal.
+            m = sample_displacement(p + [1, 0, 0], np.array(x), p, np.array(x))
+            assert m.tangent_valid
+            np.testing.assert_allclose(m.normal, [step / np.sqrt(3)] * 3, atol=2e-7)
+            np.testing.assert_allclose(m.tangent, [2 / 3, -1 / 3, -1 / 3], atol=2e-7)
 
 
 @test_utils.test(arch=ti.cpu, fast_math=False)
@@ -218,3 +226,118 @@ def test_nearest_material_point():
     assert status([0.5, 0.25, 1], selected=0) == sliding.UNCERTAIN
     assert status([0.5, 0, 1], TRI * [1, 0, 1]) == sliding.UNCERTAIN
     assert status([0.5, 2.0**-56, 1]) == sliding.UNCERTAIN
+
+
+@test_utils.test(arch=ti.cpu)
+def test_same_material_displacement():
+    p = np.array([0.5, 0.25, 1.0])
+    shift = np.array([0.25, -0.125, 0.5])
+    common = sample_displacement(p, TRI, p + shift, TRI + shift)
+    assert common.valid and common.tangent_valid
+    np.testing.assert_array_equal(common.value, np.zeros(3))
+
+    # The triangle translates under a stationary query. The spatial feet
+    # coincide, yet the material point travels with the entire triangle.
+    slide = np.array([0.25, 0, 0])
+    moved = sample_displacement(p, TRI, p, TRI + slide)
+    np.testing.assert_array_equal(sample(p, *TRI).point, sample(p, *(TRI + slide)).point)
+    np.testing.assert_array_equal(moved.tangent, slide)
+
+    # Only B moves. Its final weight is 1/4, the other two corners stay
+    # fixed. Tracking independent feet even reverses the tangential sign.
+    x0 = TRI.copy()
+    x0[1] = [1, 0, 1]
+    feet = sample(p, *TRI).point - sample(p, *x0).point
+    assert feet.x == -0.25
+    for order in permutations(range(3)):
+        idx = list(order)
+        h = sample_displacement(p, x0[idx], p, TRI[idx])
+        assert h.valid and h.tangent_valid
+        np.testing.assert_array_equal(h.value, [0.25, 0, -0.25])
+        np.testing.assert_array_equal(h.normal, [0, 0, 1])
+        np.testing.assert_array_equal(h.tangent, [0.25, 0, 0])
+
+    # At an edge the radial normal can differ from the face normal.
+    end = np.array([0.5, -0.75, 1.0])
+    edge = sample_displacement(end + shift, TRI, end, TRI)
+    normal = np.array([0, -0.6, 0.8])
+    np.testing.assert_allclose(edge.normal, normal, atol=1e-7)
+    np.testing.assert_allclose(edge.tangent, shift - normal * (normal @ shift), atol=1e-7)
+    on_face = sample_displacement(p, TRI, p * [1, 1, 0], TRI)
+    assert on_face.valid and not on_face.tangent_valid
+    np.testing.assert_array_equal(on_face.value, [0, 0, 1])
+    assert not sample_displacement(p, TRI, p, TRI * [1, 0, 1]).valid
+    assert not sample_displacement(p, TRI, [0.5, 2.0**-56, 1], TRI).valid
+
+
+@test_utils.test(arch=ti.cpu, fast_math=False)
+def test_displacement_products():
+    result = ti.types.struct(
+        js=ti.i32, gs=ti.i32, frozen=ti.math.vec3, total=ti.math.vec3,
+        p0=ti.math.vec3, x0=ti.math.mat3, p1=ti.math.vec3, x1=ti.math.mat3,
+    )
+
+    @ti.kernel
+    def products(
+        x0: ti.math.mat3, p1: ti.math.vec3, x1: ti.math.mat3,
+        dp0: ti.math.vec3, dx0: ti.math.mat3, dp1: ti.math.vec3, dx1: ti.math.mat3,
+        seed: ti.math.vec3, selected: ti.i32, version: ti.i32,
+    ) -> result:
+        a, b, c = x1[0, :], x1[1, :], x1[2, :]
+        h = triangle_witness(p1, a, b, c, ti.geometry.closest_point_triangle(p1, a, b, c))
+        frame = material_frame(a, b, c, h, h.local, ti.math.ivec4(0), selected and h.valid)
+        stamp = ti.math.ivec4(version)
+        j = displacement_jvp(frame, stamp, x0, x1, dp0, dx0, dp1, dx1)
+        g = displacement_vjp(frame, stamp, x0, x1, seed)
+        return result(j.status, g.status, j.frozen, j.total, g.p0, g.x0, g.p1, g.x1)
+
+    rng = np.random.default_rng(71)
+    step = 2.0**-16
+    seed = np.array([0.75, -0.5, 1.25])
+    p0 = np.array([0.25, 0.5, 0.75])
+    initial = np.array([[0, 0, 0], [1, 0, 1], [0, 3, -0.5]])
+    for pos in ([0.5, 0.25, 1], [0.5, -0.5, 1], [-0.5, -0.25, 1]):
+        p1 = np.array(pos)
+        rates = rng.normal(size=(8, 3)).astype("f").astype(float)
+        dp0, dp1 = rates[:2]
+        for order in permutations(range(3)):
+            idx = list(order)
+            x0, x1 = initial[idx], TRI[idx]
+            dx0, dx1 = rates[2:5][idx], rates[5:][idx]
+            r = products(x0, p1, x1, dp0, dx0, dp1, dx1, seed, 1, 0)
+            assert r.js == r.gs == sliding.OK
+            beta = reference(p1, x1)
+
+            def evaluate(t, frozen):
+                a, b = x0 + t * dx0, x1 + t * dx1
+                u, v = p0 + t * dp0, p1 + t * dp1
+                w = beta if frozen else reference(v, b)
+                return (w @ b - v) - (w @ a - u)
+
+            for frozen, rate in [(True, r.frozen), (False, r.total)]:
+                fd = (evaluate(step, frozen) - evaluate(-step, frozen)) / (2 * step)
+                np.testing.assert_allclose(rate, fd, atol=2e-6, rtol=2e-6)
+                gp, gx = np.array(r.p0), np.array(r.x0)
+                fp, fx = (-gp, -gx) if frozen else (np.array(r.p1), np.array(r.x1))
+                pair = gp @ dp0 + (gx * dx0).sum() + fp @ dp1 + (fx * dx1).sum()
+                np.testing.assert_allclose(seed @ np.array(rate), pair, atol=2e-6, rtol=2e-6)
+            if np.count_nonzero(beta) > 1:
+                assert not np.allclose(r.frozen, r.total)
+
+    # With only dp1 = e_x, the end weight on B grows at rate 1/2.
+    zero = np.zeros_like(TRI)
+    r = products(initial, [0.5, 0.25, 1], TRI, zero[0], zero, [1, 0, 0], zero, seed, 1, 0)
+    assert r.js == r.gs == sliding.OK
+    np.testing.assert_array_equal(r.frozen, [-1, 0, 0])
+    np.testing.assert_array_equal(r.total, [-0.5, 0, -0.5])
+
+    def check(status, p, tri=TRI, selected=1, version=0):
+        r = products(initial, p, tri, dp0, dx0, dp1, dx1, seed, selected, version)
+        assert r.js == r.gs == status
+
+    check(sliding.TRANSITION, [0.5, 0, 1])
+    check(sliding.ZERO_DISTANCE, [0.5, 0.25, 0])
+    check(sliding.UNCERTAIN, [0.5, 0, 1], TRI * [1, 0, 1])
+    check(sliding.UNCERTAIN, [0.5, 2.0**-56, 1])
+    check(sliding.UNCERTAIN, p0, selected=0)
+    check(sliding.STALE, p0, version=1)
