@@ -97,7 +97,7 @@
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
-#include "taichi/program/program_scopes.h"
+#include "taichi/program/execution/program_scopes.h"
 
 namespace taichi::lang {
 namespace program_detail {
