@@ -7,6 +7,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
 #include "taichi/codegen/llvm/forward_private_values.h"
+#include "taichi/codegen/llvm/promote_task_locals.h"
 #include "taichi/codegen/llvm/forward_private_vector_lanes.h"
 
 namespace taichi::lang::LLVM {
@@ -292,6 +293,67 @@ TEST(ForwardPrivateValues, RejectsPartialOrObservableVectorPromotion) {
   forward_private_vector_lanes(fn);
   EXPECT_EQ(fn.getInstructionCount(), count);
   EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
+TEST(ForwardPrivateValues, PromotesOnlyTaskPrivateJoinsAndLoopState) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    declare void @escape(ptr)
+    define i32 @entry(i1 %cond, i32 %x, i32 %y) {
+    start:
+      %value = alloca i32
+      %escaped = alloca i32
+      %observed = alloca i32
+      %atomic = alloca i32
+      call void @escape(ptr %escaped)
+      store volatile i32 %x, ptr %observed
+      store atomic i32 %y, ptr %atomic monotonic, align 4
+      store i32 %x, ptr %value
+      br i1 %cond, label %update, label %join
+    update:
+      %a = load i32, ptr %value
+      store i32 %y, ptr %value
+      %b = load i32, ptr %value
+      %sum = add i32 %a, %b
+      store i32 %sum, ptr %value
+      br label %join
+    join:
+      br label %loop
+    loop:
+      %prev = load i32, ptr %value
+      %next = add i32 %prev, 1
+      store i32 %next, ptr %value
+      %again = icmp slt i32 %next, 10
+      br i1 %again, label %loop, label %done
+    done:
+      %out = load i32, ptr %value
+      ret i32 %out
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("entry");
+  forward_private_values(fn);
+  promote_task_locals(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto &start = fn.getEntryBlock();
+  EXPECT_EQ(llvm::count_if(start, [](auto &i) {
+              return llvm::isa<llvm::AllocaInst>(i);
+            }), 3);
+  auto &update = *std::next(fn.begin());
+  auto &join = *std::next(fn.begin(), 2);
+  auto &loop = *std::next(fn.begin(), 3);
+  EXPECT_EQ(update.front().getOperand(0), fn.getArg(1));
+  EXPECT_EQ(update.front().getOperand(1), fn.getArg(2));
+  auto *initial = llvm::dyn_cast<llvm::PHINode>(&join.front());
+  auto *iter = llvm::dyn_cast<llvm::PHINode>(&loop.front());
+  ASSERT_TRUE(initial && iter);
+  EXPECT_EQ(initial->getIncomingValueForBlock(&start), fn.getArg(1));
+  EXPECT_EQ(initial->getIncomingValueForBlock(&update), &update.front());
+  EXPECT_EQ(iter->getIncomingValueForBlock(&join), initial);
+  auto *next = fn.back().getTerminator()->getOperand(0);
+  EXPECT_EQ(iter->getIncomingValueForBlock(&loop), next);
+  EXPECT_EQ(llvm::cast<llvm::Instruction>(next)->getOperand(0), iter);
 }
 
 }  // namespace taichi::lang::LLVM

@@ -1,5 +1,5 @@
 #include "taichi/codegen/cpu/codegen_cpu.h"
-#include "taichi/codegen/llvm/forward_private_values.h"
+#include "taichi/codegen/llvm/promote_task_locals.h"
 #include "taichi/runtime/llvm/aot_cpu_range.h"
 
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
@@ -504,8 +504,10 @@ LLVMCompiledTask KernelCodeGenCPU::compile_task(
   if (!kernel->ir_is_ast() && !config.debug && config.llvm_opt_level > 0) {
     TI_COMPILE_PROFILER("cpp.compile.llvm.forward_private_values");
     for (auto &fn : *task.module)
-      if (!fn.isDeclaration())
+      if (!fn.isDeclaration()) {
         LLVM::forward_private_values(fn);
+        LLVM::promote_task_locals(fn);
+      }
   }
   return task;
 }
