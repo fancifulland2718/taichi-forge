@@ -21,7 +21,7 @@ bool has_cuda_graph_gate(const llvm::Module &module) {
 }
 
 LLVMCompiledKernel make_cuda_graph_gated_kernel(
-    const LLVMCompiledKernel &source) {
+    const LLVMCompiledKernel &source, bool jit_predicate_mode) {
   TI_ERROR_IF(source.module == nullptr,
               "CUDA Graph gate requires lowered LLVM code");
   TI_ERROR_IF(has_cuda_graph_gate(*source.module),
@@ -75,6 +75,19 @@ LLVMCompiledKernel make_cuda_graph_gated_kernel(
     auto *value = builder.CreateAlignedLoad(i32_type, gate, llvm::Align(4),
                                             "graph_gate_value");
     auto *execute = builder.CreateICmpEQ(value, expected);
+    if (jit_predicate_mode) {
+      // A stable WHILE predicate is an arbitrary signed i32. Only private
+      // JIT packets opt in. Exported gate-v1 code keeps ordinal equality.
+      auto *mode_address = builder.CreateInBoundsGEP(
+          i8_type, binding,
+          llvm::ConstantInt::get(i64_type,
+                                 offsetof(GraphExecutionGateBinding, reserved)));
+      auto *mode = builder.CreateAlignedLoad(i32_type, mode_address,
+                                             llvm::Align(4));
+      execute = builder.CreateSelect(
+          builder.CreateICmpNE(mode, builder.getInt32(0)),
+          builder.CreateICmpNE(value, builder.getInt32(0)), execute);
+    }
     builder.CreateCondBr(execute, original_entry, masked_exit);
     builder.SetInsertPoint(masked_exit);
     builder.CreateRetVoid();

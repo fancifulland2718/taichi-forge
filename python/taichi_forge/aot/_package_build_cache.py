@@ -34,7 +34,7 @@ def _supported(arch, artifact_format):
             or (arch == "vulkan" and artifact_format is None))
 
 
-def default_cache_directory(package, source_root, arch, artifact_format):
+def default_cache_directory(package, source_root, arch, artifact_format, *, distribution=None):
     """Partition the configured offline cache by the build request, independent of its output slot."""
     from taichi_forge.lang import impl
     from ._package_sources import package_roots
@@ -60,8 +60,13 @@ def default_cache_directory(package, source_root, arch, artifact_format):
             artifact_format = "bc-library"
         if not _supported(target, artifact_format):
             return None
-    roots = [(m.__name__, str(Path(m.__file__).resolve())) for m in package_roots(package, source_root)]
-    key = value_digest([roots, str(Path(source_root).resolve()) if source_root else None, target, artifact_format])
+    # A lookup partition is not an input proof. Keep an explicit project's
+    # successive discovery requests together; the receipt checks each request.
+    if isinstance(distribution, dict) and isinstance(distribution.get("name"), str):
+        partition = ("distribution", distribution["name"])
+    else:
+        partition = [(m.__name__, str(Path(m.__file__).resolve())) for m in package_roots(package, source_root)]
+    key = value_digest([partition, str(Path(source_root).resolve()) if source_root else None, target, artifact_format])
     return Path(directory).resolve() / "aot-packages" / key
 
 
@@ -403,7 +408,10 @@ def _producer_inputs(previous, current, *, unified):
             if unified and module is taichi_forge and (name in _DECLARATION_PASSES or name.startswith("examples/")):
                 continue
             digest = unchanged_file_digest(path, previous, current)
-            files[name] = source_identity(path, name, digest, current, capture=True) if unified else digest
+            if unified:
+                digest = source_identity(path, name, digest, current, capture=True,
+                                         runtime=module is taichi_forge_runtime)
+            files[name] = digest
         result[module.__name__] = value_digest(files)
     native = getattr(utils, "_loaded_native_runtime_path", None)
     if not native:
@@ -423,7 +431,7 @@ def _producer_inputs(previous, current, *, unified):
 
 class PackageBuildCache:
     def __init__(self, directory, sources, modules, packages, caps, artifact_format, *, discovery=None, assets=None,
-                 toolchain_files=None):
+                 toolchain_files=None, previous=None):
         from taichi_forge._lib import core
         from taichi_forge.lang import impl
 
@@ -434,6 +442,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
+        self.inactive_rejection_hits = 0
         self.unreplayable_callables = set()
         self.layout_records = {}
         self._layout_keys = {}
@@ -446,17 +455,20 @@ class PackageBuildCache:
         self.entry_family_hits = 0
         self.capture_syntax = {}
         self.relinker = None
+        self.recover_root = None
         self.call_offsets = {}
         self.object_context = None
         self.native_context = None
         self.toolchain_files = {}
         self.resolved_sources = None
-        try:
-            self.previous = json.loads((self.directory / "latest.json").read_text(encoding="utf8"))
-            if not isinstance(self.previous, dict) or self.previous.get("version") != 1:
-                self.previous = {}
-        except (OSError, ValueError):
-            self.previous = {}
+        # An isolated linker can lend its verified baseline to the producer.
+        # Keep it read-only until the linker has checked all replacements.
+        if previous is None:
+            try:
+                previous = json.loads((self.directory / "latest.json").read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                previous = None
+        self.previous = previous if isinstance(previous, dict) and previous.get("version") == 1 else {}
         self.reason = "miss"
         arch = impl.current_cfg().arch
         if not _supported(arch.name, artifact_format):
@@ -527,6 +539,12 @@ class PackageBuildCache:
                 return None
         return value_digest((self.object_context, dependencies))
 
+    def _restore_native(self, builder, symbol, native, tree_ids=None):
+        if self.recover_root is not None:
+            self.recover_root(native)
+        restore = builder._restore_build_object
+        return restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)
+
     def restore_object(self, key, module):
         objects = self.previous.get("objects")
         if not isinstance(objects, dict) or key not in objects:
@@ -541,13 +559,16 @@ class PackageBuildCache:
                 return None  # Recompute aliases against this build's declarations.
         except (KeyError, TypeError, ValueError):
             return None
-        if not module._aot_builder._restore_build_object(symbol, native):
+        if not self._restore_native(module._aot_builder, symbol, native):
             return None
-        module._component_entries[symbol] = component
+        # Aliases can extend the live manifest after this cache hit.
+        from copy import deepcopy
+
+        module._component_entries[symbol] = deepcopy(component)
         module._exported_kernels[symbol] = key
         module._content.extend(("kernel:" + symbol, "component_entry:" + symbol))
         self.objects[key] = record
-        return entry
+        return deepcopy(entry)
 
     def capture_scope(self, kernel, schema, environment):
         # Always traverse the current configuration domain. Typed owner fields
@@ -645,7 +666,8 @@ class PackageBuildCache:
         self.captures.setdefault(scope.key, {})[symbol] = record
         code._package_capture_digest = record["digest"]
 
-    def projection_keys(self, scope, code, resources, environment, definition, arguments, constraints, dimensions):
+    def projection_keys(self, scope, code, resources, environment, definition, arguments, constraints, dimensions,
+                        contract):
         """Tie an entry's Host binding to its proven native capture and current producer declarations."""
         digest = getattr(code, "_package_capture_digest", None)
         if scope is None or not digest or code.fixed_dependencies or getattr(code, "_package_rebound_dense_slots", False):
@@ -673,7 +695,7 @@ class PackageBuildCache:
         # entry. Hashing unrelated dense fields repeats the whole owner's
         # declaration for each kernel without adding a binding dependency.
         names = (code.used.keys() | code.static.keys() | code.objects.keys() | set(code.dynamic)
-                 | {name for name, _ in code.contract["captures"]} | constraints.keys()
+                 | {name for name, _ in contract["captures"]} | constraints.keys()
                  | {spec["when"] for spec in constraints.values()})
         try:
             fields = scope.field_digest(names & scope.fields.keys())
@@ -699,8 +721,7 @@ class PackageBuildCache:
         except (KeyError, TypeError, ValueError, zlib.error):
             return None
         if source == key:
-            record["symbol"] = entry["symbol"]
-            self.entry_projections[key] = record
+            self.entry_projections[key] = dict(record, symbol=entry["symbol"])
         else:
             # The typed call was relocated with its ABI and capture bindings
             # intact. Only the implementation references in the projection moved.
@@ -774,6 +795,7 @@ class PackageBuildCache:
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._component import _DefinitionMissingResource
         from ._package_capture_cache import matches, matches_variant, thaw_missing
+        from ._package_branch_inputs import restore_inactive
 
         history = self.previous.get("rejections")
         records = history.get(scope.key) if isinstance(history, dict) else None
@@ -799,8 +821,13 @@ class PackageBuildCache:
                     continue
                 facts = _map_layout_facts(facts, self._load_layout)
                 observed = thaw_missing(facts, kernel)
-                prior_syntax = self.relinker.rejected_changes(facts, observed) if self.relinker else None
+                helper_changes = self.relinker.rejected_changes(facts, observed) if self.relinker else None
                 portable = self.build_settings["artifact_format"] == "unified-bc-library"
+                prior_syntax = helper_changes
+                if portable and not helper_changes and facts.get("inactive_thresholds"):
+                    # Only decisions made before the first missing resource
+                    # are available. Revalidate that same absence below.
+                    prior_syntax = restore_inactive(observed, facts, self.capture_syntax)
                 allocation_updates = {} if portable else None
                 if facts["field_inputs"] != scope.field_inputs(observed) or not matches(
                     observed, facts, contract, self.capture_syntax, component, owner, signature, resources, layouts,
@@ -820,8 +847,12 @@ class PackageBuildCache:
                 compressed = zlib.compress(payload, 1)
                 digest = _capture_digest(scope.key, "missing", compressed)
                 record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
-                if prior_syntax:
+                if helper_changes:
                     self.relinker.rejections += 1
+                elif prior_syntax and digest not in self.rejections.get(scope.key, ()):
+                    # Family replay can revisit a prefix during exploration.
+                    # Count the verified observation only once.
+                    self.inactive_rejection_hits += 1
             self.rejections.setdefault(scope.key, {})[digest] = record
             # A local holding the raised exception would keep its own traceback
             # and the producer owner alive while automatic GC is disabled.
@@ -866,6 +897,7 @@ class PackageBuildCache:
     def restore_capture(self, compilation, component, owner, kernel, signature, resources, layouts, *, cached_entry=None):
         from taichi_forge.lang.exception import TaichiCompilationError
         from ._package_capture_cache import matches, matches_variant, thaw
+        from ._package_branch_inputs import restore_inactive
         from ._package_compilation import definition_symbol
 
         scope = compilation.capture_scope
@@ -909,10 +941,13 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
+                prior = None
+                if compilation.portable and not changes and facts.get("inactive_thresholds"):
+                    prior = restore_inactive(code, facts, self.capture_syntax)
                 if not matches(code, facts, entry["contract"], self.capture_syntax, component, owner,
                                signature, resources, layouts,
                                portable=compilation.portable, allocation_updates=allocation_updates,
-                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else None):
+                               fixed_bindings=fixed_bindings, prior_syntax=changes[0] if changes else prior):
                     continue
                 tree_ids = []
                 if fixed_bindings is not None:
@@ -939,7 +974,11 @@ class PackageBuildCache:
                 if changes:
                     entry["contract"]["functions"] = sorted((name, ref) for (_, name), ref in code.functions.items())
                     entry["contract"]["methods"] = sorted(code.methods.items())
-                if allocation_updates or changes:
+                if allocation_updates or changes or prior:
+                    if prior:
+                        # The numerical body is unchanged, but public symbols
+                        # and the next receipt must describe the edited entry.
+                        entry["contract"]["entry"] = code.entry_definition
                     if allocation_updates:
                         # Dense descriptors are part of the entry binding. Reuse
                         # its numerical unit under the updated contract's symbol.
@@ -963,14 +1002,15 @@ class PackageBuildCache:
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):
                 continue
-            restore = module._aot_builder._restore_build_object
-            if not (restore(symbol, native, tree_ids) if tree_ids else restore(symbol, native)):
+            if not self._restore_native(module._aot_builder, symbol, native, tree_ids):
                 continue
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
-                self.relinker.retain(json.loads(native), self.previous, self.call_offsets)
+                self.relinker.retain(json.loads(native), self.previous, self.call_offsets,
+                                     restored_leaves=facts.get("typed_leaves", ()))
                 if changes:
                     self.relinker.restores += 1
             identity = kernel, key
+            compilation.retain_contract(entry["contract"])
             module._component_entries[symbol] = entry
             module._exported_kernels[symbol] = identity
             module._content.extend(("kernel:" + symbol, "component_entry:" + symbol))
@@ -991,7 +1031,7 @@ class PackageBuildCache:
         if isinstance(record, dict):
             native = record.get("native")
             if (isinstance(native, str) and record.get("digest") == value_digest((key, native))
-                    and builder._restore_build_object(symbol, native, [tree])):
+                    and self._restore_native(builder, symbol, native, [tree])):
                 module._exported_kernels[symbol] = key
                 module._content.append("kernel:" + symbol)
                 self.objects[key] = record

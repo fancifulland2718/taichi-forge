@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstdint>
 
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "taichi/runtime/llvm/cuda_lowering_target.h"
@@ -656,6 +658,28 @@ static std::vector<char> emit_module_to_ptx(
     opts.slp_vectorize = false;
     opts.run_post_gep_passes = true;
     run_module_opt_pipeline(*module, target_machine.get(), opts);
+  }
+
+  // NVPTX can still contract a plain fmul into an adjacent add or sub
+  // despite FPOpFusion::Strict. Pin the product's rounding after LLVM
+  // optimization, preserving explicit fma and the existing f32 FTZ mode.
+  if (!module_options.fast_math) {
+    for (auto &fn : *module) {
+      for (auto &block : fn) {
+        for (auto it = block.begin(); it != block.end();) {
+          auto &op = *it++;
+          if (op.getOpcode() != Instruction::FMul ||
+              (!op.getType()->isFloatTy() && !op.getType()->isDoubleTy()))
+            continue;
+          auto id = op.getType()->isFloatTy() ? Intrinsic::nvvm_mul_rn_ftz_f
+                                             : Intrinsic::nvvm_mul_rn_d;
+          IRBuilder<> builder(&op);
+          auto *rounded = builder.CreateIntrinsic(id, {}, {op.getOperand(0), op.getOperand(1)});
+          op.replaceAllUsesWith(rounded);
+          op.eraseFromParent();
+        }
+      }
+    }
   }
 
   // Inlining can remove StructMeta and leave externally visible relocation

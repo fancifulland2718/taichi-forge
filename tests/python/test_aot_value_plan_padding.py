@@ -1,5 +1,7 @@
 """Identical value layouts share a Plan input despite neighbour alignment."""
 import ctypes as C
+import gc
+import weakref
 import struct
 
 import pytest
@@ -9,7 +11,7 @@ from tests import test_utils
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
-def test_plan_value_ignores_only_trailing_argument_padding(tmp_path):
+def test_plan_value_ignores_only_trailing_argument_padding(tmp_path, monkeypatch):
     vec3 = ti.types.vector(3, ti.f32)
     ints = ti.types.vector(3, ti.i32)
 
@@ -37,13 +39,38 @@ def test_plan_value_ignores_only_trailing_argument_padding(tmp_path):
         operations = [dict(kind='kernel', entry='narrow', arguments=['v', 'marker', 'out']),
                       dict(kind='kernel', entry='padded', arguments=['v', 'out'])]
         plan = ExecutionPlan(operations)
+        reflected = []
+        query = runtime._api.ti_get_kernel_argument_info_ext
+
+        def count(*args):
+            reflected.append(args[1])
+            return query(*args)
+
+        monkeypatch.setattr(runtime._api, 'ti_get_kernel_argument_info_ext', count)
         value = plan.value(loaded, 'v', [2., 3., 7.])
+        assert len(reflected) == 2
+        changed = plan.value(loaded, 'v', [4., 5., 6.])
+        with pytest.raises((TypeError, ValueError)):
+            plan.value(loaded, 'v', [1.])
+        assert len(reflected) == 2
+        with runtime.load_module(artifact) as other:
+            plan.value(other, 'v', [0., 1., 2.])
+            assert len(reflected) == 4
+        with pytest.raises(RuntimeError, match='closed'):
+            plan.value(other, 'v', [4., 5., 6.])
+        with plan.prepare(loaded, dict(v=changed, marker=2., out=output)) as call:
+            call.run()
+        assert struct.unpack('<2f', output.read()) == (17., 15.)
         with plan.prepare(loaded, dict(v=value, marker=5., out=output)) as call:
             call.run()
         assert struct.unpack('<2f', output.read()) == (17., 12.)
         invalid = ExecutionPlan([operations[0], dict(operations[1], entry='incompatible')])
         with pytest.raises(ValueError, match='incompatible native ABI'):
             invalid.value(loaded, 'v', [2., 3., 7.])
+        ref = weakref.ref(plan)
+        del plan
+        gc.collect()
+        assert ref() is None and not loaded._plan_value_layouts
         # Keep the old C window contract while rejecting truncated/noncanonical
         # spans. LLVM aligns the following ndarray to eight bytes: 12 -> 16.
         if backend in ('cpu', 'cuda'):

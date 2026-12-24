@@ -603,7 +603,8 @@ class DenseField:
         )
         # Preserve Field.dtype (the scalar component type, also for vector and
         # matrix Fields) on its lowered reference. The declaration/ABI already
-        # guards this static metadata; shape and storage stay runtime inputs.
+        # guards this metadata. Static shape queries may also use literal
+        # axes, while model dimensions and storage stay runtime inputs.
         reference.dtype = cook_dtype(self.dtype.dtype if isinstance(self.dtype, MatrixType) else self.dtype)
         reference._component_index_extents = self.shape
         reference._component_field_metadata = {"dtype": reference.dtype}
@@ -2370,6 +2371,8 @@ class _Capture:
         self.dynamic = []
         self.static = {}
         self.static_objects = {}
+        self._static_arms = {}
+        self._inline_arms = set()
         self.numeric_static = set()
         self.objects = {}
         self.missing_resource = None
@@ -3677,7 +3680,7 @@ class _FunctionDependencies:
         "fixed_dependencies", "resource_templates",
     )
     _sets = ("numeric_static", "record_equalities", "static_templates", "model_static_ranges", "model_blocks",
-             "outlined_values", "inline_functions")
+             "outlined_values", "inline_functions", "_inline_arms")
 
     @classmethod
     def isolate(cls, context):
@@ -3752,6 +3755,17 @@ class _ComponentCode:
             }
         return _digest(identity)
 
+    @staticmethod
+    def _package_contract(contract):
+        # Normalize the mutable observations once, as for an ordinary JSON
+        # export. Dense recipes are already immutable strings shared by the
+        # layout projection. Keep each binding map private to this entry.
+        if any(type(name) is not str or type(value) is not str for name, value in contract["groups"].items()):
+            return json.loads(json.dumps(contract))
+        snapshot = json.loads(json.dumps(dict(contract, groups={})))
+        snapshot["groups"] = dict(contract["groups"])
+        return snapshot
+
     def __init__(self, kernel, key, context):
         self.kernel = kernel
         self.key = key
@@ -3761,6 +3775,14 @@ class _ComponentCode:
         self._function_states = dict(context._real_functions) if compilation else {}
         if compilation and compilation.portable and compilation.capture_scope is not None:
             self._helper_observations = context.outlined_values, context.inline_functions
+            self._static_arms = context._static_arms
+            if context._inline_arms:
+                # outlined_values only tracks relocatable signatures. A
+                # template or resource-bearing callee can also own code,
+                # including through a previously materialized real function.
+                outlined = {fn.func for state in context._real_functions.values()
+                            for fn, _ in state["definitions"]}
+                self._inline_arms = {row for row in context._inline_arms if row[0].func not in outlined}
         self.semantic_key = self.contract_key(context.contract)
         # Copy plain dependency facts, never the lowering context/owner/Exprs.
         self.entry_definition = context.entry_definition
@@ -3797,7 +3819,10 @@ class _ComponentCode:
         self.model_static_ranges = tuple(context.model_static_ranges)
         self.resource_templates = dict(context.resource_templates)
         self.static_templates = frozenset(context.static_templates)
-        self._contract = json.dumps(context.contract)
+        if compilation and compilation.portable:
+            self._contract = self._package_contract(context.contract)
+        else:
+            self._contract = json.dumps(context.contract)
         self._bind_arguments(context.declarations)
 
     def _bind_arguments(self, declarations):
@@ -4021,7 +4046,9 @@ class _ComponentCode:
             "entry": name,
             "target": module._arch.name,
             "semantic_key": self.semantic_key,
-            "contract": self.contract,
+            # A private package code and its sealed entry share a snapshot,
+            # just as on restoration. The public accessor still returns a copy.
+            "contract": self._contract if isinstance(self._contract, dict) else self.contract,
             "initialization": {"group_storage": "zero", "model_data": "consumer",
                                **({"fixed_snode": "empty_activation_and_zero_values"} if self.fixed_groups else {})},
         }

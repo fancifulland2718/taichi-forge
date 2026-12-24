@@ -1,4 +1,5 @@
 #include "taichi/codegen/codegen.h"
+#include "taichi/codegen/cpu/dense_jit_cache.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
 #include "taichi/system/profiler.h"
 #include "taichi/ir/analysis.h"
@@ -18,7 +19,8 @@ namespace LLVM {
 
 KernelCompiler::KernelCompiler(Config config)
     : config_(std::move(config)),
-      function_code_cache_(std::make_shared<FunctionCodeCache>()) {
+      function_code_cache_(std::make_shared<FunctionCodeCache>()),
+      dense_cache_(std::make_shared<DenseJitCache>()) {
 }
 
 KernelCompiler::IRNodePtr KernelCompiler::compile(
@@ -71,7 +73,17 @@ KernelCompiler::CKDPtr KernelCompiler::compile(
   }();
   data.compiled_data = [&]() {
     TI_COMPILE_PROFILER("cpp.compile.llvm.emit_module");
-    return codegen->compile_kernel_to_module(data.used_snode_tree_ids);
+    const bool dense_jit =
+        jit && compile_config.arch == Arch::x64 &&
+        !compile_config.llvm_aot_relocatable_roots && !compile_config.debug &&
+        !compile_config.kernel_profiler && !compile_config.print_kernel_asm &&
+        !compile_config.print_kernel_llvm_ir &&
+        !compile_config.print_kernel_llvm_ir_optimized &&
+        kernel_def.autodiff_mode == AutodiffMode::kNone &&
+        dependencies.structures == SNodeRelocationStructure::none &&
+        dependencies.runtime_state == runtime_state_known;
+    return codegen->compile_kernel_to_module(
+        data.used_snode_tree_ids, dense_jit ? dense_cache_.get() : nullptr);
   }();
   if (compile_config.arch == Arch::cuda)
     CUDALoweringTarget::from_caps(request.device_caps())

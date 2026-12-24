@@ -2,6 +2,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+import heapq
 import operator
 import threading
 from types import MappingProxyType
@@ -18,19 +19,27 @@ class _Slot:
     generation: int = 0
     state: str = "free"
     ticket: object = None
+    submission: int = 0
+    exposed: bool = False
+    alternate: object = None
+
+    @property
+    def calls(self):
+        return (self.call,) if self.alternate is None else (self.call, self.alternate)
 
 
 class WorkspacePool:
     """One module's code, independently prepared private resources per slot.
 
     Create through ``Module.prepare_workspace_pool``. Arrays are allocated once
-    per slot; shared arguments retain their identity. All submissions use the
-    runtime's existing ordered queue. A completed result remains leased until
-    release/discard; this API does not introduce concurrent device streams.
+    per slot. Shared arguments retain their identity. All submissions use
+    one ordered queue, either the ordinary runtime queue or the supplied
+    execution domain. A completed result remains leased until release/discard.
     """
 
     def __init__(
-        self, module, plan, capacity, *, arguments=None, arrays=None, gradients=None
+        self, module, plan, capacity, *, arguments=None, arrays=None, gradients=None,
+        execution_domain=None,
     ):
         from ._plan import ExecutionPlan
 
@@ -52,11 +61,14 @@ class WorkspacePool:
         descriptions = {name: dict(spec) for name, spec in descriptions.items()}
         gradient_names = dict(gradients or {})
         self._module = module
+        self._execution_domain = execution_domain
         self._lock = threading.RLock()
-        self._reclaim_lock = threading.Lock()
+        self._reclaimed = threading.Condition(self._lock)
+        self._reclaiming = 0
+        self._submitted = 0
         self._retirement_lock = threading.RLock()
         self._slots = []
-        self._free, self._discarded = deque(), deque()
+        self._free, self._discarded = deque(), []
         self._closed = self._retired = False
         self._failure = None
         try:
@@ -65,7 +77,7 @@ class WorkspacePool:
                 call = None
                 try:
                     for name, spec in descriptions.items():
-                        owned[name] = module._runtime.ndarray(**spec)
+                        owned[name] = self._allocate_array(module._runtime, spec)
                     bindings = dict(shared, **owned)
                     bound_gradients = {
                         name: bindings[value] for name, value in gradient_names.items()
@@ -73,7 +85,7 @@ class WorkspacePool:
                     # Each prepare rebuilds the full private resource DAG. A
                     # binding-family sibling would incorrectly share state.
                     call = module.prepare_execution(
-                        plan, bindings, gradients=bound_gradients
+                        plan, bindings, gradients=bound_gradients, execution_domain=execution_domain
                     )
                     self._slots.append(_Slot(call, MappingProxyType(owned)))
                     self._free.append(index)
@@ -96,6 +108,10 @@ class WorkspacePool:
                 pass
             raise
 
+    @staticmethod
+    def _allocate_array(runtime, spec):
+        return runtime.ndarray(**spec)
+
     def _admit(self):
         if self._closed:
             raise RuntimeError("Workspace pool is closed")
@@ -108,25 +124,40 @@ class WorkspacePool:
         with self._lock:
             if self._failure is None:
                 self._failure = failure
+                self._reclaimed.notify_all()
 
     def acquire(self, *, wait=False):
         """Lease a free slot, optionally waiting for an already discarded result.
 
         Waiting never takes a still-owned result away from its consumer. If all
-        slots have live leases, both modes raise WorkspaceBusyError.
+        slots have live leases, both modes raise WorkspaceBusyError. When
+        exhausted, poll at most one ticket, in submission order regardless
+        of the order in which consumers discarded their results.
         """
         with self._lock:
             self._admit()
             if self._free:
                 return self._lease_free()
-        if not self._reclaim_lock.acquire(blocking=wait):
-            raise WorkspaceBusyError(
-                "Another caller is reclaiming a discarded workspace"
-            )
-        try:
-            return self._acquire_discarded(wait)
-        finally:
-            self._reclaim_lock.release()
+            # The pool submits under this same lock to one ordered queue.
+            # Its oldest unclaimed prefix is the only one we need to poll.
+            # Reserve it while unlocked so another caller can reclaim a
+            # different slot, even if this one is waiting on the device.
+            while not self._discarded:
+                if not self._reclaiming:
+                    raise WorkspaceBusyError(
+                        "All workspace results are leased; release or discard a lease"
+                    )
+                if not wait:
+                    raise WorkspaceBusyError(
+                        "Another caller is reclaiming a discarded workspace"
+                    )
+                self._reclaimed.wait()
+                self._admit()
+                if self._free:
+                    return self._lease_free()
+            candidate = heapq.heappop(self._discarded)
+            self._reclaiming += 1
+        return self._acquire_discarded(candidate, wait)
 
     def _lease_free(self):
         index = self._free.popleft()
@@ -135,47 +166,39 @@ class WorkspacePool:
         slot.state = "leased"
         return WorkspaceLease(self, index, slot.generation)
 
-    def _acquire_discarded(self, wait):
-        while True:
-            with self._lock:
-                self._admit()
-                if self._free:
-                    return self._lease_free()
-                if not self._discarded:
-                    raise WorkspaceBusyError(
-                        "All workspace results are leased; release or discard a lease"
-                    )
-                index = self._discarded[0]
-                slot = self._slots[index]
-                ticket = slot.ticket
-            # No pool or runtime submission lock during device waits/queries.
+    def _acquire_discarded(self, candidate, wait):
+        _, index = candidate
+        slot = self._slots[index]
+        ticket = slot.ticket
+        try:
             try:
                 if wait:
                     ticket.wait()
-                elif not ticket.done():
-                    raise WorkspaceBusyError(
-                        "Discarded workspace is still in flight; acquire(wait=True) may wait"
-                    )
-            except WorkspaceBusyError:
-                raise
+                    ready = True
+                else:
+                    ready = ticket.done()
+                if ready:
+                    ticket.close()
+                    slot.ticket = None
             except BaseException as error:
                 self._record_failure(error)
                 raise
             with self._lock:
                 self._admit()
-                if (
-                    self._discarded
-                    and self._discarded[0] == index
-                    and slot.ticket is ticket
-                ):
-                    try:
-                        ticket.close()
-                    except BaseException as error:
-                        self._record_failure(error)
-                        raise
-                    self._discarded.popleft()
-                    slot.ticket, slot.state = None, "free"
+                if ready:
+                    slot.state = "free"
                     self._free.append(index)
+                else:
+                    heapq.heappush(self._discarded, candidate)
+                if self._free:
+                    return self._lease_free()
+                raise WorkspaceBusyError(
+                    "Discarded workspace is still in flight; acquire(wait=True) may wait"
+                )
+        finally:
+            with self._lock:
+                self._reclaiming -= 1
+                self._reclaimed.notify_all()
 
     def initialize(self):
         """Initialize private resources at a cold boundary before leasing slots."""
@@ -197,11 +220,11 @@ class WorkspacePool:
         """Cold diagnostics; no native counters are queried on warm acquisition."""
         with self._lock:
             self._admit()
-            calls = tuple(slot.call.info for slot in self._slots)
+            calls = tuple(call.info for slot in self._slots for call in slot.calls)
             return dict(
                 capacity=len(self._slots),
                 available=len(self._free),
-                discarded=len(self._discarded),
+                discarded=len(self._discarded) + self._reclaiming,
                 array_bytes=sum(
                     array.nbytes
                     for slot in self._slots
@@ -224,6 +247,8 @@ class WorkspacePool:
             if self._retired:
                 return
             self._closed = True
+            self._reclaimed.notify_all()
+            self._reclaimed.wait_for(lambda: not self._reclaiming)
             slots = tuple(self._slots)
         failure = None
         for slot in slots:
@@ -239,13 +264,23 @@ class WorkspacePool:
                 except BaseException as error:
                     if failure is None:
                         failure = error
-            actions = (
-                slot.call.close,
-                *(array.close for array in slot.arrays.values()),
-            )
-            for action in actions:
+            for call in slot.calls:
                 try:
-                    action()
+                    call.close()
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+            # All calls on this slot have retired their last submissions.
+            private = (failure is None and self._execution_domain is not None
+                       and not slot.exposed and self._module._runtime.arch == "cuda"
+                       and self._module._runtime._borrower is None)
+            for array in slot.arrays.values():
+                try:
+                    if private:
+                        with self._module._runtime._lock:
+                            array._memory._retire_idle()
+                    else:
+                        array.close()
                 except BaseException as error:
                     if failure is None:
                         failure = error
@@ -294,8 +329,12 @@ class WorkspaceLease:
 
     @property
     def arrays(self):
-        with self._pool._lock:
-            return self._slot().arrays
+        with self._lock, self._pool._lock:
+            slot = self._slot()
+            # Raw arrays may acquire other writers. Never infer exclusivity
+            # again for this storage, even on a later acquisition.
+            slot.exposed = True
+            return slot.arrays
 
     @property
     def index(self):
@@ -305,18 +344,27 @@ class WorkspaceLease:
             return self._index
 
     def submit(self):
+        """Submit once. A busy domain leaves this lease available for retry."""
+        return self._submit(False)
+
+    def _submit(self, alternate):
         with self._lock, self._pool._lock:
             self._pool._admit()
             slot = self._slot()
             if slot.state != "leased":
                 raise RuntimeError("A workspace lease can submit only once")
             try:
-                slot.ticket = slot.call.submit()
-                slot.state = "submitted"
+                ticket = (slot.alternate if alternate else slot.call).submit()
             except BaseException as error:
                 slot.state = "failed"
                 self._pool._record_failure(error)
                 raise
+            if ticket is None:
+                raise WorkspaceBusyError("Workspace submission was not accepted; retry this lease")
+            slot.ticket = ticket
+            self._pool._submitted += 1
+            slot.submission = self._pool._submitted
+            slot.state = "submitted"
         return self
 
     def _completion(self):
@@ -370,7 +418,7 @@ class WorkspaceLease:
                     return
                 if ticket is not None and discard:
                     slot.state = "discarded"
-                    pool._discarded.append(self._index)
+                    heapq.heappush(pool._discarded, (slot.submission, self._index))
                 else:
                     if ticket is not None:
                         try:
@@ -381,6 +429,8 @@ class WorkspaceLease:
                             raise
                     slot.ticket, slot.state = None, "free"
                     pool._free.append(self._index)
+                if pool._reclaiming:
+                    pool._reclaimed.notify()
 
     def release(self):
         self._return(False)

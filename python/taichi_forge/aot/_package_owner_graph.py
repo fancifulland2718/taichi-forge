@@ -1132,6 +1132,11 @@ class OwnerGraph:
                 continue
             for member, target in item.get("input_references", {}).items():
                 child_schema = children[attribute][1]
+                if child_calls[attribute]["resource_only"] and member not in child_schema:
+                    # A guard can select a single child flag without selecting
+                    # its reference back to the parent. Only project reference
+                    # paths for members present in this allocation view.
+                    continue
                 source = child_schema[member]
                 key = _capture_id((attribute, *source.get("path", (member,))))
                 expanded[key] = {**expanded[key], "reference_path": list(target)}
@@ -1164,6 +1169,17 @@ def _compose(environment, schema, children):
         _ModelTensorField,
         _capture_id,
     )
+
+    def qualify_guards(item, target, qualify):
+        if "excluded_static_pairs" in item:
+            target["excluded_static_pairs"] = [
+                (qualify(guard), when, value) for guard, when, value in item["excluded_static_pairs"]
+            ]
+        if "excluded_static_groups" in item:
+            target["excluded_static_groups"] = [
+                (tuple(map(qualify, guards)), when, value)
+                for guards, when, value in item["excluded_static_groups"]
+            ]
 
     declarations, paths = dict(environment.declarations), dict(environment._paths)
     constraints, source_paths = dict(environment._constraints), dict(environment._source_scope_paths)
@@ -1280,15 +1296,7 @@ def _compose(environment, schema, children):
                 transformed["input_record"] = names[item["input_record"]]
             if "input_conditions" in item:
                 transformed["input_conditions"] = [names[key] for key in item["input_conditions"]]
-            if "excluded_static_pairs" in item:
-                transformed["excluded_static_pairs"] = [
-                    (names[guard], when, value) for guard, when, value in item["excluded_static_pairs"]
-                ]
-            if "excluded_static_groups" in item:
-                transformed["excluded_static_groups"] = [
-                    (tuple(names[guard] for guard in guards), when, value)
-                    for guards, when, value in item["excluded_static_groups"]
-                ]
+            qualify_guards(item, transformed, names.__getitem__)
             if item.get("external"):
                 transformed["shape_expressions"] = [expression(axis) for axis in item["shape_expressions"]]
             if "reference_path" in item:
@@ -1344,6 +1352,15 @@ def _compose(environment, schema, children):
             if item["kind"] == "dimension" and parent_dimension.get("expression"):
                 transformed["expression"] = parent_dimension["expression"]
             expanded[names[key]] = transformed
+
+    # Project direct input paths only after their owners are composed. This
+    # changes the consumer's frontier, never the source owner's own domain.
+    from ._package_resource_slice import static_choice_guards
+
+    for key, item in schema.items():
+        if item["kind"] == "static" and any("." in guard for guard in static_choice_guards(item)):
+            expanded[key] = item.copy()
+            qualify_guards(item, expanded[key], lambda guard: _capture_id(guard.split(".")))
     environment._set_declarations(declarations)
     environment._paths = MappingProxyType(paths)
     environment._constraints = MappingProxyType(constraints)

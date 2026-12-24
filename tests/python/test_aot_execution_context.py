@@ -290,7 +290,105 @@ def test_same_vulkan_task_name_can_have_different_payloads(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False, compile_tier="full")
-def test_package_helpers_reuse_declared_receivers_across_instances(tmp_path, monkeypatch):
+@pytest.mark.parametrize("definition_limit, max_live", [(4, 6), (64, 34)])
+def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
+    tmp_path, monkeypatch, definition_limit, max_live
+):
+    from collections import Counter
+    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.lang.kernel_impl import Func
+    from tests.python.test_aot_package import _source_package
+
+    package = _source_package(tmp_path, monkeypatch, '''
+        import taichi_forge as ti
+
+        @ti.data_oriented
+        class Model:
+            def __init__(self, bias):
+                self.bias = bias
+                scope = ti.experimental.ResourceScope(self)
+                scope.static('bias', choices=tuple(range(32)))
+                scope.out = scope.field(ti.i32, shape=1)
+
+            @ti.func
+            def leaf(self, i: ti.i32) -> ti.i32:
+                return i + ti.static(self.bias)
+
+            @ti.func
+            def parent(self, i: ti.i32) -> ti.i32:
+                return self.leaf(i) * 3
+
+            @ti.kernel
+            def first(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i)
+
+            @ti.kernel
+            def fail(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i) + self.undeclared
+
+            @ti.kernel
+            def retry(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i)
+
+            @ti.kernel
+            def retry_after_eviction(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i)
+    ''')
+    calls = Counter()
+    original = Func.do_compile
+
+    def observe(function, *args, **kwargs):
+        calls[function.func.__name__] += 1
+        return original(function, *args, **kwargs)
+
+    monkeypatch.setattr(Func, "do_compile", observe)
+    with PackageCompilation(portable=True) as compilation:
+        compilation.array_descriptor_arguments = True
+        compilation.attach(ti.aot.Module(artifact_format="unified-bc-library"), function_library=True)
+        compilation._prior_definition_limit = definition_limit
+
+        def emit(bias, name):
+            owner = package.Model(bias)
+            entry = compilation.entry(getattr(owner, name))
+            code = ti.aot.Component.from_owner(owner).compile(entry, owner=owner)
+            compilation.compile(code)
+            return {native for fn in compilation.functions.values() for native in fn.taichi_functions.values()}
+
+        first = emit(0, "first")
+        assert len(first) == 2
+        assert len(emit(1, "first")) == 4
+        with pytest.raises(ti.TaichiCompilationError, match="undeclared"):
+            emit(0, "fail")
+        compilation.discard_capture(compilation.kernels[package.Model.fail._primal])
+        assert all(not native._definition_retired() for native in first)
+        emit(0, "retry")
+        assert calls == {"leaf": 2, "parent": 2}
+        for bias in range(2, 22):
+            # Two current definitions plus up to sixteen prior pairs, also
+            # limited by the budget for transitive definitions.
+            live = emit(bias, "first")
+            assert len(live) <= max_live
+        assert len(live) == max_live
+        # A second traversal can reach the same choice after fifteen
+        # intervening variants, if the transitive budget permits.
+        before = calls.copy()
+        emit(6, "retry")
+        assert calls - before == ({} if definition_limit == 64 else {"leaf": 1, "parent": 1})
+        assert all(native._definition_retired() for native in first)
+        before = calls.copy()
+        last = emit(0, "retry_after_eviction")
+        assert calls - before == {"leaf": 1, "parent": 1}
+    assert not compilation._prior_functions
+    assert all(native._definition_retired() for native in last)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False, compile_tier="full")
+@pytest.mark.parametrize("portable", [False, True])
+def test_package_helpers_reuse_declared_receivers_across_instances(tmp_path, monkeypatch, portable):
     from collections import Counter
     import gc
     import weakref
@@ -343,6 +441,16 @@ class Model:
         ("receiver_path", "OtherChild", "other", False, 9, 4, ti.f32, True, None, 7),
         ("tier", "OtherChild", "other", False, 9, 4, ti.f32, True, "fast", 8),
     )
+    if portable:
+        # The same transitive leaf returns after a different bias, and
+        # again after a different layout. Neither may require a fresh body.
+        cases = (
+            *cases[:3],
+            ("prior_bias", "Child", "child", False, 3, 2, ti.i32, False, None, 2),
+            *cases[3:6],
+            ("prior_layout", "Child", "child", True, 9, 4, ti.f32, False, None, 5),
+            *cases[6:],
+        )
     for name, _, receiver, _, _, offset, _, _, tier, _ in cases:
         decorator = "@ti.kernel" if tier is None else f"@ti.kernel(opt_level={tier!r})"
         source += f'''
@@ -363,8 +471,9 @@ class Model:
         return original_compile(function, *args, **kwargs)
 
     monkeypatch.setattr(Func, "do_compile", observe)
-    with PackageCompilation() as compilation:
-        module = ti.aot.Module(artifact_format="bc")
+    with PackageCompilation(portable=portable) as compilation:
+        module = ti.aot.Module(artifact_format="unified-bc-library" if portable else "bc")
+        compilation.array_descriptor_arguments = portable
         compilation.attach(module, function_library=True)
         for name, child_type, receiver, shadow, bias, offset, dtype, interleaved, _, count in cases:
             child = getattr(package.model, child_type)(bias, dtype, interleaved)
@@ -384,8 +493,9 @@ class Model:
             compilation.compile(code)
             live = {native for function in compilation.functions.values()
                     for native in function.taichi_functions.values()}
-            assert len(live) == 2
-            assert len(compilation._retained_functions) == 2
+            assert len(live) == (2 * count if portable else 2)
+            if not portable:
+                assert len(compilation._retained_functions) == 2
             assert all(native in live or native._definition_retired() for native in originals)
             originals.extend(live)
             bindings = []
@@ -401,6 +511,9 @@ class Model:
         gc.collect()
         assert all(reference() is None for reference in owner_refs)
     assert all(native._definition_retired() for native in originals)
+    if portable:
+        # Unified module loading needs its own Program after JIT has exited.
+        ti.reset()
     with Runtime("cpu") as runtime:
         loaded = runtime.load_module(str(path))
         for symbol, bindings, expected in snapshots:
@@ -930,3 +1043,44 @@ def test_saved_execution_context_isolates_temporary_storage(artifact_format, exp
 
     with ti.aot.borrow_runtime() as borrower:
         check(borrower, directory)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_repeated_launch_shares_only_immutable_cuda_arguments(tmp_path):
+    from taichi_forge_runtime.aot import ExecutionPlan, Runtime
+
+    @ti.kernel
+    def append_digit(out: ti.types.ndarray(ti.i32, 0), digit: ti.i32):
+        out[None] = out[None] * 10 + digit
+
+    artifact = ti.aot.Module()
+    artifact.add_kernel(append_digit)
+    artifact.save(str(tmp_path))
+
+    def plan(*digits):
+        return ExecutionPlan([dict(kind="kernel", entry="append_digit", arguments=["out", d]) for d in digits])
+
+    with Runtime("cuda") as runtime:
+        loaded = runtime.load_module(tmp_path)
+        out = runtime.ndarray("i32", ())
+        args = dict(out=out, a=Scalar("i32", 2))
+        with plan("a").prepare(loaded, args) as call:
+            size = call.info["argument_bytes"]
+            assert size > 0
+        with plan("a", "a", "a").prepare(loaded, args) as call:
+            assert call.info["argument_bytes"] == size
+            out.fill(0)
+            call.submit().wait()
+            assert out.to_numpy().item() == 222
+        with plan("a", "b").prepare(loaded, dict(args, b=Scalar("i32", 3))) as call:
+            assert call.info["argument_bytes"] >= 2 * size
+            out.fill(0)
+            call.submit().wait()
+            assert out.to_numpy().item() == 23
+        # Identical initial bytes, only the second can change on submit.
+        with plan("a", "b").prepare(loaded, dict(args, b=args["a"]), mutable_parameters=("b",)) as call:
+            assert call.info["argument_bytes"] >= 2 * size
+            out.fill(0)
+            for value in (4, 7):
+                call.submit(values=dict(b=value)).wait()
+            assert out.to_numpy().item() == 2427

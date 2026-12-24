@@ -1548,6 +1548,38 @@ DeviceAllocation LlvmRuntimeExecutor::allocate_memory_on_device(
   return devalloc;
 }
 
+#ifdef TI_WITH_CUDA
+std::shared_ptr<void> LlvmRuntimeExecutor::retain_cuda_array(
+    DeviceAllocation allocation,
+    std::size_t bytes) {
+  if (finalized_ || config_.arch != Arch::cuda ||
+      allocation.device != device_.get() ||
+      !allocated_runtime_memory_allocs_.count(allocation.alloc_id)) {
+    throw std::invalid_argument("Expected a live runtime CUDA allocation");
+  }
+  auto *device = llvm_device()->as<cuda::CudaDevice>();
+  const auto info = device->get_alloc_info(allocation);
+  // Cached suballocations can share a backing chunk retired at reset.
+  // Only stream-ordered allocations own an independent lifetime here.
+  if (!info.use_memory_pool || info.is_imported || !info.ptr || !bytes ||
+      bytes > info.size) {
+    throw std::invalid_argument(
+        "CUDA sharing requires nonempty stream-ordered runtime storage");
+  }
+  struct Owner {
+    // AllocationLease drains the device registry in its destructor.
+    std::shared_ptr<Device> device;
+    std::unique_ptr<cuda::CudaDevice::AllocationLease> allocation;
+  };
+  auto owner = std::make_shared<Owner>();
+  owner->device = device_;
+  owner->allocation = device->acquire_allocation_lease(allocation);
+  if (!owner->allocation)
+    throw std::invalid_argument("CUDA allocation was retired");
+  return std::shared_ptr<void>(owner, info.ptr);
+}
+#endif
+
 void LlvmRuntimeExecutor::deallocate_memory_on_device(DeviceAllocation handle) {
   TI_ASSERT(allocated_runtime_memory_allocs_.find(handle.alloc_id) !=
             allocated_runtime_memory_allocs_.end());

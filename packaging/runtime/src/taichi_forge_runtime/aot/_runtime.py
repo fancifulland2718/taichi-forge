@@ -99,8 +99,12 @@ def _shape(value):
     return values
 
 
-def _native_shape(shape):
-    return abi.Shape(len(shape), (abi.UInt * 16)(*shape))
+def _write_native_shape(target, shape):
+    # Shapes are inline integers in a fresh, zeroed descriptor. Assigning
+    # nested ctypes arrays also builds a Python ownership tree for each one.
+    target.dim_count = len(shape)
+    if shape:
+        target.dims[:len(shape)] = shape
 
 
 def _name(value):
@@ -151,6 +155,7 @@ class Runtime:
             raise TypeError("debug must be a boolean")
         self._lock = threading.RLock()
         self._borrower = None
+        self._debug = debug
         self._ndarray_importer = None
         self._dense_view_importer = None
         self._texture_importer = None
@@ -160,6 +165,7 @@ class Runtime:
         # Cyclic GC can finalize a runtime and its pending argument owners in
         # either order; every native child must still retire before the device.
         self._resources = set()
+        self._observation_pins = {}
         # Fixed calls observe resource retirement and changes to borrowed
         # component state under the submission lock.
         self._binding_epoch = 0
@@ -835,6 +841,11 @@ class Runtime:
         self._resources.remove((kind, handle))
         if kind != "prepared":
             self._binding_epoch += 1
+        if kind == "memory" and self._borrower is None:
+            pin = self._observation_pins.pop(handle, None)
+            if pin is not None:
+                driver, pointer = pin
+                driver.unpin(pointer)
 
     def __enter__(self):
         self._check()
@@ -923,13 +934,13 @@ def _array_usage(usage):
 class _Memory(_Resource):
     _kind = "memory"
 
-    def __init__(self, runtime, size, usage=("storage",)):
+    def __init__(self, runtime, size, usage=("storage",), *, host_read=False):
         self.size = size
         self.owns_allocation = True
         usage_bits = _array_usage(usage)
         # Empty logical arrays still need a valid native binding token. Reserve
         # one physical byte; no transfer or array access uses that byte.
-        host_read = runtime.arch in ("x64", "arm64")
+        host_read = host_read or runtime.arch in ("x64", "arm64")
         info = abi.MemoryAllocateInfo(max(size, 1), False, host_read, False, usage_bits)
         handle = runtime._api.call(runtime._api.ti_allocate_memory, runtime._handle, C.byref(info))
         super().__init__(runtime, handle)
@@ -950,6 +961,7 @@ class NdArray:
         self._memory = memory
         self._dtype, self._shape, self._element_shape = dtype, shape, element_shape
         self._code = code
+        self._binding_argument = None
 
     @property
     def dtype(self):
@@ -978,18 +990,59 @@ class NdArray:
         return (id(self), id(memory), id(memory._runtime),
                 self.dtype, self.shape, self.element_shape, self.nbytes)
 
-    def _descriptor(self, runtime):
+    def _check_binding(self, runtime):
         if self._memory._runtime is not runtime:
             raise ValueError("An ndarray belongs to a different AOT runtime")
         self._memory._check()
         if isinstance(self.dtype, StructLayout):
             self.dtype._check(runtime)
-        return abi.NdArray(
-            self._memory._handle,
-            _native_shape(self.shape),
-            _native_shape(self.element_shape),
-            self._code,
-        )
+
+    def _descriptor(self, runtime):
+        self._check_binding(runtime)
+        result = abi.NdArray()
+        result.memory = self._memory._handle
+        _write_native_shape(result.shape, self.shape)
+        _write_native_shape(result.elem_shape, self.element_shape)
+        result.elem_type = self._code
+        return result
+
+    @staticmethod
+    def _try_transfer_batch(runtime, arrays, buffers, *, to_device):
+        """Synchronous component IO under the runtime lock. False means no IO."""
+        count = len(arrays)
+        if count < 2 or count != len(buffers) or runtime.arch != "cuda" or runtime._borrower is not None:
+            return False
+        function = runtime._api.ndarray_batch_transfer(to_device)
+        if function is None:
+            return False
+        descriptors = (abi.NdArray * count)()
+        pointers = (C.c_void_p * count)()
+        sizes = (C.c_uint64 * count)()
+        # Keep buffer exports pinned through the native wait and transfer.
+        views = []
+        for i, (array, buffer) in enumerate(zip(arrays, buffers)):
+            if (type(array) is not NdArray or not isinstance(array.dtype, str)
+                    or not array.nbytes or array._memory._handle is None):
+                return False
+            if to_device and type(buffer) is bytes:
+                if len(buffer) != array.nbytes:
+                    return False
+                pointers[i] = C.cast(buffer, C.c_void_p)
+            else:
+                try:
+                    view = memoryview(buffer)
+                except (ValueError, TypeError, BufferError):
+                    return False
+                if view.readonly or not view.c_contiguous or view.nbytes != array.nbytes:
+                    return False
+                views.append(view)
+                pointers[i] = C.addressof(C.c_char.from_buffer(view))
+            descriptors[i] = array._descriptor(runtime)
+            sizes[i] = array.nbytes
+        if not runtime._api.call(function, runtime._handle, count, descriptors, pointers, sizes):
+            return False
+        runtime._pending.clear()
+        return True
 
     def _transfer(self, buffer, *, to_device):
         view = memoryview(buffer)
@@ -1232,7 +1285,9 @@ class Module(_Resource):
             relative = "component_entries/" + quote(name, safe="-_.") + ".json"
             with _document_reader(self._source_path, module=self) as read:
                 document = json.loads(read(relative), object_pairs_hook=_unique_record_fields)
-                value = decode_entry_document(document, read)
+                if not hasattr(self, "_entry_row_cache"):
+                    self._entry_row_cache = {}
+                value = decode_entry_document(document, read, row_cache=self._entry_row_cache)
             if value.get("version") != 1 or value.get("entry") != name:
                 raise ValueError("Unknown or mismatched component entry contract")
             return value
@@ -1284,18 +1339,27 @@ class Module(_Resource):
         return plan.prepare(self, arguments, gradients=gradients, execution_domain=execution_domain,
                             mutable_parameters=mutable_parameters, snode_instance=snode_instance)
 
-    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None):
+    def prepare_observed_graph(self, name, arguments, *, capacity):
+        """Prepare the plan pair from add_observed_graph with bounded result leases."""
+        from ._observations import ObservedGraph
+
+        return ObservedGraph(self, name, arguments, capacity)
+
+    def prepare_workspace_pool(self, plan, capacity, *, arguments=None, arrays=None, gradients=None,
+                               execution_domain=None):
         """Share code while preparing independent resources and result leases.
 
         ``arguments`` are shared external bindings. ``arrays`` maps each private
         binding name to Runtime.ndarray keyword arguments; ``gradients`` maps
         primal binding names to gradient binding names. Private resources in the
-        plan are also rebuilt for each slot. No additional device streams are
-        created and shared external providers retain their existing contracts.
+        plan are also rebuilt for each slot. Optionally use one caller-owned
+        execution_domain for all slots and call pool.initialize() before use.
+        Shared external providers retain their existing contracts.
         """
         from ._workspace import WorkspacePool
 
-        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients)
+        return WorkspacePool(self, plan, capacity, arguments=arguments, arrays=arrays, gradients=gradients,
+                             execution_domain=execution_domain)
 
     def kernel(self, name):
         with self._runtime._lock:
@@ -1327,8 +1391,21 @@ def _argument(runtime, value, owners):
         owners.append(value)
         return result
     if isinstance(value, NdArray):
-        result = abi.Argument()
-        result.type, result.value.ndarray = 2, value._descriptor(runtime)
+        # Retain one descriptor per view. A sibling on the same allocation
+        # can have another extent or element type. All callers copy by value.
+        plain = (type(value) is NdArray and type(value.dtype) is str
+                 and type(value.shape) is tuple and type(value.element_shape) is tuple)
+        if plain:
+            key = (value._memory._handle, value._code, value.shape, value.element_shape)
+            cached = value._binding_argument
+        if plain and cached is not None and cached[0] == key:
+            value._check_binding(runtime)
+            result = cached[1]
+        else:
+            result = abi.Argument()
+            result.type, result.value.ndarray = 2, value._descriptor(runtime)
+            if plain:
+                value._binding_argument = (key, result)
         owners.append(value._memory)
         if isinstance(value.dtype, StructLayout):
             owners.append(value.dtype._module)
@@ -1401,10 +1478,10 @@ class BoundCall:
         # storage pins unchanged compound values without retaining older updates.
         arguments = type(template._arguments).from_buffer_copy(template._arguments)
         buffers = [template]
-        layout = self._entry._argument_layout
         for index, value in updates:
-            arguments[index] = (layout.encode(index, value, buffers) if index in layout.encoders
-                                else value._argument())
+            arguments[index] = value._argument()
+            if isinstance(value, _BoundValue):
+                buffers.append(value)
         return BoundCall(self._entry, arguments, self._bindings, self._owners, buffers,
                          _validated_epoch=self._binding_epoch)
 
@@ -1958,6 +2035,10 @@ class Kernel:
             return self._layouts[key]
 
     def bind(self, *arguments, gradients=None):
+        return self._bind(arguments, gradients)
+
+    def _bind(self, arguments, gradients=None, *, snapshots=None):
+        """Bind resources afresh, optionally keeping this call's encoded values."""
         runtime = self._module._runtime
         with runtime._lock:
             epoch = runtime._binding_epoch
@@ -1970,11 +2051,16 @@ class Kernel:
                 )
             owners = []
             buffers = []
-            native = (abi.Argument * len(arguments))(*[
-                self._argument_layout.encode(index, value, buffers)
-                if index in self._argument_layout.encoders else _argument(runtime, value, owners)
-                for index, value in enumerate(arguments)
-            ])
+            native = (abi.Argument * len(arguments))()
+            for index, value in enumerate(arguments):
+                if index not in self._argument_layout.encoders:
+                    native[index] = _argument(runtime, value, owners)
+                elif snapshots is not None and index in snapshots:
+                    snapshot = snapshots[index]
+                    buffers.append(snapshot)
+                    native[index] = snapshot._argument()
+                else:
+                    native[index] = self._argument_layout.encode(index, value, buffers)
             bindings = [
                 binding for index, value in enumerate(arguments)
                 if (binding := _layout_binding(index, value)) is not None

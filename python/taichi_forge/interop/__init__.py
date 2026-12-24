@@ -22,11 +22,32 @@ from ._vulkan_cuda import (
     current_cuda_device_uuid,
     import_vulkan_cuda_allocation as _import_vulkan_cuda_allocation,
 )
+from ._torch_cuda import (
+    capabilities as _torch_cuda_capabilities,
+    current_torch_cuda_warp_stream,
+    defer_torch_cuda_read,
+    launch_torch_batch,
+    torch_cuda_access,
+    torch_cuda_call,
+    torch_cuda_device,
+    torch_cuda_pipeline,
+    torch_cuda_readback,
+    torch_cuda_retirements,
+    torch_cuda_save_workspace,
+    torch_cuda_saved_group,
+    torch_cuda_saved_values,
+    torch_cuda_submission,
+    torch_cuda_view,
+    torch_cuda_warp_stream,
+    torch_cuda_workers,
+    torch_cuda_zero,
+)
 from ._vulkan import (
     VulkanExternalAllocation,
     capabilities as _vulkan_capabilities,
     import_vulkan_external_buffer,
 )
+from taichi_forge.lang._torch_saved import ReservedWriteError as TorchCudaReservedWriteError
 from taichi_forge_runtime.aot import (
     VulkanExternalBufferDescriptor,
     VulkanExternalReadyGate,
@@ -66,6 +87,7 @@ def capabilities():
         "vulkan_cuda": _vulkan_cuda_capabilities(),
         "vulkan": _vulkan_capabilities(),
         "vulkan_readback": _readback_capabilities(),
+        "torch_cuda": _torch_cuda_capabilities(),
         "torch_vulkan": _torch_vulkan_capabilities(),
     }
     return result
@@ -73,10 +95,28 @@ def capabilities():
 
 __all__ = [
     "ReadbackTicket",
+    "TorchCudaReservedWriteError",
     "TorchVulkanBuffer",
     "TorchVulkanView",
     "vulkan_access",
     "torch_vulkan_view",
+    "current_torch_cuda_warp_stream",
+    "defer_torch_cuda_read",
+    "launch_torch_batch",
+    "torch_cuda_access",
+    "torch_cuda_call",
+    "torch_cuda_device",
+    "torch_cuda_pipeline",
+    "torch_cuda_readback",
+    "torch_cuda_retirements",
+    "torch_cuda_save_workspace",
+    "torch_cuda_saved_group",
+    "torch_cuda_saved_values",
+    "torch_cuda_submission",
+    "torch_cuda_view",
+    "torch_cuda_warp_stream",
+    "torch_cuda_workers",
+    "torch_cuda_zero",
     "torch_access",
     "torch_access_session",
     "readback_batch",

@@ -768,6 +768,25 @@ class Api:
         self._ndarray_transfers_available = True
         return True
 
+    def device_copy(self):
+        if not hasattr(self, "ti_copy_memory_device_to_device"):
+            function = getattr(self.library, "ti_copy_memory_device_to_device", None)
+            if function is not None:
+                function.argtypes = [Handle, C.POINTER(MemorySlice), C.POINTER(MemorySlice)]
+                function.restype = None
+            self.ti_copy_memory_device_to_device = function
+        return self.ti_copy_memory_device_to_device
+
+    def ndarray_batch_transfer(self, to_device):
+        name = "ti_try_copy_ndarrays_from_host_ext" if to_device else "ti_try_copy_ndarrays_to_host_ext"
+        if not hasattr(self, name):
+            function = getattr(self.library, name, None)
+            if function is not None:
+                function.argtypes = [Handle, UInt, C.POINTER(NdArray), C.POINTER(C.c_void_p), C.POINTER(C.c_uint64)]
+                function.restype = UInt
+            setattr(self, name, function)
+        return getattr(self, name)
+
     def load_ndarray_element_transfers(self):
         if getattr(self, "_ndarray_element_transfers_loaded", False):
             return
@@ -807,9 +826,12 @@ class Api:
     def call(self, function, *arguments):
         self.ti_set_last_error(0, None)
         result = function(*arguments)
-        length = C.c_uint64()
-        code = self.ti_get_last_error(C.byref(length), None)
+        # Query the thread-local status on every call. Only failures need
+        # a message length and a buffer. Reading the status does not clear it.
+        code = self.ti_get_last_error(None, None)
         if code:
+            length = C.c_uint64()
+            self.ti_get_last_error(C.byref(length), None)
             message = C.create_string_buffer(length.value or 1)
             self.ti_get_last_error(C.byref(length), message)
             raise AotError(function.__name__, code, message.value.decode("utf-8", errors="replace"))

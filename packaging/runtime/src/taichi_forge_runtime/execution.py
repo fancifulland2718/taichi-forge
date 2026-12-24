@@ -24,6 +24,35 @@ _import_session = None
 _hybrid_public_import = ContextVar("forge_hybrid_public_import", default=False)
 
 
+class _HostExport(ModuleType):
+    """A public import name with live globals owned by its projected Host module."""
+
+    @property
+    def __dict__(self):
+        # Introspection and star imports see the current names. Import metadata
+        # and child modules belong to this public path, never to its owner.
+        local = ModuleType.__dict__["__dict__"].__get__(self)
+        values = {k: v for k, v in vars(self.__host__).items()
+                  if not (k.startswith("__") and k.endswith("__"))
+                  and self.__loader__.session._public_module_name(v) is None}
+        values.update(local)
+        values.pop("__host__", None)
+        return values
+
+    def __setattr__(self, key, value):
+        if ((key.startswith("__") and key.endswith("__"))
+                or isinstance(value, ModuleType) and sys.modules.get(self.__name__ + "." + key) is value):
+            super().__setattr__(key, value)
+        else:
+            setattr(self.__host__, key, value)
+
+    def __delattr__(self, key):
+        if key in ModuleType.__dict__["__dict__"].__get__(self):
+            super().__delattr__(key)
+        else:
+            delattr(self.__host__, key)
+
+
 class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def __init__(self, session):
         self.session = session
@@ -68,6 +97,10 @@ class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             return
         projected = self.session.module(name)
         if projected is not None:
+            if self.session._explicit_host(projected):
+                self._bind_export(module, projected)
+                self.modules[name] = module
+                return
             # Functions/classes retain their private package globals and owner.
             # Never mutate the loaded projection's __name__/spec/import boundary.
             aliases = {}
@@ -116,6 +149,27 @@ class _PackageImports(importlib.abc.MetaPathFinder, importlib.abc.Loader):
                 set(vars(module)) | aliases.keys() | (set(original_dir()) if original_dir is not None else set())
             )
         self.modules[name] = module
+
+    def _bind_export(self, module, projected):
+        # All aliases use the same Python globals, including bindings that
+        # change during initialization or are replaced by a later Host call.
+        def get_attribute(key):
+            if key.startswith("__") and key.endswith("__") and key != "__all__":
+                raise AttributeError(key)
+            token = _hybrid_public_import.set(self.session.mode == "hybrid")
+            try:
+                value = getattr(projected, key)
+            finally:
+                _hybrid_public_import.reset(token)
+            public = self.session._public_module_name(value, parent=module.__name__, attribute=key)
+            return importlib.import_module(public) if public else value
+
+        module.__doc__ = projected.__doc__
+        module.__file__ = projected.__file__
+        module.__host__ = projected
+        module.__getattr__ = get_attribute
+        module.__dir__ = lambda: sorted(set(vars(module)) | set(dir(projected)))
+        module.__class__ = _HostExport
 
     def close(self):
         if self in sys.meta_path:
@@ -290,6 +344,13 @@ class ExecutionSession:
         # RECORD locations avoid walking site-packages or executing entry-point
         # factories. Wheels keep the existing package.json beside their payload.
         for distribution in metadata.distributions():
+            # A normal wheel often lists thousands of unrelated files. Only
+            # rule out plain RECORDs that cannot name a manifest. Leave CSV
+            # quoting, legacy inventories and custom finders to importlib.
+            if type(distribution) is metadata.PathDistribution:
+                record = distribution.read_text("RECORD")
+                if record and "package.json" not in record and '"' not in record:
+                    continue
             for file in distribution.files or ():
                 if file.name == "package.json":
                     candidates.add(Path(distribution.locate_file(file)).resolve())
@@ -297,18 +358,28 @@ class ExecutionSession:
         self._discovered_projection = None
         jit_dependencies = set()
         package_owned = set()
+        identities = {}
+        from .aot._component_storage import _unique_record_fields
+
         for path in sorted(candidates):
             try:
-                manifest = json.loads(path.read_text(encoding="utf8"))
+                manifest = json.loads(path.read_text(encoding="utf8"), object_pairs_hook=_unique_record_fields)
             except (OSError, ValueError) as error:
                 raise ValueError(f"Cannot read package manifest: {path}") from error
-            unified = isinstance(manifest, dict) and manifest.get("kind") == "forge_unified_definition_library"
-            if unified:
-                from .aot._unified_library import select_manifest
-
+            kind = manifest.get("kind") if isinstance(manifest, dict) else None
+            projection = None
+            if kind in ("forge_unified_definition_library", "forge_indexed_definition_library"):
                 if self.arch not in manifest["targets"]:
                     continue
-                manifest = select_manifest(manifest, self.arch)
+                if kind == "forge_indexed_definition_library":
+                    from .aot._indexed_library import IndexedLibrary
+
+                    projection = IndexedLibrary(path.parent, manifest)
+                    manifest = projection.discovery_manifest(self.arch)
+                else:
+                    from .aot._unified_library import select_manifest
+
+                    projection = manifest = select_manifest(manifest, self.arch)
             if not isinstance(manifest, dict) or manifest.get("kind") != "forge_definition_package_prototype":
                 continue
             root = manifest.get("entry_module", manifest.get("module_root"))
@@ -324,15 +395,29 @@ class ExecutionSession:
                 or not all(isinstance(x, str) for x in modules)
             ):
                 raise ValueError(f"Package has no valid module import boundary: {path}")
+            contract = manifest.get("distribution")
+            routes = {}
+            if contract is not None:
+                identity = contract["name"]
+                if identity in identities:
+                    raise ValueError(f"Ambiguous AOT distribution {identity!r}: {identities[identity]} and {path}")
+                identities[identity] = path
+                routes = contract["exports"]
+                root = contract["default"]
+                modules = roots = list(routes)
+            else:
+                roots = manifest.get("module_roots", [root])
             module_names = frozenset(modules) | {root}
-            roots = manifest.get("module_roots", [root])
             if not isinstance(roots, list) or root not in roots or not all(
                 isinstance(name, str) and name in module_names for name in roots
             ):
                 raise ValueError(f"Package has invalid export roots: {path}")
             exported = frozenset(roots)
             target = manifest.get("frontend_target", manifest.get("target"))
-            if self.mode == "hybrid" and target == self.arch:
+            if contract is not None:
+                # The retained closure belongs only to private Host imports.
+                package_owned.update(exported)
+            elif self.mode == "hybrid" and target == self.arch:
                 helpers = manifest.get("jit_dependency_modules", [])
                 if not isinstance(helpers, list) or not all(isinstance(name, str) for name in helpers):
                     raise ValueError(f"Invalid JIT dependency module list: {path}")
@@ -344,14 +429,14 @@ class ExecutionSession:
             packages = frozenset(
                 name
                 for name in module_names
-                if "host/" + name.replace(".", "/") + "/__init__.py" in manifest.get("files", {})
+                if "host/" + routes.get(name, name).replace(".", "/") + "/__init__.py" in manifest.get("files", {})
             )
             index.append((path.parent, target, exported, module_names, packages))
             # The ordinary single-library session already decoded this edition
             # during import discovery. Transfer it to the loader on first use.
             # Catalog discovery keeps only the small index for multiple SDKs.
-            if len(index) == 1 and unified:
-                self._discovered_projection = (path.parent, manifest)
+            if len(index) == 1 and projection is not None:
+                self._discovered_projection = (path.parent, projection)
             else:
                 self._discovered_projection = None
         self._index = tuple(index)
@@ -377,7 +462,13 @@ class ExecutionSession:
     def _is_package(self, name):
         return any(name in item[4] or any(m.startswith(name + ".") for m in item[3]) for item in self._index)
 
-    def _public_module_name(self, value):
+    def _explicit_host(self, module):
+        for package in self._packages.values():
+            if module.__name__.startswith(package._name + "."):
+                return package._manifest.get("distribution", {}).get("visibility") == "explicit"
+        return False
+
+    def _public_module_name(self, value, *, parent=None, attribute=None):
         if isinstance(value, ModuleType):
             for package in self._packages.values():
                 prefix = package._name + "."
@@ -386,7 +477,20 @@ class ExecutionSession:
                         return package._manifest["module_root"] + value.__name__[len(package._name):]
                     continue
                 if value.__name__.startswith(prefix):
-                    return value.__name__[len(prefix) :]
+                    source = value.__name__[len(prefix) :]
+                    contract = package._manifest.get("distribution")
+                    if contract is not None:
+                        routes = contract["exports"]
+                        # An earlier private import can already have attached
+                        # the child to its parent. A from-import must select the
+                        # same public module as importing this exact path first.
+                        if parent is not None:
+                            child = parent + "." + attribute
+                            if routes.get(child) == source:
+                                return child
+                        if routes.get(source) != source:
+                            return next((k for k, v in routes.items() if v == source), None)
+                    return source
         return None
 
     def _resolve(self, name):

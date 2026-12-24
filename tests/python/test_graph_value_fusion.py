@@ -381,8 +381,15 @@ def test_value_recipe_binding_rejects_false_dataflow_tail_and_cross_phase_alias(
         graph.run(graph.bind(bindings))
 
 
+@pytest.mark.parametrize("domain", ["default", "value_fusion"])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_public_value_search_records_binding_failures_and_restores_selection():
+def test_public_value_search_records_binding_failures_and_restores_selection(domain):
+    from taichi_forge.graph._recipes.families import GraphRuntimeAssemblyProvider
+    from taichi_forge.graph._recipes.value_fusion import GraphValueFusionRecipeProvider
+
+    # Keep the 40-evaluation contract tied to the value-fusion domain.
+    # Unrelated kernel configurations can trigger staged generation.
+    providers = None if domain == "default" else (GraphRuntimeAssemblyProvider(), GraphValueFusionRecipeProvider())
     definition, bindings, expected = _value_definition()
     observed = []
 
@@ -398,12 +405,12 @@ def test_public_value_search_records_binding_failures_and_restores_selection():
         observed.append((recipe.recipe_id, count))
         return {"execution_units": float(count)}
 
-    session = definition.search_recipes(
+    options = dict(
         engine="compileiq",
+        providers=providers,
         target=ti.graph.GraphOptimizationTarget(
             objectives=(("execution_units", "min"),)
         ),
-        budget=ti.graph.GraphSearchBudget(evaluation_limit=40),
         workload_context=ti.graph.GraphWorkloadContext(
             {"fixture": "certified-value-region"}
         ),
@@ -414,13 +421,32 @@ def test_public_value_search_records_binding_failures_and_restores_selection():
             {"fixture": "current-cuda"}
         ),
     )
-    decision = session.run(evaluate)
+    partial = definition.search_recipes(
+        budget=ti.graph.GraphSearchBudget(evaluation_limit=40 if domain == "default" else 2), **options
+    ).run(evaluate)
+    assert partial.status == "resumable"
+    assert partial.selection is None and partial.selection_artifact is None
+    assert partial.report.missing_recipe_ids
+    if domain == "default":
+        # A one-unit candidate in the initial screen is insufficient
+        # evidence to make a deployable selection across all providers.
+        assert partial.report.evaluation_count == 40
+        assert any(count == 1 for _, count in observed)
+        assert "fixed reduction output" in partial.report.to_json()
+        return
+    decision = definition.search_recipes(
+        budget=ti.graph.GraphSearchBudget(evaluation_limit=40),
+        checkpoint=partial.checkpoint,
+        **options,
+    ).run(evaluate)
+    assert decision.report.search_complete and decision.status == "selected"
+    assert len({recipe_id for recipe_id, _ in observed}) == len(observed)
     assert any(count == 1 for _, count in observed)
     assert not decision.selection.manifest.is_baseline
     second, second_bindings, second_expected = _value_definition()
     assert second.semantic_graph_id == definition.semantic_graph_id
-    resolved = second.resolve_recipe(decision.selection_artifact)
-    with second.materialize(resolved) as materialized:
+    resolved = second.resolve_recipe(decision.selection_artifact, providers=providers)
+    with second.materialize(resolved, providers=providers) as materialized:
         materialized.executor.run(materialized.executor.bind(second_bindings))
         _assert_outputs(second_bindings, second_expected)
     report = decision.report.to_json()

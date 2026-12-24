@@ -178,6 +178,15 @@ def test_large_constraint_collection_preserves_tail_validation(tmp_path):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_constraints_guard_real_calls_and_frozen_instances(tmp_path, monkeypatch):
+    from taichi_forge_runtime.aot import _component
+
+    resolutions = []
+    resolve = _component._dimensions
+
+    def track_dimensions(declarations, supplied):
+        resolutions.append(dict(supplied))
+        return resolve(declarations, supplied)
+
     first, second = _BoundedModel(4, 3), _BoundedModel(7, 5, budget=16)
     env, other = Component.from_owner(first), Component.from_owner(second)
     code = env.compile(first.step)
@@ -218,6 +227,7 @@ def test_constraints_guard_real_calls_and_frozen_instances(tmp_path, monkeypatch
         with pytest.raises(ValueError, match="algorithm_budget.*9 > 8"):
             component.instantiate({**dimensions, "capacity": 9})
         assert not allocations  # Rejected before allocating any native group.
+        monkeypatch.setattr(_component, "_dimensions", track_dimensions)
         with component.instantiate(dimensions) as instance:
             instance.initialize(zero=component.contract["resources"])
             with pytest.raises(ValueError, match="active_capacity.*8 > 7"):
@@ -230,6 +240,13 @@ def test_constraints_guard_real_calls_and_frozen_instances(tmp_path, monkeypatch
                     call.run()
                 expected = list(range(1, active + 1)) + [0] * (7 - active)
                 assert struct.unpack("<7i", instance.resource("output").read()) == tuple(expected)
+            # An override must not replace the original admission snapshot.
+            assert len(resolutions) == 6
+            instance.initialize(zero=component.contract["resources"])
+            with instance.prepare() as original:
+                original.run()
+            assert struct.unpack("<7i", instance.resource("output").read()) == (1, 2, 3, 4, 5, 0, 0)
+            assert len(resolutions) == 6
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

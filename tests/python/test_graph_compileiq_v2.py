@@ -213,7 +213,9 @@ def test_complete_recipe_v2_multifidelity_bounded_racing_keeps_lineage():
         block_dim=32,
     )
     baseline = builder.compile()
-    plans = compileiq_recipe_search(baseline)
+    from tests.compileiq_fixtures import bounded_recipe_search
+
+    plans = bounded_recipe_search(baseline)
     assert len(plans.recipe_ids) == 3
 
     target_contract = ForgeOpaqueTargetContractV1(

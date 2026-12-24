@@ -1506,14 +1506,20 @@ struct CompiledGraphCudaState {
   DeviceAllocation conditional_predicate_allocation{kDeviceNullAllocation};
   int conditional_max_iterations{0};
   bool conditional_continue_while_nonzero{true};
+  // Immutable throughout this capture. A conditional region uses it for
+  // all shared kernels. A masked region uses it for the first check only.
+  void *open_gate{nullptr};
   void *masked_gate{nullptr};
   void *masked_inner_gate{nullptr};
   bool masked_mode{false};
+  bool masked_direct_predicate{false};
   bool masked_nested_mode{false};
   bool device_update_nested_mode{false};
   cuda::NestedPredicateGraphControls nested_update;
   int masked_control_type{-1};
   int masked_max_iterations{0};
+  std::size_t masked_prefix_dispatch_count{0};
+  std::size_t masked_suffix_dispatch_count{0};
   bool masked_continue_while_nonzero{true};
   int masked_default_branch{-1};
   std::vector<int> masked_branch_dispatch_counts;
@@ -1602,6 +1608,10 @@ struct CompiledGraphCudaState {
       CUDADriver::get_instance().mem_free(conditional_control);
       conditional_control = nullptr;
     }
+    if (open_gate != nullptr) {
+      CUDADriver::get_instance().mem_free(open_gate);
+      open_gate = nullptr;
+    }
     if (masked_gate != nullptr) {
       CUDADriver::get_instance().mem_free(masked_gate);
       masked_gate = nullptr;
@@ -1625,6 +1635,7 @@ struct CompiledGraphCudaState {
     conditional_max_iterations = 0;
     conditional_continue_while_nonzero = true;
     masked_mode = false;
+    masked_direct_predicate = false;
     masked_nested_mode = false;
     device_update_nested_mode = false;
     masked_control_type = -1;
@@ -1639,6 +1650,8 @@ struct CompiledGraphCudaState {
     nested_inner_max_iterations.clear();
     masked_default_branch = -1;
     masked_branch_dispatch_counts.clear();
+    masked_prefix_dispatch_count = 0;
+    masked_suffix_dispatch_count = 0;
     masked_selector_allocation = kDeviceNullAllocation;
     conditional_type = -1;
     conditional_prefix_dispatch_count = 0;
@@ -1688,6 +1701,9 @@ struct CompiledGraphCudaState {
     uint64_t bytes = conditional_control == nullptr
                          ? 0
                          : sizeof(cuda::CudaGraphConditionalControl);
+    if (open_gate != nullptr) {
+      bytes += sizeof(std::uint32_t);
+    }
     if (masked_gate != nullptr) {
       bytes += sizeof(std::uint32_t);
     }
@@ -2981,6 +2997,181 @@ bool try_run_cuda_graph(const CompiledGraph &graph,
 // compiler-gated variant: inactive work reaches the device but returns before
 // any payload side effect. This matches Vulkan's bounded masking semantics
 // without a selector readback or per-iteration host submission.
+// Use one registration per kernel across the two adaptive schedules.
+// Allocate before capture on the existing preparation stream. Its normal
+// pre-capture synchronization also orders this one-time initialization.
+void prepare_open_gate(CompiledGraphCudaState &state, void *stream) {
+  auto &driver = CUDADriver::get_instance();
+  driver.malloc(&state.open_gate, sizeof(std::uint32_t));
+  driver.memsetd32_async(state.open_gate, 1u, 1, stream);
+}
+
+// Only the final single-thread check may change the decision for the
+// next iteration. This proof concerns the *bound allocation*, not a symbol.
+// A write by any earlier task (including another condition dispatch) needs
+// a separate latch. No condition, counter update or other effect is removed.
+bool cuda_while_predicate_stable(
+    const CompiledGraph &graph,
+    const std::vector<CudaGraphArgSignatureEntry> &signature,
+    const DeviceAllocation &predicate,
+    std::size_t begin,
+    std::size_t end) {
+  if (begin >= end || graph.has_parallel_dispatch_groups() ||
+      graph.has_indirect_dispatches()) {
+    return false;
+  }
+  auto *device = static_cast<cuda::CudaDevice *>(predicate.device);
+  bool publishes = false;
+  for (auto i = begin; i < end; ++i) {
+    const auto &dispatch = graph.dispatches[i];
+    const auto &owner = dispatch.jit_execution_handle();
+    if (!owner || !owner->active() || !dispatch.argument_bindings.empty() ||
+        dispatch.source_dispatches.size() != 1 ||
+        dispatch.jit_invocation->task_launch_plan) {
+      return false;
+    }
+    const auto &compiled = owner->compiled();
+    const auto &metadata = compiled.graph_metadata();
+    if (!metadata.available || metadata.opaque ||
+        metadata.version != GraphKernelMetadata::kVersion ||
+        std::any_of(metadata.side_effects.begin(), metadata.side_effects.end(),
+                    [](const auto &effect) { return effect != "atomic"; })) {
+      return false;
+    }
+    if (i + 1 == end) {
+      const auto *llvm =
+          dynamic_cast<const LLVM::CompiledKernelData *>(&compiled);
+      if (!llvm) {
+        return false;
+      }
+      const auto &tasks = llvm->get_internal_data().compiled_data.tasks;
+      if (tasks.size() != 1 || tasks[0].task_type != OffloadedTaskType::serial ||
+          tasks[0].grid_dim != 1 || tasks[0].block_dim != 1 ||
+          tasks[0].range_bounds || tasks[0].host_block_dim) {
+        return false;
+      }
+    }
+    for (const auto &effect : metadata.effects) {
+      if (effect.resource_kind != "argument" || effect.is_grad ||
+          effect.arg_id.size() != 1 || effect.arg_id[0] < 0 ||
+          std::size_t(effect.arg_id[0]) >= dispatch.symbolic_args.size() ||
+          (effect.access != "read" && effect.access != "write" &&
+           effect.access != "read_write" && effect.access != "atomic")) {
+        return false;
+      }
+      if (effect.access == "read") {
+        continue;
+      }
+      const auto &arg = dispatch.symbolic_args[effect.arg_id[0]];
+      // The signature already resolves ndarray and qualified storage
+      // arguments under the submission guard. Compare whole allocations
+      // conservatively, including distinct views and argument names.
+      const auto entry = std::find_if(
+          signature.begin(), signature.end(), [&](const auto &candidate) {
+            return candidate.name == arg.name;
+          });
+      if (entry == signature.end() || entry->tag != ArgKind::kNdarray ||
+          entry->device != device ||
+          device->get_alloc_info({entry->device, entry->alloc_id}).is_imported) {
+        return false;
+      }
+      if (entry->alloc_id == predicate.alloc_id) {
+        if (i + 1 != end || entry->byte_offset != 0 ||
+            entry->byte_size != sizeof(std::int32_t)) {
+          return false;
+        }
+        publishes = true;
+      }
+    }
+  }
+  return publishes;
+}
+
+// A WHILE may end in one latched IF/SWITCH. Both loop encodings must
+// agree on the arm span, gate ordinals and selector lifetime.
+struct CudaMaskedArms {
+  int kind;
+  const std::vector<int> &counts;
+  int fallback;
+  std::size_t begin;
+  std::size_t total{0};
+  std::size_t index{0};
+  std::size_t next{0};
+
+  bool validate(std::size_t available) {
+    if ((kind != 0 && kind != 2) || counts.empty() ||
+        counts.size() > std::numeric_limits<std::uint32_t>::max() ||
+        (kind == 0 && counts.size() > 2) ||
+        (kind == 2 && fallback >= 0 &&
+         static_cast<std::size_t>(fallback) >= counts.size())) {
+      return false;
+    }
+    for (int n : counts) {
+      if (n <= 0 || static_cast<std::size_t>(n) > available - total)
+        return false;
+      total += n;
+    }
+    next = begin + counts.front();
+    return true;
+  }
+
+  // Called in dispatch order once during packet preparation.
+  std::uint32_t ordinal(std::size_t i) {
+    if (i < begin || i >= begin + total)
+      return 0;
+    while (i >= next)
+      next += counts[++index];
+    return static_cast<std::uint32_t>(index + 1);
+  }
+
+  cuda::MaskedBranchGraphLayout layout(void *selector, void *gate) const {
+    return {reinterpret_cast<std::uintptr_t>(selector),
+            reinterpret_cast<std::uintptr_t>(gate),
+            static_cast<std::uint32_t>(kind),
+            static_cast<std::uint32_t>(counts.size()),
+            fallback < 0 ? (std::numeric_limits<std::uint32_t>::max)()
+                         : static_cast<std::uint32_t>(fallback),
+            total};
+  }
+};
+
+// The latch captures a raw selector address. It must belong to this
+// graph's leased arguments. Rebinding it requires a fresh capture even
+// when ordinary kernel arguments could be patched in place.
+bool resolve_cuda_terminal_selector(
+    const CompiledGraphJITCache::TerminalChoice &choice,
+    const std::unordered_map<std::string, IValue> &args,
+    Program &program,
+    cuda::CudaDevice *selector_device,
+    const CudaGraphSignatureCandidate &signature,
+    DeviceAllocation &terminal_allocation) {
+  const auto it = args.find(choice.selector);
+  if (it == args.end() || it->second.tag != ArgKind::kNdarray ||
+      !it->second.val) {
+    return false;
+  }
+  auto *array = reinterpret_cast<Ndarray *>(it->second.val);
+  if (array->owning_program() != &program || array->get_nelement() != 1 ||
+      array->get_element_data_type() != PrimitiveType::i32) {
+    return false;
+  }
+  terminal_allocation = array->get_device_allocation();
+  // Bound arrays can carry both an owner and a qualified storage view.
+  // The launch packets and the latch must name the very same scalar.
+  const auto bound = std::find_if(
+      signature.entries.begin(), signature.entries.end(),
+      [&](const auto &entry) { return entry.name == choice.selector; });
+  if (terminal_allocation.device != selector_device ||
+      bound == signature.entries.end() ||
+      bound->device != terminal_allocation.device ||
+      bound->alloc_id != terminal_allocation.alloc_id ||
+      bound->byte_offset != 0 || bound->byte_size != sizeof(std::int32_t) ||
+      bound->dtype_id != PrimitiveTypeID::i32) {
+    return false;
+  }
+  return true;
+}
+
 bool try_run_cuda_masked_control_graph(
     const CompiledGraph &graph,
     const CompileConfig &compile_config,
@@ -2991,9 +3182,12 @@ bool try_run_cuda_masked_control_graph(
     int control_type,
     int max_iterations,
     bool continue_while_nonzero,
-    const std::vector<int> &branch_dispatch_counts,
-    int default_branch,
-    RuntimeStatistics *statistics) {
+    const std::vector<int> &standalone_counts,
+    int standalone_default,
+    RuntimeStatistics *statistics,
+    std::size_t prefix_count = 0,
+    std::size_t suffix_count = 0,
+    std::size_t shared_condition_count = 0) {
   auto *state = get_cuda_graph_state(cache);
   if (state->diagnostics_enabled) {
     state->stats.backend = CompiledGraphBackend::cuda;
@@ -3009,34 +3203,36 @@ bool try_run_cuda_masked_control_graph(
   };
 
   const bool is_while = control_type == 1;
-  const bool is_if = control_type == 0;
-  const bool is_switch = control_type == 2;
-  std::size_t branch_dispatch_total = 0;
-  const bool valid_branch_counts = std::all_of(
-      branch_dispatch_counts.begin(), branch_dispatch_counts.end(),
-      [&](int count) {
-        if (count <= 0 || static_cast<std::size_t>(count) >
-                              graph.dispatches.size() - branch_dispatch_total)
-          return false;
-        branch_dispatch_total += static_cast<std::size_t>(count);
-        return true;
-      });
+  const auto *choice = cache.terminal_choice.get();
+  const int branch_type = choice ? choice->kind : control_type;
+  const auto &branch_dispatch_counts = choice ? choice->counts : standalone_counts;
+  const int default_branch = choice ? choice->fallback : standalone_default;
+  // Prefix (including the first condition) and suffix run exactly once.
+  // Check both boundaries before subtracting or looking up an executable.
+  const auto count = graph.dispatches.size();
+  if (shared_condition_count > prefix_count ||
+      prefix_count >= count || suffix_count >= count - prefix_count ||
+      ((prefix_count || suffix_count) &&
+       (!is_while || !graph.cuda_expanded_control_eligible()))) {
+    return structural_fallback();
+  }
+  const auto body_end = count - suffix_count;
+  if (choice && (!is_while || !shared_condition_count ||
+                 choice->before_arms > suffix_count)) {
+    return structural_fallback();
+  }
+  const auto arm_begin = choice ? body_end + choice->before_arms : 0;
+  CudaMaskedArms arms{branch_type, branch_dispatch_counts, default_branch,
+                      arm_begin};
   const bool encoding_representable =
       !is_while || (max_iterations > 0 &&
                     graph.dispatches.size() <=
                         (std::numeric_limits<std::size_t>::max)() /
                             static_cast<std::size_t>(max_iterations));
   if (compile_config.debug || graph.dispatches.empty() ||
-      (!is_while && !is_if && !is_switch) ||
       (is_while && max_iterations <= 0) ||
-      (!is_while && (branch_dispatch_counts.empty() ||
-                     branch_dispatch_total != graph.dispatches.size() ||
-                     !valid_branch_counts ||
-                     branch_dispatch_counts.size() >
-                         std::numeric_limits<std::uint32_t>::max())) ||
-      (is_if && branch_dispatch_counts.size() > 2) ||
-      (is_switch && default_branch >= 0 &&
-       static_cast<std::size_t>(default_branch) >= branch_dispatch_counts.size()) ||
+      ((!is_while || choice) && !arms.validate(count - arm_begin)) ||
+      (!is_while && arms.total != count) ||
       !encoding_representable ||
       selector.get_nelement() != 1 ||
       selector.get_element_data_type() != PrimitiveType::i32 ||
@@ -3071,6 +3267,13 @@ bool try_run_cuda_masked_control_graph(
   if (!signature.has_value()) {
     return structural_fallback();
   }
+  DeviceAllocation terminal_allocation = kDeviceNullAllocation;
+  const auto arm_end = arm_begin + arms.total;
+  if (choice && !resolve_cuda_terminal_selector(*choice, args, program,
+                                                selector_device, *signature,
+                                                terminal_allocation)) {
+    return structural_fallback();
+  }
   if (std::find(signature->allocations.begin(), signature->allocations.end(),
                 selector_allocation) == signature->allocations.end()) {
     signature->allocations.push_back(selector_allocation);
@@ -3088,6 +3291,8 @@ bool try_run_cuda_masked_control_graph(
       [&](const CompiledGraphCudaState &candidate) {
         return candidate.masked_mode && !candidate.masked_nested_mode &&
                candidate.masked_control_type == control_type &&
+               candidate.masked_prefix_dispatch_count == prefix_count &&
+               candidate.masked_suffix_dispatch_count == suffix_count &&
                candidate.masked_max_iterations ==
                    (is_while ? max_iterations : 0) &&
                candidate.masked_continue_while_nonzero ==
@@ -3095,6 +3300,7 @@ bool try_run_cuda_masked_control_graph(
                candidate.masked_default_branch == default_branch &&
                candidate.masked_branch_dispatch_counts ==
                    branch_dispatch_counts &&
+               candidate.masked_inner_selector_allocation == terminal_allocation &&
                candidate.masked_selector_allocation == selector_allocation;
       });
   if (state->graph_exec && state->signature != signature->entries) {
@@ -3105,11 +3311,15 @@ bool try_run_cuda_masked_control_graph(
   state->collect_ready_deferred_resources();
 
   const bool topology_matches =
-      state->masked_mode && state->masked_control_type == control_type &&
+      state->masked_mode && !state->masked_nested_mode &&
+      state->masked_control_type == control_type &&
+      state->masked_prefix_dispatch_count == prefix_count &&
+      state->masked_suffix_dispatch_count == suffix_count &&
       state->masked_max_iterations == (is_while ? max_iterations : 0) &&
       state->masked_continue_while_nonzero == continue_while_nonzero &&
       state->masked_default_branch == default_branch &&
       state->masked_branch_dispatch_counts == branch_dispatch_counts &&
+      state->masked_inner_selector_allocation == terminal_allocation &&
       state->masked_selector_allocation == selector_allocation;
   if (topology_matches && state->graph_exec &&
       state->signature == signature->entries &&
@@ -3141,8 +3351,15 @@ bool try_run_cuda_masked_control_graph(
                              CompiledGraphFallbackReason::resource_unavailable);
     return false;
   }
+  // Exact replays retain the same leases and need no new analysis.
+  // A patch may introduce an alias even with the same selector and shape.
+  const bool direct_predicate =
+      is_while && shared_condition_count && continue_while_nonzero &&
+      cuda_while_predicate_stable(graph, signature->entries,
+                                  selector_allocation, prefix_count, body_end);
   const bool structurally_compatible =
       topology_matches && state->graph_exec &&
+      state->masked_direct_predicate == direct_predicate &&
       cuda_graph_signatures_are_structurally_compatible(state->signature,
                                                         signature->entries);
   if (structurally_compatible) {
@@ -3181,11 +3398,14 @@ bool try_run_cuda_masked_control_graph(
   state->texture_leases = std::move(signature->texture_leases);
   state->masked_mode = true;
   state->masked_control_type = control_type;
+  state->masked_prefix_dispatch_count = prefix_count;
+  state->masked_suffix_dispatch_count = suffix_count;
   state->masked_max_iterations = is_while ? max_iterations : 0;
   state->masked_continue_while_nonzero = continue_while_nonzero;
   state->masked_default_branch = default_branch;
   state->masked_branch_dispatch_counts = branch_dispatch_counts;
   state->masked_selector_allocation = selector_allocation;
+  state->masked_inner_selector_allocation = terminal_allocation;
   if (state->diagnostics_enabled) {
     ++state->stats.capture_attempts;
     if (is_recapture) {
@@ -3197,22 +3417,28 @@ bool try_run_cuda_masked_control_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
-  try {
-    cuda::driver_graph_prepare_mask_latch();
-  } catch (...) {
-    return structural_fallback();
-  }
-  driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
-  std::size_t branch_index = 0;
-  std::size_t branch_end =
-      is_while ? graph.dispatches.size()
-               : static_cast<std::size_t>(branch_dispatch_counts.front());
-  for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
-    while (!is_while && i >= branch_end) {
-      ++branch_index;
-      branch_end +=
-          static_cast<std::size_t>(branch_dispatch_counts[branch_index]);
+  auto *selector_ptr = selector_device->get_alloc_info(selector_allocation).ptr;
+  state->masked_direct_predicate = direct_predicate;
+  if (!direct_predicate || choice) {
+    try {
+      cuda::driver_graph_prepare_mask_latch();
+    } catch (...) {
+      return structural_fallback();
     }
+    driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
+  }
+  // The predicate belongs to the caller. Never store it in the owned gate.
+  auto *iteration_gate = direct_predicate ? selector_ptr : state->masked_gate;
+  if (shared_condition_count) {
+    prepare_open_gate(*state, capture_stream);
+  }
+  // Once WHILE completes, a second latch may reuse its private gate.
+  // A direct loop predicate always belongs to the caller.
+  void *branch_ptr = choice ? selector_device->get_alloc_info(terminal_allocation).ptr
+                            : selector_ptr;
+  for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
+    const auto ordinal = arms.ordinal(i);
+    const bool in_arm = ordinal != 0;
     const auto &dispatch = graph.dispatches[i];
     TI_ASSERT(dispatch.ti_kernel);
     auto *prog = dispatch.ti_kernel->program;
@@ -3226,8 +3452,14 @@ bool try_run_cuda_masked_control_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    auto handle = launcher->register_llvm_kernel_graph_gated(
-        llvm_ckd, cache.kernels[i].execution_handle->registration());
+    const bool gated = in_arm ||
+                       (i >= prefix_count - shared_condition_count && i < body_end);
+    auto *gate = in_arm ? state->masked_gate
+                        : (i < prefix_count ? state->open_gate : iteration_gate);
+    const auto &registration = cache.kernels[i].execution_handle->registration();
+    auto handle = gated
+                      ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
+                      : launcher->register_llvm_kernel(llvm_ckd, registration);
     auto launch_ctx = dispatch.make_launch_context();
     launch_ctx.append_dispatch_label(dispatch.dispatch_label);
     graph.init_runtime_context(dispatch, args, launch_ctx);
@@ -3236,18 +3468,21 @@ bool try_run_cuda_masked_control_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    const std::uint32_t expected =
-        is_while ? 1u : static_cast<std::uint32_t>(branch_index + 1);
-    if (!launcher->prepare_cuda_graph_gated_launch(
-            handle, launch_ctx, capture_packet.packet, state->masked_gate,
-            expected, capture_stream)) {
+    const std::uint32_t expected = in_arm ? ordinal : 1u;
+    const bool prepared =
+        gated ? launcher->prepare_cuda_graph_gated_launch(
+                    handle, launch_ctx, capture_packet.packet,
+                    gate, expected, capture_stream,
+                    direct_predicate && !in_arm && i >= prefix_count)
+              : launcher->prepare_cuda_graph_launch(
+                    handle, launch_ctx, capture_packet.packet, capture_stream);
+    if (!prepared) {
       driver.stream_synchronize(capture_stream);
       return structural_fallback();
     }
     state->packets.push_back(std::move(capture_packet));
   }
 
-  auto *selector_ptr = selector_device->get_alloc_info(selector_allocation).ptr;
   driver.stream_synchronize(capture_stream);
   auto capture_lock =
       CUDAContext::get_instance().get_graph_capture_lock_guard();
@@ -3267,21 +3502,24 @@ bool try_run_cuda_masked_control_graph(
     if (is_while) {
       cuda::NestedPredicateGraphLayout layout;
       layout.predicate = reinterpret_cast<std::uintptr_t>(selector_ptr);
-      layout.gate = reinterpret_cast<std::uintptr_t>(state->masked_gate);
+      layout.gate = reinterpret_cast<std::uintptr_t>(iteration_gate);
+      layout.direct_predicate = direct_predicate;
       layout.iterations = max_iterations;
-      layout.dispatches = state->packets.size();
+      layout.initial_dispatches = prefix_count;
+      layout.dispatches = body_end;
       cuda::capture_masked_while_graph(layout, continue_while_nonzero,
                                        capture_stream, capture_payload);
-    } else {
-      const cuda::MaskedBranchGraphLayout layout{
-          reinterpret_cast<std::uintptr_t>(selector_ptr),
-          reinterpret_cast<std::uintptr_t>(state->masked_gate),
-          static_cast<std::uint32_t>(control_type),
-          static_cast<std::uint32_t>(branch_dispatch_counts.size()),
-          default_branch < 0 ? (std::numeric_limits<std::uint32_t>::max)()
-                             : static_cast<std::uint32_t>(default_branch),
-          state->packets.size()};
-      cuda::capture_masked_branch_graph(layout, capture_stream, capture_payload);
+      for (auto i = body_end; i < (choice ? arm_begin : count); ++i) {
+        capture_payload(i);
+      }
+    }
+    if (!is_while || choice) {
+      cuda::capture_masked_branch_graph(
+          arms.layout(branch_ptr, state->masked_gate), capture_stream,
+          [&](std::size_t i) { capture_payload(arm_begin + i); });
+      for (auto i = arm_end; i < count; ++i) {
+        capture_payload(i);
+      }
     }
   } catch (...) {
     if (state->diagnostics_enabled) {
@@ -4511,7 +4749,8 @@ bool try_run_cuda_bounded_graph(
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
     std::size_t suffix_dispatch_count,
-    RuntimeStatistics *statistics) {
+    RuntimeStatistics *statistics,
+    std::size_t shared_condition_count) {
   auto *state = get_cuda_graph_state(cache);
   if (state->diagnostics_enabled) {
     state->stats.backend = CompiledGraphBackend::cuda;
@@ -4526,6 +4765,7 @@ bool try_run_cuda_bounded_graph(
     return false;
   };
   if (compile_config.debug || graph.dispatches.empty() || max_iterations < 0 ||
+      shared_condition_count > prefix_dispatch_count ||
       prefix_dispatch_count > graph.dispatches.size() ||
       suffix_dispatch_count > graph.dispatches.size() - prefix_dispatch_count ||
       predicate.get_nelement() != 1 ||
@@ -4534,6 +4774,9 @@ bool try_run_cuda_bounded_graph(
     return structural_fallback();
   }
   const bool range_selected = graph.has_device_range_dispatches();
+  if (range_selected || graph.has_cuda_capture_commands() || !max_iterations) {
+    shared_condition_count = 0;
+  }
   TI_ERROR_IF(range_selected && (graph.has_indirect_dispatches() ||
                                  graph.has_parallel_dispatch_groups()),
               "CUDA device range requires ordinary native while regions");
@@ -4574,9 +4817,29 @@ bool try_run_cuda_bounded_graph(
   if (!signature.has_value()) {
     return structural_fallback();
   }
+  const auto *choice = cache.terminal_choice.get();
+  DeviceAllocation terminal_allocation = kDeviceNullAllocation;
+  std::optional<CudaMaskedArms> arms;
+  const auto body_end = graph.dispatches.size() - suffix_dispatch_count;
+  if (choice) {
+    if (!shared_condition_count || prefix_dispatch_count >= body_end ||
+        choice->before_arms > suffix_dispatch_count ||
+        !graph.cuda_expanded_control_eligible() ||
+        graph.has_parallel_dispatch_groups() ||
+        !cuda::driver_graph_mask_latch_compiled() ||
+        !resolve_cuda_terminal_selector(*choice, args, program, predicate_device,
+                                        *signature, terminal_allocation)) {
+      return structural_fallback();
+    }
+    arms.emplace(CudaMaskedArms{choice->kind, choice->counts, choice->fallback,
+                                body_end + choice->before_arms});
+    if (!arms->validate(suffix_dispatch_count - choice->before_arms))
+      return structural_fallback();
+  }
   state = select_cuda_graph_replay_slot_by_signature(
       cache, signature->entries, [&](const CompiledGraphCudaState &candidate) {
         return candidate.conditional_mode && candidate.conditional_type == -1 &&
+               candidate.masked_inner_selector_allocation == terminal_allocation &&
                candidate.conditional_prefix_dispatch_count ==
                    prefix_dispatch_count &&
                candidate.conditional_suffix_dispatch_count ==
@@ -4638,6 +4901,7 @@ bool try_run_cuda_bounded_graph(
   };
 
   if (state->conditional_mode && state->conditional_type == -1 &&
+      state->masked_inner_selector_allocation == terminal_allocation &&
       state->conditional_prefix_dispatch_count == prefix_dispatch_count &&
       state->conditional_suffix_dispatch_count == suffix_dispatch_count &&
       state->graph_exec &&
@@ -4677,6 +4941,7 @@ bool try_run_cuda_bounded_graph(
   const bool structurally_compatible =
       !graph.cuda_capture_commands_require_exact_bindings() &&
       state->conditional_mode && state->conditional_type == -1 &&
+      state->masked_inner_selector_allocation == terminal_allocation &&
       state->conditional_prefix_dispatch_count == prefix_dispatch_count &&
       state->conditional_suffix_dispatch_count == suffix_dispatch_count &&
       state->graph_exec &&
@@ -4724,6 +4989,18 @@ bool try_run_cuda_bounded_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
+  if (shared_condition_count) {
+    prepare_open_gate(*state, capture_stream);
+  }
+  if (arms) {
+    try {
+      cuda::driver_graph_prepare_mask_latch();
+    } catch (...) {
+      return structural_fallback();
+    }
+    driver.malloc(&state->masked_gate, sizeof(std::uint32_t));
+    state->masked_inner_selector_allocation = terminal_allocation;
+  }
   std::vector<std::vector<std::size_t>> range_selections(graph.dispatches.size());
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
     const auto &dispatch = graph.dispatches[i];
@@ -4744,8 +5021,15 @@ bool try_run_cuda_bounded_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    auto handle = launcher->register_llvm_kernel(
-        llvm_ckd, cache.kernels[i].execution_handle->registration());
+    const auto ordinal = arms ? arms->ordinal(i) : 0u;
+    const bool shared = ordinal ||
+                        (shared_condition_count &&
+                         i >= prefix_dispatch_count - shared_condition_count &&
+                         i < body_end);
+    const auto &registration = cache.kernels[i].execution_handle->registration();
+    auto handle = shared
+                      ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
+                      : launcher->register_llvm_kernel(llvm_ckd, registration);
     auto launch_ctx = dispatch.make_launch_context();
     launch_ctx.append_dispatch_label(dispatch.dispatch_label);
     graph.init_runtime_context(dispatch, args, launch_ctx);
@@ -4754,8 +5038,14 @@ bool try_run_cuda_bounded_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    if (!launcher->prepare_cuda_graph_launch(
-            handle, launch_ctx, capture_packet.packet, capture_stream)) {
+    const bool prepared =
+        shared ? launcher->prepare_cuda_graph_gated_launch(
+                     handle, launch_ctx, capture_packet.packet,
+                     ordinal ? state->masked_gate : state->open_gate,
+                     ordinal ? ordinal : 1u, capture_stream)
+               : launcher->prepare_cuda_graph_launch(
+                     handle, launch_ctx, capture_packet.packet, capture_stream);
+    if (!prepared) {
       driver.stream_synchronize(capture_stream);
       return structural_fallback();
     }
@@ -4816,7 +5106,6 @@ bool try_run_cuda_bounded_graph(
         });
     const auto loop =
         builder.add_while(parent_graph.get(), dependencies, conditional_handle);
-    const auto body_end = state->packets.size() - suffix_dispatch_count;
     builder.capture(loop.body, {}, [&](void *stream) {
       record_range(prefix_dispatch_count, body_end, stream);
       cuda::driver_graph_set_conditional(state->conditional_control,
@@ -4824,7 +5113,18 @@ bool try_run_cuda_bounded_graph(
     });
     if (suffix_dispatch_count) {
       builder.capture(parent_graph.get(), {loop.node}, [&](void *stream) {
-        record_range(body_end, state->packets.size(), stream);
+        if (!arms) {
+          record_range(body_end, state->packets.size(), stream);
+          return;
+        }
+        record_range(body_end, arms->begin, stream);
+        auto *selector = predicate_device->get_alloc_info(terminal_allocation).ptr;
+        cuda::capture_masked_branch_graph(
+            arms->layout(selector, state->masked_gate), stream,
+            [&](std::size_t i) {
+              record_range(arms->begin + i, arms->begin + i + 1, stream);
+            });
+        record_range(arms->begin + arms->total, state->packets.size(), stream);
       });
     }
     // Each conditional body still owns the original captured nodes. Freeze
@@ -5111,6 +5411,13 @@ bool try_run_cuda_conditional_graph(
   }
 
   void *capture_stream = state->ensure_capture_stream();
+  // The conditional node still selects the arm. Keep its device gate
+  // open so the first masked trial can reuse the same registrations.
+  const bool shared = cache.share_cuda_arm_kernels &&
+                      graph.cuda_expanded_control_eligible();
+  if (shared) {
+    prepare_open_gate(*state, capture_stream);
+  }
   for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
     const auto &dispatch = graph.dispatches[i];
     if (dispatch.cuda_capture_command) {
@@ -5130,8 +5437,10 @@ bool try_run_cuda_conditional_graph(
                                      /*cache_compiled_kernel_data=*/true);
     const auto &llvm_ckd =
         dynamic_cast<const LLVM::CompiledKernelData &>(*compiled_kernel_data);
-    auto handle = launcher->register_llvm_kernel(
-        llvm_ckd, cache.kernels[i].execution_handle->registration());
+    const auto &registration = cache.kernels[i].execution_handle->registration();
+    auto handle = shared
+                      ? launcher->register_llvm_kernel_graph_gated(llvm_ckd, registration)
+                      : launcher->register_llvm_kernel(llvm_ckd, registration);
     auto launch_ctx = dispatch.make_launch_context();
     launch_ctx.append_dispatch_label(dispatch.dispatch_label);
     graph.init_runtime_context(dispatch, args, launch_ctx);
@@ -5140,8 +5449,13 @@ bool try_run_cuda_conditional_graph(
     prog->resolve_texture_launch_context_under_guard(launch_ctx);
     CudaGraphCapturePacket capture_packet(capture_stream);
     capture_packet.launcher = launcher;
-    if (!launcher->prepare_cuda_graph_launch(
-            handle, launch_ctx, capture_packet.packet, capture_stream)) {
+    const bool prepared =
+        shared ? launcher->prepare_cuda_graph_gated_launch(
+                     handle, launch_ctx, capture_packet.packet,
+                     state->open_gate, 1u, capture_stream)
+               : launcher->prepare_cuda_graph_launch(
+                     handle, launch_ctx, capture_packet.packet, capture_stream);
+    if (!prepared) {
       driver.stream_synchronize(capture_stream);
       return structural_fallback();
     }
@@ -5666,6 +5980,10 @@ CompiledGraphDebugSnapshot CompiledGraphJITCache::debug_graph_stats() {
   auto finalize = [&](CompiledGraphStats result) {
     CompiledGraphDebugSnapshot snapshot;
     snapshot.stats = result;
+#if defined(TI_WITH_CUDA)
+    snapshot.masked_direct_predicate = cuda_graph_state &&
+        cuda_graph_state->graph_exec && cuda_graph_state->masked_direct_predicate;
+#endif
     snapshot.known_deferred_host_argument_bytes = deferred_host_argument_bytes;
     snapshot.diagnostics_previously_enabled =
         diagnostics_previously_enabled;
@@ -6664,83 +6982,11 @@ bool CompiledGraph::jit_run_bounded_cuda_cached(
     int max_iterations,
     bool continue_while_nonzero,
     std::size_t prefix_dispatch_count,
-    std::size_t suffix_dispatch_count) const try {
-#if defined(TI_WITH_CUDA)
-  if (compile_config.arch != Arch::cuda || predicate == nullptr) {
-    return false;
-  }
-  Program *program = jit_graph_program(*this);
-  if (program == nullptr) {
-    return false;
-  }
-  program->ensure_runtime_submission_allowed(
-      "bounded CUDA Graph launch");
-  auto tree_lifecycle_guard =
-      program->acquire_snode_tree_lifecycle_read_guard();
-  auto resource_views = graph_runtime_resource_views(args, program);
-  std::optional<Program::RuntimeResourceGraphScope> resource_guard;
-  if (!resource_views.empty()) {
-    resource_guard.emplace(program->acquire_runtime_resource_graph_scope());
-    if (!resource_views.ndarrays.empty()) {
-      program->retain_ndarrays_for_external_submission(
-          resource_views.ndarrays.data(), resource_views.ndarrays.size());
-    }
-    if (!resource_views.runtime_storage.empty()) {
-      program->retain_runtime_storage_for_graph_submission(
-          resource_views.runtime_storage.data(),
-          resource_views.runtime_storage.size());
-    }
-    if (!resource_views.textures.empty()) {
-      program->retain_textures_for_external_submission(
-          resource_views.textures.data(), resource_views.textures.size());
-    }
-  }
-  auto completion_scope = program->acquire_runtime_submission_scope();
-  auto cuda_submission_lock =
-      CUDAContext::get_instance().get_submission_lock_guard();
-  std::lock_guard<std::mutex> lock(cache.run_mutex);
-  if (cache.validated_snode_tree_program != program ||
-      cache.validated_snode_tree_epoch != tree_lifecycle_guard.epoch()) {
-    try {
-      program->validate_snode_tree_dependencies(snode_tree_dependencies);
-    } catch (...) {
-      cache.cuda_graph_state.reset();
-      cache.cuda_graph_state_alternates.clear();
-      cache.kernels.clear();
-      cache.runtime_arg_plans.clear();
-      cache.validated_snode_tree_program = nullptr;
-      cache.validated_snode_tree_epoch = 0;
-      throw;
-    }
-    cache.validated_snode_tree_program = program;
-    cache.validated_snode_tree_epoch = tree_lifecycle_guard.epoch();
-  }
-  auto sparse_scope = enter_cuda_sparse_graph(*this, program, &cache);
-  if (!try_run_cuda_bounded_graph(
-          *this, compile_config, args, cache, *program, *predicate,
-          max_iterations, continue_while_nonzero, prefix_dispatch_count,
-          suffix_dispatch_count, &program->runtime_statistics())) {
-    return false;
-  }
-  program->mark_runtime_submission(
-      RuntimeSubmissionKind::kGraphBackendSubmission);
-  return true;
-#else
-  return false;
-#endif
-} catch (const BackendRuntimeError &error) {
-  Program *program = jit_graph_program(*this);
-  if (program != nullptr) {
-    program->record_runtime_submission_failure();
-    program->report_backend_runtime_error(error);
-  }
-  throw;
-} catch (...) {
-  Program *program = jit_graph_program(*this);
-  if (program != nullptr) {
-    program->record_runtime_submission_failure();
-  }
-  throw;
+    std::size_t suffix_dispatch_count) const {
+  return jit_submit_bounded_cuda_region_cached(
+      compile_config, args, cache, predicate, max_iterations,
+      continue_while_nonzero, prefix_dispatch_count, suffix_dispatch_count,
+      /*shared_condition_count=*/0, /*masked=*/false);
 }
 
 bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
@@ -6749,10 +6995,34 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     CompiledGraphJITCache &cache,
     Ndarray *predicate,
     int max_iterations,
-    bool continue_while_nonzero) const try {
+    bool continue_while_nonzero) const {
+  return jit_submit_bounded_cuda_region_cached(
+      compile_config, args, cache, predicate, max_iterations,
+      continue_while_nonzero, /*prefix_dispatch_count=*/0,
+      /*suffix_dispatch_count=*/0, /*shared_condition_count=*/0,
+      /*masked=*/true);
+}
+
+bool CompiledGraph::jit_submit_bounded_cuda_region_cached(
+    const CompileConfig &compile_config,
+    const std::unordered_map<std::string, IValue> &args,
+    CompiledGraphJITCache &cache,
+    Ndarray *predicate,
+    int max_iterations,
+    bool continue_while_nonzero,
+    std::size_t prefix_dispatch_count,
+    std::size_t suffix_dispatch_count,
+    std::size_t shared_condition_count,
+    bool masked) const try {
 #if defined(TI_WITH_CUDA)
-  TI_ERROR_IF(has_device_range_dispatches(),
-              "CUDA device range requires a flat ordinary Graph");
+  if (masked && has_device_range_dispatches()) {
+    // A selected device range can be part of a conditional WHILE. Its
+    // existing launch topology cannot be repeated by a gated capture.
+    if (prefix_dispatch_count || suffix_dispatch_count) {
+      return false;
+    }
+    TI_ERROR("CUDA device range requires a flat ordinary Graph");
+  }
   if (compile_config.arch != Arch::cuda || predicate == nullptr) {
     return false;
   }
@@ -6761,7 +7031,7 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     return false;
   }
   program->ensure_runtime_submission_allowed(
-      "masked bounded CUDA Graph launch");
+      masked ? "masked bounded CUDA Graph launch" : "bounded CUDA Graph launch");
   auto tree_lifecycle_guard =
       program->acquire_snode_tree_lifecycle_read_guard();
   auto resource_views = graph_runtime_resource_views(args, program);
@@ -6803,11 +7073,22 @@ bool CompiledGraph::jit_run_bounded_cuda_masked_cached(
     cache.validated_snode_tree_epoch = tree_lifecycle_guard.epoch();
   }
   auto sparse_scope = enter_cuda_sparse_graph(*this, program, &cache);
-  if (!try_run_cuda_masked_control_graph(
-          *this, compile_config, args, cache, *program, *predicate,
-          /*control_type=*/1, max_iterations, continue_while_nonzero,
-          /*branch_dispatch_counts=*/{}, /*default_branch=*/-1,
-          &program->runtime_statistics())) {
+  bool submitted;
+  if (masked) {
+    submitted = try_run_cuda_masked_control_graph(
+        *this, compile_config, args, cache, *program, *predicate,
+        /*control_type=*/1, max_iterations, continue_while_nonzero,
+        /*branch_dispatch_counts=*/{}, /*default_branch=*/-1,
+        &program->runtime_statistics(), prefix_dispatch_count,
+        suffix_dispatch_count, shared_condition_count);
+  } else {
+    submitted = try_run_cuda_bounded_graph(
+        *this, compile_config, args, cache, *program, *predicate,
+        max_iterations, continue_while_nonzero, prefix_dispatch_count,
+        suffix_dispatch_count, &program->runtime_statistics(),
+        shared_condition_count);
+  }
+  if (!submitted) {
     return false;
   }
   program->mark_runtime_submission(

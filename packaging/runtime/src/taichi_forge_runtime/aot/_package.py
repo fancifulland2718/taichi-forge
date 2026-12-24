@@ -23,7 +23,7 @@ import threading
 import weakref
 from types import SimpleNamespace
 
-from ._package_manifest import _EntryRecords, decode_manifest, entry_headers, materialize_manifest
+from ._package_manifest import _EntryRecords, checked_admissions, decode_manifest, entry_headers, materialize_manifest
 from ._runtime import NdArray, Scalar
 from ._package_values import StructField, capture_value, path_value, dimension_value, check_admission
 from .._dimensions import Extent, evaluate_extent, local_workspace_shape, check_model_static_ranges
@@ -176,8 +176,7 @@ class _PackageStorageScope:
                 if self.arrays or calls:
                     runtime.wait()
                 for cache, key, call in calls:
-                    if call.prepared is not None:
-                        call.prepared._retire_idle()
+                    call.close(idle=True)
                     for workspace in call.workspaces:
                         workspace._memory._retire_idle()
                     del cache[key]
@@ -2040,13 +2039,13 @@ class entry:
                 construction[3].callback(_discard_construction_calls, package, cache_owner, cache)
         previous = cache.get(self)
         if previous is not None and (previous.guard is None or previous.guard.matches(owner)):
-            if not values or previous.matches_values(values):
+            if not values:
                 return previous.run(reuse=True)
-            updated = previous.bind_values(values)
-            if updated is not None:
-                previous.close()
-                cache[self] = updated
-                return updated.run()
+            resolved, reuse = previous.resolve_values(values)
+            if resolved is not None:
+                if resolved is not previous:
+                    cache[self] = resolved
+                return resolved.run(reuse=reuse, resumed=reuse and resolved is not previous)
         selected = self._select(owner)
         contract = selected.contract
         from ._package_calls import CachedCall, OwnerGuard, reusable_scalar, reusable_value, specialization_constant_args
@@ -2140,9 +2139,8 @@ class entry:
                     retained = True
                     # First use keeps the default specialization/preparation.
                     # Changed inputs launch the same specialized code directly;
-                    # only a subsequent identical binding promotes to fixed
-                    # replay. Continuously changing values never build a Graph
-                    # per call, and no historical value frames accumulate.
+                    # only a recurring frame on the same resources promotes
+                    # to fixed replay. Resource changes discard both frames.
                     return ready.run(reuse=specialize and previous is None)
                 else:
                     if previous is not None:
@@ -2150,9 +2148,15 @@ class entry:
                         del cache[self]
                         if not cache:
                             _unregister_call_cache(package, cache)
+                # An unowned unified entry with only temporary Host uploads
+                # has no model constants or persistent layout to prepare.
+                # Read extents from this invocation, as in the JIT launch.
+                # Mixed resources and captured policy keep their normal path.
+                if (specialize and owner is None and not constant_args
+                        and package._manifest.get("artifact_format") == "unified-bc-library"
+                        and buffers.stages_all_arrays()):
+                    return call.run()
                 if specialize:
-                    # Host transfers still happen for every invocation, using
-                    # the same specialization without a disposable fixed frame.
                     return call._run_specialized(constant_args)
                 return call.run()
         finally:
@@ -2256,6 +2260,97 @@ class _BoundEntry:
         return self.entry._call(self.entry.package, self.owner, *args, **kwargs)
 
 
+def _payload_digest(path):
+    check = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            check.update(block)
+    return check.hexdigest()
+
+
+class _AdmissionValidation:
+    """Read compatibility facts without retaining mutable rows for every call."""
+
+    def __init__(self, records):
+        self.records = records
+        self.members = {}
+
+    def _group(self, pieces, opening):
+        # Each member emitted by _fragments is complete JSON when wrapped
+        # in its group. Share it for this scan only, never with a live call.
+        if opening not in ("{", "["):
+            raise ValueError
+        mapping = opening == "{"
+        closing = "}" if mapping else "]"
+        group = {} if mapping else []
+        append = group.update if mapping else group.extend
+        piece = next(pieces)
+        if piece != closing:
+            while True:
+                key = (opening, piece)
+                if key not in self.members:
+                    value = json.loads(opening + piece + closing)
+                    if not value:
+                        raise ValueError
+                    self.members[key] = value
+                append(self.members[key])
+                separator = next(pieces)
+                if separator == closing:
+                    break
+                if separator != ",":
+                    raise ValueError
+                piece = next(pieces)
+        return group
+
+    def _object(self, index):
+        # A complete section in one fragment has no shared group to scan.
+        recipes = self.records._recipes
+        if type(index) is int and 0 <= index < len(recipes) and len(recipes[index]) == 1:
+            return self.records.section(index)
+        pieces = iter(self.records.pieces(index))
+        result = {}
+        try:
+            if next(pieces) == "{":
+                while True:
+                    name = next(pieces)
+                    if not name.endswith(":"):
+                        break
+                    key = json.loads(name[:-1])
+                    if not isinstance(key, str):
+                        break
+                    result[key] = self._group(pieces, next(pieces))
+                    separator = next(pieces)
+                    if separator == "}" and next(pieces, None) is None:
+                        return result
+                    if separator != ",":
+                        break
+        except (StopIteration, ValueError):
+            pass
+        # Noncanonical boundaries and malformed data use the exact same
+        # whole-section decoder (and errors) as a selected call.
+        return self.records.section(index)
+
+    def admissions(self):
+        records = self.records
+        seen = set()
+        for symbol, header in records.headers.items():
+            row = records._cache.get(symbol, header)
+            for field in records._sections:
+                value = row.get(field)
+                if type(value) is int:
+                    # A dependency may refer to the same recipe as an
+                    # admission without having checked its version gates.
+                    key = (field, value)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    value = records.section(value, list) if field == "captures" else self._object(value)
+                elif value is not None and not isinstance(value, list if field == "captures" else dict):
+                    raise ValueError("Invalid package entry contract reference")
+                if field == "admission":
+                    yield value or {}
+
+
 class LoadedPackage:
     """Own code and allocations while preserving independent Host instances.
 
@@ -2267,22 +2362,37 @@ class LoadedPackage:
     @property
     def manifest(self):
         """Expose the complete mutable manifest when requested by an application."""
+        if self._restore_provenance is not None:
+            self._restore_provenance(self._manifest)
+            self._restore_provenance = None
         return materialize_manifest(self._manifest)
 
     def __init__(self, runtime, directory, *, _projection=None):
         self.runtime, self.directory = runtime, Path(directory).resolve(strict=True)
+        self._restore_provenance = None
         self._public_hybrid_imports = False
         if _projection is not None:
             unified = True
-            manifest = _projection
+            if isinstance(_projection, dict):
+                manifest = _projection
+            else:
+                manifest, self._restore_provenance = _projection.runtime_manifest(runtime.arch)
         else:
-            document = json.loads((self.directory / "package.json").read_bytes())
-            unified = document.get("kind") == "forge_unified_definition_library"
-            if unified:
+            from ._indexed_library import _object
+
+            document = _object((self.directory / "package.json").read_bytes())
+            if document.get("kind") == "forge_indexed_definition_library":
+                from ._indexed_library import IndexedLibrary
+
+                unified = True
+                manifest, self._restore_provenance = IndexedLibrary(self.directory, document).runtime_manifest(runtime.arch)
+            elif document.get("kind") == "forge_unified_definition_library":
+                unified = True
                 from ._unified_library import select_manifest
 
                 manifest = select_manifest(document, runtime.arch)
             else:
+                unified = False
                 manifest = decode_manifest(document)
             del document
         self._manifest = manifest
@@ -2410,28 +2520,44 @@ class LoadedPackage:
             raise ValueError("Logical entry binding collides with another package entry")
         for symbol in bindings:
             _entry_contract(manifest, symbol, header_only=True)
-        if manifest['version'] < 95 and any(
-                'required_when' in resource
-                for entry in (*manifest['entries'].values(), *manifest.get('entry_bindings', {}).values())
-                for resource in (entry.get('admission') or {}).get('conditional_resources', {}).values()):
-            raise ValueError('Conditional member read admission requires definition package version 95')
-        if manifest['version'] < 94 and (any(
-                (entry.get('admission') or {}).get('constraint_conditions') or any(
-                    set(binding) & {'nullable_record', 'nullable_boolean', 'nullable_booleans'}
-                    for binding in (entry.get('admission') or {}).get('input_guard_values', {}).values())
-                for entry in manifest['entries'].values()) or any(
-                binding.get('presence_conditions')
-                for entry in manifest['entries'].values()
-                for group in (entry.get('admission') or {}).values()
-                if isinstance(group, dict)
-                for binding in group.values() if isinstance(binding, dict))):
-            raise ValueError('Nested query inputs require definition package version 94')
-        if manifest["version"] < 93 and (any(
+        version = manifest["version"]
+        # A format check only needs facts about the rules, not a separate
+        # live copy for every possible call. Preserve eager validation of
+        # binding records even when this version admits all current features.
+        for table in ("entries", "entry_bindings"):
+            physical = table == "entries"
+            if physical and version >= 106:
+                continue
+            rows = manifest.get(table, {})
+            # Indexed sections use their own validation reader. Legacy
+            # fragment tables share decoded group members only for this scan.
+            admissions = (_AdmissionValidation(rows).admissions() if type(rows) is _EntryRecords
+                          else checked_admissions(rows, check_only=version >= 106))
+            for admission in admissions:
+                admission = admission or {}
+                if version < 95 and any("required_when" in resource
+                                        for resource in admission.get("conditional_resources", {}).values()):
+                    raise ValueError("Conditional member read admission requires definition package version 95")
+                if physical and version < 94 and (
+                    admission.get("constraint_conditions") or any(
+                        set(binding) & {"nullable_record", "nullable_boolean", "nullable_booleans"}
+                        for binding in admission.get("input_guard_values", {}).values())
+                    or any(binding.get("presence_conditions") for group in admission.values()
+                           if isinstance(group, dict) for binding in group.values() if isinstance(binding, dict))
+                ):
+                    raise ValueError("Nested query inputs require definition package version 94")
+                if physical and version < 93 and any(
+                    binding.get("optional") for binding in admission.get("owner_bindings", {}).values()
+                ):
+                    raise ValueError("Optional typed owner records require definition package version 93")
+                if version < 106 and admission.get("static_assertions"):
+                    raise ValueError("Prepared static assertions require definition package format 106")
+                if version < 80 and admission.get("input_guard_values"):
+                    raise ValueError("Prepared input guards require definition package format 80")
+        if version < 93 and any(
             item["kind"] in ("owner", "owner_input") and item.get("dynamic_input_record")
             for schema in manifest.get("owners", {}).values() for item in schema.values()
-        ) or any(binding.get("optional")
-                 for entry in manifest["entries"].values()
-                 for binding in entry.get("admission", {}).get("owner_bindings", {}).values())):
+        ):
             raise ValueError("Optional typed owner records require definition package version 93")
         if manifest["version"] < 88 and any(
             member.get("external") and member.get("shape_policy")
@@ -2454,10 +2580,11 @@ class LoadedPackage:
         ):
             raise ValueError("External dtype selection requires definition package version 89")
         from ._entry_blocks import RUNTIME_REQUIREMENT
+        from ._entry_catalog import REQUIREMENT as SOURCE_CATALOG
 
         requirements = manifest.get("runtime_requirements", [])
         if not isinstance(requirements, list) or any(
-            item not in ("fault_snapshot", "host_compact_unique_v1", RUNTIME_REQUIREMENT) for item in requirements
+            item not in ("fault_snapshot", "host_compact_unique_v1", RUNTIME_REQUIREMENT, SOURCE_CATALOG) for item in requirements
         ):
             raise ValueError("Unsupported package runtime requirement")
         if "fault_snapshot" in requirements:
@@ -2570,16 +2697,6 @@ class LoadedPackage:
             contract.get("shapes") for contract in manifest.get("field_groups", {}).values()
         ):
             raise ValueError("Field shape selection requires definition package format 70")
-        if manifest["version"] < 106 and any(
-            (contract.get("admission") or {}).get("static_assertions")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared static assertions require definition package format 106")
-        if manifest["version"] < 80 and any(
-            (contract.get("admission") or {}).get("input_guard_values")
-            for contract in (*manifest["entries"].values(), *bindings.values())
-        ):
-            raise ValueError("Prepared input guards require definition package format 80")
         functions = manifest.get("function_entries", {})
         if not isinstance(functions, dict) or functions and manifest["version"] < 50:
             raise ValueError("Free Kernel input bindings require definition package format 50")
@@ -2590,22 +2707,31 @@ class LoadedPackage:
         files = manifest["files"]
         if not {"code.tcm", "host/__init__.py"} <= files.keys():
             raise ValueError("Package is missing code or Host entry")
-        for relative, digest in files.items():
-            path = (self.directory / manifest.get("host_paths", {}).get(relative, relative)).resolve(strict=True)
-            if self.directory not in path.parents or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError("Package payload changed: " + relative)
-        actual = {p.relative_to(self.directory).as_posix() for p in (self.directory / "host").rglob("*.py")}
-        expected = {p for p in files if p.startswith("host/") and p.endswith(".py")}
-        if not expected <= actual or (not unified and expected != actual):
-            raise ValueError("Host source inventory differs from package manifest")
+        if unified:
+            from ._unified_library import verified_host
+
+            sources = verified_host(self.directory, manifest, _payload_digest)
+        else:
+            for relative, digest in files.items():
+                path = (self.directory / manifest.get("host_paths", {}).get(relative, relative)).resolve(strict=True)
+                if self.directory not in path.parents or _payload_digest(path) != digest:
+                    raise ValueError("Package payload changed: " + relative)
+            actual = {p.relative_to(self.directory).as_posix() for p in (self.directory / "host").rglob("*.py")}
+            expected = {p for p in files if p.startswith("host/") and p.endswith(".py")}
+            if actual != expected:
+                raise ValueError("Host source inventory differs from package manifest")
         from ._package_calls import specialization_entries
 
         self._specialization_entries = specialization_entries(
             self.directory / "code.tcm", runtime.arch, headers, unified=unified
         )
+        # Capture overrides were checked above. Keep admission trees out
+        # of the specialization scan, including when a row is already open.
+        binding_headers = ((bindings.binding_header(s) for s in bindings)
+                           if isinstance(bindings, _EntryRecords) else bindings.values())
         if any(
             name not in self._specialization_entries and any("prepare_static" in c for c in entry.get("captures", ()))
-            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in bindings.values()))
+            for name, entry in itertools.chain(headers.items(), ((b["code"], b) for b in binding_headers))
         ):
             raise ValueError("Prepared static inputs require a specialization-capable numerical entry")
         self._module = runtime.load_module(self.directory / "code.tcm")
@@ -2622,8 +2748,15 @@ class LoadedPackage:
         if unified:
             from ._unified_library import HostProjection
 
-            self._host_projection = HostProjection(self._name, self.directory, manifest)
-        self.host = None
+            self._host_projection = HostProjection(self._name, self.directory, manifest, sources=sources)
+        self._host = None
+
+    @property
+    def host(self):
+        """With explicit exports, load the default only when it is requested."""
+        if "distribution" in self._manifest and self._entered:
+            return self.module(self._manifest["distribution"]["default"])
+        return self._host
 
     def _check(self):
         if self._closed:
@@ -2645,6 +2778,12 @@ class LoadedPackage:
         self._check()
         if not self._entered:
             raise RuntimeError("Enter the package context before resolving Host modules")
+        contract = self._manifest.get("distribution")
+        if contract is not None:
+            try:
+                name = contract["exports"][name]
+            except KeyError:
+                raise ModuleNotFoundError(f"No public module {name!r} in {contract['name']}") from None
         return _ModuleBinding(self).import_module(name)
 
     def storage_scope(self):
@@ -2680,7 +2819,7 @@ class LoadedPackage:
             raise RuntimeError("Package context is already active")
         self._entered = True
         try:
-            if self.host is None:
+            if self._host is None:
                 if self._host_projection is not None:
                     sys.meta_path.insert(0, self._host_projection)
                     spec = self._host_projection.find_spec(self._name)
@@ -2689,12 +2828,12 @@ class LoadedPackage:
                     spec = importlib.util.spec_from_file_location(
                         self._name, path, submodule_search_locations=[str(path.parent)]
                     )
-                self.host = importlib.util.module_from_spec(spec)
-                self.host._forge_package_owner = self
-                sys.modules[self._name] = self.host
-                spec.loader.exec_module(self.host)
-                if self._manifest.get("entry_module"):
-                    self.host = importlib.import_module(self._name + "." + self._manifest["entry_module"])
+                self._host = importlib.util.module_from_spec(spec)
+                self._host._forge_package_owner = self
+                sys.modules[self._name] = self._host
+                spec.loader.exec_module(self._host)
+                if "distribution" not in self._manifest and self._manifest.get("entry_module"):
+                    self._host = importlib.import_module(self._name + "." + self._manifest["entry_module"])
             return self
         except BaseException:
             self.__exit__(*sys.exc_info())
@@ -2705,6 +2844,7 @@ class LoadedPackage:
             return
         if self._host_projection is not None and self._host_projection in sys.meta_path:
             sys.meta_path.remove(self._host_projection)
+        self._host_projection = None
         for graph in tuple(self._graphs):
             graph._clear_cached()
         self._graphs.clear()

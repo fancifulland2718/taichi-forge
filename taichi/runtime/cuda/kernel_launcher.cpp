@@ -891,8 +891,8 @@ bool KernelLauncher::prepare_cuda_graph_context(
     const auto &key = kv.first;
     const auto &parameter = kv.second;
     if (parameter.is_array) {
-      if (ctx.device_allocation_type[key] ==
-          LaunchContextBuilder::DevAllocType::kTexture) {
+      const auto kind = ctx.device_allocation_type[key];
+      if (kind == LaunchContextBuilder::DevAllocType::kTexture) {
         // Program resolved the generation-qualified texture before capture;
         // the owning Graph retains its registry lease, not a buffer lease.
         const auto found = ctx.array_ptrs.find(key);
@@ -913,32 +913,9 @@ bool KernelLauncher::prepare_cuda_graph_context(
       if (arr_sz == 0) {
         continue;
       }
-      std::vector<int> data_ptr_idx = key;
-      data_ptr_idx.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
-      auto data_ptr = ctx.array_ptrs[data_ptr_idx];
-      std::vector<int> grad_ptr_idx = key;
-      grad_ptr_idx.push_back(TypeFactory::GRAD_PTR_POS_IN_NDARRAY);
-      auto grad_ptr = ctx.array_ptrs[grad_ptr_idx];
-      if (ctx.device_allocation_type[key] ==
-          LaunchContextBuilder::DevAllocType::kNone) {
-        if (!on_cuda_device(data_ptr)) {
-          return false;
-        }
-        ctx.set_ndarray_ptrs(key, reinterpret_cast<uint64>(data_ptr),
-                             reinterpret_cast<uint64>(grad_ptr));
-      } else if (ctx.device_allocation_type[key] ==
-                 LaunchContextBuilder::DevAllocType::kNdarray) {
-        DeviceAllocation *ptr = static_cast<DeviceAllocation *>(data_ptr);
-        auto *data_device_ptr = executor->get_device_alloc_info_ptr(*ptr);
-        void *grad_device_ptr = nullptr;
-        if (grad_ptr != nullptr) {
-          ptr = static_cast<DeviceAllocation *>(grad_ptr);
-          grad_device_ptr = executor->get_device_alloc_info_ptr(*ptr);
-        }
-        ctx.set_ndarray_ptrs(key, reinterpret_cast<uint64>(data_device_ptr),
-                             reinterpret_cast<uint64>(grad_device_ptr));
-      } else if (ctx.device_allocation_type[key] ==
-                 LaunchContextBuilder::DevAllocType::kDenseStorage) {
+      // Dense members already have resolved storage. Looking them up in
+      // array_ptrs would insert two unused null slots per captured member.
+      if (kind == LaunchContextBuilder::DevAllocType::kDenseStorage) {
         const auto &binding = ctx.get_resolved_dense_storage(key);
         auto *base = reinterpret_cast<char *>(
             executor->get_device_alloc_info_ptr(binding.allocation));
@@ -953,6 +930,30 @@ bool KernelLauncher::prepare_cuda_graph_context(
         ctx.set_ndarray_ptrs(
             key, reinterpret_cast<uint64>(base + binding.byte_offset),
             gradient_pointer);
+        continue;
+      }
+      std::vector<int> data_ptr_idx = key;
+      data_ptr_idx.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
+      auto data_ptr = ctx.array_ptrs[data_ptr_idx];
+      std::vector<int> grad_ptr_idx = key;
+      grad_ptr_idx.push_back(TypeFactory::GRAD_PTR_POS_IN_NDARRAY);
+      auto grad_ptr = ctx.array_ptrs[grad_ptr_idx];
+      if (kind == LaunchContextBuilder::DevAllocType::kNone) {
+        if (!on_cuda_device(data_ptr)) {
+          return false;
+        }
+        ctx.set_ndarray_ptrs(key, reinterpret_cast<uint64>(data_ptr),
+                             reinterpret_cast<uint64>(grad_ptr));
+      } else if (kind == LaunchContextBuilder::DevAllocType::kNdarray) {
+        DeviceAllocation *ptr = static_cast<DeviceAllocation *>(data_ptr);
+        auto *data_device_ptr = executor->get_device_alloc_info_ptr(*ptr);
+        void *grad_device_ptr = nullptr;
+        if (grad_ptr != nullptr) {
+          ptr = static_cast<DeviceAllocation *>(grad_ptr);
+          grad_device_ptr = executor->get_device_alloc_info_ptr(*ptr);
+        }
+        ctx.set_ndarray_ptrs(key, reinterpret_cast<uint64>(data_device_ptr),
+                             reinterpret_cast<uint64>(grad_device_ptr));
       } else {
         return false;
       }
@@ -1234,9 +1235,16 @@ bool KernelLauncher::prepare_cuda_graph_gated_launch(Handle handle,
                                                      GraphLaunchPacket &packet,
                                                      void *gate,
                                                      std::uint32_t expected,
-                                                     void *stream) {
+                                                     void *stream,
+                                                     bool direct_predicate) {
   if (!prepare_cuda_graph_gated_packet(handle, ctx, packet, gate, expected))
     return false;
+  if (direct_predicate) {
+    const std::uint32_t nonzero = 1;
+    std::memcpy(packet.argument_prefix.data() +
+                    offsetof(GraphExecutionGateBinding, reserved),
+                &nonzero, sizeof(nonzero));
+  }
   CUDADriver::get_instance().malloc_async(
       &packet.device_arg_buffer, packet.device_arg_buffer_size, stream);
   CUDADriver::get_instance().memcpy_host_to_device_async(
@@ -1773,8 +1781,11 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
       grad_ptr_idx.push_back(TypeFactory::GRAD_PTR_POS_IN_NDARRAY);
 
       auto grad_ptr = ctx.array_ptrs[grad_ptr_idx];
-      if (ctx.device_allocation_type[key] ==
-          LaunchContextBuilder::DevAllocType::kNone) {
+      const auto allocation_type = ctx.device_allocation_type[key];
+      const bool cuda_borrow =
+          allocation_type == LaunchContextBuilder::DevAllocType::kCudaDevicePointer;
+      if (allocation_type == LaunchContextBuilder::DevAllocType::kNone ||
+          cuda_borrow) {
         // External array
         // Note: assuming both data & grad are on the same device
         if (on_cuda_device(data_ptr)) {
@@ -1782,6 +1793,8 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
           device_ptrs[data_ptr_idx] = data_ptr;
           device_ptrs[grad_ptr_idx] = grad_ptr;
         } else {
+          TI_ERROR_IF(cuda_borrow,
+                      "Strict CUDA borrowing requires CUDA device memory");
           device_ptrs[data_ptr_idx] = stage_host_span(data_ptr, arr_sz);
           device_ptrs[grad_ptr_idx] = stage_host_span(grad_ptr, arr_sz);
         }
@@ -2118,7 +2131,7 @@ KernelLauncher::Handle KernelLauncher::register_llvm_kernel_graph_gated(
   ctx->launch_abi = KernelLaunchABI::graph_gate_v1;
   auto *executor = get_runtime_executor();
   auto data = LLVM::make_cuda_graph_gated_kernel(
-      compiled.get_internal_data().compiled_data);
+      compiled.get_internal_data().compiled_data, /*jit_predicate_mode=*/true);
   ctx->runtime_context_abi = LLVM::runtime_context_abi(*data.module);
   ctx->sparse_runtime_view_abi = LLVM::sparse_runtime_view_abi(*data.module);
   ctx->runtime_state = LLVM::runtime_state_use(*data.module);

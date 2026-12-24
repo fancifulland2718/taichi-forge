@@ -25,6 +25,13 @@ class PackageCompilation(FunctionLibrary):
     their exported payload independently of the source-definition lease.
     """
 
+    # Bound both lookup work for a typed call and extra native definitions
+    # across the whole build, counting shared descendants only once.
+    # Keep enough choices for a second traversal of a small product of
+    # static flags without letting one identity consume the whole budget.
+    _prior_choice_limit = 16
+    _prior_definition_limit = 64
+
     def __init__(self, *, portable=False):
         super().__init__()
         self.portable = portable
@@ -46,11 +53,14 @@ class PackageCompilation(FunctionLibrary):
         self.field_trees = []
         self._automatic_gc = None
         self._retained_functions = {}
+        self._prior_functions = {}
         self._released = False
         self.object_kernel = None
         self.capture_cache = None
         self.capture_scope = None
         self.entry_scopes = {}
+        self._input_paths = {}
+        self._contract_rows = {}
 
     def __enter__(self):
         from ._component import _definition_digests
@@ -83,6 +93,11 @@ class PackageCompilation(FunctionLibrary):
         # live engine declaration graph for every exported binding.
         self._automatic_gc = gc.isenabled()
         gc.disable()
+
+    def streaming_export_statistics(self):
+        # A progress callback can outlive the build in an exception traceback.
+        # Resolve the builder here so _release() can close its export streams.
+        return self.module._aot_builder._streaming_export_statistics()
 
     def entry(self, entry):
         from taichi_forge.lang.kernel_impl import Kernel, TaichiCallableTemplateMapper
@@ -132,13 +147,45 @@ class PackageCompilation(FunctionLibrary):
         state = self._retained_functions.get(identity)
         if state is not None and state["dependencies"].matches(context):
             return state
+        for prior in self._prior_functions.get(identity, ()):
+            if prior["dependencies"].matches(context):
+                return prior
         return None
+
+    def _remember_choices(self, previous):
+        # Portable discovery can alternate static choices across adjacent
+        # entries. Keep only displaced, already validated implementations.
+        # A parent needs every callee it references, even if another entry
+        # has replaced that callee in the current working set.
+        recent = {}
+        for identity, state in previous.items():
+            if state is not self._retained_functions.get(identity) and state["dependencies"].static:
+                recent[identity] = [state]
+        for identity, states in self._prior_functions.items():
+            recent.setdefault(identity, []).extend(states)
+
+        prior = {}
+        leased = set()
+        for identity, states in recent.items():
+            active = self._retained_functions.get(identity)
+            kept = []
+            for state in states:
+                if state is active or any(s is state for s in kept):
+                    continue
+                needed = leased | state["definitions"]
+                if len(needed) <= self._prior_definition_limit:
+                    kept.append(state)
+                    leased = needed
+                    if len(kept) == self._prior_choice_limit:
+                        break
+            if kept:
+                prior[identity] = kept
+        self._prior_functions = prior
 
     def _retain_functions(self, code):
         # Each typed function family owns the variants needed by its latest
-        # successful entry. Unrelated entries do not evict that working set;
-        # revisiting a family replaces its historical owner/static/tier variants
-        # rather than accumulating every definition explored by the build.
+        # successful entry. Unrelated entries do not evict that working set.
+        # Portable builds separately bound the additional history below.
         # A single entry may legitimately need several variants of one family.
         states, code._function_states = code._function_states, {}
         owned = {function for function in self.functions.values() if function is not None}
@@ -156,16 +203,23 @@ class PackageCompilation(FunctionLibrary):
         # parent that still calls it, including parents absent from this entry.
         # Reused parents carry their descendants even when those callees were
         # not visited separately by this capture.
+        previous = self._retained_functions
         self._retained_functions = {
             identity: state for identity, state in available.items()
             if (identity[0], state["key"].instance_id) in eligible and state["definitions"] <= eligible
         }
+        if self.portable:
+            self._remember_choices(previous)
         return self._retained_definitions()
 
     def _retained_definitions(self):
-        return {
+        keep = {
             definition for state in self._retained_functions.values() for definition in state["definitions"]
         }
+        for states in self._prior_functions.values():
+            for state in states:
+                keep.update(state["definitions"])
+        return keep
 
     def _release_functions(self, keep=()):
         for function in self.functions.values():
@@ -183,6 +237,55 @@ class PackageCompilation(FunctionLibrary):
                 # Function already owns its body and needs no callback lease.
                 function.compiled = {}
 
+    def _frozen_row(self, row):
+        """Intern only plain immutable JSON arrays after sealing a contract."""
+        if not isinstance(row, list):
+            return row
+        from ._package_capture_cache import _tuples
+
+        key = json.dumps(row, separators=(",", ":")).encode("ascii")
+        stored = self._contract_rows.get(key)
+        if stored is None:
+            stored = _tuples(row)
+            try:
+                hash(stored)
+            except TypeError:
+                return row  # A nested mapping still needs private ownership.
+            self._contract_rows[key] = stored
+        return stored
+
+    def retain_contract(self, contract):
+        if not self.portable:
+            return
+        # Individual array rows are read-only on the sealed side. Keep each
+        # entry's mutable maps and ordered columns. Rebinding and public
+        # inspection go through code.contract and get fresh JSON values.
+        for column in ("captures", "methods", "functions", "dense_access", "resource_conditions"):
+            rows = contract.get(column)
+            if rows:
+                contract[column] = [self._frozen_row(row) for row in rows]
+        for column in ("access_paths", "members", "dimensions"):
+            items = contract.get(column)
+            if items:
+                contract[column] = {key: self._frozen_row(row) for key, row in items.items()}
+        self.retain_input_paths(contract)
+
+    def retain_input_paths(self, contract):
+        reads = contract.get("input_requirements")
+        if not reads or not self.portable:
+            return
+        for name, paths in reads.items():
+            # Match complete alternatives first. Different alternatives can
+            # still reuse their long ordered branches across render variants.
+            key = json.dumps(paths, separators=(",", ":")).encode("ascii")
+            stored = self._input_paths.get(key)
+            if stored is None:
+                stored = tuple(self._frozen_row(path) for path in paths)
+                if any(not isinstance(path, tuple) for path in stored):
+                    continue
+                self._input_paths[key] = stored
+            reads[name] = stored
+
     def compile(self, code):
         """Export each discovered implementation before exploring its neighbors."""
         identity = code.kernel, code.key
@@ -192,6 +295,7 @@ class PackageCompilation(FunctionLibrary):
             raise RuntimeError("Package compilation cannot retire a caller-owned kernel")
         symbol = definition_symbol(code)
         code.export(self.module, symbol)
+        self.retain_contract(self.module._component_entries[symbol]["contract"])
         if self.capture_scope is not None:
             self.capture_cache.remember_capture(self.capture_scope, code, self.module, symbol)
         if self.object_kernel is code.kernel:
@@ -218,9 +322,11 @@ class PackageCompilation(FunctionLibrary):
         return self.exported[(code.kernel, code.key)]
 
     def effects(self, identity):
-        if identity not in self.resource_effects:
-            self.resource_effects[identity] = self.module._aot_builder._kernel_resource_effects(self.exported[identity])
-        return self.resource_effects[identity]
+        # package_effects projects the full compiler metadata once per
+        # physical entry. All bindings then use the manifest's access facts.
+        if identity in self.resource_effects:
+            return self.resource_effects.pop(identity)
+        return self.module._aot_builder._kernel_resource_effects(self.exported[identity])
 
     def discard_capture(self, kernel):
         """Retire build-owned IR after an inadmissible resource selection.
@@ -251,33 +357,42 @@ class PackageCompilation(FunctionLibrary):
                 else:
                     gc.disable()
 
-    def _release(self):
-        from taichi_forge.lang import impl
-
-        if self._released:
-            return
+    def release_candidates(self):
+        """Finish exploration before allocating the archive and link tables."""
+        for kernel in self.kernels.values():
+            kernel._component_candidates.clear()
         self.candidate_indices.clear()
+        self.entry_scopes.clear()
+        self._contract_rows.clear()
+        self.resource_effects.clear()
+        self.static_preparation = None
+        self._input_paths.clear()
         self.dense_projections.clear()
         self.dense_placements.clear()
         if self.dense_member_access is not None:
             self.dense_member_access.clear()
         self.dense_recipe_versions.clear()
+
+    def _release(self):
+        from taichi_forge.lang import impl
+
+        if self._released:
+            return
+        self.release_candidates()
         # Also release incomplete definitions after a failed build. This never
         # clears user caches or touches submitted executable handles.
         for kernel in self.kernels.values():
             kernel.compiled_kernels.clear()
             kernel.kernel_cpp = None
-            kernel._component_candidates.clear()
         self.exported.clear()
-        self.resource_effects.clear()
         self._retained_functions.clear()
+        self._prior_functions.clear()
         self._release_functions()
         self.functions.clear()
         self._function_variants.clear()
         self._function_templates.clear()
         self._bodies.clear()
         self.kernels.clear()
-        self.static_preparation = None
         if self.module is not None:
             # Failed builds may have exported a native asset before its Python
             # contract validation failed. Drop the build-owned builder as well.

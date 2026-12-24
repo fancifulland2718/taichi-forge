@@ -155,6 +155,35 @@ def test_fixed_layout_restricts_inner_static_choices(constrained, referenced):
     assert rejected == ([{"layout": static_key(True)}] if constrained else [])
 
 
+@pytest.mark.parametrize("source", [None, False, True])
+@pytest.mark.parametrize("dependent", [None, False, True])
+def test_static_exclusion_survives_fixing_either_layout_axis(source, dependent):
+    from itertools import product
+    from types import SimpleNamespace
+    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge_runtime._static_values import static_key
+
+    owner = SimpleNamespace(source=False, dependent=False)
+    schema = {n: dict(kind="static", choices=[static_key(False), static_key(True)]) for n in vars(owner)}
+    schema["dependent"]["excluded_static_pairs"] = [("source", True, True)]
+    fixed = {n: v for n, v in zip(vars(owner), (source, dependent)) if v is not None}
+    seen = []
+
+    class Compiler:
+        def compile(self, entry, *args, owner, template_args):
+            seen.append((owner.source, owner.dependent))
+            return SimpleNamespace(static={n: static_key(v) for n, v in vars(owner).items()}, objects={})
+
+    rejected = []
+    compile_static_variants(Compiler(), SimpleNamespace(_primal=None), (), owner, schema, fixed=fixed, rejected=rejected)
+    assert sorted(seen) == [(a, b) for a, b in product((False, True), repeat=2)
+                            if (source is None or source is a) and (dependent is None or dependent is b)
+                            and not (a and b)]
+    if fixed and all(fixed.values()):
+        assert rejected == [{n: static_key(v) for n, v in fixed.items()}]
+    assert not owner.source and not owner.dependent
+
+
 @pytest.mark.parametrize("fixed", [{}, {"a": False}, {"a": True}, {"a": False, "b": False}])
 def test_joint_static_exclusion_keeps_legal_neighbors(fixed):
     from itertools import product
@@ -472,6 +501,13 @@ def test_variant_family_collects_distinct_declared_domains_without_cartesian_cov
     info = inspect_component_variants(artifact, "collected")
     with Runtime("cpu") as runtime, runtime.load_module(artifact) as loaded:
         family = loaded.component_variants("collected")
+        detached = family.contract_view()
+        for selector in (info, family):
+            view = selector.contract_view()
+            assert view == manifest and list(view) == list(selector.contract)
+            view["cases"].clear()
+            view["domain"].clear()
+            assert selector.contract == selector.contract_view() == manifest
         for mode in ("a", "b"):
             configuration = dict(scale=True, extra_stage=False, unused_mode=mode)
             code = family.select(configuration)
@@ -487,6 +523,9 @@ def test_variant_family_collects_distinct_declared_domains_without_cartesian_cov
                 selector.select(dict(scale=True, extra_stage=True, unused_mode="a"))
             with pytest.raises(ValueError, match="outside its declared domain"):
                 selector.select(dict(scale=1, extra_stage=False, unused_mode="a"))
+    assert detached == info.contract
+    with pytest.raises(RuntimeError):
+        family.contract_view()
     # A family cannot broaden its domain independently of its compiled roots.
     invalid = tmp_path / "invented_domain.tcm"
     with ZipFile(artifact) as source, ZipFile(invalid, "w") as target:

@@ -67,6 +67,9 @@
   CACHE_FIELD(constant_folding);
   CACHE_FIELD(kernel_profiler);
   CACHE_FIELD(fast_math);
+  if (!config.fast_math && (config.arch == Arch::cuda || config.arch == Arch::vulkan)) {
+    CACHE_VALUE(std::string("gpu-rounded-products-v1"));
+  }
   CACHE_FIELD(flatten_if);
   CACHE_FIELD(cache_loop_invariant_global_vars);
   if (arch_is_cpu(config.arch) && config.compile_tier == "full" &&

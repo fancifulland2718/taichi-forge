@@ -51,8 +51,10 @@ def definition_names(expression, namespace, constructor):
     return names if type(names) is tuple else None
 
 
-def locally_bound(constructor, name):
+def locally_bound(constructor, name, *, ignore=()):
     for node in ast.walk(constructor):
+        if node in ignore:
+            continue
         if (
             isinstance(node, ast.Name)
             and node.id == name

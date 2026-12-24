@@ -1,6 +1,7 @@
 """Device completion handles, independent of the DSL and result consumption."""
 
 import threading
+from time import perf_counter_ns
 
 
 class SubmissionTicket:
@@ -45,8 +46,19 @@ class SubmissionTicket:
         with self._lock:
             self._check()
             if not self._completed:
-                self._api.call(self._api.ti_wait_submission_ext, self._handle)
+                sample = getattr(self, "_control_sample", None)
+                if sample is not None:
+                    entered = perf_counter_ns()
+                try:
+                    self._api.call(self._api.ti_wait_submission_ext, self._handle)
+                except BaseException:
+                    if sample is not None:
+                        sample[0].interrupt()
+                    raise
                 self._completed = True
+                if sample is not None:
+                    policy, serial = sample
+                    policy.waited(serial, entered, perf_counter_ns())
             # Keep owners until explicit close. Dropping their final references
             # here could run resource destructors under the submission lock,
             # turning a completion-only wait into an unrelated retirement wait.

@@ -11,8 +11,10 @@ from zipfile import BadZipFile, ZipFile
 from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 
 from . import _root_update
-from ._helper_relink import affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper
-from ._numerical_slice import SliceUnavailable
+from ._helper_relink import (
+    _entry_dependencies, affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper,
+)
+from ._numerical_slice import NeedsCallerBuild, SliceUnavailable
 from ._sealed_callers import SealedCallers
 from ._unified_relink import (
     View, _same_array_slots, dependency_index, encoded, link_replacements, load_dependency_rows,
@@ -20,12 +22,32 @@ from ._unified_relink import (
 )
 
 
-def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
-    # The ordinary producer indexed only selected actions. Keep every
-    # unvisited scope, including its negative and layout proofs.
+def _retire_declarations(before, mapping):
     for rows in before["captures"].values():
         for old in rows.keys() & mapping.keys():
             del rows[old]
+    retired = {old for old, new in mapping.items() if old != new}
+    if retired:
+        # Projection keys include a capture digest. Retire the superseded
+        # projection when replacing it, instead of accumulating edit history.
+        import base64
+        import zlib
+
+        projections = before["entry_projections"]
+        for key, record in list(projections.items()):
+            if "symbol" not in record:
+                # Upgrade older private cache records once. The payload is
+                # still validated by previous_projection before consumption.
+                entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
+                record["symbol"] = entry["symbol"]
+            if record["symbol"] in retired:
+                del projections[key]
+
+
+def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
+    # The ordinary producer indexed only selected actions. Keep every
+    # unvisited scope, including its negative and layout proofs.
+    _retire_declarations(before, mapping)
     for key, rows in after["captures"].items():
         before["captures"].setdefault(key, {}).update(rows)
     for group in ("entry_families", "method_inputs", "layouts", "module_syntax",
@@ -43,22 +65,6 @@ def _commit_declarations(before, after, mapping, removed_rejections, new_rejecti
             raise ValueError("New or changed resource rejection")
     if "unreplayable_callables" in before:
         before["unreplayable_callables"] = sorted(set(before["unreplayable_callables"]).union(after["unreplayable_callables"]))
-    retired = {old for old, new in mapping.items() if old != new}
-    if retired:
-        # Projection keys include a capture digest. Retire the superseded
-        # projection when replacing it, instead of accumulating edit history.
-        import base64
-        import zlib
-
-        projections = before["entry_projections"]
-        for key, record in list(projections.items()):
-            if "symbol" not in record:
-                # Upgrade older private cache records once. The payload is
-                # still validated by previous_projection before consumption.
-                entry, _, _ = json.loads(zlib.decompress(base64.b64decode(record["payload"])))
-                record["symbol"] = entry["symbol"]
-            if record["symbol"] in retired:
-                del projections[key]
     before["entry_projections"].update(after["entry_projections"])
     return before
 
@@ -82,6 +88,26 @@ def _restore_scalar_imports(view, deps, objects, selected):
                 deps["imports"][symbol] = native["imports"]
 
 
+def _scalar_formula_entry(view, deps, symbol, formulas):
+    """Remove only verified direct arithmetic edges from a standalone ABI comparison."""
+    from ._helper_relink import _entry_dependencies
+
+    entry = view.manifest["entries"][symbol]
+    if any(arg["kind"] != "value" for arg in entry["arguments"]):
+        raise SliceUnavailable("Expected scalar arguments for a formula edit")
+    remaining = _entry_dependencies(entry, (), formula_calls=formulas)
+    if any(remaining.values()):
+        raise SliceUnavailable("Additional dependencies in a standalone formula caller")
+    # A leaf without calls can be an object rather than a capture. In
+    # either representation account for every import by its actual slot.
+    routes = json.loads(view.archive.source.read("value_routes.json")) if view.index["version"] == 5 else {}
+    slots = {unit for name in formulas for variants in routes.get(name, {}).values()
+             for unit, users in variants.items() if symbol in users}
+    if slots != set(deps["imports"][symbol]):
+        raise SliceUnavailable("Unverified numerical import in a standalone formula caller")
+    return dict(entry, dependencies=remaining)
+
+
 def _independent(view, deps, kernels, objects):
     if not kernels:
         return {}
@@ -97,6 +123,24 @@ def _independent(view, deps, kernels, objects):
             raise ValueError("Kernel participates in a dispatch family")
     _check_other_bindings(view, symbols, {"entries", "entry_bindings", "entry_families"})
     return entries
+
+
+def _check_independent_callers(old, part, deps, current_deps, callers, helpers):
+    """Only the shared helper's implementation may change at these other callers."""
+    if not callers:
+        return
+    for view in (old, part):
+        if callers.intersection(view.manifest.get("function_entries", {})) or callers.intersection(
+                view.manifest.get("closure_entries", {})):
+            raise ValueError("External dispatch for a shared helper caller")
+    before = _independent(old, deps, callers, {})
+    after = _independent(part, current_deps, callers, {})
+    for name, symbol in before.items():
+        left = old.manifest["entries"][symbol]
+        right = part.manifest["entries"][after[name]]
+        if (dict(left, symbol=after[name], dependencies=right["dependencies"]) != right
+                or _entry_dependencies(left, helpers) != _entry_dependencies(right, helpers)):
+            raise ValueError("Changed independent caller binding: " + name)
 
 
 def _check_other_bindings(view, symbols, handled_tables):
@@ -125,16 +169,12 @@ def _check_other_bindings(view, symbols, handled_tables):
             raise ValueError("Unsupported native symbol reference in " + name)
 
 
-class _NeedsCallerBuild(SliceUnavailable):
-    """Retry the ordinary affected-entry action against the original baseline."""
-
-
 def _retry_with_callers(exc_type, error, traceback):
     from taichi_forge.aot._package import PackageExportError
 
     if (isinstance(error, (AttributeError, KeyError, TypeError, ValueError, BadZipFile))
             and not isinstance(error, PackageExportError)):
-        raise _NeedsCallerBuild(str(error)) from error
+        raise NeedsCallerBuild(str(error)) from error
 
 
 def _publish_functions(work, request, state, table, compiled, log, *, routes=None, modules=None):
@@ -143,7 +183,8 @@ def _publish_functions(work, request, state, table, compiled, log, *, routes=Non
     if log:
         log.stage("publish function implementations")
     result = publish_values(Path(request["previous"]), work / "complete", table, compiled,
-                            Path(request["source"]), install_routes=routes, modules=modules)
+                            Path(request["source"]), install_routes=routes, modules=modules,
+                            formula_updates=state.setdefault("value_formulas", {}) if modules is None else None)
     names = sorted(compiled)
     emissions = sum(len(variants) for variants in compiled.values())
     state.update(tcm_sha256=result["tcm_sha256"],
@@ -151,8 +192,6 @@ def _publish_functions(work, request, state, table, compiled, log, *, routes=Non
                               compiled_definitions=[], rebuilt_kernels=[], unified_root_emissions=0,
                               helper_caller_relinks=0, sealed_caller_relinks=0, helper_rejection_reuses=0))
     state.pop("link", None)
-    if request.get("files_only"):
-        (work / "file-manifest.json").write_bytes(encoded(result))
     (work / "next.json").write_bytes(encoded(state))
     if log:
         log.write(f"compiled {emissions} typed implementations; reused all caller entries")
@@ -180,6 +219,36 @@ def _publish_bound(work, request, state, plan, routes, log):
                               routes=routes, modules=[plan["ident"][0]])
 
 
+def _producer_roots(source, roots, origins, local_roots):
+    """Resolve the selected files without importing any application code."""
+    from taichi_forge.lang import impl
+
+    if not roots or impl.get_runtime().prog is not None or any(name in sys.modules for name in local_roots):
+        return None
+    files = []
+    for name in roots:
+        if name not in origins or name.partition(".")[0] in sys.modules:
+            return None
+        path = (source / origins[name]["path"]).resolve()
+        if not path.is_relative_to(source) or not path.is_file():
+            return None
+        files.append((name, str(path)))
+    return files
+
+
+def _selected_worker(request, previous):
+    """Run one compiler in the disposable linker, with normal producer GC."""
+    import gc
+    from taichi_forge.aot._unified_package import _worker
+
+    gc.enable()
+    try:
+        # Keep the ordinary wire representation and isolate mutable inputs.
+        _worker(json.loads(encoded(request)), previous_declarations=previous)
+    finally:
+        gc.disable()
+
+
 def rebuild(work, request, recovery):
     from taichi_forge.aot._unified_package import export_library
     from ._build_log import build_log
@@ -201,8 +270,9 @@ def rebuild(work, request, recovery):
         raise ValueError("Baseline has a different producer output or import-time kernel execution")
     table = state.get("value_types", {})
     changes = request.get("helper_changes")
+    calls = request.get("call_imports") if not request.get("structural") else None
     bound_edit = (not changes and len(helpers) == 1 and not kernels and request.get("body_only") and not request.get("structural")
-                  and not request.get("interface_edits") and not request.get("method_guard_edits"))
+                  and not request.get("interface_edits") and not request.get("method_family_edits"))
     saved = state.pop("bound_function", None)
     attempted = bound_edit and saved is not None and ".".join(saved["ident"]) == helpers[0]
     if attempted:
@@ -211,22 +281,41 @@ def rebuild(work, request, recovery):
             return True
     standalone = {}
     if (not changes and table.keys() & set(helpers) and not request.get("structural") and request.get("body_only", True)):
-        from ._value_functions import compile_values, publish_values
+        from taichi_forge.lang.exception import TaichiCompilationError
+        from ._value_functions import ValueEdits, compile_values
         sys.path.insert(0, str(source))
-        standalone = compile_values(request, table)
+        try:
+            standalone, proofs = compile_values(request, table)
+        except TaichiCompilationError as error:
+            # A speculative lowering lacks the caller's context. Diagnose
+            # the edit in fresh affected callers before widening the build.
+            raise NeedsCallerBuild(str(error)) from error
         helpers = sorted(set(helpers) - standalone.keys())
         if not helpers and not kernels:
+            state.setdefault("value_proofs", {}).update(proofs)
             return _publish_functions(work, request, state, table, standalone, log)
-        # The compiler compared the actual input and inferred return types.
-        # The ordinary affected-entry action now checks the incompatible uses.
+        # The remaining helpers require an ordinary caller build, including
+        # those whose standalone ABI was ruled out before initialization.
         request["body_only"] = False
-    declarations = declarations_file.read_bytes()
-    if hashlib.sha256(declarations).hexdigest() != declarations_digest:
-        raise ValueError("Declaration cache record does not belong to the frozen baseline")
+
+    def verified_declarations():
+        raw = declarations_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != declarations_digest:
+            raise ValueError("Declaration cache record does not belong to the frozen baseline")
+        return raw
+
+    declarations = verified_declarations()
     local = work / "cache"
     catalog = local / "unified"
     records = local / "portable/declarations/latest.json"
     before = json.loads(declarations)
+    # Standalone builds do not rewrite the (potentially large) declaration
+    # file. Fold their exact definitions into existing observations only.
+    for name, digest in state.pop("value_formulas", {}).items():
+        module, _, key = name.rpartition(".")
+        observed = (before.get("resolved_sources") or {}).get(module, {}).get("observed_formulas", {})
+        if name in table and key in observed:
+            observed[key] = digest
     sys.path.insert(0, str(source))
     compiled = work / "partial"
     with ZipFile(baseline / "code.tcm") as archive:
@@ -241,7 +330,10 @@ def rebuild(work, request, recovery):
         functions = old.manifest.get("function_entries", {})
         # A free template kernel can dispatch through its receiver just like
         # a method. Its published calls identify the concrete owners to rebuild.
-        dispatch = bool(helpers) or any(
+        # A single numerical definition can supply several release names.
+        # Match their typed captures, even with no receiver dispatch table.
+        named = old.manifest.get("discovery") == "named_numerical_exports"
+        dispatch = named or bool(helpers) or any(
             name in functions or "." in name[len(names[name]) + 1:] for name in kernels
         )
         if state.get("tcm_sha256") != old.document["tcm_sha256"]:
@@ -249,8 +341,30 @@ def rebuild(work, request, recovery):
         prior_rows = load_dependency_rows(cache / "unified", state)
         rows = {}
         edited = set(kernels) if dispatch else set()
+        formula_calls = set()
+        recorded = False
+        structural = request.get("structural")
+        call_replay = None
+        if request.get("formula_calls") and not structural:
+            # Changed direct calls require a declaration proof even if they
+            # lower to the same code. Check the edited owner before projecting
+            # dependencies: a wider build must keep the full call graph.
+            if len(kernels) == 1 and not helpers:
+                from taichi_forge.aot._package_declaration_replay import select
+
+                call_replay = select(before.get("resolved_sources"), changed_modules, kernels, source,
+                                     old.manifest, formula_calls=request["formula_calls"])
+                if not call_replay:
+                    structural = _root_update.isolated_scope(old.manifest["module_roots"],
+                                                             old.manifest["dependencies"], changed_modules)
+                    if not structural:
+                        raise SliceUnavailable("Missing declaration evidence for changed calls")
+                    if log:
+                        log.write(f"Missing declaration evidence for changed calls; rebuilding source scope {structural}")
+            if not structural:
+                formula_calls = {names[kernels[0]] + "." + key for key in request["formula_calls"]}
         deps = dependency_index(before, previous=prior_rows, projected=rows, edited_kernels=edited,
-                                edited_helpers=helpers)
+                                edited_helpers=helpers, formula_calls=formula_calls)
         if (request.get("check_unused_helper") and not request.get("structural") and request.get("body_only")
                 and len(helpers) == 1 and not kernels
                 and unused_helper(old.manifest, deps, helpers[0], source, baseline)):
@@ -260,8 +374,9 @@ def rebuild(work, request, recovery):
             (work / "unused-helper").write_text(helpers[0], encoding="utf8")
             return True
         selection = {}
-        structural = request.get("structural")
         family_root = family_definitions = None
+        if calls and dispatch:
+            raise SliceUnavailable("Shared imports need independent free kernels")
         if added_kernels and dispatch and not structural:
             raise SliceUnavailable("Additional standalone entries need an independent declaration scope")
         selected_templates = None
@@ -287,7 +402,7 @@ def rebuild(work, request, recovery):
                 if log:
                     log.write(f"{error}; rebuilding source scope {structural}")
         if structural:
-            if isinstance(structural, list):
+            if isinstance(structural, list) and not request.get("boundary"):
                 structural = _root_update.module_scope(source, old.manifest["dependencies"], structural)
 
             def in_scope(name):
@@ -295,7 +410,37 @@ def rebuild(work, request, recovery):
 
             _restore_scalar_imports(old, deps, before["objects"], in_scope)
             ownership = _root_update.plan(old, structural, deps)
-            report = _root_update.discover(source, cache, old.manifest, structural)
+            if request.get("boundary"):
+                old.manifest["module_roots"], report = request["boundary"]
+                if not set(structural).intersection(report["visited"]):
+                    tail = state["produce"].get("declaration_tail", [])
+                    removed, targets = ownership
+                    if (not removed or removed != targets or tail[-len(structural):] != structural
+                            or any(in_scope(origin) for origin in deps["missing"].values())):
+                        raise ValueError("Missing independent declaration proof")
+                    stage = work / "complete"
+                    stage.mkdir()
+                    document, _ = _root_update.link(old, None, structural, report, ownership, deps,
+                                                    {"imports": {}}, stage, distribution=request.get("distribution"))
+                    for module in structural:
+                        before["module_syntax"].pop(module, None)
+                        before.get("resolved_sources", {}).pop(module, None)
+                    before.update(key=None, inputs={})
+                    _retire_declarations(before, dict.fromkeys(removed))
+                    records.parent.mkdir(parents=True)
+                    records.write_bytes(encoded(before))
+                    state.pop("link", None)
+                    state.pop("host_queries", None)
+                    state.update(tcm_sha256=document["tcm_sha256"],
+                                 produce=dict(retired_modules=structural, unified_root_emissions=0,
+                                              declaration_tail=tail[:-len(structural)]))
+                    (work / "next.json").write_bytes(encoded(state))
+                    if log:
+                        log.write(f"retired {len(removed)} independent entries without production")
+                        log.finish()
+                    return True
+            else:
+                report = _root_update.discover(source, cache, old.manifest, structural)
             selection["retained_functions"] = old.manifest.get("function_entries", {})
             selection["package_roots"] = old.manifest["module_roots"]
             selection["source_root"] = str(source)
@@ -309,19 +454,20 @@ def rebuild(work, request, recovery):
                     return False
             modules, actions, rejected_origins = numerical_actions(old.manifest, original, deps, callees)
             all_actions = actions
-            # A bound zero-argument kernel can change its variant count when
-            # only a static predicate changes. Replace its complete receiver
-            # families using the same set-based link as an isolated root.
-            if request.get("method_guard_edits"):
+            # A predicate or a primitive argument edit can change dispatch
+            # and ABI. Re-enumerate the complete receiver families without
+            # replaying the previous signature or assuming a one-to-one map.
+            if request.get("method_family_edits"):
                 if (not request.get("body_only", True) or len(kernels) != 1 or helpers
                         or set(actions) & (functions.keys() | old.manifest["closure_entries"].keys())
-                        or any(old.manifest["entries"][s]["arguments"] for s in original)
+                        or any(a["kind"] != "value" for s in original
+                               for a in old.manifest["entries"][s]["arguments"])
                         or any(n.rsplit(".", 1)[-1] != kernels[0].rsplit(".", 1)[-1] for n in actions)):
-                    raise SliceUnavailable("Changed static guard needs a wider receiver scope")
+                    raise SliceUnavailable("Changed method family needs a wider receiver scope")
                 family_root = _root_update.independent_root(
                     old.manifest["module_roots"], old.manifest["dependencies"], changed_modules)
                 if not family_root or not all(_root_update.belongs(n, family_root) for n in actions):
-                    raise SliceUnavailable("Changed static guard crosses a public root")
+                    raise SliceUnavailable("Changed method family crosses a public root")
                 family_definitions = set(actions) | edited
                 try:
                     ownership = _root_update.plan(old, family_root, deps, family_definitions)
@@ -378,6 +524,14 @@ def rebuild(work, request, recovery):
             original = _independent(old, deps, set(kernels) - added_kernels, before["objects"])
             roots = modules = changed_modules
             actions = kernels
+            if calls:
+                from ._host_arguments import private_call_imports
+
+                module, = modules
+                if not private_call_imports(source, old.manifest, module, calls, table):
+                    raise SliceUnavailable("Unverified shared import binding")
+                family_root, family_definitions = modules, set(kernels)
+                ownership = _root_update.plan(old, family_root, deps, family_definitions)
             if added_kernels:
                 selection["added_entries"] = True
             if functions.keys().isdisjoint(kernels):
@@ -389,14 +543,34 @@ def rebuild(work, request, recovery):
             if selected_templates:
                 modules = sorted(set(modules) | {source_module(old.manifest, owner) for name in selected_templates
                                                  for owner in functions[name]["owners"]})
-        if (kernels and not helpers and not (structural or family_root or added_kernels or selected_templates)
-                and request.get("body_only") and not request.get("method_guard_edits")
-                and not selection and set(actions).isdisjoint(old.manifest["closure_entries"])):
+        formula = helpers[0] if sealed and bound_edit else None
+        if ((formula or kernels and not helpers) and not (named or structural or family_root or added_kernels or selected_templates)
+                and request.get("body_only") and not request.get("method_family_edits")
+                and selection.keys() <= {"host_query_builds", "edited_helper"}
+                and set(actions).isdisjoint(old.manifest["closure_entries"])):
             from taichi_forge.aot._package_declaration_replay import select
 
-            replay = select(before.get("resolved_sources"), modules, kernels, source, old.manifest)
+            replay = call_replay if call_replay and modules == changed_modules else select(
+                before.get("resolved_sources"), modules, kernels, source, old.manifest,
+                helper=formula, formula_calls=request.get("formula_calls"))
             if replay:
                 selection["replay"] = replay
+        if not structural and request.get("formula_calls"):
+            # A matching numerical implementation cannot certify Host discovery.
+            # Check the recording body or an inventory exclusion, plus live bindings.
+            replay = selection.get("replay")
+            module = source_module(old.manifest, kernels[0])
+            record = replay["sources"][module] if replay else {}
+            targets = set(record.get("formulas", ())).union(record.get("observed_formulas", ()))
+            if helpers or not set(request["formula_calls"]) <= targets:
+                raise SliceUnavailable("Missing declaration evidence for changed calls")
+            recorded = "recorded_calls" in replay
+            # The selected sources share the baseline records. Publish the
+            # promotion only when the partial build and relink both succeed.
+            for key, digest in replay.get("recorded_calls", {}).items():
+                del record["formulas"][key]
+                record.setdefault("observed_formulas", {})[key] = digest
+            replay["formula_calls"] = [(module, key) for key in request["formula_calls"]]
         if selected_templates is not None and functions:
             # A sibling kernel may get all its template arguments from a Host
             # caller outside the slice. Keep its known declaration; only the
@@ -418,23 +592,74 @@ def rebuild(work, request, recovery):
         # Only a selected build needs a writable copy of the producer records.
         state["output"] = str(baseline)
         (catalog / "latest.json").write_bytes(encoded(state))
-        records.parent.mkdir(parents=True)
-        records.write_bytes(declarations)
-        del declarations
+
+        # Editing a method and its inlined helper together still needs
+        # just one compiler. A typed helper attempt, even one that emitted
+        # nothing, may already have initialized an application or Program.
+        mixed = kernels and helpers
+        single_pass = (not structural and request.get("body_only") and not changes
+                       and not selected_templates and not table.keys() & set(helpers))
+        # Planning sealed callers reads records only. Their compiler is
+        # initialized later, in complete(), after the selected build.
+        fresh = (__name__ == "__main__" and not (attempted or standalone)
+                 and (not mixed or single_pass))
 
         def build_selected():
+            nonlocal declarations, fresh
+            numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
+            numerical_slice["context_imports"] = {
+                name: row for name, row in old.manifest.get("host_contexts", {}).items()
+                if row.get("application_module")
+            }
+            contract = old.library.distribution
+            if contract and contract["visibility"] == "explicit":
+                numerical_slice["explicit_publication"] = True
+            if fresh:
+                from taichi_forge.aot._unified_package import _produce
+
+                # The import audit supplies origins even when the edit
+                # invalidates owner replay. The producer still imports the
+                # current code after init, checks samefile and runs discovery.
+                audit = report if structural else old.manifest["dependencies"]
+                replay = selection.get("replay")
+                origins = replay["sources"] if replay else audit["missing_modules"]
+                files = _producer_roots(source, roots, origins, audit["local_roots"])
+                if files:
+                    fresh = False
+                    if log:
+                        log.write("replay declarations in isolated linker" if replay else
+                                  "discover selected declarations in isolated linker")
+                    declarations = None
+                    prefix = None
+                    if request.get("boundary"):
+                        prefix = _producer_roots(source, old.manifest["module_roots"], origins, audit["local_roots"])
+                        if not prefix:
+                            raise SliceUnavailable("Cannot prove application import order")
+                    _produce(compiled, files, old.document["targets"], old.document["target_capabilities"],
+                             request.get("options") or {}, source, local, numerical_slice,
+                             run_worker=lambda req: _selected_worker(dict(req, import_prefix=prefix), before))
+                    return
+            if request.get("boundary"):
+                raise SliceUnavailable("Source extension requires a fresh application")
+            if not records.exists():
+                records.parent.mkdir(parents=True, exist_ok=True)
+                records.write_bytes(declarations if declarations is not None else verified_declarations())
+                declarations = None
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
-                           numerical_slice=dict(baseline=str(baseline), modules=modules, definitions=actions, **selection))
+                           numerical_slice=numerical_slice)
 
         try:
             build_selected()
         except SliceUnavailable as error:
+            if not structural and request.get("formula_calls"):
+                raise
             if selection.pop("replay", None):
                 # A Host slot may have moved since the original receipt.
                 # Rediscover this same selection, without widening the build.
                 if log:
                     log.write(f"refreshing selected declarations: {error}")
+                fresh = False
                 build_selected()
             elif structural:
                 raise ValueError(str(error)) from error
@@ -468,17 +693,30 @@ def rebuild(work, request, recovery):
                     partial_state["value_exclusions"] = sorted(excluded)
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
-            current_deps = dependency_index(current, projected=rows, edited_kernels=edited)
+            current_deps = dependency_index(current, projected=rows, edited_kernels=edited,
+                                            formula_calls=formula_calls)
+            method_receivers = partial_state.get("method_receivers", {})
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
-            # A first use can publish the same typed calls as a cold build.
-            # Existing uncovered callers would still need rebuilding after an edit.
+            elif family_root and dispatch and any(old.manifest["entries"][s]["arguments"] for s in original):
+                if not _root_update.complete_method_slice(old, part, actions, deps, current_deps, method_receivers):
+                    raise SliceUnavailable("Incomplete method family after scalar or guard edit")
+
             new_names = set(partial_state.get("value_types", ())).difference(
                 table, partial_state.get("value_exclusions", ()))
-            part.first_value_uses = (unreferenced_helpers(old.manifest, deps, new_names)
-                                     if old.index["version"] != 4 else set())
+
+            def new_routes(replaced, rechecked=()):
+                # A typed route can return only if no retained caller or
+                # unverified rejection depends on the previous implementation.
+                if old.index["version"] == 4:
+                    return set()
+                return unreferenced_helpers(old.manifest, deps, new_names, replaced=replaced, rechecked=rechecked)
+
+            part.first_value_uses = set()
             if not set(part.manifest.get("runtime_requirements", ())).issubset(old.manifest.get("runtime_requirements", ())):
                 return False
+            if standalone:
+                part.value_edits = ValueEdits(source, standalone, partial_state.get("value_exclusions", ()))
             stage = work / "complete"
             stage.mkdir()
             if dispatch and not (structural or family_root):
@@ -490,12 +728,20 @@ def rebuild(work, request, recovery):
                 replace_family = bool(changes)
                 if not replace_family:
                     try:
-                        mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers)
+                        mapping, targets = replacement_symbols(old, part, original, deps, current_deps, edited, helpers,
+                                                               formula_calls=formula_calls, recorded=recorded)
                     except SliceUnavailable:
                         replace_family = True
                 if replace_family:
-                    if (sealed or not helpers or kernels or selected_templates or request.get("interface_edits")
-                            or not request.get("body_only", True)):
+                    # A new capture can change the ABI of an ordinary method.
+                    # Replace its complete registration instead of pairing
+                    # different captures or compiling the enclosing module.
+                    direct = (len(kernels) == 1 and not changes and not standalone
+                              and (edited <= set(actions) if helpers else edited == set(actions))
+                              and not revisit and not rejected_origins and not current_deps["missing"]
+                              and not selection.get("replay"))
+                    if (sealed or not (direct or helpers and not kernels) or selected_templates
+                            or request.get("interface_edits") or not request.get("body_only", True)):
                         raise SliceUnavailable("Changed binding outside an ordinary method family")
                     # The ordinary producer just built every selected method, including
                     # its rejected configurations. A change in their partition can
@@ -507,7 +753,16 @@ def rebuild(work, request, recovery):
                     receivers = {n for row in part.manifest["entries"].values() for n in row["definitions"]}
                     public = [r for r in old.manifest["module_roots"]
                               if all(_root_update.belongs(n, r) for n in receivers)]
-                    if changes:
+                    methods = actions
+                    if direct:
+                        # The receiver may be imported by several public roots.
+                        # Prove extra callers of a co-edited helper separately,
+                        # without treating them as methods of this receiver.
+                        if receivers != set(actions):
+                            raise SliceUnavailable("Changed registrations for the edited method")
+                        public = [names[kernels[0]]]
+                        methods = edited
+                    elif changes:
                         if any(not current_deps["users"].get(n) for n in changes["added"]):
                             raise SliceUnavailable("New helper without a captured caller")
                         family_definitions.update(changes["added"])
@@ -518,15 +773,26 @@ def rebuild(work, request, recovery):
                         raise SliceUnavailable("No unique owner for the selected methods")
                     family_root = sorted(set(modules) | set(public))
                     try:
-                        if not _root_update.complete_method_slice(old, part, actions, deps, current_deps):
+                        if direct:
+                            _check_independent_callers(old, part, deps, current_deps, receivers - edited, helpers)
+                        if not _root_update.complete_method_slice(old, part, methods, deps, current_deps, method_receivers):
                             raise SliceUnavailable("Incomplete ordinary method families in the selected build")
                         ownership = _root_update.plan(old, family_root, deps, family_definitions)
                     except ValueError as error:
                         raise SliceUnavailable(str(error)) from error
                     if log:
-                        log.write(f"relinking {len(actions)} affected method families from the selected build")
+                        log.write(f"relinking {len(methods)} affected method families from the selected build")
             if structural or family_root:
-                if family_root and changes:
+                if calls:
+                    updated = _independent(part, current_deps, kernels, current["objects"])
+                    for side, view, entries in (("added", part, updated), ("removed", old, original)):
+                        used = {(name, ".".join(ref[:2])) for symbol in entries.values()
+                                for name, ref in view.manifest["entries"][symbol]["dependencies"]["functions"]}
+                        if not calls[side].items() <= used:
+                            raise SliceUnavailable("Imported helper lacks a direct captured caller")
+                    if not set(calls["added"].values()) <= set(partial_state.get("value_types", ())):
+                        raise SliceUnavailable("New caller lacks complete typed imports")
+                if family_root and (changes or calls):
                     report = _root_update.discover(source, cache, old.manifest, changed_modules)
                 elif family_root:
                     # Refresh the edited methods or helpers from the producer's import audit.
@@ -535,9 +801,12 @@ def rebuild(work, request, recovery):
                     for module in changed_modules:
                         sources[module] = part.manifest["dependencies"]["missing_modules"][module]
                     report["missing_modules"] = sources
+                part.first_value_uses = new_routes(ownership[0])
                 try:
                     file_manifest, removed_symbols = _root_update.link(
                         old, part, structural or family_root, report, ownership, deps, current_deps, stage, family_definitions)
+                except NeedsCallerBuild:
+                    raise
                 except ValueError as error:
                     if family_root:
                         raise SliceUnavailable(str(error)) from error
@@ -549,6 +818,19 @@ def rebuild(work, request, recovery):
                 absent = "unified_absent_inputs.json"
                 if absent in part.index["members"] and absent not in old.index["members"]:
                     return False
+                # An earlier inline use can have removed the helper's routes.
+                # Reinstall only after matching every caller and verifying
+                # that no retained or rejected use lies outside this build.
+                recovered = new_names.intersection(helpers)
+                rechecked = set()
+                if formula_calls:
+                    # Removing the last inline call can restore the typed route.
+                    # replacement_symbols matched these negative visits as well.
+                    recovered.update(new_names.intersection(formula_calls))
+                    rechecked.update(deps["rejected"].get(kernels[0], ()))
+                if recovered and not sealed and not changes and old.index["version"] != 4:
+                    part.first_value_uses.update(unreferenced_helpers(
+                        old.manifest, deps, recovered, replaced=mapping, rechecked=rechecked))
                 retained = part.manifest["entries"].keys() - mapping.values()
                 if any(part.manifest["entries"][s] != old.manifest["entries"].get(s)
                        or part.index["entries"][s] != old.index["entries"].get(s) for s in retained):
@@ -564,12 +846,19 @@ def rebuild(work, request, recovery):
                 for symbol, new in mapping.items():
                     row = old.manifest["entries"][symbol]
                     replacement = part.manifest["entries"][new]
+                    if formula_calls:
+                        row = _scalar_formula_entry(old, deps, symbol, formula_calls)
+                        replacement = _scalar_formula_entry(part, current_deps, new, formula_calls)
+                        if dict(row, symbol=new) != replacement or (symbol != new and new in old.manifest["entries"]):
+                            raise SliceUnavailable("Changed scalar caller contract")
+                        continue
                     if (not _same_array_slots(row["arguments"], replacement["arguments"])
                             or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
                             or (symbol != new and new in old.manifest["entries"])
                             or deps["imports"][symbol] != current_deps["imports"][new]):
                         return False
             if not (structural or family_root):
+                part.first_value_uses.update(new_routes(mapping))
                 file_manifest = link_replacements(old, part, mapping, targets, changed_modules, stage, deps, current_deps,
                                                   sealed=sealed.symbols if sealed else (),
                                                   additions=additions if added_kernels else ())
@@ -601,11 +890,20 @@ def rebuild(work, request, recovery):
         for name in list(records_by_module):
             if name in changed_modules or structural and _root_update.belongs(name, structural):
                 del records_by_module[name]
+    if not selection.get("replay"):
+        # Rediscovery can introduce a new inventory consumer in another
+        # module. A partial query cannot re-certify the original exclusions.
+        for record in (before.get("resolved_sources") or {}).values():
+            record.pop("formulas", None)
+            record.pop("observed_formulas", None)
     committed = _commit_declarations(before, current, mapping, removed, added)
     records.write_bytes(encoded(committed))
     excluded = set(partial_state.get("value_exclusions", ()))
     state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", table).items()
                             if (name in table or name in part.first_value_uses) and name not in excluded}
+    if "value_proofs" in state:
+        state["value_proofs"] = {name: proof for name, proof in state["value_proofs"].items()
+                                 if name in state["value_types"]}
     # Only the last transition is retained. The next build collects rows for
     # its live captures again, dropping any obsolete rows from this transition.
     state["dependency_rows"] = write_dependency_rows(catalog, rows)
@@ -629,22 +927,8 @@ def rebuild(work, request, recovery):
     state.update(catalog=partial_state["catalog"], produce=dict(partial_state["produce"], **selection),
                  tcm_sha256=file_manifest["tcm_sha256"])
     if standalone:
-        # Rebuilt callers may already refer to the new helper or use a new ABI.
-        # Apply the prepared implementations to the remaining typed bindings.
-        linked_table = state["value_types"]
-        if any(name not in linked_table or set(linked_table[name]) - bodies.keys()
-               for name, bodies in standalone.items()):
-            raise _NeedsCallerBuild("Value function coverage changed in the rebuilt callers")
-        next_stage = work / "bound"
-        used = {name: {abi: bodies[abi] for abi in linked_table[name]} for name, bodies in standalone.items()}
-        file_manifest = publish_values(stage, next_stage, linked_table, used, source)
-        stage.rename(work / "unbound")
-        next_stage.rename(stage)
-        state["tcm_sha256"] = file_manifest["tcm_sha256"]
         state["produce"]["standalone_value_functions"] = sorted(standalone)
         state["produce"]["value_function_emissions"] = sum(len(variants) for variants in standalone.values())
-    if request.get("files_only"):
-        (work / "file-manifest.json").write_bytes(encoded(file_manifest))
     state.pop("host_queries", None)
     if "host_queries" in partial_state:
         state["host_queries"] = partial_state["host_queries"]
@@ -661,7 +945,7 @@ if __name__ == "__main__":
 
     # This one-shot linker builds large acyclic JSON trees. Scanning their
     # live containers for cycles repeatedly costs more than decoding them.
-    # The compiler runs in its own interpreter and keeps its normal GC policy.
+    # Selected production temporarily restores the producer's normal GC.
     gc.disable()
     work = Path(sys.argv[1])
     try:
@@ -676,4 +960,4 @@ if __name__ == "__main__":
         log = build_log("incremental")
         if log:
             log.write(str(error))
-        sys.exit(5 if isinstance(error, _NeedsCallerBuild) else 4 if isinstance(error, SliceUnavailable) else 3)
+        sys.exit(5 if isinstance(error, NeedsCallerBuild) else 4 if isinstance(error, SliceUnavailable) else 3)

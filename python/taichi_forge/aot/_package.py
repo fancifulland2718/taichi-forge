@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 from taichi_forge.tools._compiled_host import decorator_resolver
 from ._package_types import qualified_kind, resolve_type, type_expression, type_spec
-from ._package_fields import HostFieldDimensions, field_declarations, field_allocation
+from ._package_fields import HostFieldDimensions, field_declarations, field_allocation, field_allocation_cases
 from ._package_factories import reuse_factory_sources
 from ._package_function_inputs import reuse_declaration_syntax
 from ._package_host_source import ProjectedHost, entry_slot, host_source_index
@@ -107,6 +107,29 @@ def _input_requirement_paths(paths):
             branch[None] = True
             kept.append(path)
     return sorted(kept, key=repr)
+
+
+def _project_reads(reads, shared):
+    """Project each shared guard sequence once, keeping its member bindings."""
+    from taichi_forge_runtime._dimensions import extent_dependencies
+
+    requirements, keys = {}, set()
+    for name, paths in reads.items():
+        # Only interned tuples have build-long immutable ownership. The
+        # identity lookup cannot merge numerically equal, differently typed
+        # tests. Retain the original in the cache to pin that identity.
+        cached = shared.get(id(paths)) if isinstance(paths, tuple) else None
+        if cached is None:
+            projected = _input_requirement_paths(paths)
+            dependencies = {key for path in projected for expression, _ in path
+                            for key in extent_dependencies(expression)}
+            if isinstance(paths, tuple):
+                shared[id(paths)] = paths, projected, dependencies
+        else:
+            _, projected, dependencies = cached
+        requirements[name] = projected
+        keys.update(dependencies)
+    return requirements, keys
 
 
 class _EntryResources:
@@ -588,6 +611,10 @@ def _analyze(module, source, namespace, target, *, defer_owners=False, build_cac
         nested, target_reference = _module_syntax(module, tree, kind)
     else:
         nested, target_reference = build_cache.module_syntax(module, source, lambda: _module_syntax(module, tree, kind))
+    from ._package_types import normalize_tensor_arrays
+
+    if "ndarray" in source:
+        normalize_tensor_arrays(tree, kind, _DTYPES)
     construction = materialize_inherited_construction(tree, namespace, module, _fail, kind)
     construction.extend(discover_construction_methods(tree, namespace, module, _fail, kind))
     tree._package_portable = target is None
@@ -956,18 +983,11 @@ def _host_projection(
                     if not variants:
                         _fail(module, node, "Cooperative allocation has no concrete resource contract")
                 if variants:
-                    cases = []
-                    for variant in variants:
-                        identity = variant["owner"]
-                        allocation = field_allocation(
-                            identity,
-                            target.attr,
-                            variant["schema"] if "schema" in variant else context_schemas[identity.rpartition(".")[2]],
-                            self.field_dimensions,
-                        )
-                        assignment = copy.copy(node)
-                        assignment.value = allocation
-                        cases.append(ast.match_case(ast.MatchValue(ast.Constant(identity)), None, [assignment]))
+                    choices = (
+                        (v["owner"], v["schema"] if "schema" in v else context_schemas[v["owner"].rpartition(".")[2]])
+                        for v in variants
+                    )
+                    cases = field_allocation_cases(node, target.attr, self.field_dimensions, choices)
                     cases.append(ast.match_case(ast.MatchAs(), None, [ast.Raise(
                         ast.Call(ast.Name("ValueError", ast.Load()),
                                  [ast.Constant("Selected owner contract has no allocation for " + target.attr)], []), None
@@ -1434,12 +1454,17 @@ def _host_projection(
                     [],
                 )
                 return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
-            descriptor = ast.Call(
-                ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
-                [entry_symbol(definition["name"])],
-                [],
-            )
-            return ast.copy_location(ast.Assign([ast.Name(node.name, ast.Store())], descriptor), node)
+            def bind(local, key):
+                descriptor = ast.Call(
+                    ast.Attribute(ast.Name(_PREFIX + "runtime", ast.Load()), "entry", ast.Load()),
+                    [entry_symbol(key)],
+                    [],
+                )
+                return ast.copy_location(ast.Assign([ast.Name(local, ast.Store())], descriptor), node)
+
+            if "named_requests" in definition:
+                return [bind(key, key) for key in definition["named_requests"]]
+            return bind(node.name, definition["name"])
 
         def visit_Attribute(self, node):
             role = qualified_kind(node, kind)
@@ -1910,10 +1935,10 @@ def _host_projection(
         namespace = builder = host_contexts = construction_schema = entries = deferred_entries = None
 
 
-def _package_source_inputs(package, arch, source_root, *, build_cache=None):
+def _package_source_inputs(package, arch, source_root, *, build_cache=None, discovery_roots=None, tail_proof=None):
     import taichi_forge as ti
 
-    packages = package_roots(package, source_root)
+    packages = package_roots(package, source_root) if discovery_roots is None else ()
     if arch is not None:
         from taichi_forge.lang import impl
 
@@ -1929,8 +1954,16 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
             )
 
     snapshots = {}
-    paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
-                                                          build_cache=build_cache)
+    if discovery_roots is None:
+        paths, namespaces, dependency_report = collect_sources(packages, source_root, source_snapshots=snapshots,
+                                                              build_cache=build_cache)
+    else:
+        from ._package_sources import application_sources
+
+        # Both import phases use the complete inventory, independent of
+        # which modules were explicitly named as discovery starts.
+        paths, namespaces, dependency_report = application_sources(
+            discovery_roots, source_root, source_snapshots=snapshots, build_cache=build_cache)
     program = ti.lang.impl.get_runtime().prog
     if program is None:
         raise PackageExportError("Initialize the Runtime or select an export backend")
@@ -1938,18 +1971,41 @@ def _package_source_inputs(package, arch, source_root, *, build_cache=None):
     application_modules = set(paths) | set(namespaces) if source_root is not None else None
     source_files, imported_modules, syntax = [], {}, {}
     selected_modules = {item.__name__: item for item in packages}
-    for name, (path, relative) in paths.items():
+    order = list(paths)
+    tail = {}
+    if discovery_roots is not None:
+        from ._package_sources import declaration_tail, independent_declarations
+
+        tail = declaration_tail(source_root, dependency_report)
+        order.sort(key=tail.__contains__)
+    for name in order:
+        path, relative = paths[name]
         if name in snapshots:
             text, syntax[name] = snapshots.pop(name)
         else:
             text = path.read_text(encoding="utf8")
+        observe = tail_proof is not None and name in tail
+        if observe:
+            independent = independent_declarations(name, tail[name])
+            before = set(sys.modules)
         imported = selected_modules[name] if name in selected_modules else importlib.import_module(name)
+        if observe:
+            # Dynamic imports can bypass the static graph. A leaf cannot be
+            # cut off if it initialized early or brought in another module.
+            if independent and sys.modules.keys() - before == {name}:
+                tail_proof.append(name)
+            else:
+                tail_proof.clear()
         if ti.lang.impl.get_runtime().prog is not program or ti.lang.impl.current_cfg().arch != target_arch:
             raise PackageExportError(f"Module import changed the selected export Runtime: {name}")
         if Path(imported.__file__).resolve() != path:
             raise PackageExportError(f"Module origin differs from scanned source: {name}")
         imported_modules[name] = imported
         source_files.append((name, path, relative, text))
+    if discovery_roots is not None:
+        source_files.sort(key=lambda row: row[0])
+        imported_modules = {name: imported_modules[name] for name in paths}
+        packages = tuple(imported_modules[name] for name, _ in discovery_roots)
     return source_files, namespaces, dependency_report, application_modules, imported_modules, target_arch, packages, syntax
 
 
@@ -1959,8 +2015,14 @@ def _preflight_package(package, *, arch=None, source_root=None, inputs=None, bui
         preflight_cache = build_cache.directory
     if inputs is None:
         inputs = _package_source_inputs(package, arch, source_root, build_cache=preflight_cache)
-    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries):
-        return _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    # A recording graph can follow a device helper while proving resource
+    # dependencies. Only unobserved formulas may skip that query on an edit.
+    consulted = set() if portable and build_cache is not None and host_queries is None else None
+    with reuse_factory_sources(preflight_cache), reuse_declaration_syntax(host_queries, consulted):
+        result = _resolve_declarations(inputs, build_cache, portable, template_calls, selected_modules)
+    if consulted is not None:
+        build_cache.inventory_functions = {id(fn) for fn in consulted}
+    return result
 
 
 def _resolve_declarations(inputs, build_cache, portable, template_calls=None, selected_modules=None):
@@ -1970,9 +2032,19 @@ def _resolve_declarations(inputs, build_cache, portable, template_calls=None, se
     for name, path, relative, text in source_files:
         imported = imported_modules[name]
         try:
+            tree = syntax.pop(name, None)
+            named = getattr(tree, "_named_exports", None)
             tree, kind, owners, definitions = _analyze(name, text, vars(imported), None if portable else target_arch.name,
-                                                      defer_owners=True, build_cache=build_cache,
-                                                      tree=syntax.pop(name, None))
+                                                      defer_owners=True, build_cache=build_cache if named is None else None,
+                                                      tree=tree)
+            if named is not None:
+                # The independent numerical library has no application Host body.
+                tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
+                kernels = {d["name"]: d for d in definitions if d["kind"] == "kernel" and not d["error_interface"]}
+                if kernels.keys() != named.keys():
+                    raise PackageExportError(f"{name}: named selection requires ordinary free kernels")
+                for target, requests in named.items():
+                    kernels[target].update(named_requests=requests, function_templates=tuple(next(iter(requests.values()))))
         except PackageExportError as error:
             failures.append(str(error))
             continue
@@ -2170,7 +2242,7 @@ def _publish_package(staging, output):
 
 
 def export_package(package, output, *, arch=None, caps=None, source_root=None, artifact_format=None,
-                   build_cache=True, files_only=False):
+                   build_cache=True, files_only=False, distribution=None):
     """Export decorated definitions without executing a model to discover coverage.
 
     ``check_package`` runs this same declaration phase without compilation.
@@ -2178,7 +2250,9 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     For a target-specific package, select one ``arch`` or use the active backend.
     An explicit target initializes a cold Runtime or must match the active backend.
     With ``artifact_format="unified-bitcode-library"``, produce one portable LLVM
-    library. Omitting ``arch`` allows x64, CUDA and Vulkan consumers. One arch
+    library. The directory stores an indexed descriptor and objects. The
+    returned mapping is a logical manifest with the complete file inventory.
+    Omitting ``arch`` allows x64, CUDA and Vulkan consumers. One arch
     or a list restricts the allowed consumers. Prepare resolves supported device
     predicates and compiles the executable on the consuming backend.
     A completed package is retained at the reported staging path if publication fails.
@@ -2206,6 +2280,10 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     can reuse their compiled objects before capture after a local edit.
     Keep the referenced output for full-package
     hits. A missing optional object takes the ordinary compile path.
+    For unified applications, ``distribution`` may declare a stable dotted
+    ``name``, a ``default`` public name and ``exports`` listing discovered Host
+    modules or mapping aliases to those names. The positional modules then control
+    discovery only. Without this option existing imports and defaults remain.
     Set ``files_only=True`` to return the targets, module roots and file inventory
     used for distribution. The output directory always contains the full package.
     """
@@ -2222,13 +2300,15 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if build_cache is True:
         from ._package_build_cache import default_cache_directory
 
-        build_cache = default_cache_directory(package, source_root, arch, artifact_format)
+        build_cache = default_cache_directory(package, source_root, arch, artifact_format, distribution=distribution)
     elif build_cache is False:
         build_cache = None
     from taichi_forge_build import FrozenBuildCache
     from taichi_forge_build._frozen import manifest_for_files
 
     frozen = isinstance(build_cache, FrozenBuildCache)
+    if distribution is not None and (artifact_format != "unified-bc-library" or source_root is None):
+        raise ValueError("A distribution requires unified-bitcode-library and source_root")
     if frozen and artifact_format != "unified-bc-library":
         raise ValueError("A frozen producer recipe requires unified-bitcode-library (legacy: unified-bc-library)")
     directory = build_cache.producer_cache if frozen else build_cache
@@ -2237,7 +2317,11 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     if artifact_format == "unified-bc-library":
         from ._unified_package import export_library
 
-        return export_library(package, output, arch, caps, source_root, build_cache, files_only=files_only)
+        from taichi_forge_build._indexed import export_result
+
+        descriptor = export_library(package, output, arch, caps, source_root, build_cache,
+                                    files_only=files_only, distribution=distribution)
+        return export_result(output, descriptor, files_only=files_only)
     from taichi_forge_build._build_log import build_log
 
     log = build_log("producer")
@@ -2275,8 +2359,28 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
     return manifest_for_files(result) if files_only else result
 
 
+def _source_version(tree, kind, schemas, definitions, application):
+    """Minimum package version implied by this source before lowering."""
+    if getattr(tree, "_package_construction_owners", None):
+        return 68
+    if getattr(tree, "_package_preparation_owners", None):
+        return 62
+    if getattr(tree, "_package_input_families", None):
+        return 43
+    if tree._package_target_selections or any(
+        backend_query(node, kind) or backend_constant(node, kind) is not None for node in ast.walk(tree)
+    ):
+        return 6
+    if any("value_declaration" in item or ("scope_allocation" in item and item["kind"] != "value")
+           for schema in schemas.values() for item in schema.values()):
+        return 5
+    if any(row.get("inherited") or row.get("requires_owner") for row in definitions):
+        return 3
+    return 2 if application else 1
+
+
 def _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
-                    *, projection=None, numerical_slice=None, log=None):
+                    *, projection=None, numerical_slice=None, log=None, explicit_publication=False, retry_writer=None):
     import taichi_forge as ti
     from taichi_forge.aot._component import Component
     from taichi_forge_runtime._static_values import static_key, read_static_key
@@ -2323,22 +2427,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             sources, method_implementations=owner_graph.method_implementations,
             portable=compilation.portable, imported_modules=imported_modules)
     manifest = dict(
-        version=(
-            3
-            if any(
-                definition.get("inherited") or definition.get("requires_owner")
-                for _, _, _, _, _, _, _, definitions in sources
-                for definition in definitions
-            )
-            else 1
-        ),
+        version=1,
         kind="forge_definition_package_prototype",
         artifact_format=artifact_format or "default",
         target="unified-llvm" if artifact_format == "unified-bc-library" else module._arch.name,
         target_capabilities=list(caps or ()),
         module_root=package.__name__,
         module_roots=[item.__name__ for item in packages],
-        discovery="all_decorated_definitions",
+        discovery=("named_numerical_exports" if any(hasattr(row[4], "_named_exports") for row in sources)
+                   else "all_decorated_definitions"),
         entries={},
         entry_families={},
         closure_entries={},
@@ -2391,35 +2488,13 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # A target-neutral body may still have different source-level
         # implementations selected by ti.static or a hardware provider.
         manifest["frontend_target"] = module._arch.name
-    if manifest["input_families"]:
-        manifest["version"] = 43
-    if manifest["preparation_owners"]:
-        manifest["version"] = max(62, manifest["version"])
-    if manifest["construction_owners"]:
-        manifest["version"] = max(68, manifest["version"])
-    if manifest["target_selections"] or any(
-        backend_query(node, kind) or backend_constant(node, kind) is not None
-        for _, _, _, _, tree, kind, _, _ in sources
-        for node in ast.walk(tree)
-    ):
-        manifest["version"] = max(6, manifest["version"])
-    if any(
-        "value_declaration" in item
-        for _, _, _, _, _, _, schemas, _ in sources
-        for schema in schemas.values()
-        for item in schema.values()
-    ):
-        manifest["version"] = max(5, manifest["version"])
-    if any(
-        "scope_allocation" in item and item["kind"] != "value"
-        for _, _, _, _, _, _, schemas, _ in sources
-        for schema in schemas.values()
-        for item in schema.values()
-    ):
-        manifest["version"] = max(5, manifest["version"])
+    # A numerical slice can discard source declarations. Capture their
+    # requirements before selection, then account for generated records
+    # in the same scope as their source digest.
+    versions = {name: _source_version(tree, kind, schemas, definitions, source_root is not None)
+                for name, _, _, _, tree, kind, schemas, definitions in sources}
     if source_root is not None:
         manifest.update(
-            version=max(2, manifest["version"]),
             application_modules=sorted(application_modules),
             entry_module=package.__name__,
             dependencies=dependency_report,
@@ -2437,7 +2512,13 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
     # compilation. Only final entry symbols depend on compiled identities.
     # Projection reads declaration schemas; it must not create layout witnesses
     # or retain all numerical owners merely to prepare the Host half of a package.
+    export_roots = manifest["module_roots"]
     if numerical_slice is not None:
+        # A module selected for recompilation can be a private dependency.
+        # Only the original public roots determine its hybrid import role.
+        export_roots = numerical_slice.package_roots or export_roots
+        if numerical_slice.context_imports and not numerical_slice.replay:
+            host_contexts.retain_imports(numerical_slice.context_imports, sources)
         # Resolve guards, inherited owners and function input declarations
         # against the full package before selecting numerical work.
         sources = numerical_slice.select_sources(sources, function_inputs, factory_calls, owner_graph)
@@ -2461,16 +2542,23 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         raise PackageExportError("Package Host projection failed before numerical compilation:\n"
                                  + "\n".join(host_failures))
     if compilation.portable and cache is not None and source_root and numerical_slice is None:
-        from ._package_declaration_replay import record_sources
+        from ._package_declaration_replay import record_sources, register_formulas
 
-        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls)
+        cache.resolved_sources = record_sources(sources, host_projections, function_inputs, factory_calls,
+                                                imported_modules, getattr(cache, "inventory_functions", None))
+        register_formulas(cache, cache.resolved_sources)
     from ._primitive_exports import export_host_unique_recipes
     export_host_unique_recipes(module, sources, host_projections)
     if log:
         log.stage("build numerical entries and resource contracts")
     shared_entries, pyfunc_kernels, closure_kernels = {}, {}, {}
+    projected_reads = {}
+    # Only completed storage records enter the optional indexed slot pool.
+    # Code identity, binding checks and layout selection remain independent.
+    capture_slots = getattr(projection, "capture_slots", None)
     factory_modules = {fact["definition"].rpartition(".")[0] for fact in manifest["declaration_factories"]}
     for source_index, (name, source_path, relative, text, tree, kind, schemas, definitions) in enumerate(sources):
+        manifest["version"] = versions[name]
         imported = imported_modules[name]
         if any(getattr(node, "_package_inherited_resource_dependencies", False) for node in tree.body):
             manifest["version"] = max(67, manifest["version"])
@@ -2480,6 +2568,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
         entries = {}
         compiled_definitions = []
+        input_methods = {}
         input_families = getattr(tree, "_package_input_families", {})
         inherited_templates = set()
         for definition in definitions:
@@ -2487,17 +2576,21 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if definition.get("inherited"):
                     inherited_templates.add((definition["owner"], definition["function_identity"]))
                 continue
+            if "named_requests" in definition:
+                for key, args in definition["named_requests"].items():
+                    compiled_definitions.append(dict(definition, name=key, bound_values=args,
+                                                     function_identity=name + "." + definition["name"]))
+                continue
             variants = input_families.get(definition["owner"])
             if variants:
+                # Remember each source method's concrete names when expanding
+                # receivers. Only their final symbols depend on code generation.
+                methods = input_methods[definition["name"]] = {}
                 for variant in variants:
                     context = variant["owner"].rpartition(".")[2]
-                    compiled_definitions.append(
-                        {
-                            **definition,
-                            "owner": context,
-                            "name": context + definition["name"][len(definition["owner"]) :],
-                        }
-                    )
+                    method = context + definition["name"][len(definition["owner"]):]
+                    methods[variant["owner"]] = method
+                    compiled_definitions.append({**definition, "owner": context, "name": method})
             else:
                 compiled_definitions.append(definition)
         function_definitions = set()
@@ -2828,10 +2921,24 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                             if d["kind"] in ("kernel", "pyfunc") and not d.get("requires_owner")
                             and not d.get("error_interface")
                             and (numerical_slice is None or numerical_slice.needs(name, d)))
+        projected, minimum_version, producer_only, runtime_requirements = host_projections.pop(name)
+        retained = {}
+        if input_methods or numerical_slice is not None:
+            entries_to_build = list(entries_to_build)
+            planned = {d["name"] for d in entries_to_build}
+            input_methods = {key: methods for key, methods in input_methods.items()
+                             if not planned.isdisjoint(methods.values())}
+            if numerical_slice is not None:
+                # Check the fixed Host text and recover unvisited slots before
+                # emitting any code for a template that cannot be linked.
+                planned.update(input_methods)
+                retained = numerical_slice.retained_host_entries(projected, planned, relative)
         if log:
-            stats = module._aot_builder._streaming_export_statistics if compilation.portable else None
+            stats = compilation.streaming_export_statistics if compilation.portable else None
             entries_to_build = log.definitions(entries_to_build, name, source_index + 1, len(sources), stats)
         for definition in entries_to_build:
+            if retry_writer:
+                retry_writer()
             owner_name, node = definition["owner"], definition["node"]
             definition_name = definition.get("function_identity", name + "." + definition["name"])
             owner = owner_context(owner_name) if owner_name is not None else None
@@ -2867,11 +2974,14 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             object_key = None
             if (cache is not None and owner_name is None and definition["kind"] == "kernel"
                     and "function_kernel" not in definition and "closure_kernel" not in definition
+                    and "bound_values" not in definition
                     and (kernel.func.__module__, kernel.func.__qualname__) == (name, definition["name"])):
                 object_key = cache.scalar_object_key(kernel)
                 if object_key:
                     restored = cache.restore_object(object_key, module)
                     if restored is not None:
+                        if capture_slots is not None:
+                            capture_slots.retain(restored)
                         manifest["entries"][restored["symbol"]] = restored
                         entries[definition["name"]] = restored
                         continue
@@ -2879,27 +2989,20 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             compilation.entry_scopes.clear()
             kernel = entry._primal
             compilation.object_kernel = kernel if object_key else None
-            arguments = (
-                [
-                    argument
-                    for argument in kernel.arguments
-                    if argument.name
-                    not in {
-                        definition["function_receiver"],
-                        *definition["function_templates"],
-                        *definition["function_resources"],
-                        *definition["function_owner_inputs"],
-                        *definition["function_field_inputs"],
-                    }
-                ]
-                if "function_kernel" in definition
-                else (
-                    kernel.arguments[1:]
-                    if owner is not None
-                    and ("closure_kernel" not in definition or definition.get("closure_template_owner"))
-                    else kernel.arguments
-                )
-            )
+            arguments = kernel.arguments
+            if "function_kernel" in definition:
+                bound = {
+                    definition["function_receiver"],
+                    *definition["function_templates"],
+                    *definition["function_resources"],
+                    *definition["function_owner_inputs"],
+                    *definition["function_field_inputs"],
+                }
+                arguments = [arg for arg in arguments if arg.name not in bound]
+            elif "bound_values" in definition:
+                arguments = [arg for arg in arguments if arg.name not in definition["bound_values"]]
+            elif owner is not None and ("closure_kernel" not in definition or definition.get("closure_template_owner")):
+                arguments = arguments[1:]
             values, argument_schema = [], []
             for argument in arguments:
                 annotation = argument.annotation
@@ -2958,7 +3061,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
 
             def template_arguments(receiver):
                 if "function_kernel" not in definition:
-                    return None
+                    return definition.get("bound_values")
                 return {
                     **({key: getattr(receiver, "_arg_" + key) for key in definition["function_owner_inputs"]}
                        if definition["function_owner_inputs"] else {definition["function_receiver"]: receiver}),
@@ -2967,6 +3070,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     **{key: reduce(getattr, path, receiver) for key, path in definition["function_resources"].items()},
                 }
 
+            from ._package_variants import implied_presence
+
             def validate_capture(code, capture_owner, capture_environment, capture_schema):
                 if "closure_environment" in definition and any(
                     capture_schema[key].get("owner_alternatives")
@@ -2974,6 +3079,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 ):
                     _fail(name, node, "Closure factory using a child implementation choice requires its own typed root")
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                condition_values.update(implied_presence(capture_schema, code.static))
                 for attribute in set(code.dynamic) | code.static.keys():
                     resource = capture_schema.get(attribute, {})
                     if (resource.get("external") or resource.get("dynamic_input_storage")
@@ -3083,6 +3189,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     return result
 
                 condition_values = {**code.static, **{key: static_key(value) for key, value in code.objects.items()}}
+                implied = implied_presence(compilation_schema, code.static)
+                condition_values.update(implied)
                 # Sharing is decided by the compiler object/key and its actual
                 # ABI/dependency guards, never by a semantic hash alone.
                 bound_used = {
@@ -3104,13 +3212,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         and not object_key and "function_kernel" not in definition and "closure_kernel" not in definition):
                     projection_key, previous_key = cache.projection_keys(
                         compilation.entry_scopes.get(environment), code, resources, environment,
-                        definition_name, argument_schema, constraints, dimensions)
+                        definition_name, argument_schema, constraints, dimensions, contract)
                 if projection_key is not None:
                     cached = cache.previous_projection(projection_key, relocated_from=previous_key,
                                                        symbol=compilation.symbol(code), contract=contract)
                     if cached is not None:
                         entry_manifest, selection, version = cached
                         symbol = entry_manifest["symbol"]
+                        if capture_slots is not None:
+                            capture_slots.retain(entry_manifest)
                         manifest["entries"][symbol] = shared_entries[identity] = entry_manifest
                         manifest["version"] = max(previous_version, version)
                         variants.append(dict(selection=selection, symbol=symbol))
@@ -3140,7 +3250,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 if dynamic_presence:
                     manifest["version"] = max(63, manifest["version"])
                 reads = contract.get("input_requirements", {})
-                requirements = {key: _input_requirement_paths(paths) for key, paths in reads.items()}
+                requirements, guard_keys = _project_reads(reads, projected_reads)
                 assertions = contract.get("static_assertions", {})
                 if assertions:
                     manifest["version"] = max(106, manifest["version"])
@@ -3173,13 +3283,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     manifest["version"] = max(64, manifest["version"])
                 from taichi_forge_runtime._dimensions import extent_dependencies
 
-                guard_keys = {
-                    key
-                    for paths in (*requirements.values(), *assertions.values())
-                    for branch in paths
-                    for expression, _ in branch
-                    for key in extent_dependencies(expression)
-                }
+                guard_keys.update(key for paths in assertions.values() for branch in paths
+                                  for expression, _ in branch for key in extent_dependencies(expression))
                 guard_values = {
                     key: dict(path=list(environment._paths[key]),
                               **nullable_capture(compilation_schema[key]))
@@ -3252,7 +3357,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         # The original read relationship decides whether this
                         # member has an independent guard. Only compact the
                         # predicates shipped to the consumer.
-                        if reads.get(key, [[]]) != reads.get(resource["input_record"], [[]]):
+                        if not _same_entry_contract(reads.get(key, [[]]), reads.get(resource["input_record"], [[]])):
                             # Keep ownership admission for present storage, but
                             # do not require a late member on an inactive branch.
                             resource["required_when"] = requirements.get(key, [[]])
@@ -3393,6 +3498,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         binding_symbol = (
                             "binding_" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
                         )
+                        if capture_slots is not None:
+                            capture_slots.retain(binding)
                         manifest.setdefault("entry_bindings", {})[binding_symbol] = binding
                         manifest["version"] = max(47, manifest["version"])
                         entry_manifest = {**entry_manifest, "symbol": binding_symbol}
@@ -3431,6 +3538,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                     if contract.get("model_blocks"):
                         manifest["version"] = max(29, manifest["version"])
                         entry_manifest["model_blocks"] = contract["model_blocks"]
+                    if capture_slots is not None:
+                        capture_slots.retain(entry_manifest)
                     manifest["entries"][symbol] = entry_manifest
                     shared_entries[identity] = entry_manifest
                 if admission:
@@ -3451,6 +3560,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                 for flag, value in compilation_schema[key].get("choice_guards", {}).items()
                             },
                             **{key: ("bool", value) for key, value in storage_selection(compilation_schema, environment, code).items()},
+                            **implied,
                             **{key: value for key, value in code.static.items() if key not in constants},
                             **{
                                 key: ("bool", value)
@@ -3563,38 +3673,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 )
             if compilation.static_preparation is not None:
                 compilation.static_preparation.release_entry(kernel)
-        for definition in definitions:
-            variants = input_families.get(definition["owner"])
-            if (
-                not variants
-                or definition["kind"] not in ("kernel", "pyfunc")
-                or definition.get("requires_owner")
-                or definition.get("error_interface")
-                # Template methods already use function_entries with their
-                # typed receiver and actual call tuples, including inherited
-                # methods. They have no ordinary per-owner member entry.
-                or definition.get("free_template")
-            ):
-                continue
-            if numerical_slice is not None and not any(
-                variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]):] in entries
-                for variant in variants
-            ):
-                continue
-            methods = {
-                variant["owner"]: entries[
-                    variant["owner"].rpartition(".")[2] + definition["name"][len(definition["owner"]) :]
-                ]["symbol"]
-                for variant in variants
-            }
-            identity = json.dumps([name + "." + definition["name"], methods], sort_keys=True).encode()
+        for method, concrete in input_methods.items():
+            methods = {owner: entries[key]["symbol"] for owner, key in concrete.items()}
+            identity = json.dumps([name + "." + method, methods], sort_keys=True).encode()
             symbol = "inputs_" + hashlib.sha256(identity).hexdigest()
             first = next(iter(methods.values()))
             code_symbol = manifest.get("entry_bindings", {}).get(first, {}).get("code", first)
             contract = manifest["entry_families"].get(first) or manifest["entries"][code_symbol]
             manifest["entry_families"][symbol] = dict(arguments=contract["arguments"], owner_inputs=methods)
-            entries[definition["name"]] = dict(symbol=symbol)
-        projected, minimum_version, producer_only, runtime_requirements = host_projections.pop(name)
+            entries[method] = dict(symbol=symbol)
         # The private package retains its projection. An unpackaged JIT caller
         # may independently need the original device helpers or Field factory.
         # Never divert an exported root, numerical entry, or resource owner.
@@ -3602,13 +3689,15 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
             free_helpers = all(d["kind"] in ("func", "real_func") and not d.get("owner")
                                and not d.get("error_interface") for d in definitions)
             helper_module = bool(definitions) and not any(isinstance(node, ast.ClassDef) for node in tree.body)
-            if (free_helpers and (helper_module or name in factory_modules)
-                    and not any(name == root or name.startswith(root + ".") for root in manifest["module_roots"])):
+            # Explicit publication filters candidates at the import boundary.
+            # A new public name must never require rediscovering helpers.
+            implicit_root = not explicit_publication and any(
+                name == root or name.startswith(root + ".") for root in export_roots)
+            if free_helpers and (helper_module or name in factory_modules) and not implicit_root:
                 manifest.setdefault("jit_dependency_modules", []).append(name)
-        host_source = (projected.bind(entries) if numerical_slice is None
-                       else numerical_slice.bind_host(projected, entries, relative))
+        host_source = projected.bind({**retained, **entries} if retained else entries)
         payloads["host/" + relative.as_posix()] = host_source.encode("utf8")
-        manifest["version"] = max(manifest["version"], minimum_version)
+        versions[name] = max(manifest["version"], minimum_version)
         manifest["producer_only"].extend(producer_only)
         if runtime_requirements:
             manifest["runtime_requirements"] = sorted(
@@ -3622,6 +3711,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         # not retain every processed source tree until the final archive. The
         # static/task helper analysis owns only the syntax it still needs.
         sources[source_index] = (name, source_path, relative, None, None, kind, {}, ())
+    if projection is not None and source_root is not None:
+        # A private slice may have consulted other modules during discovery.
+        # Only requirements of the sources actually emitted belong to it.
+        versions = {name: versions[name] for name in manifest["sources"]}
+        manifest["source_versions"] = versions
+    manifest["version"] = max(versions.values(), default=1)
     if log:
         log.stage("seal entries and serialize package contracts")
     context_payloads, manifest["host_contexts"] = host_contexts.render()
@@ -3637,6 +3732,12 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
         if any(hashlib.sha256(path.read_text(encoding="utf8").encode("utf8")).hexdigest() != manifest["sources"][name]
                for name, path, *_ in sources):
             raise PackageExportError("Source changed during unified export")
+        # All entry and binding projections are complete. The archive uses
+        # their sealed contracts, never another candidate search or witness.
+        projected_reads.clear()
+        compilation.release_candidates()
+        owner_graph = owner = environment = expanded = compilation_schema = None
+        contexts = compiled_definitions = None
         return projection.finish(module, manifest, payloads)
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".forge-package-", dir=output.parent))

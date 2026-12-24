@@ -1277,6 +1277,28 @@ Imports a qualified DLPack producer as a managed, strict zero-copy `ExternalDens
 
 The returned view can be used as a compatible ndarray kernel argument and supports `close()` plus the context-manager protocol. It keeps the DLPack capsule owner alive through in-flight work and remains safe to close after runtime reset.
 
+### `ti.interop.launch_torch_batch(commands)`
+
+Submit an iterable of `(kernel, args)` pairs. Ordinary void CUDA kernels borrow compact Torch-owned tensors on the current device. Each batch orders the caller stream and the Forge default stream in both directions. The caller handles packing, autograd and saved values. Unsupported layouts and capture raise.
+
+Forge pointer writes bypass Torch version counters. Keep every alias of bytes needed by backward read-only until the last use, including non-gradient inputs. See [when storage can be reused](zero_copy_interop.en.md#when-can-i-write-to-a-view-again).
+
+### `ti.interop.torch_cuda_saved_values(*, snapshot=())`
+
+Wrap Torch forward operations to protect CUDA storage needed by backward. Borrow by default, or snapshot saves overlapping explicitly selected buffers. Use the returned object's `consume()` or `consume(pipeline=pipe)` for backward reads. Pass `reads=(late,)` to borrow late labels or upstream gradients in the same stage. These inputs are read only during this stage and add no snapshots. Python JIT Graph submissions check possible writes through the current bindings. Waiting on a ticket does not release a saved value. See [saved values and stream dependencies](zero_copy_interop.en.md#protecting-values-needed-for-backward).
+
+### `ti.interop.torch_cuda_view(array)`
+
+Prepare a fixed Torch alias of an eligible Forge CUDA ndarray without copying. This pins the original allocation and does not order streams. Use a handoff scope on non-default streams. Prepare a new view after storage replacement. See [lifetime and supported storage](zero_copy_interop.en.md#using-torch-on-forge-owned-arrays).
+
+### `ti.interop.torch_cuda_access(*tensors)`
+
+Enqueue a Torch consumer between ordinary Forge CUDA submissions. Pass Torch tensors, prepared views or eligible native arrays. With any native array, entry yields a tuple of Torch tensors in argument order. Keep all external work on the current Torch stream. Scope exit orders subsequent Forge work after that stream, including on exceptions.
+
+### `ti.interop.torch_cuda_pipeline()`
+
+Order cross-stream dependencies by tensor byte range within a scope. Use `pipe.launch_batch(commands)` for strict kernel borrowing, `pipe.apply(operation, *inputs)` for a read-only Torch operation returning one fresh tensor, and `pipe.access(reads=(), writes=())` to declare access to existing buffers. Exit joins outstanding work on Forge and the entering stream. See [staged submission and limitations](zero_copy_interop.en.md#deferring-waits-until-stages-conflict).
+
 ### `ti.interop.from_external(source, *, provider=None, element_shape=(), access="readwrite", copy=False)`
 
 Provider-neutral managed-tensor entry point. `provider=None` and
@@ -2993,9 +3015,20 @@ New recorded worklist pipelines normally do not need that adapter. When an
 adjacent `DeviceWorklistSequence.finalize_next()` publishes the same extent,
 Graph lowering supplies a Graph-instance-owned four-u32 packet to the
 producer, records no preparation dispatch, and reuses that packet for
-consecutive consumers with the same capacity and block dimension. An
-intervening dispatch or an unqualified producer conservatively restores the
-standalone preparation path. `DeviceDispatchState` remains supported for
+consecutive consumers with the same capacity and block dimension.
+
+Under the default Vulkan JIT policy, ordinary scalar/ndarray dispatches
+may separate the recorded finalizer and the first consumer. The compiler
+checks their effects. Before replay, the Graph checks that the actual
+writers cannot alias the extent. A proven read of the count is safe.
+Uncertain effects, extent writes, overlapping storage, control boundaries and unqualified
+producers retain preparation. No payload changes order. The handle and
+logical dispatch count describe the conservative recording. Inspect
+`compiled_task_count` on `graph.execution_stats()` for the last execution.
+Opt-in submission telemetry uses the conservative recording. Set
+`TI_GRAPH_VULKAN_BOUNDED_PACKET_POLICY=reuse_consecutive` at build time
+to compare the adjacency-only policy. Both recordings can retain argument
+storage once exercised. `DeviceDispatchState` remains supported for
 explicit packet producers and backward compatibility.
 
 ### Graph-owned private ndarray storage
@@ -3152,7 +3185,7 @@ standalone Vulkan consumers with the same extent, capacity, and block
 dimension share one 12-byte Graph-instance packet and one preparation
 dispatch; an intervening action conservatively starts a new packet. An
 automatically specialized worklist publication instead owns one shared
-16-byte packet and adds no preparation dispatch. Vulkan ordered dispatch uses
+16-byte packet. The guarded case retains one fallback preparation. Vulkan ordered dispatch uses
 32 bytes. CPU/CUDA bounded dispatch uses no Python-owned workspace and ordered
 dispatch uses 20 bytes. The default CUDA exact route adds a private 16-byte
 argument prefix per payload. The 12.4+ adaptive per-node route uses 32
@@ -3283,9 +3316,10 @@ active policies.
 
 `portable` forces the portable route; `native_required` fails closed when the
 selected backend cannot honor its native contract. Portable structured-control
-Graphs use `run()` and reject `submit()`. Qualified CUDA
-`native_required` while/if/switch regions and qualified Vulkan
-`native_required` while regions support `submit()`. An ordered device setter
+Graphs use `run()` and reject `submit()`. Eligible CUDA and Vulkan
+while/if/switch regions support `submit()`. In JIT, flat branches made of
+ordinary kernels can qualify under `auto` or `native_required`. See the
+[backend restrictions](graph_runtime_optimization.en.md). An ordered device setter
 or Vulkan predicate gate consumes control state without a per-region host
 readback. A ticket can expose explicit terminal `GraphBuilder.observe()`
 snapshots; synchronous `control_flow_stats()` are unavailable for that
@@ -3311,6 +3345,110 @@ are bounded by `TI_GRAPH_OBSERVATION_SLOTS` (default 4). For diagnosis,
 `TI_GRAPH_COMPLETION_ATTACHED_OBSERVATION=0` restores deferred readback.
 `Graph.execution_stats().memory.observation_readback_mode` reports the active
 route.
+
+Choose who owns the observation at submission. Default `observations=True`
+preserves a separate result for each retained ticket. A full arena may
+wait and materialize an unread result on the host to free its slot. Keeping
+every ticket can grow host memory. `observations=False` skips packing
+without changing the input schema or payload.
+
+For a display or monitor that can miss intermediate samples, use
+`graph.submit(args, observations="latest")`. The Graph owns these samples.
+`graph.poll_observations()` returns the newest complete retained
+`GraphObservationSnapshot` once, or `None` if none is ready. Its `values`
+have the same shape as `ticket.observations()`. Its one-based `index`
+counts successful latest and requested submissions, including idle and
+capacity-skipped steps.
+`sequence` and `workspace_lane` identify the backend submission and lane.
+Include a step ID among the observed scalars when mixing policies.
+
+For a display that may stop reading for a long time, submit with
+`observations="requested"` throughout. The consumer calls
+`graph.request_observation()` when it needs another sample. This arms a
+single request and returns `True`, or `False` if already armed. A full
+arena or a rejected binding leaves demand pending. The next successful
+capture in requested or latest mode satisfies it. Exact tickets and
+disabled observations leave it pending. Poll the same Graph to collect
+the newest completed sample. An earlier capture may still be visible
+while a new one is in flight. Use an exact ticket to guarantee a particular
+step, including the final one.
+
+```python
+# Display event
+graph.request_observation()
+
+# Simulation loop, independent of display cadence
+ticket = graph.submit(binding, observations="requested")
+
+# On a later display event
+sample = graph.poll_observations()
+if sample is not None:
+    display(sample.values)
+```
+
+With no request, submission skips the slot, packing and readback.
+Flat CUDA and Vulkan Graphs with regular scalar and ndarray dispatches can record
+the payload and ordered snapshots together. The runtime selects a
+payload-only replay when skipping capture. To bound cache cost, each
+workspace lane lazily creates a capture cache per used slot only for
+rings of up to four slots. Larger rings normally retain separate packing.
+If a private producer can be omitted and an exclusive storage lease already
+orders captures, the lane can instead rebind one capture cache to successive
+slots. The slots still own separate results. Structured control, native
+providers and specialized recipes retain segmented execution.
+
+On this combined replay path, a skipped capture can omit a chain of
+computations on Graph-private scalars created with `private_ndarray`.
+For example, a grid reduction produces mass and vertical momentum,
+then a separate kernel calculates mean vertical velocity. When only a
+later snapshot needs those values, a step without capture can omit both
+kernels. Grid clearing still runs. Reading the current mass in the solver
+keeps the reduction. Reading the mean keeps both kernels.
+
+The runtime checks consumers in reverse order. It can remove a producer
+only after accounting for every use of every output. Each output needs
+an unconditional initialization before it is read or control flow begins.
+A derived value can read other scalar inputs before that store. A prior
+observation of the output, an accumulator, a second writer, a public
+output or an unknown effect prevents removal. Public inputs must still
+be validated on a retained command. If this keeps a computation live,
+its private inputs must also be produced.
+
+Ordinary `submit()` on flat native CUDA and Vulkan control graphs applies
+the same checks to individual dispatches outside control. A required
+history write, a private display reduction and an in-place clear can
+share one segment. On a step without capture, only the reduction can
+disappear. The write and clear run in source order. With capture, the
+reduction still reads the values before the clear. A reference to its
+result in any condition, loop body or branch keeps it live even when
+the step bypasses that branch. Native actions, specialized recipes,
+synchronous `run()` and telemetry submissions retain their original work.
+
+A mixed segment can retain a second recording and its argument storage.
+On CUDA, a joined conditional region keeps separate caches for the two
+command sequences so that requesting a snapshot does not split the
+original region. In `execution_stats().segments`, a fully omitted
+segment reports `snapshot_skipped` and zero compiled tasks. A partial
+segment keeps its logical dispatch count and reports the active path.
+Individual task counts can be unavailable when a single recording
+covers several segments.
+
+If the remaining commands use no private workspace, the default single
+automatic lane can skip acquisition on that step. The next capture still
+respects the previous owner's completion. Explicit lane selection,
+`workspace_saturation="raise"`, telemetry and other live workspace users
+retain their admission checks.
+
+Both Graph-owned modes require completion-attached readback. They may reclaim
+a completed Graph-owned sample. With no reusable slot they skip capture
+and still run the payload. They never take an exact ticket’s result.
+`graph.latest_observation_stats()` reports `submitted`, `skipped`,
+`superseded`, `pending`, `delivered`, `idle` and `request_pending`.
+`idle` counts submissions without demand separately from capacity skips.
+Both Graph-owned modes and disabled capture leave
+`ticket.observations()` empty. Workspaces and submission pacers can still
+apply backpressure. Keep current-step decisions in the computation or
+read the corresponding exact ticket.
 
 Opt-in `submit(telemetry="summary")` records each while region's entry
 counter/status and terminal counter/predicate/status on device.
@@ -3350,7 +3488,7 @@ published by the same Graph's `bind()` method.
 | `Graph.bind(arguments)` | Publish a `GraphBindingSet` from a dictionary whose keys exactly match the declarations. Publication snapshots Python scalar/matrix values and qualifies the current device-resource identities; failure publishes no visible version. Construct BindingSets through this factory rather than by calling their constructor directly. |
 | `Graph.run(args, *, trace=False)` | `args` must be a dictionary with exactly the declared keys or a `GraphBindingSet` owned by this Graph; missing or extra keys and cross-Graph BindingSets raise `TaichiRuntimeError`. The default returns `None` and does not allocate a dynamic control-flow trace. Qualified depth-two CUDA/Vulkan structured Graphs use the same native single-submission path as `submit()` and wait once at terminal completion; they do not retain synchronous control-flow reports. |
 | `Graph.run(args, *, trace=True)` | Run synchronously and return an immutable `GraphControlFlowTrace`. Its ordered invocations contain a `sequence`, static `definition_path`, dynamic `invocation_path`, optional `parent_iteration`, and the invocation's while/branch report. Unlike `control_flow_stats()`, it preserves every repeated nested invocation. Tracing bypasses strict Vulkan nested replay and uses exact portable-parent execution so each invocation is observable. |
-| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None)` | Uses the same exact argument, lifecycle, concurrency, and AD contract as `run()`, returns one `SubmissionTicket`, and can opt into shared admission pacing. `lane` remains the pacer lane; `workspace_lane` optionally pins a Graph-owned execution/workspace lane. `telemetry="summary"` adds per-while and bounded-extent snapshots, queue/submission accounting, and the lazy post-optimization pipeline definition without backend timestamp markers. `telemetry="timestamps"` adds whole-ticket/region GPU timestamps; `True` is its compatibility alias. The default adds no telemetry buffers or report. Structured submission accepts qualified CUDA `native_required` while/if/switch regions and qualified Vulkan `native_required` while regions, including multiple ordered regions and qualified depth-two multi-inner sequences. Portable control and unsupported native combinations fail explicitly. |
+| `Graph.submit(args, *, pacer=None, lane=None, on_saturation='wait', telemetry=False, workspace_lane=None, wait_mode='default', observations=True)` | Uses the same exact argument, lifecycle, concurrency, and AD contract as `run()`, returns one `SubmissionTicket`, and can opt into shared admission pacing. `lane` remains the pacer lane; `workspace_lane` optionally pins a Graph-owned execution/workspace lane. `telemetry="summary"` adds per-while and bounded-extent snapshots, queue/submission accounting, and the lazy post-optimization pipeline definition without backend timestamp markers. `telemetry="timestamps"` adds whole-ticket/region GPU timestamps; `True` is its compatibility alias. The default adds no telemetry buffers or report. Structured submission accepts qualified CUDA and Vulkan while/if/switch regions, including multiple ordered regions and qualified depth-two multi-inner sequences. Portable control and unsupported native combinations fail explicitly. |
 | `Graph.prepare_telemetry(mode, *, slots=1)` | Explicitly allocate one to the configured maximum bounded telemetry slots and compile required packed snapshot kernels without executing the Graph or reading user resources. `mode="timestamps"` additionally performs one empty instrumented transaction to move backend event/query initialization outside the first measured submission. Preparation covers currently materialized workspace lanes; later lanes reuse compiled kernels but materialize their own bounded storage. `False` is a no-op. |
 | `SubmissionTicket.telemetry()` | Wait if needed and return an immutable schema-v5 `GraphSubmissionTelemetry` when telemetry was requested; otherwise return `None`. Region reports include terminal counters, stop positions, nested invocation counts, and `pipeline` is the ticket-owned `GraphPipelineReport`. Nullable GPU duration fields are never inferred from host wall time. |
 | `SubmissionTicket.pipeline_report()` | Return the same immutable pipeline object as `ticket.telemetry().pipeline`, waiting if needed. Returns `None` when telemetry was not requested. |

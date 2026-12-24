@@ -324,3 +324,80 @@ def test_stable_control_binding_version_certifies_once_and_keeps_values_dynamic(
     assert stats["control_publish_validations"] == 1
     assert stats["control_replay_validations"] == 1
     assert stats["raw_replay_validations"] == 1
+
+
+@pytest.mark.parametrize("kind", ["if", "switch"])
+@pytest.mark.parametrize("masked", [False, True])
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_auto_branch_latches_before_alias_and_retries(kind, masked, monkeypatch):
+    capabilities = graph_impl._ti_core.cuda_conditional_graph_capabilities()
+    capability = "internal_masked_graph_available" if masked else "general_graph_exact_control_available"
+    if not capabilities.get(capability):
+        pytest.skip("CUDA branch route unavailable")
+    monkeypatch.setenv("TI_GRAPH_CUDA_FORCE_MASKED_CONTROL", str(int(masked)))
+
+    @ti.kernel
+    def select(choice: ti.i32, flag: ti.types.ndarray(ti.i32, 0), runs: ti.types.ndarray(ti.i32, 0)):
+        flag[None] = choice
+        runs[None] += 1
+
+    @ti.kernel
+    def publish(alias: ti.types.ndarray(ti.i32, 0), result: ti.types.ndarray(ti.i32, 0)):
+        result[None] += 1
+        alias[None] = 0
+
+    @ti.kernel
+    def reject(result: ti.types.ndarray(ti.i32, 0)):
+        result[None] -= 10
+
+    b = ti.graph.GraphBuilder()
+    cond, yes, no = [b.create_sequential() for _ in range(3)]
+    choice = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "choice", ti.i32)
+    flag, runs, alias, result = map(_scalar_arg, ("flag", "runs", "alias", "result"))
+    cond.dispatch(select, choice, flag, runs)
+    yes.dispatch(publish, alias, result)
+    no.dispatch(reject, result)
+    if kind == "if":
+        b.if_then_else(cond, yes, predicate=flag, else_region=no)
+    else:
+        b.switch(cond, [no], selector=flag, default_region=yes)
+    b.observe(flag, runs, result, name="record")
+    graph = b.compile()
+    args = {name: ti.ndarray(ti.i32, shape=()) for name in ("flag", "runs", "result")}
+    for item in args.values():
+        item.fill(0)
+    args.update(choice=-4, alias=args["flag"])
+    node, = graph._spec.structured_control_roots
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected host control or run-only diagnostic")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_impl, "_control_scalar_values", forbidden)
+        graph.run(args)
+        assert int(args["flag"][None]) == 0
+    report, = graph.control_flow_stats()
+    assert report.selector_value == -4
+    assert report.selected_branch == ("then" if kind == "if" else "default")
+    assert report.lowering == ("cuda_masked_bounded_graph" if masked else "cuda_conditional_graph")
+
+    monkeypatch.setattr(graph_impl, "_save_cuda_branch_decision", forbidden)
+    monkeypatch.setattr(graph_impl, "_control_scalar_values", forbidden)
+    assert graph.request_observation()
+    with pytest.raises(TaichiRuntimeError, match="requires a scalar ndarray"):
+        graph.submit(dict(args, flag=ti.ndarray(ti.i32, shape=2)), observations="exact_and_requested")
+    assert args["runs"][None] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(node, "_run_native_branch", lambda context: False)
+        with pytest.raises(TaichiRuntimeError, match="synchronous fallback is disabled"):
+            graph.submit(args, observations="exact_and_requested")
+    # A late capture miss may already have enqueued the condition. Never
+    # repeat it or execute an arm as a hidden synchronous retry.
+    assert args["runs"][None] == 2 and args["result"][None] == 1
+    assert graph.latest_observation_stats()["request_pending"]
+    first = graph.submit(graph.bind(args), observations="exact_and_requested")
+    second = graph.submit(dict(args, choice=0))
+    assert second.observations()["record"] == dict(flag=0, runs=4, result=-8)
+    assert first.observations()["record"] == dict(flag=0, runs=3, result=2)
+    assert graph.poll_observations().values == first.observations()
+    graph.close()

@@ -97,7 +97,7 @@ class _SourceOwner:
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_child_only_source_borrow_projects_original_initializer_path(tmp_path):
+def test_child_only_source_borrow_projects_original_initializer_path(tmp_path, monkeypatch):
     owner = _SourceOwner(3)
     root = Component.from_owner(owner).compile_graph(owner.record)
     assert len(root.contract["resources"]) == 1  # unused sibling remains layout-only
@@ -109,6 +109,17 @@ def test_child_only_source_borrow_projects_original_initializer_path(tmp_path):
     ti.reset()
     with Runtime(backend) as runtime, runtime.load_module(artifact) as loaded:
         component = loaded.component("step")
+        # Consumer snapshots are mutable copies. Repeated preparations and
+        # small source queries must not decode the full compiler document.
+        snapshot = component.contract
+        snapshot["resources"].clear()
+        snapshot["groups"].clear()
+        component.input_sources()["resources"].clear()
+
+        def unexpected_snapshot(_):
+            pytest.fail("Re-decoded full component contract")
+
+        monkeypatch.setattr(type(component), "contract", property(unexpected_snapshot))
         sources = component.input_sources()
         resource, aliases = next(iter(sources["resources"].items()))
         assert all(source == dict(kind="attribute", path=["seed"]) for source in aliases.values())
@@ -117,7 +128,9 @@ def test_child_only_source_borrow_projects_original_initializer_path(tmp_path):
             dimensions = {name: _read_path(model, source) for name, source in sources["dimensions"].items()}
             payload = _read_path(model, next(iter(aliases.values())))
             with component.instantiate(dimensions) as instance:
+                assert instance.nbytes >= payload.nbytes
                 instance.initialize({resource: payload.tobytes()})
+                assert instance.borrow(resource).resource is instance.resource(resource)
                 with instance.prepare() as prepared:
                     prepared.run()
                 np.testing.assert_array_equal(np.frombuffer(instance.resource(resource).read(), np.int32),

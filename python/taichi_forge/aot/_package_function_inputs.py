@@ -23,6 +23,7 @@ from weakref import WeakKeyDictionary
 from taichi_forge_runtime._static_values import static_key
 from ._package_factories import _source_value
 from ._package_input_families import source_class
+from ._package_owner_sequences import sequence_domain
 
 
 class _InventoryLocalAliases(ast.NodeTransformer):
@@ -88,8 +89,51 @@ class _InventoryIteration(_SourceProjection):
 
     def visit_Name(self, part):
         if isinstance(part.ctx, ast.Load) and part.id in self.bindings:
-            return ast.copy_location(self.projector.syntax(self.bindings[part.id]), part)
+            result = ast.copy_location(self.projector.syntax(self.bindings[part.id]), part)
+            if self._row(result):
+                result._package_static_row = True
+            return result
         return part
+
+    @staticmethod
+    def _literal(node):
+        return (isinstance(node, ast.Constant) and type(node.value) in (int, float, bool, str)
+                and not hasattr(node, "_package_input_fact"))
+
+    @classmethod
+    def _row(cls, node):
+        return (isinstance(node, ast.Tuple) and not getattr(node, "_package_source_domain", False)
+                and all(cls._literal(item) for item in node.elts))
+
+    def visit_Subscript(self, part):
+        result = self.generic_visit(part)
+        if (isinstance(part.ctx, ast.Load) and isinstance(part.value, ast.Name)
+                and part.value.id in self.bindings and self._row(result.value)
+                and self._literal(result.slice) and type(result.slice.value) is int):
+            index = result.slice.value
+            if 0 <= index < len(result.value.elts):
+                return ast.copy_location(copy.copy(result.value.elts[index]), part)
+        return result
+
+    def statement(self, part, lexical):
+        """Carry straight-line scalar bindings only within this iteration."""
+        result = self.visit(part)
+        if not (isinstance(part, ast.Assign) and len(part.targets) == 1
+                and (self._literal(result.value) or self._row(result.value))):
+            return result
+        names = lexical.names(part.value)
+        if not names or not names <= self.bindings.keys():
+            return result
+        from ._package_source_sequences import UnprovenSourceSequence
+
+        local = {}
+        try:
+            self.projector.bind(part.targets[0], result.value, local)
+        except UnprovenSourceSequence:
+            return result
+        if all(lexical.stores.get(name) == 1 and name not in lexical.imports for name in local):
+            self.bindings.update(local)
+        return result
 
     def visit_FunctionDef(self, part):
         return part
@@ -109,11 +153,12 @@ _declaration_syntax = ContextVar("aot_declaration_syntax", default=None)
 
 
 @contextmanager
-def reuse_declaration_syntax(host_queries=None):
+def reuse_declaration_syntax(host_queries=None, consulted=None):
     # A projected body has its own AST identity. In-place constructor
     # normalization invalidates that body. Live bindings are resolved per pass.
     syntax = _DeclarationSyntax()
     syntax.host_queries = host_queries
+    syntax.consulted = consulted
     token = _declaration_syntax.set(syntax)
     try:
         yield
@@ -284,8 +329,8 @@ class _Choice:
 
 
 @dataclass(frozen=True)
-class _FieldTuple:
-    """An immutable sequence of already-proven Field sources."""
+class _FixedTuple:
+    """An ordered tuple of proven Field sources or a literal iteration row."""
 
     items: tuple
 
@@ -355,6 +400,8 @@ def _literal_key(value):
         return static_key(None)
     if isinstance(value, _Literal):
         return static_key(value.value)
+    if isinstance(value, _FixedTuple):
+        value = value.items
     if type(value) is tuple:
         return ("tuple", tuple(_literal_key(item) for item in value))
     raise ValueError("Template value has no immutable definition source")
@@ -458,6 +505,16 @@ class _FunctionSyntax:
             pending.extend((child, child_region) for child in reversed(list(ast.iter_child_nodes(part))))
 
         self.stores, self.imports, self.aliases, self.reads = {}, {}, {}, {}
+        # Only a direct unpack of an incoming parameter can project a
+        # caller-proven row. Keep its arity and check it in each context.
+        self.row_unpacks = {}
+        for statement in node.body:
+            if (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                    and isinstance(statement.value, ast.Name)):
+                target = statement.targets[0]
+                if isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(t, ast.Name) for t in target.elts):
+                    for index, item in enumerate(target.elts):
+                        self.row_unpacks[item.id] = (statement.value.id, index, len(target.elts), statement.end_lineno)
         self.calls, self.writes = [], set()
         self.owner_iterations = {}
         for part in nodes:
@@ -510,6 +567,38 @@ class _FunctionSyntax:
             if isinstance(expression, (ast.Name, ast.Attribute))
         }
 
+    def iteration_reads(self, node):
+        """Only direct call arguments and receivers can prove element use."""
+        if not self.owner_iterations:
+            return {}
+        direct = set()
+        for call, _ in self.calls:
+            if isinstance(call.func, ast.Attribute):
+                direct.add(call.func.value)
+            for arg in (*call.args, *(k.value for k in call.keywords)):
+                direct.add(arg)
+                if isinstance(arg, ast.Dict):
+                    direct.update(arg.values)
+                elif isinstance(arg, ast.Attribute):
+                    direct.add(arg.value)
+
+        reads, escaped = {}, set()
+        # Include nested scopes and reads after the loop. A binding can
+        # outlive the body, even across another loop with zero iterations.
+        for part in ast.walk(node):
+            if not isinstance(part, ast.Name) or not isinstance(part.ctx, ast.Load):
+                continue
+            iterations = self.owner_iterations.get(part.id)
+            if not iterations:
+                continue
+            pos = (part.lineno, part.col_offset)
+            source = next((src for src, first, last in iterations if first <= pos < last), None)
+            if source is None or part not in direct:
+                escaped.update(src for src, _, _ in iterations)
+            else:
+                reads.setdefault(source, []).append(part)
+        return {src: uses for src, uses in reads.items() if src not in escaped}
+
     @staticmethod
     def names(expression):
         return frozenset(part.id for part in ast.walk(expression) if isinstance(part, ast.Name))
@@ -529,7 +618,8 @@ def discover(sources, imported, *, preparation_receivers=None, preparation_guard
                                            preparation_guards, resource_inventory)
     return _discover(sources, imported, preparation_receivers=preparation_receivers,
                      preparation_guards=preparation_guards, resource_inventory=resource_inventory,
-                     template_calls=template_calls)
+                     template_calls=template_calls,
+                     consulted=syntax.consulted if syntax is not None and resource_inventory is not None else None)
 
 
 def _discover(sources, imported, *, preparation_receivers=None, preparation_guards=None, resource_inventory=None,
@@ -835,6 +925,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
     return_cache = {}
     binding_domains = {}
     guard_parents = {}
+    # Keep a strong reference per read until that exact element reaches
+    # a Kernel template. Equal owner types alone do not prove forwarding.
+    pending_elements = {}
     declaration_syntax = _declaration_syntax.get()
     syntax = declaration_syntax.functions if declaration_syntax is not None else {}
 
@@ -872,6 +965,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 failures.append(f"{module}:{call.lineno}: write inventory Kernel {callee.__qualname__} "
                                 f"has unproven template inputs: {missing}")
                 return
+            for name in kernels[callee][2]:
+                pending_elements.pop(id(inputs[name]), None)
             pending.append((callee, inputs, (*chain, callee), call_site))
             return
         origin, definition, parameters = kernels[callee]
@@ -1021,6 +1116,10 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
             if len({choice["owner_type"] for choice in item.get("owner_alternatives", ())}) > 1:
                 return None  # A choice is not evidence for its first receiver type.
             return owner_fact((item["owner_type"],))
+        if resource_inventory is not None and item.get("kind") == "ndarray" and item.get("external"):
+            # A typed port can alias storage in a sequence, including a
+            # conditional allocation hidden behind the public member.
+            inventory.add((owner.identity, (name,)))
         if item.get("kind") in ("dense_field", "model_tensor_field", "borrowed_field", "fixed_snode_field") or (
             resource_inventory is not None and item.get("kind") == "field_like"
         ):
@@ -1100,6 +1199,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 syntax(_Choice(fact.source, tuple(item[index] for item in fact.alternatives)))
                                 for index in range(len(fact.alternatives[0]))
                             ], ast.Load())
+                        if isinstance(fact, _FixedTuple):
+                            return ast.Tuple([syntax(item) for item in fact.items], ast.Load())
                         if isinstance(fact, (tuple, _SourceDomain)):
                             expression = ast.Tuple([syntax(item) for item in (fact.items if isinstance(fact, _SourceDomain) else fact)], ast.Load())
                             if isinstance(fact, _SourceDomain):
@@ -1109,7 +1210,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                         expression._package_input_fact = fact
                         return expression
                     try:
-                        return {name: syntax(fact) if isinstance(fact, (tuple, _SourceDomain)) else ast.Name(name, ast.Load())
+                        return {name: syntax(fact) if isinstance(fact, (tuple, _SourceDomain, _FixedTuple)) else ast.Name(name, ast.Load())
                                 for name, fact in arguments.items()}
                     finally:
                         syntax = None
@@ -1183,8 +1284,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 bindings = {}
                                 sequence_projector.bind(statement.target, item, bindings)
 
+                                iteration = _InventoryIteration(sequence_projector, bindings)
                                 for body in statement.body:
-                                    walk(_InventoryIteration(sequence_projector, bindings).visit(body))
+                                    walk(iteration.statement(body, lexical))
                             for body in statement.orelse:
                                 walk(body)
                             return
@@ -1397,6 +1499,8 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 taint_set.add(dependency)
                                 pending_taints.append(dependency)
 
+                iteration_elements = {}
+
                 def value(expression, visiting=(), bindings=None):
                     if getattr(expression, '_package_unknown_iteration', False):
                         return None
@@ -1437,6 +1541,9 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                         if kinds and all(kind in owners for kind in kinds):
                                             origin = (function.__qualname__, source.lineno, name)
                                             alternatives = tuple(_Owner(kind) for kind in kinds)
+                                            if resource_inventory is not None:
+                                                alternatives = iteration_elements.setdefault(
+                                                    (expression, tuple(kinds)), alternatives)
                                             return alternatives[0] if len(kinds) == 1 else _Choice(origin, alternatives)
                         if name in arguments and name not in stores:
                             item = arguments[name]
@@ -1450,6 +1557,15 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 )
                                 else item
                             )
+                        if name in lexical.row_unpacks and stores.get(name) == 1 and name not in lexical.imports:
+                            parameter, index, width, end = lexical.row_unpacks[name]
+                            if parameter not in stores and getattr(expression, "lineno", 0) > end:
+                                row = arguments.get(parameter)
+                                if isinstance(row, _UnboundInput):
+                                    return row
+                                if (isinstance(row, _FixedTuple) and len(row.items) == width
+                                        and all(isinstance(v, _Literal) for v in row.items)):
+                                    return row.items[index]
                         if name in aliases and stores.get(name) == 1 and name not in visiting:
                             item = value(aliases[name], (*visiting, name), bindings)
                             return (
@@ -1508,9 +1624,11 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 return cached_inventories[key]
                     if isinstance(expression, (ast.Tuple, ast.List)):
                         items = tuple(child(item) for item in expression.elts)
-                        if (resource_inventory is None and isinstance(expression, ast.Tuple)
-                                and items and all(isinstance(v, (_Resource, _FieldABI)) for v in items)):
-                            return _FieldTuple(items)
+                        if (resource_inventory is None and isinstance(expression, ast.Tuple) and items
+                                and (all(isinstance(v, (_Resource, _FieldABI)) for v in items)
+                                     or getattr(expression, "_package_static_row", False)
+                                     and all(isinstance(v, _Literal) for v in items))):
+                            return _FixedTuple(items)
                         return (_SourceDomain(items) if resource_inventory is not None
                                 and getattr(expression, '_package_source_domain', False) else items)
                     if isinstance(expression, ast.Constant) and (
@@ -1530,7 +1648,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                                 # projection at the very same kernel call site.
                                 return parent
                             try:
-                                if isinstance(parent, _FieldTuple):
+                                if isinstance(parent, _FixedTuple):
                                     return parent.items[index.value]
                                 if resource_inventory is not None and isinstance(parent, _Literal) and type(parent.value) is tuple:
                                     return _Literal(parent.value[index.value])
@@ -1983,6 +2101,10 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
 
         while pending:
             function, arguments, chain, call_site = pending.popleft()
+            if consulted is not None and function in kernels:
+                # Graph dispatch reaches record() directly, without forward_call.
+                # The first use of a helper cannot be in the old callee inventory.
+                consulted.add(function)
             identity = (function, tuple(sorted(arguments.items())))
             module = functions[function][0]
             # Call-site coverage is per incoming edge, but source facts are per
@@ -2053,7 +2175,36 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                 if resource_inventory is not None:
                     # This is a conservative source/type domain, not a second effects
                     # analysis. The existing compiler still selects actual writes.
+                    node = functions[function][1]
+                    loops = syntax[node].owner_iterations
+                    reads = syntax[node].iteration_reads(node)
+                    iteration_sources = {source for group in loops.values() for source, _, _ in group}
                     for part in nodes:
+                        if part in iteration_sources:
+                            # A direct iteration reads the sequence, not every
+                            # sibling on its parent. Defer expansion only if all
+                            # lexical reads identify the full declared domain.
+                            receiver = value(part.value)
+                            if isinstance(receiver, _Owner):
+                                item = owners[receiver.identity].get(part.attr, {})
+                                kinds = sequence_domain(item)
+                                if (kinds and all(kind in owners for kind in kinds)
+                                        and not isinstance(static_member(classes[receiver.identity], part.attr, None),
+                                                           property)):
+                                    uses = reads.get(part)
+                                    if uses:
+                                        for use in uses:
+                                            fact = value(use)
+                                            elements = fact.alternatives if isinstance(fact, _Choice) else (fact,)
+                                            if (not all(isinstance(e, _Owner) for e in elements)
+                                                    or {e.identity for e in elements} != kinds):
+                                                break
+                                            pending_elements.update((id(e), e) for e in elements)
+                                        else:
+                                            inventory.add((receiver.identity, (part.attr,)))
+                                            continue
+                                    inventory.update((kind, ()) for kind in kinds)
+                                    continue
                         if isinstance(part, (ast.Name, ast.Attribute)):
                             fact = value(part)
                             if isinstance(fact, _Resource):
@@ -2071,7 +2222,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     for argument in call.args:
                         if isinstance(argument, ast.Starred):
                             items = value(argument.value)
-                            if isinstance(items, _FieldTuple):
+                            if isinstance(items, _FixedTuple):
                                 items = items.items
                             if isinstance(items, tuple) and not unknown_position:
                                 values.extend(items)
@@ -2245,6 +2396,7 @@ def _discover(sources, imported, *, preparation_receivers=None, preparation_guar
                     forward_call(callee, receiver, call)
 
         if resource_inventory is not None:
+            inventory.update((element.identity, ()) for element in pending_elements.values())
             return inventory, list(dict.fromkeys(failures))
 
         if preparation_receivers is not None:

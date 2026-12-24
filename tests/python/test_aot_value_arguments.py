@@ -15,6 +15,43 @@ from tests import test_utils
 from tests.cpp.aot.python_scripts.value_argument_aot import export
 
 
+def test_array_binding_reuses_only_live_descriptor_metadata(monkeypatch):
+    from copy import copy
+    from taichi_forge_runtime.aot import Runtime, _runtime
+
+    builds = []
+    descriptor = _runtime.NdArray._descriptor
+
+    def observe(array, runtime):
+        builds.append(array)
+        return descriptor(array, runtime)
+
+    monkeypatch.setattr(_runtime.NdArray, "_descriptor", observe)
+    with Runtime("cpu") as runtime, closing(runtime.ndarray("i32", (8,))) as a:
+        def bind(value, rt=runtime):
+            owners = []
+            native = _runtime._argument(rt, value, owners)
+            assert owners == [value._memory]
+            return native.value.ndarray
+
+        first = bind(a)
+        assert bind(a).shape.dims[0] == 8
+        assert builds == [a]
+        # A copied view may inherit the metadata, never its validity.
+        other = copy(a)
+        other._shape, other._element_shape = (4,), (2,)
+        vector = bind(other)
+        assert vector.shape.dims[0] == 4 and vector.elem_shape.dims[0] == 2
+        assert bind(a).shape.dims[0] == first.shape.dims[0] == 8
+        assert builds == [a, other]
+        with pytest.raises(ValueError, match="different AOT runtime"):
+            bind(a, object())
+        a.close()
+        for value in (a, other):
+            with pytest.raises(RuntimeError, match="closed"):
+                bind(value)
+
+
 @test_utils.test(
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, fast_math=False,
     compile_tier="fast", advanced_optimization=False, llvm_opt_level=0,

@@ -1,3 +1,5 @@
+import sys
+
 from taichi_forge._lib import core as _ti_core
 from taichi_forge.lang import impl
 from taichi_forge.lang._storage_view import (
@@ -19,7 +21,12 @@ class _DLPackStreamError(BufferError):
 class ExternalDenseView(DenseNdarrayView):
     """Managed zero-copy dense storage imported from an external provider."""
 
-    __slots__ = ()
+    __slots__ = ("_cuda_dlpack", "_torch_import")
+
+    def __init__(self, source, description):
+        super().__init__(source, description)
+        self._cuda_dlpack = False
+        self._torch_import = None
 
     @property
     def provider(self):
@@ -37,8 +44,38 @@ class ExternalDenseView(DenseNdarrayView):
     def closed(self):
         return self._source.closed
 
+    @property
+    def _graph_submission_guard(self):
+        # A raw invocation borrows the wrapper only for this call. A binding
+        # pins the wrapper but cannot extend an explicitly closed import.
+        if self._cuda_dlpack:
+            return self._check_graph_live
+        return None
+
+    def _check_graph_live(self):
+        if self._source.closed:
+            raise RuntimeError("External dense storage is stale or retired")
+
+        if self._torch_import is not None:
+            _, storage, address, size = self._torch_import
+            if storage.data_ptr() != address or storage.nbytes() != size:
+                # set_ on the producer wrapper is fine. Resizing its storage
+                # can invalidate the address already published to the runtime.
+                self.close()
+                raise RuntimeError("Torch CUDA storage changed after DLPack import")
+
+    @property
+    def runtime_argument(self):
+        if self._torch_import is not None:
+            self._check_graph_live()
+        return super().runtime_argument
+
+    def _invalidate_runtime(self):
+        self._torch_import = None
+
     def close(self):
         self._source.close()
+        self._torch_import = None
 
     def __enter__(self):
         if self.closed:
@@ -134,7 +171,10 @@ def _from_dlpack(source, *, element_shape=(), layout="aos", access="readwrite"):
         raise BufferError(
             "DLPack kernel bindings currently require compact AOS storage"
         )
-    return ExternalDenseView(native, description)
+    view = ExternalDenseView(native, description)
+    # Only this factory pairs the imported handle with its own descriptor.
+    view._cuda_dlpack = native.device_type in (_DLCUDA, _DLCUDA_MANAGED)
+    return view
 
 
 def from_dlpack(
@@ -154,11 +194,42 @@ def from_dlpack(
 
     if copy is not False:
         raise ValueError("Forge from_dlpack() currently requires copy=False")
+    # Export independent metadata so a later set_ on the caller's wrapper
+    # cannot redirect the producer retained by an in-flight native lease.
+    # Leave Torch's own autograd export restrictions in force.
+    base = None
+    if (
+        type(source) is getattr(sys.modules.get("torch"), "Tensor", None)
+        and source.is_cuda
+        and "__dlpack__" not in vars(source)
+        and "__dlpack_device__" not in vars(source)
+    ):
+        if source.is_neg() or source.is_conj():
+            raise BufferError("DLPack import requires an untransformed Torch CUDA tensor")
+        if not source.requires_grad:
+            base = source.detach()
     view = _from_dlpack(
-        source,
+        source if base is None else base,
         element_shape=tuple(int(extent) for extent in element_shape),
         access=access,
     )
+    # Explicit Torch imports can travel back to the producer without a
+    # parallel table of mutable Tensor wrappers. Keep the original version
+    # counter and independent metadata. Never infer a producer from a pointer.
+    if view._cuda_dlpack and base is not None:
+        address = getattr(view._source, "_cuda_dlpack_base", None)
+        if address is None:
+            return view
+        props = view.descriptor.properties
+        if (
+            base.data_ptr() != address() + props["reachable_begin"]
+            or base.nbytes != props["reachable_end"] - props["reachable_begin"]
+        ):
+            view.close()
+            raise BufferError("Torch CUDA storage does not match its DLPack span")
+        storage = base.untyped_storage()
+        view._torch_import = (base, storage, storage.data_ptr(), storage.nbytes())
+        impl.get_runtime().register_runtime_object(view)
     return view
 
 

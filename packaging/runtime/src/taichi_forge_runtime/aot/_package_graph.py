@@ -14,7 +14,7 @@ import weakref
 
 from ._plan import ExecutionPlan
 from ._runtime import NdArray, PreparedCall, Scalar
-from ._package_values import capture_value, check_admission, owner_type
+from ._package_values import capture_is_absent, capture_value, check_admission, owner_type
 from .._dimensions import extent_dependencies, local_workspace_shape, check_model_static_ranges
 from .._static_values import static_key
 
@@ -615,6 +615,18 @@ class GraphBuilder:
         from ._package_native import NativeGraphDefinition
         return NativeGraphDefinition(self.compile())
 
+    def _binding_admissions(self):
+        # Each binding snapshot reads one set of owner facts per contract,
+        # independent of how often the plan dispatches that entry. Keep every
+        # live check on subsequent prepares and write inspections. Native
+        # storage binds modules between checks, so preserve its entire order.
+        if any(contract.get("native_storage") for _, contract in self._admissions):
+            return list(self._admissions)
+        unique = {}
+        for owner, contract in self._admissions:
+            unique.setdefault((id(owner), id(contract)), (owner, contract))
+        return list(unique.values())
+
     def compile(self, *, workspace_lanes=1, workspace_saturation="wait"):
         if type(workspace_lanes) is not int or workspace_lanes < 1:
             raise ValueError("Graph workspace_lanes must be a positive integer")
@@ -627,7 +639,7 @@ class GraphBuilder:
             ExecutionPlan(self.operations, resources=self._constants.values()),
             dict(self.arguments),
             dict(self._captures),
-            list(self._admissions),
+            self._binding_admissions(),
             list(self._range_checks),
             dict(self._plan_values),
             native_effects=copy.deepcopy(self._native_effects),
@@ -762,10 +774,16 @@ class Graph:
             owner, spec = self.captures[name]
             if spec["kind"] == "local_tensor_workspace":
                 continue
+            # Match capture_value without allocating an empty ABI descriptor.
+            # Admission above has already checked the operation's requirements.
+            if "optional_array" in spec and capture_is_absent(owner, spec):
+                continue
             # Return the original model tensor, not its scalar-axis ABI view.
             value = owner
             for part in spec.get("path", (spec["name"],)):
                 value = getattr(value, part)
+            if value is None and "optional_array" in spec:
+                continue
             result[id(value)] = value
         return tuple(result.values())
 
@@ -890,6 +908,9 @@ class Graph:
                     "model_tensor_field", "local_tensor_workspace"}
         if self.package.runtime.arch == "vulkan":
             ordinary.add("texture")
+        # Only ABI positions depend solely on the entry and owner declaration.
+        # Scope this reuse to the current preparation, never to bound values.
+        positions = {}
         while pending:
             operation = pending.pop()
             kind = operation["kind"]
@@ -907,13 +928,15 @@ class Graph:
                 contract = self.package._manifest["entries"][operation["entry"]]
                 if not all(spec["kind"] in ordinary for spec in (*contract["arguments"], *contract["captures"])):
                     continue  # Managed resources retain a qualified kernel identity.
-                schema = {}
+                identity = None
                 if contract["captures"]:
                     capture = operation["arguments"][len(contract["arguments"])]
-                    owner = self.captures[capture][0]
-                    schema = self.package._manifest["owners"].get(owner_type(owner), {})
-                operation["specialization"] = dict(
-                    constant_args=list(specialization_constant_args(contract, schema, self.package._manifest["owners"])))
+                    identity = owner_type(self.captures[capture][0])
+                key = operation["entry"], identity
+                if key not in positions:
+                    owners = self.package._manifest["owners"]
+                    positions[key] = specialization_constant_args(contract, owners.get(identity, {}), owners)
+                operation["specialization"] = dict(constant_args=list(positions[key]))
                 changed = True
         if not changed:
             return plan

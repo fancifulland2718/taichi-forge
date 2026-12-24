@@ -1,10 +1,13 @@
 #include "taichi/codegen/llvm/unified_kernel_reader.h"
 #include "taichi/codegen/llvm/unified_bitcode.h"
+#include "taichi/codegen/llvm/forward_private_values.h"
 #include "taichi/transforms/cpu_workgroup.h"
 
 #include <cmath>
 #include <thread>
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -30,6 +33,8 @@
 #include "taichi/codegen/spirv/kernel_utils.h"
 #include "taichi/ir/type_system.h"
 #include "taichi/ir/type_utils.h"
+#include "taichi/ir/transforms.h"
+#include "taichi/program/function.h"
 #include "taichi/program/kernel.h"
 #include "taichi/program/extension.h"
 #include "taichi/program/program.h"
@@ -253,6 +258,55 @@ int descriptor_origin(llvm::Value *value, llvm::Function &fn) {
   return -1;
 }
 
+// The frontend can lower a scalar test through a private short-circuit
+// flag. Expose its defining value only in the inspection copy. Tests with
+// multiple incoming values remain phis and cannot prove a scalar guard.
+void expose_branch_predicates(llvm::Function &fn) {
+  std::vector<llvm::AllocaInst *> flags;
+  for (auto &inst : fn.getEntryBlock()) {
+    auto *slot = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+    if (slot && slot->getAllocatedType()->isIntegerTy(1) &&
+        llvm::isAllocaPromotable(slot))
+      flags.push_back(slot);
+  }
+  // A published predicate can already be in SSA. Discard impossible
+  // incoming edges even when there are no private flags left to promote.
+  for (auto &bb : fn)
+    llvm::ConstantFoldTerminator(&bb, true);
+  llvm::removeUnreachableBlocks(fn);
+  if (flags.empty())
+    return;
+  llvm::DominatorTree dom(fn);
+  llvm::PromoteMemToReg(flags, dom);
+}
+
+// A scalar is optional in the variant key only if every load is in the
+// same arm of a branch on another bound i32. No proof crosses a join.
+std::optional<UnifiedArgumentReads::Guard> scalar_guard(llvm::BasicBlock &bb) {
+  auto *pred = bb.getSinglePredecessor();
+  if (!pred)
+    return {};
+  auto *branch = llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator());
+  if (!branch || !branch->isConditional() ||
+      branch->getSuccessor(0) == branch->getSuccessor(1))
+    return {};
+  bool nonzero = branch->getSuccessor(0) == &bb;
+  auto *condition = branch->getCondition();
+  while (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    auto *constant = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+    if (!constant || !constant->isZero() || !cmp->isEquality())
+      return {};
+    if (cmp->getPredicate() == llvm::CmpInst::ICMP_EQ)
+      nonzero = !nonzero;
+    condition = cmp->getOperand(0);
+  }
+  auto *load = llvm::dyn_cast<llvm::CallInst>(condition);
+  if (!load || !load->getCalledFunction() || load->arg_size() != 3 ||
+      !load->getCalledFunction()->getName().starts_with("forge.arg.i32."))
+    return {};
+  return std::make_pair(literal(load->getArgOperand(2)), nonzero);
+}
+
 bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
                             UnifiedArgumentReads &summary) {
   auto &arrays = table[&fn];
@@ -278,8 +332,21 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
       if (port.starts_with("forge.arg.i32.")) {
         if (call->arg_size() != 3)
           return false;
-        if (!call->use_empty())
-          summary.scalars.insert(literal(call->getArgOperand(2)));
+        if (!call->use_empty()) {
+          const int slot = literal(call->getArgOperand(2));
+          const auto guard = fn.arg_size() == 1 ? scalar_guard(bb) : std::nullopt;
+          // Inspect the call frame before private stores are promoted to SSA.
+          // This also covers deferred entries with no unbound numerical IR.
+          if (fn.arg_size() == 1)
+            for (auto *user : call->users())
+              if (llvm::isa<llvm::StoreInst>(user)) {
+                summary.forwarded_scalars.insert(slot);
+                break;
+              }
+          auto [it, first] = summary.scalars.emplace(slot, guard);
+          if (!first && it->second != guard)
+            it->second.reset();
+        }
       } else if (port.starts_with("forge.array.address.") ||
                  port.starts_with("forge.array.extent.")) {
         // Frame forwarding can leave unused descriptor unpack operations.
@@ -316,6 +383,7 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
             return false;
           auto &dst = arrays[slot];
           dst.axes.insert(usage.axes.begin(), usage.axes.end());
+          dst.helper_axes.insert(usage.axes.begin(), usage.axes.end());
           dst.addresses.insert(usage.addresses.begin(), usage.addresses.end());
         }
       } else if (port.starts_with("forge.array.base.")) {
@@ -337,6 +405,157 @@ bool collect_argument_reads(llvm::Function &fn, ReadTable &table,
   return true;
 }
 
+// A frame is passed by value except for forwarded ndarray descriptors.
+bool frame_scalar(llvm::Type *type) {
+  return type->isFloatTy() || type->isDoubleTy() || type->isIntegerTy(32) ||
+         type->isIntegerTy(64);
+}
+
+bool frame_input(llvm::Type *type) {
+  if (auto *record = llvm::dyn_cast<llvm::StructType>(type))
+    return llvm::all_of(record->elements(), frame_input);
+  return type->isPointerTy() || frame_scalar(type);
+}
+
+// Keep only numerical subroutines with a single scalar result. Array
+// descriptors are read-only. Local reductions cannot escape this frame.
+constexpr unsigned min_body_instructions = 4096;
+
+bool shareable_cpu_body(llvm::Function &fn) {
+  // Measure after expanding small descendants. Avoid paying the CPU
+  // runtime-context and descriptor marshaling costs for small arithmetic.
+  if (fn.getInstructionCount() < min_body_instructions || fn.hasOptNone() ||
+      fn.arg_size() != 3 || !fn.getArg(0)->use_empty() ||
+      !fn.getArg(2)->hasOneUse())
+    return false;
+  auto *result = llvm::dyn_cast<llvm::StoreInst>(*fn.getArg(2)->user_begin());
+  if (!result || result->getPointerOperand() != fn.getArg(2) ||
+      !frame_scalar(result->getValueOperand()->getType()) ||
+      !llvm::isa<llvm::ReturnInst>(result->getParent()->getTerminator()))
+    return false;
+  auto local = [](llvm::Value *ptr) {
+    while (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr))
+      ptr = gep->getPointerOperand();
+    return llvm::isa<llvm::AllocaInst>(ptr);
+  };
+  for (auto &bb : fn) {
+    if (llvm::isa<llvm::ReturnInst>(bb.getTerminator()) &&
+        result->getParent() != &bb)
+      return false;
+    for (auto &inst : bb) {
+      if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+        if (store != result && !local(store->getPointerOperand()))
+          return false;
+      } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+        auto *op = call->getCalledFunction();
+        if (!op)
+          return false;
+        auto port = op->getName();
+        // Forwarding can leave unused descriptor unpack operations.
+        // Live shape reads stay inline for call-site specialization.
+        if (port.starts_with("forge.unary.") ||
+            port.starts_with("forge.binary.") ||
+            port.starts_with("forge.array.address.") ||
+            port.starts_with("forge.array.component.") ||
+            (call->use_empty() && (port.starts_with("forge.array.extent.") ||
+                                   port.starts_with("forge.array.base."))))
+          continue;
+        if (!port.starts_with("forge.atomic.") || call->arg_empty() ||
+            !local(call->getArgOperand(0)))
+          return false;
+      }
+    }
+  }
+  return true;
+}
+
+void inline_helper(llvm::CallInst *call) {
+  TI_COMPILE_PROFILER("cpp.unified.prepare.inline_helper");
+  llvm::InlineFunctionInfo info;
+  const auto name = call->getCalledFunction()->getName();
+  auto result = llvm::InlineFunction(*call, info, false, nullptr, false);
+  TI_ERROR_IF(!result.isSuccess(), "Cannot inline unified LLVM helper {}",
+              name.str());
+}
+
+// A large callee under one wrapper may have many callers after the wrapper
+// is expanded. Count actual surviving sites in the bound entry. A separate
+// function must not turn an outer parallel range into a serial loop.
+bool inside_cpu_range(llvm::CallInst &call, llvm::LoopInfo &loops) {
+  for (auto *loop = loops.getLoopFor(call.getParent()); loop;
+       loop = loop->getParentLoop())
+    if (loop->getHeader()->getTerminator()->getMetadata("forge.range"))
+      return true;
+  return false;
+}
+
+void clean_body(llvm::Function *entry, bool inline_frames);
+
+void select_cpu_calls(llvm::Function &entry,
+                      const std::unordered_set<llvm::Function *> &candidates) {
+  TI_COMPILE_PROFILER("cpp.unified.prepare.select_cpu_calls");
+  llvm::DominatorTree dom(entry);
+  llvm::LoopInfo loops(dom);
+  std::map<llvm::Function *, std::vector<llvm::CallInst *>> sites;
+  for (auto &bb : entry) {
+    for (auto &inst : bb) {
+      auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+      if (call && candidates.count(call->getCalledFunction()))
+        sites[call->getCalledFunction()].push_back(call);
+    }
+  }
+  std::vector<llvm::CallInst *> expand;
+  for (auto &[fn, calls] : sites) {
+    auto *store = llvm::cast<llvm::StoreInst>(*fn->getArg(2)->user_begin());
+    auto *result_type = store->getValueOperand()->getType();
+    auto eligible = [&](llvm::CallInst *call) {
+      auto *args = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(1));
+      auto *ret = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(2));
+      auto *record =
+          ret ? llvm::dyn_cast<llvm::StructType>(ret->getAllocatedType())
+              : nullptr;
+      return args && args != ret && args->getAllocatedType()->isStructTy() &&
+             frame_input(args->getAllocatedType()) && record &&
+             record->getNumElements() == 1 &&
+             record->getElementType(0) == result_type &&
+             inside_cpu_range(*call, loops);
+    };
+    if (calls.size() > 1 && llvm::all_of(calls, eligible))
+      clean_body(fn, /*inline_frames=*/true);
+    else
+      expand.insert(expand.end(), calls.begin(), calls.end());
+  }
+  // Inlining can invalidate the loop analysis above.
+  for (auto *call : expand)
+    inline_helper(call);
+}
+
+void resolve_bound_predicates(llvm::Function &fn);
+
+// Import and verify every referenced definition first. For a large
+// descendant, let the enclosing calls expose bound guards before copying
+// that descendant into the root. Re-scan after each pruning step because
+// whole call sites (and their argument records) may have disappeared.
+void expand_bound_calls(
+    llvm::Function &entry,
+    const std::unordered_set<llvm::Function *> &deferred) {
+  while (true) {
+    forward_private_values(entry, true);
+    resolve_bound_predicates(entry);
+    fold_empty_ranges(entry);
+    llvm::SmallVector<llvm::CallInst *, 16> calls;
+    for (auto &bb : entry)
+      for (auto &inst : bb)
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
+          if (deferred.count(call->getCalledFunction()))
+            calls.push_back(call);
+    if (calls.empty())
+      return;
+    for (auto *call : calls)
+      inline_helper(call);
+  }
+}
+
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
 // calls do not cause repeated reads.
@@ -344,8 +563,9 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const UnifiedUnitLoader &loader, Arch arch,
                     const DeviceCapabilityConfig &caps,
                     const std::map<std::string, std::string> &bindings,
-                    UnifiedArgumentReads *summary = nullptr) {
+                    UnifiedArgumentReads *summary = nullptr, bool share_cpu = false) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
+  std::unordered_set<llvm::Function *> shared, deferred;
   ReadTable summaries;
   bool resolved = true;
   std::unordered_set<std::string> active;
@@ -410,17 +630,28 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
+        if (share_cpu && shareable_cpu_body(*target))
+          shared.insert(target);
       }
-      if (summary)
+      if (summary || shared.count(target))
         continue;
-      llvm::InlineFunctionInfo info;
-      auto result = llvm::InlineFunction(*call, info, false, nullptr, false);
-      TI_ERROR_IF(!result.isSuccess(), "Cannot inline unified LLVM helper {}", name);
+      if (share_cpu && &fn != &entry &&
+          target->getInstructionCount() >= min_body_instructions)
+        deferred.insert(target);
+      else
+        inline_helper(call);
     }
-    if (summary && resolved)
+    if (summary && resolved) {
+      if (&fn == &entry)
+        expose_branch_predicates(fn);
       resolved = collect_argument_reads(fn, summaries, *summary);
+    }
   };
   visit(entry);
+  if (!deferred.empty())
+    expand_bound_calls(entry, deferred);
+  if (!shared.empty())
+    select_cpu_calls(entry, shared);
   if (summary && resolved)
     summary->arrays = std::move(summaries.at(&entry));
   return resolved;
@@ -432,35 +663,6 @@ bool local_address(Stmt *address) {
   return address->is<AllocaStmt>();
 }
 
-// After helper inlining, many private slots are only used within one
-// basic block. Forward their initialized values before generating target
-// IR. Loop-carried state, escaping slots and observable memory stay intact.
-void promote_block_locals(llvm::Function &entry) {
-  std::vector<llvm::AllocaInst *> locals;
-  for (auto &inst : entry.getEntryBlock()) {
-    auto *slot = llvm::dyn_cast<llvm::AllocaInst>(&inst);
-    if (!slot || slot->use_empty() || !llvm::isAllocaPromotable(slot))
-      continue;
-    llvm::Instruction *first = nullptr;
-    for (auto *user : slot->users()) {
-      auto *access = llvm::cast<llvm::Instruction>(user);
-      if ((!llvm::isa<llvm::StoreInst>(access) && !llvm::isa<llvm::LoadInst>(access)) ||
-          access->isAtomic() || (first && first->getParent() != access->getParent())) {
-        first = nullptr;
-        break;
-      }
-      if (!first || access->comesBefore(first))
-        first = access;
-    }
-    if (first && llvm::isa<llvm::StoreInst>(first))
-      locals.push_back(slot);
-  }
-  if (!locals.empty()) {
-    llvm::DominatorTree dom(entry);
-    llvm::PromoteMemToReg(locals, dom);
-  }
-}
-
 // LLVM hoists fixed-size allocas, including inlined call frames, to function
 // entry. A Forge range can become a parallel task. Restore lane-local storage
 // before offload when all its accesses, including the producer's explicit
@@ -470,9 +672,16 @@ void restore_parallel_locals(llvm::Function &fn) {
   llvm::DominatorTree dominators(fn);
   llvm::LoopInfo loops(dominators);
   std::vector<llvm::AllocaInst *> locals;
-  for (auto &inst : fn.getEntryBlock())
-    if (auto *local = llvm::dyn_cast<llvm::AllocaInst>(&inst))
-      locals.push_back(local);
+  // Pruning a branch can orphan thousands of hoisted temporaries. Drop
+  // them before building parallel ownership lists or recreating IR slots.
+  for (auto &inst : llvm::make_early_inc_range(fn.getEntryBlock())) {
+    if (auto *local = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+      if (local->use_empty() && llvm::isInstructionTriviallyDead(local))
+        local->eraseFromParent();
+      else
+        locals.push_back(local);
+    }
+  }
   for (auto *local : locals) {
     llvm::Loop *range = nullptr;
     bool shared = false;
@@ -509,6 +718,99 @@ void restore_parallel_locals(llvm::Function &fn) {
   }
 }
 
+// Inlining exposes constant arguments behind private frame loads. Prove
+// integer predicates before reconstructing both sides of large branches.
+// Keep the original values and arithmetic intact. Only rewrite the branch,
+// letting fold_empty_ranges perform the existing CFG cleanup afterwards.
+void resolve_bound_predicates(llvm::Function &fn) {
+  llvm::DenseMap<llvm::Value *, llvm::ConstantInt *> known;
+  auto value = [&](llvm::Value *v) -> llvm::ConstantInt * {
+    if (auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
+      return constant;
+    return known.lookup(v);
+  };
+  const auto &layout = fn.getParent()->getDataLayout();
+  for (auto *bb : llvm::ReversePostOrderTraversal<llvm::Function *>(&fn)) {
+    for (auto &inst : *bb) {
+      if (!inst.getType()->isIntegerTy())
+        continue;
+      if (auto *select = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        if (auto *condition = value(select->getCondition())) {
+          if (auto *result = value(condition->isOne() ? select->getTrueValue()
+                                                      : select->getFalseValue()))
+            known[&inst] = result;
+        }
+        continue;
+      }
+      switch (inst.getOpcode()) {
+        case llvm::Instruction::ICmp:
+        case llvm::Instruction::And:
+        case llvm::Instruction::Or:
+        case llvm::Instruction::Xor:
+        case llvm::Instruction::ZExt:
+        case llvm::Instruction::SExt:
+        case llvm::Instruction::Trunc:
+          break;
+        default:
+          continue;
+      }
+      llvm::SmallVector<llvm::Constant *, 2> args;
+      for (auto &op : inst.operands()) {
+        if (auto *constant = value(op.get()))
+          args.push_back(constant);
+      }
+      if (args.size() == inst.getNumOperands()) {
+        auto *folded = llvm::ConstantFoldInstOperands(
+            &inst, args, layout, nullptr, /*AllowNonDeterministic=*/false);
+        if (auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(folded))
+          known[&inst] = constant;
+      }
+    }
+    auto *branch = llvm::dyn_cast<llvm::BranchInst>(bb->getTerminator());
+    if (branch && branch->isConditional() && !branch->getMetadata("forge.range")) {
+      if (auto *condition = value(branch->getCondition()))
+        branch->setCondition(condition);
+    }
+  }
+}
+
+void clean_body(llvm::Function *entry, bool inline_frames) {
+  // A helper can contain a folded break or continue. Remove impossible
+  // edges before computing loop exits and branch convergence.
+  for (auto &bb : *entry)
+    llvm::ConstantFoldTerminator(&bb, true);
+  llvm::removeUnreachableBlocks(*entry);
+  // Recovering a forwarded array can leave the original descriptor unpack
+  // unused. Remove dead address computations before the target sees them.
+  llvm::SmallVector<llvm::WeakTrackingVH, 16> dead;
+  for (auto &bb : *entry)
+    for (auto &inst : bb)
+      if (llvm::isInstructionTriviallyDead(&inst))
+        dead.emplace_back(&inst);
+  llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
+  // Resolve newly exposed frame transfers before rebuilding the target IR.
+  // Keep loop-carried values in the structured representation.
+  forward_private_values(*entry, inline_frames);
+  if (inline_frames)
+    resolve_bound_predicates(*entry);
+  fold_empty_ranges(*entry);
+  // A bound branch can discard an entire arm, including its private
+  // value. Only surviving merges need storage in structured Taichi IR.
+  // Keep the range induction variables in their original representation.
+  llvm::SmallVector<llvm::PHINode *, 16> joins;
+  for (auto &bb : *entry)
+    for (auto &phi : bb.phis())
+      if (phi.getMetadata("forge.join"))
+        joins.push_back(&phi);
+  for (auto *phi : joins) {
+    if (phi->getNumIncomingValues() != 2 ||
+        !(phi->getType()->isIntegerTy() || phi->getType()->isFloatingPointTy()) ||
+        phi->getParent()->getTerminator()->getMetadata("forge.range"))
+      throw aot::ArtifactLoadError("Invalid unified private value join");
+    llvm::DemotePHIToStack(phi);
+  }
+}
+
 class KernelReader {
  public:
   KernelReader(Kernel &kernel, llvm::Function &function,
@@ -521,10 +823,13 @@ class KernelReader {
     unsigned order = 0;
     for (auto *bb : llvm::ReversePostOrderTraversal<llvm::Function *>(&function))
       block_order_[bb] = order++;
-    region(&function.getEntryBlock(), nullptr, nullptr, *kernel.ir->as<Block>());
+  }
+
+  void read_entry(llvm::Function &function) {
+    region(&function.getEntryBlock(), nullptr, nullptr, *kernel_.ir->as<Block>());
     for (auto *range : cpu_workgroups_) {
-      if (!irpass::materialize_cpu_workgroup(*range, kernel.program->compile_config(), needs_bound_device != nullptr))
-        *needs_bound_device = true;
+      if (!irpass::materialize_cpu_workgroup(*range, kernel_.program->compile_config(), needs_bound_device_ != nullptr))
+        *needs_bound_device_ = true;
     }
   }
 
@@ -540,6 +845,8 @@ class KernelReader {
   ExactProductMode product_mode_;
   std::unordered_map<const llvm::AllocaInst *, bool> ordered_product_sums_;
   std::unordered_map<const llvm::Value *, Stmt *> values_;
+  const llvm::Instruction *last_projection_{nullptr};
+  Stmt *projection_storage_{nullptr};
   std::unordered_set<const BB *> visited_;
   std::unordered_map<BB *, unsigned> block_order_;
   std::vector<BB *> range_latches_;
@@ -724,6 +1031,128 @@ class KernelReader {
     TI_ERROR("Unsupported unified LLVM operand in {}: {}", kernel_.get_name(), out.str());
   }
 
+  static void leaves(Slot &slot, std::vector<Slot *> &out) {
+    if (slot.type->isStructTy()) {
+      for (auto &field : slot.fields)
+        leaves(field, out);
+    } else {
+      out.push_back(&slot);
+    }
+  }
+
+  void read_helper(llvm::Function &fn,
+                   Function &target,
+                   Slot &inputs,
+                   Slot &result) {
+    auto body = std::make_unique<Block>();
+    auto &args = frames_[fn.getArg(1)];
+    auto &ret = frames_[fn.getArg(2)];
+    allocate_slot(*body, args, inputs.type);
+    allocate_slot(*body, ret, result.type);
+    slots_[fn.getArg(1)] = &args;
+    slots_[fn.getArg(2)] = &ret;
+    std::vector<Slot *> src, dst;
+    leaves(inputs, src);
+    leaves(args, dst);
+    for (size_t i = 0; i < src.size(); ++i) {
+      if (auto *descriptor = src[i]->descriptor) {
+        auto *base = descriptor->as<ArgLoadStmt>();
+        const auto &p = kernel_.nested_parameters.at(base->arg_id);
+        auto type =
+            descriptor->ret_type.ptr_removed()
+                ->as<StructType>()
+                ->get_element_type({TypeFactory::DATA_PTR_POS_IN_NDARRAY});
+        auto id = target.insert_ndarray_param(
+            DataType(type).ptr_removed(), p.total_dim - p.element_shape.size(),
+            "", p.needs_grad);
+        dst[i]->descriptor =
+            body->push_back<ArgLoadStmt>(id, base->ret_type, true, false, 0);
+      } else {
+        auto type = scalar_type(src[i]->type);
+        auto id = target.insert_scalar_param(type);
+        auto *arg = body->push_back<ArgLoadStmt>(id, type, false, true, 0);
+        body->push_back<LocalStoreStmt>(dst[i]->local, arg);
+      }
+    }
+    target.insert_ret(scalar_type(ret.fields[0].type));
+    target.finalize_params();
+    target.finalize_rets();
+    region(&fn.getEntryBlock(), nullptr, nullptr, *body);
+    body->push_back<ReturnStmt>(
+        body->push_back<LocalLoadStmt>(ret.fields[0].local));
+    target.set_function_body(std::move(body));
+    irpass::type_check(target.ir.get(), kernel_.program->compile_config());
+  }
+
+  // One body per concrete ABI in this kernel. Descriptor types distinguish
+  // opaque LLVM pointers. Resources and scalar values travel with each call.
+  using HelperABI =
+      std::tuple<llvm::Function *, llvm::Type *, std::vector<const Type *>>;
+  std::map<HelperABI, Function *> helpers_;
+
+  Stmt *helper_call(Block &block, const llvm::CallInst &call) {
+    auto *fn = call.getCalledFunction();
+    auto &inputs = *slots_.at(call.getArgOperand(1));
+    auto &result = *slots_.at(call.getArgOperand(2));
+    std::vector<Slot *> fields;
+    leaves(inputs, fields);
+    std::vector<Stmt *> args;
+    std::vector<const Type *> descriptors;
+    for (auto *field : fields) {
+      if (field->local) {
+        args.push_back(block.push_back<LocalLoadStmt>(field->local));
+        continue;
+      }
+      TI_ERROR_IF(!field->descriptor || !field->descriptor->is<ArgLoadStmt>(),
+                  "Missing unified helper array descriptor");
+      auto *base = field->descriptor->as<ArgLoadStmt>();
+      const auto &p = kernel_.nested_parameters.at(base->arg_id);
+      TI_ERROR_IF(p.ptype != ParameterType::kNdarray || !base->is_ptr ||
+                      base->create_load,
+                  "Invalid unified helper array descriptor");
+      // Reconstruct the normal LLVM real-function ABI in the same leaf
+      // order checked by forwarded_ndarray, including rank-zero padding.
+      descriptors.push_back(base->ret_type);
+      const int rank = p.total_dim - int(p.element_shape.size());
+      if (rank == 0)
+        args.push_back(block.push_back<ConstStmt>(TypedConstant(0)));
+      for (int axis = 0; axis < rank; ++axis)
+        args.push_back(block.push_back<ExternalTensorShapeAlongAxisStmt>(
+            axis, base->arg_id));
+      for (int i = TypeFactory::ndarray_shape_member_count(rank);
+           i <= TypeFactory::affine_mode_pos_in_ndarray(rank); ++i)
+        args.push_back(block.push_back<GetElementStmt>(
+            base, std::vector<int>{TypeFactory::SHAPE_POS_IN_NDARRAY, i}));
+      for (int grad = 0; grad <= int(p.needs_grad); ++grad) {
+        auto *address = block.push_back<ExternalTensorBasePtrStmt>(base->arg_id,
+                                                                   bool(grad));
+        const int field_id = grad ? TypeFactory::GRAD_PTR_POS_IN_NDARRAY
+                                  : TypeFactory::DATA_PTR_POS_IN_NDARRAY;
+        address->ret_type =
+            p.get_dtype()->as<StructType>()->get_element_type({field_id});
+        args.push_back(address);
+      }
+    }
+    auto &target = helpers_[{fn, inputs.type, descriptors}];
+    if (!target) {
+      TI_COMPILE_PROFILER("cpp.unified.prepare.shared_cpu_function");
+      target = kernel_.create_inline_function(fn->getName().str());
+      // A helper has its own argument numbering. Never interpret its
+      // argument paths as constants belonging to the root.
+      const std::map<std::vector<int>, int> no_constants;
+      KernelReader reader(kernel_, *fn, no_constants, storage_, nullptr,
+                          product_mode_);
+      // Lower one body per ABI. Let LLVM inline after the initial scalar
+      // optimizations, when the caller's constants and layout are available.
+      target->set_backend_inline(true);
+      reader.read_helper(*fn, *target, inputs, result);
+    }
+    auto *invoke = block.push_back<FuncCallStmt>(target, args);
+    auto *returned =
+        block.push_back<GetElementStmt>(invoke, std::vector<int>{0});
+    return block.push_back<LocalStoreStmt>(result.fields[0].local, returned);
+  }
+
   Stmt *port(Block &block, const llvm::CallInst &call) {
     const auto *fn = call.getCalledFunction();
     TI_ERROR_IF(!fn, "Indirect unified LLVM port");
@@ -736,6 +1165,8 @@ class KernelReader {
         operands.push_back(arg(i));
       return operands;
     };
+    if (name.starts_with("forge.fn."))
+      return helper_call(block, call);
     if (name.starts_with("forge.arg.")) {
       std::vector<int> path;
       for (unsigned i = 2; i < call.arg_size(); ++i)
@@ -1255,9 +1686,17 @@ class KernelReader {
         }
         if (source->is<MatrixOfMatrixPtrStmt>())
           return block.push_back<MatrixPtrStmt>(source, arg(1));
-        auto *storage = block.push_back<AllocaStmt>(scalar_type(inst.getOperand(0)->getType()));
-        block.push_back<LocalStoreStmt>(storage, source);
-        auto *lane = block.push_back<MatrixPtrStmt>(storage, arg(1));
+        // Adjacent projections of one SSA vector can share its read-only
+        // local snapshot. Never reuse storage across blocks or other sources.
+        auto *previous = inst.getPrevNode();
+        if (!previous || previous != last_projection_ ||
+            previous->getOperand(0) != inst.getOperand(0) ||
+            projection_storage_->parent != &block) {
+          projection_storage_ = block.push_back<AllocaStmt>(scalar_type(inst.getOperand(0)->getType()));
+          block.push_back<LocalStoreStmt>(projection_storage_, source);
+        }
+        last_projection_ = &inst;
+        auto *lane = block.push_back<MatrixPtrStmt>(projection_storage_, arg(1));
         return block.push_back<LocalLoadStmt>(lane);
       }
       case I::BitCast:
@@ -1619,15 +2058,24 @@ std::unique_ptr<llvm::Module> parse_unified_root(
 }  // namespace
 
 bool inspect_unified_arguments(
-    const std::string &name, const std::string &bitcode,
+    const std::string &name, const std::string &bitcode, Arch arch,
     const DeviceCapabilityConfig &caps, const UnifiedUnitLoader &load_helper,
     const std::map<std::string, std::string> &bindings,
     UnifiedArgumentReads &reads) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.inspect_arguments");
   llvm::LLVMContext context;
   auto module = parse_unified_root(context, name, bitcode);
-  return import_helpers(*module, *module->getFunction("entry"), load_helper,
-                        Arch::vulkan, caps, bindings, &reads);
+  if (!import_helpers(*module, *module->getFunction("entry"), load_helper,
+                      arch, caps, bindings, &reads))
+    return false;
+  // Only the reconstructed CPU loop can prove a leading extent is used
+  // solely for dispatch. Keep its existing dynamic-length reuse policy.
+  if (arch_is_cpu(arch)) {
+    for (const auto &[slot, array] : reads.arrays)
+      if (array.axes.count(0))
+        return false;
+  }
+  return true;
 }
 
 std::unique_ptr<Kernel> declare_unified_kernel(
@@ -1635,10 +2083,20 @@ std::unique_ptr<Kernel> declare_unified_kernel(
     const std::string &signature, const std::map<std::vector<int>, int> &constant_int_args,
     const DeviceCapabilityConfig &device_caps,
     const std::vector<std::vector<SNode *>> &storage) {
+  return declare_unified_kernel(program, name, root_digest,
+      UnifiedSignature{aot_artifact_sha256(signature), liong::json::parse_complete(signature), {}},
+      constant_int_args, device_caps, storage);
+}
+
+std::unique_ptr<Kernel> declare_unified_kernel(
+    Program &program, const std::string &name, const std::string &root_digest,
+    const UnifiedSignature &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const std::vector<std::vector<SNode *>> &storage) {
   // Include the immutable closure (callee digests are encoded in the root),
   // ABI and the facts substituted by this prepare. Public aliases are bound
   // separately by the caller.
-  std::string identity = root_digest + aot_artifact_sha256(signature);
+  std::string identity = root_digest + signature.digest;
   for (const auto &[path, replacement] : constant_int_args)
     identity += fmt::format("|arg[{}]={}", fmt::join(path, ","), replacement);
   for (const auto &tree : storage) {
@@ -1649,7 +2107,7 @@ std::unique_ptr<Kernel> declare_unified_kernel(
     }
   }
   using namespace liong::json;
-  auto description = parse(signature);
+  const auto &description = signature.description;
   auto mode = AutodiffMode::kNone;
   const bool tagged = description.obj.inner.count("autodiff") != 0;
   if (tagged) {
@@ -1661,7 +2119,20 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   }
   auto kernel = std::make_unique<Kernel>(program, std::make_unique<Block>(),
                                          "unified_" + aot_artifact_sha256(identity), mode);
-  deserialize(description["arguments"], kernel->parameter_list, true);
+  if (description.obj.inner.count("parameter_types")) {
+    const auto &slots = description["arguments"];
+    if (!slots.is_arr())
+      throw aot::ArtifactLoadError("Invalid unified parameter slots: " + name);
+    kernel->parameter_list.reserve(slots.size());
+    for (const auto &slot : slots.elems()) {
+      if (slot.ty != L_JSON_INT || slot.num_int < 0 ||
+          static_cast<size_t>(slot.num_int) >= signature.parameters.size())
+        throw aot::ArtifactLoadError("Invalid unified parameter slot: " + name);
+      kernel->parameter_list.push_back(*signature.parameters[slot.num_int]);
+    }
+  } else {
+    deserialize(description["arguments"], kernel->parameter_list, true);
+  }
   const auto arch = program.compile_config().arch;
   for (const auto &param : kernel->parameter_list) {
     TI_ERROR_IF((param.ptype == ParameterType::kAccelerationStructure ||
@@ -1722,6 +2193,20 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
     const std::vector<int> &absent_inputs, bool *needs_bound_device,
     const std::string &source_identity,
     const std::map<std::string, std::string> &bindings, ExactProductMode products) {
+  return read_bound_unified_kernel(program, name, bitcode,
+      UnifiedSignature{aot_artifact_sha256(signature), liong::json::parse_complete(signature), {}},
+      constant_int_args, device_caps, load_helper, storage, absent_inputs, needs_bound_device,
+      source_identity, bindings, products);
+}
+
+std::unique_ptr<Kernel> read_bound_unified_kernel(
+    Program &program, const std::string &name, const std::string &bitcode,
+    const UnifiedSignature &signature, const std::map<std::vector<int>, int> &constant_int_args,
+    const DeviceCapabilityConfig &device_caps,
+    const UnifiedUnitLoader &load_helper, const std::vector<std::vector<SNode *>> &storage,
+    const std::vector<int> &absent_inputs, bool *needs_bound_device,
+    const std::string &source_identity,
+    const std::map<std::string, std::string> &bindings, ExactProductMode products) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.read_kernel");
   llvm::LLVMContext context;
   bool reverse = false;
@@ -1738,22 +2223,21 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   substitute_bound_arguments(*entry, *kernel, constant_int_args);
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
-  import_helpers(*module, *entry, load_helper, arch, device_caps, bindings);
-  // A helper can contain a folded break or continue. Remove impossible
-  // edges before computing loop exits and branch convergence.
-  for (auto &bb : *entry)
-    llvm::ConstantFoldTerminator(&bb, true);
-  llvm::removeUnreachableBlocks(*entry);
-  // Recovering a forwarded array can leave the original descriptor unpack
-  // unused. Remove dead address computations before the target sees them.
-  llvm::SmallVector<llvm::WeakTrackingVH, 16> dead;
-  for (auto &bb : *entry)
-    for (auto &inst : bb)
-      if (llvm::isInstructionTriviallyDead(&inst))
-        dead.emplace_back(&inst);
-  llvm::RecursivelyDeleteTriviallyDeadInstructions(dead);
-  promote_block_locals(*entry);
-  fold_empty_ranges(*entry);
+  const auto &options = signature.description;
+  const bool share_cpu =
+      arch_is_cpu(arch) && !needs_bound_device && !constant_int_args.empty() &&
+      !reverse && storage.empty() && absent_inputs.empty() &&
+      options.obj.inner.count("debug") && !bool(options["debug"]) &&
+      options.obj.inner.count("llvm_opt_level") &&
+      int(options["llvm_opt_level"]) > 0;
+  import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
+                 nullptr, share_cpu);
+  // CPU literal calls and scalar reuse probes inline their frames even
+  // when sharing is disabled. Resolve their predicates before checking
+  // device-only operations or the live uses of an unfixed argument.
+  const bool cpu_frames = arch_is_cpu(arch) && !reverse &&
+                          bitcode.find("forge.fn.") != std::string::npos;
+  clean_body(entry, share_cpu || cpu_frames);
   restore_parallel_locals(*entry);
   if (!absent_inputs.empty()) {
     for (int slot : absent_inputs) {
@@ -1780,6 +2264,7 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   {
     TI_COMPILE_PROFILER("cpp.unified.prepare.reconstruct_ir");
     KernelReader reader(*kernel, *entry, constant_int_args, storage, needs_bound_device, products);
+    reader.read_entry(*entry);
   }
   return kernel;
 }

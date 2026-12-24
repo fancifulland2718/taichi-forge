@@ -877,8 +877,73 @@ On Vulkan, an adjacent recorded `finalize_next()` and
 `dispatch_bounded()` now automatically share a Graph-owned indirect packet.
 The finalizer publishes count and grid in one dispatch, consecutive matching
 consumers reuse the packet, and no public launch-state object or preparation
-dispatch is required. An intervening action conservatively disables this
-specialization. Passing `worklist.next_extent.dispatch_state(block_dim)` to
+dispatch is required. With the default policy the JIT also checks ordinary
+scalar/ndarray dispatches between the finalizer and the first consumer. It
+can omit preparation when effects are known and all intervening writers
+are proven disjoint from the count at invocation. Rebinding a writer to
+the count or an overlapping view restores preparation. The guarded path
+keeps a conservative recording for telemetry and uncertain bindings.
+For eligible Vulkan graphs with Graph-owned indirect packets and up to
+four observation slots, a guarded publication can replay in one recording
+with its consumers. This includes an observation of the previous
+generation before the first reset. Packing stays at the declared point.
+An unsampled step keeps the device readers and omits the packs.
+
+The original binding check selects between two recordings. Only the
+preparations certified by that check can be omitted. If a writer aliases
+either of two published counts, the complete recording keeps both
+preparations. A different block size still needs its own grid. Each
+route can retain one unsampled cache and one per used observation slot.
+Explicit launch state, larger rings and unsupported provider commands
+keep their previous paths.
+
+In a local RTX 5090 comparison, an ordinary device reader logged each
+published count before the first bounded consumer. A second consumer
+saved the processed work items. Each eight-step batch requested a display,
+retained two exact packets and ran five unsampled steps. With entry
+and intermediate observations, mean time through completion and retrieval
+fell from 394 to 286 µs per step. Explicit shared launch state took
+383 µs and a hand-masked schedule took 380 µs. A combined recording
+retaining preparation took 280 µs. The gain came primarily from combining
+commands. Both paths submitted to the queue once per measured step.
+The sampled command buffer count fell from six to one. Known persistent
+storage for the segmented and automatic runs was 1,308 and 12,300 bytes
+respectively, excluding driver and host metadata.
+
+A display can derive a private scalar from the published work count,
+for example a utilization reading. With one automatic workspace lane
+and the default wait policy, a proven full overwrite used only for
+observation can disappear on unsampled steps. Adding a current reader
+keeps the calculation live on every step. A bounded consumer can use
+the same fresh value if its access is proven read-only and the command
+does not require synchronization. A zero-sized dispatch cannot prove
+a full overwrite.
+
+With two to four slots, a capture can use its own fresh scalar while
+the original workspace is busy. A required calculation can also borrow
+completed scratch without consuming the packed result. This requires
+freshness for every exclusive scalar. With a mandatory reader, separate
+state explicitly ordered on one queue can remain at its original address.
+Indirect packets stay in place. Reading the previous exclusive value,
+accumulating into it or writing it through an indirect dispatch keeps the
+original lease. Explicit workspace lanes still wait for their own storage.
+A full ring preserves exact results and can skip a display request.
+
+In a separate three-slot RTX 5090 run, the second bounded consumer
+added a step-tagged utilization value to every active item. Over 96
+eight-step batches, time through completion and retrieval averaged
+294 µs per step (P95 of batch averages 346 µs), versus 437.5 µs segmented,
+332 µs with a single fixed private workspace and 254 µs with an array
+managed by the caller. Known persistent storage grew from 1,452 to
+8,692 bytes relative to segmented execution. Reversing case order
+produced one internal storage wait instead of zero. Under repeated
+rebinding over 8,192 steps, the three-slot observation arena remained
+at 168 bytes in a diagnostic run. Known argument bytes still grew from
+19,008 to 23,072 as the two unsampled caches used more backend slots.
+Bounding the observation ring does not freeze total residency or
+guarantee wait-free execution.
+
+Passing `worklist.next_extent.dispatch_state(block_dim)` to
 both sides remains a compatibility route for explicit packet publication.
 CPU and CUDA keep the same source-level composition but do not consume that
 packet. CPU uses exact scheduler chunks, while CUDA uses an exact logical

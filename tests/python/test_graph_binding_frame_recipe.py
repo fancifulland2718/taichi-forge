@@ -225,6 +225,31 @@ def test_texture_binding_frames_own_resources_and_only_prepare_uploads(retiremen
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_binding_recipe_rejects_dlpack_before_capture():
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires Torch CUDA")
+    definition = _definition()
+    catalog = _catalog(definition)
+    recipe = next(entry.recipe for entry in catalog.entries() if entry.recipe.fragments)
+    source, output, host = _arrays()
+    data = torch.zeros(host.size, dtype=torch.int32, device="cuda")
+    with definition.materialization_context(provider_set=catalog.provider_set) as context:
+        with context.materialize(recipe) as materialized, ti.interop.from_dlpack(data) as imported:
+            graph = materialized.executor
+            native = graph._instance._backend_executable._native
+            bindings = graph.bind(dict(source=source, output=output, scale=3))
+            uploads = native.snapshot()["preparation_upload_calls"]
+            with pytest.raises(ValueError, match="publication-qualified"):
+                graph.bind(dict(source=imported, output=output, scale=3))
+            with pytest.raises(ValueError, match="publication-qualified"):
+                bindings.update(source=imported)
+            assert native.snapshot()["preparation_upload_calls"] == uploads
+            graph.submit(bindings).wait()
+            np.testing.assert_array_equal(output.to_numpy(), host * 3 + 7)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_binding_recipe_publication_replay_update_and_failure_are_transactional():
     definition = _definition()
     catalog = _catalog(definition)

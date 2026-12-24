@@ -607,6 +607,7 @@ struct CompiledGraphDebugSnapshot {
   bool diagnostics_previously_enabled{false};
   bool diagnostics_counters_complete{true};
   bool replay_attribution_enabled{false};
+  bool masked_direct_predicate{false};
   uint64_t replay_calls{0};
   uint64_t replay_total_ns{0};
   uint64_t replay_snode_guard_ns{0};
@@ -833,6 +834,18 @@ struct CompiledGraphJITCache {
   std::vector<CompiledGraphDispatchRuntimePlan> runtime_arg_plans;
   Program *validated_snode_tree_program{nullptr};
   std::uint64_t validated_snode_tree_epoch{0};
+  // Set only at cache creation for an opted-in conditional baseline.
+  bool share_cuda_arm_kernels{false};
+  // Private to a single masked WHILE recording. The suffix starts with
+  // unconditional work, then the arm kernels, then unconditional work.
+  struct TerminalChoice {
+    std::string selector;
+    std::size_t before_arms;
+    std::vector<int> counts;
+    int kind;
+    int fallback;
+  };
+  std::unique_ptr<const TerminalChoice> terminal_choice;
   bool cuda_sparse_access_prepared{false};
   Program *cuda_sparse_access_program{nullptr};
   std::shared_ptr<SparseTreeAdmission::Permit> cuda_sparse_access;
@@ -932,6 +945,8 @@ struct TI_DLL_EXPORT CompiledGraph {
       bool continue_while_nonzero,
       std::size_t prefix_dispatch_count = 0,
       std::size_t suffix_dispatch_count = 0) const;
+  // Keep the original member unambiguous for address-taking callers.
+  // Regional submissions use jit_submit_bounded_cuda_region_cached.
   bool jit_run_bounded_cuda_masked_cached(
       const CompileConfig &compile_config,
       const std::unordered_map<std::string, IValue> &args,
@@ -939,6 +954,19 @@ struct TI_DLL_EXPORT CompiledGraph {
       Ndarray *predicate,
       int max_iterations,
       bool continue_while_nonzero) const;
+  // Both fixed and adaptive JIT routes use the same submission scope.
+  // A nonzero shared count includes the initial checks in the gated ABI.
+  bool jit_submit_bounded_cuda_region_cached(
+      const CompileConfig &compile_config,
+      const std::unordered_map<std::string, IValue> &args,
+      CompiledGraphJITCache &cache,
+      Ndarray *predicate,
+      int max_iterations,
+      bool continue_while_nonzero,
+      std::size_t prefix_dispatch_count,
+      std::size_t suffix_dispatch_count,
+      std::size_t shared_condition_count,
+      bool masked) const;
   bool jit_submit_bounded_cuda_nested_cached(
       const CompileConfig &compile_config,
       const std::unordered_map<std::string, IValue> &args,

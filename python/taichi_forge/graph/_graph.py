@@ -1,6 +1,7 @@
 import itertools
 import math
 import os
+import struct
 import threading
 import time
 import warnings
@@ -20,8 +21,9 @@ from taichi_forge._contracts import (
     STRUCTURED_CONTROL_SCHEMA_VERSION,
 )
 from taichi_forge.aot.utils import produce_injected_args_for_graph
+from taichi_forge.graph._control_policy import ControlPolicy, _ObservedControlPolicy, _RotatingChoicePolicy
 from taichi_forge.graph._array_extent import ArrayExtent, private_array_shape
-from taichi_forge.lang import enums, impl, kernel_impl, ops
+from taichi_forge.lang import _torch_saved, enums, impl, kernel_impl, ops
 from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray, StructNdarray
 from taichi_forge.lang._storage_view import (
     DenseNdarrayView,
@@ -658,6 +660,86 @@ def _observation_readback_mode():
     return "deferred_device_copy"
 
 
+_SKIP_OBSERVATION = object()
+
+
+@dataclass(frozen=True)
+class GraphObservationSnapshot:
+    """A complete, independently owned result from a latest-only submission."""
+
+    index: int
+    sequence: object
+    workspace_lane: int
+    values: dict
+
+
+class _LatestObservations:
+    """One Graph's bounded consumer. All access holds the Graph lifecycle lock."""
+
+    def __init__(self):
+        self.pending = []
+        self.submitted = 0
+        self.captured = 0
+        self.delivered = 0
+        self.idle = 0
+        self.request_pending = False
+
+    def _prune(self):
+        # An exact writer can free the device slot without superseding
+        # the last display. Only a successful newer capture replaces it.
+        self.pending = [
+            item for item in self.pending
+            if not item[-1]._released or item[-1].retained_display
+        ]
+
+    @property
+    def packet_bytes(self):
+        return sum(len(state._result) for *_, state in self.pending if state._result is not None)
+
+    def publish(self, state, completion, lane, *, idle, shared=False):
+        self.submitted += 1
+        if idle:
+            self.idle += 1
+            return
+        if state is not None and self.pending:
+            self.pending[-1][-1].newest = False
+        self._prune()
+        if state is not None:
+            self.request_pending = False
+            state.newest = True
+            if shared:
+                state.share_with_display()
+            else:
+                state.latest = True
+            self.captured += 1
+            self.pending.append((self.submitted, completion.sequence, lane, state))
+
+    def poll(self):
+        self._prune()
+        for position in reversed(range(len(self.pending))):
+            index, sequence, lane, state = self.pending[position]
+            values = state.try_poll()
+            if values is not None:
+                for older in self.pending[:position]:
+                    older[-1].drop_display()
+                del self.pending[:position + 1]
+                self.delivered += 1
+                return GraphObservationSnapshot(index, sequence, lane, values)
+        return None
+
+    def statistics(self):
+        self._prune()
+        return {
+            "submitted": self.submitted,
+            "skipped": self.submitted - self.captured - self.idle,
+            "idle": self.idle,
+            "request_pending": self.request_pending,
+            "superseded": self.captured - self.delivered - len(self.pending),
+            "pending": len(self.pending),
+            "delivered": self.delivered,
+        }
+
+
 class _GraphObservationState:
     def __init__(self, arena, slot, sequence):
         self._arena = arena
@@ -667,6 +749,11 @@ class _GraphObservationState:
         self._attached = False
         self._tail_readback_attached = False
         self._result = None
+        # latest means the display is the sole remaining owner. A shared
+        # packet has the same protection from reclamation as an exact one.
+        self.latest = self.newest = False
+        self._consumer_lock = None
+        self._reading = False
         self._discarded = False
         self._released = False
         self._lock = threading.Lock()
@@ -719,26 +806,85 @@ class _GraphObservationState:
             self._arena._record_wait()
             completion.wait()
 
-    def materialize(self):
-        release = False
-        with self._lock:
-            if self._result is not None:
-                return _copy_observation_result(self._result)
+    def _read_locked(self):
+        if self._result is None:
             if self._released:
                 raise TaichiRuntimeError("Graph observation snapshot was discarded")
             self._wait_locked()
-            result = self._arena._read_slot(
+            self._result = self._arena._read_slot(
                 self._slot,
                 tail_readback_attached=self._tail_readback_attached,
             )
-            self._result = result
+        return self._result
+
+    def try_poll(self):
+        # A concurrent ticket reader may be copying this slot. Never join
+        # that copy or hold the packet lock while decoding a display.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._ready_locked():
+                return None
+            packet = self._read_locked()
+        finally:
+            self._lock.release()
+
+        # The lifecycle lock excludes another display or submission. Leave
+        # the display eligible on decode failure. A ticket can independently
+        # take the same immutable bytes and return the slot in the meantime.
+        result = self._arena._decode(packet)
+        with self._lock:
+            if self._released:
+                return result
             self._released = True
-            release = True
+        self._arena._release(self._slot, self)
+        return result
+
+    def materialize(self):
+        try:
+            with self._lock:
+                self._reading = True
+                try:
+                    packet = self._read_locked()
+                finally:
+                    self._reading = False
+                release = not self._released
+                self._released = True
+        except BaseException:
+            # No slot release follows a failed read. The submitter can
+            # retry preserving this packet after we drop the reader lock.
+            self._arena._read_failed()
+            raise
         if release:
             self._arena._release(self._slot, self)
-        return _copy_observation_result(result)
+        return self._arena._decode(packet)
+
+    def share_with_display(self):
+        # Publish before the ticket escapes. Only the two owner drops
+        # synchronize here, never a fence, host copy or decode.
+        self._consumer_lock = threading.Lock()
+        self._display_pending = True
+
+    def drop_display(self, *, retiring=False):
+        if self._consumer_lock is not None:
+            with self._consumer_lock:
+                self._display_pending = False
+                if not self.latest:
+                    return  # A ticket still needs the exact packet.
+        # At close the arena drains display-only slots as a group,
+        # checking for a fatal runtime fault before touching any fence.
+        if not retiring:
+            self._discard_unowned()
 
     def discard(self):
+        if self._consumer_lock is not None:
+            with self._consumer_lock:
+                if self._display_pending:
+                    self.latest = True  # Ticket dropped before the poll.
+                    return
+        self._discard_unowned()
+
+    def _discard_unowned(self):
         release = False
         with self._lock:
             if self._released:
@@ -752,37 +898,147 @@ class _GraphObservationState:
         if release:
             self._arena._release(self._slot, self)
 
-    def make_reusable(self):
-        release = False
+    @property
+    def retained_display(self):
+        return self.newest and self._result is not None
+
+    def _ready_locked(self):
+        return self._attached and (
+            self._result is not None or self._completion is None or self._completion.done()
+        )
+
+    def can_replace_display(self):
+        # Only the display owns this packet. The Graph lifecycle lock keeps
+        # it stable until launch, even if argument preparation releases the GIL.
+        with self._lock:
+            return self.latest and not self._released and self._ready_locked()
+
+    def try_reclaim(self):
+        # Only discarded packets may be reclaimed before launch.
         with self._lock:
             if self._released:
-                return
-            self._wait_locked()
-            if not self._discarded:
-                self._result = self._arena._read_slot(
-                    self._slot,
-                    tail_readback_attached=self._tail_readback_attached,
-                )
+                return True
+            if not self._attached or not self._discarded:
+                return False
+            if self._completion is not None and not self._completion.done():
+                return False
             self._released = True
-            release = True
-        if release:
-            self._arena._release(self._slot, self)
+        self._arena._release(self._slot, self)
+        return True
+
+    def make_reusable(self, *, preserve_display=False, wait_for_reader=True):
+        if not self._lock.acquire(blocking=wait_for_reader):
+            return False
+        try:
+            if not self._released:
+                # Keep at most one Graph-owned packet. Never copy an
+                # obsolete or closing display.
+                if self._discarded or (self.latest and not (preserve_display and self.newest)):
+                    self._wait_locked()
+                else:
+                    self._read_locked()
+                self._released = True
+        finally:
+            self._lock.release()
+        # A reader can be between marking the packet released and
+        # returning its slot. Release checks the current owner by identity.
+        self._arena._release(self._slot, self)
+        return True
+
+
+def _with_probe_frame(prepared, slot, declarations, *, capture):
+    if "probe" not in slot:
+        bindings, _ = _materialize_graph_internal_bindings(declarations)
+        flattened = _GraphRunContext()._flatten_runtime_args(bindings)
+        slot.update(probe=bindings, probe_frame=flattened,
+                    probe_bytes=_graph_internal_storage_bytes(declarations), probe_captures=0)
+    # Never mutate the canonical arguments of a published BindingVersion.
+    frame = prepared.flattened_args
+    return replace(
+        prepared,
+        arguments={**prepared.arguments, **slot["probe"]},
+        flattened_args=None if frame is None else {**frame, **slot["probe_frame"]},
+        probe_slot=slot["index"] if capture else None,
+    )
+
+
+def _probe_available(slot):
+    # Submission holds the Graph lifecycle lock. Only an unsampled use
+    # can outlive the slot's observation state.
+    completion = slot.get("probe_use")
+    if completion is None:
+        return True
+    if not completion.done():
+        return False
+    del slot["probe_use"]
+    return True
 
 
 class _GraphObservationArenaLease:
-    def __init__(self, state):
+    def __init__(self, state, previous=None):
         self._state = state
+        self._previous = previous
         self.bindings = state.bindings
+        self._using_probe = False
 
-    def attach(self, completion):
+    def before_launch(self):
+        # Host-visible packs can overwrite the old display in the graph.
+        # A completed CUDA tail copy has separate pinned bytes. Its device
+        # sources can change without invalidating the last readable packet.
+        if self._previous is not None and not self._previous._tail_readback_attached:
+            self._commit_replacement()
+
+    def _commit_replacement(self):
+        # The lifecycle lock excludes another submit or poll. Until the
+        # first possible write to the packet, cancellation can leave the
+        # old owner installed. Never roll back a possibly partial write.
+        previous = self._previous
+        with previous._lock, previous._arena._lock:
+            if previous._released or previous._slot["state"] is not previous:
+                raise TaichiRuntimeError("Graph display slot changed before submission")
+            previous._released = True
+            previous._slot["state"] = self._state
+            previous._arena._reuses += 1
+        self._previous = None
+
+    def attach(self, completion, *, capture_version=None):
         if self._state is None:
             return None
         state = self._state.attach(completion)
+        # A failed preparation never changes placement. Do not keep a
+        # retired binding or its device allocations alive for a cache hit.
+        if capture_version is not None:
+            state._slot["capture_version"] = weakref.ref(capture_version)
+        else:
+            state._slot.pop("capture_version", None)
+        if self._using_probe:
+            state._slot["probe_captures"] += 1
         self._state = None
         return state
 
+    @property
+    def probe_slot(self):
+        return self._state._slot["index"]
+
+    @property
+    def has_probe(self):
+        return "probe" in self._state._slot
+
+    @property
+    def probe_available(self):
+        return _probe_available(self._state._slot)
+
+    def with_local_probe(self, prepared, declarations):
+        # Reclamation of this slot already requires completion, including
+        # discarded samples. Keep scratch out of the packed readback sources.
+        slot = self._state._slot
+        self._using_probe = True
+        return _with_probe_frame(prepared, slot, declarations, capture=True)
+
     def enqueue_tail_readback(self):
         if self._state is not None:
+            if self._previous is not None:
+                self._commit_replacement()
             self._state.enqueue_tail_readback()
 
     def materialize(self):
@@ -798,12 +1054,79 @@ class _GraphObservationArenaLease:
             self._state = None
 
 
+class _GroupedObservationLayout:
+    """Disjoint pack destinations within one private array per scalar type."""
+
+    @classmethod
+    def create(cls, nodes, packet_bytes):
+        sizes = {}
+        ranges = {}
+        for node in nodes:
+            for key, dtype, names in node._groups:
+                start = sizes.get(key, (dtype, 0))[1]
+                stop = start + len(names)
+                ranges[node.name, key] = slice(start, stop)
+                sizes[key] = dtype, stop
+        # Saving just one or two copies did not repay view preparation
+        # and replay costs on small retry queues. Keep their usual buffers.
+        if len(ranges) - len(sizes) < 3:
+            return None
+        return cls(sizes, ranges, packet_bytes)
+
+    def __init__(self, sizes, ranges, packet_bytes):
+        self.sizes = sizes
+        self.ranges = ranges
+        self.spans = []
+        offsets = {}
+        offset = 0
+        for key, (dtype, count) in sizes.items():
+            width = np.dtype(to_numpy_type(dtype)).itemsize
+            offsets[key] = offset, width
+            self.spans.append(slice(offset, offset + count * width))
+            offset += count * width
+        if offset != packet_bytes:
+            raise TaichiRuntimeError("Inconsistent grouped Graph observation size")
+        # The pinned copy follows allocation order. Freeze ticket bytes in
+        # the original node/group order, coalescing adjacent ranges.
+        order = []
+        for (_, key), span in ranges.items():
+            base, width = offsets[key]
+            start, stop = base + span.start * width, base + span.stop * width
+            if order and order[-1].stop == start:
+                start = order.pop().start
+            order.append(slice(start, stop))
+        self.order = tuple(order) if len(order) > 1 else ()
+
+    def allocate(self, nodes):
+        arrays = {key: ScalarNdarray(dtype, (count,)) for key, (dtype, count) in self.sizes.items()}
+        bindings = {}
+        try:
+            for node in nodes:
+                buffers = {}
+                for key, _, names in node._groups:
+                    storage = arrays[key]
+                    if len(names) != self.sizes[key][1]:
+                        storage = ndarray_view(storage, slices=(self.ranges[node.name, key],))
+                    buffers[key] = storage
+                bindings[node.name] = node.snapshot_bindings(buffers)
+        except ValueError:
+            # A view can be declined by the storage or replay consumer.
+            # No bindings have escaped and no work has been submitted.
+            return None
+        return bindings, tuple(storage.arr for storage in arrays.values())
+
+
 class _GraphObservationArena:
     """Bounded device snapshot slots with deferred packed host readback."""
 
     def __init__(self, nodes, capacity=None):
         self.nodes = tuple(nodes)
         self.readback_mode = _observation_readback_mode()
+        self._grouped = None
+        self._reader_progress = None
+        # Before the first display, the next slot may already own private
+        # scratch. No packet, ticket or readback allocation is needed.
+        self._next_probe = {}
         if not self.nodes:
             self.capacity = 0
             self._slots = []
@@ -821,6 +1144,32 @@ class _GraphObservationArena:
             else os.environ.get("TI_GRAPH_OBSERVATION_SLOTS", "4")
         )
         self.capacity = _graph_slot_capacity(configured, "TI_GRAPH_OBSERVATION_SLOTS")
+        # The pinned CUDA tail is already one contiguous packet. Keep the
+        # same byte order on host-visible and diagnostic copy paths. Native
+        # endianness without alignment matches the concatenated device arrays.
+        self._decoders = []
+        self._spans = []
+        offset = 0
+        for node in self.nodes:
+            start = offset
+            fields = []
+            names = []
+            for _, dtype, group in node._groups:
+                scalar = np.dtype(to_numpy_type(dtype))
+                # NumPy may use native long for 64-bit integers on LP64.
+                code = scalar.char
+                if code in "lL" and scalar.itemsize == 8:
+                    code = "q" if code == "l" else "Q"
+                fields.append(f"{len(group)}{code}")
+                names.extend(group)
+                size = len(group) * scalar.itemsize
+                self._spans.append(slice(offset, offset + size))
+                offset += size
+            decoder = struct.Struct("=" + "".join(fields))
+            if decoder.size != offset - start:
+                raise TaichiRuntimeError("Inconsistent Graph observation scalar layout")
+            self._decoders.append((node.name, tuple(names), decoder, start))
+        self._packet_bytes = offset
         self._slots = []
         self._next_sequence = 1
         self._allocations = 0
@@ -831,18 +1180,31 @@ class _GraphObservationArena:
         self._lock = threading.Lock()
 
     def _new_slot(self):
-        bindings = {}
-        payload_bytes = 0
-        for node in self.nodes:
-            node_bindings, node_bytes = node.allocate_snapshot_buffers(
-                completion_attached=(
-                    self.readback_mode == "completion_attached_host_visible"
+        layout = self._grouped
+        grouped = layout.allocate(self.nodes) if layout is not None else None
+        if grouped is None:
+            layout = None
+            bindings = {}
+            payload_bytes = 0
+            for node in self.nodes:
+                node_bindings, node_bytes = node.allocate_snapshot_buffers(
+                    completion_attached=(
+                        self.readback_mode == "completion_attached_host_visible"
+                    )
                 )
-            )
-            bindings[node.name] = node_bindings
-            payload_bytes += node_bytes
+                bindings[node.name] = node_bindings
+                payload_bytes += node_bytes
+            if payload_bytes != self._packet_bytes:
+                raise TaichiRuntimeError("Inconsistent Graph observation packet size")
+            sources = tuple(storage.arr for buffers in bindings.values() for storage in buffers.values())
+        else:
+            bindings, sources = grouped
+            payload_bytes = self._packet_bytes
         slot = {
+            "index": len(self._slots),
             "bindings": bindings,
+            "sources": sources,
+            "layout": layout,
             "payload_bytes": payload_bytes,
             "state": None,
             "cuda_readback": (
@@ -853,20 +1215,49 @@ class _GraphObservationArena:
                 else None
             ),
         }
+        if self._next_probe:
+            # Transfer both the address and any outstanding idle use.
+            # A capture may pack here immediately, but cannot write the
+            # scratch until its own completion check succeeds.
+            slot.update(self._next_probe)
+            self._next_probe = {}
         self._slots.append(slot)
         self._allocations += 1
         return slot
 
-    def acquire(self):
+    def require_attached_readback(self):
+        if not self.readback_mode.startswith("completion_attached_"):
+            raise TaichiRuntimeError(
+                "Latest observations require completion-attached readback"
+            )
+
+    def _free_slot(self, capture_version):
+        # Slots have independent recordings. Reordering a batch of
+        # published bindings need not record every shape in every slot.
+        # Never wait, reclaim, or allocate to honor a preference. A free
+        # packet can still have outstanding scratch use on an idle replay.
+        first = None
+        for slot in self._slots:
+            if slot["state"] is not None:
+                continue
+            if capture_version is None:
+                return slot
+            if first is None:
+                first = slot
+            previous = slot.get("capture_version")
+            if previous is not None and previous() is capture_version and "probe_use" not in slot:
+                return slot
+        return first
+
+    def acquire(self, *, latest=False, capture_version=None):
         if not self.nodes:
             return None
+        if latest:
+            self.require_attached_readback()
         while True:
             with self._lock:
                 allocated = False
-                slot = next(
-                    (item for item in self._slots if item["state"] is None),
-                    None,
-                )
+                slot = self._free_slot(capture_version)
                 if slot is None and len(self._slots) < self.capacity:
                     slot = self._new_slot()
                     allocated = True
@@ -877,64 +1268,148 @@ class _GraphObservationArena:
                     self._next_sequence += 1
                     slot["state"] = state
                     return _GraphObservationArenaLease(state)
-                oldest = min(
-                    (item["state"] for item in self._slots),
-                    key=lambda state: state.sequence,
-                )
-            oldest.make_reusable()
+                states = tuple(item["state"] for item in self._slots)
+            # State methods may re-enter _release(). Never call them under
+            # the arena lock, including when a ticket is read concurrently.
+            # A dropped ticket can finish after discard(). Prefer its free
+            # capacity to copying or losing a live result. The flag is only
+            # a hint; try_reclaim rechecks ownership and the fence under lock.
+            if any(state._discarded and state.try_reclaim() for state in states):
+                continue
+            if latest:
+                # Exact tickets cannot be reclaimed for display. In
+                # particular, never join an exact reader's host copy.
+                displays = (state for state in states if state.latest)
+                for previous in sorted(displays, key=lambda item: item.sequence):
+                    if previous.can_replace_display():
+                        with self._lock:
+                            state = _GraphObservationState(self, previous._slot, self._next_sequence)
+                            self._next_sequence += 1
+                        return _GraphObservationArenaLease(state, previous)
+                return None
+            else:
+                oldest = min(states, key=lambda item: item.sequence)
+                if oldest.make_reusable(preserve_display=True, wait_for_reader=False):
+                    continue
+                # The oldest packet is being read. Only displace a peer
+                # that is already complete, preserving its bytes as usual.
+                # Saturation still requires backpressure if none is ready.
+                for state in states:
+                    if state is oldest or not state._attached:
+                        continue
+                    completion = state._completion
+                    if completion is not None and not completion.done():
+                        continue
+                    if state.make_reusable(preserve_display=True, wait_for_reader=False):
+                        break
+                else:
+                    if not self._wait_for_any_reader():
+                        oldest.make_reusable(preserve_display=True)
 
-    def _slot_sources(self, slot):
-        return [
-            storage.arr
-            for node in self.nodes
-            for storage in slot["bindings"][node.name].values()
-        ]
+    def _wait_for_any_reader(self):
+        # Only host readers can release all these slots. Subscribe under
+        # the same lock as release and failure notification. Never wait on
+        # this condition for a device fence or an unread ticket.
+        with self._lock:
+            if any(slot["state"] is None or slot["state"]._released for slot in self._slots):
+                return True
+            if not all(slot["state"]._reading for slot in self._slots):
+                return False
+            if self._reader_progress is None:
+                self._reader_progress = threading.Condition(self._lock)
+            self._reader_progress.wait()
+            return True
 
-    def _slot_hosts(self, slot):
-        sources = []
-        hosts = []
-        host_groups = {}
-        for node in self.nodes:
-            node_hosts = {}
-            for key, storage in slot["bindings"][node.name].items():
-                host = np.empty(
-                    shape=storage.arr.total_shape(),
-                    dtype=to_numpy_type(storage.dtype),
-                )
-                sources.append(storage.arr)
-                hosts.append(host)
-                node_hosts[key] = host
-            host_groups[node.name] = node_hosts
-        return sources, hosts, host_groups
+    def _read_failed(self):
+        with self._lock:
+            if self._reader_progress is not None:
+                self._reader_progress.notify()
+
+    def available_probe(self, *, allow_first_use=False, allow_unpacked=False):
+        # A ticket owns the packed bytes, not the inputs to the pack.
+        # Never consume display capacity or force readback just to reuse
+        # an existing scalar. The Graph lifecycle lock excludes a new
+        # submission. A concurrent ticket read may release the state but
+        # cannot change its attached completion. Do not take its read lock.
+        # Captures fill from the front, so prefer the last available frame.
+        # A fixed sampling interval may always capture on the canonical
+        # lane, so no slot has scratch yet. On first contention a slot
+        # without a probe can supply a new, independent address even if
+        # its packed result is still pending. Never grow the arena here.
+        if allow_first_use and self._slots and not any("probe" in slot for slot in self._slots):
+            return self._slots[-1]
+        for slot in reversed(self._slots):
+            if "probe" not in slot or not _probe_available(slot):
+                continue
+            state = slot["state"]
+            if state is not None:
+                if not state._attached:
+                    continue
+                completion = state._completion
+                if completion is not None and not completion.done():
+                    continue
+            return slot
+        # Before any capture, borrow just the first slot's scratch.
+        # Once a packet exists only use materialized slots.
+        if allow_unpacked and not self._slots and _probe_available(self._next_probe):
+            return self._next_probe
+        return None
+
+    def retire_latest(self):
+        # No future acquire or poll will break these slot/state cycles. Drain
+        # only Graph-owned samples, leaving exact results for their tickets.
+        with self._lock:
+            states = tuple(
+                slot["state"] for slot in self._slots
+                if slot["state"] is not None and slot["state"].latest
+            )
+        # An unsampled use has no observation state for close to drain.
+        borrowed = [slot["probe_use"] for slot in (*self._slots, self._next_probe) if "probe_use" in slot]
+        if states or borrowed:
+            program = impl.get_runtime().prog
+            if program is not None and not program._runtime_has_fatal_fault():
+                for completion in borrowed:
+                    if not completion.done():
+                        completion.wait()
+                for state in states:
+                    state.make_reusable()
 
     def _enqueue_slot(self, slot):
         impl.get_runtime().prog._enqueue_cuda_graph_observation_readback(
-            slot["cuda_readback"], self._slot_sources(slot)
+            slot["cuda_readback"], slot["sources"]
         )
 
     def _read_slot(self, slot, *, tail_readback_attached=False):
-        sources, hosts, host_groups = self._slot_hosts(slot)
+        # Spill only completed bytes on saturation. The ticket owns its
+        # packet independently of the slot, even after Graph.close().
+        packet = bytearray(self._packet_bytes)
+        layout = slot["layout"]
         program = impl.get_runtime().prog
-        if self.readback_mode == "completion_attached_host_visible":
-            program._copy_host_readable_graph_observations_to_host(sources, hosts)
-        elif (
-            self.readback_mode == "completion_attached_pinned_copy"
-            and tail_readback_attached
-        ):
-            program._copy_cuda_graph_observation_readback_to_host(
-                slot["cuda_readback"], hosts
-            )
+        if self.readback_mode == "completion_attached_pinned_copy" and tail_readback_attached:
+            program._copy_cuda_graph_observation_readback_to_host(slot["cuda_readback"], (packet,))
         else:
-            program.copy_graph_observations_to_host(sources, hosts)
-        result = {
-            node.name: node.decode_snapshot(host_groups[node.name])
-            for node in self.nodes
-        }
-        byte_count = sum(host.nbytes for host in hosts)
+            view = memoryview(packet)
+            hosts = [view[span] for span in (layout.spans if layout is not None else self._spans)]
+            if self.readback_mode == "completion_attached_host_visible":
+                program._copy_host_readable_graph_observations_to_host(slot["sources"], hosts)
+            else:
+                program.copy_graph_observations_to_host(slot["sources"], hosts)
+        if layout is not None and layout.order:
+            view = memoryview(packet)
+            result = b"".join(view[span] for span in layout.order)
+        else:
+            result = bytes(packet)
         with self._lock:
             self._materializations += 1
-            self._host_readback_bytes += byte_count
+            self._host_readback_bytes += len(result)
         return result
+
+    def _decode(self, packet):
+        # Return independent mappings even for repeated reads of one ticket.
+        return {
+            batch: dict(zip(names, decoder.unpack_from(packet, offset)))
+            for batch, names, decoder, offset in self._decoders
+        }
 
     def _record_wait(self):
         with self._lock:
@@ -944,6 +1419,8 @@ class _GraphObservationArena:
         with self._lock:
             if slot["state"] is state:
                 slot["state"] = None
+                if self._reader_progress is not None:
+                    self._reader_progress.notify()
 
     @property
     def stats(self):
@@ -952,7 +1429,9 @@ class _GraphObservationArena:
                 "materialized": bool(self._slots),
                 "capacity": self.capacity if self.nodes else 0,
                 "slots": len(self._slots),
-                "reserved_bytes": sum(slot["payload_bytes"] for slot in self._slots),
+                "reserved_bytes": self._next_probe.get("probe_bytes", 0) + sum(
+                    slot["payload_bytes"] + slot.get("probe_bytes", 0) for slot in self._slots
+                ),
                 "allocations": self._allocations,
                 "reuses": self._reuses,
                 "waits": self._waits,
@@ -975,6 +1454,28 @@ def _pack_structured_submission_telemetry(
     destination[offset] = predicate[impl.static([0] * len(predicate.shape))]
     destination[offset + 1] = counter[impl.static([0] * len(counter.shape))]
     destination[offset + 2] = status[impl.static([0] * len(status.shape))]
+
+
+@kernel_impl.kernel
+def _pack_predicate_telemetry(
+    predicate: ndarray_type.ndarray(dtype=i32),
+    status: ndarray_type.ndarray(dtype=i32),
+    destination: ndarray_type.ndarray(dtype=i32, ndim=1),
+    offset: i32,
+    begin: i32,
+):
+    destination[offset] = predicate[impl.static([0] * len(predicate.shape))]
+    destination[offset + 2] = status[impl.static([0] * len(status.shape))]
+    if begin:
+        # Initialize both counter words. The gated body writes directly
+        # into this ticket's final word, including across Vulkan chunks.
+        destination[offset + 1] = 0
+        destination[offset + 4] = 0
+
+
+@kernel_impl.kernel
+def _count_graph_iteration(destination: ndarray_type.ndarray(dtype=i32, ndim=1), index: i32):
+    destination[index] += 1
 
 
 @kernel_impl.kernel
@@ -1079,6 +1580,7 @@ def _structured_submission_metadata(node):
         "name": node.name,
         "path_id": node.region_path,
         "control_depth": node.control_depth,
+        "repeated_by_parent": node._repeated_by_parent,
         "backend": backend,
         "lowering": lowering,
         "max_iterations": node.max_iterations,
@@ -1263,6 +1765,11 @@ class _GraphStructuredTelemetryRecorder:
 
     def _capture(self, index, node, context, phase):
         predicate = self._control_value(context, node.predicate, "predicate")
+        if node._predicate_submission:
+            status = self._control_value(context, node.status, "status") if node.status is not None else predicate
+            offset = index * self._VALUES_PER_REGION + phase * self._VALUES_PER_PHASE
+            _pack_predicate_telemetry(predicate, status, self._storage, offset, int(phase == 0))
+            return
         counter = self._control_value(context, node.counter, "counter")
         status = (
             self._control_value(context, node.status, "status")
@@ -1507,7 +2014,11 @@ class _GraphStructuredTelemetryArena:
             return
         sources = {}
         for node in self.nodes:
-            names = (node.predicate, node.counter, node.status or node.counter)
+            if node._predicate_submission:
+                node.prepare_counted_submission()
+                names = (node.predicate, node.status or node.predicate)
+            else:
+                names = (node.predicate, node.counter, node.status or node.counter)
             if arguments is not None:
                 inputs = tuple(arguments[name] for name in names)
             else:
@@ -1526,7 +2037,10 @@ class _GraphStructuredTelemetryArena:
                     if rank not in sources:
                         sources[rank] = ScalarNdarray(i32, (1,) * rank)
                 inputs = tuple(sources[ranks[name]] for name in names)
-            _pack_structured_submission_telemetry._primal.ensure_compiled(*inputs, destination, 0)
+            if node._predicate_submission:
+                _pack_predicate_telemetry._primal.ensure_compiled(*inputs, destination, 0, 1)
+            else:
+                _pack_structured_submission_telemetry._primal.ensure_compiled(*inputs, destination, 0)
         if any(item["count_source"] == "device_extent" for item in self._bounded_sources()):
             extent_state = ScalarNdarray(i32, (2,))
             _pack_bounded_pipeline_telemetry._primal.ensure_compiled(
@@ -1621,7 +2135,7 @@ class _GraphStructuredTelemetryArena:
             gpu_region_available = bool(gpu_region["available"])
             control_depth = int(metadata["control_depth"])
             logical_invocations = 1
-            if control_depth > 1:
+            if metadata["repeated_by_parent"]:
                 parent_regions = tuple(
                     region
                     for region in regions
@@ -4644,6 +5158,7 @@ def _execution_report(
     internal_storage_stats=None,
     provider_memory=(),
     storage_pools=(),
+    submitted_device_control=False,
 ):
     flat_backend_stats = tuple(_flatten_backend_stats(backend_stats))
     segments = []
@@ -4655,11 +5170,14 @@ def _execution_report(
                 "unavailable"
                 if lifecycle_state != "ready"
                 else (
-                    "asynchronous_snapshot"
+                    ("snapshot_skipped" if node.get("skipped") else "asynchronous_snapshot")
                     if kind == "observation"
                     else (
+                        # A successful GPU submit required every control
+                        # child to use a device route. The container itself
+                        # does not imply a single replay or a host decision.
                         "portable_host_control"
-                        if kind == "structured_sequence"
+                        if kind == "structured_sequence" and not submitted_device_control
                         else (
                             "native_replay"
                             if instance_kind
@@ -4669,6 +5187,8 @@ def _execution_report(
                     )
                 )
             )
+            if lifecycle_state == "ready" and kind in ("while", "structured_sequence"):
+                path = node.get("control_path", path)
             segments.append(
                 GraphExecutionSegmentReport(
                     node_index=index,
@@ -4683,8 +5203,8 @@ def _execution_report(
                     fallback_reason=(
                         lifecycle_state if lifecycle_state != "ready" else "none"
                     ),
-                    backend_graph_path=False,
-                    backend_replay_path=False,
+                    backend_graph_path=path in _BACKEND_GRAPH_PATHS,
+                    backend_replay_path=path in _BACKEND_REPLAY_PATHS,
                     zero_arg_eligible=False,
                     persistent_argument_bytes=0,
                     persistent_bounded_control_bytes=0,
@@ -4723,16 +5243,21 @@ def _execution_report(
         )
         stats_cursor += 1
         known_dispatches = int(stats.get("known_compiled_dispatches", 0))
+        expected_dispatches = stats.get(
+            "variant_physical_dispatches",
+            node.get("physical_dispatch_count", node["dispatch_count"]),
+        )
         tasks = (
             int(stats.get("known_compiled_tasks", 0))
-            if known_dispatches
-            == node.get("physical_dispatch_count", node["dispatch_count"])
+            if known_dispatches == expected_dispatches
             else None
         )
         backend = stats.get("backend", "none")
         if backend == "none":
             backend = _backend_name(arch)
         path = stats.get("last_path", "none")
+        if path == "snapshot_skipped":
+            tasks = 0
         if lifecycle_state != "ready":
             path = "unavailable"
         elif path == "none" and tasks is not None:
@@ -5039,18 +5564,81 @@ class _NativeReplayExecutable:
             node.run(context, temporaries)
 
 
+@dataclass(frozen=True)
+class _PublicationVariant:
+    compiled_graph: object
+    disjoint_pairs: tuple
+    skipped_indices: frozenset
+
+    @property
+    def skipped(self):
+        return len(self.skipped_indices)
+
+
+class _PublicationGuard:
+    """Certify one binding frame before entering the submission transaction."""
+
+    def __init__(self, pairs):
+        self.pairs = tuple(sorted(set(pairs)))
+        self._tokens = None
+
+    def admits(self, arguments):
+        # Cache only successful proofs for ordinary immutable allocations.
+        # Views can change owner or byte range. Re-describe those every time.
+        tokens = []
+        arrays = []
+        for extent, writer in self.pairs:
+            state = arguments[extent].state
+            value = arguments[writer]
+            if value is state:
+                return False
+            if type(value) is ScalarNdarray and value.grad is None:
+                tokens.extend((state._runtime_binding_token, value._runtime_binding_token))
+            elif not isinstance(value, DenseNdarrayView):
+                return False
+            arrays.append((state, value))
+        stable = len(tokens) == 2 * len(arrays) and None not in tokens
+        if stable and self._tokens == tokens:
+            return True
+        for state, value in arrays:
+            try:
+                left, right = describe_storage(state), describe_storage(value)
+                if (
+                    validate_storage_owner(left) != "kNone"
+                    or validate_storage_owner(right) != "kNone"
+                    or analyze_storage_alias(left, right) != "kProvenDisjoint"
+                ):
+                    return False
+            except (TypeError, ValueError, RuntimeError):
+                return False
+        if stable:
+            self._tokens = tokens
+        return True
+
+
 class _CGraphJITExecutable:
-    def __init__(self, compiled_graph):
+    def __init__(self, compiled_graph, publication_variant=None):
         self.compiled_graph = compiled_graph
         self._jit_cache = _ti_core.CompiledGraphJITCache()
+        self.publication_variant = publication_variant
+        self._publication_cache = None
+        self._publication_selected = False
 
     def prewarm(self):
         return self
 
     def run(self, context, temporaries=None):
-        self.compiled_graph.jit_run_cached(
-            context.compile_config(), context.flattened_args(), self._jit_cache
-        )
+        args = context.flattened_args(getattr(self, "recording_runtime_arg_names", None))
+        if self.publication_variant is not None and context.reuse_publications:
+            if self._publication_cache is None:
+                self._publication_cache = _ti_core.CompiledGraphJITCache()
+            self.publication_variant.compiled_graph.jit_run_cached(
+                context.compile_config(), args, self._publication_cache
+            )
+            self._publication_selected = True
+            return
+        self.compiled_graph.jit_run_cached(context.compile_config(), args, self._jit_cache)
+        self._publication_selected = False
 
     def run_cuda_concurrent_batch(self, context):
         self.compiled_graph.jit_run_cached_cuda_concurrent_batch(
@@ -5058,18 +5646,49 @@ class _CGraphJITExecutable:
         )
 
     def invalidate_runtime(self, preserve_executables=False):
-        if preserve_executables:
-            self._jit_cache.retire_snode_tree_runtime_state()
+        for cache in (self._jit_cache, self._publication_cache):
+            if cache is not None:
+                if preserve_executables:
+                    cache.retire_snode_tree_runtime_state()
+                else:
+                    cache.clear_runtime_state()
+
+    def _selected_stats(self, diagnostic):
+        ordinary = self._jit_cache._debug_graph_stats(diagnostic)
+        if self._publication_cache is None:
+            return ordinary
+        reused = self._publication_cache._debug_graph_stats(diagnostic)
+        if self._publication_selected:
+            variant = self.publication_variant
+            result, other = reused, ordinary
+            result["publication_prepare_skips"] = variant.skipped
+            result["variant_physical_dispatches"] = variant.compiled_graph._composer_stats[
+                "physical_dispatches"
+            ]
         else:
-            self._jit_cache.clear_runtime_state()
+            result, other = ordinary, reused
+        return self._include_other_cache(result, other)
+
+    @staticmethod
+    def _include_other_cache(result, other):
+        # Task topology describes the last route. Both caches can retain
+        # storage after rebinding. Per-route counters cannot then be complete.
+        if other["known_compiled_dispatches"]:
+            result["diagnostics_counters_complete"] = False
+        for field in (
+            "known_persistent_argument_bytes", "known_deferred_host_argument_bytes",
+            "known_bounded_control_bytes",
+        ):
+            result[field] += other[field]
+        return result
 
     @property
     def debug_graph_stats(self):
-        return self._jit_cache._debug_graph_stats()
+        return self._selected_stats(True)
 
     @property
     def snapshot_graph_stats(self):
-        return self._jit_cache._debug_graph_stats(False)
+        return self._selected_stats(False)
 
 
 class _GraphRunContext:
@@ -5093,7 +5712,9 @@ class _GraphRunContext:
         *,
         flattened_args=None,
         native_actions=None,
+        reuse_publications=False,
     ):
+        self.reuse_publications = reuse_publications
         if flattened_args is not None and fixed_args:
             raise TaichiRuntimeError(
                 "A preflattened Graph binding frame cannot be merged with fixed bindings"
@@ -5325,6 +5946,13 @@ class _GraphRunContext:
                             "on CPU, CUDA, and Vulkan"
                         )
                     view = v if isinstance(v, DenseNdarrayView) else ndarray_view(v)
+                    # Managed CUDA imports are replay-only. Asking for capture
+                    # first would raise on every one-shot borrow.
+                    if getattr(view, "_cuda_dlpack", False):
+                        flattened[k] = (
+                            view, view._runtime_storage_argument("graph_replay", "replay")
+                        )
+                        continue
                     try:
                         runtime_argument = view._runtime_storage_argument(
                             ndarray_consumer, ndarray_mode
@@ -5360,7 +5988,7 @@ def _recordable_cuda_capture(action, backend):
     return recipe if isinstance(recipe, _CudaGraphCaptureRecipe) else None
 
 
-class _CompiledCGraphNode:
+class _CompiledCGraphNode(_CGraphJITExecutable):
     needs_runtime_args = True
 
     def __init__(
@@ -5379,8 +6007,9 @@ class _CompiledCGraphNode:
         recipe_operations=(),
         recording_operations=(),
         parallel_dispatch_groups=(),
+        publication_variant=None,
     ):
-        self.compiled_graph = compiled_graph
+        super().__init__(compiled_graph, publication_variant)
         self.dispatch_count = dispatch_count
         composer_stats = dict(getattr(compiled_graph, "_composer_stats", {}))
         self.physical_dispatch_count = int(
@@ -5477,28 +6106,6 @@ class _CompiledCGraphNode:
         self.snode_tree_dependencies = frozenset(
             dependency[:2] for dependency in self.snode_tree_dependency_info
         )
-        self._jit_cache = _ti_core.CompiledGraphJITCache()
-
-    def run(self, context, temporaries=None):
-        self.compiled_graph.jit_run_cached(
-            context.compile_config(),
-            context.flattened_args(self.recording_runtime_arg_names),
-            self._jit_cache,
-        )
-
-    def invalidate_runtime(self, preserve_executables=False):
-        if preserve_executables:
-            self._jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._jit_cache.clear_runtime_state()
-
-    @property
-    def debug_graph_stats(self):
-        return self._jit_cache._debug_graph_stats()
-
-    @property
-    def snapshot_graph_stats(self):
-        return self._jit_cache._debug_graph_stats(False)
 
     @property
     def debug_info(self):
@@ -5791,6 +6398,1130 @@ def _observation_pack_batch_kernel(dtypes, indices):
     return pack_snapshot_batch
 
 
+def _ordered_submission_nodes(nodes):
+    """Visit ordered sequence children without crossing any control boundary."""
+    for node in nodes:
+        if isinstance(node, _CompiledSequentialRegionNode):
+            yield from _ordered_submission_nodes(node.nodes)
+        else:
+            yield node
+
+
+def _snapshot_dispatch_effects(node):
+    effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+    if any(ir.opaque for ir in effects):
+        # Sequential action runs retain their conservative definition
+        # IR. Recover effects locally only for one-to-one recorded
+        # kernels, without changing the selected recipe or control IR.
+        sources = getattr(node.compiled_graph, "_physical_jit_execution_sources", ())
+        if len(sources) == node.dispatch_count and all(
+            source[0] == "dispatch" and source[1] is dispatch.kernel
+            and [a.name for a in source[2]] == [a.name for a in dispatch.args]
+            for source, dispatch in zip(sources, node.recording_dispatches)
+        ):
+            effects = _compiled_dispatch_ir_nodes(node.compiled_graph, effects)
+    return effects
+
+
+def _fresh_branch_selector(node, candidates, prove):
+    """Recognize a private decision written in full before packet generation."""
+    if getattr(node, "_vulkan_branch", None) is None:
+        return None
+    name = node.predicate if isinstance(node, _CompiledIfGraphNode) else node.selector
+    if name not in candidates or name in node._native_branches.recording_runtime_arg_names:
+        return None
+    # A full store by the final classifier cannot justify rotating an
+    # address already consumed by preparation, even inside a loop.
+    if any(name in part.recording_runtime_arg_names for part in node._ordered_condition[:-1]):
+        return None
+    condition = node._submission_condition
+    if (not _plain_snapshot_segment(condition) or condition.publication_variant is not None
+            or condition.dispatch_count != 1):
+        return None
+    dispatch, = condition.recording_dispatches
+    indices = [i for i, arg in enumerate(dispatch.args) if arg.name == name]
+    if len(indices) != 1 or not prove(dispatch.kernel, indices):
+        return None
+    return name
+
+
+def _snapshot_control_reads(node, names):
+    """Prove reads of an earlier scalar definition at a control boundary."""
+    if not names or node._has_nested_control:
+        return set()
+    if isinstance(node, _CompiledWhileGraphNode):
+        if not node.max_iterations:
+            packets = (node._condition,)
+        elif node._vulkan_structured is not None:
+            packets = (node._vulkan_structured,)
+        else:
+            # CUDA runs the entry check, then zero or more copies of
+            # the body and check. Inspect both even on a zero-trip input.
+            packets = (node._condition, node._chunks.get(1))
+        # These have additional backend uses outside the dispatch effects.
+        candidates = names.difference((node.predicate, node.counter, node.status, *node.carried_state))
+    elif getattr(node, "_vulkan_branch", None) is not None:
+        # Only accept inputs confined to the condition. The indirect
+        # sequence includes the selector, packet writers and every arm.
+        packets = (node._condition,)
+        candidates = names.difference(node._vulkan_branch.recording_runtime_arg_names)
+    else:
+        return set()
+    return _snapshot_packet_reads(packets, candidates)
+
+
+def _snapshot_arm_reads(node, names):
+    """Retain a pre-branch definition for any possible arm, including default."""
+    arms = getattr(node, "_native_branches", None)
+    if not names or arms is None:
+        return set()
+    # Inspect all source arms before insertion of Vulkan gates. The
+    # selector also has an implicit backend use outside these dispatches.
+    selector = node.predicate if isinstance(node, _CompiledIfGraphNode) else node.selector
+    candidates = (names & arms.recording_runtime_arg_names) - {selector}
+    reads = _snapshot_packet_reads((arms,), candidates)
+    shared = reads & node._condition.recording_runtime_arg_names
+    if not shared:
+        return reads
+
+    # A value can drive the decision and feed the selected arm. Every
+    # prefix segment that touches it must agree, including loop bodies
+    # even when the current input takes zero iterations.
+    proved = set()
+    for part in node._ordered_condition or (node._condition,):
+        used = shared & part.recording_runtime_arg_names
+        if not used:
+            continue
+        if isinstance(part, _CompiledWhileGraphNode):
+            verified = _snapshot_control_reads(part, used)
+        else:
+            verified = _snapshot_packet_reads((part,), used)
+        reads.difference_update(used - verified)
+        proved.update(verified)
+    return reads - (shared - proved)
+
+
+def _snapshot_packet_reads(packets, candidates):
+    if not candidates:
+        return set()
+    seen = set()
+    for packet in packets:
+        if not _plain_snapshot_segment(packet) or packet.publication_variant is not None:
+            return set()
+        effects = _snapshot_dispatch_effects(packet)
+        if len(effects) != packet.dispatch_count:
+            return set()
+        for dispatch, ir in zip(packet.recording_dispatches, effects):
+            for arg in dispatch.args:
+                if arg.name in candidates:
+                    if not _snapshot_reads_only(ir, arg.name):
+                        return set()
+                    seen.add(arg.name)
+    return seen
+
+
+def _snapshot_reads_only(ir, name):
+    accesses = [e for e in ir.effects if e.resource == name]
+    return not ir.opaque and bool(accesses) and all(
+        e.runtime_bound and e.access == GraphAccess.READ for e in accesses
+    )
+
+
+def _snapshot_write_targets(dispatch, ir, private, prove):
+    """A joint reduction is indivisible. Prove every output together."""
+    outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
+    if (not outputs or not outputs <= private or ir.opaque
+            or any(not e.runtime_bound for e in ir.effects)
+            or any(effect != "atomic" for effect in ir.side_effects)):
+        return set()
+    indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
+    if len(indices) != len(outputs) or {dispatch.args[i].name for i in indices} != outputs:
+        return set()
+    return outputs if prove(dispatch.kernel, indices) else set()
+
+
+def _snapshot_scalar_phases(name, events, targets, pinned_inputs):
+    """Split an ordered private scalar only at proven complete definitions.
+
+    A snapshot and each reader see the preceding definition. Keep reader
+    identities so a display-only chain can release just the definitions it
+    consumed. A missing proof invalidates the entire split.
+    """
+    readers = {}
+    sampled = set()
+    current = None
+    carried = False
+    for kind, dispatch, ir in events:
+        if kind == "define":
+            current = id(dispatch)
+            if current in readers or name not in targets(dispatch, ir):
+                return None
+            readers[current] = set()
+        elif current is None:
+            # A leading read (including a snapshot) consumes the last
+            # definition of the preceding submission, not a later write.
+            carried = True
+        elif kind == "observe":
+            sampled.add(current)
+        else:
+            # A possible control read never belongs to an optional dispatch.
+            readers[current].add(id(dispatch) if dispatch is not None else None)
+    if carried:
+        if current is None:
+            return None
+        # The next invocation can have a different capture policy. Keep
+        # the final store even on idle steps and never move the address.
+        # Earlier complete definitions still have their own reader sets.
+        readers[current].add(None)
+        pinned_inputs.add(name)
+    return {key: users for key, users in readers.items() if key in sampled or users}
+
+
+def _fixed_snapshot_parameter(arg, fixed):
+    # A constant bound at construction needs no per-submit argument
+    # validation. Keep public scalars and mismatched declarations live.
+    if arg.tag != ArgKind.SCALAR:
+        return False
+    value = fixed.get(arg.name)
+    dtype = str(arg.dtype())
+    if type(value) is int:
+        return dtype == "i32" and -(1 << 31) <= value < (1 << 31)
+    return type(value) is float and dtype == "f32" and abs(value) <= float(np.finfo(np.float32).max)
+
+
+def _snapshot_only_dispatches(spec, *, fresh=None, omitted=(), replay_readers=False):
+    """Return elidable producers and separately mark fresh private storage.
+
+    Only snapshot dependencies are candidates for elision. A mandatory
+    intermediate may use the capture's frame without being read back.
+    """
+    prove = getattr(_ti_core, "_graph_overwrites_snapshot_scalars", None)
+    if prove is None or not spec.fixed_runtime_args:
+        return set()
+
+    # Materialization shares allocations by declaration identity. An alias
+    # under another internal name invalidates a symbol-only use count.
+    # Equal immutable launch constants do not alias scalar storage.
+    arrays = [v for v in spec.fixed_runtime_args.values() if isinstance(v, _GraphInternalNdarraySpec)]
+    if len({id(v) for v in arrays}) != len(arrays):
+        return set()
+    private = {
+        name for name, storage in spec.fixed_runtime_args.items()
+        if isinstance(storage, GraphOwnedNdarray) and not storage.shape
+    }
+    # Count every occurrence, including opaque readers and repeated bindings.
+    # Any observation before a write can expose the previous invocation.
+    first_snapshot = {}
+    vulkan_control = spec.structured_control_count > 0 and impl.current_cfg().arch == _ti_core.Arch.vulkan
+    sampled_control = spec.structured_control_count == 1 or (
+        spec.structured_control_count == 2 and spec.structured_while_count == 1
+        and spec.telemetry_loops[0].masked_execution
+    )
+    # A mandatory reader rules out elision, but need not keep the previous
+    # invocation's allocation live. Track first use separately from liveness.
+    first_use = {}
+    non_readers = set()
+    # Apply the same overwrite proof to plain, guarded and conditional
+    # schedules. A control use without read-only evidence removes the
+    # scalar below, including every use inside an ordered decision.
+    phases = {name: [] for name in private} if fresh is not None else {}
+    selectors = set()
+    pinned_inputs = set()
+    arm_inputs = set()
+    checked = {}
+    uses = {}
+    records = []
+    for position, node in enumerate(_ordered_submission_nodes(spec.nodes)):
+        if isinstance(node, _CompiledObservationGraphNode):
+            for name in node.runtime_arg_names:
+                first_snapshot.setdefault(name, position)
+                if name in phases:
+                    phases[name].append(("observe", None, None))
+            continue
+        if _is_structured_control_node(node):
+            # Every possible use keeps the producer live. Only a proved
+            # read after a definition can share that invocation's frame.
+            names = node.recording_runtime_arg_names
+            # The condition prefix always executes, including each initial
+            # loop check. A body or an arm may never validate its arguments.
+            # Retain the binding object identity, not just its public name.
+            for part in getattr(node, "_ordered_condition", ()):
+                source = part._condition if isinstance(part, _CompiledWhileGraphNode) else part
+                if _plain_snapshot_segment(source):
+                    for item in source.recording_dispatches:
+                        for arg in item.args:
+                            checked.setdefault(id(arg), position)
+            if phases:
+                selector = _fresh_branch_selector(node, phases.keys() - first_snapshot.keys(), prove)
+                if selector is not None:
+                    selectors.add(selector)
+            inputs = names & first_use.keys() & phases.keys()
+            reads = _snapshot_control_reads(node, inputs)
+            arm_reads = _snapshot_arm_reads(node, inputs)
+            # A condition or a possibly untaken arm can be the first
+            # reader of the preceding submission. Check those arguments
+            # separately so an unknown one cannot weaken an existing proof.
+            leading = (names & phases.keys()) - first_use.keys()
+            carried = _snapshot_control_reads(node, leading) | _snapshot_arm_reads(node, leading)
+            # The Vulkan gates use only the selector and launch shapes.
+            # A scalar read by the original arms can follow its definition
+            # if the entire choice is recorded with that same frame.
+            pinned = set(carried)
+            if vulkan_control and getattr(node, "_vulkan_branch", None) is not None:
+                arm_inputs.update(arm_reads)
+            else:
+                pinned.update(arm_reads)
+            if not vulkan_control:
+                pinned.update(reads)
+            pinned_inputs.update(pinned)
+            non_readers.update(pinned)
+            reads.update(arm_reads, carried)
+            for name in names:
+                if name not in reads:
+                    non_readers.add(name)
+                    phases.pop(name, None)
+                elif name in phases:
+                    phases[name].append(("read", None, None))
+                uses[name] = uses.get(name, 0) + 1
+            continue
+        effects = _snapshot_dispatch_effects(node)
+        for dispatch, ir in zip(node.recording_dispatches, effects):
+            records.append((position, dispatch, ir))
+            for arg in dispatch.args:
+                name = arg.name
+                if name in private:
+                    read = _snapshot_reads_only(ir, name)
+                    if name not in first_use:
+                        first_use[name] = dispatch
+                    elif first_use[name] is dispatch or not read:
+                        non_readers.add(name)
+                    if name in phases:
+                        phases[name].append(("read" if read else "define", dispatch, ir))
+                uses[name] = uses.get(name, 0) + 1
+
+    # Count before any elision. Only the branch itself may reference
+    # this selector, apart from observations after its full definition.
+    if selectors:
+        fresh.update(name for name in selectors if uses[name] == 1)
+
+    # Each native proof lowers a kernel. Share it across all outputs
+    # of this dispatch, including failed proofs.
+    targets_by_dispatch = {}
+
+    def targets(dispatch, ir):
+        key = id(dispatch)
+        if key not in targets_by_dispatch:
+            targets_by_dispatch[key] = _snapshot_write_targets(dispatch, ir, phases.keys(), prove)
+        return targets_by_dispatch[key]
+
+    # A joint dispatch may reuse one destination while each of its
+    # siblings is written just once. Account for all of their readers
+    # in the same decision, including reads after the reused value dies.
+    # A single-write sibling cannot connect to another writer. Repeated
+    # destinations are all roots, so one pass covers the entire group.
+    tracked = set()
+    for name in non_readers & phases.keys():
+        writes = [(d, ir) for kind, d, ir in phases[name] if kind == "define"]
+        if len(writes) > 1:
+            tracked.add(name)
+            for dispatch, ir in writes:
+                tracked.update(targets(dispatch, ir))
+
+    definitions = {}
+    for name in tracked:
+        split = _snapshot_scalar_phases(name, phases[name], targets, pinned_inputs)
+        if split is not None:
+            fresh.add(name)
+            for key, users in split.items():
+                definitions.setdefault(key, {})[name] = users
+
+    # Release inputs backwards from snapshots. A repeated destination
+    # needs every reader of this particular value to be optional. A write
+    # with no reader or snapshot is outside this proof.
+    needed_by_snapshot = set(first_snapshot)
+    candidates = {}
+    retained = set()
+    for position, dispatch, ir in reversed(records):
+        key = id(dispatch)
+        outputs = {e.resource for e in ir.effects if _effect_publishes_resource(e)}
+        if key in definitions:
+            readers = definitions[key]
+            if outputs == readers.keys() and all(users <= candidates.keys() for users in readers.values()):
+                candidates[key] = outputs
+        elif (
+            outputs and outputs <= private
+            and not ir.opaque
+            and all(effect.runtime_bound for effect in ir.effects)
+            and all(effect == "atomic" for effect in ir.side_effects)
+            and all(first_snapshot.get(name, position + 1) > position for name in outputs)
+        ):
+            sampled = outputs <= needed_by_snapshot
+            sole_use = all(uses.get(name) == 1 for name in outputs)
+            optional = sampled and sole_use
+            # A current reader can keep a sampled definition live without
+            # carrying its old value. CUDA can use this proof for one loop
+            # or a loop with a terminal choice. Rotation still requires an
+            # admitted recording. Vulkan also supports unsampled inputs.
+            rotate = (
+                not sole_use and fresh is not None
+                and (vulkan_control or (sampled and (sampled_control or replay_readers)))
+                and not outputs & non_readers and all(first_use.get(name) is dispatch for name in outputs)
+            )
+            indices = [i for i, arg in enumerate(dispatch.args) if arg.name in outputs]
+            overwritten = (rotate or optional) and prove(dispatch.kernel, indices)
+            if overwritten and rotate:
+                fresh.update(outputs)
+            if overwritten and optional:
+                candidates[key] = outputs
+        if key in candidates:
+            for arg in dispatch.args:
+                if arg.name in private and arg.name not in outputs:
+                    uses[arg.name] -= 1
+                    needed_by_snapshot.add(arg.name)
+        elif key not in omitted:
+            # A guarded publication can remove this prepare. It cannot
+            # vouch for validation of an idle probe's public inputs.
+            retained.update(id(arg) for arg in dispatch.args)
+
+    # Check public input validation against the final mandatory commands,
+    # regardless of where they occur. If a command must stay to validate a
+    # binding, restore its private dependencies too. Do not let two optional
+    # commands vouch for each other merely because they share an input.
+    required = set()
+    skip = set()
+    for position, dispatch, _ in reversed(records):
+        key = id(dispatch)
+        outputs = candidates.get(key)
+        if not outputs:
+            continue
+        # A reader restored for validation only restores the definition
+        # it used, never earlier or later writes to the same address.
+        if key in definitions:
+            live = any(not users <= skip for users in definitions[key].values())
+        else:
+            live = bool(outputs & required)
+        if live or any(
+            arg.name not in private and id(arg) not in retained and checked.get(id(arg), position) >= position
+            and not _fixed_snapshot_parameter(arg, spec.fixed_runtime_args)
+            for arg in dispatch.args
+        ):
+            required.update(arg.name for arg in dispatch.args if arg.name in private)
+        else:
+            skip.add(key)
+    # An ordered solve and the selected arm remain even if every plain
+    # dispatch outside the branch only computes display data.
+    if len(skip) == len(records) and not any(
+        getattr(node, "_ordered_condition", ()) for node in spec.structured_control_roots
+    ):
+        return set()
+    if fresh is not None:
+        spec._has_optional_phase = not definitions.keys().isdisjoint(skip)
+        for key in skip:
+            fresh.update(candidates[key])
+        fresh.difference_update(pinned_inputs)
+        # Keep the general proof independent of branch recording. Only
+        # the final Vulkan schedule can certify the uses in gated arms.
+        if arm_inputs:
+            spec._fresh_arm_inputs = fresh & arm_inputs
+            fresh.difference_update(arm_inputs)
+    return skip
+
+
+def _plain_snapshot_segment(node, *, allow_packets=False):
+    return not (
+        not isinstance(node, _CompiledCGraphNode)
+        or node.source_native_count
+        or node.parallel_dispatch_groups
+        or node.composer_applied_groups
+        or not node.recording_dispatches
+        or len(node.recording_dispatches) != node.dispatch_count
+        or any(
+            not isinstance(ir, DispatchNode) or ir.bounded_domain is not None
+            for ir in _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        )
+        or any(
+            (dispatch.dispatch_packet is not None and not allow_packets)
+            or any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in dispatch.args)
+            for dispatch in node.recording_dispatches
+        )
+    )
+
+
+def _generated_control_names(node):
+    branch = getattr(node, "_vulkan_branch", None)
+    names = set()
+    if branch is not None:
+        names.update(branch.fixed_runtime_args.keys() - node._native_branches.recording_runtime_arg_names
+                     - node._condition.recording_runtime_arg_names)
+    if isinstance(node, _CompiledWhileGraphNode) and node._predicate_submission and node._submission_counter:
+        names.add(node._submission_counter)
+    # A semantic parent projects the same declaration through every
+    # containing sequence, including an enclosing branch condition.
+    for _, children in node._definition_children:
+        for child in children:
+            names.update(name for name in _generated_control_names(child)
+                         if name in node.fixed_runtime_args
+                         and node.fixed_runtime_args[name] is child.fixed_runtime_args[name])
+    return names
+
+
+def _snapshot_storage_bindings(spec):
+    # Immutable arguments belong to every invocation, never to the
+    # rotating scratch frame. Keep them in the prepared binding map.
+    return {k: v for k, v in spec.fixed_runtime_args.items() if type(v) not in (int, float)}
+
+
+def _control_probe_bindings(spec):
+    """Keep branch-local packets on the canonical ordered device stream."""
+    fixed = _snapshot_storage_bindings(spec)
+    if all(isinstance(v, GraphOwnedNdarray) for v in fixed.values()):
+        return fixed
+    if impl.current_cfg().arch != _ti_core.Arch.vulkan:
+        return None
+    # Of the remaining storage, exclude only fully published nonexclusive
+    # packets generated by the lowering, never a user array.
+    generated = set()
+    for node in spec.structured_control_roots:
+        generated.update(_generated_control_names(node))
+    frame = {}
+    for name, value in fixed.items():
+        if isinstance(value, GraphOwnedNdarray):
+            frame[name] = value
+        elif name not in generated or type(value) is not _GraphInternalNdarraySpec or value.exclusive_submission:
+            return None
+    return frame
+
+
+def _optional_control_segments(spec):
+    """Map each affected segment to its ordered payload, or None for pure probes."""
+    if (
+        not spec.supports_native_structured_submission
+        or not spec.observation_count
+        or spec.native_count
+        or spec.temporary_actions
+        or spec.lifetime_leases
+        or any(node._has_nested_control and not getattr(node, "_ordered_condition", ())
+               for node in spec.structured_control_roots)
+        or getattr(spec, "_complete_recipe_id", None) is not None
+        or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+    ):
+        return {}
+    frame = _control_probe_bindings(spec)
+    if frame is None:
+        return {}
+    if not frame and (spec.publication_guard is not None or spec.exclusive_provider_submission
+                      or getattr(spec, "_storage_plans", ())):
+        return {}
+    segments = []
+    for node in _ordered_submission_nodes(spec.nodes):
+        if isinstance(node, _CompiledObservationGraphNode) or _is_structured_control_node(node):
+            continue
+        if not _plain_snapshot_segment(node) or node.publication_variant is not None:
+            return {}
+        segments.append(node)
+    spec._probe_bindings = frame
+    # Recording across an observation does not require eliding any
+    # producer. Keep this independent of the liveness proof below.
+    spec._decision_runs = _decision_runs(spec.nodes)
+    if not frame:
+        # An application can own every counter. Preserve all public writes,
+        # including the final value on submissions without a display.
+        return {}
+    return _snapshot_segment_variants(spec, segments)
+
+
+def _snapshot_segment_variants(spec, segments):
+    skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs)
+    variants = {}
+    for node in segments:
+        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        kept = [(d, ir) for d, ir in zip(node.recording_dispatches, effects) if id(d) not in skip]
+        if len(kept) == node.dispatch_count:
+            continue
+        if not kept:
+            variants[node] = None
+            continue
+        builder = _new_runtime_graph_builder(())
+        names = {arg.name for d, _ in kept for arg in d.args}
+        for dispatch, ir in kept:
+            builder.dispatch(dispatch.kernel, dispatch.args, ir.dispatch_label)
+        variants[node] = _CompiledCGraphNode(
+            builder.compile(), len(kept), names,
+            SequentialRegion(tuple(ir for _, ir in kept), name="snapshot_payload"),
+            recording_dispatches=tuple(d for d, _ in kept),
+            fixed_runtime_args={key: value for key, value in node.fixed_runtime_args.items() if key in names},
+        )
+    return variants
+
+
+def _decision_runs(nodes):
+    """Maximal ordinary runs in a submission containing a device choice."""
+    if not any(isinstance(n, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)) for n in nodes):
+        return ()
+    runs = []
+    start = 0
+    for end in range(len(nodes) + 1):
+        if end < len(nodes) and isinstance(nodes[end], (_CompiledCGraphNode, _CompiledObservationGraphNode)):
+            continue
+        run = tuple(nodes[start:end])
+        if (any(isinstance(n, _CompiledObservationGraphNode) for n in run)
+                and any(isinstance(n, _CompiledCGraphNode) for n in run)):
+            runs.append(run)
+        start = end + 1
+    if impl.current_cfg().arch == _ti_core.Arch.cuda:
+        # A separate capture before the decision delayed completion on
+        # CUDA despite cheaper host submission. Keep the existing suffix.
+        return _decision_suffix(nodes, runs)
+    return tuple(runs)
+
+
+def _decision_suffix(nodes, runs):
+    if not runs or runs[-1][-1] is not nodes[-1]:
+        return ()
+    preceding = nodes[len(nodes) - len(runs[-1]) - 1]
+    return (runs[-1],) if isinstance(preceding, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)) else ()
+
+
+@dataclass(frozen=True)
+class _VulkanChoiceRecording:
+    # Submission steps through the WHILE, including its initial condition
+    # and every repeated test. Only the following commands are combined.
+    prefix: tuple
+    commands: tuple
+
+    def capture_runs(self, steps, runs):
+        # Keep earlier top-level runs with their existing cache owners.
+        # Rebuild only the tail using this instance's _BranchArms wrapper.
+        before = [run for run in runs if run[-1] in self.prefix]
+        return (*before, steps[len(self.prefix):])
+
+
+def _vulkan_choice_recording(spec):
+    """Expand an already lowered choice for recording only, never for liveness."""
+    if (impl.current_cfg().arch != _ti_core.Arch.vulkan or impl.current_cfg().debug
+            or spec.structured_control_count not in (1, 2) or not spec._decision_runs
+            or spec.publication_guard is not None or spec.exclusive_provider_submission
+            or getattr(spec, "_storage_plans", ())):
+        return None
+    ordinary = (_CompiledCGraphNode, _CompiledObservationGraphNode)
+    if any(not isinstance(n, ordinary) and not _is_structured_control_node(n) for n in spec.nodes):
+        return None
+    steps = tuple(_device_submission_nodes(spec.nodes))
+    prefix = ()
+    if spec.structured_control_count == 2:
+        loops = [n for n in steps if isinstance(n, _CompiledWhileGraphNode)]
+        if len(loops) != 1 or loops[0]._has_nested_control or loops[0].lowering_mode != "auto":
+            return None
+        end = steps.index(loops[0]) + 1
+        prefix, steps = steps[:end], steps[end:]
+        if (not all(isinstance(n, ordinary) for n in prefix[:-1])
+                or not any(isinstance(n, _CompiledObservationGraphNode) for n in steps)):
+            return None
+
+    choices = [n for n in steps if not isinstance(n, ordinary)]
+    if len(choices) != 1:
+        return None
+    marker, = choices
+    index = steps.index(marker)
+    before, after = steps[:index], steps[index + 1:]
+    if not any(isinstance(n, _CompiledCGraphNode) for n in after):
+        return None
+    if isinstance(marker, _BranchArms):
+        # The entire ordered condition is already present in the steps.
+        # Re-evaluating it here could advance the simulation a second time.
+        choice = marker.branch
+        condition = ()
+    elif isinstance(marker, (_CompiledIfGraphNode, _CompiledSwitchGraphNode)):
+        choice = marker
+        if (choice._has_nested_control or not _plain_snapshot_segment(choice._condition)
+                or choice._condition.publication_variant is not None
+                or not prefix and not any(isinstance(n, _CompiledCGraphNode) for n in before)):
+            return None
+        condition = (choice._condition,)
+    else:
+        return None
+    if (choice.lowering_mode != "auto" or choice._vulkan_branch is None
+            or choice._vulkan_branch.publication_variant is not None
+            or not _plain_snapshot_segment(choice._vulkan_branch, allow_packets=True)):
+        return None
+    # Publish all packets before any selected command can change the selector.
+    return _VulkanChoiceRecording(prefix, (*before, *condition, choice._vulkan_branch, *after))
+
+
+def _ordered_idle_tail(spec, variants):
+    recording = _vulkan_choice_recording(spec)
+    if recording:
+        members, combined = _join_idle_segments(spec, recording.commands, variants, choice=True)
+        owners = tuple(n for n in members if n in spec.nodes)
+        if combined is not None and owners:
+            spec._choice_recording = recording
+            return owners, combined
+    suffix = _decision_suffix(spec.nodes, spec._decision_runs)
+    if not suffix:
+        return (), None
+    return _join_idle_segments(spec, suffix[0], variants)
+
+
+def _same_snapshot_binding(spec, first, arg, *, choice=False):
+    if first is arg:
+        return True
+    # A flat recording can spell the same public scalar array again
+    # in another segment. Keep both declarations on the dispatches.
+    # This never promotes a binding to checked for producer elision.
+    return (
+        (choice or not spec.structured_control_count) and first.name == arg.name and arg.name not in spec.fixed_runtime_args
+        and first.tag == arg.tag == ArgKind.NDARRAY
+        and first.field_dim == arg.field_dim == 0
+        and not first.element_shape and not arg.element_shape
+        and first.dtype() == arg.dtype() and first.needs_grad == arg.needs_grad
+    )
+
+
+def _join_idle_segments(spec, tail, variants, *, choice=False):
+    members = []
+    for node in tail:
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        payload = variants.get(node, node)
+        if payload is not None:
+            if not _plain_snapshot_segment(payload, allow_packets=choice) or payload.publication_variant is not None:
+                return (), None
+            # Use the instance's prepared frame, never materialize another
+            # copy of a private count shared with an earlier decision.
+            if any(spec.fixed_runtime_args.get(key) is not value for key, value in payload.fixed_runtime_args.items()):
+                return (), None
+            members.append(node)
+    if len(members) < 2:
+        return (), None
+    arguments = {}
+    commands = []
+    for node in members:
+        payload = variants.get(node, node)
+        effects = _recording_dispatch_ir_nodes(payload, payload.dispatch_count)
+        for dispatch, ir in zip(payload.recording_dispatches, effects):
+            if not isinstance(ir, DispatchNode):
+                return (), None
+            args = dispatch.args
+            if dispatch.dispatch_packet is not None:
+                args = (*args, dispatch.dispatch_packet)
+            for arg in args:
+                if not _same_snapshot_binding(spec, arguments.setdefault(arg.name, arg), arg, choice=choice):
+                    return (), None
+            commands.append((dispatch, ir))
+    builder = _new_runtime_graph_builder(())
+    for dispatch, ir in commands:
+        _record_backend_dispatch(builder, None, dispatch, ir)
+    combined = _CompiledCGraphNode(
+        builder.compile(), len(commands), arguments.keys(),
+        SequentialRegion(tuple(ir for _, ir in commands), name="idle_tail"),
+        recording_dispatches=tuple(d for d, _ in commands),
+        fixed_runtime_args={key: spec.fixed_runtime_args[key] for key in arguments if key in spec.fixed_runtime_args},
+    )
+    return tuple(members), combined
+
+
+def _plain_idle_payload(spec, capacity):
+    """Large snapshot rings can still replay work that touches no slot."""
+    if (
+        capacity <= 4 or not spec.observation_count or spec.structured_control_count
+        or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+        or spec.publication_guard is not None or spec.exclusive_provider_submission
+        or getattr(spec, "_storage_plans", ()) or getattr(spec, "_complete_recipe_id", None) is not None
+        or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+    ):
+        return {}
+    frame = _snapshot_storage_bindings(spec)
+    if any(not isinstance(value, GraphOwnedNdarray) for value in frame.values()):
+        return {}
+    segments = [n for n in spec.nodes if not isinstance(n, _CompiledObservationGraphNode)]
+    if not segments or any(not _plain_snapshot_segment(n) or n.publication_variant is not None for n in segments):
+        return {}
+    spec._probe_bindings = frame
+    variants = _snapshot_segment_variants(spec, segments) if frame else {}
+    spec._idle_tail = _join_idle_segments(spec, segments, variants)
+    return variants
+
+
+def _record_snapshot(capture, node, reserved, index):
+    """Record the existing pack kernels with collision-free private names."""
+    remap = dict(node._pack_inputs)
+    private = {}
+    for kernel, args, label in node._pack_dispatches:
+        for arg in args:
+            if arg.name in remap:
+                continue
+            key = f"__ti_snapshot_{index}_{arg.name}"
+            while key in reserved:
+                key += "_"
+            reserved.add(key)
+            private[key] = arg.name
+            remap[arg.name] = (
+                Arg(ArgKind.SCALAR, key, arg.dtype())
+                if arg.tag == ArgKind.SCALAR
+                else Arg(ArgKind.NDARRAY, key, arg.dtype(), ndim=1)
+            )
+        capture.dispatch(kernel, tuple(remap[arg.name] for arg in args), label)
+    return tuple(private.items())
+
+
+class _OrderedCapture(_CGraphJITExecutable):
+    """Pack in source order with a cache protected by the workspace or snapshot slot."""
+
+    @classmethod
+    def try_create(cls, spec, nodes, capacity):
+        exclusive = any(value.exclusive_submission for value in spec._probe_bindings.values())
+        # A canonical exclusive frame protects one patchable recording.
+        # Otherwise let each admitted snapshot slot protect its own replay.
+        # Use the same bound as plain replay. Do not rotate private values.
+        if spec.structured_control_count:
+            if exclusive:
+                if spec._fresh_snapshot_outputs == spec._probe_bindings.keys():
+                    return None
+            elif not spec._choice_recording and not 1 <= capacity <= 4:
+                return None
+        elif capacity <= 4 or impl.current_cfg().arch != _ti_core.Arch.vulkan:
+            return None
+
+        # The idle proof never inspected omitted commands or packing
+        # sources for redeclarations. Check the complete recording too.
+        declarations = {}
+        choice = spec._choice_recording if nodes[-1] is spec.nodes[-1] else None
+        recording = choice.commands if choice else nodes
+        for node in recording:
+            if isinstance(node, _CompiledObservationGraphNode):
+                args = (arg for _, arg in node._pack_inputs)
+            else:
+                args = (arg for dispatch in node.recording_dispatches for arg in dispatch.args)
+            for arg in args:
+                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg,
+                                              choice=bool(choice)):
+                    return None
+        capture = cls(recording, set(spec.runtime_arg_names).union(spec.fixed_runtime_args), exclusive)
+        capture.includes_choice = bool(choice)
+        if choice:
+            capture.members = tuple(n for n in capture.members if n in spec.nodes)
+        return capture
+
+    def __init__(self, nodes, reserved, exclusive):
+        builder = _new_runtime_graph_builder(())
+        self.members = tuple(n for n in nodes if isinstance(n, _CompiledCGraphNode))
+        self.snapshots = []
+        for node in nodes:
+            if isinstance(node, _CompiledObservationGraphNode):
+                bindings = _record_snapshot(builder, node, reserved, len(self.snapshots))
+                self.snapshots.append((node, bindings))
+            else:
+                effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+                for dispatch, ir in zip(node.recording_dispatches, effects):
+                    _record_backend_dispatch(builder, node.parallel_backend, dispatch, ir)
+        super().__init__(builder.compile())
+        self.slot_caches = None if exclusive else {}
+
+    def accepts_slot(self):
+        # Never evict or rebind a recording whose slot may still be held.
+        # Other slots keep their original segmented submission.
+        buffers = self.snapshots[0][0]._active_buffers
+        return buffers is not None and buffers is not _SKIP_OBSERVATION and (
+            self.slot_caches is None or len(self.slot_caches) < 4 or id(buffers) in self.slot_caches
+        )
+
+    def run(self, context, temporaries=None):
+        frame = _snapshot_arguments(context.flattened_args(), self.snapshots)
+        if self.slot_caches is not None:
+            self._jit_cache = _snapshot_cache(self.slot_caches, self.snapshots, initial=self._jit_cache)
+        self.compiled_graph.jit_run_cached(context.compile_config(), frame, self._jit_cache)
+
+    def invalidate_runtime(self, preserve_executables=False):
+        caches = self.slot_caches.values() if self.slot_caches else (self._jit_cache,)
+        _invalidate_snapshot_caches(caches, preserve_executables)
+
+    def _selected_stats(self, diagnostic):
+        result = super()._selected_stats(diagnostic)
+        for cache in (self.slot_caches or {}).values():
+            if cache is not self._jit_cache:
+                self._include_other_cache(result, cache._debug_graph_stats(diagnostic))
+        return result
+
+
+def _invalidate_snapshot_caches(caches, preserve_executables):
+    for cache in caches:
+        if preserve_executables:
+            cache.retire_snode_tree_runtime_state()
+        else:
+            cache.clear_runtime_state()
+
+
+def _snapshot_cache(caches, snapshots, *, shared=False, initial=None):
+    # All observations of one submission use the same arena slot. Its
+    # buffers have stable identities for the lifetime of this instance.
+    slot = 0 if shared else id(snapshots[0][0]._active_buffers)
+    cache = caches.get(slot)
+    if cache is None:
+        cache = initial if not caches and initial is not None else _ti_core.CompiledGraphJITCache()
+        caches[slot] = cache
+    return cache
+
+
+def _snapshot_arguments(frame, snapshots):
+    frame = dict(frame)
+    for node, bindings in snapshots:
+        arguments = node._active_buffers.arguments
+        for key, source in bindings:
+            frame[key] = arguments[source]
+    return frame
+
+
+def _ordered_indirect_observations(spec, capacity):
+    """Admit recorded Vulkan dispatches without dropping any payload commands."""
+    if (
+        impl.current_cfg().arch != _ti_core.Arch.vulkan or capacity > 4 or not spec.fixed_runtime_args
+        # The spec validates binding owners and publication guards before
+        # replay. Provider workspaces still require the original executor.
+        or spec.temporary_actions or spec.exclusive_provider_submission
+        or getattr(spec, "_storage_plans", ())
+    ):
+        return False
+    packets = set()
+    for node in spec.nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        if (
+            not isinstance(node, _CompiledCGraphNode)
+            or node.parallel_dispatch_groups or node.composer_applied_groups
+            or not node.recording_dispatches or len(node.recording_dispatches) != node.dispatch_count
+            or node.recording_operations or node.derived_runtime_arg_names
+            or len(node.native_action_manifests) != node.source_native_count
+        ):
+            return False
+        for action in node.native_action_manifests:
+            if (
+                action.execution_kind != "kernel_dispatch" or action.opaque or action.synchronization
+                or action.synchronization_domain != "runtime_ordered" or action.update_policy != "immutable"
+            ):
+                return False
+        for command in node.recording_dispatches:
+            if any(arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR) for arg in command.args):
+                return False
+            if command.dispatch_packet is not None:
+                packets.add(command.dispatch_packet.name)
+    if not packets or _vulkan_bounded_packet_policy()[0] != "auto":
+        return False
+    return all(
+        type(value) is _GraphInternalNdarraySpec and value.dtype == u32 and value.shape in ((3,), (4,))
+        and not value.exclusive_submission and not value.shape_bindings
+        for value in (spec.fixed_runtime_args.get(key) for key in packets)
+    ) and all(
+        key in packets or type(value) is int or (isinstance(value, GraphOwnedNdarray) and not value.shape_bindings)
+        for key, value in spec.fixed_runtime_args.items()
+    )
+
+
+def _indirect_snapshot_producers(spec, omitted):
+    """Separate private observations from the ordered launch packets."""
+    frame = {k: v for k, v in spec.fixed_runtime_args.items() if isinstance(v, GraphOwnedNdarray)}
+    if (not frame or spec.native_execution_observer_leases
+            or spec.binding_plan.static_fast_path_blockers != ("lane_fixed_bindings",)):
+        return set()
+    # Only ordinary kernels can define a fresh frame. An indirect
+    # consumer may run zero lanes, so only its proven reads qualify.
+    # Keep provider commands, binding checks and packets mandatory.
+    for node in spec.nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            continue
+        effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+        for command, ir in zip(node.recording_dispatches, effects):
+            if not isinstance(ir, (DispatchNode, NativeCallNode)):
+                return set()
+            private = {arg.name for arg in command.args if arg.name in frame}
+            private.update(effect.resource for effect in ir.effects if effect.resource in frame)
+            if not private:
+                continue
+            if not isinstance(ir, DispatchNode) or ir.synchronization or id(command) in omitted:
+                return set()
+            if command.dispatch_packet is not None or ir.bounded_domain is not None:
+                if not all(_snapshot_reads_only(ir, name) for name in private):
+                    return set()
+    spec._probe_bindings = frame
+    return _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, omitted=omitted, replay_readers=True)
+
+
+class _ObservationReplay:
+    """Record an ordered payload with and without its inline snapshot dispatches."""
+
+    @classmethod
+    def try_create(cls, spec, capacity):
+        if (
+            not spec.observation_count
+            or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+            or getattr(spec, "_complete_recipe_id", None) is not None
+        ):
+            return None
+        # An entry observation reads the previous generation before reset.
+        # The indirect replay validates every command and records each pack
+        # in place, including any before the first payload dispatch.
+        if _ordered_indirect_observations(spec, capacity):
+            omit = set()
+            if spec.publication_guard is not None:
+                # A successful frame-wide guard certifies precisely the
+                # prepares omitted by the original mixed regions. Preserve
+                # every intervening reader and pack at its recorded position.
+                omit = {
+                    id(node.recording_dispatches[index])
+                    for node in spec.nodes
+                    if isinstance(node, _CompiledCGraphNode) and node.publication_variant is not None
+                    for index in node.publication_variant.skipped_indices
+                }
+            skip = _indirect_snapshot_producers(spec, omit)
+            replay = cls(spec, skip, False)
+            replay.indirect_probes = bool(spec._fresh_snapshot_outputs)
+            if omit:
+                replay._published = cls(spec, skip, False, omit=omit)
+            return replay
+        if isinstance(spec.nodes[0], _CompiledObservationGraphNode):
+            # The remaining entry path requires a plain payload. An
+            # observation alone has nothing to replay when unsampled.
+            if (not any(isinstance(node, _CompiledCGraphNode) for node in spec.nodes)
+                    or spec.native_count or spec.temporary_actions or spec.lifetime_leases
+                    or spec.publication_guard is not None or spec.exclusive_provider_submission
+                    or getattr(spec, "_storage_plans", ())):
+                return None
+        elif not isinstance(spec.nodes[0], _CompiledCGraphNode):
+            return None
+        frame = _snapshot_storage_bindings(spec)
+        if any(not isinstance(v, GraphOwnedNdarray) for v in frame.values()):
+            return None
+        if any(
+            not isinstance(node, _CompiledObservationGraphNode) and not _plain_snapshot_segment(node)
+            for node in spec.nodes
+        ):
+            return None
+        # An exclusive private probe already orders captures. For large
+        # rings, patch a single capture cache under that lease instead of
+        # allocating one replay per slot. Keep unrelated graphs segmented.
+        shared_capture = capacity > 4
+        if shared_capture and not any(v.exclusive_submission for v in frame.values()):
+            return None
+        spec._probe_bindings = frame
+        # A hand-guarded schedule can have the same ordered inputs and
+        # current readers as a device choice. Check single definitions as
+        # well as repeated writes before assigning any slot-local storage.
+        mixed_frame = (
+            impl.current_cfg().arch == _ti_core.Arch.vulkan and 1 < capacity <= 4
+            and any(v.exclusive_submission for v in frame.values())
+            and any(not v.exclusive_submission for v in frame.values())
+        )
+        skip = _snapshot_only_dispatches(spec, fresh=spec._fresh_snapshot_outputs, replay_readers=mixed_frame)
+        if shared_capture and not skip:
+            return None
+        return cls(spec, skip, shared_capture)
+
+    def __init__(self, spec, skip, shared_capture, *, omit=()):
+        self._published = None
+        self.indirect_probes = False
+        self._publication_skips = len(omit)
+        self._reused_publication = False
+        self.capturing = False
+        # Keep source order, including snapshots between two writes. Never
+        # introduce new map fusion or use the public name of a slot binding.
+        capture = _new_runtime_graph_builder(())
+        payload = _new_runtime_graph_builder(())
+        reserved = set(spec.runtime_arg_names).union(spec.fixed_runtime_args)
+        self.snapshots = []
+        self.shared_capture = shared_capture
+        self.skipped_producers = len(skip)
+        self.payload_private_names = None
+        if skip:
+            self.payload_private_names = set(spec._probe_bindings).intersection(
+                arg.name
+                for node in spec.nodes if isinstance(node, _CompiledCGraphNode)
+                for dispatch in node.recording_dispatches if id(dispatch) not in skip
+                for arg in dispatch.args
+            )
+        for node in spec.nodes:
+            if isinstance(node, _CompiledCGraphNode):
+                effects = _recording_dispatch_ir_nodes(node, node.dispatch_count)
+                for dispatch, ir in zip(node.recording_dispatches, effects):
+                    if omit and id(dispatch) in omit:
+                        continue
+                    _record_backend_dispatch(capture, node.parallel_backend, dispatch, ir)
+                    if id(dispatch) not in skip:
+                        _record_backend_dispatch(payload, node.parallel_backend, dispatch, ir)
+                continue
+            private = _record_snapshot(capture, node, reserved, len(self.snapshots))
+            self.snapshots.append((node, private))
+        self.graphs = (payload.compile(), capture.compile())
+        # A snapshot ring rotates its destinations even with fixed payload
+        # bindings. Reusing one cache would patch the entire replay each step.
+        self.payload_cache = _ti_core.CompiledGraphJITCache()
+        self.capture_caches = {}
+        self.selected = self.payload_cache
+
+    def run(self, context, temporaries=None):
+        frame = context.flattened_args()
+        reuse = self._published is not None and context.reuse_publications
+        plan = self._published if reuse else self
+        capture = plan.snapshots[0][0]._active_buffers is not _SKIP_OBSERVATION
+        if capture:
+            frame = _snapshot_arguments(frame, plan.snapshots)
+            cache = _snapshot_cache(plan.capture_caches, plan.snapshots, shared=plan.shared_capture)
+        else:
+            cache = plan.payload_cache
+        plan.graphs[capture].jit_run_cached(context.compile_config(), frame, cache)
+        self.selected = cache
+        self.capturing = capture
+        self._reused_publication = reuse
+
+    @property
+    def caches(self):
+        other = self._published.caches if self._published is not None else ()
+        return (self.payload_cache, *self.capture_caches.values(), *other)
+
+    def invalidate_runtime(self, preserve_executables=False):
+        _invalidate_snapshot_caches(self.caches, preserve_executables)
+
+    def _stats(self, diagnostic):
+        selected = self.selected._debug_graph_stats(diagnostic)
+        selected["snapshot_producer_skips"] = 0 if self.capturing else self.skipped_producers
+        if self._reused_publication:
+            selected["publication_prepare_skips"] = self._published._publication_skips
+        for cache in self.caches:
+            if cache is self.selected:
+                continue
+            other = cache._debug_graph_stats(diagnostic)
+            if other["known_compiled_dispatches"]:
+                selected["diagnostics_counters_complete"] = False
+            for key in ("known_persistent_argument_bytes", "known_deferred_host_argument_bytes"):
+                selected[key] += other[key]
+        return selected
+
+    @property
+    def debug_graph_stats(self):
+        return self._stats(True)
+
+    @property
+    def snapshot_graph_stats(self):
+        return self._stats(False)
+
+    def execution_definition(self, definition):
+        # One physical replay. Preserve logical observations for attribution
+        # without counting the packing tasks again.
+        nodes = definition["nodes"]
+        start = next(i for i, node in enumerate(nodes) if node["kind"] == "cgraph")
+        plan = self._published if self._reused_publication else self
+        payload = dict(
+            nodes[start],
+            dispatch_count=definition["dispatch_count"],
+            physical_dispatch_count=plan.graphs[self.capturing]._composer_stats["physical_dispatches"],
+            dependency_info=definition["dependency_info"],
+            runtime_arg_count=definition["runtime_arg_count"],
+        )
+        observations = tuple(
+            dict(node, skipped=not self.capturing)
+            for node in nodes if node["kind"] == "observation"
+        )
+        return dict(definition, nodes=(*observations[:start], payload, *observations[start:]))
+
+
 class _CompiledObservationGraphNode:
     needs_runtime_args = True
     snode_tree_dependencies = frozenset()
@@ -5843,6 +7574,8 @@ class _CompiledObservationGraphNode:
         # generation-qualified storage frame as payload kernels, including dense
         # fields, without falling back through Python kernel argument conversion.
         builder = _new_runtime_graph_builder(())
+        self._pack_inputs = tuple((f"source_{i}", value) for i, value in enumerate(values))
+        pack_dispatches = []
         self._pack_sources = []
         self._pack_destinations = {}
         self._pack_indices = {}
@@ -5882,7 +7615,10 @@ class _CompiledObservationGraphNode:
                     ),
                     args,
                 )
-            builder.dispatch(kernel, args, f"{name}:snapshot:{start // 4}")
+            label = f"{name}:snapshot:{start // 4}"
+            builder.dispatch(kernel, args, label)
+            pack_dispatches.append((kernel, args, label))
+        self._pack_dispatches = tuple(pack_dispatches)
         self._pack_sources = tuple(self._pack_sources)
         self._pack_graph = builder.compile()
         self._jit_cache = _ti_core.CompiledGraphJITCache()
@@ -5912,6 +7648,9 @@ class _CompiledObservationGraphNode:
             else:
                 buffers[key] = ScalarNdarray(dtype, (len(names),))
             byte_count += np.dtype(to_numpy_type(dtype)).itemsize * len(names)
+        return self.snapshot_bindings(buffers), byte_count
+
+    def snapshot_bindings(self, buffers):
         private_args = dict(self._pack_indices)
         private_args.update(
             (self._pack_destinations[key], storage) for key, storage in buffers.items()
@@ -5922,7 +7661,7 @@ class _CompiledObservationGraphNode:
             flattened = dict(context.flattened_args())
         finally:
             context.end()
-        return _GraphObservationBuffers(buffers, flattened), byte_count
+        return _GraphObservationBuffers(buffers, flattened)
 
     def bind_snapshot_buffers(self, buffers):
         self._active_buffers = buffers
@@ -5952,6 +7691,8 @@ class _CompiledObservationGraphNode:
                 )
 
     def run(self, context, temporaries=None):
+        if self._active_buffers is _SKIP_OBSERVATION:
+            return
         if self._active_buffers is None:
             raise TaichiRuntimeError("Graph observation snapshot slot was not bound")
         frame = context.flattened_args(self.runtime_arg_names)
@@ -5974,15 +7715,6 @@ class _CompiledObservationGraphNode:
             self._jit_cache.retire_snode_tree_runtime_state()
         else:
             self._jit_cache.clear_runtime_state()
-
-    def decode_snapshot(self, hosts):
-        result = {}
-        for key, _, names in self._groups:
-            values = hosts[key].reshape(-1)
-            result.update(
-                (name, values[index].item()) for index, name in enumerate(names)
-            )
-        return result
 
     @property
     def debug_info(self):
@@ -6145,11 +7877,17 @@ def _branch_packet(
     index: i32,
     cases: i32,
     block: i32,
+    decision: ndarray_type.ndarray(dtype=i32, ndim=1),
+    record: template(),
 ):
     # A negative case count denotes a nonzero test. For a switch the
     # optional last arm handles both negative and out-of-range selectors.
     for _ in range(1):
         value = selector[impl.static([0] * len(selector.shape))]
+        if impl.static(record):
+            # Payloads (or later commands) may overwrite the live selector.
+            # Deferred run() diagnostics need the value at selection time.
+            decision[0] = value
         selected = value
         if cases < 0:
             selected = ops.cast(value == 0, i32)
@@ -6164,10 +7902,10 @@ def _branch_packet(
         packet[2] = 1
 
 
-def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases):
-    """Gate flat array loops with the same indirect launches in JIT and AOT."""
+def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, cases, arm_counts):
+    """Gate flat array kernels with the same indirect launches in JIT and AOT."""
     cfg = impl.current_cfg()
-    if (branches is None or condition._component_capture is not None
+    if (not isinstance(branches, _CompiledCGraphNode) or condition._component_capture is not None
             or cfg.kernel_profiler or cfg.vulkan_dispatch_cache):
         return None
     control = next(
@@ -6178,21 +7916,30 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     if control is None or control.element_shape or str(control.dtype()) != "i32":
         return None
     metadata = branches.compiled_graph._dispatch_metadata
-    if len(metadata) != len(branches.recording_dispatches) or branches.source_native_count:
+    # The concatenated recording indexes commands. Selection indexes
+    # arms. Require an exact partition before replacing any of the work.
+    if (not arm_counts or any(n <= 0 for n in arm_counts)
+            or sum(arm_counts) != len(metadata)
+            or len(metadata) != len(branches.recording_dispatches) or branches.source_native_count):
         return None
     launches = []
     for desc, dispatch in zip(metadata, branches.recording_dispatches):
         domain = desc.get("iteration_domain") or {}
         ids = domain.get("arg_id", ())
-        if (domain.get("kind") != "external_tensor" or len(ids) != 1
-                or dispatch.dispatch_packet is not None
+        if (dispatch.dispatch_packet is not None or not dispatch.args
                 or any(arg.tag != ArgKind.NDARRAY for arg in dispatch.args)):
+            return None
+        tasks = tuple(impl.get_runtime().prog._kernel_task_manifest(dispatch.kernel))
+        if len(tasks) != 1:
+            return None
+        if tasks[0]["task_type"] == "serial":
+            launches.append((None, 1))
+            continue
+        if (tasks[0]["task_type"] != "range_for" or not tasks[0]["selected_block_size"]
+                or domain.get("kind") != "external_tensor" or len(ids) != 1):
             return None
         array = dispatch.args[ids[0]]
         if array.field_dim != 1 or array.element_shape:
-            return None
-        tasks = tuple(impl.get_runtime().prog._kernel_task_manifest(dispatch.kernel))
-        if len(tasks) != 1 or tasks[0]["task_type"] != "range_for" or not tasks[0]["selected_block_size"]:
             return None
         launches.append((array, int(tasks[0]["selected_block_size"])))
     # Publish all packets before running a body, even if it updates a
@@ -6200,31 +7947,81 @@ def _vulkan_branch_sequence(condition, compiled_condition, branches, selector, c
     region = condition.create_sequential(private_scope=True)
     packets = []
     count = region.private_scalar("cases", i32, cases)
-    for index, (array, block) in enumerate(launches):
-        packet = region.private_ndarray(f"gate_{index}", u32, 3, exclusive_submission=False)
-        packets.append(packet)
-        region.dispatch(
-            _branch_packet, control, array, packet,
-            region.private_scalar(f"index_{index}", i32, index), count,
-            region.private_scalar(f"block_{index}", i32, block),
-        )
+    decision = region.private_ndarray("decision", i32, 1, exclusive_submission=False)
+    for arm, length in enumerate(arm_counts):
+        index = region.private_scalar(f"index_{arm}", i32, arm)
+        arm_packets = {}
+        for _ in range(length):
+            position = len(packets)
+            array, block = launches[position]
+            # Serial tasks always need one group. Use the existing
+            # singleton decision buffer for its shape only. Packets are
+            # immutable across the arm, including writes to the selector.
+            domain = decision if array is None else array
+            key = (domain.name, block)
+            if key in arm_packets:
+                packets.append(arm_packets[key])
+                continue
+            packet = region.private_ndarray(f"gate_{position}", u32, 3, exclusive_submission=False)
+            packets.append(packet)
+            arm_packets[key] = packet
+            region.dispatch(
+                _branch_packet, control, domain, packet, index, count,
+                region.private_scalar(f"block_{position}", i32, block), decision,
+                template_args={"record": position == 0},
+            )
     for packet, dispatch, desc in zip(packets, branches.recording_dispatches, metadata):
         region._record_indirect_dispatch(dispatch.kernel, dispatch.args, packet, desc["dispatch_label"])
-    return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch")
+    return _compile_plain_sequential_runtime_node((region,), name="vulkan_branch"), decision.name
+
+
+def _branch_selector_source(parts, selector):
+    # Find the binding in unconditional work. A loop checks its condition
+    # even at zero budget. Its body alone may never provide a value.
+    # This identifies the argument, not a value to latch early. All parts
+    # (including intervening writes) still precede the branch decision.
+    for part in reversed(parts):
+        source = part._condition if isinstance(part, _CompiledWhileGraphNode) else part
+        if selector in source.recording_runtime_arg_names:
+            return source
+    return None
+
+
+def _ordered_branch_condition(node, condition, selector):
+    """Recognize an unconditional prefix, never a loop inside a selected arm."""
+    if (not node._has_nested_control or node.lowering_mode != "auto"
+            or impl.current_cfg().arch not in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+            or impl.current_cfg().debug or condition._component_capture is not None
+            or any(children for role, children in node._definition_children if role != "condition")
+            or not isinstance(node._condition, _CompiledSequentialRegionNode)):
+        return ()
+    parts = node._condition.nodes
+    for part in parts:
+        if isinstance(part, _CompiledWhileGraphNode):
+            if (not part.supports_native_submission or part._has_nested_control
+                    or part.source_native_count or part.temporary_actions):
+                return ()
+        elif not _plain_snapshot_segment(part) or part.publication_variant is not None:
+            return ()
+    return parts if _branch_selector_source(parts, selector) is not None else ()
 
 
 def _select_branch_lowering(node, condition, selector, kind, cases, mode, recipe):
     arch = impl.current_cfg().arch
     node._vulkan_branch = None
     if arch == _ti_core.Arch.vulkan and mode in ("auto", "native_required"):
-        if not node._has_nested_control and all(n == 1 for n in node._native_branch_dispatch_counts):
-            node._vulkan_branch = _vulkan_branch_sequence(
-                condition, node._condition, node._native_branches, selector, cases
+        if not node._has_nested_control or node._ordered_condition:
+            source = (_branch_selector_source(node._ordered_condition, selector)
+                      if node._ordered_condition else node._condition)
+            recording = _vulkan_branch_sequence(
+                condition, source, node._native_branches, selector, cases,
+                node._native_branch_dispatch_counts,
             )
-        if node._vulkan_branch is not None:
-            return True, "vulkan_indirect"
+            if recording is not None:
+                node._vulkan_branch, node._vulkan_decision = recording
+                return True, "vulkan_indirect"
         if mode == "native_required":
-            raise TaichiRuntimeError(f"Graph {kind} requires a flat Vulkan array range kernel per branch")
+            raise TaichiRuntimeError(f"Graph {kind} requires flat Vulkan array kernels with one serial or range task per dispatch")
         return False, "unsupported_vulkan_branch"
     return _cuda_branch_upgrade_status(arch, mode, kind, requested_recipe=recipe)
 
@@ -7256,7 +9053,9 @@ class _CompiledWhileGraphNode:
         )
         self._last_report = None
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
-        self._native_region_jit_cache = None
+        self._submission_diagnostics = False
+        self._native_region_caches = {}
+        self._trial_masked_caches = {}
         self._vulkan_chunk_limits = {}
         self._native_upgrade_eligible, self._native_upgrade_reason = (
             _while_upgrade_status(
@@ -7291,6 +9090,28 @@ class _CompiledWhileGraphNode:
                     f"Graph while {name!r} native nested lowering unavailable: "
                     f"{self._native_upgrade_reason}"
                 )
+        # Synchronous diagnostics still need a caller counter to report
+        # exact iterations after replay. Submission only consumes the
+        # predicate. Keep native_required and nested contracts unchanged.
+        self._predicate_submission = (
+            self.counter is None and self._native_upgrade_eligible and self._native_submission_eligible
+            and lowering_mode == "auto" and not self._has_nested_control
+            and not impl.current_cfg().debug and self.max_iterations <= 0x7fffffff
+            and not self.source_native_count and not self.temporary_actions
+            and condition._component_capture is None and body._component_capture is None
+            and all(_plain_snapshot_segment(part) and part.publication_variant is None
+                    and part.physical_dispatch_count == part.dispatch_count
+                    for part in dependency_nodes)
+            and (arch != _ti_core.Arch.vulkan or self.compound_chunk_count <= 8)
+        )
+        self._counted_submission = None
+        self._submission_counter = self.counter
+        if self._predicate_submission and arch == _ti_core.Arch.vulkan and self.max_iterations:
+            # The existing Vulkan packet ABI reserves a separate counter
+            # binding. Only synchronous terminal readback reads this word.
+            scope = condition.create_sequential(private_scope=True)
+            self._submission_counter = scope.private_ndarray("counter", i32, (), exclusive_submission=False).name
+            self.fixed_runtime_args.update(scope._fixed_runtime_args)
         if self._native_upgrade_eligible and self.counter is None:
             if lowering_mode == "native_required":
                 raise TaichiRuntimeError(
@@ -7309,8 +9130,7 @@ class _CompiledWhileGraphNode:
             if arch in (_ti_core.Arch.x64, _ti_core.Arch.arm64)
             else (
                 self.lowering_mode in ("auto", "native_required")
-                and self._native_upgrade_eligible
-                and self.counter is not None
+                and (self._predicate_submission or (self._native_upgrade_eligible and self.counter is not None))
                 and self._native_submission_eligible
             )
         )
@@ -7360,7 +9180,37 @@ class _CompiledWhileGraphNode:
     def supports_native_submission(self):
         return self._supports_native_submission
 
-    def run_for_submission(self, context, temporaries=None):
+    def new_submission_cache(self):
+        # Slot and telemetry caches can first appear after the caller's
+        # diagnostic opt-in. Enable counters before their first replay.
+        cache = _ti_core.CompiledGraphJITCache()
+        if self._submission_diagnostics:
+            cache._debug_graph_stats()
+        return cache
+
+    def prepare_counted_submission(self):
+        if self._counted_submission is not None or not self.max_iterations:
+            return
+        # Reuse the exact recorded tasks, including the tail condition.
+        # Insert one tick at the start of the gated span. Never instrument
+        # an ordinary replay or change its capture key.
+        vulkan = impl.current_cfg().arch == _ti_core.Arch.vulkan
+        source = self._vulkan_structured if vulkan else self._chunks[1]
+        boundary = self.condition_dispatch_count if vulkan else 0
+        builder = _new_runtime_graph_builder(())
+        prefix = "__ti_while_telemetry"
+        while prefix in self.recording_runtime_arg_names or prefix + "_index" in self.recording_runtime_arg_names:
+            prefix += "_"
+        symbols = (Arg(ArgKind.NDARRAY, prefix, i32, ndim=1), Arg(ArgKind.SCALAR, prefix + "_index", i32))
+        tick = gen_cpp_kernel(_count_graph_iteration, symbols)
+        metadata = source.compiled_graph._dispatch_metadata
+        for i, (dispatch, desc) in enumerate(zip(source.recording_dispatches, metadata, strict=True)):
+            if i == boundary:
+                builder.dispatch(tick, symbols, "")
+            builder.dispatch(dispatch.kernel, dispatch.args, desc["dispatch_label"])
+        self._counted_submission = builder.compile(), self.new_submission_cache(), prefix
+
+    def run_for_submission(self, context, temporaries=None, *, measurement=None):
         if not self.supports_native_submission:
             raise TaichiRuntimeError(
                 "Graph while submission requires a submission-capable "
@@ -7476,13 +9326,23 @@ class _CompiledWhileGraphNode:
                     "synchronous fallback is disabled"
                 )
             return
-        if impl.current_cfg().arch == _ti_core.Arch.vulkan:
-            if self.max_iterations == 0:
-                self._condition.run(context)
-                return
+        if self.max_iterations == 0:
+            self._condition.run(context)
+            return
+        vulkan = impl.current_cfg().arch == _ti_core.Arch.vulkan
+        source = self._vulkan_structured if vulkan else self._chunks[1]
+        graph, cache = source.compiled_graph, self._native_jit_cache
+        flattened_args = context.flattened_args(source.recording_runtime_arg_names)
+        if measurement is not None:
+            recorder, index = measurement
+            graph, cache, prefix = self._counted_submission
+            flattened_args = dict(flattened_args)
+            flattened_args.update(_GraphRunContext()._flatten_runtime_args({prefix: recorder._storage}))
+            flattened_args[prefix + "_index"] = index * recorder._VALUES_PER_REGION + recorder._VALUES_PER_PHASE + 1
+        if vulkan:
             runtime_args = context.runtime_args()
             predicate_object = runtime_args[self.predicate]
-            counter_object = runtime_args[self.counter]
+            counter_object = runtime_args[self._submission_counter]
             status_object = (
                 runtime_args[self.status] if self.status is not None else None
             )
@@ -7510,13 +9370,10 @@ class _CompiledWhileGraphNode:
                     "Native Vulkan Graph while submission exceeds the fixed "
                     "eight-slot compound chunk budget"
                 )
-            flattened_args = context.flattened_args(
-                self._vulkan_structured.recording_runtime_arg_names
-            )
-            submitted = self._vulkan_structured.compiled_graph.jit_submit_bounded_vulkan_compound_cached(
+            submitted = graph.jit_submit_bounded_vulkan_compound_cached(
                 context.compile_config(),
                 flattened_args,
-                self._native_jit_cache,
+                cache,
                 predicate_ndarray,
                 counter_ndarray,
                 self.condition_dispatch_count,
@@ -7534,8 +9391,6 @@ class _CompiledWhileGraphNode:
             return
 
         self._condition.run(context)
-        if self.max_iterations == 0:
-            return
         predicate_object = context.runtime_args()[self.predicate]
         predicate_ndarray = getattr(predicate_object, "arr", None)
         if predicate_ndarray is None:
@@ -7543,14 +9398,14 @@ class _CompiledWhileGraphNode:
                 "Native CUDA Graph while submission requires an ndarray predicate"
             )
         native_run = (
-            self._chunks[1].compiled_graph.jit_run_bounded_cuda_masked_cached
+            graph.jit_run_bounded_cuda_masked_cached
             if self._cuda_control_lowering == "cuda_masked_bounded_graph"
-            else self._chunks[1].compiled_graph.jit_run_bounded_cuda_cached
+            else graph.jit_run_bounded_cuda_cached
         )
         submitted = native_run(
             context.compile_config(),
-            context.flattened_args(self.recording_runtime_arg_names),
-            self._native_jit_cache,
+            flattened_args,
+            cache,
             predicate_ndarray,
             self.max_iterations,
             True,
@@ -8342,11 +10197,18 @@ class _CompiledWhileGraphNode:
             self._native_jit_cache.retire_snode_tree_runtime_state()
         else:
             self._native_jit_cache.clear_runtime_state()
-        if self._native_region_jit_cache is not None:
+        if self._counted_submission is not None:
             if preserve_executables:
-                self._native_region_jit_cache.retire_snode_tree_runtime_state()
+                self._counted_submission[1].retire_snode_tree_runtime_state()
             else:
-                self._native_region_jit_cache.clear_runtime_state()
+                self._counted_submission[1].clear_runtime_state()
+                self._counted_submission = None
+        for cache in (*self._native_region_caches.values(), *self._trial_masked_caches.values()):
+            if cache is not None:
+                if preserve_executables:
+                    cache.retire_snode_tree_runtime_state()
+                else:
+                    cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         for node in self._chunks.values():
             node.invalidate_runtime(preserve_executables=preserve_executables)
@@ -8365,16 +10227,20 @@ class _CompiledWhileGraphNode:
 
     @property
     def debug_graph_stats(self):
+        self._submission_diagnostics = True
         chunk_stats = tuple(node.debug_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.debug_graph_stats,)
-        if self._native_region_jit_cache is not None:
+        if self._counted_submission is not None:
+            chunk_stats += (self._counted_submission[1]._debug_graph_stats(),)
+        if self._native_region_caches:
             # Preserve the standalone loop's diagnostic positions. The fused
             # submission cache can be unused by run() or telemetry replay.
             return (
                 self._native_jit_cache._debug_graph_stats(),
                 *condition_stats,
                 *chunk_stats,
-                self._native_region_jit_cache._debug_graph_stats(),
+                *(cache._debug_graph_stats() for cache in self._trial_masked_caches.values()),
+                *(cache._debug_graph_stats() for cache in self._native_region_caches.values()),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
             return (
@@ -8382,7 +10248,7 @@ class _CompiledWhileGraphNode:
                 *condition_stats,
                 *chunk_stats,
             )
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._predicate_submission:
             return (*condition_stats, *chunk_stats)
         if self._vulkan_structured is not None:
             return (
@@ -8400,12 +10266,15 @@ class _CompiledWhileGraphNode:
     def snapshot_graph_stats(self):
         chunk_stats = tuple(node.snapshot_graph_stats for node in self._chunks.values())
         condition_stats = (self._condition.snapshot_graph_stats,)
-        if self._native_region_jit_cache is not None:
+        if self._counted_submission is not None:
+            chunk_stats += (self._counted_submission[1]._debug_graph_stats(False),)
+        if self._native_region_caches:
             return (
                 self._native_jit_cache._debug_graph_stats(False),
                 *condition_stats,
                 *chunk_stats,
-                self._native_region_jit_cache._debug_graph_stats(False),
+                *(cache._debug_graph_stats(False) for cache in self._trial_masked_caches.values()),
+                *(cache._debug_graph_stats(False) for cache in self._native_region_caches.values()),
             )
         if self._vulkan_nested is not None or self._cuda_nested is not None:
             return (
@@ -8413,7 +10282,7 @@ class _CompiledWhileGraphNode:
                 *condition_stats,
                 *chunk_stats,
             )
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._predicate_submission:
             return (*condition_stats, *chunk_stats)
         return (
             self._native_jit_cache._debug_graph_stats(False),
@@ -8461,6 +10330,100 @@ class _CompiledWhileGraphNode:
             "lowering_mode": self.lowering_mode,
             "native_upgrade_eligible": self._native_upgrade_eligible,
         }
+
+
+def _branch_submission_eligible(node):
+    if not node._native_upgrade_eligible:
+        return False
+    if node._vulkan_branch is not None or node.lowering_mode == "native_required":
+        return True
+    # CUDA auto can submit ordinary flat branches with the existing
+    # device route. Keep provider capture opt-in and preflight both
+    # regions before running even the condition. Never retry on host.
+    if not node._cuda_control_lowering or impl.current_cfg().debug:
+        return False
+    for region in (node._submission_condition, node._native_branches):
+        if isinstance(region, _CompiledWhileGraphNode):
+            # Already admitted as a full loop in the unconditional prefix.
+            continue
+        if not isinstance(region, _CompiledCGraphNode) or region.source_native_count:
+            return False
+        dispatches = _recordable_backend_dispatches(region, "cuda")
+        if (not dispatches or len(dispatches) != region.physical_dispatch_count
+                or any(d.dispatch_packet is not None for d in dispatches)):
+            return False
+    branches = node._native_branches
+    eligible = getattr(branches.compiled_graph, "_cuda_conditional_body_eligible", None)
+    return (sum(node._native_branch_dispatch_counts) == branches.physical_dispatch_count
+            and eligible is not None and eligible())
+
+
+@kernel_impl.kernel
+def _save_cuda_branch_decision(
+    selector: ndarray_type.ndarray(dtype=i32),
+    decision: ndarray_type.ndarray(dtype=i32, ndim=1),
+):
+    decision[0] = selector[impl.static([0] * len(selector.shape))]
+
+
+def _branch_report_source(node, runtime_args, selector):
+    if node._vulkan_branch is not None:
+        return runtime_args[node._vulkan_decision]
+    # The branch itself or a later dispatch can overwrite the selector,
+    # even through another argument. Only run() offers deferred reports.
+    if node._cuda_decision is None:
+        node._cuda_decision = ScalarNdarray(i32, (1,))
+    _save_cuda_branch_decision(runtime_args[selector], node._cuda_decision)
+    return node._cuda_decision
+
+
+def _branch_caches(branch):
+    yield branch._native_jit_cache
+    if branch._trial_baseline_cache is not None:
+        yield branch._trial_baseline_cache
+    if branch._trial_arm_cache is not None:
+        yield branch._trial_arm_cache
+
+
+def _try_trial_arms(branch, context, masked):
+    # Use the existing device latch. An arm may overwrite its own selector.
+    is_if = isinstance(branch, _CompiledIfGraphNode)
+    selector = context.runtime_args()[branch.predicate if is_if else branch.selector]
+    array = getattr(selector, "arr", None)
+    if array is None:
+        return False
+    arms = branch._native_branches
+    if masked:
+        if branch._trial_arm_cache is None:
+            branch._trial_arm_cache = _ti_core.CompiledGraphJITCache()
+        cache = branch._trial_arm_cache
+        submit = arms.compiled_graph.jit_run_conditional_cuda_masked_cached
+    else:
+        # The baseline shares registrations, never an executable or a
+        # selector latch. Dictionary calls keep their original cache.
+        if branch._trial_baseline_cache is None:
+            branch._trial_baseline_cache = _ti_core.CompiledGraphJITCache._for_adaptive_arms()
+        cache = branch._trial_baseline_cache
+        submit = arms.compiled_graph.jit_run_conditional_cuda_cached
+    return submit(
+        context.compile_config(), context.flattened_args(arms.recording_runtime_arg_names),
+        cache, array, branch._native_branch_dispatch_counts,
+        0 if is_if else 2, -1 if is_if else branch._native_default_branch,
+    )
+
+
+def _submit_trial_decision(step, policy, context):
+    if isinstance(step, _BranchArms):
+        branch = step.branch  # The loop and the rest of the condition ran.
+    else:
+        branch = step
+        branch._condition.run(context)
+    branch._last_report = branch._pending_report = None
+    if not _try_trial_arms(branch, context, policy.masked):
+        # False means no arm launched. Never repeat the condition, or
+        # catch an exception from a potentially submitted branch.
+        policy.interrupt(disable=True)
+        branch._submit_arms(context)
 
 
 class _CompiledIfGraphNode:
@@ -8547,9 +10510,11 @@ class _CompiledIfGraphNode:
         branch_sequences = (
             (then_region,) if else_region is None else (then_region, else_region)
         )
+        self._ordered_condition = _ordered_branch_condition(self, condition, predicate)
+        self._submission_condition = self._ordered_condition[-1] if self._ordered_condition else self._condition
         self._native_branches = (
             None
-            if self._has_nested_control
+            if self._has_nested_control and not self._ordered_condition
             else _compile_sequential_runtime_node(
                 branch_sequences,
                 name=f"{name}_native_branches",
@@ -8571,10 +10536,16 @@ class _CompiledIfGraphNode:
             if arch == _ti_core.Arch.cuda
             else None
         )
+        self._supports_native_submission = (
+            (not self._has_nested_control or bool(self._ordered_condition))
+            and _branch_submission_eligible(self)
+        )
         if self._has_nested_control:
+            # Keep synchronous tracing and its original host decisions.
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
+        self._trial_baseline_cache = self._trial_arm_cache = None
         nodes = tuple(
             node for node in (self._condition, self._then, self._else) if node
         )
@@ -8642,12 +10613,11 @@ class _CompiledIfGraphNode:
         )
         self._last_report = None
         self._pending_report = None
+        self._cuda_decision = None
 
     @property
     def supports_native_submission(self):
-        return self._native_upgrade_eligible and (
-            self._vulkan_branch is not None or self.lowering_mode == "native_required"
-        )
+        return self._supports_native_submission
 
     def _run_native_branch(self, context):
         if self._vulkan_branch is not None:
@@ -8687,9 +10657,15 @@ class _CompiledIfGraphNode:
             raise TaichiRuntimeError(
                 "Graph if submission requires a device-side branch lowering"
             )
+        if self._ordered_condition:
+            self._condition.run_for_submission(context, temporaries)
+        else:
+            self._condition.run(context)
+        self._submit_arms(context)
+
+    def _submit_arms(self, context):
         self._last_report = None
         self._pending_report = None
-        self._condition.run(context)
         if not self._run_native_branch(context):
             raise TaichiRuntimeError(
                 "Native CUDA Graph if submission became unavailable; "
@@ -8714,6 +10690,7 @@ class _CompiledIfGraphNode:
         native_selected = False
         native_reason = self._native_upgrade_reason
         if self._native_upgrade_eligible:
+            decision = _branch_report_source(self, runtime_args, self.predicate)
             native_selected = self._run_native_branch(context)
             native_reason = (
                 "selected" if native_selected else "conditional_capture_fallback"
@@ -8725,7 +10702,7 @@ class _CompiledIfGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self.predicate],
+                decision,
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
@@ -8820,12 +10797,14 @@ class _CompiledIfGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
-        if preserve_executables:
-            self._native_jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._native_jit_cache.clear_runtime_state()
+        for cache in _branch_caches(self):
+            if preserve_executables:
+                cache.retire_snode_tree_runtime_state()
+            else:
+                cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         self._then.invalidate_runtime(preserve_executables=preserve_executables)
         if self._else is not None:
@@ -8837,9 +10816,9 @@ class _CompiledIfGraphNode:
             node for node in (self._condition, self._then, self._else) if node
         )
         child_stats = tuple(node.debug_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
-        return (self._native_jit_cache._debug_graph_stats(), *child_stats)
+        return (*(cache._debug_graph_stats() for cache in _branch_caches(self)), *child_stats)
 
     @property
     def snapshot_graph_stats(self):
@@ -8847,10 +10826,10 @@ class _CompiledIfGraphNode:
             node for node in (self._condition, self._then, self._else) if node
         )
         child_stats = tuple(node.snapshot_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
-            self._native_jit_cache._debug_graph_stats(False),
+            *(cache._debug_graph_stats(False) for cache in _branch_caches(self)),
             *child_stats,
         )
 
@@ -8978,9 +10957,11 @@ class _CompiledSwitchGraphNode:
         branch_sequences = branches
         if default_region is not None:
             branch_sequences = (*branch_sequences, default_region)
+        self._ordered_condition = _ordered_branch_condition(self, condition, selector)
+        self._submission_condition = self._ordered_condition[-1] if self._ordered_condition else self._condition
         self._native_branches = (
             None
-            if self._has_nested_control
+            if self._has_nested_control and not self._ordered_condition
             else _compile_sequential_runtime_node(
                 branch_sequences,
                 name=f"{name}_native_branches",
@@ -9003,10 +10984,16 @@ class _CompiledSwitchGraphNode:
             if arch == _ti_core.Arch.cuda
             else None
         )
+        self._supports_native_submission = (
+            (not self._has_nested_control or bool(self._ordered_condition))
+            and _branch_submission_eligible(self)
+        )
         if self._has_nested_control:
+            # Keep synchronous tracing and its original host decisions.
             self._native_upgrade_eligible = False
             self._native_upgrade_reason = "nested_structured_portable_exact"
         self._native_jit_cache = _ti_core.CompiledGraphJITCache()
+        self._trial_baseline_cache = self._trial_arm_cache = None
         nodes = (self._condition, *self._branches)
         if self._default is not None:
             nodes = (*nodes, self._default)
@@ -9077,12 +11064,11 @@ class _CompiledSwitchGraphNode:
         )
         self._last_report = None
         self._pending_report = None
+        self._cuda_decision = None
 
     @property
     def supports_native_submission(self):
-        return self._native_upgrade_eligible and (
-            self._vulkan_branch is not None or self.lowering_mode == "native_required"
-        )
+        return self._supports_native_submission
 
     def _run_native_branch(self, context):
         if self._vulkan_branch is not None:
@@ -9122,9 +11108,15 @@ class _CompiledSwitchGraphNode:
             raise TaichiRuntimeError(
                 "Graph switch submission requires a device-side branch lowering"
             )
+        if self._ordered_condition:
+            self._condition.run_for_submission(context, temporaries)
+        else:
+            self._condition.run(context)
+        self._submit_arms(context)
+
+    def _submit_arms(self, context):
         self._last_report = None
         self._pending_report = None
-        self._condition.run(context)
         if not self._run_native_branch(context):
             raise TaichiRuntimeError(
                 "Native CUDA Graph switch submission became unavailable; "
@@ -9149,6 +11141,7 @@ class _CompiledSwitchGraphNode:
         native_selected = False
         native_reason = self._native_upgrade_reason
         if self._native_upgrade_eligible:
+            decision = _branch_report_source(self, runtime_args, self.selector)
             native_selected = self._run_native_branch(context)
             native_reason = (
                 "selected" if native_selected else "conditional_capture_fallback"
@@ -9160,7 +11153,7 @@ class _CompiledSwitchGraphNode:
         if native_selected:
             self._last_report = None
             self._pending_report = (
-                runtime_args[self.selector],
+                decision,
                 arch,
                 "vulkan_indirect" if self._vulkan_branch is not None else self._cuda_control_lowering,
             )
@@ -9255,12 +11248,14 @@ class _CompiledSwitchGraphNode:
 
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
+        self._cuda_decision = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
-        if preserve_executables:
-            self._native_jit_cache.retire_snode_tree_runtime_state()
-        else:
-            self._native_jit_cache.clear_runtime_state()
+        for cache in _branch_caches(self):
+            if preserve_executables:
+                cache.retire_snode_tree_runtime_state()
+            else:
+                cache.clear_runtime_state()
         self._condition.invalidate_runtime(preserve_executables=preserve_executables)
         for branch in self._branches:
             branch.invalidate_runtime(preserve_executables=preserve_executables)
@@ -9273,9 +11268,9 @@ class _CompiledSwitchGraphNode:
         if self._default is not None:
             nodes = (*nodes, self._default)
         child_stats = tuple(node.debug_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
-        return (self._native_jit_cache._debug_graph_stats(), *child_stats)
+        return (*(cache._debug_graph_stats() for cache in _branch_caches(self)), *child_stats)
 
     @property
     def snapshot_graph_stats(self):
@@ -9283,10 +11278,10 @@ class _CompiledSwitchGraphNode:
         if self._default is not None:
             nodes = (*nodes, self._default)
         child_stats = tuple(node.snapshot_graph_stats for node in nodes)
-        if not self._native_upgrade_eligible:
+        if not self._native_upgrade_eligible and not self._supports_native_submission:
             return child_stats
         return (
-            self._native_jit_cache._debug_graph_stats(False),
+            *(cache._debug_graph_stats(False) for cache in _branch_caches(self)),
             *child_stats,
         )
 
@@ -9390,6 +11385,12 @@ def _prepare_structured_definition_tree(nodes):
             visit(root, f"{root.name}{suffix}", 1)
 
     for node, path, depth in result:
+        if depth == 1:
+            root = node
+        if isinstance(node, _CompiledWhileGraphNode):
+            # Only a parent loop repeats a child. An ordered condition
+            # runs once and retains its actual depth in the user trace.
+            node._repeated_by_parent = depth > 1 and isinstance(root, _CompiledWhileGraphNode)
         node.region_path = path
         node.control_depth = depth
         if depth > 1:
@@ -9409,6 +11410,8 @@ class _RecordingDispatch:
     kernel: object
     args: tuple
     dispatch_packet: object = None
+    # Only set on the conservative prepare following a specialized producer.
+    publication_gap: int = 0
 
 
 def _normalize_recording_dispatch(dispatch):
@@ -9417,6 +11420,7 @@ def _normalize_recording_dispatch(dispatch):
             dispatch.kernel,
             tuple(dispatch.args),
             dispatch.dispatch_packet,
+            dispatch.publication_gap,
         )
     if len(dispatch) == 2:
         kernel, args = dispatch
@@ -9912,6 +11916,46 @@ def _graph_pipeline_definition(nodes):
     return tuple(stages)
 
 
+def _publication_variant(region, backend):
+    """Re-record one region without redundant prepares, preserving command order."""
+    if backend != "vulkan" or not any(
+        d.publication_gap for _, dispatches in region for d in dispatches
+    ):
+        return None
+    pairs = set()
+    skip = set()
+    commands = []
+    for node, dispatches in region:
+        effects = _recording_dispatch_ir_nodes(node, len(dispatches))
+        for index, (dispatch, ir) in enumerate(zip(dispatches, effects)):
+            gap = dispatch.publication_gap
+            if gap and gap == index:
+                extent = dispatch.args[0].name
+                intervening = effects[:index]
+                if all(
+                    isinstance(step, DispatchNode)
+                    and not step.opaque and not step.synchronization
+                    and not step.side_effects and step.bounded_domain is None
+                    for step in intervening
+                ):
+                    writers = {
+                        effect.resource
+                        for step in intervening for effect in step.effects
+                        if effect.runtime_bound and _effect_publishes_resource(effect)
+                    }
+                    if extent not in writers:
+                        pairs.update((extent, name) for name in writers)
+                        skip.add(len(commands))
+            commands.append((dispatch, ir))
+    if not skip:
+        return None
+    builder = _new_runtime_graph_builder()
+    for index, (dispatch, ir) in enumerate(commands):
+        if index not in skip:
+            _record_backend_dispatch(builder, backend, dispatch, ir)
+    return _PublicationVariant(builder.compile(), tuple(sorted(pairs)), frozenset(skip))
+
+
 def _lower_mixed_backend_regions(nodes):
     backend = _backend_name(_ti_core.arch_name(impl.current_cfg().arch))
     nodes = tuple(nodes)
@@ -10000,6 +12044,7 @@ def _lower_mixed_backend_regions(nodes):
                 fixed_runtime_args=fixed_runtime_args,
                 temporary_actions=_deduplicate_temporary_actions(temporary_actions),
                 native_action_manifests=native_action_manifests,
+                publication_variant=_publication_variant(region, backend),
             )
         )
         mixed_region_count += 1
@@ -10880,6 +12925,8 @@ class _PreparedGraphInvocation:
     flattened_args: object = None
     binding_version: object = None
     native_actions: object = None
+    reuse_publications: bool = False
+    probe_slot: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -10960,6 +13007,65 @@ class _GraphBindingVersion:
     execution_frame: object = None
     native_actions: object = None
     submission_guards: tuple = ()
+
+
+def _saved_collective_reader(nodes, name):
+    """Prove a flat CUDA argument read-only for the save guard alone."""
+    if len(nodes) != 1 or not isinstance(nodes[0], _CompiledCGraphNode):
+        return False
+    node = nodes[0]
+    if (
+        node.parallel_backend != "cuda"
+        or node.source_native_count
+        or node.temporary_actions
+        or node.composer_applied_groups
+        or node.parallel_dispatch_groups
+        or node.physical_dispatch_count != node.dispatch_count
+        or len(node.recording_dispatches) != node.dispatch_count
+        or not isinstance(node.ir_node, SequentialRegion)
+        or len(node.ir_node.children) != node.dispatch_count
+    ):
+        return False
+    # A local collective can obscure reads in Graph IR. Use the same
+    # per-slot write proof as eager borrowing, across *every* occurrence.
+    # Never change IR effects, parallel admission or scheduling metadata.
+    opaque_use = False
+    prog = impl.get_runtime().prog
+    for ir, record in zip(node.ir_node.children, node.recording_dispatches):
+        if (
+            not isinstance(ir, DispatchNode)
+            or record.dispatch_packet is not None
+            or ir.bounded_domain is not None
+            or len(ir.bindings) != len(record.args)
+        ):
+            return False
+        for slot, (binding, arg) in enumerate(zip(ir.bindings, record.args)):
+            if binding.name != arg.name or arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR):
+                return False
+            if arg.name != name:
+                continue
+            if arg.tag != ArgKind.NDARRAY or not _torch_saved.read_only(prog, record.kernel, (slot,)):
+                return False
+            opaque_use |= ir.opaque
+    return opaque_use
+
+
+def _check_saved_graph_value(value, *, reader=False):
+    from taichi_forge.lang.device_extent import DeviceExtent
+
+    if isinstance(value, Ndarray):
+        _torch_saved.check_array(value, reader=reader)
+    elif isinstance(value, DenseNdarrayView):
+        _torch_saved.check_view(value, value._runtime_prog, reader=reader)
+    elif isinstance(value, DeviceExtent):
+        _torch_saved.check_array(value.state, reader=reader)
+    elif isinstance(value, ArgPack):
+        for _, member in value.items:
+            _check_saved_graph_value(member, reader=reader)
+    elif isinstance(value, ProviderOwnedNdarrayBinding):
+        if value._runtime_prog.config().arch == _ti_core.Arch.cuda:
+            start, size = _ti_core._cuda_ndarray_span(value._runtime_prog, value.arr)
+            _torch_saved.check((start, start + size), reader=reader)
 
 
 def _graph_submission_guards(arguments):
@@ -11445,7 +13551,7 @@ def _clone_structured_recipe_node(node, control_recipe, *, assembly=None):
             nested_route,
             (
                 None
-                if node._has_nested_control
+                if node._has_nested_control and not getattr(node, "_ordered_condition", ())
                 else getattr(node, "_cuda_control_lowering", None)
             ),
         )
@@ -11509,6 +13615,15 @@ def _clone_recipe_sequential(sequence, control_recipe, *, assembly=None):
             child = _clone_structured_recipe_node(
                 item[1], control_recipe, assembly=assembly
             )
+            # The parent copied its child's generated packet declarations
+            # when it was recorded. A rebuilt child owns new declarations.
+            # Rebind just that projection, never a user or provider alias.
+            for name in _generated_control_names(item[1]) & _generated_control_names(child):
+                previous = item[1].fixed_runtime_args[name]
+                current = child.fixed_runtime_args[name]
+                if (clone._fixed_runtime_args.get(name) is previous and type(previous) is _GraphInternalNdarraySpec
+                        and not previous.exclusive_submission and current == previous):
+                    clone._fixed_runtime_args[name] = current
             clone._items[index] = ("structured", child)
             clone._ir_nodes[index] = child.ir_node
         elif item[0] == "dispatch" and assembly is not None:
@@ -11732,6 +13847,14 @@ class _GraphSpec:
             self.pre_optimization_ir_root
         )
         self.nodes, self.optimization = _lower_mixed_backend_regions(source_nodes)
+        variants = tuple(
+            node.publication_variant for node in self.nodes
+            if isinstance(node, _CompiledCGraphNode) and node.publication_variant is not None
+        )
+        self.publication_guard = (
+            _PublicationGuard(pair for variant in variants for pair in variant.disjoint_pairs)
+            if variants else None
+        )
         self._pipeline_definition_cache = None
         applied_groups = sum(
             getattr(node, "composer_applied_groups", 0) for node in self.nodes
@@ -11830,10 +13953,12 @@ class _GraphSpec:
             self.structured_control_nodes
         )
         self.structured_control_count = len(self.structured_control_nodes)
-        self.structured_while_count = sum(
-            isinstance(n, _CompiledWhileGraphNode)
-            for n in self.structured_control_nodes
+        # Only loops allocate telemetry records. Keep the arena and every
+        # executable on the same dense ordering even across branches.
+        self.telemetry_loops = tuple(
+            node for node in self.structured_control_nodes if isinstance(node, _CompiledWhileGraphNode)
         )
+        self.structured_while_count = len(self.telemetry_loops)
         self.max_structured_depth = max(
             (node.control_depth for node in self.structured_control_nodes),
             default=0,
@@ -11856,6 +13981,13 @@ class _GraphSpec:
         )
         self.temporary_actions = _merge_temporary_actions(self.nodes)
         self._temporary_binding_cache = {}
+        self._snapshot_payloads = None
+        self._decision_runs = ()
+        self._choice_recording = None
+        self._idle_tail = (), None
+        self._fresh_snapshot_outputs = set()
+        self._fresh_arm_inputs = set()
+        self._has_optional_phase = False
         # Mutable compatibility dictionaries still need a fresh owner check on
         # every replay. The cache skips only the exhaustive layout/alias proof
         # after collision-free descriptor equality. Fast-qualified
@@ -11866,6 +13998,7 @@ class _GraphSpec:
             *(frozenset(action.temporary_bindings) for action in self.temporary_actions)
         )
         self.fixed_runtime_args = _merge_fixed_runtime_args(self.nodes)
+        self._probe_bindings = self.fixed_runtime_args
         # These values are immutable scalars or retained ndarray allocations
         # whose identity cannot change before runtime teardown, just like a
         # public ndarray binding. Internal requirements resolve per instance.
@@ -11927,6 +14060,7 @@ class _GraphSpec:
                 for node in self.nodes
             )
         )
+        self._saved_read_only = None
         self.runtime_arg_names = all_runtime_arg_names.difference(
             (
                 *self.fixed_runtime_args,
@@ -12346,7 +14480,7 @@ class _GraphSpec:
             return ()
         return tuple(observations)
 
-    def _binding_value_volatile_reason(self, name, value):
+    def _binding_value_volatile_reason(self, name, value, *, allow_dlpack=False):
         from taichi_forge.lang.device_extent import DeviceExtent
 
         if isinstance(value, ArgPack):
@@ -12386,21 +14520,31 @@ class _GraphSpec:
             # Compact program-owned storage has an immutable descriptor and
             # native owner-generation checks, just like GraphMemory bindings.
             # Freeze its flattened argument at publication instead of rebuilding
-            # Field layout metadata on every replay. Affine/external cases keep
-            # the existing conservative path.
+            # Field layout metadata on every replay.
             description = (
                 value.description
                 if isinstance(value, DenseNdarrayView)
                 else describe_storage(value)
             )
             descriptor = description.descriptor
+            props = description.properties
             if (
                 descriptor is not None
-                and descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload")
-                and description.properties["compact_contiguous"]
-                and description.properties["ndarray_abi_compatible"]
+                and props["compact_contiguous"]
+                and props["ndarray_abi_compatible"]
             ):
-                return None
+                if descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload"):
+                    return None
+                if allow_dlpack and descriptor.owner_kind == "kExternalManaged":
+                    from taichi_forge.interop._dlpack import ExternalDenseView
+
+                    # The import pins a generation and layout, not live access.
+                    # Keep both the close guard and per-launch native lease.
+                    if (
+                        type(value) is ExternalDenseView
+                        and value._graph_submission_guard is not None
+                    ):
+                        return None
             return f"volatile_dense_storage:{name}"
         if isinstance(value, Matrix) and value.is_host_access:
             return f"volatile_host_matrix:{name}"
@@ -12544,8 +14688,16 @@ class _GraphSpec:
                 reason = self._binding_value_volatile_reason(name, value)
                 if reason is not None:
                     blockers.append(reason)
+        # Only ordinary single invocations consume the checked replay
+        # argument. Retained capture executors require a stronger contract.
+        allow_dlpack = (
+            entrypoint in ("Graph.bind", "GraphBindingSet.update")
+            and getattr(self, "_binding_executor_factory", None) is None
+        )
         for name, value in zip(self.binding_plan.public_names, slot_values):
-            reason = self._binding_value_volatile_reason(name, value)
+            reason = self._binding_value_volatile_reason(
+                name, value, allow_dlpack=allow_dlpack
+            )
             if reason is not None:
                 blockers.append(reason)
 
@@ -12564,6 +14716,36 @@ class _GraphSpec:
             control_binding_certificate = self._validate_structured_control_bindings(
                 validation_args, build_certificate=True
             )
+        elif (
+            fixed_binding_fast_path and not blockers
+            and self._decision_runs and self.structured_control_count == 1
+            and (self._choice_recording or (
+                impl.current_cfg().arch == _ti_core.Arch.cuda
+                and not self.structured_control_roots[0]._has_nested_control
+                and self.structured_control_roots[0].lowering_mode == "auto"
+                and not self.exclusive_provider_submission and self.publication_guard is None
+                and not getattr(self, "_storage_plans", ())
+            ))
+            and len(self.control_binding_plan.names) == 1
+            and self.control_binding_plan.names[0] in self._probe_bindings
+            and self._fresh_snapshot_outputs != self._probe_bindings.keys()
+            and all(isinstance(v, (Ndarray, int, float)) for v in validation_args.values())
+        ):
+            # This instance owns the selector on one stable lane. Validate
+            # the complete frame, including observations of private scalars,
+            # before freezing it. No slot can replace this carried frame.
+            try:
+                if not self.observation_publish_frame_stable:
+                    for node in self.observation_nodes:
+                        node.validate_bindings(validation_args)
+                control_binding_certificate = self._validate_structured_control_bindings(
+                    validation_args, build_certificate=True
+                )
+            except TaichiRuntimeError:
+                # Preserve deferred errors on the original replay path.
+                pass
+            else:
+                self._binding_statistics["control_publish_validations"] += 1
         memory_recipe_certificate = self._validate_bound_runtime_args(
             validation_args,
             validate_memory_recipe=self.memory_recipe_publish_frame_stable,
@@ -12622,6 +14804,36 @@ class _GraphSpec:
             ),
         )
 
+    def validate_raw_replay_names(self, args, entrypoint):
+        self._binding_statistics["raw_replay_validations"] += 1
+        self._validate_runtime_arg_names(args, entrypoint)
+
+    def _check_saved_writes(self, arguments):
+        # Publish-time validation cannot see future autograd saves. Cache
+        # names only, then resolve aliases from this exact invocation frame.
+        if self._saved_read_only is None:
+            accesses = _graph_public_resource_accesses(
+                self.pre_optimization_ir_root,
+                self.runtime_arg_names.union(self.fixed_runtime_args, self.derived_runtime_arg_names),
+            )
+            self._saved_read_only = frozenset(
+                name for name, access in accesses.items() if access == (True, False)
+            )
+        for name, value in arguments.items():
+            if name not in self._saved_read_only:
+                try:
+                    _check_saved_graph_value(value)
+                except _torch_saved.ReservedWriteError:
+                    if not isinstance(value, (Ndarray, DenseNdarrayView)) or not _saved_collective_reader(
+                        self.nodes, name
+                    ):
+                        raise
+                    # Active external writers exclude even proven readers.
+                    _check_saved_graph_value(value, reader=True)
+                    self._saved_read_only = self._saved_read_only.union((name,))
+            elif _torch_saved._external_writes:
+                _check_saved_graph_value(value, reader=True)
+
     def prepare_invocation(
         self,
         args,
@@ -12630,6 +14842,7 @@ class _GraphSpec:
         *,
         entrypoint,
         binding_version=None,
+        raw_names_checked=False,
     ):
         if binding_version is not None and binding_version.fast_path_qualified:
             for guard in binding_version.submission_guards:
@@ -12640,6 +14853,8 @@ class _GraphSpec:
                 raise TaichiRuntimeError(
                     "Fast Graph BindingVersion unexpectedly requires a lane overlay"
                 )
+            if _torch_saved._live and entrypoint != "Graph.submit_batch":
+                self._check_saved_writes(binding_version.execution_arguments)
             self._binding_statistics["version_fast_replays"] += 1
             return _PreparedGraphInvocation(
                 binding_version.execution_arguments,
@@ -12650,11 +14865,12 @@ class _GraphSpec:
             )
 
         if binding_version is None:
-            self._binding_statistics["raw_replay_validations"] += 1
+            if not raw_names_checked:
+                self.validate_raw_replay_names(args, entrypoint)
         else:
             self._binding_statistics["version_volatile_replays"] += 1
             args = binding_version.arguments
-        self._validate_runtime_arg_names(args, entrypoint)
+            self._validate_runtime_arg_names(args, entrypoint)
         prepared = self.prepare_runtime_args(
             args, temporaries, fixed_runtime_args,
             native_actions=(
@@ -12668,6 +14884,8 @@ class _GraphSpec:
         self._validate_bound_runtime_args(prepared.arguments)
         for guard in _graph_submission_guards(prepared.arguments):
             guard()
+        if _torch_saved._live:
+            self._check_saved_writes(prepared.arguments)
         if binding_version is None:
             return prepared
         return _PreparedGraphInvocation(
@@ -13384,6 +15602,12 @@ class _GraphSpec:
     def invalidate_runtime(self, preserve_executables=False):
         self._temporary_binding_cache.clear()
         self._memory_recipe_binding_cache.clear()
+        if self._idle_tail[1] is not None:
+            self._idle_tail[1].invalidate_runtime(preserve_executables=preserve_executables)
+        if self._snapshot_payloads:
+            for payload in self._snapshot_payloads.values():
+                if payload is not None:
+                    payload.invalidate_runtime(preserve_executables=preserve_executables)
         for node in self.nodes:
             invalidate = getattr(node, "invalidate_runtime", None)
             if invalidate is not None:
@@ -13512,56 +15736,394 @@ class _GraphSpec:
 class _CudaWhileSubmissionRegion:
     """Materialized straight-line prefix, one WHILE, and suffix in one root."""
 
-    def __init__(self, before, control, after):
+    def __init__(self, before, control, after, *, without_snapshot=False):
         self.nodes = (*before, control, *after)
         self.control = control
+        self.last_combined = False
+        self.last_masked = False
+        self.terminal = None
+        self.join_conditional = False
+        self.without_snapshot = without_snapshot
+        self.policy = None
         # Keep retry/capture state separate from the standalone loop: failed
         # preparation of a prefix must not poison a valid fallback body.
-        if control._native_region_jit_cache is None:
-            control._native_region_jit_cache = _ti_core.CompiledGraphJITCache()
+        caches = control._native_region_caches
+        if without_snapshot not in caches:
+            caches[without_snapshot] = control.new_submission_cache()
+        self._conditional_cache = caches[without_snapshot]
+        self._last_cache = self._conditional_cache
+        self._snapshots = []
         body = (control._chunks[1],) if control.max_iterations else ()
         prefix = (*before, control._condition)
         parts = (*prefix, *body, *after)
         builder = _new_runtime_graph_builder(())
+        self.runtime_arg_names = frozenset().union(*(
+            node.runtime_arg_names if isinstance(node, _CompiledObservationGraphNode)
+            else node.recording_runtime_arg_names for node in parts
+        ))
+        reserved = set(self.runtime_arg_names)
         for node in parts:
+            if isinstance(node, _CompiledObservationGraphNode):
+                bindings = _record_snapshot(builder, node, reserved, len(self._snapshots))
+                self._snapshots.append((node, bindings))
+                continue
             dispatches = node.recording_dispatches
             for dispatch, ir_node in zip(dispatches, _recording_dispatch_ir_nodes(node, len(dispatches))):
                 _record_backend_dispatch(builder, "cuda", dispatch, ir_node)
         self.compiled_graph = builder.compile()
-        self.prefix_count = sum(node.dispatch_count for node in prefix)
-        self.suffix_count = sum(node.dispatch_count for node in after)
-        self.runtime_arg_names = frozenset().union(*(node.recording_runtime_arg_names for node in parts))
 
-    def run(self, context, temporaries=None):
+        # The conditional backend splits physical dispatches. A four-value
+        # pack still occupies exactly one command, on either side of WHILE.
+        def count(nodes):
+            return sum(
+                node.physical_dispatch_count if isinstance(node, _CompiledObservationGraphNode)
+                else node.dispatch_count for node in nodes
+            )
+
+        self.prefix_count = count(prefix)
+        self.suffix_count = count(after)
+
+    def _choice_arguments(self, args, prepared, destination):
+        # All packs in a joined recording use the same arena slot. Its
+        # destination is stable but its first busy replay may switch from
+        # canonical scratch to the slot's own fresh outputs.
+        version = prepared.binding_version
+        if self._capture_frames is None or version is None or version.execution_frame is None:
+            return _snapshot_arguments(args, self._snapshots)
+        overlay = prepared.probe_slot
+        if overlay is None and (
+            version.flattened_args is not args or version.execution_arguments is not prepared.arguments
+        ):
+            return _snapshot_arguments(args, self._snapshots)
+
+        # The submission lock serializes changes. Retain at most one
+        # version's frames, shared by both schedules. A retired binding
+        # must also release its argument owners without another submit.
+        frames = self._capture_frames.get(version)
+        if frames is not None:
+            previous = frames.get(destination)
+            if previous is not None and previous[0] == overlay:
+                return previous[1]
+        values = _snapshot_arguments(args, self._snapshots)
+        prepare = getattr(self.compiled_graph, "_prepare_cuda_loop_arguments", None)
+        frame = prepare(values) if prepare is not None else None
+        if frame is None:
+            return values
+        if frames is None:
+            self._capture_frames.clear()
+            frames = self._capture_frames[version] = {}
+        frames[destination] = (overlay, frame)
+        return frame
+
+    def _bindings_and_cache(self, context, probe_slot, *, masked, prepared=None):
+        args = context.flattened_args(self.runtime_arg_names)
+        if not masked and not self._snapshots and self.terminal is None:
+            return args, self._conditional_cache
+        key = self.without_snapshot
+        if self._snapshots:
+            if self.terminal is not None:
+                destination = id(self._snapshots[0][0]._active_buffers)
+                key = ("choice", destination)
+                args = self._choice_arguments(args, prepared, destination)
+            else:
+                args = _snapshot_arguments(args, self._snapshots)
+                key = ("capture", probe_slot)
+        caches = self.control._trial_masked_caches if masked else self.control._native_region_caches
+        if self.terminal is not None:
+            # Keep the captured latch and the pack destinations local to
+            # this schedule and slot. All observations share one arena slot.
+            if not self._snapshots:
+                key = "terminal"
+            if key not in caches:
+                cache = _ti_core.CompiledGraphJITCache._for_masked_loop_choice(*self.choice_layout)
+                if self.control._submission_diagnostics:
+                    cache._debug_graph_stats()
+                caches[key] = cache
+        elif key not in caches:
+            caches[key] = self.control.new_submission_cache()
+        return args, caches[key]
+
+    def try_trial(self, context, probe_slot=None, *, masked, prepared=None):
         control = self.control
         predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
-        if predicate is not None and self.compiled_graph.jit_submit_bounded_cuda_region_cached(
-            context.compile_config(),
-            context.flattened_args(self.runtime_arg_names),
-            control._native_region_jit_cache,
-            predicate,
-            control.max_iterations,
-            self.prefix_count,
-            self.suffix_count,
+        if predicate is None:
+            return False
+        args, cache = self._bindings_and_cache(context, probe_slot, masked=masked, prepared=prepared)
+        if self.terminal is not None:
+            # Idle replays may also borrow a probe. Only an unchanged
+            # canonical frame can use the binding's idle arguments.
+            version = prepared.binding_version
+            if (not self._snapshots and version is not None and version.execution_frame is not None
+                    and version.flattened_args is args and version.execution_arguments is prepared.arguments):
+                args = version.execution_frame
+            self.terminal._last_report = self.terminal._pending_report = None
+        if self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
+            context.compile_config(), args, cache, predicate, control.max_iterations,
+            self.prefix_count, self.suffix_count, control.condition_dispatch_count, masked,
         ):
             control._last_report = None
+            self.policy.shared_prepared = True
+            self._last_cache = cache
+            self.last_combined = True
+            self.last_masked = masked
+            return True
+        # A declined capture launched nothing. Never catch and retry
+        # an exception from a potentially submitted graph.
+        self.policy.interrupt(disable=True)
+        return False
+
+    def run(self, context, temporaries=None, *, probe_slot=None):
+        if self.policy is not None and self.policy.masked and self.try_trial(context, probe_slot, masked=True):
             return
-        # Failed preparation has not launched user work; retain the original
-        # submission contract when this device/binding cannot capture a region.
+        control = self.control
+        predicate = getattr(context.runtime_args()[control.predicate], "arr", None)
+        self.last_combined = self.last_masked = False
+        if predicate is not None:
+            config = context.compile_config()
+            args, cache = self._bindings_and_cache(context, probe_slot, masked=False)
+            bounds = predicate, control.max_iterations, self.prefix_count, self.suffix_count
+            adaptive = self.policy is not None and self.policy.active
+            if adaptive:
+                submitted = self.compiled_graph.jit_submit_adaptive_cuda_region_cached(
+                    config, args, cache, *bounds,
+                    control.condition_dispatch_count, False,
+                )
+            else:
+                submitted = self.compiled_graph.jit_submit_bounded_cuda_region_cached(
+                    config, args, cache, *bounds
+                )
+            if submitted:
+                if adaptive:
+                    self.policy.shared_prepared = True
+                elif self.policy is not None and not self.policy.disabled and not self.policy.shared_prepared:
+                    # Replaying this ordinary capture through the adaptive
+                    # entry would leave the gated kernels cold until trial.
+                    # Keep the existing registration for this graph instead.
+                    self.policy.interrupt(disable=True)
+                control._last_report = None
+                self._last_cache = cache
+                self.last_combined = True
+                return
         for node in self.nodes:
             if node is control:
                 node.run_for_submission(context, temporaries)
             else:
                 node.run(context, temporaries)
 
+    def control_path(self):
+        # A completed batch may already have chosen the next route. Attribute
+        # the submission just executed, never that pending decision.
+        cache = self._last_cache if self.last_combined else self.control._native_jit_cache
+        return cache._debug_graph_stats(False)["last_path"]
 
-def _cuda_while_submission_regions(nodes):
+
+def _decision_loop_regions(spec, executable):
+    """Find the same unconditional WHILE before the same choice on every route."""
+    if spec.structured_control_count != 2 or not spec.observation_count:
+        return (), None
+    routes = [executable._cuda_submission_regions]
+    if executable._idle_regions:
+        routes.append(executable._idle_regions)
+    if executable.captures:
+        routes.append(executable._capture_steps)
+    regions = []
+    decision = None
+    for steps in routes:
+        controls = [step for step in steps if not isinstance(
+            step, (_CompiledCGraphNode, _CompiledObservationGraphNode, _OrderedCapture)
+        )]
+        if len(controls) != 2 or not isinstance(controls[0], _CudaWhileSubmissionRegion):
+            return (), None
+        region, step = controls
+        branch = step
+        if isinstance(branch, _BranchArms):
+            # An ordered condition is unconditional. Never move a trial
+            # into a branch arm, where this submission might skip it.
+            branch = branch.branch
+        if (not isinstance(branch, (_CompiledIfGraphNode, _CompiledSwitchGraphNode))
+                or branch.lowering_mode != "auto"
+                or (regions and (region.control is not regions[0].control or step is not decision))):
+            return (), None
+        regions.append(region)
+        decision = step
+    return tuple(regions), decision
+
+
+def _cuda_loop_choice(spec, executable, decision, branch, *, capture=False):
+    """Record one fully ordered route, preserving the chosen consumers."""
+    if (
+        not hasattr(_ti_core.CompiledGraphJITCache, "_for_masked_loop_choice")
+        or spec.publication_guard is not None or getattr(spec, "_storage_plans", ())
+        or spec._choice_recording
+    ):
+        return None
+    steps = executable._cuda_submission_regions
+    if not capture:
+        steps = executable._idle_regions or steps
+    nodes = []
+    control = None
+    for step in steps:
+        if isinstance(step, _CompiledObservationGraphNode):
+            if capture:
+                nodes.append(step)
+            continue
+        if isinstance(step, _CudaWhileSubmissionRegion):
+            control = step.control
+            nodes.extend(step.nodes)
+        elif step is decision:
+            # An ordered decision exposed all condition commands, including
+            # its loop. A flat one still owns its one-shot condition.
+            if not isinstance(step, _BranchArms):
+                nodes.append(branch._condition)
+            nodes.append(branch._native_branches)
+        else:
+            nodes.append(step)
+
+    # One prepared argument frame must serve every dispatch. Keep private
+    # binding identity and reject ambiguous declarations before recording.
+    if capture:
+        snapshots = tuple(n for n in nodes if isinstance(n, _CompiledObservationGraphNode))
+        if snapshots != spec.observation_nodes:
+            return None
+    declarations = {}
+    for node in nodes:
+        if isinstance(node, _CompiledObservationGraphNode):
+            for _, arg in node._pack_inputs:
+                if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg, choice=True):
+                    return None
+            continue
+        parts = (control._condition, control._chunks[1]) if node is control else (node,)
+        for part in parts:
+            if (not _plain_snapshot_segment(part) or part.publication_variant is not None
+                    or any(spec.fixed_runtime_args.get(k) is not v for k, v in part.fixed_runtime_args.items())):
+                return None
+            for dispatch in part.recording_dispatches:
+                for arg in dispatch.args:
+                    if not _same_snapshot_binding(spec, declarations.setdefault(arg.name, arg), arg, choice=True):
+                        return None
+    is_if = isinstance(branch, _CompiledIfGraphNode)
+    selector = branch.predicate if is_if else branch.selector
+    if selector not in declarations:
+        return None
+    index = nodes.index(control)
+    arm_index = nodes.index(branch._native_branches)
+    # The latch goes after every pack between the loop and the choice.
+    # One physical pack can read up to four logical values.
+    before_arms = sum(
+        n.physical_dispatch_count if isinstance(n, _CompiledObservationGraphNode) else n.dispatch_count
+        for n in nodes[index + 1:arm_index]
+    )
+    joined = _CudaWhileSubmissionRegion(nodes[:index], control, nodes[index + 1:], without_snapshot=not capture)
+    joined.terminal = branch
+    joined._capture_frames = weakref.WeakKeyDictionary() if capture else None
+    # Older native libraries ignore terminal metadata on a conditional
+    # WHILE and would execute every arm as unconditional suffix work.
+    joined.join_conditional = getattr(
+        _ti_core.CompiledGraphJITCache, "_supports_conditional_loop_choice", lambda: False
+    )()
+    joined.choice_layout = (
+        selector, before_arms, branch._native_branch_dispatch_counts,
+        0 if is_if else 2, -1 if is_if else branch._native_default_branch,
+    )
+    return joined
+
+
+def _control_policy_for_submission(spec, executable):
+    if (
+        not isinstance(executable, _GraphExecutable)
+        or not executable._cuda_submission_regions
+        or spec.native_count or spec.lifetime_leases or spec.temporary_actions
+        or getattr(spec, "_complete_recipe_id", None) is not None
+        or impl.current_cfg().debug or impl.current_cfg().kernel_profiler
+    ):
+        return None
+    decision_regions, decision = _decision_loop_regions(spec, executable)
+    if decision_regions:
+        region = decision_regions[0]
+    elif spec.structured_control_count == 1:
+        # An inline snapshot can split an otherwise eligible sequence.
+        nodes = _ordered_submission_nodes(spec.nodes) if spec.observation_count else spec.nodes
+        if (len(executable._cuda_submission_regions) != 1
+                and not all(isinstance(n, (_CompiledCGraphNode, _CompiledObservationGraphNode, _CompiledWhileGraphNode))
+                            for n in nodes)):
+            return None
+        region = next(n for n in executable._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+    else:
+        return None
+    control = region.control
+    # Opt-in masked loops only. Bound the alternate recording independently
+    # of the native capability limit. Never replace an explicit recipe.
+    if (
+        control.lowering_mode != "auto" or not control.masked_execution
+        or not hasattr(region.compiled_graph, "jit_submit_adaptive_cuda_region_cached")
+        or control._definition_chunk_size is not None
+        or not 1 <= control.max_iterations <= 16
+        or control.max_iterations * control.dispatch_count > 64
+        or "cuda_masked_bounded_graph" not in _cuda_structured_control_routes()
+    ):
+        return None
+    if decision_regions:
+        policy = _ObservedControlPolicy
+        # A single trial covers the full step. Only add ordinary, already
+        # admitted arms that still fit the bounded dispatch budget.
+        branch = decision.branch if isinstance(decision, _BranchArms) else decision
+        if (
+            branch._cuda_control_lowering == "cuda_conditional_graph"
+            and branch.supports_native_submission
+            and hasattr(_ti_core.CompiledGraphJITCache, "_for_adaptive_arms")
+            and _plain_snapshot_segment(branch._native_branches)
+            and control.max_iterations * control.dispatch_count + sum(branch._native_branch_dispatch_counts) <= 64
+        ):
+            executable._trial_decision = decision
+            joined = _cuda_loop_choice(spec, executable, decision, branch)
+            if joined is not None:
+                executable._masked_idle_region = joined
+                decision_regions = (*decision_regions, joined)
+                # Match the small-ring limit for separate ordered captures.
+                # Each route keeps one recording per admitted slot, never an
+                # eviction or a new wait to accommodate another destination.
+                if joined.join_conditional and 1 <= executable._observation_capacity <= 4:
+                    sampled = _cuda_loop_choice(spec, executable, decision, branch, capture=True)
+                    if sampled is not None:
+                        executable._sampled_choice_region = sampled
+                        decision_regions = (*decision_regions, sampled)
+                policy = _RotatingChoicePolicy
+        shared = policy()
+        for route in decision_regions:
+            route.policy = shared
+        if executable._trial_decision is not None:
+            executable._decision_policy = shared
+        return shared
+    region.policy = _ObservedControlPolicy() if spec.observation_count else ControlPolicy()
+    if spec.observation_count == 1:
+        # The snapshot copy is an ordering boundary only while active. Keep
+        # every other dispatch in source order unless already proven optional
+        # by the private-probe analysis (including extra readers and aliases).
+        retained = executable._without_snapshots(_ordered_submission_nodes(spec.nodes))
+        if (len(executable._idle_regions) == 1
+                and isinstance(executable._idle_regions[0], _CudaWhileSubmissionRegion)
+                and executable._idle_regions[0].without_snapshot):
+            # Mixed segments already have an ordered conditional replay.
+            # Share its recording for masked trials, never its native cache.
+            executable._idle_regions[0].policy = region.policy
+        elif retained != region.nodes:
+            joined = _cuda_while_submission_regions(retained)
+            if len(joined) == 1 and isinstance(joined[0], _CudaWhileSubmissionRegion):
+                idle = joined[0]
+                idle.without_snapshot = True
+                idle.policy = region.policy
+                executable._masked_idle_region = idle
+    return region.policy
+
+
+def _cuda_while_submission_regions(nodes, optional=(), *, without_snapshot=False):
     if impl.current_cfg().arch != _ti_core.Arch.cuda:
         return ()
 
     def plain(node):
         return (
             isinstance(node, _CompiledCGraphNode)
+            and node not in optional
             and node.dispatch_count > 0
             and len(node.recording_dispatches) == node.dispatch_count
             and not node.source_native_count
@@ -13599,7 +16161,8 @@ def _cuda_while_submission_regions(nodes):
             end += 1
         regions.append(
             _CudaWhileSubmissionRegion(
-                nodes[cursor:control_index], nodes[control_index], nodes[control_index + 1 : end]
+                nodes[cursor:control_index], nodes[control_index], nodes[control_index + 1 : end],
+                without_snapshot=without_snapshot,
             )
         )
         cursor = end
@@ -13610,8 +16173,30 @@ def _cuda_while_submission_regions(nodes):
     )
 
 
+class _BranchArms:
+    """The ordered condition has run. Only the selected arm may execute."""
+
+    def __init__(self, branch):
+        self.branch = branch
+        self.recording_runtime_arg_names = branch.recording_runtime_arg_names
+
+    def run(self, context, temporaries=None):
+        self.branch._submit_arms(context)
+
+
+def _device_submission_nodes(nodes):
+    for node in _ordered_submission_nodes(nodes):
+        if getattr(node, "_ordered_condition", ()) and node.supports_native_submission:
+            # Expose each loop to normal telemetry, preparation and CUDA
+            # prefix/suffix joining. Never move a command across the choice.
+            yield from node._ordered_condition
+            yield _BranchArms(node)
+        else:
+            yield node
+
+
 class _GraphExecutable:
-    def __init__(self, spec, fixed_runtime_args=None):
+    def __init__(self, spec, fixed_runtime_args=None, *, observation_capacity=0):
         self.spec = spec
         self.fixed_runtime_args = (
             spec.fixed_runtime_args
@@ -13621,32 +16206,149 @@ class _GraphExecutable:
         self._context = _GraphRunContext() if self.spec.needs_runtime_args else None
         self._telemetry_region_indices = {
             node.region_path: index
-            for index, node in enumerate(self.spec.structured_control_nodes)
-            if isinstance(node, _CompiledWhileGraphNode)
+            for index, node in enumerate(self.spec.telemetry_loops)
         }
         # Portable control remains valid for run(), including inside a parent
         # sequence. Only build the native schedule after its admission succeeds;
         # submit() independently enforces the same immutable spec capability.
+        flattened = tuple(_device_submission_nodes(self.spec.nodes))
         self._submission_steps = (
-            self._build_submission_steps(self.spec.nodes)
+            self._build_submission_steps(flattened)
             if self.spec.supports_native_structured_submission
             else ()
         )
         # Flatten semantic containers before materialization, including a step
         # embedded in a parent Graph. The original nodes still own leases and
         # invalidation; each WHILE owns both standalone and region caches.
-        flattened = []
-
-        def flatten(node):
-            if isinstance(node, _CompiledSequentialRegionNode):
-                for child in node.nodes:
-                    flatten(child)
+        # As with the original nodes, the spec owns the alternate JIT caches.
+        if spec._snapshot_payloads is None:
+            if spec.structured_control_count:
+                variants = _optional_control_segments(spec)
+                spec._idle_tail = _ordered_idle_tail(spec, variants)
             else:
-                flattened.append(node)
+                variants = _plain_idle_payload(spec, observation_capacity)
+            spec._snapshot_payloads = variants
+        optional = self._optional_segments = spec._snapshot_payloads
+        self.last_skipped = ()
+        self.last_regions = ()
+        self.last_snapshot_skipped = False
+        # Pure probes can stand alone. Splitting a mixed segment would
+        # penalize every capture, even when the consumer requests every step.
+        pure = tuple(node for node, payload in optional.items() if payload is None)
+        self._trial_decision = self._decision_policy = None
+        self._cuda_submission_regions = _cuda_while_submission_regions(flattened, pure)
+        self._idle_regions = ()
+        self._masked_idle_region = None
+        self._sampled_choice_region = None
+        self._observation_capacity = observation_capacity
+        self._probe_region = None
+        self._idle_steps = ()
+        self._plain_idle = ()
+        self.payload_private_names = None
+        members, tail = spec._idle_tail
+        self.last_idle_tail = False
+        if optional or tail is not None:
+            retained = self._without_snapshots(flattened)
+            if optional:
+                # Joining alone never waives the workspace lease.
+                self.payload_private_names = set(spec._probe_bindings).intersection(
+                    name for node in retained for name in node.recording_runtime_arg_names
+                )
+            if tail is not None:
+                if spec._choice_recording:
+                    retained = (*self._without_snapshots(spec._choice_recording.prefix), tail)
+                else:
+                    retained = (*retained[:-len(members)], tail)
+            if not spec.structured_control_count:
+                self._plain_idle = retained
+            elif self._cuda_submission_regions:
+                if len(pure) != len(optional):
+                    self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
+                else:
+                    regions = self._without_snapshots(self._cuda_submission_regions)
+                    self._idle_regions = (*regions[:-len(members)], tail) if tail is not None else regions
+            else:
+                self._idle_steps = self._build_submission_steps(retained)
 
-        for node in self.spec.nodes:
-            flatten(node)
-        self._cuda_submission_regions = _cuda_while_submission_regions(flattened)
+        self.last_capture = False
+        self.captures = []
+        self.capture_by_node = {}
+        if self._plain_idle and tail is not None:
+            # Large rings never rotate the private frame. Exclusive
+            # storage protects a shared recording even on later slots.
+            capture = _OrderedCapture.try_create(spec, spec.nodes, observation_capacity)
+            if capture is not None:
+                self.captures.append(capture)
+                self.capture_by_node.update(dict.fromkeys(capture.members, capture))
+        if spec._decision_runs:
+            # Plan after lowering. Never take a prefix or suffix away from
+            # an existing CUDA loop recording.
+            steps = self._cuda_submission_regions or flattened
+            planned = spec._decision_runs
+            if spec._choice_recording:
+                planned = spec._choice_recording.capture_runs(steps, planned)
+            runs = {run[0]: run for run in planned}
+            result = []
+            i = 0
+            while i < len(steps):
+                run = runs.get(steps[i])
+                if run and steps[i:i + len(run)] == run:
+                    capture = _OrderedCapture.try_create(spec, run, observation_capacity)
+                    if capture is not None:
+                        self.captures.append(capture)
+                        self.capture_by_node.update(dict.fromkeys(capture.members, capture))
+                        result.append(capture)
+                        i += len(run)
+                        continue
+                result.append(steps[i])
+                i += 1
+            if self.captures:
+                self._capture_steps = (
+                    tuple(result) if self._cuda_submission_regions else self._build_submission_steps(result)
+                )
+
+    def prepare_probe_region(self):
+        # Joining commands does not authorize elision or rotating storage.
+        # A separate first-use proof covers the whole private frame.
+        spec = self.spec
+        if (
+            not self._cuda_submission_regions
+            or not spec.observation_count
+            or spec.structured_control_count != 1
+            or spec.native_count or spec.temporary_actions
+            or getattr(spec, "_complete_recipe_id", None) is not None
+            or any(not isinstance(v, GraphOwnedNdarray) for v in _snapshot_storage_bindings(spec).values())
+        ):
+            return
+        region = next(n for n in self._cuda_submission_regions if isinstance(n, _CudaWhileSubmissionRegion))
+        nodes = tuple(_ordered_submission_nodes(spec.nodes))
+        if any(
+            not _plain_snapshot_segment(node) or node.publication_variant is not None
+            for node in nodes if node is not region.control and not isinstance(node, _CompiledObservationGraphNode)
+        ):
+            return
+        retained = self._without_snapshots(nodes)
+        if region.policy is not None and spec.observation_count == 1 and retained == region.nodes:
+            # An isolated edge snapshot does not split this adaptive payload.
+            return
+        index = nodes.index(region.control)
+        self._probe_region = _CudaWhileSubmissionRegion(nodes[:index], region.control, nodes[index + 1:])
+        self._probe_region.policy = region.policy
+        # The absence of a snapshot removes only its packing commands.
+        # Reuse the original liveness proof for any omitted producers.
+        if retained == region.nodes:
+            self._idle_regions = (region,)
+        elif len(self._idle_regions) != 1:
+            self._idle_regions = _cuda_while_submission_regions(retained, without_snapshot=True)
+        self._idle_regions[0].policy = region.policy
+        self._masked_idle_region = None
+
+    def _without_snapshots(self, nodes):
+        return tuple(
+            payload for node in nodes
+            if not isinstance(node, _CompiledObservationGraphNode)
+            and (payload := self._optional_segments.get(node, node)) is not None
+        )
 
     def _build_submission_steps(self, nodes):
         steps = []
@@ -13715,10 +16417,22 @@ class _GraphExecutable:
                 trace_recorder,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
-            for node in self.spec.nodes:
+            # Select before launching any work. The idle recording never
+            # receives a destination, even when all slots are held.
+            idle = bool(self._plain_idle) and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
+            nodes = self._plain_idle if idle else self.spec.nodes
+            if not idle and self._plain_idle and self.captures and self.captures[0].accepts_slot():
+                nodes = self.captures
+            for node in nodes:
                 node.run(context, temporaries)
+            self.last_skipped = self._optional_segments if idle else ()
+            self.last_regions = ()
+            self.last_snapshot_skipped = idle
+            self.last_capture = nodes is self.captures
+            self.last_idle_tail = idle and self.spec._idle_tail[1] is not None
         finally:
             if context is not None:
                 context.end()
@@ -13733,39 +16447,104 @@ class _GraphExecutable:
                 prepared.arguments,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
+            skip_capture = (
+                self.spec.observation_count > 0
+                and self.spec.observation_nodes[0]._active_buffers is _SKIP_OBSERVATION
+            )
+            idle = skip_capture and telemetry is None and self._optional_segments
+            self.last_idle_tail = skip_capture and telemetry is None and self.spec._idle_tail[1] is not None
+            self.last_capture = not skip_capture and telemetry is None and bool(self.captures)
+            if self.spec._choice_recording:
+                self.last_capture = self.last_capture and all(c.accepts_slot() for c in self.captures)
+                if self.last_capture or self.last_idle_tail:
+                    _reset_control_flow_reports(self.spec.structured_control_nodes)
             if telemetry is None and self._cuda_submission_regions:
-                for node in self._cuda_submission_regions:
-                    if _is_structured_control_node(node):
-                        node.run_for_submission(context, temporaries)
-                    else:
-                        node.run(context, temporaries)
+                joined = self._masked_idle_region if skip_capture else self._sampled_choice_region
+                if (
+                    joined is not None and joined.policy.active
+                    and (joined.policy.masked or joined.join_conditional)
+                    and joined.try_trial(context, masked=joined.policy.masked, prepared=prepared)
+                ):
+                    self.last_skipped = idle or ()
+                    self.last_regions = (joined,)
+                    self.last_capture = False
+                    self.last_snapshot_skipped = skip_capture
+                    return
+                joined_idle = skip_capture and self._probe_region is not None
+                use_idle = idle or joined_idle or self.last_idle_tail
+                regions = self._idle_regions if use_idle else self._cuda_submission_regions
+                if self.last_capture:
+                    regions = self._capture_steps
+                probe_slot = prepared.probe_slot if context is not None else None
+                if probe_slot is not None and self._probe_region is not None:
+                    regions = (self._probe_region,)
+                    self._probe_region.run(context, temporaries, probe_slot=probe_slot)
+                else:
+                    for node in regions:
+                        if node is self._trial_decision and self._decision_policy.active:
+                            _submit_trial_decision(node, self._decision_policy, context)
+                        elif _is_structured_control_node(node):
+                            node.run_for_submission(context, temporaries)
+                        else:
+                            node.run(context, temporaries)
+                self.last_skipped = idle or ()
+                self.last_regions = regions
+                self.last_snapshot_skipped = skip_capture
                 return
-            for (
-                run,
-                telemetry_entries,
-                reversed_telemetry_entries,
-            ) in self._submission_steps:
+            steps = self._idle_steps if idle or self.last_idle_tail else self._submission_steps
+            if self.last_capture:
+                steps = self._capture_steps
+            for run, telemetry_entries, reversed_telemetry_entries in steps:
                 if telemetry is None or not telemetry_entries:
                     run(context, temporaries)
                     continue
                 for index, telemetry_node in telemetry_entries:
                     telemetry.begin_region(index, telemetry_node, context)
                 try:
-                    run(context, temporaries)
+                    index, root = telemetry_entries[0]
+                    if root._predicate_submission:
+                        run(context, temporaries, measurement=(telemetry, index))
+                    else:
+                        run(context, temporaries)
                 finally:
                     for index, telemetry_node in reversed_telemetry_entries:
                         telemetry.end_region(index, telemetry_node, context)
+            self.last_skipped = idle or ()
+            self.last_regions = ()
+            self.last_snapshot_skipped = skip_capture
         finally:
             if context is not None:
                 context.end()
 
 
+def _prefer_slot_local_probes(executable):
+    # Straight-line CUDA replay already records one graph per display slot.
+    # On the MPM grid, overlapping those graphs shortened submit but lost
+    # end-to-end time. Require an inline conditional capture on CUDA.
+    return impl.current_cfg().arch == _ti_core.Arch.vulkan or (
+        isinstance(executable, _GraphExecutable) and executable._probe_region is not None
+    )
+
+
+def _shared_segment_stats(node, stats, recording, owner, diagnostic):
+    shared = recording._selected_stats(diagnostic)
+    if not owner:
+        shared = dict(_empty_backend_stats(), backend=shared["backend"], last_path=shared["last_path"],
+                      last_fallback_reason=shared["last_fallback_reason"])
+    shared["diagnostics_counters_complete"] = False
+    return node._include_other_cache(shared, stats)
+
+
 class _GraphInstance:
     def __init__(self, spec, key):
+        # Rollback can run as early as storage validation or binding.
         self._storage_owners = ()
         self._backend_executable = None
+        self._executable = None
+        self._observation_arena = None
         try:
             self._initialize(spec, key)
         except BaseException as construction_error:
@@ -13803,7 +16582,6 @@ class _GraphInstance:
         self._exclusive_internal_reserved = False
         self._exclusive_internal_waits = 0
         self._exclusive_internal_reuses = 0
-        self._executable = None
         self._native_nodes = None
         self._run_context = None
         arena_type = (
@@ -13832,11 +16610,7 @@ class _GraphInstance:
             if isinstance(node, _CompiledObservationGraphNode)
         )
         self._observation_arena = _GraphObservationArena(self._observation_nodes)
-        self._structured_telemetry_nodes = tuple(
-            node
-            for node in spec.structured_control_nodes
-            if isinstance(node, _CompiledWhileGraphNode)
-        )
+        self._structured_telemetry_nodes = spec.telemetry_loops
         self._structured_telemetry_arena = _GraphStructuredTelemetryArena(
             self._structured_telemetry_nodes,
             lambda: spec.pipeline_definition,
@@ -13856,14 +16630,17 @@ class _GraphInstance:
                 "mixed_backend_region" if node.source_native_count else "single_cgraph"
             )
             self._install_backend_executable(
-                _CGraphJITExecutable(node.compiled_graph), kind
+                _CGraphJITExecutable(node.compiled_graph, node.publication_variant), kind
             )
+        elif (observation_replay := _ObservationReplay.try_create(spec, self._observation_arena.capacity)) is not None:
+            self._run_context = _GraphRunContext()
+            self._install_backend_executable(observation_replay, "observation_replay")
         elif not spec.needs_runtime_args:
             self._native_nodes = spec.nodes
             self._kind = "native_only"
             self._set_run_impl(self._run_native_only)
         else:
-            self._executable = _GraphExecutable(spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
             self._kind = "dispatch_loop"
             self._set_run_impl(self._run_general)
 
@@ -13960,18 +16737,23 @@ class _GraphInstance:
     @property
     def internal_storage_stats(self):
         return {
-            "reserved_bytes": int(self.spec.internal_storage_bytes),
+            "reserved_bytes": int(self.spec.internal_storage_bytes) + 4 * sum(
+                getattr(node, "_cuda_decision", None) is not None for node in self.spec.structured_control_nodes
+            ),
             "exclusive": self._exclusive_internal_storage,
             "waits": self._exclusive_internal_waits,
             "reuses": self._exclusive_internal_reuses,
         }
+
+    def _create_executable(self):
+        return _GraphExecutable(self.spec, self._fixed_runtime_args, observation_capacity=self._observation_arena.capacity)
 
     def run_traced(self, args, trace_recorder):
         if not self.spec.structured_control_nodes:
             self.run(args)
             return
         if self._executable is None:
-            self._executable = _GraphExecutable(self.spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
         self._executable.run(
             args,
             self._temporary_bindings,
@@ -13982,7 +16764,7 @@ class _GraphInstance:
         if not self.spec.supports_native_structured_submission:
             return self.run(args)
         if self._executable is None:
-            self._executable = _GraphExecutable(self.spec, self._fixed_runtime_args)
+            self._executable = self._create_executable()
         self._executable.run_for_submission(args, self._temporary_bindings, telemetry)
 
     def bind_temporary_buffers(self, bindings):
@@ -13998,14 +16780,14 @@ class _GraphInstance:
     def temporary_arena_stats(self):
         return self._temporary_arena.stats
 
-    def acquire_observation_lease(self):
-        return self._observation_arena.acquire()
+    def acquire_observation_lease(self, *, latest=False, capture_version=None):
+        return self._observation_arena.acquire(latest=latest, capture_version=capture_version)
 
     def bind_observation_buffers(self, bindings):
-        if bindings is None:
-            return
         for node in self._observation_nodes:
-            node.bind_snapshot_buffers(bindings[node.name])
+            node.bind_snapshot_buffers(
+                _SKIP_OBSERVATION if bindings is _SKIP_OBSERVATION else bindings[node.name]
+            )
 
     def clear_observation_buffers(self):
         for node in self._observation_nodes:
@@ -14052,6 +16834,14 @@ class _GraphInstance:
 
     def invalidate_runtime(self, preserve_executables=False):
         try:
+            if not preserve_executables and self._observation_arena is not None:
+                self._observation_arena.retire_latest()
+            if self._executable is not None:
+                sampled = self._executable._sampled_choice_region
+                if sampled is not None and sampled._capture_frames is not None:
+                    sampled._capture_frames.clear()
+                for capture in self._executable.captures:
+                    capture.invalidate_runtime(preserve_executables=preserve_executables)
             if self._backend_executable is not None:
                 invalidate = getattr(self._backend_executable, "invalidate_runtime", None)
                 if invalidate is not None:
@@ -14086,6 +16876,7 @@ class _GraphInstance:
                 prepared.arguments,
                 flattened_args=prepared.flattened_args,
                 native_actions=prepared.native_actions,
+                reuse_publications=prepared.reuse_publications,
             )
         try:
             self._backend_executable.run(context, temporaries)
@@ -14099,7 +16890,18 @@ class _GraphInstance:
 
     def prepare_binding_version(self, version):
         prepare = getattr(self._backend_executable, "prepare_binding_version", None)
-        return version if prepare is None else prepare(version)
+        if prepare is not None:
+            return prepare(version)
+        if (self._backend_executable is None and version.fast_path_qualified
+                and version.flattened_args is not None and isinstance(self._executable, _GraphExecutable)):
+            joined = self._executable._masked_idle_region
+            if joined is not None and joined.terminal is not None:
+                prepare = getattr(joined.compiled_graph, "_prepare_cuda_loop_arguments", None)
+                if prepare is not None:
+                    frame = prepare(version.flattened_args)
+                    if frame is not None:
+                        return replace(version, execution_frame=frame)
+        return version
 
     def _run_prepared_backend(self, prepared, temporaries=None):
         self._backend_executable.run_prepared(prepared)
@@ -14124,6 +16926,62 @@ class _GraphInstance:
     def debug_info(self):
         return {"kind": self._kind}
 
+    def _segment_stats(self, node, diagnostic):
+        stats = node._selected_stats(diagnostic)
+        variants = self.spec._snapshot_payloads
+        members, tail = self.spec._idle_tail
+        if not variants and not self.spec._decision_runs and not members:
+            return stats
+        idle = self._executable is not None and bool(self._executable.last_skipped)
+        capture = self._executable.capture_by_node.get(node) if self._executable is not None else None
+        if capture is not None:
+            owner = node is capture.members[0]
+            if self._executable.last_capture:
+                stats = _shared_segment_stats(node, stats, capture, owner, diagnostic)
+            elif owner:
+                node._include_other_cache(stats, capture._selected_stats(diagnostic))
+        if node in members:
+            # Charge the shared cache once. Keep logical segment positions
+            # without attributing aggregate task counts to individual runs.
+            owner = node is members[0]
+            if self._executable is None or not self._executable.last_idle_tail:
+                if owner:
+                    node._include_other_cache(stats, tail._selected_stats(diagnostic))
+                stats["snapshot_producer_skips"] = 0
+                return stats
+            shared = _shared_segment_stats(node, stats, tail, owner, diagnostic)
+            payload = variants.get(node, node)
+            shared["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count
+            shared["variant_physical_dispatches"] = payload.physical_dispatch_count
+            return shared
+        if node not in variants:
+            return stats
+        payload = variants[node]
+        if payload is None:
+            stats["snapshot_producer_skips"] = node.dispatch_count if idle else 0
+            return stats
+        other = payload._selected_stats(diagnostic)
+        if idle:
+            stats, other = other, stats
+        stats["snapshot_producer_skips"] = node.dispatch_count - payload.dispatch_count if idle else 0
+        if idle:
+            stats["variant_physical_dispatches"] = payload.physical_dispatch_count
+        return node._include_other_cache(stats, other)
+
+    def _sequence_stats(self, sequence, diagnostic):
+        # Preserve nested report positions and count the payload cache
+        # even when its source segment belongs to a semantic sequence.
+        key = "debug_graph_stats" if diagnostic else "snapshot_graph_stats"
+        result = []
+        for node in sequence.nodes:
+            if isinstance(node, _CompiledCGraphNode):
+                result.append(self._segment_stats(node, diagnostic))
+            elif isinstance(node, _CompiledSequentialRegionNode):
+                result.append(self._sequence_stats(node, diagnostic))
+            else:
+                result.append(getattr(node, key, ()))
+        return tuple(result)
+
     @property
     def debug_graph_stats(self):
         backend_stats = getattr(self._backend_executable, "debug_graph_stats", None)
@@ -14132,7 +16990,7 @@ class _GraphInstance:
         result = []
         for node in self.spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
-                result.append(node.debug_graph_stats)
+                result.append(self._segment_stats(node, True))
             elif isinstance(
                 node,
                 (
@@ -14143,7 +17001,7 @@ class _GraphInstance:
             ):
                 result.extend(node.debug_graph_stats)
             elif isinstance(node, _CompiledSequentialRegionNode):
-                result.extend(node.debug_graph_stats)
+                result.extend(self._sequence_stats(node, True))
         return result
 
     @property
@@ -14151,22 +17009,38 @@ class _GraphInstance:
         backend_stats = getattr(self._backend_executable, "snapshot_graph_stats", None)
         if backend_stats is not None:
             return [backend_stats]
-        result = []
+        # _execution_report consumes one entry per top-level CGraph. Nested
+        # caches own memory, but must never occupy a later segment's position.
+        direct, nested = [], []
+        skipped = self._executable.last_skipped if self._executable is not None else ()
+        regions = self._executable.last_regions if self._executable is not None else ()
+        combined = {}
+        for region in regions:
+            if isinstance(region, _CudaWhileSubmissionRegion) and region.last_combined:
+                path = region.control_path()
+                for child in region.nodes:
+                    combined[child] = path
         for node in self.spec.nodes:
             if isinstance(node, _CompiledCGraphNode):
-                result.append(node.snapshot_graph_stats)
-            elif isinstance(
-                node,
-                (
-                    _CompiledWhileGraphNode,
-                    _CompiledIfGraphNode,
-                    _CompiledSwitchGraphNode,
-                ),
-            ):
-                result.extend(node.snapshot_graph_stats)
+                stats = self._segment_stats(node, False)
+                active = skipped[node] if node in skipped else node
+                if active is None or active in combined:
+                    # Keep resident bytes and historical counters. Do not
+                    # attribute the region's entire task count to each child.
+                    stats = dict(
+                        stats,
+                        last_path="snapshot_skipped" if active is None else combined[active],
+                        last_fallback_reason="none",
+                        known_compiled_dispatches=0,
+                        known_compiled_tasks=0,
+                        diagnostics_counters_complete=False,
+                    )
+                direct.append(stats)
             elif isinstance(node, _CompiledSequentialRegionNode):
-                result.extend(node.snapshot_graph_stats)
-        return result
+                nested.extend(self._sequence_stats(node, False))
+            elif _is_structured_control_node(node):
+                nested.extend(node.snapshot_graph_stats)
+        return direct + nested
 
 
 class _GraphWorkspaceLanePool:
@@ -16587,9 +19461,15 @@ class _GraphSequentialRecipeSnapshot:
         self._dispatch_count = int(sequence._dispatch_count)
         self._has_indirect_dispatch = bool(sequence._has_indirect_dispatch)
         self._structured_depth = int(sequence._structured_depth)
+        # A control node snapshots its condition before the backend
+        # allocates private branch packets. Recreate that allocation at
+        # the same ordinal without mutating the builder or another thaw.
+        self._next_private_scope = sequence._private_scope_state[0]
 
     def thaw(self):
-        sequence = Sequential(_capture_recipe_sources=False)
+        sequence = Sequential(
+            _capture_recipe_sources=False, _private_scope_state=[self._next_private_scope]
+        )
         sequence._items = list(self._items)
         sequence._ir_nodes = list(self._ir_nodes)
         sequence._dispatches = [
@@ -17924,6 +20804,29 @@ class GraphBuilder:
             self._runtime_graph_lifetime_leases.append(lease)
         self._aot_graph_plan.mark_internal_fixed_bindings()
 
+    @staticmethod
+    def _reads_published_extent(dispatch, extent):
+        # Keep direct writers on their original three-word path, including
+        # opaque kernels and stores that lower to a no-op. The final compiled
+        # region still has to prove all other writers disjoint at replay.
+        indices = {i for i, arg in enumerate(dispatch.args) if arg.name == extent.name}
+        if not indices:
+            return True
+        query = getattr(impl.get_runtime().prog, "_kernel_resource_effects", None)
+        if query is None:
+            return False
+        metadata = query(dispatch.kernel)
+        if not metadata.get("available") or metadata.get("opaque", True):
+            return False
+        reads = set()
+        for effect in metadata.get("effects", ()):
+            path = effect.get("arg_id", ())
+            if effect.get("resource_kind") == "argument" and path and path[0] in indices:
+                if effect.get("access") != "read":
+                    return False
+                reads.add(path[0])
+        return reads == indices
+
     def _vulkan_bounded_publication(self, extent, capacity, block_dim):
         if _vulkan_bounded_packet_policy()[1] == "per_consumer":
             self._active_bounded_publication = None
@@ -17937,15 +20840,40 @@ class GraphBuilder:
                 active.packet_arg,
                 active.packet,
                 owns_packet,
+                0,
             )
 
         self._active_bounded_publication = None
-        if self._dispatch_count != 0 or not self._nodes:
+        gap = self._dispatch_count
+        producer_index = len(self._nodes) - 1
+        # Packing reads the declared scalars and writes private buffers.
+        # Do not cross a user command here. The guarded gap optimization
+        # needs its ordinary dispatches in the producer's recorded region.
+        if not gap and _vulkan_bounded_packet_policy()[0] == "auto":
+            while producer_index >= 0 and isinstance(self._nodes[producer_index], _CompiledObservationGraphNode):
+                producer_index -= 1
+        if producer_index < 0 or not isinstance(self._nodes[producer_index], _CompiledNativeGraphNode):
             return None
-        producer = self._nodes[-1]
-        if not isinstance(producer, _CompiledNativeGraphNode):
+        if gap and (
+            _vulkan_bounded_packet_policy()[0] != "auto"
+            or len(self._runtime_graph_recording_operations) != gap
+            or any(op[0] != "dispatch" for op in self._runtime_graph_recording_operations)
+            or any(
+                not isinstance(node, DispatchNode) or node.bounded_domain is not None
+                for node in self._pending_ir_nodes
+            )
+            or any(
+                arg.tag not in (ArgKind.NDARRAY, ArgKind.SCALAR)
+                for dispatch in self._runtime_graph_dispatches
+                for arg in dispatch.args
+            )
+            or not all(
+                self._reads_published_extent(dispatch, extent)
+                for dispatch in self._runtime_graph_dispatches
+            )
+        ):
             return None
-
+        producer = self._nodes[producer_index]
         unique = next(_bounded_dispatch_ids)
         packet = _GraphInternalNdarraySpec(u32, (4,), 4)
         packet_arg = Arg(
@@ -17961,6 +20889,7 @@ class GraphBuilder:
             block_dim=block_dim,
             packet_binding=packet_arg,
             packet_storage=packet,
+            intervening_dispatches=bool(gap) or producer_index != len(self._nodes) - 1,
         )
         action = producer.executable.recordable_bounded_publication(target)
         if action is None:
@@ -17969,7 +20898,7 @@ class GraphBuilder:
             raise TaichiRuntimeError(
                 "Bounded publication specialization does not support Vulkan"
             )
-        self._nodes[-1] = _CompiledNativeGraphNode(
+        self._nodes[producer_index] = _CompiledNativeGraphNode(
             producer.executable,
             recordable_action=action,
         )
@@ -17979,7 +20908,7 @@ class GraphBuilder:
             packet=packet,
             packet_claimed=True,
         )
-        return packet_arg, packet, True
+        return packet_arg, packet, True, gap
 
     def _bounded_extent_contract(self, extent_name, capacity, *, expected_extent=None):
         contract = self._bounded_extent_contracts.get(extent_name)
@@ -18225,8 +21154,9 @@ class GraphBuilder:
                 if effective_launch_state is not None
                 else self._vulkan_bounded_publication(extent, capacity, selected_block)
             )
+            gap = 0
             if publication is not None:
-                packet_arg, packet, packet_allocation_owner = publication
+                packet_arg, packet, packet_allocation_owner, gap = publication
                 preparation_dispatches = 0
                 preserve_vulkan_packet = True
             else:
@@ -18242,7 +21172,13 @@ class GraphBuilder:
                     u32,
                     ndim=1,
                 )
-            if effective_launch_state is None and publication is None:
+            if effective_launch_state is None and (publication is None or gap):
+                if gap:
+                    # Keep a complete, alias-safe program for unknown bindings,
+                    # serialization and diagnostic paths. Lowering can elide
+                    # this prepare only after the dispatch effects are known.
+                    unique = next(_bounded_dispatch_ids)
+                    preparation_dispatches = 1
                 capacity_arg = Arg(
                     ArgKind.SCALAR, f"__ti_bounded_capacity_{unique}", i32
                 )
@@ -18252,6 +21188,10 @@ class GraphBuilder:
                     _prepare_bounded_dispatch_packet, prepare_args
                 )
                 self._record_dispatch(prepare_cpp, list(prepare_args))
+                if gap:
+                    self._runtime_graph_dispatches[-1] = replace(
+                        self._runtime_graph_dispatches[-1], publication_gap=gap
+                    )
                 self._bind_internal_runtime_arg(capacity_arg, capacity)
                 self._bind_internal_runtime_arg(block_arg, selected_block)
                 # The packet remains valid for consecutive consumers of the
@@ -19132,6 +22072,7 @@ class SubmissionTicket:
         "_admission",
         "_completion",
         "_completion_observations",
+        "_control_sample",
         "_graph_token",
         "_observation",
         "_runtime_owner_retained",
@@ -19159,6 +22100,7 @@ class SubmissionTicket:
         self._admission = admission
         self._completion = completion
         self._completion_observations = tuple(completion_observations)
+        self._control_sample = None
         self._graph_token = graph_token
         self._observation = observation
         self._runtime_owner_retained = bool(runtime_owner_retained)
@@ -19196,6 +22138,7 @@ class SubmissionTicket:
         else:
             ready = self._admission._completion_done(self._completion)
         if ready:
+            self._control_sample = None
             self._observe_completion()
             if self._runtime_owner_retained:
                 self._runtime.release_runtime_submission_owner(self._completion)
@@ -19204,10 +22147,16 @@ class SubmissionTicket:
         return ready
 
     def wait(self):
+        sample = self._control_sample
+        if sample is not None:
+            self._control_sample = None
+            entered = time.perf_counter_ns()
         if self._admission is None:
             self._completion.wait()
         else:
             self._admission._completion_wait(self._completion)
+        if sample is not None:
+            sample[0].waited(sample[1], entered, time.perf_counter_ns())
         self._observe_completion()
         if self._runtime_owner_retained:
             self._runtime.release_runtime_submission_owner(self._completion)
@@ -19632,6 +22581,7 @@ class Graph:
             self._spec.native_execution_observer_leases
         )
         self._last_observations = {}
+        self._latest_samples = _LatestObservations()
         self._latest_control_flow_was_async = False
         self._submission_lane = _new_submission_lane("graph")
         self._execution_definition = self._spec.execution_definition
@@ -19642,6 +22592,7 @@ class Graph:
         self._run_via_native_submission = (
             self._contains_structured_control_value
             and self._spec.max_structured_depth > 1
+            and not any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
             and self._spec.supports_native_structured_submission
             and self._execution_arch in ("cuda", "vulkan")
         )
@@ -19655,6 +22606,119 @@ class Graph:
         self._instances = {}
         self._workspace_pool = self._workspace_pool_for_current_runtime()
         self._instance = self._workspace_pool.primary
+        replay = self._instance._backend_executable
+        self._control_policy = (
+            _control_policy_for_submission(self._spec, self._instance._executable)
+            if self._workspace_lane_capacity == 1 and self._qualified_fusion_selector is None
+            else None
+        )
+        indirect_probes = isinstance(replay, _ObservationReplay) and replay.indirect_probes
+        automatic_snapshots = (
+            self._workspace_lane_capacity == 1
+            and self._workspace_saturation == "wait"
+            and self._qualified_fusion_selector is None
+            and not self._spec.exclusive_provider_submission
+            # Keep provider owners and nonexclusive launch packets on
+            # every step. Only the proven private probe frame can move.
+            and (not self._spec.lifetime_leases or indirect_probes)
+        )
+        executable = self._instance._executable
+        arena = self._instance._observation_arena
+        if (automatic_snapshots and isinstance(executable, _GraphExecutable)
+                and executable._sampled_choice_region is not None
+                and arena.readback_mode == "completion_attached_pinned_copy"):
+            # Only the admitted joined CUDA choice changes its private slot
+            # layout. All routes keep their original pack dispatches.
+            arena._grouped = _GroupedObservationLayout.create(arena.nodes, arena._packet_bytes)
+        # None means no proven payload. An empty set also qualifies for
+        # the existing capture rotation policy. A nonempty set can waive
+        # the exclusive lease only for explicitly nonexclusive storage.
+        payload = replay if isinstance(replay, _ObservationReplay) else executable
+        names = payload.payload_private_names if isinstance(payload, (_ObservationReplay, _GraphExecutable)) else None
+        empty_payload_frame = names is not None and not names
+        self._optional_snapshot_workspace = automatic_snapshots and names is not None and (
+            empty_payload_frame or (
+                self._instance._exclusive_internal_storage
+                and not getattr(self._spec, "_storage_plans", ())
+                and all(not self._spec._probe_bindings[name].exclusive_submission for name in names)
+            )
+        )
+        bounded_snapshots = (
+            automatic_snapshots
+            and 1 < self._instance._observation_arena.capacity <= 4
+            and not getattr(self._spec, "_storage_plans", ())
+        )
+        # Idle elision alone is insufficient. Each storage declaration
+        # that moves must have its own complete definition on this step.
+        repeated_replay = isinstance(replay, _ObservationReplay) and self._spec._has_optional_phase
+        eligible_probes = (
+            bounded_snapshots
+            and (empty_payload_frame or self._contains_structured_control_value or repeated_replay or indirect_probes)
+            and self._instance._exclusive_internal_storage
+            and self._spec._fresh_snapshot_outputs == self._spec._probe_bindings.keys()
+        )
+        if bounded_snapshots and isinstance(executable, _GraphExecutable):
+            executable.prepare_probe_region()
+        self._slot_local_probes = eligible_probes and _prefer_slot_local_probes(executable)
+        self._rotating_probes = self._spec._probe_bindings
+        mixed_probes = False
+        self._choice_probes = None
+        # A previous-step reader pins its source but need not pin a
+        # different scalar. Keep all explicitly ordered state at the
+        # canonical address, including inputs to this step's decision.
+        if (bounded_snapshots and not empty_payload_frame
+                and (self._spec._fresh_snapshot_outputs or self._spec._fresh_arm_inputs)
+                and self._instance._exclusive_internal_storage and not self._slot_local_probes):
+            exclusive = {name: value for name, value in self._spec._probe_bindings.items()
+                         if value.exclusive_submission}
+            fresh = self._spec._fresh_snapshot_outputs
+            # In a joined Vulkan choice the payload and capture both
+            # bind the selected arm from this submission's argument map.
+            # Leave the segmented path and control resources untouched.
+            arm_frame = (
+                bool(self._spec._fresh_arm_inputs) and isinstance(executable, _GraphExecutable)
+                and any(capture.includes_choice for capture in executable.captures)
+            )
+            if arm_frame:
+                fresh = fresh | self._spec._fresh_arm_inputs
+            if exclusive and exclusive.keys() <= fresh:
+                if isinstance(executable, _GraphExecutable) and executable._sampled_choice_region is not None:
+                    # Joined CUDA choices already record each capture slot separately.
+                    self._choice_probes = exclusive
+                elif (impl.current_cfg().arch == _ti_core.Arch.vulkan
+                      and (isinstance(replay, _ObservationReplay) or (
+                          isinstance(executable, _GraphExecutable) and self._contains_structured_control_value))
+                      and (arm_frame or exclusive.keys() < self._spec._probe_bindings.keys())
+                      and not self._optional_snapshot_workspace
+                      and exclusive.keys().isdisjoint(self._spec.control_binding_plan.names)):
+                    self._rotating_probes = exclusive
+                    mixed_probes = True
+                    self._slot_local_probes = True
+                    # With overlapping captures the canonical lease no
+                    # longer protects one patchable recording.
+                    if isinstance(executable, _GraphExecutable):
+                        for capture in executable.captures:
+                            capture.slot_caches = {}
+        self._prefer_capture_slot = (
+            self._slot_local_probes and impl.current_cfg().arch == _ti_core.Arch.vulkan
+            and isinstance(executable, _GraphExecutable)
+            and any(capture.slot_caches is not None for capture in executable.captures)
+        )
+        self._rotate_replay_probes = self._slot_local_probes and (indirect_probes or mixed_probes)
+        self._allow_unpacked_probe = mixed_probes
+        # Keep the capture address stable on straight CUDA replays.
+        # An idle replay has its own cache. When one of several writes
+        # feeds a current reader, it can borrow fresh scratch independently.
+        self._reuse_idle_probes = (
+            (eligible_probes or mixed_probes) and not self._optional_snapshot_workspace
+            and (impl.current_cfg().arch == _ti_core.Arch.vulkan or repeated_replay)
+        )
+        # A repeated count can still need one definition on idle steps
+        # even when a hand schedule has no explicit control nodes.
+        self._start_idle_probe = self._reuse_idle_probes and (
+            self._spec._has_optional_phase or self._rotate_replay_probes
+            or any(getattr(node, "_ordered_condition", ()) for node in self._spec.structured_control_roots)
+        )
         if self._cuda_concurrent_workspace_pair:
             self._workspace_pool.materialize_pair()
         self._latest_instance = self._instance
@@ -20321,6 +23385,8 @@ class Graph:
         with self._lifecycle_lock:
             self._check_runtime_valid()
             runtime_args, binding_version = self._snapshot_binding_source(args)
+            if self._control_policy is not None:
+                self._control_policy.interrupt()
             runtime = impl.pytaichi
             submission_state = runtime._active_graph_submissions
             if submission_state < 0:
@@ -20381,6 +23447,10 @@ class Graph:
                         entrypoint="Graph.run",
                         binding_version=binding_version,
                     )
+                    if self._spec.publication_guard is not None and trace_recorder is None:
+                        prepared = replace(
+                            prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)
+                        )
                     runtime.prog._record_runtime_graph_submission()
                     if trace_recorder is None:
                         execution_run(prepared)
@@ -20417,6 +23487,7 @@ class Graph:
         telemetry=False,
         workspace_lane=None,
         wait_mode="default",
+        observations=True,
     ):
         """Submit one Graph invocation and return a ``SubmissionTicket``.
 
@@ -20436,7 +23507,26 @@ class Graph:
         CUDA uses a blocking event, Vulkan uses its fence wait, and CPU is
         already complete. The default CUDA event retains its low-latency
         busy wait. Select the mode at submission; event flags are immutable.
+
+        By default each ticket retains its own observations. False omits
+        snapshot commands. "latest" offers a complete snapshot to
+        poll_observations() without waiting for a slot. "requested" does
+        the same only after request_observation(). These opt-in modes
+        leave ticket.observations() empty and preserve all payload work.
+        "exact_and_latest" and "exact_and_requested" retain the exact
+        ticket on every step and also offer its packet to the respective
+        display consumer. Exact admission (including backpressure) applies.
         """
+        display = isinstance(observations, str)
+        if type(observations) is not bool and not (
+            display and observations in ("latest", "requested", "exact_and_latest", "exact_and_requested")
+        ):
+            raise ValueError('observations must be True, False, "latest", "requested", '
+                             '"exact_and_latest" or "exact_and_requested"')
+        shared = display and observations in ("exact_and_latest", "exact_and_requested")
+        latest = display and not shared
+        if display and not self._contains_observations_value:
+            raise ValueError(f"{observations} requires a Graph with observations")
         if not isinstance(wait_mode, str) or wait_mode not in ("default", "blocking"):
             raise ValueError("wait_mode must be 'default' or 'blocking'")
         if wait_mode == "blocking":
@@ -20473,6 +23563,8 @@ class Graph:
         completion_observations = ()
         runtime_owner_retained = False
         submission_instance = self._instance
+        control_sample = control_serial = None
+        policy = self._control_policy
         workspace_lane_index = 0
         transaction = None
         try:
@@ -20518,7 +23610,79 @@ class Graph:
                     if self._qualified_fusion_selector is None
                     else self._qualified_execution_instance(runtime_args)
                 )
-                if qualified_instance is self._instance:
+                if policy is not None and not policy.disabled:
+                    if (binding_version is None or telemetry_enabled or admission is not None
+                            or workspace_lane is not None or wait_mode != "default"):
+                        policy.interrupt()
+                    else:
+                        control_serial = policy.begin(binding_version, observations, time.perf_counter_ns())
+                # Only a successful capture consumes demand. In the single
+                # automatic lane we can decide slot admission before reserving
+                # the workspace. A payload with no references to that storage
+                # must leave an earlier capture's lease and fence untouched.
+                if shared:
+                    self._instance._observation_arena.require_attached_readback()
+                # A full exact ring may wait for and copy an older result.
+                # Check keys on the private post-admission snapshot first.
+                # Values and aliases still require the final workspace frame.
+                check_names = binding_version is None and self._contains_observations_value
+                if check_names:
+                    self._spec.validate_raw_replay_names(runtime_args, "Graph.submit")
+                display_idle = (
+                    observations in ("requested", "exact_and_requested")
+                    and not self._latest_samples.request_pending
+                )
+                idle = display_idle and not shared
+                automatic_lane = workspace_lane is None and not telemetry_enabled
+                optional_workspace = automatic_lane and self._optional_snapshot_workspace
+                # Keep ordered inputs and indirect packets in place when
+                # a replay uses a fresh scalar frame. Acquire
+                # the slot first: if the ring is full, preserve the oldest
+                # result before reusing any address. Only displays may skip.
+                rotate_scratch = automatic_lane and admission is None and wait_mode == "default"
+                choice_capture = self._choice_probes is not None and control_serial is not None
+                rotate_capture = rotate_scratch and (self._slot_local_probes or choice_capture)
+                exact_probe = (
+                    (observations is True or shared) and rotate_capture
+                    and (self._contains_structured_control_value or self._rotate_replay_probes)
+                )
+                # A captured frame can own fresh scratch through the last
+                # current-step read. Mandatory producers also run on idle.
+                early_slot = exact_probe or (latest and not idle and (optional_workspace or rotate_capture))
+                capture_version = None
+                if early_slot:
+                    if (exact_probe and self._prefer_capture_slot and binding_version is not None
+                            and binding_version.fast_path_qualified):
+                        capture_version = binding_version
+                    observation_lease = self._instance.acquire_observation_lease(
+                        latest=latest, capture_version=capture_version
+                    )
+                skip_workspace = optional_workspace and (
+                    not observations or idle or (early_slot and observation_lease is None)
+                )
+                # Never replace the canonical fence when using local storage.
+                # A local address stays with its slot across consumer changes.
+                slot_capture = early_slot and observation_lease is not None and (
+                    self._slot_local_probes or choice_capture
+                )
+                borrow_choice = choice_capture and not self._optional_snapshot_workspace
+                reuse_idle = self._reuse_idle_probes or borrow_choice
+                local_probe = slot_capture and (
+                    (not reuse_idle or observation_lease.probe_available)
+                    if observation_lease.has_probe else not self._instance.exclusive_internal_storage_available
+                )
+                borrowed_probe = None
+                if (reuse_idle and rotate_scratch and observation_lease is None
+                        and (rotate_capture or idle or not observations)
+                        and not self._instance.exclusive_internal_storage_available):
+                    borrowed_probe = self._instance._observation_arena.available_probe(
+                        allow_first_use=self._start_idle_probe or borrow_choice,
+                        allow_unpacked=self._allow_unpacked_probe,
+                    )
+                skip_workspace = skip_workspace or local_probe or borrowed_probe is not None
+                if skip_workspace:
+                    submission_instance = self._instance
+                elif qualified_instance is self._instance:
                     workspace_lane_index, submission_instance = (
                         self._workspace_pool.acquire(workspace_lane)
                     )
@@ -20532,11 +23696,13 @@ class Graph:
                         )
                     workspace_lane_index = 0
                     submission_instance = qualified_instance
-                internal_storage_lease = (
-                    submission_instance.acquire_exclusive_internal_storage()
-                )
+                if not skip_workspace:
+                    internal_storage_lease = submission_instance.acquire_exclusive_internal_storage()
                 temporary_lease = submission_instance.acquire_temporary_lease()
-                observation_lease = submission_instance.acquire_observation_lease()
+                if idle:
+                    submission_instance._observation_arena.require_attached_readback()
+                elif observations and not early_slot:
+                    observation_lease = submission_instance.acquire_observation_lease(latest=latest)
                 telemetry_lease = (
                     submission_instance.acquire_structured_telemetry_lease(telemetry)
                     if telemetry_enabled
@@ -20551,7 +23717,7 @@ class Graph:
                     submission_instance.bind_observation_buffers(
                         observation_lease.bindings
                         if observation_lease is not None
-                        else None
+                        else _SKIP_OBSERVATION
                     )
                     # Native-only Graphs may never have compiled a kernel.
                     # Finish cold root/AOT storage transitions before the
@@ -20569,7 +23735,26 @@ class Graph:
                         submission_instance._fixed_runtime_args,
                         entrypoint="Graph.submit",
                         binding_version=binding_version,
+                        raw_names_checked=check_names,
                     )
+                    if borrowed_probe is not None or local_probe:
+                        declarations = self._choice_probes if choice_capture else self._rotating_probes
+                        if borrowed_probe is not None:
+                            prepared = _with_probe_frame(prepared, borrowed_probe, declarations, capture=False)
+                        else:
+                            prepared = observation_lease.with_local_probe(prepared, declarations)
+                    elif (
+                        observation_lease is not None
+                        and workspace_lane is None
+                        and not telemetry_enabled
+                        and isinstance(submission_instance._executable, _GraphExecutable)
+                        and submission_instance._executable._probe_region is not None
+                    ):
+                        prepared = replace(prepared, probe_slot=observation_lease.probe_slot)
+                    if self._spec.publication_guard is not None and not telemetry_enabled:
+                        prepared = replace(
+                            prepared, reuse_publications=self._spec.publication_guard.admits(prepared.arguments)
+                        )
                     if telemetry_lease is not None:
                         submission_instance._structured_telemetry_arena.prepare_snapshots(
                             telemetry_lease.recorder._storage, prepared.arguments
@@ -20582,6 +23767,8 @@ class Graph:
                         timestamp_telemetry
                     )
                     runtime.prog._record_runtime_graph_submission()
+                    if latest and observation_lease is not None:
+                        observation_lease.before_launch()
                     telemetry_recorder = (
                         telemetry_lease.recorder
                         if telemetry_lease is not None
@@ -20619,13 +23806,18 @@ class Graph:
                         telemetry_recorder.capture_bounded(
                             prepared.arguments, public_args=runtime_args
                         )
-                    if observation_lease is not None:
+                    observation_lease_taken = observation_lease is not None
+                    if observation_lease_taken:
                         observation_lease.enqueue_tail_readback()
                     completion = (
                         transaction._finish_blocking()
                         if wait_mode == "blocking"
                         else transaction._finish()
                     )
+                    if borrowed_probe is not None:
+                        if completion.has_backend_work:
+                            borrowed_probe["probe_use"] = completion
+                        borrowed_probe["probe_reuses"] = borrowed_probe.get("probe_reuses", 0) + 1
                     submission_statistics = (
                         transaction._submission_statistics()
                         if telemetry_enabled
@@ -20649,7 +23841,7 @@ class Graph:
                         temporary_lease.attach(completion)
                         temporary_lease = None
                     if observation_lease is not None:
-                        observation_state = observation_lease.attach(completion)
+                        observation_state = observation_lease.attach(completion, capture_version=capture_version)
                         observation_lease = None
                     if telemetry_lease is not None:
                         telemetry_state = telemetry_lease.attach(
@@ -20662,7 +23854,17 @@ class Graph:
                     if internal_storage_lease is not None:
                         internal_storage_lease.attach(completion)
                         internal_storage_lease = None
+                    if display:
+                        self._latest_samples.publish(
+                            observation_state, completion, workspace_lane_index, idle=display_idle, shared=shared
+                        )
+                        if not shared:
+                            observation_state = None
                     self._latest_instance = submission_instance
+                    if control_serial is not None:
+                        control_sample = policy.published(
+                            control_serial, observation_lease_taken, time.perf_counter_ns()
+                        )
                 finally:
                     submission_instance.clear_observation_buffers()
                     submission_instance.clear_temporary_buffers()
@@ -20676,6 +23878,8 @@ class Graph:
                     )
                     runtime_owner_retained = True
         except BaseException:
+            if control_serial is not None:
+                policy.interrupt()
             # A retained Python traceback otherwise keeps the native batch
             # open while lease cancellation or caller teardown tries to wait.
             # Close explicitly: inner traceback frames can also retain it.
@@ -20702,7 +23906,7 @@ class Graph:
             completion_observations = self._spec.begin_native_submission_observations(
                 completion
             )
-        return SubmissionTicket(
+        ticket = SubmissionTicket(
             completion,
             runtime,
             admission,
@@ -20714,6 +23918,8 @@ class Graph:
             runtime_owner_retained=runtime_owner_retained,
             graph_token=self._terminal_observation_token,
         )
+        ticket._control_sample = control_sample
+        return ticket
 
     def submit_batch(self, batch, *, telemetry=False):
         """Submit one certified two-invocation workload as one transaction.
@@ -20779,6 +23985,11 @@ class Graph:
                 else:
                     instances = (self._instance, self._instance)
                     lane_indices = (0, 0)
+                # Both published frames are immutable and fast-qualified.
+                # Reject a conflict in the second before launching the first.
+                if _torch_saved._live:
+                    for version in batch.versions:
+                        self._spec._check_saved_writes(version.execution_arguments)
                 for instance in dict.fromkeys(instances):
                     lease = instance.acquire_exclusive_internal_storage()
                     if lease is not None:
@@ -20977,6 +24188,9 @@ class Graph:
         with self._lifecycle_lock:
             self._runtime_valid = False
             self._run_impl = None
+            if self._latest_samples is not None:
+                for *_, state in self._latest_samples.pending:
+                    state.drop_display(retiring=True)
             for pool in self._instances.values():
                 pool.invalidate_runtime()
             if self._qualified_fusion_selector is not None:
@@ -20985,6 +24199,7 @@ class Graph:
                 self._spec.invalidate_runtime()
             self._instance = None
             self._latest_instance = None
+            self._latest_samples = None
             self._instances.clear()
             self._qualified_fusion_selector = None
             # Definition nodes currently own mixed-graph JIT caches and native
@@ -21071,6 +24286,43 @@ class Graph:
                 if node.last_report is not None
             )
 
+    def request_observation(self):
+        """Ask for the next available Graph-owned snapshot.
+
+        "requested" skips capture until asked. "exact_and_requested"
+        still captures the exact ticket on every step. Requests coalesce
+        until a display submission captures a sample. Return True only when arming a new request. A full arena
+        leaves it armed. This never launches work or waits for the device.
+        """
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            if not self._contains_observations_value:
+                raise ValueError("request_observation requires a Graph with observations")
+            self._instance._observation_arena.require_attached_readback()
+            samples = self._latest_samples
+            if samples.request_pending:
+                return False
+            samples.request_pending = True
+            return True
+
+    def poll_observations(self):
+        """Take the newest completed latest-only sample, or None without waiting.
+
+        Indexes count successful display submissions, including shared,
+        idle and capacity-skipped steps. Newer in-flight samples and those
+        being copied by a ticket remain eligible until superseded. A poll
+        never consumes the ticket's right to read the same packet.
+        """
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            return self._latest_samples.poll()
+
+    def latest_observation_stats(self):
+        """Return lifetime latest-only sample counts and the current backlog."""
+        with self._lifecycle_lock:
+            self._check_runtime_valid()
+            return self._latest_samples.statistics()
+
     def latest_observations(self):
         """Return the most recent synchronous ``run()`` snapshot."""
         with self._lifecycle_lock:
@@ -21128,14 +24380,38 @@ class Graph:
                         "persistent_bytes"
                     ]
                 )
+                observation_staging_bytes += self._latest_samples.packet_bytes
             provider_memory = (
                 self._spec.provider_memory_reports() if self._spec is not None else ()
             )
             from taichi_forge.graph._recipes.runtime_storage import storage_pool_reports
 
             storage_pools = storage_pool_reports(self._workspace_pool.instances) if lifecycle_state == "ready" else ()
+            definition = self._execution_definition
+            if lifecycle_state == "ready" and instance_kind == "observation_replay":
+                definition = self._latest_instance._backend_executable.execution_definition(definition)
+            elif lifecycle_state == "ready" and self._latest_instance._executable is not None:
+                executable = self._latest_instance._executable
+                regions = executable.last_regions
+                # Only attribute a semantic container if a single executed
+                # region covered the whole payload, including parent work.
+                single = (len(regions) == 1 and isinstance(regions[0], _CudaWhileSubmissionRegion)
+                          and regions[0].last_combined)
+                if executable.last_snapshot_skipped or self._control_policy is not None or single:
+                    nodes = list(definition["nodes"])
+                    for i, node in enumerate(nodes):
+                        if node["kind"] == "observation" and executable.last_snapshot_skipped:
+                            nodes[i] = dict(node, skipped=True)
+                        elif single and node["kind"] in ("while", "structured_sequence"):
+                            nodes[i] = dict(node, control_path=regions[0].control_path())
+                        elif node["kind"] == "while" and self._control_policy is not None:
+                            for region in regions:
+                                if isinstance(region, _CudaWhileSubmissionRegion):
+                                    nodes[i] = dict(node, control_path=region.control_path())
+                                    break
+                    definition = dict(definition, nodes=tuple(nodes))
             return _execution_report(
-                self._execution_definition,
+                definition,
                 self._execution_arch,
                 lifecycle_state,
                 instance_kind,
@@ -21150,6 +24426,9 @@ class Graph:
                 internal_storage_stats=internal_storage_stats,
                 provider_memory=provider_memory,
                 storage_pools=storage_pools,
+                submitted_device_control=(
+                    self._latest_control_flow_was_async and self._execution_arch in ("cuda", "vulkan")
+                ),
             )
 
     @property
@@ -21423,6 +24702,7 @@ __all__ = [
     "NativeActionManifest",
     "VulkanBufferCommand",
     "VulkanBufferCommandRecording",
+    "GraphObservationSnapshot",
     "GraphExecutionCounters",
     "GraphReplayAttribution",
     "GraphExecutionSegmentReport",

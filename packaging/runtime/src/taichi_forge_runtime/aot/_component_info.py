@@ -4,9 +4,11 @@ Inspection shares header/static validation with Component. It does not admit
 device execution, allocate resources, or interpret layouts or execution plans.
 """
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 import hashlib
 import json
+import marshal
 from pathlib import Path
 from urllib.parse import quote
 from zipfile import ZipFile
@@ -14,6 +16,7 @@ from zipfile import ZipFile
 from .._static_values import read_static_key, static_key
 from ._component_storage import decode_contract_document
 from ._entry_blocks import BLOCK_LIMIT, BLOCK_PREFIX, ENTRY_PREFIX, read_entry
+from ._entry_catalog import PREFIX, load_catalog
 
 
 def _valid_source_path(path, *, indexed=False):
@@ -46,16 +49,19 @@ def _document_reader(path, *, module=None):
         members = None
         if module is not None:
             if not hasattr(module, "_document_members"):
+                catalog = None
                 if exists("unified_llvm.json"):
                     from ._unified_library import select_records
 
                     index = json.loads(load("unified_llvm.json"))
                     if isinstance(index, dict) and index.get("version") in (2, 3, 4, 5):
                         members = index["members"]
+                        catalog = load_catalog(index, load)
                     elif isinstance(index, dict):
                         arch = module._runtime.arch
                         target = "x64" if arch == "cpu" else arch
                         members = select_records(index["base"], index["targets"][target])["members"]
+                module._entry_catalog = catalog
                 module._document_members = members
             members = module._document_members
 
@@ -64,7 +70,7 @@ def _document_reader(path, *, module=None):
             if members is not None and (len(name) != 72 or not name.startswith("records/")
                                         or any(c not in "0123456789abcdef" for c in name[8:])):
                 raise ValueError(f"Invalid unified record for {relative!r}")
-            if (relative.startswith(BLOCK_PREFIX) and relative.endswith(".bin")
+            if (relative.startswith((BLOCK_PREFIX, PREFIX)) and relative.endswith(".bin")
                     and exists(name) and size(name) > BLOCK_LIMIT):
                 raise ValueError("Oversized packed component entry block")
             data = load(name)
@@ -74,6 +80,8 @@ def _document_reader(path, *, module=None):
 
         def read(relative):
             if relative.startswith(ENTRY_PREFIX):
+                if module is not None and module._entry_catalog is not None:
+                    return module._entry_catalog.read(relative, read_member)
                 return read_entry(relative, read_member, members.__contains__ if members is not None else exists)
             return read_member(relative)
 
@@ -222,6 +230,115 @@ def _check_configuration(expected, configuration):
             raise ValueError(f"Component configuration {name!r} requires a different compiled variant")
 
 
+def _share_snapshot_strings(value, strings):
+    """Let marshal encode repeated string values as references within one section."""
+    if type(value) is dict:
+        items = value.items()
+    elif type(value) is list:
+        items = enumerate(value)
+    else:
+        return
+    for key, item in items:
+        if type(item) is str:
+            # JSON already shares object keys. Avoid interning artifact text
+            # globally or growing scratch space with a stream of unique names.
+            if len(item) > 3:
+                if len(strings) < 4096:
+                    value[key] = strings.setdefault(item, item)
+                else:
+                    value[key] = strings.get(item, item)
+        elif type(item) is dict or type(item) is list:
+            _share_snapshot_strings(item, strings)
+
+
+class _SectionSnapshot:
+    """One private snapshot, with a fresh mutable result for each reader."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, value, *, sort_keys=False):
+        self._data = json.dumps(value, sort_keys=sort_keys)
+
+    def read(self):
+        data = self._data
+        if isinstance(data, bytes):
+            # Only bytes created below in this interpreter. Artifact records
+            # always go through JSON, including normalization of repeated
+            # mutable subtrees into independent containers.
+            return marshal.loads(data)
+        result = json.loads(data)
+        if len(data) >= 4096:
+            # Avoid a second retained copy and do no work for unread entries.
+            # Concurrent first readers may independently encode the same
+            # section. Publish one complete immutable value before returning.
+            try:
+                # Only walk sections containing nonempty JSON objects. Flat
+                # arrays can pay for this walk on every read if packing loses.
+                if len(data) >= 65536 and '{"' in data:
+                    _share_snapshot_strings(result, {})
+                packed = marshal.dumps(result)
+            except (ValueError, OverflowError, RecursionError):
+                return result  # Exceeds the interpreter's encoding limits.
+            if len(packed) < len(data):
+                self._data = packed
+        return result
+
+    def __reduce__(self):
+        # Do not carry interpreter-specific bytes across processes.
+        return type(self), (self.read(),)
+
+
+class _ContractView(Mapping):
+    """One reader's section copies, independent of module and device lifetime."""
+
+    def __init__(self, parts):
+        self._parts = parts
+        self._copies = {}
+
+    def __len__(self):
+        return len(self._parts)
+
+    def __iter__(self):
+        return iter(self._parts)
+
+    def __contains__(self, key):
+        return key in self._parts
+
+    def __getitem__(self, key):
+        if key in self._copies:
+            return self._copies[key]
+        part = self._parts[key]
+        value = part.view() if isinstance(part, _ContractSections) else part.read()
+        return self._copies.setdefault(key, value)
+
+
+class _ContractSections:
+    """Keep a single serialized snapshot, split at compiler document boundaries."""
+
+    def __init__(self, contract, *, sort_keys=False, split_compilation=True):
+        self._parts = {}
+        for name in sorted(contract) if sort_keys else contract:
+            value = contract[name]
+            # Provenance and compiler entry records have different consumers.
+            # Keep the original order at both boundaries, including inspection.
+            if split_compilation and name == "compilation" and isinstance(value, dict):
+                part = _ContractSections(value, sort_keys=sort_keys, split_compilation=False)
+            else:
+                part = _SectionSnapshot(value, sort_keys=sort_keys)
+            self._parts[name] = part
+
+    def view(self):
+        return _ContractView(self._parts)
+
+    def read(self, names=None):
+        selected = self._parts if names is None else dict.fromkeys(names)
+        result = {}
+        for key in selected:
+            if key in self._parts:
+                result[key] = self._parts[key].read()
+        return result
+
+
 class ComponentInfo:
     """Immutable inspection snapshot; matching static inputs is not admission.
 
@@ -233,8 +350,11 @@ class ComponentInfo:
     def __init__(self, path, name):
         contract = _read_contract(path, name)
         self._configuration = _configuration(contract)
-        self._contract_json = json.dumps(contract, sort_keys=True)
-        self._sources_json = json.dumps(contract.get("compilation", {}).get("configuration_sources"))
+        self._sections = _ContractSections(contract, sort_keys=True)
+        # Source queries preserve artifact order, unlike the sorted public contract.
+        compilation = contract.get("compilation", {})
+        self._input_sources = _SectionSnapshot(compilation.get("input_sources"))
+        self._sources = _SectionSnapshot(compilation.get("configuration_sources"))
         self._target = contract["target"]
         self._semantic_key = contract["semantic_key"]
         self._device_requirements = _read_device_requirements(path) if self._target == "vulkan" else None
@@ -249,10 +369,29 @@ class ComponentInfo:
 
     @property
     def contract(self):
-        return json.loads(self._contract_json)
+        return self._sections.read()
+
+    def contract_view(self):
+        """Read a detached mapping, decoding sections on first access.
+
+        Top-level keys and compilation keys are fixed. Their decoded values
+        are local to this view. Use contract for a complete mutable dict.
+        """
+        return self._sections.view()
+
+    def contract_sections(self, *names):
+        """Copy only the requested top-level keys present in the artifact."""
+        return self._sections.read(names)
+
+    def input_sources(self):
+        """Copy input provenance without decoding the compilation entries."""
+        sources = self._input_sources.read()
+        if sources is None:
+            raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
+        return sources
 
     def configuration_sources(self):
-        sources = json.loads(self._sources_json)
+        sources = self._sources.read()
         if sources is None:
             raise ValueError("Artifact has no configuration source paths; rebuild it to query model provenance")
         return sources

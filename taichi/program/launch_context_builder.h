@@ -31,6 +31,8 @@ class LaunchContextBuilder {
     kAccelerationStructure = 6,
     kTextureCollection = 7,
     kResolvedArgPack = 8,
+    // Ordinary CUDA borrow only. A failed device query must never stage it.
+    kCudaDevicePointer = 9,
   };
 
   struct NdarrayResourceRef {

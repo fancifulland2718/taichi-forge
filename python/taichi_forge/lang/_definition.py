@@ -81,3 +81,56 @@ class CallableDefinition:
     @staticmethod
     def _result(tree, filename, lines, start, cache):
         return DefinitionTemplate(ASTTemplate(tree) if cache else None, filename, lines, start, {} if cache else None)
+
+
+def guarded_template_reads(definition, slots):
+    """Find scalar slots whose every read is inside one static arm.
+
+    Only direct tests of an unchanged template parameter qualify. A guard
+    shared by nested uses is sufficient. Keep unreferenced parameters in the
+    key too, since callers may use them as explicit specialization tokens.
+    """
+    tree, _ = definition.acquire(cache=True)
+    function = definition.function
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
+        return ()
+    local = set(definition.signature.parameters) | set(function.__code__.co_freevars)
+
+    def static_guard(test):
+        if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                and test.func.attr == "static" and isinstance(test.func.value, ast.Name)
+                and len(test.args) == 1 and not test.keywords and test.func.value.id not in local):
+            return None
+        condition = test.args[0]
+        inverted = isinstance(condition, ast.UnaryOp) and isinstance(condition.op, ast.Not)
+        if inverted:
+            condition = condition.operand
+        if isinstance(condition, ast.Name) and condition.id in slots:
+            return test.func.value.id, condition.id, inverted
+        return None
+
+    reads = {}
+    writes = set()
+    pending = [(part, frozenset()) for part in tree.body[0].body]
+    while pending:
+        part, guards = pending.pop()
+        if isinstance(part, (ast.FunctionDef, ast.ClassDef, ast.Lambda, ast.NamedExpr, ast.Import, ast.ImportFrom)):
+            return ()
+        if isinstance(part, ast.Name):
+            if not isinstance(part.ctx, ast.Load):
+                writes.add(part.id)
+            elif part.id in slots:
+                reads[part.id] = reads.get(part.id, guards) & guards
+        guard = static_guard(part.test) if isinstance(part, ast.If) else None
+        if guard is not None:
+            module, flag, inverted = guard
+            pending.append((part.test, guards))
+            for taken, body in ((not inverted, part.body), (inverted, part.orelse)):
+                arm = guards | {(module, flag, taken)}
+                pending.extend((child, arm) for child in body)
+            continue
+        pending.extend((child, guards) for child in ast.iter_child_nodes(part))
+
+    return tuple((module, slots[flag], taken, slots[name])
+                 for name, guards in reads.items() for module, flag, taken in guards
+                 if not writes.intersection((module, flag, name)))

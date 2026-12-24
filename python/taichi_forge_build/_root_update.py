@@ -219,23 +219,11 @@ def _check_shared_tables(manifest, root, definitions=None):
             raise ValueError("Public root uses package-wide " + table)
 
 
-def complete_method_slice(old, part, actions, deps, current_deps):
-    """Ordinary bound kernels with value arguments need no external template caller."""
-    import inspect
-    import sys
-
+def complete_method_slice(old, part, actions, deps, current_deps, receivers):
+    """Check both dispatch tables against this build's method discovery."""
     names = set(actions)
-    methods = {}
-    for name in names:
-        module, cls, method = name.rsplit(".", 2)
-        owner = getattr(sys.modules.get(module), cls, None)
-        if not isinstance(owner, type):
-            return False
-        wrapper = inspect.getattr_static(owner, method, None)
-        primal = getattr(wrapper, "_primal", None)
-        if not getattr(wrapper, "_is_classkernel", False) or primal is None or primal.template_slot_locations != [0]:
-            return False
-        methods[name] = (owner, wrapper)
+    if not names or not names.issubset(receivers):
+        return False
     concrete = None
     for view in (old, part):
         m = view.manifest
@@ -256,7 +244,6 @@ def complete_method_slice(old, part, actions, deps, current_deps):
     # name the concrete receivers. Verify all of its registered callers in
     # both builds, including the inherited implementation identity.
     for name in names - concrete:
-        base, wrapper = methods[name]
         registered = None
         for view, index in ((old, deps), (part, current_deps)):
             callers = index["origins"].get(name)
@@ -265,10 +252,7 @@ def complete_method_slice(old, part, actions, deps, current_deps):
             observed = set()
             for symbol in callers:
                 for receiver in entry_headers(view.manifest)[symbol]["definitions"]:
-                    if receiver not in concrete:
-                        return False
-                    owner, method = methods[receiver]
-                    if method is not wrapper or base not in owner.__mro__[1:]:
+                    if receiver not in concrete or receiver not in receivers[name]:
                         return False
                     observed.add(receiver)
             if not observed or registered is not None and registered != observed:
@@ -304,6 +288,15 @@ def plan(old, root, deps, definitions=None):
         if tokens.intersection(re.findall(rb"[A-Za-z_][A-Za-z_0-9]*", old.read(n))):
             raise ValueError("Native shared metadata references a replaced entry: " + n)
     return removed, targets
+
+
+def _source_versions(manifest):
+    versions = manifest.get("source_versions")
+    if (not isinstance(versions, dict) or versions.keys() != manifest["sources"].keys()
+            or not versions or any(type(v) is not int or v < 1 for v in versions.values())
+            or max(versions.values()) != manifest["version"]):
+        raise ValueError("Incomplete package version requirements")
+    return versions
 
 
 def _replace(old, new, removed, added):
@@ -351,10 +344,27 @@ def _replace_method_entries(before, after, removed, added):
     return result
 
 
-def link(old, part, root, report, ownership, deps, current_deps, out, definitions=None):
+def _merge_order(rows, retained, key):
+    """Insert new modules in cold order without reordering existing registrations."""
+    ordered = sorted(rows, key=key)
+    if [name for name in ordered if name in retained] != list(retained):
+        return rows
+    return {name: rows[name] for name in ordered}
+
+
+def link(old, part, root, report, ownership, deps, current_deps, out, definitions=None, *, distribution=None):
     from ._unified_relink import _native_metadata, _write_entries, write_linked_manifest
 
-    prior, new = old.manifest, part.manifest
+    prior = old.manifest
+    # A cut has no incoming declarations. Reuse the baseline archive as
+    # the read source for the surviving shared layouts and native tables.
+    if part is None:
+        new = dict(entries={}, files={})
+        incoming = {}
+        part = old
+    else:
+        new = part.manifest
+        incoming = _source_versions(new)
 
     def owns(name):
         return name in definitions if definitions is not None else belongs(name, root)
@@ -363,12 +373,34 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     added, new_targets = _symbols(new, owns)
     if new["entries"].keys() != added or not added.issubset(current_deps["imports"]):
         raise ValueError("Incomplete numerical root records")
-    m = dict(dependencies=report, version=max(prior["version"], new["version"]))
+    extending = not old_targets and prior["sources"].keys() < report["missing_modules"].keys()
+    m = dict(dependencies=report)
+    requirements = _source_versions(prior)
+    if definitions is None:
+        # Only a whole source replacement can retire its old requirement.
+        # Preserving the highest historical version would leak removed
+        # bindings into subsequent builds of this application.
+        requirements = _replace(requirements, incoming, set(filter(owns, requirements)), set(filter(owns, incoming)))
+    else:
+        # The method slice does not see the other declarations of its owner.
+        requirements = requirements.copy()
+        for name, version in incoming.items():
+            requirements[name] = max(requirements[name], version)
+    m["source_versions"] = requirements
+    m["version"] = max(requirements.values())
     for table in ("entries", "entry_families", "entry_bindings"):
         if table in prior or table in new:
             before, after = entry_headers(prior, table), new.get(table, {})
             if definitions is None:
                 m[table] = _replace(before, after, old_targets, new_targets)
+                if extending and table == "entries":
+                    from ._unified_relink import source_module
+
+                    def module_key(symbol):
+                        view = new if symbol in added else prior
+                        return source_module(view, m[table][symbol]["definition"])
+
+                    m[table] = _merge_order(m[table], before, module_key)
             elif table == "entries":
                 m[table] = _replace_method_entries(before, after, removed, added)
             else:
@@ -460,8 +492,17 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     if definitions is None:
         retired = {"host/" + row["path"] for name, row in prior["dependencies"]["missing_modules"].items()
                    if owns(name)}
-        m["application_modules"] = report["visited"]
+        modules = set(report["visited"])
+        for name in report["visited"]:
+            while "." in name:
+                name = name.rpartition(".")[0]
+                modules.add(name)
+        m["application_modules"] = sorted(modules)
     m["files"] = _replace(prior["files"], new["files"], retired, paths)
+    if extending:
+        for table in ("files", "sources", "source_versions"):
+            m[table] = _merge_order(m[table], prior[table], str)
+    _source_versions(m)
     if not paths.issubset(m["files"]) or any(prior["files"].get(p) != digest for p, digest in new["files"].items() if p not in paths):
         raise ValueError("Changed shared Host file or asset")
     for path in m["files"]:
@@ -474,11 +515,11 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
 
     if not m["entries"]:
         raise ValueError("Update removed all public kernels")
-    if not removed and not part.index["entries"]:
+    if not removed and not part.index["entries"] and not part.value_edits:
         # A pure Host projection leaves all numerical units and their
         # implementations intact. No archive decode or recompression.
         shutil.copyfile(old.path / "code.tcm", out / "code.tcm")
-        return write_linked_manifest(old.document, m, out), removed
+        return write_linked_manifest(old, m, out), removed
 
     roots = dict(sorted(_replace(old.index["entries"], part.index["entries"], removed, added).items()))
     if any(old.index["entries"].get(k) != v for k, v in part.index["entries"].items() if k not in added):
@@ -516,4 +557,4 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     _write_entries(old, part, roots, m, removed, added, signatures,
                    metadata, deps, current_deps, out / "code.tcm",
                    extra_tables=entry_tables.intersection(part.index["members"]))
-    return write_linked_manifest(old.document, m, out), removed
+    return write_linked_manifest(old, m, out, distribution=distribution), removed

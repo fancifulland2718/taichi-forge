@@ -197,7 +197,7 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
     from ._package_input_families import (
         owner_annotation_types, source_class, split_constructor_inputs, split_declared_owner_inputs,
     )
-    from ._package_owner_sequences import constructor_items
+    from ._package_owner_sequences import constructor_items, sequence_domain
 
     owners = {
         name + "." + owner: (schema, getattr(imported[name], source_class(tree, owner)))
@@ -394,13 +394,13 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
                     return None
                 result.add(value)
             elif kind in ("owner", "owner_input", "host_owner_sequence"):
-                children = item.get("owner_alternatives") or (
-                    item.get("constructors", ()) if kind == "host_owner_sequence" else (item,)
-                )
-                for child in children:
-                    if "owner_type" not in child:
+                types = sequence_domain(item) if kind == "host_owner_sequence" else {
+                    child.get("owner_type") for child in item.get("owner_alternatives") or (item,)
+                }
+                for child in types:
+                    if child not in owners:
                         return None
-                    fields = declared_fields(child["owner_type"], (*visited, owner))
+                    fields = declared_fields(child, (*visited, owner))
                     if fields is None:
                         return None
                     result.update(fields)
@@ -477,6 +477,24 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         sequence[index:index + 1] = replacements
         return True
 
+    def storage_signature(owner, item):
+        """Only a fixed, incompatible array ABI can rule out shared storage."""
+        from taichi_forge.types._argument_descriptor import describe_element_type
+        from ._package_types import resolve_type
+
+        if any(key in item for key in ("dtype_policy", "shape_policy", "struct_field")):
+            return None
+        module = item.get("declaration_module", owner.rpartition(".")[0])
+        try:
+            dtype = resolve_type(item["type_node"], vars(imported[module]))
+            element = describe_element_type(dtype)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+        if not element.is_complete or element.category not in ("scalar", "tensor"):
+            return None
+        rank = item["ndim"] if item["kind"] == "ndarray" else len(item["shape"])
+        return rank, str(element.scalar_type), tuple(element.shape)
+
     def expand_write_inventory(caller, arguments, declaration):
         marked = [value for value in arguments.values() if getattr(value, "_package_written_resource_inventory", False)]
         if not marked:
@@ -497,13 +515,20 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         requirements, failures = inventory_cache[query]
         if failures:
             raise ValueError("Write inventory dependency proof failed:\n" + "\n".join(failures))
-        fields = set()
+        fields, sequences, ports = set(), set(), set()
         for owner, path in requirements:
             if not path:
                 domain = declared_fields(owner)
                 if domain is None:
                     return False
                 fields.update(domain)
+                continue
+            item = owners[owner][0].get(path[0], {})
+            if item.get("kind") == "host_owner_sequence":
+                sequences.update(sequence_domain(item))
+                continue
+            if item.get("kind") == "ndarray" and item.get("external"):
+                ports.add(storage_signature(owner, item))
                 continue
             field = member_type(owner, path)
             if field is None:
@@ -514,6 +539,18 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
                 from ._package_field_like import declared_struct_members
 
                 fields.update((field[0], (*field[1], member)) for member in declared_struct_members(source_item))
+        # Typed borrows preserve an ABI, not the identity of the backing
+        # allocation. Keep compatible sources across the entire sequence,
+        # even if the recording never names the private storage directly.
+        if ports:
+            for kind in sequences:
+                domain = declared_fields(kind)
+                if domain is None:
+                    return False
+                for owner, path in domain - fields:
+                    signature = storage_signature(owner, owners[owner][0][path[0]])
+                    if signature is None or None in ports or signature in ports:
+                        fields.add((owner, path))
         if not fields:
             raise ValueError("Write inventory has no declared Field input domain")
         call = declaration["constructor_call"]
@@ -669,17 +706,37 @@ def _resolve_inputs(sources, imported, partial, constructor_sites, signature, se
         for (owner, name), item in aliases.items():
             if "owner_type" not in item:
                 raise ValueError(f"Owner reference {owner}.{name} requires a resolved declared owner path")
+        from ._package_resource_slice import static_choice_clauses
+
+        def static_input(schema, path, reached=None):
+            reached = reached or {}
+            source = schema.get(path[0], {})
+            if source.get("kind") != "owner_input" or "input_parameter" not in source:
+                return {}
+            for i in range(len(path)):
+                if any(reached.get(".".join((*path[:i], n))) is not v
+                       for n, v in source.get("conditions", {}).items()):
+                    return {}
+                if i == len(path) - 1:
+                    return source if source.get("kind") == "static" else {}
+                if (source.get("kind") not in ("owner_input", "owner")
+                        or source.get("optional_input") or source.get("owner_alternatives")):
+                    return {}
+                source = owners.get(source.get("owner_type"), ({}, None))[0].get(path[i + 1], {})
+
         for owner, (schema, _) in owners.items():
             for name, item in schema.items():
+                for guards, _ in static_choice_clauses(item):
+                    reached = {}
+                    for guard, required in guards:
+                        if "." in guard:
+                            source = static_input(schema, guard.split("."), reached)
+                            if not source or any(tag != "bool" for tag, _ in source["choices"]):
+                                raise ValueError(f"Conditional choices require a present boolean: {owner}.{guard}")
+                        reached[guard] = required
                 for path, choices in item.get("owner_static_choices", {}).items():
-                    source = item
-                    for part in path.split("."):
-                        if (source.get("kind") not in ("owner_input", "owner") or source.get("conditions")
-                                or source.get("optional_input") or source.get("owner_alternatives")):
-                            raise ValueError(f"owner_static requires an unconditional path: {owner}.{name}.{path}")
-                        source = owners.get(source.get("owner_type"), ({}, None))[0].get(part, {})
-                    if (source.get("kind") != "static" or source.get("conditions")
-                            or not set(choices).issubset(map(tuple, source["choices"]))):
+                    source = static_input(schema, [name, *path.split(".")])
+                    if not source or not set(choices).issubset(map(tuple, source["choices"])):
                         raise ValueError(f"owner_static must select declared static choices: {owner}.{name}.{path}")
                 relation = item.get("sequence_dimension")
                 if relation:

@@ -15,6 +15,10 @@ class SliceUnavailable(ValueError):
     """The selected declarations cannot be linked against this baseline."""
 
 
+class NeedsCallerBuild(SliceUnavailable):
+    """Retry the ordinary affected-entry action against the original baseline."""
+
+
 class HostDeclarationQueries:
     """Results of successful Host queries on the same ordered declaration scope."""
 
@@ -70,7 +74,8 @@ class HostDeclarationQueries:
 class NumericalSlice:
     def __init__(self, baseline, modules, definitions, template_calls=None, retained_functions=None,
                  receiver_families=(), external_calls=False, package_roots=(), source_root=None,
-                 host_query_builds=None, edited_helper=None, added_entries=False, replay=None):
+                 host_query_builds=None, edited_helper=None, added_entries=False, replay=None, explicit_publication=False,
+                 context_imports=None):
         self.host = Path(baseline) / "host"
         self.modules = frozenset(modules)
         self.definitions = None if definitions is None else frozenset(definitions)
@@ -79,6 +84,8 @@ class NumericalSlice:
         self.receiver_families = receiver_families
         self.external_calls = external_calls
         self.package_roots = package_roots
+        self.explicit_publication = explicit_publication
+        self.context_imports = context_imports
         self.source_root = source_root
         self.host_query_builds = host_query_builds
         self.edited_helper = edited_helper
@@ -107,6 +114,35 @@ class NumericalSlice:
         if not self.external_calls and all(len(inspect.signature(w).parameters) == 1 for w in owners.values()):
             return [imported[m] for m in sorted(modules)]
         return None
+
+    def method_receivers(self, imported):
+        """Project bound method identities while the discovered classes are live."""
+        methods = {}
+        for name in sorted(self.definitions or ()):
+            parts = name.rsplit(".", 2)
+            if len(parts) != 3 or parts[0] not in imported:
+                continue
+            module, cls, method = parts
+            owner = vars(imported[module]).get(cls)
+            if not isinstance(owner, type):
+                continue
+            wrapper = inspect.getattr_static(owner, method, None)
+            if inspect.getattr_static(wrapper, "_is_classkernel", False) is not True:
+                continue
+            primal = getattr(wrapper, "_primal", None)
+            if primal is not None and getattr(primal, "template_slot_locations", None) == [0]:
+                methods[owner, method] = name, wrapper
+
+        # A matching attribute name or even a copied wrapper on an unrelated
+        # class is not evidence of inheritance. Record only actual MRO edges
+        # retaining the very same implementation, never process-local ids.
+        receivers = {name: [] for name, _ in methods.values()}
+        for (owner, method), (name, wrapper) in methods.items():
+            for base in owner.__mro__[1:]:
+                parent = methods.get((base, method))
+                if parent is not None and parent[1] is wrapper:
+                    receivers[parent[0]].append(name)
+        return receivers
 
     def select_sources(self, sources, function_inputs, factory_calls, owner_graph):
         if self.definitions is None:
@@ -208,20 +244,19 @@ class NumericalSlice:
             shift = match.end() - end
         return ProjectedHost.from_bound(source, names, positions), version, only, requirements
 
-    def bind_host(self, projected, entries, relative):
-        if self.definitions is None:
-            return projected.bind(entries)
-        if self.template_calls is None and all(name in entries for name in projected.names):
-            return projected.bind(entries)
+    def retained_host_entries(self, projected, planned, relative):
+        if self.definitions is None or (self.template_calls is None and planned.issuperset(projected.names)):
+            return {}
         # Recover only the unvisited slots from the previously published Host
         # template. Compare every intervening literal, including its suffix.
         previous = projected.source if self.replay else (self.host / relative).read_bytes().decode("utf8")
         if self.added_entries:
             from ._host_arguments import kernel_bindings
 
-            prior = {n: {"symbol": s} for n, s in kernel_bindings(ast.parse(previous).body).items()}
-            if set(projected.names) <= prior.keys() | entries.keys():
-                return projected.bind({**prior, **entries})
+            prior = kernel_bindings(ast.parse(previous).body)
+            missing = set(projected.names) - planned
+            if missing <= prior.keys():
+                return {n: {"symbol": prior[n]} for n in missing}
         old_pos = new_pos = 0
         prior = {}
         for start, end, slot in projected.offsets:
@@ -237,4 +272,4 @@ class NumericalSlice:
             old_pos, new_pos = match.end(), end
         if previous[old_pos:] != projected.source[new_pos:]:
             raise SliceUnavailable(f"Projected Host changed in {relative}")
-        return projected.bind({**{n: {"symbol": s} for n, s in prior.items()}, **entries})
+        return {n: {"symbol": s} for n, s in prior.items() if n not in planned}

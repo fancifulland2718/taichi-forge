@@ -1,6 +1,10 @@
 """Select records in a shared LLVM definition library without touching device code."""
 
 import copy
+import hashlib
+import os
+import stat
+import sys
 import importlib.machinery
 import importlib.util
 from pathlib import Path
@@ -109,23 +113,91 @@ def select_manifest(document, arch):
     return manifest
 
 
+def _host_tree(directory):
+    """Inventory the real Host tree once. Resolve links and overrides separately."""
+    host = (directory / "host").resolve(strict=True)
+    if directory not in host.parents:
+        raise ValueError("Host source inventory escapes package")
+    pending = [(host, "host")]
+    while pending:
+        path, prefix = pending.pop()
+        with os.scandir(path) as items:
+            for item in items:
+                name = prefix + "/" + item.name
+                if item.is_symlink() or (os.name == "nt" and
+                        item.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    if name.endswith(".py"):
+                        yield name, None
+                elif item.is_dir(follow_symlinks=False):
+                    pending.append((Path(item.path), name))
+                elif name.endswith(".py") and item.is_file(follow_symlinks=False):
+                    yield name, Path(item.path)
+
+
+def verified_host(directory, manifest, payload_digest):
+    """Hash every file at open. Hand exactly the verified source bytes to imports."""
+    files = manifest["files"]
+    overrides = manifest.get("host_paths", {})
+    tree = dict(_host_tree(directory))
+    saved = {}
+    for relative, expected in files.items():
+        name = overrides.get(relative, relative)
+        path = tree.get(name)
+        if path is None:
+            path = (directory / name).resolve(strict=True)
+            if directory not in path.parents:
+                raise ValueError("Package payload changed: " + relative)
+        if relative.startswith("host/") and relative.endswith(".py"):
+            if relative not in tree:
+                raise ValueError("Host source inventory differs from package manifest")
+            data = path.read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            saved[relative] = (data, actual)
+        else:
+            actual = payload_digest(path)
+        if actual != expected:
+            raise ValueError("Package payload changed: " + relative)
+    return saved
+
+
 class _HostSourceLoader(importlib.machinery.SourceFileLoader):
-    def __init__(self, fullname, path, package_directory):
+    def __init__(self, fullname, path, package_directory, source=None):
         super().__init__(fullname, path)
         self._package_directory = package_directory
+        self._source = source
+
+    def get_code(self, fullname):
+        if self._source is not None and sys.pycache_prefix is None:
+            # The package is immutable. In-package timestamp caches can neither
+            # replace the verified source nor justify an extra filesystem probe.
+            return self.source_to_code(self._source[0], self.path)
+        return super().get_code(fullname)
+
+    def _cache_path(self, path):
+        if self._source is None:
+            return path
+        # Scope external bytecode by verified content as well as Python's
+        # module path and cache tag. Same-size, same-time edits remain distinct.
+        return str(Path(path).parent / self._source[1] / Path(path).name)
+
+    def get_data(self, path):
+        path = os.fspath(path)
+        if self._source is not None and path == self.path:
+            return self._source[0]
+        return super().get_data(self._cache_path(path) if path.endswith(".pyc") else path)
 
     def set_data(self, path, data, **kwargs):
         # Published Host files are inputs, including to a frozen build receipt.
         # Keep normal bytecode reads and an external sys.pycache_prefix, but do
         # not mutate the package by creating __pycache__ during consumption.
         if not Path(path).resolve().is_relative_to(self._package_directory):
-            super().set_data(path, data, **kwargs)
+            super().set_data(self._cache_path(path), data, **kwargs)
 
 
 class HostProjection:
     """Resolve imports in a loaded package's private namespace to its selected files."""
 
-    def __init__(self, namespace, directory, manifest):
+    def __init__(self, namespace, directory, manifest, *, sources=None):
         self.namespace = namespace
         self.directory = directory.resolve()
         self.modules = {}
@@ -140,15 +212,15 @@ class HostProjection:
             name = ".".join([namespace, *parts])
             path = directory / overrides.get(relative, relative)
             locations = [str((directory / relative).parent)] if is_package else None
-            self.modules[name] = (path, locations)
+            self.modules[name] = (path, locations, sources[relative] if sources is not None else None)
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname != self.namespace and not fullname.startswith(self.namespace + "."):
             return None
         try:
-            source, locations = self.modules[fullname]
+            source, locations, snapshot = self.modules[fullname]
         except KeyError:
             raise ModuleNotFoundError(f"Module outside the selected Host projection: {fullname}", name=fullname) from None
-        loader = _HostSourceLoader(fullname, str(source), self.directory)
+        loader = _HostSourceLoader(fullname, str(source), self.directory, snapshot)
         return importlib.util.spec_from_file_location(
             fullname, source, loader=loader, submodule_search_locations=locations)

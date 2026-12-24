@@ -35,10 +35,9 @@ DenseSNodeMemberLayout dense_snode_member_layout(const SNode &leaf) {
   std::map<int, std::int64_t> strides;
   for (auto *node = &leaf; node->type != SNodeType::root;
        node = node->parent) {
-    // Explicit zero origins have the same dense addressing as omitted ones.
+    // Field index origins translate logical subscripts. They do not move
+    // the first stored element or change the physical Dense strides.
     require(node->parent && !node->is_bit_level && !node->_morton &&
-                std::all_of(node->index_offsets.begin(), node->index_offsets.end(),
-                            [](int offset) { return offset == 0; }) &&
                 !node->has_ambient,
             "Dense member requires plain Dense storage");
     const auto limit = std::uint64_t(std::numeric_limits<std::int64_t>::max());
@@ -81,8 +80,18 @@ DenseSNodeTensorLayout dense_snode_tensor_layout(
   for (size_t lane = 0; lane < leaves.size(); ++lane) {
     const auto *leaf = leaves[lane];
     require(leaf && leaf->type == SNodeType::place && leaf->dt == anchor->dt &&
+                leaf->num_active_indices == anchor->num_active_indices &&
                 leaf->get_snode_tree_id() == anchor->get_snode_tree_id(),
             "Tensor components require one root and scalar type");
+    // Even siblings may have been placed with different logical origins.
+    // Treat an omitted origin and an explicit zero origin identically.
+    for (int i = 0; i < anchor->num_active_indices; ++i) {
+      const auto origin = [i](const SNode *node) {
+        return node->index_offsets.empty() ? 0 : node->index_offsets[i];
+      };
+      require(origin(leaf) == origin(anchor),
+              "Tensor components have different index origins");
+    }
     std::uint64_t delta = 0;
     if (leaf->parent == anchor->parent) {
       // Preserve the packed-field fast path: siblings inherit one index map.

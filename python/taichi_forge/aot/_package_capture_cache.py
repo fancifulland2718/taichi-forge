@@ -6,6 +6,7 @@ import inspect
 import json
 import sys
 from types import ModuleType, SimpleNamespace
+from typing import NamedTuple
 
 from taichi_forge.lang._build_cache import value_digest
 from taichi_forge.lang.matrix import MatrixType
@@ -270,6 +271,26 @@ def _syntax(definition, memo, portable=False):
     return (digest, decisions), sorted(names.difference(locals_))
 
 
+class PriorFormulaSyntax(NamedTuple):
+    syntax: object
+    added: set
+    removed: set
+
+    def previous_bindings(self, module, bindings):
+        """Rebuild only the proven call edges of a statically excluded suite."""
+        prior = dict(bindings)
+        for name in self.added | self.removed:
+            expected = ("callable", module, name)
+            if name in self.added:
+                if prior.pop(name, None) != expected:
+                    raise Unavailable("new call target differs from its declaration")
+            else:
+                if name in prior or _binding(vars(sys.modules[module])[name]) != expected:
+                    raise Unavailable("removed call target differs from its declaration")
+                prior[name] = expected
+        return sorted(prior.items())
+
+
 def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior_syntax=None,
                   frozen_rows=None):
     root = kernel.func.__module__, kernel.func.__qualname__
@@ -336,7 +357,13 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
         return current
     # Compare all other source inputs, including this helper's global
     # bindings, annotations, defaults and decorator options, as usual.
-    previous = [(m, q, prior_syntax.get((m, q), syntax), *rest) for m, q, syntax, *rest in result]
+    previous = []
+    for m, q, syntax, bindings, *rest in result:
+        prior = prior_syntax.get((m, q), syntax)
+        if isinstance(prior, PriorFormulaSyntax):
+            bindings = prior.previous_bindings(m, bindings)
+            prior = prior.syntax
+        previous.append((m, q, prior, bindings, *rest))
     return current, value_digest(previous)
 
 
@@ -356,9 +383,16 @@ def _freeze_inputs(code, memo, component, owner, portable):
     for name in _LEXICAL_MAPS:
         maps[name] = [(fn.__module__, fn.__qualname__, key, val)
                       for (fn, key), val in getattr(code, name).items()]
-    return dict(maps=maps, sources=_source_facts(code.kernel, code, memo, component, owner, portable=portable),
-                entry=code.entry_definition,
-                equalities=sorted(code.record_equalities), templates=sorted(code.static_templates))
+    facts = dict(maps=maps, sources=_source_facts(code.kernel, code, memo, component, owner, portable=portable),
+                 entry=code.entry_definition,
+                 equalities=sorted(code.record_equalities), templates=sorted(code.static_templates))
+    if portable:
+        from ._package_branch_inputs import inactive_thresholds
+
+        thresholds = inactive_thresholds(code, memo, facts)
+        if thresholds:
+            facts["inactive_thresholds"] = thresholds
+    return facts
 
 
 def freeze(code, memo, component, owner, *, portable):

@@ -71,25 +71,50 @@ def collect_sources(package, source_root, *, source_snapshots=None, build_cache=
             result[".".join((package.__name__, *suffix))] = (path, relative)
         return result, (), None
 
+    roots = [(item.__name__, item.__file__) for item in packages]
+    return application_sources(roots, source_root, source_snapshots=source_snapshots, build_cache=build_cache,
+                               packages={item.__name__ for item in packages if hasattr(item, "__path__")})
+
+
+def _application_inventory(source_root):
     # Applications may contain a ``taichi`` compatibility shim that re-exports
     # Forge. Numerical frontend/runtime implementations remain external; their
     # source is never another application compilation unit.
     external_runtime = {"taichi", "taichi_forge", "taichi_forge_runtime"}
-    available = {
+    return {
         name: item for name, item in source_inventory(source_root).items() if name.split(".")[0] not in external_runtime
     }
-    for item in packages:
-        selected = available.get(item.__name__)
-        if selected is None or Path(selected["source"]).resolve() != Path(item.__file__).resolve():
-            raise ValueError("Selected module origin does not match the application source root: " + item.__name__)
-    roots = sorted(
-        {
-            name
-            for name in available
-            for item in packages
-            if name == item.__name__ or (hasattr(item, "__path__") and name.startswith(item.__name__ + "."))
-        }
-    )
+
+
+def application_root_files(package, source_root):
+    """Resolve explicit discovery names without running application initializers in the caller."""
+    names = (package,) if isinstance(package, str) else package
+    if isinstance(names, (tuple, list)) and names and all(isinstance(name, str) for name in names):
+        available = _application_inventory(source_root)
+        result = []
+        for name in sorted(set(names)):
+            if name not in available:
+                raise ValueError("Unknown application source module: " + name)
+            result.append((name, str(Path(available[name]["source"]).resolve())))
+        return result
+
+    return sorted((root.__name__, str(Path(root.__file__).resolve()))
+                  for root in package_roots(package, source_root))
+
+
+def application_sources(roots, source_root, *, source_snapshots=None, build_cache=None, packages=None):
+    """Discover a source project before importing any explicitly published modules."""
+    available = _application_inventory(source_root)
+    starts = set()
+    for name, filename in roots:
+        selected = available.get(name)
+        if selected is None or Path(selected["source"]).resolve() != Path(filename).resolve():
+            raise ValueError("Selected module origin does not match the application source root: " + name)
+        starts.add(name)
+        is_package = selected["package"] if packages is None else name in packages
+        if is_package:
+            starts.update(child for child in available if child.startswith(name + "."))
+    roots = sorted(starts)
     index = nullcontext()
     if build_cache is not None:
         from taichi_forge.tools import _host_inventory
@@ -110,3 +135,99 @@ def collect_sources(package, source_root, *, source_snapshots=None, build_cache=
             parent = parent.rpartition(".")[0]
     namespaces = sorted(parents - result.keys())
     return result, namespaces, report
+
+
+def declaration_tail(source_root, report):
+    """Import independent free-kernel declarations after application initialization.
+
+    Only functions with an inert interface may follow the shared import prefix.
+    An import into the tail, including one from another leaf, disqualifies it.
+    """
+    incoming = {edge["module"] for edge in report["import_edges"] if edge["importer"]}
+    tail = {}
+    for name in report["visited"]:
+        if name in incoming:
+            continue
+        path = Path(source_root) / report["missing_modules"][name]["path"]
+        if path.name != "__init__.py":
+            tree = ast.parse(path.read_bytes())
+            if _free_kernels(tree):
+                tail[name] = tree
+    return tail
+
+
+def _free_kernels(tree):
+    dsl = None
+    kernels = False
+    for i, node in enumerate(tree.body):
+        if i == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if isinstance(node, ast.Import) and len(node.names) == 1:
+            alias = node.names[0]
+            if dsl or alias.name not in ("taichi", "taichi_forge"):
+                return False
+            dsl = alias.asname or alias.name
+            continue
+        if isinstance(node, ast.ImportFrom) and node.level and node.module:
+            if any(a.name == "*" or (a.asname or a.name) == dsl for a in node.names):
+                return False
+            continue
+        if not isinstance(node, ast.FunctionDef) or not dsl or node.name == dsl or getattr(node, "type_params", ()):
+            return False
+        args = node.args
+        if args.defaults or any(v is not None for v in args.kw_defaults):
+            return False
+        annotations = [a.annotation for a in (*args.posonlyargs, *args.args, *args.kwonlyargs,
+                                               args.vararg, args.kwarg) if a] + [node.returns]
+        if not node.decorator_list:
+            if any(annotations):
+                return False
+            continue
+        if [ast.unparse(d) for d in node.decorator_list] != [dsl + ".kernel"]:
+            return False
+        if any(not _scalar_or_array(a, dsl) for a in annotations if a):
+            return False
+        kernels = True
+    return kernels
+
+
+def independent_declarations(name, tree):
+    """Check live bindings before executing a candidate, without invoking module hooks."""
+    import sys
+    from importlib.util import resolve_name
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            origin = resolve_name("." * node.level + node.module, name.rpartition(".")[0])
+            owner = sys.modules.get(origin)
+            if type(owner) is not ModuleType or any(a.name not in vars(owner) for a in node.names):
+                return False
+        if isinstance(node, ast.Import):
+            alias = node.names[0]
+            dsl = alias.asname or alias.name
+        if not isinstance(node, ast.FunctionDef) or not node.decorator_list:
+            continue
+        # The import order must not depend on an edit inside a kernel body.
+        # Prove the absence of captures and Python calls separately.
+        names = {dsl, *(arg.arg for arg in node.args.args)}
+        for statement in node.body:
+            for use in ast.walk(statement):
+                if isinstance(use, ast.Name) and use.id not in names:
+                    return False
+                if isinstance(use, ast.Attribute) and not (_scalar_or_array(use, dsl)
+                                                          or ast.unparse(use) == dsl + ".cast"):
+                    return False
+                if isinstance(use, ast.Call) and ast.unparse(use.func) != dsl + ".cast":
+                    return False
+    return True
+
+
+def _scalar_or_array(node, dsl):
+    if isinstance(node, ast.Call):
+        if (ast.unparse(node.func) != dsl + ".types.ndarray" or len(node.args) != 1
+                or any(k.arg != "ndim" or not isinstance(k.value, ast.Constant)
+                       or type(k.value.value) is not int for k in node.keywords)):
+            return False
+        node = node.args[0]
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == dsl
+            and node.attr in {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64"})

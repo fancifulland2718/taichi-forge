@@ -173,6 +173,79 @@ def _compiled_nodes(root):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_live_dense_recipe_rechecks_new_dimensions_and_tensor_lanes():
+    schema, producer, _, _, _ = _tensor_group(3, 7)
+    frozen = schema.to_json()
+    try:
+        with Runtime(ti.cfg.arch.name) as runtime:
+            with runtime.dense_snode_group(frozen, {"N": 5, "D": 3}) as anchor:
+                before = anchor.layout
+                for dims in ({"N": 3}, {"N": 3, "D": 0}, {"N": 5, "D": 2**31 - 1},
+                             {"N": 5, "D": 3, "extra": 1}):
+                    with pytest.raises(AotError):
+                        runtime.dense_snode_group(frozen, dims)
+                with runtime.dense_snode_group(frozen, {"N": 2, "D": 11}) as resized:
+                    assert resized.layout != before
+                    anchor.close()
+                    # A surviving sibling keeps the recipe, not the previous
+                    # projection. Recreate the first extent in reversed order.
+                    with runtime.dense_snode_group(frozen, {"D": 3, "N": 5}) as fresh:
+                        assert fresh.layout == before
+                        with pytest.raises(AotError):
+                            fresh.member([[0, 11]], "f32")
+                        last = resized.member([[0, 11]], "f32")
+                        assert last.shape == (2,)
+                        last.close()
+            assert not runtime._dense_layouts and not runtime._resources
+    finally:
+        producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_layout_only_dense_groups_match_nested_compiled_trees():
+    from tests.python.test_dense_snode_schema import _soa_tensor_group
+
+    schema, _, producer, _, _, _ = _soa_tensor_group(2, 1)
+    try:
+        with Runtime(ti.cfg.arch.name) as runtime:
+            # Revisit an extent after its layout is retired. Each projected
+            # lane has its own nested branch and must use the current tree.
+            for n, width in ((5, 7), (3, 2), (5, 7)):
+                _, _, reference, root, _, _ = _soa_tensor_group(n, width)
+                try:
+                    with runtime.dense_snode_group(schema.to_json(), {"N": n, "D": width}) as group:
+                        expected = {"version": 1, "root_size": root.cell_size_bytes, "nodes": _compiled_nodes(root)}
+                        assert group.layout == expected
+                        assert group._memory.layout.document == json.dumps(
+                            expected, sort_keys=True, separators=(",", ":")
+                        ).encode()
+                        assert group.nbytes == root.cell_size_bytes
+                finally:
+                    reference.destroy()
+    finally:
+        producer.destroy()
+
+
+def test_flat_dense_projection_preserves_ineligible_child_ordinals():
+    from taichi_forge_runtime.aot._dense_group import _DenseLayout
+
+    nodes = [dict(parent=-1)]
+    for size, offsets in ((12, (0, 4)), (8, (4, 0)), (9, (0, 4)), (8, (0, 4))):
+        parent = len(nodes)
+        nodes.append(dict(type=1, parent=0, shape=[3], cell_size=size, offset=parent * 16))
+        nodes.extend(dict(parent=parent, type=6, offset=offset) for offset in offsets)
+    document = dict(version=1, root_size=192, nodes=nodes)
+    layout = _DenseLayout(json.dumps(document).encode())
+    assert "flat_children" not in vars(layout)
+    cells = layout.flat_children
+    assert cells == (None, None, None, ((3,), 2, 4, 160))
+    assert layout.flat_children is cells
+    assert json.loads(layout.document) == document
+    document["version"] = 2
+    assert _DenseLayout(json.dumps(document).encode()).flat_children is None
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_indexed_host_transfers_preserve_dense_neighbors_and_bounds():
     builder = ti.FieldsBuilder()
     block = builder.dense(ti.ij, (3, 2))
@@ -391,6 +464,95 @@ def test_standalone_group_uses_jit_layout_and_owns_member_storage():
     producer.destroy()
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_reproject_interleaved_members_onto_fresh_roots():
+    schema, producer, _ = _interleaved_group(7)
+    paths = [[0, i] for i in range(4, 8)]
+    with Runtime(ti.cfg.arch.name) as runtime:
+        first = runtime.dense_snode_group(schema.to_json(), {"N": 7})
+        old = first.member(paths, "f64", element_shape=(2, 2))
+        old.write(np.full((7, 3, 2, 2), -1, np.float64))
+        with runtime.dense_snode_group(schema.to_json(), {"N": 7}) as other:
+            fresh = other.member(paths, "f64", element_shape=(2, 2))
+            assert not any(fresh.read())
+            data = np.arange(7 * 3 * 4, dtype=np.float64)
+            fresh.write(data)
+            assert (np.frombuffer(old.read(), np.float64) == -1).all()
+            first.close()
+            with pytest.raises(AotError, match="retired"):
+                old.read()
+            old.close()
+            for shape in ((4,), (4, 1), (2, 2)):
+                alias = other.member(paths, "f64", element_shape=shape)
+                assert alias.shape == (7, 3) and alias.element_shape == shape
+                np.testing.assert_array_equal(np.frombuffer(alias.read(), np.float64), data)
+                alias.close()
+            projected = other.member(paths, "f64", element_shape=(2, 2), scalar_axes=True)
+            assert projected.shape == (7, 3, 2, 2) and projected.element_shape == ()
+            np.testing.assert_array_equal(np.frombuffer(projected.read(), np.float64), data)
+            projected.close()
+            for bad, dtype, shape in ((paths, "i64", (2, 2)), (paths, "f64", (2,)),
+                                      (paths[::-1], "f64", (2, 2))):
+                with pytest.raises(AotError):
+                    other.member(bad, dtype, element_shape=shape)
+            np.testing.assert_array_equal(np.frombuffer(fresh.read(), np.float64), data)
+            fresh.close()
+        assert not runtime._resources and not runtime._dense_layouts
+    producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_equal_dense_layouts_keep_independent_storage_and_revocation(monkeypatch):
+    schema, producer, _ = _group(7)
+    frozen = schema.to_json()
+    with Runtime(ti.cfg.arch.name) as runtime:
+        runtime._api.load_dense_snode_groups()
+        query = runtime._api.ti_get_dense_snode_group_layout_ext
+        calls = []
+
+        def count(*args):
+            calls.append(args[1])
+            return query(*args)
+
+        monkeypatch.setattr(runtime._api, "ti_get_dense_snode_group_layout_ext", count)
+        first = runtime.dense_snode_group(frozen, {"N": 37})
+        assert len(calls) == 2
+        first.layout["nodes"].clear()
+        x = first.member([[0, 0]], "f32")
+        x.write(np.full(37, 3, dtype=np.float32))
+        second = runtime.dense_snode_group(frozen, {"N": 37})
+        assert first.layout == second.layout and second.layout["nodes"]
+        assert len(calls) == 2
+        with runtime.dense_snode_group(frozen, {"N": 19}) as resized:
+            assert resized.nbytes != first.nbytes
+            assert len(calls) == 4
+        y = second.member([[0, 0]], "f32")
+        assert not any(y.read())
+        y.write(np.full(37, 7, dtype=np.float32))
+        np.testing.assert_array_equal(np.frombuffer(x.read(), np.float32), np.full(37, 3))
+        for invalid in ({"N": 0}, {"N": 37, "extra": 1}):
+            with pytest.raises(AotError):
+                runtime.dense_snode_group(frozen, invalid)
+        first.close()
+        with pytest.raises(AotError, match="retired"):
+            x.read()
+        # Resolve a new member after the original layout owner has retired.
+        alias = second.member([[0, 0]], "f32")
+        np.testing.assert_array_equal(np.frombuffer(alias.read(), np.float32), np.full(37, 7))
+        second.close()
+        for array in (x, y, alias):
+            array.close()
+        assert not runtime._resources
+        # Retaining closed groups must not keep the layout index populated.
+        assert not runtime._dense_layouts
+        with runtime.dense_snode_group(frozen, {"N": 37}) as fresh:
+            assert len(calls) == 6
+            array = fresh.member([[0, 0]], "f32")
+            assert not any(array.read())
+            array.close()
+    producer.destroy()
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_dense_group_rejects_stale_or_other_runtime_and_invalid_dimensions():
     schema, producer, _ = _group(7)
@@ -588,4 +750,105 @@ def test_interleaved_first_member_uses_kernel_strides_and_rejects_packed_graph(t
                 with pytest.raises(AotError, match="Strided views require"):
                     operation()
             np.testing.assert_array_equal(np.frombuffer(neighbor.read(), np.float32), np.full(37 * 3 * 3, 17))
+    producer.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+def test_plan_reuses_offset_views_without_merging_shapes_or_instances(tmp_path):
+    from taichi_forge_runtime.aot import ExecutionPlan
+    from taichi_forge_runtime.aot._runtime import NdArray
+
+    @ti.kernel
+    def advance(x: ti.types.ndarray(ti.i32, 1)):
+        for i in range(x.shape[0]):
+            x[i] += 1
+
+    @ti.kernel
+    def incompatible(x: ti.types.ndarray(ti.f32, 1)):
+        x[0] += 1
+
+    first, second = ti.field(ti.i32), ti.field(ti.i32)
+    builder = ti.FieldsBuilder()
+    builder.dense(ti.i, 4).place(first)
+    block = builder.dense(ti.i, 8)
+    block.place(second)
+    schema = core.DenseSNodeSchema.capture(builder.ptr, [(block.ptr, 0, "N")])
+    tree = builder.finalize()
+    archive = tmp_path / "offset.tcm"
+    exported = ti.aot.Module()
+    exported.add_kernel(advance)
+    exported.add_kernel(incompatible)
+    exported.archive(str(archive))
+
+    def step(name, entry="advance"):
+        return dict(kind="kernel", entry=entry, arguments=[name])
+
+    plan = ExecutionPlan([step(k) for k in ("all", "all", "prefix", "prefix", "all")])
+    with Runtime(ti.cfg.arch.name) as runtime:
+        module = runtime.load_module(archive)
+
+        def prepare(n):
+            group = runtime.dense_snode_group(schema.to_json(), {"N": n})
+            assert group.layout["nodes"][3]["offset"] > 0
+            array = group.member([[1, 0]], "i32")
+            # The C ABI permits shorter packed descriptors on the same handle.
+            prefix = NdArray(array._memory, array.dtype, array._code, (3,), ())
+            call = module.prepare_execution(plan, {"all": array, "prefix": prefix})
+            return group, array, call
+
+        a, x, old = prepare(7)
+        b, y, new = prepare(11)
+        with old, new:
+            # The first two dispatches validate the same handle. A later
+            # projection must still fit its own retained storage window.
+            too_long = NdArray(x._memory, x.dtype, x._code, (8,), ())
+            with pytest.raises(AotError, match="smaller than its declared shape"):
+                module.prepare_execution(plan, {"all": x, "prefix": too_long})
+            bad = ExecutionPlan([step("x"), step("x"), step("x", "incompatible")])
+            with pytest.raises(AotError, match="dtype or shape"):
+                module.prepare_execution(bad, {"x": x})
+            old.run()
+            new.run()
+            np.testing.assert_array_equal(np.frombuffer(x.read(), np.int32), [5] * 3 + [3] * 4)
+            a.close()
+            with pytest.raises(AotError, match="retired|invalid|live|closed"):
+                old.run()
+            new.run()
+            np.testing.assert_array_equal(np.frombuffer(y.read(), np.int32), [10] * 3 + [6] * 8)
+        b.close()
+    tree.destroy()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_retire_dense_aliases_after_out_of_order_member_closes():
+    schema, producer, _ = _group(7)
+    with Runtime(ti.cfg.arch.name) as runtime:
+        groups = [runtime.dense_snode_group(schema.to_json(), {"N": 7}) for _ in range(2)]
+        # Interleave registrations across owners and grow the memory registry.
+        pairs = [[g.member([[0, 0]], "f32") for g in groups] for _ in range(97)]
+        for i in (48, 96, 0, 21, 95):
+            for member in pairs[i]:
+                member.close()
+        last = groups[0].member([[0, 0]], "f32")
+        last.write(np.full(7, 3, np.float32))
+        np.testing.assert_array_equal(pairs[1][0].to_numpy(), np.full(7, 3))
+        groups[0].close()
+        for stale in (last, pairs[94][0], pairs[1][0]):
+            with pytest.raises(AotError, match="retired"):
+                stale.read()
+        # Release invalidated shells around the still-live sibling's updates.
+        for a, b in reversed(pairs):
+            a.close()
+            if b is not pairs[1][1]:
+                b.close()
+        last.close()
+        survivor = pairs[1][1]
+        assert not any(survivor.read())
+        survivor.write(np.full(7, 5, np.float32))
+        survivor.close()
+        fresh = groups[1].member([[0, 0]], "f32")
+        np.testing.assert_array_equal(fresh.to_numpy(), np.full(7, 5))
+        fresh.close()
+        groups[1].close()
+        assert not runtime._resources
     producer.destroy()

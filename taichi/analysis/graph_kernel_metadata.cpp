@@ -1,4 +1,4 @@
-#include "taichi/analysis/graph_kernel_metadata.h"
+#include "taichi/analysis/graph_kernel_calls.h"
 
 #include <algorithm>
 #include <limits>
@@ -289,15 +289,48 @@ bool scalar_reference_parameter(const CallableBase::Parameter &parameter) {
          parameter.get_dtype()->is<PrimitiveType>();
 }
 
+// A unified inline helper receives one descriptor per array. Ordinary
+// values still occupy their flattened leaves, including tensor arguments.
+bool inline_arguments(Function &function,
+                      const std::vector<Stmt *> &args,
+                      std::map<std::vector<int>, Stmt *> &leaves) {
+  if (!function.args_type ||
+      function.args_type->elements().size() != function.parameter_list.size())
+    return false;
+  std::size_t offset = 0;
+  for (int i = 0; i < static_cast<int>(function.parameter_list.size()); ++i) {
+    const auto &parameter = function.parameter_list[i];
+    if (parameter.ptype != ParameterType::kNdarray) {
+      if (!irpass::analysis::flattened_argument_leaves(
+              function.args_type->elements()[i].type, args, offset, {i}, leaves))
+        return false;
+      continue;
+    }
+    if (offset == args.size())
+      return false;
+    auto *source = args[offset++]->cast<ArgLoadStmt>();
+    if (!source || source->create_load || !source->is_ptr ||
+        source->arg_depth || source->arg_id.size() != 1 ||
+        (source->ret_type.ptr_removed() != parameter.get_dtype() &&
+         (const Type *)source->ret_type.ptr_removed() !=
+             irpass::analysis::ndarray_descriptor_before_scalarization(parameter)))
+      return false;
+    leaves.emplace(std::vector<int>{i}, source);
+  }
+  return offset == args.size();
+}
+
 class MetadataVisitor final : public BasicStmtVisitor {
  public:
   MetadataVisitor(RangeForStmt *loop,
                   const GraphKernelIterationDomain &domain,
                   FunctionEffectsMap &functions,
                   Function *cpu_function = nullptr,
-                  bool cpu_autodiff = false)
+                  bool cpu_autodiff = false,
+                  CallProof call_proof = nullptr)
       : loop_(loop), domain_(domain), functions_(functions),
-        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff) {
+        cpu_function_(cpu_function), cpu_autodiff_(cpu_autodiff),
+        call_proof_(call_proof) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
   }
@@ -331,6 +364,11 @@ class MetadataVisitor final : public BasicStmtVisitor {
       // access. The AD callable boundary still prevents Graph reordering.
       return;
     }
+    // Unified lowering assembles a vector of existing pointers here.
+    // It performs no memory access. A load/store through an unresolved
+    // lane still goes through record() and keeps the opaque barrier.
+    if (call_proof_ && stmt->is<MatrixOfMatrixPtrStmt>())
+      return;
     if (stmt->has_global_side_effect()) {
       block("unsupported_side_effect", "opaque");
     }
@@ -367,12 +405,13 @@ class MetadataVisitor final : public BasicStmtVisitor {
 
   void visit(FuncCallStmt *call) override {
     auto *function = call->func;
-    if (!function || !arch_is_cpu(function->arch)) {
+    if (!function || (!call_proof_ && !arch_is_cpu(function->arch))) {
       visit(static_cast<Stmt *>(call));
       return;
     }
-    if (!function->ir ||
-        function->ir_stage() < Function::IRStage::BeforeLowerAccess) {
+    if (!call_proof_ &&
+        (!function->ir ||
+         function->ir_stage() < Function::IRStage::BeforeLowerAccess)) {
       block("unsupported_side_effect", "opaque");
       return;
     }
@@ -381,26 +420,44 @@ class MetadataVisitor final : public BasicStmtVisitor {
     block_fusion("callable_boundary");
     note_side_effect("call");
     if (functions_.try_emplace(function).second) {
-      GraphKernelIterationDomain domain;
-      MetadataVisitor callee(nullptr, domain, functions_, function);
-      function->ir->accept(&callee);
-      functions_.at(function) = {callee.effects_complete(), callee.effects(),
-                                callee.side_effects()};
+      std::unique_ptr<IRNode> lowered;
+      if (call_proof_ && !call_proof_(*function, lowered)) {
+        block("unknown_function_effects", "opaque");
+        return;
+      }
+      if (call_proof_ && !lowered) {
+        functions_.at(function) = {true, {}, {"return"}};
+      } else {
+        GraphKernelIterationDomain domain;
+        MetadataVisitor callee(nullptr, domain, functions_, function, false,
+                               call_proof_);
+        auto *body = lowered ? lowered.get() : function->ir.get();
+        body->accept(&callee);
+        functions_.at(function) = {callee.effects_complete(), callee.effects(),
+                                   callee.side_effects()};
+      }
     }
     const auto &summary = functions_.at(function);
     for (const auto &effect : summary.side_effects)
       note_side_effect(effect);
     if (!summary.complete)
       block("unknown_function_effects", "opaque");
+    if (call_proof_ && summary.effects.empty())
+      return;
 
     // Use the same descriptor provenance proof as the runtime array-layout
     // collector, including record/tensor arguments before an ndarray.
     std::map<std::vector<int>, Stmt *> leaves;
     std::size_t offset = 0;
-    if (!function->args_type ||
-        !irpass::analysis::flattened_argument_leaves(
-            function->args_type, call->args, offset, {}, leaves) ||
-        offset != call->args.size()) {
+    if (call_proof_ && function->backend_inline()) {
+      if (!inline_arguments(*function, call->args, leaves)) {
+        block("unknown_function_arguments", "opaque_access");
+        return;
+      }
+    } else if (!function->args_type ||
+               !irpass::analysis::flattened_argument_leaves(
+                   function->args_type, call->args, offset, {}, leaves) ||
+               offset != call->args.size()) {
       block("unknown_function_arguments", "opaque_access");
       return;
     }
@@ -414,6 +471,15 @@ class MetadataVisitor final : public BasicStmtVisitor {
       }
       if (parameter.ptype != ParameterType::kNdarray)
         continue;
+      if (call_proof_ && function->backend_inline()) {
+        auto found = leaves.find(id);
+        if (found == leaves.end() || !found->second->is<ArgLoadStmt>()) {
+          block("unknown_function_arguments", "opaque_access");
+          return;
+        }
+        origins.emplace(id, found->second->as<ArgLoadStmt>()->arg_id);
+        continue;
+      }
       const auto leaf = [&](const std::vector<int> &suffix) -> Stmt * {
         auto path = id;
         path.insert(path.end(), suffix.begin(), suffix.end());
@@ -474,7 +540,10 @@ class MetadataVisitor final : public BasicStmtVisitor {
       return;
     }
     if (auto *call = source->cast<FuncCallStmt>();
-        call && call->func && arch_is_cpu(call->func->arch)) {
+        call && call->func &&
+        (arch_is_cpu(call->func->arch) ||
+         (call_proof_ && functions_.count(call->func) &&
+          functions_.at(call->func).complete))) {
       // Function result extraction reads invocation-local values. The call
       // visitor separately accounts for the callee's resource effects.
       return;
@@ -910,6 +979,7 @@ class MetadataVisitor final : public BasicStmtVisitor {
   FunctionEffectsMap &functions_;
   Function *cpu_function_{nullptr};
   bool cpu_autodiff_{false};
+  CallProof call_proof_;
   std::map<ResourceKey, EffectSummary> effects_;
   std::set<std::vector<int>> acceleration_structure_reads_;
   std::vector<std::int64_t> logical_origin_;
@@ -933,6 +1003,15 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
                                                   AutodiffMode autodiff_mode,
                                                   bool has_returns,
                                                   bool analyze_cpu_autodiff) {
+  return analyze_graph_kernel_calls(root, autodiff_mode, has_returns,
+                                    analyze_cpu_autodiff, nullptr);
+}
+
+GraphKernelMetadata analyze_graph_kernel_calls(IRNode *root,
+                                               AutodiffMode autodiff_mode,
+                                               bool has_returns,
+                                               bool analyze_cpu_autodiff,
+                                               CallProof call_proof) {
   GraphKernelMetadata result;
   result.available = true;
   result.blocker.clear();
@@ -989,7 +1068,7 @@ GraphKernelMetadata analyze_graph_kernel_metadata(IRNode *root,
 
   FunctionEffectsMap functions;
   MetadataVisitor visitor(loop, result.iteration_domain, functions, nullptr,
-                          autodiff);
+                          autodiff, call_proof);
   root->accept(&visitor);
   visitor.finalize(&result.iteration_domain);
   result.effects = visitor.effects();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <unordered_map>
 
 #include "taichi_core_impl.h"
 #include "taichi/program/launch_context_builder.h"
@@ -100,6 +101,11 @@ struct BoundGraphArguments {
   std::unordered_map<std::string, const taichi::lang::Ndarray *> gradients;
 };
 
+// Non-owning index during a single plan bind. All participating argument
+// packets remain alive together until recording consumes their descriptors.
+using PlanArrayViews = std::unordered_map<
+    TiMemory, const taichi::lang::storage::DenseStorageDescriptor *>;
+
 std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     Runtime &runtime,
     TiKernel kernel,
@@ -111,7 +117,8 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     const std::map<uint32_t, std::shared_ptr<taichi::lang::NativeResource>>
         &resources = {},
     bool prepared_external_access = false,
-    taichi::lang::aot::Kernel *instance_kernel = nullptr);
+    taichi::lang::aot::Kernel *instance_kernel = nullptr,
+    PlanArrayViews *views = nullptr);
 std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
     Runtime &runtime,
     TiComputeGraph graph,

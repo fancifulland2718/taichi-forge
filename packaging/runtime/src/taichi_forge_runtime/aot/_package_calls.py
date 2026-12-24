@@ -10,6 +10,8 @@ import operator
 import struct
 
 from ._package_values import HostTensor
+from ._runtime import NdArray, Scalar
+from ._value import _BoundValue
 
 _MISSING = object()
 _PATH_KEYS = frozenset(
@@ -65,6 +67,11 @@ def specialization_constant_args(contract, owner_schema, owners=None):
         if capture["kind"] == "dimension" or "prepare_static" in capture:
             result.append(index)
             continue
+        # Declaration paths can only qualify scalar integers. Resource
+        # captures still go through admission, layout and binding checks.
+        if (capture["kind"] != "value" or capture.get("element_shape")
+                or capture.get("dtype") not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")):
+            continue
         name = capture["name"]
         declaration = owner_schema.get(name, {})
         capture_path = tuple(capture.get("path", (name,)))
@@ -90,19 +97,16 @@ def specialization_constant_args(contract, owner_schema, owners=None):
                 # qualify only this local view, never mutate the shared schema.
                 declaration = {**declaration, "path": capture_path}
         declared_path = tuple(declaration.get("path", (name,)))
-        if (capture["kind"] == "value" and capture.get("dtype") == "i32"
-                and not capture.get("element_shape") and capture_path == declared_path
+        if (capture["dtype"] == "i32" and capture_path == declared_path
                 and declaration.get("kind") == "static"
                 and declaration.get("dynamic_storage_condition") is True):
             # Optional storage shares producer code across layouts. Its declared
             # presence is fixed for this binding just like its resource handles.
             result.append(index)
-        elif (capture["kind"] == declaration.get("kind") == "value"
+        elif (declaration.get("kind") == "value"
                 and (declaration.get("affects_plan") is True
                      or declaration.get("input_presence") is True)
-                and capture.get("dtype") in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
                 and capture["dtype"] == declaration.get("dtype")
-                and not capture.get("element_shape")
                 and not declaration.get("element", {}).get("element_shape")
                 and capture_path == declared_path):
             result.append(index)
@@ -125,6 +129,8 @@ def _token(value):
     # Exact types distinguish bool/int and +0/-0. Keep the observed objects
     # alive in the guard/call so an identity cannot be recycled underneath it.
     kind = type(value)
+    if kind is NdArray:
+        return kind, id(value)
     if kind in (type(None), bool, int, str, bytes):
         return kind, value
     if kind is float:
@@ -176,7 +182,16 @@ class OwnerGuard:
             from ._package_values import owner_type
 
             candidates.append(entry._selected[entry.family["owner_inputs"][owner_type(owner)]])
-        self._initialize(entry.package, owner, (selected.contract,), candidates)
+        contract = selected.contract
+        self._initialize(entry.package, owner, (contract,), candidates)
+        # Matching guards cover fixed preparation inputs and dense field
+        # identity. Other captures may need staging, workspace sizing or a
+        # storage-specific kernel when explicit bindings change.
+        self.can_rebind_arrays = not contract.get("native_storage") and all(
+            item["kind"] in ("dense_field", "dimension")
+            or (item["kind"] == "value" and "prepare_static" in item and not item.get("element_shape"))
+            for item in contract["captures"]
+        )
 
     @classmethod
     def for_graph(cls, package, owner, contracts):
@@ -190,6 +205,24 @@ class OwnerGuard:
         def path(value):
             if isinstance(value, (tuple, list)) and all(isinstance(x, str) for x in value):
                 paths.add(tuple(value))
+
+        def visit_sequence(value, dimensions, symbols):
+            # Branch alternatives can repeat the same extent thousands of
+            # times. Resolve its ABI name once in this sequence. A nested
+            # record goes through visit() with its own predicates and scope.
+            if len(value) == 2 and value[0] == "dim" and isinstance(value[1], str):
+                name = value[1]
+                if name not in symbols:
+                    symbols.add(name)
+                    declaration = (dimensions or {}).get(name)
+                    path(declaration["path"] if declaration else
+                         getattr(owner, "_forge_package_dimension_paths", {}).get(name, (name,)))
+                return
+            for child in value:
+                if isinstance(child, (list, tuple)):
+                    visit_sequence(child, dimensions, symbols)
+                elif isinstance(child, dict):
+                    visit(child, dimensions)
 
         def visit(value, dimensions=None):
             if isinstance(value, dict):
@@ -227,15 +260,7 @@ class OwnerGuard:
                     else:
                         visit(child, dimensions)
             elif isinstance(value, (tuple, list)):
-                if len(value) == 2 and value[0] == "dim" and isinstance(value[1], str):
-                    # Relation symbols are ABI names, not necessarily owner
-                    # attributes. Observe the same path capture_value reads;
-                    # recursive relation declarations are visited separately.
-                    declaration = (dimensions or {}).get(value[1])
-                    path(declaration["path"] if declaration else
-                         getattr(owner, "_forge_package_dimension_paths", {}).get(value[1], (value[1],)))
-                for child in value:
-                    visit(child, dimensions)
+                visit_sequence(value, dimensions, set())
             return True
 
         sequence_owners = {}
@@ -457,19 +482,24 @@ class OwnerGuard:
 
 class CachedCall:
     def __init__(self, guard, values, call, workspaces, *, arguments, argument_specs,
-                 specialize=False, constant_args=(), specialized_launch=False, value_template=None):
+                 specialize=False, constant_args=(), specialized_launch=False, value_template=None, tokens=None):
         self.guard, self.values, self.call = guard, values, call
         self._value_template = call if value_template is None else value_template
         self.value_layout = call._entry._argument_layout
         # Compare by-value tensors/records through their compiler-owned ABI,
         # never Python identity. The tokens describe the actual bound snapshot.
-        self.tokens = tuple(
+        self.tokens = tokens if tokens is not None else tuple(
             self._encoded_token(call._arguments[index])
             if index in self.value_layout.encoders else _token(value)
             for index, value in enumerate(values)
         )
         self.workspaces = tuple(workspaces)
         self.prepared = None
+        self._resumed = False
+        self._new_binding = False
+        # One other immutable value frame for the same resource binding.
+        # Only the current frame owns a peer, never a chain or a cycle.
+        self._alternate = None
         self.specialize, self.constant_args = specialize, constant_args
         self.specialized_launch = specialized_launch
         self.arguments, self.argument_specs = tuple(arguments), tuple(argument_specs)
@@ -479,49 +509,98 @@ class CachedCall:
         value = argument.value.value
         return C.string_at(value.data, value.size)
 
-    def matches_values(self, values):
-        if not values:
-            return not self.tokens
-        buffers = []
-        return tuple(
-            self._encoded_token(self.value_layout.encode(index, value, buffers))
-            if index in self.value_layout.encoders else _token(value)
-            for index, value in enumerate(values)
-        ) == self.tokens
-
-    def bind_values(self, values):
-        """Refresh explicit values after the caller checked the owner binding."""
+    def resolve_values(self, values):
+        """Match or refresh one snapshot after validating the owner binding."""
+        # Encode mutable arguments exactly once. The same bytes used for
+        # comparison must back a direct launch when neither frame matches.
+        encoded = {}
+        tokens = []
+        for index, value in enumerate(values):
+            if index in self.value_layout.encoders:
+                encoded[index] = _BoundValue(self.value_layout, index, value)
+                tokens.append(self._encoded_token(encoded[index]._argument()))
+            else:
+                tokens.append(_token(value))
+        tokens = tuple(tokens)
+        if tokens == self.tokens:
+            return self, True
+        other = self._alternate
+        if other is not None and tokens == other.tokens:
+            self._alternate = None
+            other._alternate = self
+            return other, True
         if not self.specialized_launch:
-            return None
-        from ._runtime import Scalar
+            return None, False
 
         arguments = list(self.arguments)
         updates = []
+        rebind = False
         for index, (spec, value) in enumerate(zip(self.argument_specs, values)):
             if spec["kind"] == "value":
                 if not reusable_scalar(value):
-                    return None
+                    return None, False
                 arguments[index] = Scalar(spec["dtype"], value)
             elif spec["kind"] == "compound":
+                arguments[index] = encoded[index]
+            elif tokens[index] != self.tokens[index]:
+                if spec["kind"] != "ndarray" or type(value) is not NdArray:
+                    return None, False
                 arguments[index] = value
-            elif _token(value) != self.tokens[index]:
-                return None
+                rebind = True
+                continue
             else:
                 continue
             updates.append((index, arguments[index]))
+
+        if rebind:
+            # Reuse only the selection already checked by the caller. A new
+            # binding must validate every explicit and captured array again.
+            kernel = self.call._entry
+            captures = self.arguments[len(values):]
+            if ((self.guard is None and captures)
+                    or (self.guard is not None and not self.guard.can_rebind_arrays)
+                    or any(type(value) is not NdArray and not (
+                        type(value) is Scalar and reusable_scalar(value.value)
+                    ) for value in captures)
+                    or getattr(kernel._module._runtime, "_package_array_adapter", None) is not None
+                    or any(spec["kind"] not in ("value", "compound")
+                           and (spec["kind"] != "ndarray" or type(value) is not NdArray)
+                           for spec, value in zip(self.argument_specs, values))):
+                return None, False
+            call = kernel._bind(arguments, snapshots=encoded)
+            updated = CachedCall(self.guard, values, call, (), specialize=self.specialize,
+                                 constant_args=self.constant_args, specialized_launch=True,
+                                 arguments=arguments, argument_specs=self.argument_specs, tokens=tokens)
+            # A pair of calls per resource would immediately retire a newly
+            # prepared handle and drain the queue at every switch. Require
+            # one more use before promoting a replacement to fixed replay.
+            updated._new_binding = True
+            self.close()
+            return updated, False
         # Only explicit by-value slots can change here. Resource identity,
         # owner captures and admission already matched this binding.
         call = self.call._with_value_arguments(self._value_template, updates)
-        return CachedCall(self.guard, values, call, self.workspaces,
-                          specialize=self.specialize, constant_args=self.constant_args,
-                          specialized_launch=True, arguments=arguments,
-                          argument_specs=self.argument_specs, value_template=self._value_template)
+        updated = CachedCall(self.guard, values, call, self.workspaces,
+                             specialize=self.specialize, constant_args=self.constant_args,
+                             specialized_launch=True, arguments=arguments,
+                             argument_specs=self.argument_specs, value_template=self._value_template, tokens=tokens)
+        # Encode and validate the replacement before retiring anything.
+        # A stream of new values still uses direct launches without preparing
+        # each frame. Only recurrence promotes a frame to fixed replay.
+        if self._alternate is not None:
+            self._alternate.close()
+            self._alternate = None
+        updated._alternate = self
+        return updated, False
 
-    def run(self, *, reuse=False):
+    def run(self, *, reuse=False, resumed=False):
         # The caller has already selected the entry's backend and task contract.
         # Prepare an eligible stable binding before the first device launch.
         if reuse and self.prepared is None:
-            self.prepared = self.call.prepare(specialize=self.specialize, constant_args=self.constant_args)
+            if self._new_binding:
+                self._new_binding = False
+            else:
+                self.prepared = self.call.prepare(specialize=self.specialize, constant_args=self.constant_args)
         if self.prepared is None:
             if self.specialized_launch:
                 return self.call._run_specialized(self.constant_args)
@@ -529,12 +608,29 @@ class CachedCall:
         # Existing backend preparation consumes authoritative JIT/AOT views,
         # freezes launch geometry and retains its own argument frame. Shared
         # code never implies shared mutable instance state.
-        self.prepared.run()
+        if resumed or self._resumed:
+            # A value change used to bind a direct launch and its first
+            # consecutive repeat used to prepare it. Preserve the binding
+            # checks at both boundaries even when replay skips that work.
+            self._resumed = True
+            runtime = self.prepared._runtime
+            with runtime._lock:
+                self.call._check_binding(runtime)
+                self._resumed = resumed
+                self.prepared.run()
+        else:
+            self.prepared.run()
         if self.prepared._return_layout is not None:
             return self.prepared.result()
 
-    def close(self):
-        # Changed bindings are a cold boundary. Retire the previous immutable
-        # invocation before dropping its owners or reusing its workspace.
+    def close(self, *, idle=False):
+        # A storage scope already drained the runtime under its lock. Retire
+        # both frames before releasing their shared workspace and owners.
+        if self._alternate is not None:
+            self._alternate.close(idle=idle)
+            self._alternate = None
         if self.prepared is not None:
-            self.prepared.close()
+            if idle:
+                self.prepared._retire_idle()
+            else:
+                self.prepared.close()

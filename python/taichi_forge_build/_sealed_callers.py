@@ -27,7 +27,9 @@ class SealedCallers:
         self.positive = []
         self.negative = []
         # The ordinary producer supplies at least one current observation for
-        # each old ABI. An inlined use cannot serve as that observation.
+        # each old ABI. A mixed caller must rebuild for its inline use,
+        # but may also produce the same outlined unit as a sealed caller.
+        mixed = {}
         seeds = {}
         old_units = {}
         ordinary = set(actions) & (old.manifest.get("function_entries", {}).keys()
@@ -43,6 +45,11 @@ class SealedCallers:
                 if not leaves or any(not unit or any(arg in (None, "inferred", "template") for arg in json.loads(abi)[1])
                                      for abi, unit in leaves):
                     ordinary.update(names)
+                    for ref, _, variants in facts.get("mixed_value_calls", ()):
+                        if tuple(ref[:2]) == self.ident:
+                            for abi, unit in variants:
+                                if unit:
+                                    mixed.setdefault(abi, set()).add(unit)
                     continue
                 for abi, unit in leaves:
                     old_units.setdefault(abi, set()).add(unit)
@@ -61,7 +68,7 @@ class SealedCallers:
         for abi, names in seeds.items():
             if len(old_units[abi]) != 1:
                 ordinary.update(names)
-            elif ordinary.isdisjoint(names):
+            elif ordinary.isdisjoint(names) and old_units[abi].isdisjoint(mixed.get(abi, ())):
                 ordinary.add(min(names))
         # Keep aliases and all visits to one implementation on the same side.
         families = [set(groups[symbol]["definitions"]) for symbol in symbols]
@@ -99,7 +106,10 @@ class SealedCallers:
         (work / "bodies").mkdir(exist_ok=True)
         for rows in current["captures"].values():
             for record in rows.values():
-                for ref, syntax, variants in _payload(record)[2].get("typed_leaves", ()):
+                facts = _payload(record)[2]
+                # Recheck the new definition, syntax, ABI and native unit.
+                # Missing or ambiguous observations retry with the callers.
+                for ref, syntax, variants in (*facts.get("typed_leaves", ()), *facts.get("mixed_value_calls", ())):
                     if tuple(ref[:2]) == self.ident:
                         for abi, unit in variants:
                             key = tuple(ref), _syntax_key(syntax), abi

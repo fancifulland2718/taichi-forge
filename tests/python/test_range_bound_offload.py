@@ -60,6 +60,51 @@ def test_scalar_range_end_jit_graph_and_aot(tmp_path):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_floor_divided_graph_bounds_survive_operation_lowering(tmp_path):
+    @ti.kernel
+    def red(first: ti.i32, out: ti.types.ndarray(ti.i32, 1)):
+        # With first=-1, floor division starts at -1 and writes index
+        # zero. An odd-length domain also needs its final red element.
+        for j in range(first // 2, (out.shape[0] - 1) // 2):
+            out[2 * (j + 1)] = j + 10
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(
+        red,
+        ti.graph.Arg(ti.graph.ArgKind.SCALAR, "first", ti.i32),
+        ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "out", ti.i32, ndim=1),
+    )
+    graph = builder.compile()
+    for size, first in ((17, -1), (8, 3), (1, -1), (11, 10), (5, 14), (513, -1)):
+        out = ti.ndarray(ti.i32, size)
+        expected = np.full(size, -91, np.int32)
+        for j in range(first // 2, (size - 1) // 2):
+            expected[2 * (j + 1)] = j + 10
+        for invoke in (lambda: red(first, out), lambda: graph.submit(dict(first=first, out=out)).wait()):
+            out.fill(-91)
+            invoke()
+            np.testing.assert_array_equal(out.to_numpy(), expected)
+    if ti.lang.impl.current_cfg().arch in (ti.cuda, ti.vulkan):
+        assert [task.task_type for task in red.task_manifest(0, out)] == ["range_for"]
+    module = ti.aot.Module()
+    module.add_execution_plan("red", graph)
+    artifact = tmp_path / "halves.tcm"
+    module.archive(str(artifact))
+    with ti.aot.borrow_runtime() as runtime, runtime.load_module(artifact) as loaded:
+        target = runtime.ndarray("i32", (17,))
+        for first in (-1, 5, 16):
+            expected = np.full(17, -91, np.int32)
+            target.write(expected.tobytes())
+            for j in range(first // 2, 8):
+                expected[2 * (j + 1)] = j + 10
+            with loaded.prepare_execution("red", dict(first=first, out=target)) as call:
+                call()
+            np.testing.assert_array_equal(np.frombuffer(target.read(), np.int32), expected)
+        target.close()
+    graph.close()
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_dynamic_start_shape_end_and_device_snapshot():
     out = ti.ndarray(ti.i32, 37)
     bounds = ti.ndarray(ti.i32, 2)

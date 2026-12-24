@@ -1216,6 +1216,18 @@ TI_DLL_EXPORT void TI_API_CALL ti_copy_ndarray_from_host_ext(
 TI_DLL_EXPORT void TI_API_CALL ti_copy_ndarray_to_host_ext(
     TiRuntime runtime, void *target, const TiNdArray *array, uint64_t size);
 
+// Synchronous packed CUDA transfers, in array order. Each host buffer
+// must cover exactly its array's logical bytes and remain valid for the call.
+// TI_FALSE with no error means no transfer was attempted (unsupported
+// backend, empty or strided array). Check the error before falling back:
+// a failed device transfer can leave a partially written destination.
+TI_DLL_EXPORT TiBool TI_API_CALL ti_try_copy_ndarrays_from_host_ext(
+    TiRuntime runtime, uint32_t count, const TiNdArray *arrays,
+    const void **sources, const uint64_t *sizes);
+TI_DLL_EXPORT TiBool TI_API_CALL ti_try_copy_ndarrays_to_host_ext(
+    TiRuntime runtime, uint32_t count, const TiNdArray *arrays,
+    void **targets, const uint64_t *sizes);
+
 // Transfer one complete scalar/tensor element at an in-bounds logical index.
 // Registered layout and ownership remain authoritative. No neighboring element
 // is read or written; size must equal the element byte size. Both calls wait for

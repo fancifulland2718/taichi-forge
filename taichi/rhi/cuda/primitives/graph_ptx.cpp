@@ -1,6 +1,8 @@
 #include "taichi/rhi/cuda/primitives/graph_ptx.h"
 
+#include <atomic>
 #include <mutex>
+#include <string>
 
 #include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/rhi/cuda/cuda_driver.h"
@@ -9,11 +11,13 @@ namespace taichi::lang::cuda {
 
 namespace {
 
-const char kCudaGraphConditionalPtx[] = R"ptx(
+const char kControlHeader[] = R"ptx(
 .version 6.0
 .target sm_50
 .address_size 64
+)ptx";
 
+const char kConditionalEntries[] = R"ptx(
 .extern .func cudaGraphSetConditional(
     .param .b64 handle_param,
     .param .b32 value_param
@@ -138,11 +142,7 @@ SELECTOR_READY:
 }
 )ptx";
 
-const char kCudaGraphMaskPtx[] = R"ptx(
-.version 6.0
-.target sm_50
-.address_size 64
-
+const char kMaskEntries[] = R"ptx(
 .visible .entry graph_latch_while(
     .param .u64 predicate_param,
     .param .u64 gate_param,
@@ -737,6 +737,9 @@ void *set_conditional_func{nullptr};
 void *set_conditional64_func{nullptr};
 void *set_branch_conditional_func{nullptr};
 
+// The two initializers can run concurrently. Publish only a fully loaded
+// module. A mask-only device must never import cudaGraphSetConditional.
+std::atomic<void *> shared_control_module{nullptr};
 std::once_flag mask_module_once;
 void *mask_module{nullptr};
 void *latch_while_func{nullptr};
@@ -760,14 +763,17 @@ void load_module_once() {
   auto &context = CUDAContext::get_instance();
   auto context_guard = context.get_guard();
   auto &driver = CUDADriver::get_instance();
-  driver.module_load_data_ex(&conditional_module, kCudaGraphConditionalPtx, 0,
-                             nullptr, nullptr);
+  const auto code =
+      std::string(kControlHeader) + kConditionalEntries + kMaskEntries;
+  driver.module_load_data_ex(&conditional_module, code.c_str(), 0, nullptr,
+                             nullptr);
   driver.module_get_function(&set_conditional_func, conditional_module,
                              "graph_set_conditional");
   driver.module_get_function(&set_conditional64_func, conditional_module,
                              "graph_set_conditional64");
   driver.module_get_function(&set_branch_conditional_func, conditional_module,
                              "graph_set_branch_conditional");
+  shared_control_module.store(conditional_module, std::memory_order_release);
 }
 
 void ensure_module() {
@@ -778,8 +784,11 @@ void load_mask_module_once() {
   auto &context = CUDAContext::get_instance();
   auto context_guard = context.get_guard();
   auto &driver = CUDADriver::get_instance();
-  driver.module_load_data_ex(&mask_module, kCudaGraphMaskPtx, 0, nullptr,
-                             nullptr);
+  mask_module = shared_control_module.load(std::memory_order_acquire);
+  if (!mask_module) {
+    const auto code = std::string(kControlHeader) + kMaskEntries;
+    driver.module_load_data_ex(&mask_module, code.c_str(), 0, nullptr, nullptr);
+  }
   driver.module_get_function(&latch_while_func, mask_module,
                              "graph_latch_while");
   driver.module_get_function(&latch_nested_while_func, mask_module,

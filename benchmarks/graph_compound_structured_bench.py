@@ -4,6 +4,9 @@ Run GPU cases only while the selected device is otherwise idle. ``submit``
 reports the host enqueue call separately from completion wait and total
 latency. Vulkan strategy selection can be fixed with ``--strategy`` to compare
 compact tails against the automatic coarse-conditional tail planner.
+The submit path needs one terminal sample for validation. Use
+--submit-observations every for the historical per-ticket capture cost.
+Snapshot decoding follows the timed window.
 """
 
 import argparse
@@ -169,13 +172,18 @@ def _arguments(
     return args
 
 
-def _measure(graph, args, *, mode, warmups, repeats, telemetry):
+def _measure(graph, args, *, mode, warmups, repeats, telemetry, submit_observations):
+    policy = {"every": True, "off": False, "final": "requested"}[submit_observations]
     # Enable detailed backend counters before recording the first replay.
     graph.execution_stats()
-    for _ in range(warmups):
+    for index in range(warmups):
         if mode == "submit":
-            ticket = graph.submit(args, telemetry=telemetry)
+            if policy == "requested" and index == 0:
+                graph.request_observation()
+            ticket = graph.submit(args, telemetry=telemetry, observations=policy)
             ticket.telemetry() if telemetry else ticket.wait()
+            if policy == "requested" and index == 0:
+                assert graph.poll_observations().sequence == ticket.sequence
         else:
             graph.run(args)
     ti.sync()
@@ -190,10 +198,12 @@ def _measure(graph, args, *, mode, warmups, repeats, telemetry):
     telemetry_us = []
     instrumented_total_us = []
     last_telemetry = None
-    for _ in range(repeats):
+    for index in range(repeats):
         start = time.perf_counter_ns()
         if mode == "submit":
-            ticket = graph.submit(args, telemetry=telemetry)
+            if policy == "requested" and index == repeats - 1:
+                graph.request_observation()
+            ticket = graph.submit(args, telemetry=telemetry, observations=policy)
             submitted = time.perf_counter_ns()
             ticket.wait()
             completed = time.perf_counter_ns()
@@ -218,8 +228,23 @@ def _measure(graph, args, *, mode, warmups, repeats, telemetry):
     after = ti.runtime.stats()
     queue_after = ti.lang.impl.get_runtime().prog._debug_vulkan_queue_submission_stats()
     memory = graph.execution_stats().memory
+    terminal = None
+    if mode == "submit":
+        if policy == "requested":
+            sample = graph.poll_observations()
+            assert sample.sequence == ticket.sequence
+            terminal = sample.values["terminal"]
+            counts = graph.latest_observation_stats()
+            assert counts["idle"] == max(warmups - 1, 0) + repeats - 1
+            assert counts["skipped"] == counts["pending"] == 0
+        elif policy:
+            terminal = ticket.observations()["terminal"]
+        else:
+            assert memory.observation_arena_slots == 0
     result = {
         "mode": mode,
+        "observations": submit_observations if mode == "submit" else "synchronous",
+        "terminal": terminal,
         "host_call_us": _summary(call_us),
         "completion_wait_us": _summary(wait_us),
         "end_to_end_us": _summary(total_us),
@@ -328,6 +353,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--arch", choices=("cpu", "cuda", "vulkan"), required=True)
     parser.add_argument("--mode", choices=("run", "submit"), required=True)
+    parser.add_argument(
+        "--submit-observations", choices=("final", "every", "off"), default="final",
+        help="Capture the last sample, all ticket snapshots or none in submit mode",
+    )
     parser.add_argument("--strategy", default="auto")
     parser.add_argument("--size", type=int, default=4096)
     parser.add_argument("--regions", type=int, default=16)
@@ -418,9 +447,18 @@ def main():
         warmups=args.warmups,
         repeats=args.repeats,
         telemetry=args.telemetry,
+        submit_observations=args.submit_observations,
     )
 
     expected_state = active_regions * args.logical_iterations
+    if result["terminal"] is not None:
+        assert result["terminal"] == {
+            "state": expected_state,
+            **{
+                f"counter_{index}": args.logical_iterations if index < active_regions else 0
+                for index in range(args.regions)
+            },
+        }
     assert runtime_args["state"].to_numpy()[()] == expected_state
     np.testing.assert_array_equal(
         runtime_args["values"].to_numpy(),

@@ -1,12 +1,13 @@
 """Project local edits to published Host calls and ordinary kernel bindings."""
 import ast
+import copy
 from collections import Counter
 import hashlib
 import json
 import math
 from pathlib import Path
 
-from ._kernel_edits import _SCALAR_DTYPES, _definitions, source_bodies
+from ._kernel_edits import _SCALAR_DTYPES, _definitions, _scope_digest, mentions_binding, source_bodies
 
 
 def _attribute(node, owner, name):
@@ -103,6 +104,71 @@ def _kernels(functions):
             and bound[fn.name] == 1 and _attribute(fn.decorator_list[0], "ti", "kernel")}
 
 
+def _direct_import(node):
+    if isinstance(node, ast.ImportFrom) and not node.level and len(node.names) == 1:
+        item, = node.names
+        return item.asname or item.name, node.module + "." + item.name
+
+
+def kernel_imports(functions):
+    """Fingerprint all but free kernel bodies and individually placed imports."""
+    if not any(isinstance(n, ast.FunctionDef) and n.decorator_list for n in functions):
+        return None
+    kernels = _kernels(functions)
+    if not kernels:
+        return None
+    fixed, imports = [], []
+    for node in functions:
+        binding = _direct_import(node)
+        if binding:
+            imports.append([len(fixed), *binding])
+            continue
+        if isinstance(node, ast.FunctionDef) and kernels.get(node.name) is node:
+            node = copy.copy(node)
+            node.body = []
+        fixed.append(node)
+    return [_scope_digest(fixed, {}), imports]
+
+
+def changed_imports(previous, current, before, after):
+    """Match import insertions/removals without moving retained declarations."""
+    if previous[0] != current[0]:
+        return None
+    kernels = sorted(k for k in before if before[k] != after[k])
+    if not kernels or any("." in k or after[k][0] != "kernel" for k in kernels):
+        return None
+    old, new = previous[1], current[1]
+    left, right = set(map(tuple, old)), set(map(tuple, new))
+    if len(left) != len(old) or len(right) != len(new) or left == right:
+        return None
+    if [r for r in old if tuple(r) in right] != [r for r in new if tuple(r) in left]:
+        return None
+    added = {name: target for _, name, target in right - left}
+    removed = {name: target for _, name, target in left - right}
+    if len(added.keys() | removed.keys()) != len(left ^ right):
+        return None  # Reordered or rebound a name.
+    return dict(kernels=kernels, added=added, removed=removed)
+
+
+def private_call_imports(source, manifest, module, changes, table):
+    """Exclude bindings visible to unselected declarations or direct importers."""
+    report = manifest["dependencies"]
+    bindings = {**changes["added"], **changes["removed"]}
+    if report["wildcard_import_sites"] or any(target not in table for target in bindings.values()):
+        return False
+    readers = {e["importer"] for e in report["import_edges"] if e["module"] == module and e["importer"]}
+    for caller in readers | {module}:
+        tree = ast.parse((source / report["missing_modules"][caller]["path"]).read_bytes())
+        if caller == module:
+            kernels = _kernels(tree.body)
+            for k in changes["kernels"]:
+                kernels[k].body = []
+            tree.body = [n for n in tree.body if _direct_import(n) not in changes["added"].items()]
+        if mentions_binding(tree, bindings):
+            return False
+    return True
+
+
 def source_arguments(code, functions):
     kernels = _kernels(functions)
     if not kernels:
@@ -118,10 +184,10 @@ def _source_digest(raw):
     return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
-def kernel_bindings(tree):
+def kernel_bindings(tree, binding="entry"):
     return {n.targets[0].id: n.value.args[0].value for n in tree if isinstance(n, ast.Assign)
             and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
-            and _attribute(n.value.func, "_forge_package_runtime", "entry") and len(n.value.args) == 1
+            and _attribute(n.value.func, "_forge_package_runtime", binding) and len(n.value.args) == 1
             and isinstance(n.value.args[0], ast.Constant)}
 
 
@@ -174,6 +240,156 @@ def _ordinary_annotation(node):
                     for k in node.keywords))
 
 
+def _project_dimensions(source, host, fn, prior, filename, previous):
+    """Prove a leaf Host factory changes only arguments of published dynamic dimensions."""
+    def constructor(body):
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            call = body[0].value
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                return call
+        return None
+
+    new, old = constructor(fn.body), constructor(prior.body)
+    if (not new or not old or fn not in source.body or new.func.id != old.func.id
+            or len(new.args) != len(old.args) or [k.arg for k in new.keywords] != [k.arg for k in old.keywords]):
+        return False
+    name = new.func.id
+    # Keep the decision local. Do not follow aliases, inherited constructors,
+    # shadowed names or calls from other declarations.
+    if (mentions_binding(fn.args, {name}) or any(mentions_binding(n, {fn.name}) for n in source.body if n is not fn)
+            or any(mentions_binding(n, {name}) for n in source.body if n is not fn and not (
+                isinstance(n, ast.ClassDef) and n.name == name))):
+        return False
+    owners = [n for n in host.body if isinstance(n, ast.ClassDef) and n.name == name]
+    if len(owners) != 1:
+        return False
+    owner, = owners
+    if (owner.bases or owner.keywords or len(owner.decorator_list) != 1
+            or not _attribute(owner.decorator_list[0], "_forge_package_runtime", "managed_class")):
+        return False
+    initializers = [n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"]
+    if len(initializers) != 1:
+        return False
+    init, = initializers
+    args = init.args
+    if init.decorator_list or args.posonlyargs or args.vararg or args.kwarg or not args.args:
+        return False
+    params = [p.arg for p in args.args[1:]]
+    keys = params[:len(new.args)] + [k.arg for k in new.keywords]
+    if (len(new.args) > len(params) or len(set(keys)) != len(keys)
+            or not set(keys) <= set(params + [p.arg for p in args.kwonlyargs])):
+        return False
+    changed = set()
+    for key, a, b in zip(keys, old.args + [k.value for k in old.keywords], new.args + [k.value for k in new.keywords]):
+        if not all(isinstance(v, ast.Constant) and type(v.value) is int and 0 < v.value < 2**31 for v in (a, b)):
+            return False
+        if a.value != b.value:
+            changed.add(key)
+    if not changed:
+        return False
+    members = {}
+    for stmt in init.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Attribute)
+                and isinstance(stmt.targets[0].value, ast.Name) and stmt.targets[0].value.id == args.args[0].arg
+                and isinstance(stmt.value, ast.Name) and stmt.value.id in changed and stmt.value.id not in members):
+            members[stmt.value.id] = stmt.targets[0].attr
+        elif any(isinstance(n, ast.Name) and n.id in changed for n in ast.walk(stmt)):
+            return False
+    if members.keys() != changed:
+        return False
+    from ._indexed import IndexedLibrary
+
+    module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
+    reader = IndexedLibrary(previous)
+    edges = reader.build_metadata()["dependencies"]["import_edges"]
+    if any(edge["module"] == module and edge["importer"] for edge in edges):
+        return False
+    resources = reader.section("resources").get("owners", {}).get(module + "." + name, {})
+    if any(resources.get(member, {}).get("kind") != "dimension" for member in members.values()):
+        return False
+    # The caller verifies the complete source digest with the old literals
+    # restored. Only the corresponding published Host site receives the edit.
+    fn.body[0].value, prior.body[0].value = old, new
+    return True
+
+
+def _method_value_ports(source, host, reader, module, owner, method):
+    """Prove scalar positions using both source parameters and published value ports."""
+    identity = f"{module}.{owner}"
+    target = f"{identity}.{method}"
+    resources = reader.section("resources")
+    owners = resources["owners"]
+    if (identity not in owners or module in reader.section("host").get("host_contexts", {})
+            or any(row["definition"].rpartition(".")[0] == module for row in resources.get("declaration_factories", ()))):
+        return set()
+    if len(owners) > 1:
+        # An inherited Host body may call a different override. Accept a
+        # separate leaf model only when no other module imports it and no
+        # other receiver in the module can inherit or supply the method.
+        deps = reader.build_metadata()["dependencies"]
+        if (deps["dynamic_import_sites"] or deps["wildcard_import_sites"] or deps["unresolved_local_imports"]
+                or any(e["module"] == module and e["importer"] for e in deps["import_edges"])
+                or any(name != identity and name.rpartition(".")[0] == module for name in owners)
+                or any(isinstance(n, ast.ClassDef) and (n.bases or n.keywords) for n in ast.walk(source))):
+            return set()
+    classes = [n for n in host.body if isinstance(n, ast.ClassDef) and n.name == owner]
+    declarations = [n for name, n in _definitions(source.body) if name == f"{owner}.{method}"]
+    if len(classes) != 1 or len(declarations) != 1:
+        return set()
+    kernel, = declarations
+    args = kernel.args
+    if (len(kernel.decorator_list) != 1 or not _attribute(kernel.decorator_list[0], "ti", "kernel")
+            or args.vararg or args.kwarg or args.kwonlyargs):
+        return set()
+    parameters = [*args.posonlyargs, *args.args]
+    names = [p.arg for p in parameters]
+    body = classes[0].body
+    templates = ()
+    symbol = kernel_bindings(body).get(method)
+    if symbol:
+        symbols = {symbol}
+    elif kernel_bindings(body, "method_entry").get(method) == target:
+        family = reader.section("selection")["function_entries"][target]
+        if (not names or family["parameters"] != names or family["receiver"] != names[0]
+                or set(family["owners"]) != {identity}):
+            return set()
+        templates = family["templates"]
+        symbols = {case["symbol"] for case in family["owners"][identity]}
+        if not symbols:
+            return set()
+    else:
+        return set()
+    # Template slots can disappear and shift positional ABI indices. Match
+    # every distinct implementation by parameter name before projecting.
+    ports = {p.arg: p.annotation.attr for p in parameters[1:]
+             if p.arg not in templates and isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
+             and _attribute(p.annotation, "ti", p.annotation.attr)}
+    if not ports:
+        return set()
+    # Only the selected interfaces are needed. No admission recipes,
+    # unrelated capture lists or numerical units are materialized here.
+    for entry in reader._entries(symbols, shared=True).values():
+        if entry["definition"] != target:
+            return set()
+        actual = {a["name"]: a.get("dtype") for a in entry["arguments"]
+                  if a["kind"] == "value" and not a.get("element_shape")}
+        ports = {name: dtype for name, dtype in ports.items() if actual.get(name) == dtype}
+    return set(ports) | {i for i, name in enumerate(names[1:]) if name in ports}
+
+
+def _changed_scalars(old, new):
+    if any(isinstance(a, ast.Starred) for a in new.args) or any(k.arg is None for k in new.keywords):
+        return
+    pairs = list(enumerate(zip(old.args, new.args)))
+    pairs.extend((a.arg, (a.value, b.value)) for a, b in zip(old.keywords, new.keywords) if a.arg == b.arg)
+    for position, (left, right) in pairs:
+        if (isinstance(left, ast.Constant) and isinstance(right, ast.Constant)
+                and type(left.value) is type(right.value) and type(right.value) in (int, float)
+                and (type(right.value) is int or math.isfinite(left.value) and math.isfinite(right.value))
+                and left.value != right.value):
+            yield position, left, right
+
+
 def projected_kernel_calls(raw, previous, filename, old_syntax):
     """Change only ordinary Host dispatch to entries already present in the published library."""
     source = ast.parse(raw)
@@ -204,6 +420,8 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
             external[module] = kernel_bindings(ast.parse(file.read_bytes()).body) if file.is_file() else {}
         return external[module].get(member)
 
+    ports = {}
+    reader = None
     published = dict(_definitions(host.body))
     names = Counter(name for name, _ in _definitions(source.body))
     import_edges = None
@@ -241,7 +459,9 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
                 return None
             module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
             if import_edges is None:
-                import_edges = json.loads((previous / "package.json").read_bytes())["base"]["dependencies"]["import_edges"]
+                from ._indexed import build_metadata
+
+                import_edges = build_metadata(previous)["dependencies"]["import_edges"]
             if any(edge["module"] == module and edge["importer"] for edge in import_edges):
                 return None
             removed.pop(binding.targets[0].id, None)
@@ -252,6 +472,9 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
     for name, fn in _definitions(source.body):
         prior = published.get(name)
         if names[name] != 1 or not prior or fn.decorator_list or prior.decorator_list or ast.dump(prior) == ast.dump(fn):
+            continue
+        if _project_dimensions(source, host, fn, prior, filename, previous):
+            changed = True
             continue
         # Match lexical sites only. A local named like a kernel, a nested
         # function or an overridden template method can have another binding.
@@ -290,15 +513,28 @@ def projected_kernel_calls(raw, previous, filename, old_syntax):
                 # supplied by this very Host call during Produce.
                 if not all((direct(expr) or "").startswith("definition_") for expr in (old.func, new.func)):
                     break
-                replacements.append((old, new, old.func, new.func))
+                replacements.append((old, new, "func", old.func, new.func))
+            elif ("." in name and not fn.name.startswith("__") and params and params[0].arg not in assigned
+                  and isinstance(new.func, ast.Attribute) and _attribute(new.func, params[0].arg, new.func.attr)):
+                for position, left, right in _changed_scalars(old, new):
+                    key = (name.partition(".")[0], new.func.attr)
+                    if key not in ports:
+                        if reader is None:
+                            from ._indexed import IndexedLibrary
+
+                            reader = IndexedLibrary(previous)
+                        module = ".".join(Path(filename).with_suffix("").parts).removesuffix(".__init__")
+                        ports[key] = _method_value_ports(source, host, reader, module, *key)
+                    if position in ports[key]:
+                        replacements.append((left, right, "value", left.value, right.value))
         else:
             if replacements:
-                for old, new, original, _ in replacements:
-                    new.func = original
+                for old, new, attr, original, _ in replacements:
+                    setattr(new, attr, original)
                 if ast.dump(prior) != ast.dump(fn):
                     return None
-                for old, _, _, current in replacements:
-                    old.func = current
+                for old, _, attr, _, current in replacements:
+                    setattr(old, attr, current)
                 changed = True
     if changed and hashlib.sha256(ast.dump(source).encode()).hexdigest() == old_syntax:
         return (ast.unparse(host) + "\n").encode()
@@ -370,8 +606,12 @@ def projected_argument_files(previous, root, changes, manifest_digest):
     raw_manifest = (previous / "package.json").read_bytes()
     if hashlib.sha256(raw_manifest).hexdigest() != manifest_digest:
         return None
+    from ._indexed import IndexedLibrary, metadata_updates
+
     document = json.loads(raw_manifest)
-    base = document["base"]
+    reader = IndexedLibrary(previous, document)
+    base = reader.build_metadata()
+    base.update(reader.section("host"))
     updates = {}
     for filename, (old_digest, new_digest, proof, outline) in changes.items():
         path = Path(filename)
@@ -383,6 +623,16 @@ def projected_argument_files(previous, root, changes, manifest_digest):
         if hashlib.sha256(raw).hexdigest() != new_digest:
             return None
         dependency = base["dependencies"]["missing_modules"].get(module)
+        if "declaration_factories" not in base:
+            base["declaration_factories"] = reader.section("resources").get("declaration_factories", ())
+        if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
+                                                          for row in base.get("declaration_factories", ()))):
+            return None
+        if proof is None and (any(r.get("module") == module for r in base.get("producer_only", ()))
+                              or any(r.get("module") == module for r in base["declaration_factories"])):
+            # These records also carry source locations, independent of
+            # the import walk. A syntax fingerprint cannot rebind them.
+            return None
         if proof is None:
             # FrozenBuildCache compared the complete parsed module. Its published
             # Host projection comes from the same syntax and can be reused as-is.
@@ -392,9 +642,6 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                     return None
                 dependency["sha256"] = new_digest
             continue
-        if (module in base.get("host_contexts", {}) or any(row["definition"].rpartition(".")[0] == module
-                                                          for row in base.get("declaration_factories", ()))):
-            return None
         host = (previous / rel).read_bytes()
         if hashlib.sha256(host).hexdigest() != base["files"][rel]:
             return None
@@ -415,7 +662,10 @@ def projected_argument_files(previous, root, changes, manifest_digest):
                 tree.body = [next(ordered) if n in nodes.values() else n for n in tree.body]
             projected = (ast.unparse(tree) + "\n").encode()
         else:
-            projected = _project(raw, proof, old_digest, base["sources"][module], host, module, base["entries"], outline)
+            # Only the kernel arguments used by this Host file are needed.
+            symbols = set(kernel_bindings(ast.parse(host).body).values())
+            entries = reader._entries(symbols.intersection(reader._symbols), shared=True)
+            projected = _project(raw, proof, old_digest, base["sources"][module], host, module, entries, outline)
         if projected is None:
             return None
         updates[rel] = projected
@@ -423,5 +673,5 @@ def projected_argument_files(previous, root, changes, manifest_digest):
         base["sources"][module] = _source_digest(raw)
         if dependency is not None:
             dependency["sha256"] = new_digest
-    updates["package.json"] = json.dumps(document, separators=(",", ":")).encode()
+    updates.update(metadata_updates(document, base, host=bool(updates)))
     return updates

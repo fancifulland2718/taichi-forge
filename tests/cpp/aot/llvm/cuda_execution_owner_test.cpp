@@ -139,13 +139,7 @@ TEST(CudaExecutionOwner, ExternalStorageLoanPreservesCompleteAotEpoch) {
       {"kind":"kernel","entry":"stage","arguments":["temporary","seed","n"]},
       {"kind":"copy","source":"temporary","destination":"view"},
       {"kind":"kernel","entry":"stage","arguments":["view","seed","n"]}]})";
-  // Ordinary paths may not strip the imported epoch, including aliases.
-  EXPECT_EQ(ti_prepare_execution_plan_ext(rt, module, plan.size(), plan.c_str(),
-                                          arguments.size(), arguments.data(), 0,
-                                          nullptr),
-            nullptr);
-  EXPECT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_INVALID_ARGUMENT);
-  ti_set_last_error(TI_ERROR_SUCCESS, nullptr);
+  // Direct launches cannot acquire and release the imported storage.
   std::array<TiArgument, 3> kernel_arguments{
       arguments[0].argument, arguments[1].argument, arguments[2].argument};
   ti_launch_kernel(rt, ti_get_aot_module_kernel(module, "stage"),
@@ -185,6 +179,40 @@ TEST(CudaExecutionOwner, ExternalStorageLoanPreservesCompleteAotEpoch) {
   ASSERT_EQ(consumer_status, RhiResult::success);
   consumer->buffer_copy(observed->get_ptr(), shared->get_ptr(),
                         allocation.size);
+  auto check_result = [&] {
+    std::array<float, 66> values{};
+    auto pointer = observed->get_ptr();
+    void *destination = values.data();
+    auto bytes = sizeof(values);
+    ASSERT_EQ(vk->readback_data(&pointer, &destination, &bytes),
+              RhiResult::success);
+    EXPECT_EQ(values.front(), 0.0f);
+    EXPECT_EQ(values.back(), 0.0f);
+    for (int i = 0; i < 64; ++i)
+      EXPECT_EQ(values[i + 1], 36.0f * 64 * 65 / 2 + i);
+  };
+
+  // A prepared default CUDA recipe owns one epoch across the copy and
+  // the kernel using the alias. Private initialization must not spend it.
+  auto ordinary = ti_prepare_execution_plan_ext(
+      rt, module, plan.size(), plan.c_str(), arguments.size(), arguments.data(),
+      0, nullptr);
+  ASSERT_NE(ordinary, nullptr);
+  ti_initialize_prepared_ext(rt, ordinary);
+  ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
+  ASSERT_EQ(adapter->access_state(),
+            VulkanCudaExternalAllocation::AccessState::kAwaitingCudaAcquire);
+  ti_launch_prepared_ext(rt, ordinary);
+  ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
+  ASSERT_EQ(adapter->access_state(),
+            VulkanCudaExternalAllocation::AccessState::kAwaitingVulkanAcquire);
+  auto copied = adapter->cycle_vulkan_to_cuda(*vk_stream, consumer.get());
+  ASSERT_TRUE(copied);
+  ASSERT_TRUE(copied->wait());
+  check_result();
+  ti_destroy_prepared_ext(rt, ordinary);
+  ASSERT_EQ(ti_get_last_error(nullptr, nullptr), TI_ERROR_SUCCESS);
+
   auto initialized_plan = plan;
   const auto initializer =
       initialized_plan.find("\"destination\":\"temporary\"");
@@ -246,16 +274,7 @@ TEST(CudaExecutionOwner, ExternalStorageLoanPreservesCompleteAotEpoch) {
             << " p95=" << submit_times[replay_count * 95 / 100]
             << " accepted=" << replay_count << std::endl;
   EXPECT_EQ(program.debug_dense_storage_binding_stats(), binding_stats);
-  std::array<float, 66> values{};
-  auto pointer = observed->get_ptr();
-  void *destination = values.data();
-  auto bytes = sizeof(values);
-  ASSERT_EQ(vk->readback_data(&pointer, &destination, &bytes),
-            RhiResult::success);
-  EXPECT_EQ(values.front(), 0.0f);
-  EXPECT_EQ(values.back(), 0.0f);
-  for (int i = 0; i < 64; ++i)
-    EXPECT_EQ(values[i + 1], 36.0f * 64 * 65 / 2 + i);
+  check_result();
   EXPECT_FALSE(default_gate.timed_out());
   // Draining the participating work must not inherit the default tail.
   // Destructive close is a cold boundary: the driver's actual memory frees

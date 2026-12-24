@@ -12,7 +12,7 @@ from .._dimensions import (
     check_constraints, check_model_static_ranges, evaluate_extent, extent_dependencies,
     local_workspace_shape, validate_constraints, validate_extent,
 )
-from ._component_info import _read_contract, _configuration, _check_configuration, _valid_source_path
+from ._component_info import _ContractSections, _read_contract, _configuration, _check_configuration, _valid_source_path
 
 
 def _control_identity(contract):
@@ -54,9 +54,13 @@ def _dimensions(declarations, supplied):
         result[name] = value
         return value
 
-    for name in declarations:
-        resolve(name)
-    return result
+    try:
+        for name in declarations:
+            resolve(name)
+        return result
+    finally:
+        # Do not keep the input and resolved maps in a recursive closure.
+        del resolve
 
 
 def _phase_range_checks(contract, phases):
@@ -131,6 +135,23 @@ def _resource_source_index(sources):
             if previous != name:
                 raise ValueError("Component input source refers to different resources")
     return result
+
+
+class _PhaseBindings:
+    """Project declarations once. Instance values, owners and extents stay live."""
+
+    def __init__(self, contract, plan):
+        names = set(plan.argument_names)
+        self.bindings = {symbol: binding for symbol, binding in contract["bindings"].items()
+                         if symbol in names}
+        self.values = {binding["name"]: contract["values"][binding["name"]]
+                       for binding in self.bindings.values() if binding["kind"] == "value"}
+        self.arguments = {name: spec for name, spec in contract["explicit"].items() if name in names}
+        self.resources = frozenset(binding["name"] for binding in self.bindings.values()
+                                   if binding["kind"] == "resource")
+        # Explicit arrays and native resources can alias a borrowed Field.
+        self.read_only_inputs = all(spec[0] not in ("ndarray", "acceleration_structure")
+                                    for spec in self.arguments.values())
 
 
 class Component:
@@ -384,11 +405,17 @@ class Component:
                     for dependency in extent_dependencies(schema[4]):
                         depend(dependency, (*stack, name))
 
-            for schema in contract["groups"].values():
-                for node in json.loads(schema)["nodes"]:
-                    for extent in node["extents"] + node.get("tensor_extents", []):
-                        if extent["parameter"]:
-                            depend(extent["parameter"])
+            self._group_parameters = {}
+            for name, schema in contract["groups"].items():
+                parameters = {
+                    extent["parameter"]
+                    for node in json.loads(schema)["nodes"]
+                    for extent in node["extents"] + node.get("tensor_extents", [])
+                    if extent["parameter"]
+                }
+                self._group_parameters[name] = tuple(sorted(parameters))
+                for parameter in self._group_parameters[name]:
+                    depend(parameter)
             aliases = {}
             self._array_layouts = {}
             for key, resource in contract["resources"].items():
@@ -588,6 +615,7 @@ class Component:
             if set(plan.argument_names) != set(contract["bindings"]) | set(contract["explicit"]) | set(contract.get("local_tensor_workspaces", {})):
                 raise ValueError("Component contract does not cover its execution plan bindings")
             self._workspaces = contract.get("local_tensor_workspaces", {})
+            self._workspace_plans = {}
             used = {"resource": set(), "value": set(), "dimension": set()}
             for binding in contract["bindings"].values():
                 kind, key = binding["kind"], binding["name"]
@@ -654,19 +682,22 @@ class Component:
                 phases.append(self._replay_plan)
                 self._range_checks = _phase_range_checks(contract, phases)
             self._module, self._plan = module, plan
-            self._contract_json = json.dumps(contract)
-            # Retain only validated binding facts for repeated phase preparation.
-            # Public queries still return independent copies; decoding the full
-            # compilation/layout document on each prepare is unnecessarily costly.
+            self._sections = _ContractSections(contract)
+            # Share validated allocation and binding facts, never an instance's
+            # resolved extents or memory. Public queries still return copies.
             self._binding_contract = {
                 key: contract[key] for key in
-                ("name", "dimensions", "bindings", "values", "explicit")
+                ("name", "dimensions", "bindings", "values", "explicit", "groups", "resources")
             }
+            self._binding_contract["fixed_groups"] = contract.get("fixed_groups")
             self._binding_contract["constraints"] = contract.get("constraints", {})
             self._binding_contract["compilation"] = {
                 "constraint_sources": contract.get("compilation", {}).get("constraint_sources")
             }
             self._aliases = aliases
+            self._member_requests = None
+            self._copy_recipe = None
+            self._phase_bindings = {}
             source_facts = contract.get("compilation", {}).get("input_sources")
             self._resource_sources = None if source_facts is None else MappingProxyType(
                 _resource_source_index(source_facts))
@@ -691,7 +722,21 @@ class Component:
     @property
     def contract(self):
         self._module._check()
-        return json.loads(self._contract_json)
+        return self._sections.read()
+
+    def contract_view(self):
+        """Read a detached mapping, decoding sections on first access.
+
+        Top-level keys and compilation keys are fixed. Their decoded values
+        are local to this view. Use contract for a complete mutable dict.
+        """
+        self._module._check()
+        return self._sections.view()
+
+    def contract_sections(self, *names):
+        """Copy only the requested top-level keys present in the artifact."""
+        self._module._check()
+        return self._sections.read(names)
 
     @property
     def setup_entries(self):
@@ -722,14 +767,16 @@ class Component:
                 else self._initializer_plan if initialization else self._operation_plan(operation))
         if plan is None:
             raise ValueError("Component has no registered instance initializer")
-        contract = self._binding_contract
-        names = set(plan.argument_names)
-        return deepcopy(dict(
-            values={binding["name"]: contract["values"][binding["name"]]
-                    for symbol, binding in contract["bindings"].items()
-                    if symbol in names and binding["kind"] == "value"},
-            arguments={name: spec for name, spec in contract["explicit"].items() if name in names},
-        ))
+        phase = self._phase(plan)
+        return deepcopy(dict(values=phase.values, arguments=phase.arguments))
+
+    def _phase(self, plan):
+        # Only original component phases reach here, never a per-call
+        # workspace snapshot. Concurrent queries can compute the same facts.
+        phase = self._phase_bindings.get(plan)
+        if phase is None:
+            phase = self._phase_bindings.setdefault(plan, _PhaseBindings(self._binding_contract, plan))
+        return phase
 
     def _setup_plan(self, name):
         self._module._check()
@@ -745,7 +792,8 @@ class Component:
         execute getters, select variants or bypass instantiate's static checks.
         Older artifacts remain loadable but must be rebuilt for this query.
         """
-        sources = self.contract.get("compilation", {}).get("configuration_sources")
+        self._module._check()
+        sources = self._sections.view().get("compilation", {}).get("configuration_sources")
         if sources is None:
             raise ValueError("Artifact has no configuration source paths; rebuild it to query model provenance")
         return sources
@@ -758,7 +806,8 @@ class Component:
         necessarily the requested member. Derived dimensions remain expressions
         in ``contract``. This returns a copy and never evaluates Python objects.
         """
-        sources = self.contract.get("compilation", {}).get("input_sources")
+        self._module._check()
+        sources = self._sections.view().get("compilation", {}).get("input_sources")
         if sources is None:
             raise ValueError("Artifact has no input source paths; rebuild it to query model provenance")
         return sources
@@ -788,25 +837,186 @@ class Component:
         return ComponentInstance(self, dimensions, inputs=inputs)
 
 
+class _FieldGeneration:
+    """One strong owner reference shared by the current generation's Field inputs."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.closed = False
+
+
 class _FieldInputBinding:
-    """Read-only member binding retaining the original component and generation."""
+    """Read-only member binding retaining the producer while the port is valid."""
 
     def __init__(self, owner, name):
-        self.owner, self.name = owner, name
+        # The producer keeps only a weak back edge. Revoke all its ports
+        # together without walking consumers or extending an old generation.
+        pin = owner._field_pin() if owner._field_pin is not None else None
+        if pin is None:
+            pin = _FieldGeneration(owner)
+            owner._field_pin = weakref.ref(pin)
+        self._pin, self.name = pin, name
         self.generation = owner._state_generation
         self._check()
 
-    def _check(self):
-        self.owner._check()
-        if self.generation != self.owner._state_generation:
+    @property
+    def owner(self):
+        owner = self._pin.owner
+        if owner is None:
+            if self._pin.closed:
+                raise RuntimeError("Component instance is closed")
             raise RuntimeError("External Field input belongs to a stale component generation")
-        if self.owner._transfer_active or not self.owner._model_initialized or self.name not in self.owner._initialized:
+        return owner
+
+    def _check(self):
+        # This binding names storage owned by the direct producer. Its
+        # upstream inputs are dependencies of the phases reading them,
+        # not of an already materialized, separately allocated result.
+        owner = self.owner
+        owner._check_local()
+        if self.generation != owner._state_generation:
+            raise RuntimeError("External Field input belongs to a stale component generation")
+        if owner._transfer_active or not owner._model_initialized or self.name not in owner._initialized:
             raise ValueError("External Field input requires initialized source state")
 
     @property
     def resource(self):
+        # Close swaps out the table after revocation. Keep a consistent
+        # lookup even if the owner retires immediately after the check.
+        resources = self.owner._resources
         self._check()
-        return self.owner._resources[self.name]
+        return resources[self.name]
+
+
+class _CopyMembers:
+    """Keep the original revocation boundary when replay binds a root."""
+
+    def __init__(self, runtime, arrays):
+        self._runtime = runtime
+        self._memories = tuple(array._memory for array in arrays)
+
+    def _check(self):
+        # Both components belong to one loaded module. Under its submission
+        # lock, check the runtime once, then each original member's current
+        # handle. A live root does not imply that all its members are live.
+        self._runtime._check()
+        registered = self._runtime._resources
+        for memory in self._memories:
+            if (memory._kind, memory._handle) not in registered:
+                memory._check()
+
+
+def _copy_spans(pairs):
+    if len(pairs) < 2 or not hasattr(pairs[0][1], "_group_owner"):
+        return None
+    source = pairs[0][1]._group_owner
+    target = pairs[0][2]._group_owner
+    # Siblings bind the same declared paths. Identical native layouts
+    # prove the same offsets, but neither root nor member liveness.
+    layout = source._memory.layout
+    shared = layout is not None and layout is target._memory.layout
+    if shared:
+        target._memory._check()
+    spans, separate = [], []
+    for index, (paths, old, new) in enumerate(pairs):
+        if not paths or getattr(new, "_group_owner", None) is not target:
+            # Schema selectors have no direct root path to compare.
+            return None
+        before = source._flat_span(paths, old)
+        if before and shared and old.shape == new.shape and old.nbytes == new.nbytes:
+            # Dtype and element shape were checked by _copy_groups.
+            new._memory._check()
+            after = before
+        else:
+            after = target._flat_span(paths, new) if before else None
+        if after is None:
+            separate.append(index)
+        else:
+            spans.append((before, after, paths[0][0]))
+    if len(spans) < 2:
+        return None
+    if separate:
+        # A projection may select multiple descendants. Never reorder
+        # across another selection of the same root child, even when
+        # that selection could not itself be represented as a byte run.
+        children = {child for _, _, child in spans}
+        if any(not path or path[0] in children for i in separate for path in pairs[i][0]):
+            return None
+    # The two instances own distinct roots. Reorder only whole, disjoint
+    # children. A gap on either side (including a grown tail) ends a run.
+    runs = []
+    for (src, size), (dst, capacity), _ in sorted(spans):
+        if size > capacity:
+            return None
+        if runs:
+            x, y, length = runs[-1]
+            if src < x + length or dst < y + length:
+                return None
+            if src == x + length and dst == y + length:
+                runs[-1] = (x, y, length + size)
+                continue
+        runs.append((src, dst, size))
+    return runs, separate
+
+
+def _project_copy(groups):
+    """Record slot positions and offsets only. Never retain an array or call."""
+    from ._plan import ExecutionPlan
+
+    operations, constraints, slots = [], [], []
+
+    def bind(group, member):
+        index = len(slots)
+        src, dst = f"src{index}", f"dst{index}"
+        slots.append((src, dst, group, member))
+        constraints.append(dict(kind="disjoint", left=src, right=dst))
+        return src, dst
+
+    for index, pairs in enumerate(groups):
+        compact = _copy_spans(pairs)
+        if compact is None:
+            separate = range(len(pairs))
+        else:
+            runs, separate = compact
+            src, dst = bind(index, None)
+            for offset, destination, size in runs:
+                operations.append(dict(kind="copy", source=src, destination=dst,
+                                       source_offset=offset, destination_offset=destination,
+                                       size_bytes=size))
+        for member in separate:
+            src, dst = bind(index, member)
+            operations.append(dict(kind="copy", source=src, destination=dst))
+    return ExecutionPlan(operations, constraints=constraints), tuple(slots)
+
+
+class _BindingUse:
+    """One lifetime edge retained by the call, or by its domain after release."""
+
+    def __init__(self, call, owner, read_only, inputs):
+        self.owner = owner
+        self._inputs = inputs
+        self.domain = call._execution_domain
+        self.read_only = read_only and self.domain is not None and call._runtime.arch == "cuda"
+        self._call = weakref.ref(call)
+        self._domain_key = call._domain_owner_key
+        self._handle = call._handle
+
+    def live(self):
+        # Exception tracebacks can retain a use past close. Conversely a
+        # released Python handle can disappear before domain retirement.
+        call = self._call()
+        if call is not None and call._handle is not None:
+            return True
+        if self._domain_key is None:
+            return False
+        runtime = self.owner._component._module._runtime
+        owners = runtime._domain_owners.get(self._domain_key, {}).get(self._handle, ())
+        return any(owner is self for owner in owners)
+
+    def _check(self):
+        self.owner._check_local()
+        for binding in self._inputs:
+            binding._check()
 
 
 class ComponentInstance:
@@ -821,8 +1031,12 @@ class ComponentInstance:
         self._component = component
         self._groups, self._resources = {}, {}
         self._fixed_state = None
-        self._prepared = weakref.WeakSet()
-        self._binding_domain = None
+        self._uses = weakref.WeakSet()
+        self._domain_storage = False
+        # Allocation zeroing alone publishes no use. Once bound or written,
+        # even a failed transfer must not regain this proof.
+        self._allocation_only = True
+        self._storage_exposed = False
         self._transfer_active = False
         self._close_lock = threading.RLock()
         self._closed = self._retired = False
@@ -830,8 +1044,10 @@ class ComponentInstance:
         self._initialized = set()
         self._borrowed = {}
         self._state_generation = 0
+        self._field_pin = None
         self._model_initialized = component._initializer_plan is None
-        contract = component.contract
+        component._module._check()
+        contract = component._binding_contract
         self._inputs = dict(dimensions)
         self._dimensions = _dimensions(contract["dimensions"], self._inputs)
         check_constraints(
@@ -860,16 +1076,14 @@ class ComponentInstance:
                     raise ValueError("Component inputs must cover its external Field ports exactly")
                 if contract.get("fixed_groups"):
                     self._fixed_state = component._module.snode_instance(plan=component._instance_plan)
-                for name, schema in contract["groups"].items():
-                    required = {
-                        extent["parameter"]
-                        for node in json.loads(schema)["nodes"]
-                        for extent in node["extents"] + node.get("tensor_extents", [])
-                        if extent["parameter"]
-                    }
-                    self._groups[name] = runtime.dense_snode_group(
-                        schema, {key: self._dimensions[key] for key in required}
-                    )
+                groups = self._allocate_groups(component, contract, runtime)
+                # Build once under the runtime lock. Equal requests share
+                # only constant selector bytes, dtype and element shape.
+                # Publish after every new handle and extent has checked out.
+                requests = component._member_requests
+                unique = None
+                if requests is None:
+                    requests, unique = {}, {}
                 for name, resource in contract["resources"].items():
                     if name in self._borrowed:
                         self._resources[name] = self._borrowed[name].resource
@@ -888,34 +1102,108 @@ class ComponentInstance:
                         view = runtime.ndarray(component._array_layouts.get(name, resource["dtype"]), shape,
                                                element_shape=resource["element_shape"])
                     else:
-                        group = self._groups[resource["group"]]
-                        if "schema_nodes" in resource:
+                        group = groups[resource["group"]]
+                        if "model_element_shape" in resource:
+                            # A model tensor can change its lane count across
+                            # instances. Always resolve its current dimensions.
                             element_shape = tuple(self._dimensions[item] if isinstance(item, str) else item
-                                                  for item in resource.get("model_element_shape", resource["element_shape"]))
+                                                  for item in resource["model_element_shape"])
                             view = group.schema_member(resource["schema_nodes"], resource["dtype"],
-                                                       element_shape=element_shape,
-                                                       scalar_axes="model_element_shape" in resource)
+                                                       element_shape=element_shape, scalar_axes=True)
                         else:
-                            view = group.member(resource["paths"], resource["dtype"], element_shape=resource["element_shape"])
+                            if unique is not None:
+                                schema = "schema_nodes" in resource
+                                request = group._member_request(
+                                    resource["schema_nodes" if schema else "paths"], resource["dtype"],
+                                    resource["element_shape"], False, schema=schema,
+                                )
+                                requests[name] = unique.setdefault(request, request)
+                            view = group._bind_member(requests[name])
                     self._resources[name] = view
                     if view.shape != shape:
                         raise ValueError("Native SNode layout differs from the component extent declaration")
-                # Only the allocation site's explicit model policy supplies
-                # these initial values. Never infer zero from producer bytes,
-                # read/write effects or a resource's name. Reprepare does not
-                # revisit this construction boundary or reset persistent state.
-                self._initialize(None, zero=[name for name, resource in contract["resources"].items()
-                                             if resource["initialization"] == "zero"])
+                # Native dense group creation guarantees zeroed storage.
+                # Credit that only to declared zero members of our fresh
+                # roots. Independent arrays and later resets still need writes.
+                zero = []
+                for name, resource in contract["resources"].items():
+                    if resource["initialization"] != "zero":
+                        continue
+                    if resource.get("kind") is None and name not in self._borrowed:
+                        self._initialized.add(name)
+                    else:
+                        zero.append(name)
+                if not self._zero_private_arrays(zero):
+                    self._initialize(None, zero=zero)
+                if unique is not None:
+                    component._member_requests = requests
         except BaseException:
             self.close()
             raise
 
-    def _check(self):
+    def _allocate_groups(self, component, contract, runtime):
+        # Equal schema documents name exactly the same parameters. Their
+        # values are fixed for this instance only. Never reuse a root handle.
+        first = {}
+        for name, schema in contract["groups"].items():
+            if schema in first:
+                self._groups[name] = first[schema]._new_root()
+            else:
+                required = component._group_parameters[name]
+                self._groups[name] = runtime.dense_snode_group(
+                    schema, {key: self._dimensions[key] for key in required}
+                )
+                first[schema] = self._groups[name]
+        return self._groups
+
+    def _zero_private_arrays(self, names):
+        """Finish fresh zero defaults without a synchronous host transfer."""
+        from contextlib import ExitStack
+
+        from ._c_api import AotError
+        from ._plan import ExecutionPlan
+
+        module = self._component._module
+        runtime = module._runtime
+        if (not names or runtime.arch != "cuda" or runtime._borrower is not None
+                or not runtime._domain_owners or self._groups or self._fixed_state is not None):
+            return False
+        self._allocation_only = False
+        arrays = {f"dst{i}": self._resources[name] for i, name in enumerate(names)}
+        if any(not isinstance(a.dtype, str) or not a.nbytes or a.nbytes % 4 for a in arrays.values()):
+            return False
+
+        # No alias to these allocations has been published. Use one bounded
+        # fill batch, independent of caller domains and their queue budgets.
+        # Older providers or insufficient optional capacity can still use the
+        # ordinary upload. Once submitted, propagate every completion error.
+        plan = ExecutionPlan([dict(kind="fill32", destination=key, value=0) for key in arrays])
+        with ExitStack() as scope:
+            try:
+                lane = scope.enter_context(runtime.execution_domain(capacity=1, instance_capacity=1))
+                call = scope.enter_context(module.prepare_execution(plan, arrays, execution_domain=lane))
+                call.initialize()
+            except AotError as error:
+                if error.code in (-1, -11):  # TI_ERROR_NOT_SUPPORTED, TI_ERROR_OUT_OF_MEMORY
+                    return False
+                raise
+            ticket = call.submit()
+            if ticket is None:
+                return False
+            with ticket:
+                ticket.wait()
+        self._initialized.update(names)
+        return True
+
+    def _check_local(self):
         self._component._module._check()
         if self._closed:
             raise RuntimeError("Component instance is closed")
         if self._retiring_bindings:
             raise RuntimeError("Component instance bindings are retiring")
+
+    def _check(self):
+        self._check_local()
         for binding in self._borrowed.values():
             binding._check()
 
@@ -926,49 +1214,138 @@ class ComponentInstance:
     @property
     def layout(self):
         """Actual native SNode layout facts, including complete root storage."""
+        groups = self._groups
         self._check()
-        return {**{name: group.layout for name, group in self._groups.items()},
+        return {**{name: group.layout for name, group in groups.items()},
                 **json.loads(json.dumps(self._component._fixed_layouts))}
 
     @property
     def nbytes(self):
         """Root and independent-array bytes; excludes code and driver overhead."""
+        groups, resources, borrowed = self._groups, self._resources, self._borrowed
+        fixed = self._fixed_state
         self._check()
-        if self._fixed_state is not None:
+        if fixed is not None:
             raise NotImplementedError("Sparse allocator usage is dynamic; fixed root bytes are not total storage usage")
-        contract = self._component.contract
-        return sum(group.nbytes for group in self._groups.values()) + sum(
-            self._resources[name].nbytes for name, resource in contract["resources"].items()
-            if resource.get("kind") == "ndarray" and name not in self._borrowed)
+        contract = self._component._binding_contract
+        return sum(group.nbytes for group in groups.values()) + sum(
+            resources[name].nbytes for name, resource in contract["resources"].items()
+            if resource.get("kind") == "ndarray" and name not in borrowed)
 
     def resource(self, name):
-        self._check()
-        key = self._component._aliases[name]
-        if key not in self._resources:
-            raise NotImplementedError("Sparse resources retain SNode storage; use original component entries to initialize/read values")
-        return self._resources[key]
+        with self._component._module._runtime._lock:
+            self._check_local()
+            key = self._component._aliases[name]
+            if key not in self._resources:
+                raise NotImplementedError("Sparse resources retain SNode storage; use original component entries to initialize/read values")
+            if key in self._borrowed:
+                self._borrowed[key]._check()
+            else:
+                self._storage_exposed = True
+            return self._resources[key]
 
     def resource_from_source(self, path, *, member=None):
         """Return this instance's existing resource for a declared source path."""
-        self._check()
         return self.resource(self._component.resource_name(path, member=member))
+
+    def _revoke_fields(self, *, closed=False):
+        # Calls (including released domain handles) retain their own
+        # _BindingUse until retirement. Only detach stale port ownership.
+        if not closed:
+            self._state_generation += 1
+        if self._field_pin is not None:
+            pin = self._field_pin()
+            self._field_pin = None
+            if pin is not None:
+                pin.closed = closed
+                pin.owner = None
 
     def borrow(self, name):
         """Expose a qualified Dense member without transferring group ownership.
 
         The source remains responsible for initialization, reset and close.
         Borrowing does not copy state or create a second group layout recipe.
+        Separate CUDA domains may share compiler-proven readers without
+        explicit resource arguments. Writers must be ordered with every
+        live reader. Raw array aliases remain the application's responsibility.
         """
         with self._component._module._runtime._lock:
-            self._check()
+            self._check_local()
             key = self._component._aliases[name]
-            if self._component.contract["resources"][key].get("kind") is not None:
+            if key in self._borrowed:
+                self._borrowed[key]._check()
                 raise ValueError("External Field inputs require an owned Dense SNode member")
-            return _FieldInputBinding(self, key)
+            if self._component._binding_contract["resources"][key].get("kind") is not None:
+                raise ValueError("External Field inputs require an owned Dense SNode member")
+            binding = _FieldInputBinding(self, key)
+            # A borrower can retrieve the underlying array independently of
+            # our tracked calls, including through a consumer's resource().
+            self._storage_exposed = True
+            return binding
 
     def initialize(self, data=None, *, zero=()):
         with self._component._module._runtime._lock:
             self._initialize(data, zero=zero)
+
+    def read_resources(self, names):
+        """Synchronously download selected initialized owned arrays as bytes.
+
+        Keys use the supplied names. Select each resource once, including
+        aliases. Like resource(name).read(), this waits for preceding work
+        and does not prevent later submissions from modifying the device.
+        """
+        from ._runtime import NdArray
+
+        if isinstance(names, str):
+            raise TypeError("Supply a sequence of component resource names")
+        names = tuple(names)
+        runtime = self._component._module._runtime
+        with runtime._lock:
+            self._check_local()
+            if self._transfer_active:
+                raise RuntimeError("Component Field transfer is in progress")
+            keys = [self._component._aliases[name] for name in names]
+            if len(set(keys)) != len(keys):
+                raise ValueError("Download repeats an aliased component resource")
+            if any(key not in self._initialized or key not in self._component._dense_upload_resources for key in keys):
+                raise ValueError("Download requires initialized owned dense component resources")
+            arrays = [self._resources[key] for key in keys]
+            result = {name: bytearray(array.nbytes) for name, array in zip(names, arrays)}
+            self._allocation_only = False
+            if not NdArray._try_transfer_batch(runtime, arrays, result.values(), to_device=False):
+                for array, buffer in zip(arrays, result.values()):
+                    array.read_into(buffer)
+            # Release each writable export as we freeze it, rather than
+            # keeping a second complete checkpoint alongside the first.
+            for name in names:
+                result[name] = bytes(result[name])
+            return result
+
+    def _private_dense_allocation(self):
+        runtime = self._component._module._runtime
+        return (type(self) is ComponentInstance and self._allocation_only and bool(self._groups)
+                and runtime.arch == "cuda" and runtime._borrower is None and not runtime._debug
+                and not runtime._pending and bool(runtime._domain_owners) and not self._storage_exposed
+                and self._fixed_state is None)
+
+    def _fresh_dense_zero(self, selected):
+        """Credit a first explicit zero request only on untouched private roots."""
+        runtime = self._component._module._runtime
+        if self._initialized or self._state_generation or not self._private_dense_allocation():
+            return False
+        # The allocation's zero fill has its own CUDA initialization event.
+        # Domain bindings acquire it before first use. Require the same flat
+        # packed layout proof as copies; never bypass strided IO validation.
+        resources = self._component._binding_contract["resources"]
+        for key in selected:
+            array = self._resources[key]
+            group = getattr(array, "_group_owner", None)
+            if group is None or group._flat_span(resources[key].get("paths"), array) is None:
+                return False
+        try:
+            return runtime.fault_snapshot().first_fault is None
+        except NotImplementedError:
+            return False
 
     def _initialize(self, data, *, zero):
         self._check()
@@ -984,6 +1361,7 @@ class ComponentInstance:
             if key in selected:
                 raise ValueError("Initialization repeats an aliased component resource")
             selected[key] = value
+        zero_only = not selected
         for name in zero:
             key = self._component._aliases[name]
             if key in self._borrowed:
@@ -992,36 +1370,81 @@ class ComponentInstance:
                 raise ValueError("Sparse reset requires the original component reset entry or a new empty instance")
             if key in selected:
                 raise ValueError("Initialization repeats an aliased component resource")
-            selected[key] = bytes(self._resources[key].nbytes)
-        if selected:
-            self._state_generation += 1
-            self._component._module._runtime._binding_epoch += 1
+            selected[key] = None if zero_only else bytes(self._resources[key].nbytes)
+        if not selected:
+            return
+        pristine = zero_only and self._fresh_dense_zero(selected)
+        if zero_only and not pristine:
+            selected = {key: bytes(self._resources[key].nbytes) for key in selected}
+        self._revoke_fields()
+        self._component._module._runtime._binding_epoch += 1
+        if pristine:
+            self._initialized.update(selected)
+            return
+        from ._runtime import NdArray
+
+        runtime = self._component._module._runtime
+        self._allocation_only = False
+        if NdArray._try_transfer_batch(runtime, [self._resources[key] for key in selected],
+                                       selected.values(), to_device=True):
+            self._initialized.update(selected)
+            return
         for name, value in selected.items():
             self._resources[name].write(value)
             self._initialized.add(name)
 
-    def _input_owners(self, execution_domain):
-        for binding in self._borrowed.values():
+    def _allows(self, domain, *, read_only=False):
+        share = read_only and domain is not None and self._component._module._runtime.arch == "cuda"
+        return all(use.domain is domain or (share and use.read_only) or not use.live()
+                   for use in self._uses)
+
+    def _phase_inputs(self, plan):
+        if not self._borrowed:
+            return (), False
+        phase = self._component._phase(plan)
+        if not phase.read_only_inputs:
+            return tuple(self._borrowed.values()), False
+        return tuple(value for key, value in self._borrowed.items() if key in phase.resources), True
+
+    @staticmethod
+    def _input_owners(inputs, execution_domain, read_only):
+        for binding in inputs:
             binding._check()
-        owners = tuple(dict.fromkeys(binding.owner for binding in self._borrowed.values()))
+        owners = tuple(dict.fromkeys(binding.owner for binding in inputs))
         for owner in owners:
-            owner._check()
-            if owner._has_live_bindings() and execution_domain is not owner._binding_domain:
+            owner._check_local()
+            if not owner._allows(execution_domain, read_only=read_only):
                 raise ValueError("External Field input state requires the same ordered execution domain")
         return owners
 
     @staticmethod
-    def _retain_owners(call, owners, execution_domain):
+    def _retain_owners(call, owners, *, read_only=False, inputs=()):
+        # Recheck the captured generations on binding-epoch changes, without
+        # making an unused input a dependency of every operation.
+        by_owner = {}
+        for binding in inputs:
+            by_owner.setdefault(binding.owner, []).append(binding)
         for owner in owners:
-            call._retain_binding_owner(owner)
-            owner._prepared.add(call)
-            owner._binding_domain = execution_domain
+            use = _BindingUse(call, owner, read_only, by_owner.get(owner, ()))
+            call._retain_binding_owner(use)
+            owner._uses.add(use)
+            owner._allocation_only = False
+            owner._domain_storage = use.domain is not None
+
+    @property
+    def _prepared(self):
+        # Snapshot under the runtime lock. Tickets can outlive a closed
+        # call, and a released domain use can outlive its Python handle.
+        # Only an open handle needs close() from this owner.
+        calls = []
+        for use in self._uses:
+            call = use._call()
+            if call is not None and call._handle is not None:
+                calls.append(call)
+        return calls
 
     def _has_live_bindings(self):
-        runtime = self._component._module._runtime
-        return any(call._handle is not None for call in self._prepared) or any(
-            self in owners for bindings in runtime._domain_owners.values() for owners in bindings.values()
-        )
+        return any(use.live() for use in self._uses)
 
     def prepare(self, *, values=None, dimensions=None, arguments=None, execution_domain=None, operation=None,
                 mutable_parameters=()):
@@ -1032,17 +1455,18 @@ class ComponentInstance:
             raise ValueError("Component submission parameters must be explicit operation arguments")
         runtime = self._component._module._runtime
         with runtime._lock:
-            self._check()
+            self._check_local()
             if self._transfer_active:
                 raise RuntimeError("Component Field transfer is in progress")
             if not self._model_initialized:
                 raise ValueError("Component requires initialize_state() before preparation")
-            if self._has_live_bindings() and execution_domain is not self._binding_domain:
+            if not self._allows(execution_domain):
                 raise ValueError("Component state requires one ordered execution domain until its bindings retire")
             if self._initialized != set(self._resources):
                 raise ValueError("Component resources require explicit consumer initialization before preparation")
             plan = self._component._operation_plan(operation)
-            input_owners = self._input_owners(execution_domain)
+            inputs, read_only = self._phase_inputs(plan)
+            input_owners = self._input_owners(inputs, execution_domain, read_only)
             bindings = self._bindings(plan, values, dimensions, arguments)
             plan = self._snapshot_plan(plan, bindings)
             call = self._component._module.prepare_execution(
@@ -1050,12 +1474,166 @@ class ComponentInstance:
                 mutable_parameters=mutable_parameters,
             )
             try:
-                self._retain_owners(call, (self, *input_owners), execution_domain)
+                self._retain_owners(call, (self,))
+                self._retain_owners(call, input_owners, read_only=read_only, inputs=inputs)
             except BaseException:
                 call.close()
                 raise
-            self._prepared.add(call)
-            self._binding_domain = execution_domain
+            return call
+
+    def _copy_names(self, source, names):
+        if not isinstance(source, ComponentInstance) or source is self or source._component is not self._component:
+            raise ValueError("Copy requires distinct instances of the same loaded component")
+        if isinstance(names, str):
+            raise TypeError("Supply a sequence of component resource names")
+        names = tuple(names)
+        if not names:
+            raise ValueError("Select at least one component resource")
+        return names
+
+    def _copy_groups(self, source, names, execution_domain):
+        """Resolve one selection under the runtime lock for either copy path."""
+        from ._runtime import NdArray
+
+        component = self._component
+        for instance in (source, self):
+            instance._check_local()
+            if instance._transfer_active or not instance._model_initialized:
+                raise RuntimeError("Copy requires initialized instances without an active Field transfer")
+            if not instance._allows(execution_domain):
+                raise ValueError("Copy requires one ordered execution domain for both instances")
+
+        selected = {}
+        groups = {}
+        for name in names:
+            key = component._aliases[name]
+            if key in selected:
+                raise ValueError("Copy repeats an aliased component resource")
+            selected[key] = None
+            if key in self._borrowed or key in source._borrowed:
+                raise ValueError("Copy requires owned component resources")
+            if key not in source._initialized or key not in self._initialized:
+                raise ValueError("Copy requires initialized component resources")
+            old, new = source._resources[key], self._resources[key]
+            if not isinstance(old, NdArray) or not isinstance(new, NdArray) or not isinstance(old.dtype, str):
+                raise ValueError("Copy requires dense scalar or tensor storage")
+            if (old.dtype != new.dtype or old.element_shape != new.element_shape
+                    or old.shape[1:] != new.shape[1:] or len(old.shape) != len(new.shape)
+                    or old.shape and old.shape[0] > new.shape[0]):
+                raise ValueError(f"Copy only supports growth of the leading extent: {name}")
+            resource = component._binding_contract["resources"][key]
+            group = getattr(old, "_group_owner", old)
+            groups.setdefault(group, []).append((resource.get("paths"), old, new))
+        return tuple(groups.values()), tuple(selected)
+
+    def _try_migrate_from(self, source, names):
+        """Experimental one-shot prefix copy into a disposable candidate.
+
+        False means no writes: use the normal ordered preparation path.
+        On error discard the candidate, even if some prefixes were copied.
+        The caller owns publication and must keep the old generation alive.
+        """
+        import ctypes as C
+        from . import _c_api as abi
+
+        names = self._copy_names(source, names)
+        runtime = self._component._module._runtime
+        with runtime._lock:
+            # Never drain outstanding calls or other domains to qualify.
+            if (runtime.arch not in ("x64", "arm64", "cuda") or runtime._borrower is not None
+                    or runtime._domain_owners):
+                return False
+            groups, _ = self._copy_groups(source, names, None)
+            # Initialization of the candidate can still be pending. Only
+            # fence ordinary work belonging to these two instances.
+            if runtime._pending and runtime._pending.difference(self._prepared, source._prepared):
+                return False
+            api = runtime._api
+            copy = api.device_copy()
+            if copy is None:
+                return False
+            slices = []
+            for pairs in groups:
+                for _, old, new in pairs:
+                    old._memory._check()
+                    new._memory._check()
+                    if getattr(old, "_group_owner", old) is getattr(new, "_group_owner", new):
+                        raise ValueError("Migration requires distinct owned storage")
+                    src = abi.MemorySlice(old._memory._handle, 0, 0)
+                    dst = abi.MemorySlice(new._memory._handle, 0, 0)
+                    # Native slice resolution checks both live handles and
+                    # rejects affine storage before the zero-size early exit.
+                    api.call(copy, runtime._handle, C.byref(dst), C.byref(src))
+                    src.size = dst.size = old.nbytes
+                    slices.append((dst, src))
+
+            if runtime._pending:
+                runtime.wait()
+            source._allocation_only = self._allocation_only = False
+            try:
+                for dst, src in slices:
+                    api.call(copy, runtime._handle, C.byref(dst), C.byref(src))
+            finally:
+                # A later error cannot release an earlier accepted transfer.
+                runtime.wait()
+            return True
+
+    def prepare_copy_from(self, source, names, *, execution_domain=None):
+        """Prepare ordered device copies of selected state from a sibling.
+
+        Both instances must use the same loaded Component and have initialized
+        their models. Select each owned packed resource once, by name or alias.
+        Only the leading extent may grow. The destination keeps its initialized
+        tail and all unselected values. No shape conversion or host staging.
+
+        The returned PreparedCall participates in both owners' normal submission
+        order and retirement. Submit it after the last source update and before
+        consuming the destination. Like an ordinary operation this writes live
+        contents, does not snapshot results and does not roll back device errors.
+        For transactional replacement, keep the old instance until the copy
+        completes successfully and discard the candidate on failure.
+        """
+        names = self._copy_names(source, names)
+        component = self._component
+        runtime = component._module._runtime
+        with runtime._lock:
+            groups, selected = self._copy_groups(source, names, execution_domain)
+            # A loaded component fixes grouping and selectors. Layout inputs
+            # include the dependencies of derived extents. An active count
+            # used only for dispatch cannot move a selected byte range.
+            key = selected, tuple((name, source._dimensions[name], self._dimensions[name])
+                                  for name in component._layout_dimensions)
+            reusable = type(self) is ComponentInstance and type(source) is ComponentInstance
+            recipe = component._copy_recipe if reusable else None
+            if recipe is not None and recipe[0] == key:
+                _, plan, slots = recipe
+            else:
+                plan, slots = _project_copy(groups)
+
+            members, bindings = [], {}
+            for src, dst, index, member in slots:
+                pairs = groups[index]
+                if member is None:
+                    _, old, new = pairs[0]
+                    bindings[src] = old._group_owner._byte_binding()
+                    bindings[dst] = new._group_owner._byte_binding()
+                    members.extend(array for _, x, y in pairs for array in (x, y))
+                else:
+                    _, bindings[src], bindings[dst] = pairs[member]
+            guard = _CopyMembers(runtime, members) if members else None
+            if guard is not None:
+                guard._check()
+            call = component._module.prepare_execution(plan, bindings, execution_domain=execution_domain)
+            try:
+                self._retain_owners(call, (source, self))
+                if guard is not None:
+                    call._retain_binding_owner(guard)
+            except BaseException:
+                call.close()
+                raise
+            # One successful recipe per component, independent of peak history.
+            if reusable:
+                component._copy_recipe = key, plan, slots
             return call
 
     def _bindings(self, plan, values, dimensions, arguments):
@@ -1065,20 +1643,22 @@ class ComponentInstance:
         if set(updates) & self._component._layout_dimensions:
             raise ValueError("Changing layout dimensions requires a new component instance")
         contract = self._component._binding_contract
-        resolved = _dimensions(contract["dimensions"], {**self._inputs, **updates})
-        check_constraints(
-            contract.get("constraints", {}), resolved.__getitem__,
-            contract.get("compilation", {}).get("constraint_sources"),
-            entry=contract["name"],
-        )
+        # The instance admitted its own integer inputs and derived extents
+        # together. Overrides are local to one call, never a new default.
+        resolved = self._dimensions
+        if updates:
+            resolved = _dimensions(contract["dimensions"], {**self._inputs, **updates})
+            check_constraints(
+                contract.get("constraints", {}), resolved.__getitem__,
+                contract.get("compilation", {}).get("constraint_sources"),
+                entry=contract["name"],
+            )
         values, bindings = dict(values or {}), dict(arguments or {})
-        names = set(plan.argument_names)
-        required_values = {binding["name"] for symbol, binding in contract["bindings"].items()
-                           if symbol in names and binding["kind"] == "value"}
-        if set(values) != required_values or set(bindings) != set(contract["explicit"]) & names:
+        phase = self._component._phase(plan)
+        if values.keys() != phase.values.keys() or bindings.keys() != phase.arguments.keys():
             raise ValueError("Component value/explicit argument inputs differ from its contract")
         for symbol, value in tuple(bindings.items()):
-            descriptor = contract["explicit"][symbol]
+            descriptor = phase.arguments[symbol]
             if descriptor[0] in ("ndarray", "acceleration_structure"):
                 # Resource type, runtime, dimensions and lifetime remain
                 # the existing native preparation contract's authority.
@@ -1088,16 +1668,14 @@ class ComponentInstance:
                 if descriptor[0] == "scalar"
                 else plan.value(self._component._module, symbol, value)
             )
-        for symbol, binding in contract["bindings"].items():
-            if symbol not in names:
-                continue
+        for symbol, binding in phase.bindings.items():
             kind, name = binding["kind"], binding["name"]
             if kind == "resource":
                 bindings[symbol] = self._resources[name]
             elif kind == "dimension":
                 bindings[symbol] = resolved[name]
             else:
-                schema = contract["values"][name]
+                schema = phase.values[name]
                 bindings[symbol] = (
                     plan.value(self._component._module, symbol, values[name])
                     if schema[2]
@@ -1131,7 +1709,18 @@ class ComponentInstance:
             inputs = spec["inputs"]
             resources.append(dict(kind="ndarray", name=name, dtype=spec["dtype"],
                                   shape=list(local_workspace_shape(spec["shape"], resolve))))
-        return plan.with_argument_resources(resources) if resources else plan
+        if not resources:
+            return plan
+        # Bounds and extents were resolved for this invocation. Only the
+        # immutable description is reusable, never the prepared scratch.
+        # Retain one shape per compiler phase, even across repeated growth.
+        recent = self._component._workspace_plans
+        previous = recent.get(plan)
+        if previous is not None and previous[0] == resources:
+            return previous[1]
+        snapshot = plan.with_argument_resources(resources)
+        recent[plan] = (resources, snapshot)
+        return snapshot
 
     def initialize_state(self, *, values=None, dimensions=None, arguments=None, reset=False):
         """Run the original model initializer at a cold instance boundary.
@@ -1160,7 +1749,7 @@ class ComponentInstance:
         runtime = component._module._runtime
         with self._close_lock:
             with runtime._lock:
-                self._check()
+                self._check_local()
                 if plan is None:
                     raise ValueError("Component has no registered instance initializer")
                 if type(reset) is not bool:
@@ -1169,37 +1758,45 @@ class ComponentInstance:
                     raise RuntimeError("State initialization requires closing prepared calls at a cold boundary")
                 if self._model_initialized and not reset:
                     raise ValueError("Component state is already initialized; use reset=True explicitly")
-                required = (set(self._resources) if finish else {
-                    binding["name"] for symbol, binding in component.contract["bindings"].items()
-                    if symbol in plan.argument_names and binding["kind"] == "resource"})
+                required = self._resources.keys() if finish else component._phase(plan).resources
                 if not required <= self._initialized:
                     raise ValueError("Component resources require explicit consumer initialization before state initialization")
+                inputs, read_only = self._phase_inputs(plan)
+                for binding in inputs:
+                    binding._check()
                 bindings = self._bindings(plan, values, dimensions, arguments)
                 plan = self._snapshot_plan(plan, bindings)
+                self._allocation_only = False
                 self._transfer_active = True
                 runtime._binding_epoch += 1
             try:
                 with ExitStack() as owners:
                     with runtime._lock:
-                        domains = {binding.owner._binding_domain for binding in self._borrowed.values()
-                                   if binding.owner._has_live_bindings()}
+                        uses = [(use.domain, use.read_only) for binding in inputs
+                                for use in binding.owner._uses if use.live()]
+                        domains = {lane for lane, shared in uses if not (read_only and shared)}
                         if len(domains) > 1:
                             raise ValueError("External Field inputs require one ordered execution domain")
-                        # Preserve the source's established ordering. A cold
-                        # reader must not create a competing CUDA stream.
+                        # Follow any writer. Keep the original lane for a
+                        # single reader domain. With several readers a new
+                        # cold lane avoids choosing an arbitrary one.
+                        readers = {lane for lane, _ in uses}
+                        if not domains and len(readers) == 1:
+                            domains = readers
                         domain = (next(iter(domains)) if domains else
                                   owners.enter_context(runtime.execution_domain(capacity=1, instance_capacity=1))
                                   if runtime.arch == "cuda" else None)
                     call = owners.enter_context(component._module.prepare_execution(
                         plan, bindings, execution_domain=domain, snode_instance=self._fixed_state))
                     with runtime._lock:
-                        self._retain_owners(call, self._input_owners(domain), domain)
+                        input_owners = self._input_owners(inputs, domain, read_only)
+                        self._retain_owners(call, input_owners, read_only=read_only, inputs=inputs)
                         self._model_initialized = False
-                        self._state_generation += 1
+                        self._revoke_fields()
                     call.initialize()
                     if domain is None:
                         call.run()
-                        if self._borrowed and runtime.arch == "cuda":
+                        if inputs and runtime.arch == "cuda":
                             runtime.wait()
                     else:
                         ticket = call.submit()
@@ -1234,14 +1831,14 @@ class ComponentInstance:
         runtime = self._component._module._runtime
         with self._close_lock:
             with runtime._lock:
-                self._check()
+                self._check_local()
                 if self._transfer_active:
                     raise RuntimeError("Component Field transfer is in progress")
                 self._retiring_bindings = True
                 runtime._binding_epoch += 1
                 if invalidate_borrows:
-                    self._state_generation += 1
-                calls = tuple(self._prepared)
+                    self._revoke_fields()
+                calls = self._prepared
             try:
                 for call in calls:
                     call.close()
@@ -1256,19 +1853,59 @@ class ComponentInstance:
                 return
             self._closed = True
             runtime._binding_epoch += 1
-            calls = tuple(self._prepared)
+            calls = self._prepared
         # PreparedCall.close() releases the runtime submission lock while
         # retiring its accepted domain work. Do not enclose it in that lock.
         for call in calls:
             call.close()
+        # Calls on independent domains must retire outside the submission
+        # lock. Once revoked, drain ordinary users once for this owned set.
+        # Keep member-before-root ordering and leave borrowed handles alone.
+        from ._runtime import NdArray
+
+        memories = []
         for name, resource in self._resources.items():
-            if name not in self._borrowed:
+            if name in self._borrowed:
+                continue
+            if isinstance(resource, NdArray):
+                memories.append(resource._memory)
+            else:
                 resource.close()
-        for group in self._groups.values():
-            group.close()
+        memories.extend(group._memory for group in self._groups.values())
+        if memories:
+            with runtime._lock:
+                if runtime._borrower is not None and runtime._borrower.closed:
+                    runtime.close()
+                # Domain call.close() above retired the tracked users. Raw
+                # access, loans and host-only release need the full boundary.
+                # Retire members before roots: native group teardown still
+                # covers ordinary work and any remaining root dependencies.
+                private = (self._domain_storage and runtime.arch == "cuda" and runtime._borrower is None
+                           and not self._storage_exposed and self._fixed_state is None
+                           and not self._has_live_bindings())
+                # Rejected candidates have no submitted users at all. Only
+                # private dense roots have the native initialization fence.
+                if not private and self._private_dense_allocation() and not self._borrowed:
+                    private = all(getattr(view, "_group_owner", None) is not None
+                                  for view in self._resources.values())
+                if not private and any((item._kind, item._handle) in runtime._resources for item in memories):
+                    runtime.wait()
+                for item in memories:
+                    item._retire_idle()
         if self._fixed_state is not None:
             self._fixed_state.close()
         self._retired = True
+        self._revoke_fields(closed=True)
+        # Keep dimensions for diagnostics, but no retired array or root
+        # wrappers. Swap tables only after successful teardown so failures
+        # can retry and readers that passed validation keep their lookup.
+        # Domain calls retain their actual inputs separately. Dropping a
+        # final borrowed owner can run close(), outside the submission lock.
+        self._resources = {}
+        self._groups = {}
+        self._fixed_state = None
+        self._initialized.clear()
+        self._borrowed = {}
 
     def __enter__(self):
         self._check()

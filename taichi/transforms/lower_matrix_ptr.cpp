@@ -1,4 +1,5 @@
 #include "taichi/ir/ir.h"
+#include "taichi/ir/analysis.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/visitors.h"
@@ -103,10 +104,9 @@ class LowerAOSGlobalPtrStmt : public BasicStmtVisitor {
 
 class ScalarizeMatrixPtr : public BasicStmtVisitor {
  public:
-  ImmediateIRModifier immediate_modifier_;
   DelayedIRModifier delayed_modifier_;
 
-  explicit ScalarizeMatrixPtr(IRNode *node) : immediate_modifier_(node) {
+  explicit ScalarizeMatrixPtr(IRNode *node) {
     node->accept(this);
 
     delayed_modifier_.modify_ir();
@@ -603,6 +603,13 @@ void scalarize_matrix_ptr_accesses(IRNode *root) {
 
 void lower_matrix_ptr(IRNode *root, bool force_scalarize) {
   TI_AUTO_PROF;
+
+  if (!analysis::any_statement(root, [](Stmt *stmt) {
+        return stmt->is<MatrixOfGlobalPtrStmt>() ||
+               stmt->is<MatrixOfMatrixPtrStmt>();
+      })) {
+    return;
+  }
 
   if (!force_scalarize) {
     GatherValidAOSGlobalPtrStmt gather_valid_aos_global_ptr_pass(root);

@@ -414,11 +414,11 @@ def test_ad_context_entry_rejects_cross_thread_graph_submission(monkeypatch):
     ad_setup_release = threading.Event()
     ad_failures = []
 
-    def gated_materialize():
+    def gated_materialize(*, for_aot=False):
         ad_setup_entered.set()
         if not ad_setup_release.wait(timeout=10):
             raise RuntimeError("test did not release Tape setup")
-        original_materialize()
+        return original_materialize(for_aot=for_aot)
 
     def tape_worker():
         try:

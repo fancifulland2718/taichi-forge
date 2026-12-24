@@ -25,6 +25,18 @@ def resolves_tensor_constructor(source, value):
     return constructor is Matrix or constructor is Vector
 
 
+def _parameter_bound(source, value, parameters, statements=()):
+    """Trace arithmetic and resolved bounds back to all incoming value parameters."""
+    from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS
+    from taichi_forge_build._scalar_ops import parameter_expression
+
+    def is_bound(func):
+        target = _global_callable(source, func)
+        return any(target is op for op in BOUND_FUNCTIONS)
+
+    return parameter_expression(value, parameters, statements, is_bound)
+
+
 def _numeric_return_expression(source, tree, value):
     """A numerical operation on value parameters can keep its own result ABI."""
     from taichi_forge.lang import ops
@@ -35,7 +47,7 @@ def _numeric_return_expression(source, tree, value):
         # An explicit DSL cast produces a typed value even if its operand was
         # computed earlier in the function. Compile that expression to learn its dtype.
         return callee is ops.cast or id(callee) in primitive_types.type_ids
-    if not isinstance(value, (ast.BinOp, ast.UnaryOp)):
+    elif not isinstance(value, (ast.BinOp, ast.UnaryOp)):
         return False
     # A single arithmetic expression on value parameters is also a device
     # value. Keep wholly Python results and sequence arithmetic available for static use.
@@ -137,6 +149,7 @@ class FunctionLibrary:
             returns = facts.returns
             projection = ()
             numeric_expression = False
+            parameter_expression = False
             tensor_constructor = False
             supported = not facts.requires_task
             if source.return_type is None and any(node.value is not None for node in returns):
@@ -146,7 +159,10 @@ class FunctionLibrary:
                 parameters = {arg.name: i for i, arg in enumerate(source.arguments)}
                 if supported and self.infer_value_returns and len(returns) == 1 and returns[0] is body[-1]:
                     tensor_constructor = _fresh_tensor_return(source, tree, value)
-                    numeric_expression = not tensor_constructor and _numeric_return_expression(source, tree, value)
+                    if not tensor_constructor:
+                        if isinstance(value, (ast.Name, ast.Call, ast.BinOp, ast.UnaryOp)):
+                            parameter_expression = _parameter_bound(source, value, parameters.keys(), body[:-1])
+                        numeric_expression = parameter_expression or _numeric_return_expression(source, tree, value)
                 origins = parameters.copy()
                 # A leading "result = operand" declares a DSL local of the
                 # operand's type, including its tensor shape and precision.
@@ -173,6 +189,7 @@ class FunctionLibrary:
                 )
                 if supported:
                     from taichi_forge.lang import ops
+                    from taichi_forge.lang.ast._inline_ir import BOUND_FUNCTIONS
                     from taichi_forge.lang.ast.symbol_resolver import ASTResolver
 
                     projection = tuple(origins[node.id] for node in values)
@@ -198,7 +215,7 @@ class FunctionLibrary:
                                 isinstance(expression, ast.Call)
                                 and not any(
                                     ASTResolver.resolve_to(expression.func, allowed, scope)
-                                    for allowed in (ops.min, ops.max, ops.cast)
+                                    for allowed in (*BOUND_FUNCTIONS, ops.cast)
                                 )
                             ):
                                 supported = False
@@ -207,8 +224,11 @@ class FunctionLibrary:
                 from taichi_forge_build._kernel_edits import independent_value_body
 
                 serial_value = independent_value_body(source, tree, tensor_constructor=tensor_constructor)
-            infer_value = tensor_constructor or (numeric_expression and serial_value)
-            self._function_templates[source] = (supported or infer_value, projection, infer_value, serial_value)
+            # A direct parameter projection already has an exact return ABI.
+            infer_value = tensor_constructor or (numeric_expression and serial_value and not projection)
+            self._function_templates[source] = (
+                supported or infer_value, projection, infer_value, serial_value, parameter_expression
+            )
         return self._function_templates[source]
 
     def library_function(self, source, args, *, dependencies=None, analysis=None):
@@ -220,7 +240,7 @@ class FunctionLibrary:
         """
         if not self.function_library or not (self.thread_local_call or self.infer_value_returns):
             return None
-        supported, projection, infer_value, serial_value = self._function_template(source)
+        supported, projection, infer_value, serial_value, parameter_expression = self._function_template(source)
         if not supported or not self.thread_local_call and not serial_value:
             return None
 
@@ -290,10 +310,16 @@ class FunctionLibrary:
             return None
         # A pure value helper has no loop or task-local resources. A serial
         # device call may use the same outlined ABI as a parallel caller.
-        # Leave all-Python operands available to compile-time evaluation.
         if infer_value and all(type(arg) in (int, float, bool) for arg in args):
-            return None
-        if not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
+            # Inline lowering copies every unannotated float into a DSL
+            # local at default_fp. Arithmetic on those locals therefore has
+            # the same typed operands even if all arguments are literals.
+            # Preserve static results, annotated conversions and integer extents.
+            if not args or len(signature) != len(args) or not all(type(arg) is float for arg in args):
+                return None
+            if not parameter_expression:
+                return None
+        elif not self.thread_local_call and not any(isinstance(arg, Expr) for arg in args):
             return None
         returns = source.return_type
         if projection:

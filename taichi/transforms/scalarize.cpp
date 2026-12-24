@@ -1011,58 +1011,118 @@ class Scalarize : public BasicStmtVisitor {
   std::unordered_map<Stmt *, std::vector<Stmt *>> scalarized_ad_stack_map_;
 };
 
-// The GatherScalarizableLocalPointers gathers all local TensorType allocas
-// only indexed with constants, which can then be scalarized in the
-// ScalarizeLocalPointers pass.
-class GatherScalarizableLocalPointers : public BasicStmtVisitor {
+// Only constant-indexed, non-shared tensor allocas can be split. Collect
+// uses of matrix pointers in the same walk: no other definition is replaced
+// by ScalarizePointers. Include offsets, nested pointers and container inputs.
+class MatrixPointerAnalysis : public BasicStmtVisitor {
  private:
   using BasicStmtVisitor::visit;
+  std::unordered_map<Stmt *, bool> allocas_;
+  std::unordered_map<Stmt *, std::vector<std::pair<Stmt *, int>>> uses_;
+  bool has_matrix_ptr_{false};
 
-  std::unordered_map<Stmt *, bool> is_alloca_scalarizable_;
+  void visit(Stmt *stmt) override {
+    for (int i = 0; i < stmt->num_operands(); ++i) {
+      auto *op = stmt->operand(i);
+      if (op && op->is<MatrixPtrStmt>()) {
+        uses_[op].emplace_back(stmt, i);
+      }
+    }
+    if (auto *alloca = stmt->cast<AllocaStmt>()) {
+      if (alloca->ret_type.ptr_removed()->is<TensorType>()) {
+        TI_ASSERT(!allocas_.count(alloca));
+        allocas_[alloca] = !alloca->is_shared;
+      }
+    } else if (auto *ptr = stmt->cast<MatrixPtrStmt>()) {
+      has_matrix_ptr_ = true;
+      if (ptr->origin->is<AllocaStmt>()) {
+        TI_ASSERT(allocas_.count(ptr->origin));
+        if (!ptr->offset->is<ConstStmt>()) {
+          allocas_[ptr->origin] = false;
+        }
+      }
+    }
+  }
+
+  void preprocess_container_stmt(Stmt *stmt) override {
+    visit(stmt);
+  }
 
  public:
-  void visit(AllocaStmt *stmt) override {
-    if (stmt->ret_type.ptr_removed()->is<TensorType>()) {
-      TI_ASSERT(is_alloca_scalarizable_.count(stmt) == 0);
-      is_alloca_scalarizable_[stmt] = !stmt->is_shared;
-    }
+  explicit MatrixPointerAnalysis(IRNode *root) {
+    invoke_default_visitor = true;
+    root->accept(this);
   }
 
-  void visit(MatrixPtrStmt *stmt) override {
-    if (stmt->origin->is<AllocaStmt>()) {
-      TI_ASSERT(is_alloca_scalarizable_.count(stmt->origin) == 1);
-      if (!stmt->offset->is<ConstStmt>()) {
-        is_alloca_scalarizable_[stmt->origin] = false;
-      }
-    }
+  bool needed() const {
+    return has_matrix_ptr_ || !allocas_.empty();
   }
 
-  static std::unordered_set<Stmt *> run(IRNode *node) {
-    GatherScalarizableLocalPointers pass;
-    node->accept(&pass);
-    std::unordered_set<Stmt *> result;
-    for (auto &[k, v] : pass.is_alloca_scalarizable_) {
-      if (v) {
-        result.insert(k);
+  bool scalarizable(Stmt *stmt) const {
+    auto it = allocas_.find(stmt);
+    return it != allocas_.end() && it->second;
+  }
+
+  void replace_usages_with(MatrixPtrStmt *ptr, Stmt *replacement) const {
+    auto it = uses_.find(ptr);
+    if (it != uses_.end()) {
+      for (auto [user, index] : it->second) {
+        user->set_operand(index, replacement);
       }
     }
-    return result;
   }
 };
 
+// One walk and one index of original operand slots suffice for all pointer
+// origins. Each replacement is fresh or an already extracted local pointer.
+// No replacement is itself rewritten before the delayed edits are committed.
 class ScalarizePointers : public BasicStmtVisitor {
  public:
-  ImmediateIRModifier immediate_modifier_;
+  const MatrixPointerAnalysis &pointers_;
   DelayedIRModifier delayed_modifier_;
 
-  std::unordered_set<Stmt *> scalarizable_allocas_;
   // { original_alloca_stmt : [scalarized_alloca_stmt0, ...] }
   std::unordered_map<Stmt *, std::vector<Stmt *>> scalarized_local_tensor_map_;
 
-  explicit ScalarizePointers(
-      IRNode *node,
-      const std::unordered_set<Stmt *> &scalarizable_allocas)
-      : immediate_modifier_(node), scalarizable_allocas_(scalarizable_allocas) {
+  std::unordered_map<std::pair<Stmt *, int>,
+                     Stmt *,
+                     hashing::Hasher<std::pair<Stmt *, int>>>
+      first_matrix_ptr_;  // mapping an (AllocaStmt, integer) pair to the
+                          // first MatrixPtrStmt representing it
+  std::unordered_map<int, Stmt *>
+      first_const_;  // mapping an integer to the first ConstStmt representing
+                     // it
+  Block *top_level_;
+
+  bool preserve_external_tensor_shape_;
+
+  ScalarizePointers(IRNode *node,
+                    const MatrixPointerAnalysis &pointers,
+                    bool preserve_external_tensor_shape)
+      : pointers_(pointers),
+        preserve_external_tensor_shape_(preserve_external_tensor_shape) {
+    if (node->is<OffloadedStmt>()) {
+      top_level_ = node->as<OffloadedStmt>()->body.get();
+    } else {
+      TI_ASSERT(node->is<Block>());
+      top_level_ = node->as<Block>();
+    }
+  }
+
+  void visit(OffloadedStmt *stmt) override {
+    // Extract to OffloadStmt
+    Block *orig_top_level = top_level_;
+    // Offloads are compiled into separate functions/shaders. Constants and
+    // pointers extracted into one task cannot be referenced by another task.
+    decltype(first_const_) saved_const;
+    decltype(first_matrix_ptr_) saved_matrix_ptr;
+    first_const_.swap(saved_const);
+    first_matrix_ptr_.swap(saved_matrix_ptr);
+    top_level_ = stmt->body.get();
+    stmt->all_blocks_accept(this);
+    top_level_ = orig_top_level;
+    first_const_.swap(saved_const);
+    first_matrix_ptr_.swap(saved_matrix_ptr);
   }
 
   /*
@@ -1092,7 +1152,7 @@ class ScalarizePointers : public BasicStmtVisitor {
       scalarized_local_tensor_map_[addr] = {addr0, addr1, addr2, addr3}
   */
   void visit(AllocaStmt *stmt) override {
-    if (scalarizable_allocas_.count(stmt) == 1) {
+    if (pointers_.scalarizable(stmt)) {
       auto tensor_type = stmt->ret_type.ptr_removed()->cast<TensorType>();
       TI_ASSERT(tensor_type != nullptr);
       auto primitive_type = tensor_type->get_element_type();
@@ -1126,7 +1186,7 @@ class ScalarizePointers : public BasicStmtVisitor {
         stmt->replace_all_usages_with(scalarized_alloca_stmt)
     */
     if (stmt->origin->is<AllocaStmt>() &&
-        scalarizable_allocas_.count(stmt->origin) == 1) {
+        pointers_.scalarizable(stmt->origin)) {
       auto alloca_stmt = stmt->origin->cast<AllocaStmt>();
       auto tensor_type =
           alloca_stmt->ret_type.ptr_removed()->cast<TensorType>();
@@ -1144,7 +1204,7 @@ class ScalarizePointers : public BasicStmtVisitor {
       TI_ASSERT(offset < scalarized_alloca_stmts.size());
       auto new_stmt = scalarized_alloca_stmts[offset];
 
-      immediate_modifier_.replace_usages_with(stmt, new_stmt);
+      pointers_.replace_usages_with(stmt, new_stmt);
       delayed_modifier_.erase(stmt);
       return;
     }
@@ -1173,7 +1233,7 @@ class ScalarizePointers : public BasicStmtVisitor {
       // This pass already indexed all original users. New scalar storage
       // pointers have no operands and are not revisited before delayed edits
       // commit, so no replacement chain or newly inserted user is omitted.
-      immediate_modifier_.replace_usages_with(stmt, new_global_temp_stmt.get());
+      pointers_.replace_usages_with(stmt, new_global_temp_stmt.get());
       delayed_modifier_.insert_before(stmt, std::move(new_global_temp_stmt));
       delayed_modifier_.erase(stmt);
       return;
@@ -1200,135 +1260,56 @@ class ScalarizePointers : public BasicStmtVisitor {
           new_offset, stmt->ret_type.ptr_removed().get_element_type());
       new_thread_local_stmt->ret_type.set_is_pointer(true);
 
-      immediate_modifier_.replace_usages_with(stmt, new_thread_local_stmt.get());
+      pointers_.replace_usages_with(stmt, new_thread_local_stmt.get());
       delayed_modifier_.insert_before(stmt, std::move(new_thread_local_stmt));
       delayed_modifier_.erase(stmt);
       return;
     }
+    if (stmt->origin->is<AllocaStmt>()) {
+      extract_local(stmt);
+    } else {
+      fuse_component(stmt);
+    }
   }
 
   static bool run(IRNode *node,
-                  const std::unordered_set<Stmt *> &scalarizable_allocas) {
+                  const MatrixPointerAnalysis &pointers,
+                  bool preserve_external_tensor_shape) {
     TI_AUTO_PROF;
-    ScalarizePointers pass(node, scalarizable_allocas);
+    ScalarizePointers pass(node, pointers, preserve_external_tensor_shape);
     node->accept(&pass);
     return pass.delayed_modifier_.modify_ir();
   }
 
  private:
   using BasicStmtVisitor::visit;
-};
 
-// The ExtractLocalPointers pass aims at removing redundant ConstStmts and
-// MatrixPtrStmts generated for any (AllocaStmt, integer) pair by extracting
-// a unique copy for any future usage.
-//
-// Example for redundant stmts:
-//   <i32> $0 = const 0
-//   <i32> $1 = const 1
-//   ...
-//   <[Tensor (3, 3) f32]> $47738 = alloca
-//   <i32> $47739 = const 0  [REDUNDANT]
-//   <*f32> $47740 = shift ptr [$47738 + $47739]
-//   $47741 : local store [$47740 <- $47713]
-//   <i32> $47742 = const 1  [REDUNDANT]
-//   <*f32> $47743 = shift ptr [$47738 + $47742]
-//   $47744 : local store [$47743 <- $47716]
-//   ...
-//   <i32> $47812 = const 1  [REDUNDANT]
-//   <*f32> $47813 = shift ptr [$47738 + $47812]  [REDUNDANT]
-//   <f32> $47814 = local load [$47813]
-class ExtractLocalPointers : public BasicStmtVisitor {
- public:
-  ImmediateIRModifier immediate_modifier_;
-  DelayedIRModifier delayed_modifier_;
-
-  std::unordered_map<std::pair<Stmt *, int>,
-                     Stmt *,
-                     hashing::Hasher<std::pair<Stmt *, int>>>
-      first_matrix_ptr_;  // mapping an (AllocaStmt, integer) pair to the
-                          // first MatrixPtrStmt representing it
-  std::unordered_map<int, Stmt *>
-      first_const_;  // mapping an integer to the first ConstStmt representing
-                     // it
-  Block *top_level_;
-
-  explicit ExtractLocalPointers(IRNode *root) : immediate_modifier_(root) {
-    if (root->is<OffloadedStmt>()) {
-      top_level_ = root->as<OffloadedStmt>()->body.get();
-    } else {
-      TI_ASSERT(root->is<Block>());
-      top_level_ = root->as<Block>();
-    }
-  }
-
-  void visit(OffloadedStmt *stmt) override {
-    // Extract to OffloadStmt
-    Block *orig_top_level = top_level_;
-    // Offloads are compiled into separate functions/shaders. Constants and
-    // pointers extracted into one task cannot be referenced by another task.
-    decltype(first_const_) saved_const;
-    decltype(first_matrix_ptr_) saved_matrix_ptr;
-    first_const_.swap(saved_const);
-    first_matrix_ptr_.swap(saved_matrix_ptr);
-    top_level_ = stmt->body.get();
-    stmt->all_blocks_accept(this);
-    top_level_ = orig_top_level;
-    first_const_.swap(saved_const);
-    first_matrix_ptr_.swap(saved_matrix_ptr);
-  }
-
-  void visit(MatrixPtrStmt *stmt) override {
-    if (stmt->origin->is<AllocaStmt>()) {
-      auto alloca_stmt = stmt->origin->cast<AllocaStmt>();
-      auto tensor_type =
-          alloca_stmt->ret_type.ptr_removed()->cast<TensorType>();
-      TI_ASSERT(tensor_type != nullptr);
-      if (stmt->offset->is<ConstStmt>()) {
-        int offset = stmt->offset->cast<ConstStmt>()->val.val_int32();
-        if (first_const_.count(offset) == 0) {
-          first_const_[offset] = stmt->offset;
-          delayed_modifier_.extract_to_block_front(stmt->offset, top_level_);
-        }
-        auto key = std::make_pair(alloca_stmt, offset);
-        if (first_matrix_ptr_.count(key) == 0) {
-          auto extracted = std::make_unique<MatrixPtrStmt>(
-              alloca_stmt, first_const_[offset]);
-          first_matrix_ptr_[key] = extracted.get();
-          delayed_modifier_.insert_after(alloca_stmt, std::move(extracted));
-        }
-        auto new_stmt = first_matrix_ptr_[key];
-        immediate_modifier_.replace_usages_with(stmt, new_stmt);
-        delayed_modifier_.erase(stmt);
+  // Reuse one pointer per surviving (alloca, constant offset) within a task.
+  void extract_local(MatrixPtrStmt *stmt) {
+    auto alloca_stmt = stmt->origin->cast<AllocaStmt>();
+    auto tensor_type =
+        alloca_stmt->ret_type.ptr_removed()->cast<TensorType>();
+    TI_ASSERT(tensor_type != nullptr);
+    if (stmt->offset->is<ConstStmt>()) {
+      int offset = stmt->offset->cast<ConstStmt>()->val.val_int32();
+      if (first_const_.count(offset) == 0) {
+        first_const_[offset] = stmt->offset;
+        delayed_modifier_.extract_to_block_front(stmt->offset, top_level_);
       }
+      auto key = std::make_pair(alloca_stmt, offset);
+      if (first_matrix_ptr_.count(key) == 0) {
+        auto extracted = std::make_unique<MatrixPtrStmt>(
+            alloca_stmt, first_const_[offset]);
+        first_matrix_ptr_[key] = extracted.get();
+        delayed_modifier_.insert_after(alloca_stmt, std::move(extracted));
+      }
+      auto new_stmt = first_matrix_ptr_[key];
+      pointers_.replace_usages_with(stmt, new_stmt);
+      delayed_modifier_.erase(stmt);
     }
   }
 
-  static bool run(IRNode *node) {
-    TI_AUTO_PROF;
-    ExtractLocalPointers pass(node);
-    node->accept(&pass);
-    return pass.delayed_modifier_.modify_ir();
-  }
-
- private:
-  using BasicStmtVisitor::visit;
-};
-
-class FuseMatrixPtr : public BasicStmtVisitor {
- private:
-  using BasicStmtVisitor::visit;
-  ImmediateIRModifier uses_;
-  DelayedIRModifier modifier_;
-  bool preserve_external_tensor_shape_;
-
- public:
-  explicit FuseMatrixPtr(IRNode *node, bool preserve_external_tensor_shape)
-      : uses_(node),
-        preserve_external_tensor_shape_(preserve_external_tensor_shape) {
-  }
-
-  void visit(MatrixPtrStmt *stmt) override {
+  void fuse_component(MatrixPtrStmt *stmt) {
     if (stmt->origin->is<ExternalPtrStmt>()) {
       auto origin = stmt->origin->as<ExternalPtrStmt>();
       TI_ASSERT(stmt->origin->ret_type.ptr_removed()->is<TensorType>());
@@ -1363,7 +1344,7 @@ class FuseMatrixPtr : public BasicStmtVisitor {
         }
         coordinates[0] = remaining;
         indices.insert(indices.end(), coordinates.begin(), coordinates.end());
-        modifier_.insert_before(stmt, std::move(unpack));
+        delayed_modifier_.insert_before(stmt, std::move(unpack));
       } else {
         indices.push_back(stmt->offset);
         element_shape = {
@@ -1390,9 +1371,9 @@ class FuseMatrixPtr : public BasicStmtVisitor {
           TypeFactory::get_instance().get_pointer_type((Type *)type);
       // All targets are fresh pointers; delayed insertions are not visited in
       // this pass. Original operand slots therefore remain a complete index.
-      uses_.replace_usages_with(stmt, fused.get());
-      modifier_.insert_before(stmt, std::move(fused));
-      modifier_.erase(stmt);
+      pointers_.replace_usages_with(stmt, fused.get());
+      delayed_modifier_.insert_before(stmt, std::move(fused));
+      delayed_modifier_.erase(stmt);
       return;
     }
 
@@ -1414,23 +1395,16 @@ class FuseMatrixPtr : public BasicStmtVisitor {
           input_ptr, input_snode, origin->chid + offset, is_bit_vectorized);
       new_get_ch_stmt->ret_type = stmt->ret_type;
 
-      uses_.replace_usages_with(stmt, new_get_ch_stmt.get());
-      modifier_.insert_before(stmt, std::move(new_get_ch_stmt));
-      modifier_.erase(stmt);
+      pointers_.replace_usages_with(stmt, new_get_ch_stmt.get());
+      delayed_modifier_.insert_before(stmt, std::move(new_get_ch_stmt));
+      delayed_modifier_.erase(stmt);
       return;
     }
-  }
-
-  static bool run(IRNode *node, bool preserve_external_tensor_shape) {
-    TI_AUTO_PROF;
-    FuseMatrixPtr pass(node, preserve_external_tensor_shape);
-    node->accept(&pass);
-    return pass.modifier_.modify_ir();
   }
 };
 
 // P9.C (2026-04-27): per-Block dedup of (origin, const-int-offset) MatrixPtrStmt
-// pairs left over after scalarize+FuseMatrixPtr.
+// pairs left over after pointer scalarization.
 //
 // scalarize emits, for every elementwise read/write of a vec/mat:
 //   c_k = ConstStmt(k); p_k = MatrixPtrStmt(origin, c_k); ...
@@ -1635,11 +1609,13 @@ bool scalarize(IRNode *root,
     die(root);
   }
   modified |= Scalarize::run(root, half2_optimization_enabled);
-  auto scalarizable_allocas = GatherScalarizableLocalPointers::run(root);
-  modified |= ScalarizePointers::run(root, scalarizable_allocas);
-  modified |= ExtractLocalPointers::run(root);
-  modified |= FuseMatrixPtr::run(root, preserve_external_tensor_shape);
-  modified |= DedupMatrixPtr::run(root);
+  MatrixPointerAnalysis pointers(root);
+  if (pointers.needed()) {
+    modified |= ScalarizePointers::run(root, pointers,
+                                       preserve_external_tensor_shape);
+    // Deduplication must see pointers inserted by the preceding walk.
+    modified |= DedupMatrixPtr::run(root);
+  }
   return modified;
 }
 
