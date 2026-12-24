@@ -68,6 +68,33 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 运行 `python benchmarks/torch_cuda_exchange.py` 可按相同完成边界对照同步 Host、设备串行、
 手写事件与预绑定周期。
 
+### 另一条 CUDA 流上的独立读者
+
+向 `prepare_cycle` 或 `controller` 传入 `readers=((monitor, observe),)`。每个回调获得同一帧的
+借用视图、接受步号和按所选世界顺序排列的复位代次。下面的读者累计速度平方，不需要复制观测或选择槽号。
+
+```python
+monitor = torch.cuda.Stream()
+energy = torch.zeros((len(exchange.worlds), nv), device="cuda")
+
+def observe(state, tick, generation):
+    energy.addcmul_(state.qvel, state.qvel)
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe),))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+每条读者流注册一个回调，输出需保持到完成。策略先提交命令，再调度读者。
+独立读者只在复用相应槽或显式排空时引入等待。读者抛出普通 Python 异常时保留已提交的命令，
+其余读者仍会执行。再调用周期函数即可继续。物理拒绝重试也不会重复策略或读者。
+策略抛出异常时中止本次提交，不调用读者。`drain()` 要求手动租约均已归还，只完成已提交的设备工作，
+不推进物理或消费待生效的命令。关闭时也会排空。
+
+运行 `python benchmarks/torch_cuda_exchange.py --map-size 768` 比较独立流速度分布图、完全串行和手写事件。
+带 `_owner` 的路径把策略留在 Forge 流，分布图仍在独立流。加 `--reverse` 可反转起始顺序。
+
 ## DLPack 导入
 
 ```python

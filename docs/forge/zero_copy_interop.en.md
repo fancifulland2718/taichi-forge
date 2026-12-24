@@ -79,6 +79,40 @@ kernels. AOT plans, Vulkan and CUDA Graph capture are outside this interface.
 Run `python benchmarks/torch_cuda_exchange.py` to compare synchronized Host,
 resident serial, manual events and the prepared cycle with identical boundaries.
 
+### A second consumer on another CUDA stream
+
+Pass `readers=((monitor, observe),)` to `prepare_cycle` or `controller`. Each
+reader gets the same borrowed observation, its accepted tick and a tuple of
+reset generations in selected row order. For example, accumulate squared
+velocities without copying the observation or choosing a storage slot.
+
+```python
+monitor = torch.cuda.Stream()
+energy = torch.zeros((len(exchange.worlds), nv), device="cuda")
+
+def observe(state, tick, generation):
+    energy.addcmul_(state.qvel, state.qvel)
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe),))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+Use one callback per reader stream and keep its outputs alive through completion.
+The command becomes ready before the readers are submitted. An independent
+reader only delays reuse of its slot or explicit completion. A reader's Python
+exception leaves the submitted command in place. Remaining readers are still
+called. Resume by calling the cycle again. A rejected step also resumes without
+repeating the policy or readers. A policy exception aborts submission before
+any reader is called. `drain()` requires returned leases and finishes queued
+work without advancing physics or consuming pending commands. Closing also drains.
+
+Run `python benchmarks/torch_cuda_exchange.py --map-size 768` to compare a
+velocity map on a separate stream with full serialization and manual events.
+The `_owner` cases run the policy on the Forge stream and keep the map independent.
+Use `--reverse` to reverse the initial path order.
+
 ## DLPack import
 
 ```python
