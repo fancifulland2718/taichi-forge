@@ -10968,6 +10968,8 @@ def cap(x):
 
     seed = build("seed", False)
     assert build("added", True) == build("cold", True, fresh=True)
+    # Force the reverse incremental edit even with retained publications.
+    (tmp_path / "seed").rename(tmp_path / "retired")
     assert build("removed", False) == seed
     build("changed", True, changed=True)
 
@@ -11006,6 +11008,8 @@ def sample(x: ti.f64) -> ti.f64:
               ("attach", True, 0.75), ("post", True, 0.5))
     cache = tmp_path / "cache"
     for label, connected, limit in stages:
+        if label == "attach":
+            (tmp_path / "edit").rename(tmp_path / "retired")
         text = source.replace("LIMIT", str(limit)).replace("TERM", "clamp(x)" if connected else "x")
         (src / "flux_inputs.py").write_text(text)
         dest = tmp_path / label
@@ -39128,6 +39132,7 @@ ti.aot.export_package(motion, sys.argv[1], source_root=sys.argv[2], build_cache=
 
     cold = build("cold", initial)
     changed = build("changed", edited, incremental=True)
+    (tmp_path / "cold").rename(tmp_path / "retired")
     assert build("restored", initial, incremental=True) == cold
     assert build("fresh", edited, cache="independent") == changed
     with Runtime("cpu") as runtime, load_package(runtime, tmp_path / "changed") as code:

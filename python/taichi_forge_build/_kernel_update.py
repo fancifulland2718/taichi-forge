@@ -599,7 +599,9 @@ def rebuild(work, request, recovery):
         mixed = kernels and helpers
         single_pass = (not structural and request.get("body_only") and not changes
                        and not selected_templates and not table.keys() & set(helpers))
-        fresh = (__name__ == "__main__" and not (attempted or standalone or sealed)
+        # Planning sealed callers reads records only. Their compiler is
+        # initialized later, in complete(), after the selected build.
+        fresh = (__name__ == "__main__" and not (attempted or standalone)
                  and (not mixed or single_pass))
 
         def build_selected():

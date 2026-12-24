@@ -2303,6 +2303,10 @@ class _AdmissionValidation:
         return group
 
     def _object(self, index):
+        # A complete section in one fragment has no shared group to scan.
+        recipes = self.records._recipes
+        if type(index) is int and 0 <= index < len(recipes) and len(recipes[index]) == 1:
+            return self.records.section(index)
         pieces = iter(self.records.pieces(index))
         result = {}
         try:

@@ -112,6 +112,9 @@ def test_named_rebinding_and_body_changes(model, tmp_path):
             for name, scale in zip(names, scales):
                 writer.add_kernel(mod.tune, {"scale": scale}, name)
             dest = tmp_path / label
+            if label == "combined":
+                # Test rebinding and changing the body, not a publication hit.
+                (tmp_path / "initial").rename(tmp_path / "retired")
             if label == "clean":
                 cache = tmp_path / "fresh"
             data = writer._export(dest, source_root=src, build_cache=cache, arch=[ti.cpu])
@@ -137,5 +140,5 @@ def test_named_rebinding_and_body_changes(model, tmp_path):
     finally:
         ti.reset()
     for name in ("code.tcm", "package.json"):
-        assert (tmp_path / "combined" / name).read_bytes() == (tmp_path / "initial" / name).read_bytes()
+        assert (tmp_path / "combined" / name).read_bytes() == (tmp_path / "retired" / name).read_bytes()
         assert (tmp_path / "edit" / name).read_bytes() == (tmp_path / "clean" / name).read_bytes()

@@ -15,6 +15,7 @@ def test_borrowed_producer_records_survive_aliases_and_projection_upgrade():
     from taichi_forge.lang._build_cache import value_digest
 
     cache = PackageBuildCache.__new__(PackageBuildCache)
+    cache.recover_root = None
     cache.objects, cache.entry_projections, cache.entry_projection_hits = {}, {}, 0
     entry = dict(symbol="k", definition="f", definitions=["f"])
     payload = ("native", entry, {"contract": {"groups": {"g": "layout"}}})
@@ -1430,6 +1431,9 @@ def wide(x: ti.f64) -> ti.f64:
 """
     cache = tmp_path / "cache"
     for label, limit in (("seed", 1.0), ("lower", 0.25), ("back", 1.0)):
+        if label == "back":
+            # Exercise the inverse edit rather than a frozen publication hit.
+            (tmp_path / "seed").rename(tmp_path / "retired")
         model.write_text(source.replace("LIMIT", str(limit)).replace("LITERAL", str(literal)))
         dest = tmp_path / label
         try:
@@ -1811,6 +1815,8 @@ def independent(x: ti.f32) -> ti.f32:
     base = "ti.min(x, 1.0)"
     for label, expr, result in (("seed", base, 1.5), ("integer", f"ti.cast({base}, ti.i32)", 1.0),
                                 ("restore", base, 1.5), ("next", "ti.min(x, 0.25)", 0.5)):
+        if label == "restore":
+            (tmp_path / "seed").rename(tmp_path / "retired")
         path.write_text(source.replace("FORMULA", expr))
         dest = tmp_path / label
         try:
@@ -1830,7 +1836,7 @@ def independent(x: ti.f32) -> ti.f32:
             assert "continuing with the package producer" not in log
             assert stats["unified_root_emissions"] == 2
         if label == "restore":
-            assert (dest / "code.tcm").read_bytes() == (tmp_path / "seed/code.tcm").read_bytes()
+            assert (dest / "code.tcm").read_bytes() == (tmp_path / "retired/code.tcm").read_bytes()
         if label == "next":
             assert stats["value_function_emissions"] == 1
             assert stats["unified_root_emissions"] == 0
