@@ -1644,7 +1644,7 @@ def edited(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types
         stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
         if label != "seed":
             assert "continuing with the package producer" not in log
-            if label in ("remove", "restore"):
+            if label in ("remove", "restore", "detach"):
                 assert stats.get("rebuilt_kernel") == path.stem + ".edited", log
                 assert stats["reused_declaration_modules"] == [path.stem]
                 assert stats["unified_root_emissions"] == 1
@@ -1665,14 +1665,23 @@ def edited(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types
             assert out.tolist() == [delta, 1 + delta, 2 + bias, 3 + bias, -1]
         return set(entries.items())
 
+    def offsets():
+        records = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+        return set(records["call_offsets"])
+
     seed = build("seed", 7, True)
-    assert build("both", 11, True) == seed
+    shared = offsets()
+    assert shared and build("both", 11, True) == seed
     one = build("remove", 11, False)
     assert len(seed & one) == 1
+    assert offsets() == shared  # The surviving caller still imports the original slot.
     assert build("single", 13, False) == one
     both = build("restore", 13, True)
     assert len(seed & one & both) == 1
+    assert offsets() > shared
     assert build("again", 9, True) == both
+    assert build("detach", 9, False) == one
+    assert offsets() == shared  # Drop only the rejoined caller and its private slot.
 
 
 def test_local_formula_calls_require_value_inputs():

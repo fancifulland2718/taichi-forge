@@ -34,6 +34,7 @@ def write_linked_manifest(view, manifest, out, *, distribution=None):
 
 class View:
     value_edits = None
+    retired_units = ()
 
     def __init__(self, path, archive, *, editable=False):
         self.path = path
@@ -513,7 +514,10 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             fresh, defaults = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
         restore_direct_units(routes, implementations, old.archive, defaults)
         retired = superseded_units(roots, imports, routes, implementations)
-        _stage_units(old, part, (new_units | defaults.keys()) - retired, (old_units - live) | retired,
+        # An override can hide a body while its import slot is still live.
+        # Only slots without any remaining consumer can lose relocation data.
+        old.retired_units = old_units - live
+        _stage_units(old, part, (new_units | defaults.keys()) - retired, old.retired_units | retired,
                      directory, defaults)
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
                               value_routes=routes, implementations=implementations, fresh_values=fresh,

@@ -24,7 +24,9 @@ from ._unified_relink import (
 )
 
 
-def _retire_declarations(before, mapping):
+def _retire_declarations(before, mapping, retired_units):
+    for unit in retired_units:
+        before["call_offsets"].pop(unit, None)
     for rows in before["captures"].values():
         for old in rows.keys() & mapping.keys():
             del rows[old]
@@ -46,10 +48,10 @@ def _retire_declarations(before, mapping):
                 del projections[key]
 
 
-def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
+def _commit_declarations(before, after, mapping, removed_rejections, new_rejections, *, retired_units=()):
     # The ordinary producer indexed only selected actions. Keep every
     # unvisited scope, including its negative and layout proofs.
-    _retire_declarations(before, mapping)
+    _retire_declarations(before, mapping, retired_units)
     for key, rows in after["captures"].items():
         before["captures"].setdefault(key, {}).update(rows)
     for group in ("entry_families", "method_inputs", "layouts", "module_syntax",
@@ -432,7 +434,7 @@ def rebuild(work, request, recovery):
                         before["module_syntax"].pop(module, None)
                         before.get("resolved_sources", {}).pop(module, None)
                     before.update(key=None, inputs={})
-                    _retire_declarations(before, dict.fromkeys(removed))
+                    _retire_declarations(before, dict.fromkeys(removed), old.retired_units)
                     records.parent.mkdir(parents=True)
                     with records.open("wb") as stream:
                         write_declarations(stream, before)
@@ -903,7 +905,7 @@ def rebuild(work, request, recovery):
         for record in (before.get("resolved_sources") or {}).values():
             record.pop("formulas", None)
             record.pop("observed_formulas", None)
-    committed = _commit_declarations(before, current, mapping, removed, added)
+    committed = _commit_declarations(before, current, mapping, removed, added, retired_units=old.retired_units)
     with records.open("wb") as stream:
         write_declarations(stream, committed)
     excluded = set(partial_state.get("value_exclusions", ()))
