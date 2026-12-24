@@ -124,6 +124,16 @@ def test_retained_rules_are_remapped_once_per_pool(monkeypatch):
     assert not first["entries"]._cache and not first["entry_bindings"]._cache
 
 
+def test_compact_manifest_checks_unselected_fragment_references_before_use():
+    import pytest
+
+    for invalid in (False, True, 0.0, -1, 2, "1", None):
+        pool = dict(version=98, fragments=["{", "}"], recipes=[[0, 1], [0, invalid]])
+        document = dict(version=99, entries={"used": {"admission": 0}}, entry_contract_records=pool)
+        with pytest.raises(ValueError, match="fragment reference"):
+            decode_manifest(document)
+
+
 def test_open_validates_shared_binding_sections_without_retaining_rows(tmp_path, monkeypatch):
     import hashlib
     from types import SimpleNamespace

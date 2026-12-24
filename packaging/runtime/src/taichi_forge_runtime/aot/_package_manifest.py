@@ -129,9 +129,13 @@ class _EntryRecords(Mapping):
         fragments = pool["fragments"]
         if not isinstance(fragments, list) or not all(type(x) is str for x in fragments):
             raise ValueError("Invalid package contract fragments")
+        limit = len(fragments)
         for recipe in pool["recipes"]:
-            if not isinstance(recipe, list) or not all(type(i) is int and 0 <= i < len(fragments) for i in recipe):
+            if not isinstance(recipe, list):
                 raise ValueError("Invalid package contract fragment reference")
+            for i in recipe:
+                if type(i) is not int or not 0 <= i < limit:
+                    raise ValueError("Invalid package contract fragment reference")
         self._fragments = fragments
         self._recipes = pool["recipes"]
 
