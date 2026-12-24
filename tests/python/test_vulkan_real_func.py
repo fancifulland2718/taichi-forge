@@ -136,6 +136,120 @@ def test_spirv_real_func_workgroup_storage():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def fold(a: arr, n: ti.i32, x: ti.i32, y: ti.i32) -> ti.i32:
+        if n <= 0:
+            return x - y
+        return fold(a, n - 1, y + a[n - 1], x)
+
+    @ti.kernel
+    def run(a: arr) -> ti.i32:
+        return fold(a, a.shape[0], 7, 2)
+
+    for size in (1, 2, 65, 4096):
+        a = np.arange(size, dtype=np.int32)
+        x, y = 7, 2
+        for v in reversed(a):
+            x, y = y + v, x
+        assert run(a) == x - y
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return_preserves_result_order():
+    @ti.real_func
+    def swap(n: ti.i32, x: ti.i32, y: ti.i32) -> tuple[ti.i32, ti.i32]:
+        if n <= 0:
+            return x, y
+        return swap(n - 1, y, x)
+
+    @ti.kernel
+    def run(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return swap(n, 4, 7)
+
+    assert tuple(run(6)) == (4, 7)
+    assert tuple(run(7)) == (7, 4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_mutual_recursion():
+    @ti.real_func
+    def even(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        return odd(n - 1)
+
+    @ti.real_func
+    def odd(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return even(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return even(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*mutual"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_recursion_cannot_discard_store():
+    counter = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def record(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        value = record(n - 1)
+        counter[None] += n
+        return value
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return record(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_recursion_cannot_discard_work():
+    @ti.real_func
+    def sum_to(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return n + sum_to(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return sum_to(n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
+        run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return_cannot_switch_resources():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def choose(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return a[0]
+        return choose(b, a, n - 1)
+
+    @ti.kernel
+    def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        return choose(a, b, n)
+
+    with pytest.raises(RuntimeError, match="recursive real_func.*bindings"):
+        run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32), 3)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_real_func_nested_array_bindings():
     arr = ti.types.ndarray(ti.i32, ndim=1)
 

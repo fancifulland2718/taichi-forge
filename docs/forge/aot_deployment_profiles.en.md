@@ -216,11 +216,17 @@ or bind model resources.
 ## Vulkan device packages
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and
-shader code within one `code.tcm`. Produce lowers nonrecursive `@ti.real_func`
+shader code within one `code.tcm`. Produce lowers `@ti.real_func`
 calls with values and whole ndarray arguments. Helpers can use conditionals,
 serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
 stores and supported atomics. Nested calls preserve the caller's descriptor
 paths. Distinct paths can require separate SPIR-V functions for one helper.
+
+A direct self-call such as `return fold(a, n - 1, acc + a[n - 1])` can lower
+to a loop when the ndarray bindings stay fixed and the caller returns the
+results unchanged and in order. This uses no recursive shader calls. Calls
+inside loops, mutual recursion, and work after a recursive call such as
+`return n + sum_to(n - 1)` are outside this subset.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. Static

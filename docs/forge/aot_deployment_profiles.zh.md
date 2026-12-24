@@ -172,10 +172,15 @@ renderer 组合或其他部署设备均已通过。
 ## Vulkan 专用包
 
 独立的 `vulkan-spirv` 包在自身的 `code.tcm` 内保存入口、资源契约和着色器代码。
-Produce 可以编译接收值和完整 ndarray 参数的非递归 `@ti.real_func`。函数内可以
+Produce 可以编译接收值和完整 ndarray 参数的`@ti.real_func`。函数内可以
 使用条件分支、串行 `range` 和 `while` 循环、`break`、`continue`、形状查询、
 数组读写和后端支持的原子操作。嵌套调用保留调用方的描述符路径。同一个函数
 绑定到不同路径时，可能生成多份 SPIR-V 函数。
+
+当 ndarray 绑定保持不变、结果按原顺序直接返回时，Produce 可以把直接尾递归
+（如 `return fold(a, n - 1, acc + a[n - 1])`）转成循环。着色器无需递归调用。
+暂不支持在循环内递归、相互递归，或在递归返回后继续计算，例如
+`return n + sum_to(n - 1)`。
 
 普通 Vulkan JIT 可以在真实函数中访问稠密 field。导出时可以把已声明的模型资源
 转成显式参数。静态 `SharedArray` 属于调用方工作组，计入该任务的共享内存。

@@ -2576,11 +2576,6 @@ class _Capture:
         compilation = getattr(self.kernel, "_package_compilation", None)
         if not core.arch_uses_llvm(arch) and arch != core.vulkan:
             raise TaichiCompilationError("real_func AOT requires an LLVM or Vulkan backend")
-        # Device SPIR-V accepts thread-local value functions. Leave the
-        # instruction and parameter checks to the same backend as JIT.
-        spirv_value = (arch == core.vulkan and not getattr(function, "_backend_inline_function", False)
-                       and not (compilation is not None and
-                                compilation.module._artifact_format == "unified-bc-library"))
         args = list(args)
         for index in function.template_slot_locations:
             if is_model_value(args[index]):
@@ -2668,8 +2663,8 @@ class _Capture:
                 ) = previous
                 state["compiling"] = False
         elif state["compiling"]:
-            if spirv_value:
-                raise TaichiCompilationError("Vulkan SPIR-V does not support recursive real_func calls")
+            # SPIR-V checks direct tail returns on lowered IR, where the
+            # actual result order and descriptor bindings are available.
             state["recursive"] = True
         if not captured_here and not state["compiling"] and "dependencies" in state:
             # Include a callee's transitive facts even when it was first

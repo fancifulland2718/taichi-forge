@@ -22160,6 +22160,64 @@ def test_package_rejects_recursive_real_function_hidden_captures(tmp_path, monke
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_tail_return(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def triangular(n: ti.i32, acc: ti.i32) -> ti.i32:
+            if n <= 0:
+                return acc
+            return triangular(n - 1, acc + n)
+
+        @ti.kernel
+        def run(n: ti.i32) -> ti.i32:
+            return triangular(n, 13)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        for n in (0, 7, 4096):
+            assert run(n) == 13 + n * (n + 1) // 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_tail_return_array_effects(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def scan(src: arr, dst: arr, i: ti.i32, acc: ti.i32) -> ti.i32:
+            if i >= src.shape[0]:
+                return acc
+            acc_next = acc + src[i]
+            dst[i] = acc_next
+            return scan(src, dst, i + 1, acc_next)
+
+        @ti.kernel
+        def run(a: arr, b: arr) -> ti.i32:
+            return scan(a, b, 0, 13)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        effects = kernel["ctx_attribs"]["arr_access"]
+        assert sorted((item["key"], item["value"]) for item in effects) == [([0], 1), ([1], 2)]
+
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        for size in (7, 257):
+            src, dst = runtime.ndarray("i32", size), runtime.ndarray("i32", size)
+            values = np.arange(size, dtype=np.int32)
+            src.write(values.tobytes())
+            assert run(src, dst) == 13 + values.sum()
+            np.testing.assert_array_equal(np.frombuffer(dst.read(), np.int32), 13 + values.cumsum())
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, REAL_SOURCE)
     with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
