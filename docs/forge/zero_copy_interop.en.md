@@ -69,6 +69,17 @@ stream. Each run of equally spaced stale rows takes one fill. Restoration
 copies four bytes per selected row on-device. This metadata traffic is
 separate from the payload counters. A fully stale command skips the scatter.
 
+For scheduled resets, pass both `reset_at=schedule.get` and
+`reset=solver.reset` at construction. Map accepted tick numbers to unique
+world IDs, including any unselected worlds that need a physical reset.
+A missing entry or an empty sequence does nothing. Before sampling or
+applying a due command, the exchange validates the group and calls the
+application with a tuple of IDs on the Forge stream. Only selected rows
+advance generation. A successful reset is never repeated on a policy,
+reader or physics retry. If reset raises or returns False the application
+must restore physical state before retrying. Do not also call `invalidate`
+for the same reset.
+
 For additional readers use `sample()` when `due` and keep its frame open.
 Use `frame.read()` on each consuming Torch stream, or `frame.read_forge()` for a
 packed ndarray in declaration order on the default stream. Use `write(frame)`
@@ -116,6 +127,36 @@ Run `python benchmarks/torch_cuda_exchange.py --map-size 768` to compare a
 velocity map on a separate stream with full serialization and manual events.
 The `_owner` cases run the policy on the Forge stream and keep the map independent.
 Use `--reverse` to reverse the initial path order.
+
+### Read accumulated results on another stream
+
+To sample a running total while updates continue, use the following loop
+in place of the previous loop. The context makes the summary stream current,
+waits on the device for the outstanding readers, and orders the next cycle
+after the summary read, even when its Python body raises.
+
+```python
+summary = torch.cuda.Stream()
+history = torch.empty((4, *energy.shape), device=energy.device)
+for i in range(4):
+    for _ in range(8):
+        cycle()  # assumes each step accepts
+    with exchange.read_results(summary):
+        history[i].copy_(energy)
+exchange.drain()
+```
+
+First return all frame and command leases. Read only application-owned
+results on the supplied stream. Keep the buffers alive until completion.
+Do not reenter the exchange. Writes outside subsequent cycles need their
+own ordering. For a one-way handoff to a consumer that owns the remaining
+lifetime, `exchange.wait_on(stream)` inserts only the incoming waits.
+It does not prevent subsequent writes or include the consumer in `drain()`.
+
+Try `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
+for a synthetic reset schedule, two Torch readers and a Forge kernel.
+Compare with resident serial on the actual workload. A host wait at every
+sample can erase the benefit of asynchronous submission.
 
 ### Read the same frame in a Forge kernel
 

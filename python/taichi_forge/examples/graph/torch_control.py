@@ -42,6 +42,8 @@ def main():
             position_sum[i, j] += qpos[i, j]
 
     energy = torch.empty((len(selected), 2), device=device)
+    summary = torch.cuda.Stream(device=device)
+    history = torch.empty((4, *energy.shape), device=device)
     for delay in (0, 2):
         energy.zero_()
         position_sum.fill(0)
@@ -56,10 +58,16 @@ def main():
             delay=delay,
         ) as exchange:
             cycle = exchange.prepare_cycle(policy, worker, physics, readers=((monitor, observe), accumulate))
-            for _ in range(32):
-                cycle()
+            for i in range(4):
+                for _ in range(8):
+                    cycle()
+                # Read the monitor's running total before its next update.
+                with exchange.read_results(summary):
+                    history[i].copy_(energy)
             assert exchange.pending == 0 and exchange.tick == 128
-        # Closing the exchange also drains the independent monitor.
+        # Closing joins the monitor and the last summary without a per-cycle host wait.
+        assert torch.equal(history[-1], energy)
+        assert (history[1:] > history[:-1]).all()
         assert torch.isfinite(energy).all() and (energy > 0).all()
         mean_position = position_sum.to_numpy() / 32
         positions = joints.qpos.to_numpy()

@@ -61,6 +61,12 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 每一段等间距旧代行需要一次填充。恢复时每个选中世界在设备内复制 4 字节，行号流量与载荷计数分开。
 整组命令已过期时跳过写回。
 
+按步安排复位时，在构造函数中同时传入 `reset_at=schedule.get` 和 `reset=solver.reset`。
+用接受步号索引不重复的世界编号，也可包含需要物理复位的未选世界。缺项或空序列表示无需复位。
+交换在采样或消费到期命令前校验整组编号，然后在 Forge 流上将编号元组交给应用。
+成功后只增加选中行的代次，策略、读者或物理步重试均不会重复已成功的复位。
+复位回调抛出异常或返回 False 时，应用须在重试前恢复物理状态。同一复位无需再调 `invalidate`。
+
 有额外读者时，在 `due` 为真时用 `sample()` 获取帧并持有。在每条 Torch 消费流上进入
 `frame.read()`，或在 Forge 默认流上用 `frame.read_forge()` 读取按声明顺序拼接的 ndarray。
 用 `write(frame)` 直接填写命令，或用 `cancel(frame)` 明确保持原值。每次尝试调用一次
@@ -98,6 +104,30 @@ exchange.drain()
 
 运行 `python benchmarks/torch_cuda_exchange.py --map-size 768` 比较独立流速度分布图、完全串行和手写事件。
 带 `_owner` 的路径把策略留在 Forge 流，分布图仍在独立流。加 `--reverse` 可反转起始顺序。
+
+### 在另一条流上读取累计结果
+
+用下面的循环替换上一例的循环，即可边更新边取样。进入作用域时切到汇总流，在设备上等待未完成的读者。
+退出时让下一周期等待读取结束，作用域内抛出 Python 异常时也保留这条依赖。
+
+```python
+summary = torch.cuda.Stream()
+history = torch.empty((4, *energy.shape), device=energy.device)
+for i in range(4):
+    for _ in range(8):
+        cycle()  # 假设各步均接受
+    with exchange.read_results(summary):
+        history[i].copy_(energy)
+exchange.drain()
+```
+
+先归还全部观测和命令租约。只在传入的流上读取应用自有结果，缓冲区须保持到完成。
+作用域内禁止重入交换，周期外的写入需另行排序。如果后续生命周期完全由消费者管理，
+可用 `exchange.wait_on(stream)` 单向交接。它不阻止之后的覆盖，也不让 `drain()` 等待下游消费。
+
+运行 `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
+可测试合成复位序列、两个 Torch 读者和一个 Forge 内核。请用实际负载对照设备串行路径，
+每次采样都让主机等待可能抵消异步提交的收益。
 
 ### 在 Forge 内核中读取同一帧
 
