@@ -4,6 +4,7 @@
 
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 #include "taichi/runtime/llvm/llvm_opt_pipeline.h"
+#include "taichi/runtime/llvm/aot_cpu_pipeline.h"
 #include "taichi/runtime/llvm/llvm_module_options.h"
 #include "taichi/common/core.h"
 #include "taichi/util/io.h"
@@ -560,20 +561,8 @@ void KernelCodeGenCPU::optimize_module(llvm::Module *module) {
     opts.loop_vectorize = true;
     opts.slp_vectorize = true;
     opts.run_post_gep_passes = true;
-    // On very large, branch-heavy imported bodies, unrolling grows the
-    // machine code and SLP spends most of its time searching for independent
-    // operations across short paths. Keep the size policy on each function
-    // through IPO. The scheduler and normal helpers still get the full pipeline.
-    if (!kernel->ir_is_ast() && !compile_config.debug &&
-        opts.opt_level == llvm::OptimizationLevel::O3) {
-      for (auto &fn : *module)
-        if (fn.size() >= 4096 && fn.getInstructionCount() >= 32768 &&
-            !fn.hasOptNone()) {
-          fn.addFnAttr(llvm::Attribute::OptimizeForSize);
-          fn.addFnAttr(llvm::Attribute::MinSize);
-          opts.skip_slp_for_min_size = true;
-        }
-    }
+    if (!kernel->ir_is_ast() && !compile_config.debug)
+      tune_cpu_aot_imports(*module, opts);
     // Keep AOT numerical helpers callable while optimizing the CPU scheduler
     // and sealing its range operands. IPO can replace functions, so remember
     // the inline intent on the function rather than saving raw pointers.
