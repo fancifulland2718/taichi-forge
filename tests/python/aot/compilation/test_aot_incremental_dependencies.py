@@ -122,7 +122,8 @@ def test_legacy_projection_refreshes_only_edited_dependencies(monkeypatch):
            "proof:[]": ["third", "caller", ["edited"], None]}
     reads = []
 
-    def project(scope, symbol, record, capture):
+    def project(scope, symbol, record, capture, *, typed_calls=None):
+        assert typed_calls is None
         reads.append(symbol)
         return [symbol, "peer" if symbol == "peer" else "caller",
                 ["later" if symbol == "peer" else "edited"], [] if capture else None]
@@ -794,10 +795,8 @@ def test_relinked_dependency_proof_requires_the_same_typed_calls():
 
 
 def test_shared_slots_are_evidence_for_the_caller_only():
-    import base64
-    import zlib
     from types import SimpleNamespace
-    from taichi_forge_build._kernel_update import _matches_active_imports
+    from taichi_forge_build._helper_relink import matches_active_imports
 
     calls = [dict(helper="ops.f", signature="f32", original="a", selected="b"),
              dict(helper="ops.g", signature="f32", original="b", selected="b")]
@@ -813,12 +812,9 @@ def test_shared_slots_are_evidence_for_the_caller_only():
     first, second = [f, [["f32", "b"]]], [g, [["f32", "b"]]]
 
     def matches(*visits, prior=("a", "b"), incoming=("b",)):
-        groups = {}
-        for number, edges in enumerate(visits):
-            facts = dict(shared_value_calls=edges)
-            raw = zlib.compress(json.dumps([None, None, facts]).encode())
-            groups[number] = {"new": {"object": base64.b64encode(raw).decode()}}
-        return _matches_active_imports(old, left, right, prior, incoming, dict(captures=groups))
+        previous = dict(imports={"old": prior})
+        current = dict(imports={"new": incoming}, typed_calls={"new": visits})
+        return matches_active_imports(old, left, right, previous, current)
 
     pair = [first, second]
     assert matches(pair, pair)
@@ -828,6 +824,15 @@ def test_shared_slots_are_evidence_for_the_caller_only():
     assert not matches(pair, incoming=("a", "b"))
     for wrong in ([f, [["i32", "b"]]], [f, [["f32", "a"]]], [["ops", "f", "stale"], first[1]], second):
         assert not matches([wrong, second])
+    assert not matches(pair, prior=("a", "b", "extra"))
+    assert matches(pair, prior=("a", "b", "extra"), incoming=("b", "extra"))
+    for row in (left, right):
+        row["dependencies"]["functions"].append(["h", ["ops", "h", "inline"]])
+    assert matches(pair)
+    left["dependencies"]["functions"][-1][1][-1] = "stale"
+    assert not matches(pair)
+    left["dependencies"]["functions"].pop()
+    right["dependencies"]["functions"].pop()
     left["dependencies"]["functions"][0][0] = "renamed"
     assert not matches(pair)
 
@@ -897,6 +902,75 @@ def both(x: ti.i32) -> ti.i32:
     assert build("joined", 3, 3, 2) == equal
     build("split", 3, 4, 2)
     build("edit_again", 5, 4, 2)
+
+
+def test_relink_coalesced_calls_preserves_owner_and_other_callers(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    path = src / "bound_pair.py"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+
+    def build(label, a, b, offset):
+        path.write_text(f"""import taichi_forge as ti
+@ti.func
+def f(x):
+    return ti.max(x, {a})
+@ti.func
+def g(x):
+    return ti.max(x, {b})
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def left(self) -> ti.f32:
+        return f(self.x[None])
+
+    @ti.kernel
+    def right(self) -> ti.f32:
+        return g(self.x[None])
+
+    @ti.kernel
+    def both(self) -> ti.f32:
+        return f(self.x[None]) - g(self.x[None]) + {offset}
+""")
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert "continuing with the package producer" not in log
+        if label == "caller":
+            assert log.count("[AOT incremental] build selected definitions") == 1
+            assert stats["reused_declaration_modules"] == [path.stem]
+            assert stats["rebuilt_kernel"] == "bound_pair.Model.both"
+            assert stats["unified_root_emissions"] == 1
+        if label == "equal":
+            assert stats["standalone_value_functions"] == ["bound_pair.f"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            one, two = package.host.Model(), package.host.Model()
+            one.x[None], two.x[None] = 0.0, 4.0
+            assert (one.left(), one.right(), one.both()) == (a, b, a - b + offset)
+            assert (two.left(), two.right(), two.both()) == (4.0, 4.0, offset)
+            assert one.both() == a - b + offset
+        lib = open_indexed_library(dest)
+        return [lib.implementations("bound_pair.Model." + key) for key in ("left", "right")]
+
+    build("seed", 1.0, 2.0, 0.0)
+    shared = build("equal", 2.0, 2.0, 0.0)
+    assert build("caller", 2.0, 2.0, 1.0) == shared
+    build("split", 2.0, 3.0, 1.0)
+    build("next", 1.0, 3.0, 1.0)
 
 
 def test_rejoining_callers_store_only_the_selected_body(tmp_path):

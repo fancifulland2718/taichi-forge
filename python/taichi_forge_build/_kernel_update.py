@@ -14,7 +14,8 @@ from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry
 from . import _root_update
 from ._declaration_history import write_declarations
 from ._helper_relink import (
-    _entry_dependencies, affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper,
+    _entry_dependencies, affected_entries, matches_active_imports, numerical_actions, replacement_symbols,
+    unreferenced_helpers, unused_helper,
 )
 from ._numerical_slice import NeedsCallerBuild, SliceUnavailable
 from ._sealed_callers import SealedCallers
@@ -113,42 +114,6 @@ def _standalone_formula_entry(view, deps, symbol, formulas):
     if slots != set(deps["imports"][symbol]):
         raise SliceUnavailable("Unverified numerical import in a standalone formula caller")
     return dict(entry, dependencies=remaining)
-
-
-def _matches_active_imports(old, left, right, prior, incoming, current):
-    """Check every direct, typed edge against the body actually selected before the edit."""
-    from ._sealed_callers import _payload
-
-    if old.index["version"] != 5 or not prior or not incoming:
-        return False
-    symbol = left["symbol"]
-    calls = old.library.implementations(left["definition"], symbol=symbol)[symbol]["calls"]
-    active = {c["helper"] for c in calls if c["selected"] != c["original"]}
-    if (not active or {c["original"] for c in calls} != set(prior)
-            or {c["selected"] for c in calls} != set(incoming)
-            or _entry_dependencies(left, (), active) != _entry_dependencies(right, (), active)):
-        return False
-    expected = sorted((c["helper"], c["signature"], c["selected"]) for c in calls)
-    bindings = {tuple(ref) for _, ref in right["dependencies"].get("functions", ())}
-    if {c["helper"] for c in calls} != {".".join(ref[:2]) for ref in bindings}:
-        return False
-    # Every fresh observation must identify the same source references and
-    # typed uses. Matching the set of imported units alone loses multiplicity.
-    found = False
-    for group in current["captures"].values():
-        record = group.get(right["symbol"])
-        if record is None:
-            continue
-        facts = _payload(record)[2]
-        observed = [(ref, variants) for ref, _, variants in facts.get("typed_leaves", ())]
-        observed.extend(facts.get("shared_value_calls", ()))
-        if {tuple(ref) for ref, _ in observed} != bindings:
-            return False
-        rows = [(".".join(ref[:2]), abi, unit) for ref, variants in observed for abi, unit in variants]
-        if any(not unit for _, _, unit in rows) or sorted(rows) != expected:
-            return False
-        found = True
-    return found
 
 
 def _independent(view, deps, kernels, objects):
@@ -738,8 +703,10 @@ def rebuild(work, request, recovery):
                     partial_state["value_exclusions"] = sorted(excluded)
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
-            current_deps = dependency_index(current, projected=rows, edited_kernels=edited,
-                                            formula_calls=formula_calls)
+            current_deps = dependency_index(
+                current, projected=rows, edited_kernels=edited, formula_calls=formula_calls,
+                collect_calls=bool(kernels and not helpers and not formula_calls and old.index["version"] == 5),
+            )
             method_receivers = partial_state.get("method_receivers", {})
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
@@ -906,7 +873,7 @@ def rebuild(work, request, recovery):
                     if prior == incoming and row["dependencies"] == replacement["dependencies"]:
                         continue
                     if (row["arguments"] != replacement["arguments"]
-                            or not _matches_active_imports(old, row, replacement, prior, incoming, current)):
+                            or not matches_active_imports(old, row, replacement, deps, current_deps)):
                         return False
             if not (structural or family_root):
                 part.first_value_uses.update(new_routes(mapping))
