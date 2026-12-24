@@ -1234,7 +1234,7 @@ class Module(_Resource):
                 document = json.loads(read(relative), object_pairs_hook=_unique_record_fields)
                 if not hasattr(self, "_entry_row_cache"):
                     self._entry_row_cache = {}
-                value = decode_entry_document(document, read, row_cache=self._entry_row_cache)
+                value = decode_entry_document(document, read, row_cache=self._entry_row_cache, symbol=name)
             if value.get("version") != 1 or value.get("entry") != name:
                 raise ValueError("Unknown or mismatched component entry contract")
             return value

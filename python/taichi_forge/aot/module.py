@@ -940,7 +940,7 @@ class Module:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(payload)
 
-    def _encode_component_entries(self, shared, *, imports=None):
+    def _encode_component_entries(self, shared, *, imports=None, device=False):
         contracts = {"component_entries/" + quote(name, safe="-_.") + ".json": contract
                      for name, contract in self._component_entries.items()}
         if shared:
@@ -948,7 +948,7 @@ class Module:
 
             if imports is None:
                 return encode_entry_documents(contracts)
-            return encode_entry_documents(contracts, imports=imports)
+            return encode_entry_documents(contracts, imports=imports, device=device)
         return {name: json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf8")
                 for name, contract in contracts.items()}
 
@@ -963,7 +963,7 @@ class Module:
         if self._component_entries.keys() != entries.keys():
             raise ValueError("Device entry inventory differs from exported definitions")
         imports = {}
-        documents = self._encode_component_entries(True, imports=imports)
+        documents = self._encode_component_entries(True, imports=imports, device=True)
         # Keep long source scopes inside the archive. Each contract is
         # consumed once and never needs a temporary file of its own.
         for name, data in pack_entries(entries, entries, documents.pop):

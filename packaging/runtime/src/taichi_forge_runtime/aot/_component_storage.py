@@ -282,7 +282,45 @@ def _unpack_input_paths(record):
             for name, rows in zip(names, selected)}
 
 
-def encode_entry_documents(entries, *, imports=None):
+_DEVICE_TEMPLATE = "device_entry_template_v1"
+
+
+def _share_device_templates(entries, documents, imports):
+    # Small complete ABIs often fall below the section and row cutoffs.
+    # Keep the source identity and semantic key local to each catalog slot.
+    groups = {}
+    for name, entry in entries.items():
+        contract = entry.get("contract", {})
+        if (imports[name] or not 512 <= len(documents[name]) <= 8192
+                or "entry" not in contract or "semantic_key" not in entry):
+            continue
+        template = dict(entry, contract=dict(contract))
+        del template["entry"], template["semantic_key"], template["contract"]["entry"]
+        groups.setdefault(_json_bytes(template), []).append(name)
+
+    for body, names in groups.items():
+        if len(names) < 8:
+            continue
+        digest = sha256(body).hexdigest()
+        member = _record_file(digest)
+        local = {name: _json_bytes(dict(storage_format=_DEVICE_TEMPLATE, template=digest,
+                                        source=entries[name]["contract"]["entry"],
+                                        semantic_key=entries[name]["semantic_key"],
+                                        sha256=sha256(documents[name]).hexdigest())) for name in names}
+        # Include the member headers and reserve space for the edge table.
+        # Bound the comparison to one entry block even for very large families.
+        sample = names[:max(1, (128 * 1024) // len(documents[names[0]]))]
+        before = _zip_cost("", b"".join(documents[name] for name in sample))
+        after = _zip_cost("", b"".join(local[name] for name in sample))
+        if before - after <= _zip_cost(member, body) + 192:
+            continue
+        documents[member] = body
+        documents.update(local)
+        for name in names:
+            imports[name].add(member)
+
+
+def encode_entry_documents(entries, *, imports=None, device=False):
     """Preserve every logical entry while sharing exact records in the library."""
     documents = {}
     pages = _share_entry_rows(entries, documents) if imports is not None else {}
@@ -337,6 +375,8 @@ def encode_entry_documents(entries, *, imports=None):
             "entry_contract": {**entry, "contract": contract},
             "references": references,
         }) if references else original
+    if device and imports is not None:
+        _share_device_templates(entries, documents, imports)
     return documents
 
 
@@ -396,8 +436,34 @@ def _entry_record_type(path):
     return None
 
 
-def decode_entry_document(document, read_bytes, *, row_cache=None):
+def decode_entry_document(document, read_bytes, *, row_cache=None, symbol=None):
     """Restore the ordinary entry capture before cold preparation/admission."""
+    if isinstance(document, dict) and document.get("storage_format") == _DEVICE_TEMPLATE:
+        digest = document.get("template")
+        if (set(document) != {"storage_format", "template", "source", "semantic_key", "sha256"}
+                or not isinstance(symbol, str) or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)):
+            raise ValueError("Invalid device entry template")
+        key = (_DEVICE_TEMPLATE, digest)
+        template = row_cache.get(key) if row_cache is not None else None
+        if template is None:
+            raw = read_bytes(_record_file(digest))
+            if len(raw) > 8192 or sha256(raw).hexdigest() != digest:
+                raise ValueError("Changed device entry template")
+            template = json.loads(raw, object_pairs_hook=_unique_record_fields)
+            if (not isinstance(template, dict) or not isinstance(template.get("contract"), dict)
+                    or {"storage_format", "entry", "semantic_key"} & template.keys()
+                    or "entry" in template["contract"]):
+                raise ValueError("Invalid device entry template body")
+            if row_cache is not None:
+                if len(row_cache) >= 4:
+                    del row_cache[next(iter(row_cache))]
+                row_cache[key] = template
+        value = deepcopy(template)
+        value.update(entry=symbol, semantic_key=document["semantic_key"])
+        value["contract"]["entry"] = document["source"]
+        if sha256(_json_bytes(value)).hexdigest() != document["sha256"]:
+            raise ValueError("Device entry template does not match catalog slot")
+        return value
     if isinstance(document, dict) and document.get("storage_format") in (_ENTRY_ROWS_FORMAT, _BINDING_ROWS_FORMAT):
         document = _expand_entry_rows(document, read_bytes, row_cache)
     if isinstance(document, dict) and document.get("storage_format") == _ENTRY_SECTIONS_FORMAT:

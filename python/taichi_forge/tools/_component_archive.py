@@ -15,7 +15,7 @@ from taichi_forge_runtime.aot._component_storage import (
     decode_contract_document, encode_contract_documents, decode_plan_document, encode_plan_documents,
     decode_entry_document, encode_entry_documents,
 )
-from taichi_forge_runtime.aot._entry_catalog import CATALOG, device_catalog
+from taichi_forge_runtime.aot._entry_catalog import CATALOG, device_catalog, entry_name
 from taichi_forge_runtime.aot._entry_blocks import BLOCK_PREFIX, ENTRY_PREFIX, indexed_entry_names, read_entry
 
 
@@ -42,8 +42,9 @@ def share_component_contracts(source, destination, *, shared_execution_plans=Fal
         # ordinary components, while allowing plan rewrites independently.
         catalog = device_catalog(names, archive.read) if CATALOG in name_set else None
         if catalog is not None:
-            for name in catalog.locations:
-                decode_entry_document(json.loads(catalog.read(name, archive.read)), archive.read)
+            for symbol in catalog.primary:
+                document = json.loads(catalog.read(entry_name(symbol), archive.read))
+                decode_entry_document(document, archive.read, symbol=symbol)
         entries = {} if catalog else {name: decode_entry_document(json.loads(archive.read(name)), archive.read)
                    for name in names if name.startswith(ENTRY_PREFIX) and name.endswith(".json")}
         for name in indexed_entry_names(archive):
