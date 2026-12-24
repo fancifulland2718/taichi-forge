@@ -17,8 +17,8 @@ WHEEL_ONLY_SOURCES = {"taichi_forge": "tools/_host_wheel.py", "taichi_forge_buil
 # These passes run before capture lookup. The projected schema, actual
 # receiver, choices and bindings they produce already key the lookup.
 _DECLARATION_PASSES = frozenset({
-    "aot/_package_function_inputs.py", "aot/_package_inputs.py",
-    "aot/_package_resources.py", "aot/_package_host_source.py",
+    "aot/_package_export/owners/function_inputs.py", "aot/_package_export/owners/inputs.py",
+    "aot/_package_export/resources/declarations.py", "aot/_package_export/sources/host_source.py",
 })
 
 # Other modules mix query analysis with work that affects lowering. Keep the
@@ -55,16 +55,16 @@ def _capture_outline(tree, name):
               and n.module in ("taichi_forge", "taichi_forge.lang.kernel_impl")
               for a in n.names if a.name in decorators}
     changed = False
-    if name == "aot/_package_owner_graph.py":
+    if name == "aot/_package_export/owners/owner_graph.py":
         tree.body = [n for n in tree.body if getattr(n, "name", None) not in _METHOD_ANALYSIS]
         changed = True
-    if name == "aot/_package_static.py":
+    if name == "aot/_package_export/compilation/static.py":
         for n in tree.body:
             if isinstance(n, ast.ClassDef) and n.name == "StaticPreparation":
                 n.body = [part for part in n.body if getattr(part, "name", None) not in _STATIC_ANALYSIS]
         tree.body = [n for n in tree.body if getattr(n, "name", None) != "_in_arm"]
         changed = True
-    if name == "aot/_package_optional.py":
+    if name == "aot/_package_export/owners/optional.py":
         # ordered_presence_conditions also participates in manifest creation.
         tree.body = [n for n in tree.body if not (isinstance(n, ast.FunctionDef) and n.name.startswith("project_"))]
         changed = True

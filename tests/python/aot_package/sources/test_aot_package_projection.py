@@ -14,7 +14,8 @@ from tests.python.aot_package.support.inventory import CYCLIC_WRITE_INVENTORY_SO
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_input_syntax_reuse_keeps_contexts_and_passes_separate(tmp_path, monkeypatch):
-    from taichi_forge.aot import _package, _package_function_inputs as inputs
+    from taichi_forge.aot import _package
+    from taichi_forge.aot._package_export.owners import function_inputs as inputs
 
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace(
         'def append_step(solver, builder):\n    builder.dispatch(solver.step)',
@@ -61,7 +62,7 @@ def test_package_input_syntax_reuse_keeps_contexts_and_passes_separate(tmp_path,
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_projects_all_host_modules_before_compilation(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     package = _source_package(tmp_path, monkeypatch, '''
 import taichi_forge as ti
@@ -129,7 +130,7 @@ def diagnostics():
 
 
 def test_package_slices_keep_static_choice_guards_without_unrelated_domains():
-    from taichi_forge.aot._package_resource_slice import AllocationSchema
+    from taichi_forge.aot._package_export.resources.resource_slice import AllocationSchema
 
     index = AllocationSchema({
         "mode": dict(kind="static"),
@@ -146,7 +147,7 @@ def test_package_slices_keep_static_choice_guards_without_unrelated_domains():
 
 
 def test_package_query_slice_keeps_native_groups_and_declared_dependencies():
-    from taichi_forge.aot._package_resource_slice import AllocationSchema
+    from taichi_forge.aot._package_export.resources.resource_slice import AllocationSchema
 
     schema = {
         'present': dict(kind='static'),
@@ -181,7 +182,7 @@ def test_package_query_paths_follow_exact_helpers_and_literal_static_branches():
     import ast
     from types import ModuleType
 
-    from taichi_forge.aot._package_owner_graph import _MethodInputPaths
+    from taichi_forge.aot._package_export.owners.owner_graph import _MethodInputPaths
 
     def source(text):
         return ast.parse(text).body[0]
@@ -297,7 +298,7 @@ def test_package_declaration_imports_follow_current_bindings():
     import ast
     from types import ModuleType
 
-    from taichi_forge.aot._package_function_inputs import reuse_declaration_syntax, source_function_namespace
+    from taichi_forge.aot._package_export.owners.function_inputs import reuse_declaration_syntax, source_function_namespace
 
     def entry(shadow):
         pass
@@ -316,8 +317,8 @@ def test_package_declaration_imports_follow_current_bindings():
 def test_package_source_iterations_preserve_call_sites():
     import ast
 
-    from taichi_forge.aot._package_function_inputs import _InventoryIteration
-    from taichi_forge.aot._package_source_sequences import SourceSequences
+    from taichi_forge.aot._package_export.owners.function_inputs import _InventoryIteration
+    from taichi_forge.aot._package_export.sources.source_sequences import SourceSequences
 
     projector = SourceSequences([], {}, inventory=True)
     source = ast.parse("submit(item, poll())").body[0]
@@ -339,7 +340,7 @@ def test_package_source_iterations_preserve_call_sites():
 def test_package_inventory_branches_copy_nested_mutable_aliases():
     import ast
 
-    from taichi_forge.aot._package_source_sequences import Sequence, SourceSequences
+    from taichi_forge.aot._package_export.sources.source_sequences import Sequence, SourceSequences
 
     item = ast.Name("value", ast.Load())
     shared = Sequence([item], mutable=True)
@@ -354,7 +355,7 @@ def test_package_method_declarations_follow_transitive_sources_and_live_bindings
     import ast
     from types import ModuleType, SimpleNamespace
 
-    from taichi_forge.aot._package_owner_graph import _MethodDeclarationCache, _MethodInputPaths
+    from taichi_forge.aot._package_export.owners.owner_graph import _MethodDeclarationCache, _MethodInputPaths
 
     module = ModuleType("owner_module")
     module.library = ModuleType("query_library")
@@ -388,7 +389,7 @@ def test_package_method_declarations_follow_transitive_sources_and_live_bindings
 
 
 def test_package_entry_query_paths_respect_selected_owner_and_unknown_override():
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     graph = object.__new__(OwnerGraph)
     graph.module = None

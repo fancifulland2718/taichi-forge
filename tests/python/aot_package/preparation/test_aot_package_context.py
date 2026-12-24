@@ -174,7 +174,7 @@ def test_package_explicit_placement_keeps_its_construction_snapshot(tmp_path, mo
 
 def test_package_selected_host_preserves_shared_context_imports():
     import hashlib
-    from taichi_forge.aot._package_contexts import HostContexts
+    from taichi_forge.aot._package_export.owners.contexts import HostContexts
     from taichi_forge_build._numerical_slice import SliceUnavailable
 
     # The declaring with-statement lives outside this slice. Use a real

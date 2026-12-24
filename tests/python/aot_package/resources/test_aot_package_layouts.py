@@ -250,7 +250,7 @@ def _resource_factory_fixture(
 
 
 def test_factory_source_is_reused_only_within_one_declaration_pass(monkeypatch):
-    from taichi_forge.aot._package_factories import factory_source, reuse_factory_sources
+    from taichi_forge.aot._package_export.sources.factories import factory_source, reuse_factory_sources
 
     def first():
         return 1
@@ -270,7 +270,7 @@ def test_factory_source_is_reused_only_within_one_declaration_pass(monkeypatch):
 
 def test_preflight_factory_query_reuses_paths_and_resolves_current_bindings(tmp_path, monkeypatch):
     from types import ModuleType
-    from taichi_forge.aot import _package_factories as factories
+    from taichi_forge.aot._package_export.sources import factories
 
     def helper(owner):
         return ti.experimental.ResourceScope(owner)
@@ -613,7 +613,7 @@ def test_package_conditional_values_and_domains_follow_actual_guards(tmp_path, m
 @pytest.mark.parametrize("declared", [False, True])
 def test_package_static_domain_rejection_precedes_backend_export(declared):
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
 
     exported = []
     code = SimpleNamespace(static={"unknown": ("bool", True)}, objects={})
@@ -630,7 +630,7 @@ def test_package_static_domain_rejection_precedes_backend_export(declared):
 @pytest.mark.parametrize("expression", ["self.gain", "self.size", "0 + ti.static(self.mode)"])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_conditional_values_require_their_numerical_guard(tmp_path, monkeypatch, expression):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     exported = []
     original = PackageCompilation.compile

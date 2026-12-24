@@ -109,7 +109,7 @@ def module_scope(source, discovery, changed):
 
 def discover(source, cache, manifest, root):
     from taichi_forge.tools import _host_inventory as inventory
-    from taichi_forge.aot._package_preflight_cache import PreflightIndex
+    from taichi_forge.aot._package_export.compilation.preflight_cache import PreflightIndex
 
     available = {k: v for k, v in inventory.source_inventory(source).items()
                  if k.partition(".")[0] not in {"taichi", "taichi_forge", "taichi_forge_runtime"}}

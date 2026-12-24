@@ -21,7 +21,7 @@ from tests.python.aot_package.support.resources import RESOURCE_FACTORY_SOURCE, 
 @pytest.mark.parametrize("fail_export", [False, True])
 @pytest.mark.parametrize("cleanup", [None, False, True])
 def test_package_bitcode_library_preserves_jit_functions(tmp_path, monkeypatch, fail_export, cleanup):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     original_compile = PackageCompilation.compile
     original_release = PackageCompilation._release_functions
@@ -341,7 +341,7 @@ def test_portable_helper_records_compiler_target_queries():
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_retains_atomic_array_effects_in_helpers(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang._jit_function_library import FunctionDependencyAnalysis
 
     @ti.func
@@ -437,7 +437,7 @@ def test_portable_helper_distinguishes_none_template_from_optional_resource():
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_keeps_local_template_writes_at_the_call_site(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     package = _source_package(tmp_path, monkeypatch, """
 import taichi_forge as ti
@@ -684,7 +684,7 @@ class Model:
 def test_package_streams_private_definitions_and_preserves_caller_cache(tmp_path, monkeypatch):
     import gc
     import weakref
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     source = '''import taichi_forge as ti
 @ti.data_oriented
@@ -794,7 +794,7 @@ class Model:
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_preserves_disabled_automatic_gc(tmp_path, monkeypatch):
     import gc
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     package = _source_package(tmp_path, monkeypatch, '''
 import taichi_forge as ti
@@ -824,7 +824,7 @@ def value() -> ti.i32:
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_retires_witnesses_when_owner_construction_fails(tmp_path, monkeypatch):
-    from taichi_forge.aot import _package_fields
+    from taichi_forge.aot._package_export.resources import fields as _package_fields
 
     package = _source_package(tmp_path, monkeypatch, '''
 import taichi_forge as ti
@@ -878,7 +878,7 @@ class Model:
 @pytest.mark.parametrize("failure", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_witness_retirement_batches_cache_cleanup(monkeypatch, failure):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge._snode.snode_tree import SNodeTree
 
     caller = ti.field(ti.i32, shape=3)
@@ -1001,7 +1001,7 @@ def value() -> ti.i32:
 def test_package_layout_only_owners_retire_before_publication(tmp_path, monkeypatch, change_source):
     import weakref
     from taichi_forge.aot import _package
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
     from taichi_forge.aot.module import Module
 
     package = _source_package(tmp_path, monkeypatch, '''

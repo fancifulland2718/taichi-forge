@@ -836,7 +836,7 @@ class Model:
 
 def test_package_nested_presence_checks_dependencies_before_members():
     from types import SimpleNamespace
-    from taichi_forge.aot._package_optional import ordered_presence_conditions
+    from taichi_forge.aot._package_export.owners.optional import ordered_presence_conditions
     from taichi_forge_runtime.aot._package_values import capture_is_absent, check_admission, presence_active
 
     schema = {'z_outer': {}, 'a_inner': {'conditions': {'z_outer': True}}}

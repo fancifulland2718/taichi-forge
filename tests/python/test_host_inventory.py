@@ -60,7 +60,7 @@ def test_lazy_package_exports_follow_the_imported_interface(tmp_path, audit, ent
 
 def test_cached_imports_resolve_against_current_inventory(tmp_path, audit, monkeypatch):
     rules = Path(audit["__file__"])
-    index_type = runpy.run_path(str(rules.parents[1] / "aot/_package_preflight_cache.py"))["PreflightIndex"]
+    index_type = runpy.run_path(str(rules.parents[1] / "aot/_package_export/compilation/preflight_cache.py"))["PreflightIndex"]
     src, cache = tmp_path / "src", tmp_path / "cache"
     fixture_spec(tmp_path, {"app.py": "from family import child", "family/__init__.py": ""}, {"app": "app.py"})
     scan = audit["audit_source_imports"]

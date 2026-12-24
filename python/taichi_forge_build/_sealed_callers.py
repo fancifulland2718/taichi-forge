@@ -89,10 +89,10 @@ class SealedCallers:
     def complete(self, old, part, current, work, options):
         import taichi_forge as ti
         from taichi_forge.aot._component import _ComponentCode
-        from taichi_forge.aot._package_build_cache import _capture_digest, _map_entry_layouts
-        from taichi_forge.aot._package_capture_cache import _callable, _source_facts
-        from taichi_forge.aot._package_compilation import definition_symbol
-        from taichi_forge.aot._package_helper_relink import HelperRelinker, _syntax_key
+        from taichi_forge.aot._package_export.compilation.build_cache import _capture_digest, _map_entry_layouts
+        from taichi_forge.aot._package_export.compilation.capture_cache import _callable, _source_facts
+        from taichi_forge.aot._package_export.compilation.compiler import definition_symbol
+        from taichi_forge.aot._package_export.compilation.helper_relink import HelperRelinker, _syntax_key
         from taichi_forge.lang._build_cache import value_digest
         from taichi_forge_runtime.aot._component_storage import encode_entry_documents
 

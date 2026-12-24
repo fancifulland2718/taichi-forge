@@ -4,7 +4,7 @@ import ast
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.aot._package_owner_graph import OwnerGraph, _MethodInputPaths
+from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph, _MethodInputPaths
 from taichi_forge_runtime.aot import Runtime, load_package
 
 from tests import test_utils

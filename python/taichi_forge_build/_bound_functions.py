@@ -64,7 +64,7 @@ def bound_plan(old, records, name, module, callers):
             return None
     plan = dict(ident=ident, plans=plans, bases={abi: sorted(units) for abi, units in slots.items()})
     if records.get("resolved_sources"):
-        from taichi_forge.aot._package_declaration_replay import owner_sources
+        from taichi_forge.aot._package_export.compilation.declaration_replay import owner_sources
 
         roots = {recipe[1][0][0][2] for recipe, *_ in plans.values()}
         sources = owner_sources(records["resolved_sources"], roots)
@@ -77,12 +77,12 @@ def compile_bound(request, plan, log):
     import taichi_forge as ti
     from taichi_forge.aot._function_unit import compile_bound_unit
     from taichi_forge.aot._package import _preflight_package
-    from taichi_forge.aot._package_compilation import PackageCompilation
-    from taichi_forge.aot._package_helper_relink import _callable, _coefficient_shape
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
-    from taichi_forge.aot._package_records import read_member, write_member
-    from taichi_forge.aot._package_static import StaticPreparation
-    from taichi_forge.aot._package_types import producer_static
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.helper_relink import _callable, _coefficient_shape
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.records import read_member, write_member
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
+    from taichi_forge.aot._package_export.sources.types import producer_static
     from taichi_forge.lang._build_cache import value_digest
     from taichi_forge_runtime._static_values import read_static_key
 
@@ -100,7 +100,7 @@ def compile_bound(request, plan, log):
     roots = sorted({recipe[1][0][0][2] for recipe, *_ in plans.values()})
     modules = [importlib.import_module(m) for m in roots]
     if plan.get("resolved_sources"):
-        from taichi_forge.aot import _package_declaration_replay as replay
+        from taichi_forge.aot._package_export.compilation import declaration_replay as replay
 
         snapshot = dict(sources=plan["resolved_sources"], missing={})
         inputs = replay.source_inputs(snapshot, modules, request["source"], ti.cpu)

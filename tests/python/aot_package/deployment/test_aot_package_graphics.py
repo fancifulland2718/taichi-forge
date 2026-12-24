@@ -215,7 +215,7 @@ def test_package_sampled_texture_inputs_preserve_live_data_and_bindings(tmp_path
 @test_utils.test(arch=ti.vulkan, offline_cache=True)
 @pytest.mark.parametrize("resource_kind", ("rw_texture", "acceleration_structure"))
 def test_package_vulkan_resource_parameters_keep_native_abi(tmp_path, monkeypatch, resource_kind):
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
 
     if resource_kind == "acceleration_structure" and not ti.hardware.ray.is_available():
         pytest.skip("Vulkan ray query features are unavailable")

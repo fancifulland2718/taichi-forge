@@ -700,7 +700,7 @@ class Model:
     ('other.value = self.callback', 'other', ''),
 ])
 def test_package_prepare_method_arguments_keep_unproven_receivers(setup, receiver, helper):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -884,7 +884,7 @@ class Model:
 
 @pytest.mark.parametrize("read", ["unrelated", "direct", "helper", "reflective"])
 def test_package_dense_copy_checks_optional_storage_in_callees(read):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     expression = {"unrelated": "self.x[i]", "direct": "self.history[i]",
@@ -914,7 +914,7 @@ class Model:
 
 @pytest.mark.parametrize("obstacle", ["static", "loop", "escape", "optional", "derived", "alias", "unproven"])
 def test_package_dense_copy_needs_value_and_storage_proof(obstacle):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     prefix = {
@@ -962,7 +962,7 @@ class Model:
     ('ti.cast(0, ti.f64 if self.wide else ti.f32)', 'result = point'),
 ])
 def test_package_static_copy_proof_keeps_python_rebindings(initial, body):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -980,7 +980,7 @@ def selected(self, point):
 
 @pytest.mark.parametrize('name', ['name', "'has_' + name + '_table'", "f'has_{name}_table'"])
 def test_package_query_projection_keeps_computed_member_dependencies(name):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -1208,7 +1208,7 @@ class Model:
     'alias = ti.static(self.flag)\n    self.host_method(alias)',
 ])
 def test_package_static_alias_proof_keeps_unproven_uses(body):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -1355,7 +1355,7 @@ class Model:
     ('ti.Vector([1, 2])', '    return point\n'),
 ))
 def test_package_static_tensor_proof_keeps_shape_type_and_escaping_values(expression, tail):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -1498,7 +1498,7 @@ class Model:
     'if ti.static(self.flag):\n    continue',
 ])
 def test_package_loop_transfer_proof_keeps_static_and_escaping_control(body):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = 'import taichi_forge as ti\n@ti.kernel\ndef step(self):\n' + textwrap.indent(body, '    ')
@@ -1516,7 +1516,7 @@ def test_package_loop_transfer_proof_keeps_static_and_escaping_control(body):
     'def getattr(owner, name, default):\n    return default',
 ])
 def test_package_literal_getattr_proof_keeps_shadowed_builtins(shadow):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -1540,7 +1540,7 @@ def test_package_numeric_final_local_condition(case, projected):
     from types import ModuleType
     from typing import Final
 
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     module = ModuleType('model')
@@ -1576,7 +1576,7 @@ def evaluate(self):
     'if ti.static(self.flag):\n        field = self.out',
 ])
 def test_package_fixed_cast_proof_keeps_type_and_resource_uses(body):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -1685,7 +1685,7 @@ class Model:
 def test_package_library_captures_untyped_value_projection_once(tmp_path, monkeypatch, wide):
     from collections import Counter
     from taichi_forge.lang.kernel_impl import Func
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     source = '''import taichi_forge as ti
 @ti.data_oriented

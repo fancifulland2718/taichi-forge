@@ -20,8 +20,8 @@ from tests.python.aot_package.support.fixtures import _source_package
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_build_cache_skips_witnesses_and_rejects_changed_inputs(tmp_path, monkeypatch, capsys):
-    from taichi_forge.aot._package_compilation import PackageCompilation
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     source = '''import taichi_forge as ti
 from typing import Final
@@ -131,7 +131,7 @@ class Model:
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_build_cache_source_changes_and_missing_index(tmp_path, monkeypatch):
     from taichi_forge.aot import _package
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     source = '''import taichi_forge as ti
 @ti.kernel
@@ -214,7 +214,7 @@ def test_package_module_syntax_retains_declaration_errors(source, diagnostic):
 @test_utils.test(arch=ti.cpu, offline_cache=True)
 def test_package_build_cache_reuses_independent_cpu_object(tmp_path, monkeypatch, artifact_format):
     from taichi_forge.aot import _package
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     if artifact_format is None and ti.cfg.arch != ti.x64:
         pytest.skip("The default library format is selected on x64")
@@ -368,7 +368,7 @@ class Model:
 @test_utils.test(arch=ti.cpu)
 def test_package_capture_rechecks_target_bindings_and_active_resource_abi(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from taichi_forge.aot import _package_capture_cache as cache
+    from taichi_forge.aot._package_export.compilation import capture_cache as cache
 
     source = """import os as external
 import taichi_forge as ti
@@ -451,7 +451,7 @@ def both(image: ti.types.rw_texture(2, fmt=ti.Format.rgba32f)) -> ti.i32:
 
 def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypatch):
     import taichi_forge_runtime
-    from taichi_forge.aot._package_build_cache import _producer_inputs
+    from taichi_forge.aot._package_export.compilation.build_cache import _producer_inputs
 
     runtime = tmp_path / "runtime"
     (runtime / "aot").mkdir(parents=True)
@@ -483,7 +483,7 @@ def test_unified_producer_identity_tracks_shared_runtime_code(tmp_path, monkeypa
 ])
 def test_unified_recipe_separates_consumer_methods_from_shared_contracts(tmp_path, monkeypatch, name, owner, method):
     import taichi_forge_runtime as runtime
-    from taichi_forge.aot._package_build_cache import _producer_inputs
+    from taichi_forge.aot._package_export.compilation.build_cache import _producer_inputs
     from taichi_forge_build import FrozenBuildCache
 
     tools = tmp_path / "tools" / "taichi_forge_runtime"
@@ -601,7 +601,7 @@ def test_unified_source_identity_separates_analysis_and_lowering(tmp_path):
         digest = file_digest(source)
         return tuple(source_identity(source, name, digest, {}, capture=capture) for capture in (False, True))
 
-    module = "aot/_package_owner_graph.py"
+    module = "aot/_package_export/owners/owner_graph.py"
     analysis = "def _member_paths(): return 1\n"
     layout = "def layout_owner(): return 1\n"
     first = keys(module, analysis + layout)

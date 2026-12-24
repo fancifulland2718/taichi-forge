@@ -707,8 +707,8 @@ def cap(x):
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
 def test_graph_inventory_excludes_observed_coefficients_from_declaration_replay(tmp_path, monkeypatch):
     from taichi_forge.aot._package import _package_source_inputs, _preflight_package
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
-    from taichi_forge.aot._package_declaration_replay import record_sources
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.declaration_replay import record_sources
 
     source = CYCLIC_WRITE_INVENTORY_SOURCE.replace("constructors = 0", """constructors = 0
 @ti.func

@@ -95,7 +95,7 @@ class Model:
 
 
 def test_package_unresolved_protocol_call_keeps_other_method_uses():
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = """import taichi_forge as ti

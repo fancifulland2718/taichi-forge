@@ -295,7 +295,7 @@ def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
     tmp_path, monkeypatch, definition_limit, max_live
 ):
     from collections import Counter
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.kernel_impl import Func
     from tests.python.aot_package.support.fixtures import _source_package
 
@@ -393,7 +393,7 @@ def test_package_helpers_reuse_declared_receivers_across_instances(tmp_path, mon
     import gc
     import weakref
     import numpy as np
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.kernel_impl import Func
     from taichi_forge_runtime.aot import Runtime
     from tests.python.aot_package.support.fixtures import _source_package

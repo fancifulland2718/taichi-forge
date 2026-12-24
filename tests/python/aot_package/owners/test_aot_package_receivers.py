@@ -300,7 +300,7 @@ class Model:
 @pytest.mark.parametrize('call_style', ['direct', 'free', 'unresolved', 'method'])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_numerical_owner_inputs_keep_used_children_without_host_tree(tmp_path, monkeypatch, call_style):
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     source_text = NUMERICAL_OWNER_CHILDREN_SOURCE
     if call_style == 'free':

@@ -350,7 +350,7 @@ def rebuild(work, request, recovery):
             # lower to the same code. Check the edited owner before projecting
             # dependencies: a wider build must keep the full call graph.
             if len(kernels) == 1 and not helpers:
-                from taichi_forge.aot._package_declaration_replay import select
+                from taichi_forge.aot._package_export.compilation.declaration_replay import select
 
                 call_replay = select(before.get("resolved_sources"), changed_modules, kernels, source,
                                      old.manifest, formula_calls=request["formula_calls"])
@@ -548,7 +548,7 @@ def rebuild(work, request, recovery):
                 and request.get("body_only") and not request.get("method_family_edits")
                 and selection.keys() <= {"host_query_builds", "edited_helper"}
                 and set(actions).isdisjoint(old.manifest["closure_entries"])):
-            from taichi_forge.aot._package_declaration_replay import select
+            from taichi_forge.aot._package_export.compilation.declaration_replay import select
 
             replay = call_replay if call_replay and modules == changed_modules else select(
                 before.get("resolved_sources"), modules, kernels, source, old.manifest,

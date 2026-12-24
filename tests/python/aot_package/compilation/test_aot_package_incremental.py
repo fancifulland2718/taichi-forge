@@ -96,8 +96,8 @@ def test_package_incremental_reuses_only_current_missing_resource(tmp_path, monk
     import gc
     import weakref
     from taichi_forge.aot._component import _DefinitionMissingResource
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
     arch = ti.lang.impl.current_cfg().arch

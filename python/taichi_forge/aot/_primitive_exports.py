@@ -125,7 +125,7 @@ def export_primitive(module, name, kind, version, options):
 def export_host_unique_recipes(module, sources, projections):
     """Compile the existing run-boundary helper for retained Host calls and their key types."""
     import ast
-    from ._package_types import qualified_kind
+    from ._package_export.sources.types import qualified_kind
 
     supported = {"i32", "u32", "i64", "u64"}
     required = set()

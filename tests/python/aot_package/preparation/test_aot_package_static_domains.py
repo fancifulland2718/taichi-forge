@@ -597,7 +597,7 @@ def test_package_conditional_boolean_choices(tmp_path, monkeypatch, history_with
 
 @pytest.mark.parametrize("mixed", [False, True])
 def test_package_keeps_choices_reachable_on_another_target(mixed):
-    from taichi_forge.aot._package_targets import common_resource_schema, device_resource
+    from taichi_forge.aot._package_export.sources.targets import common_resource_schema, device_resource
 
     flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
     restricted = {**flag, "excluded_static_pairs": [("adaptive", True, False)],
@@ -1131,7 +1131,7 @@ def test_package_owner_static_requires_a_declared_leaf(tmp_path, monkeypatch, pa
 
 
 def test_package_skips_pair_unreachable_on_every_target():
-    from taichi_forge.aot._package_targets import common_resource_schema, device_resource
+    from taichi_forge.aot._package_export.sources.targets import common_resource_schema, device_resource
 
     flag = {"kind": "static", "choices": [("bool", False), ("bool", True)]}
     disabled = {**flag, "choices": [("bool", False)]}

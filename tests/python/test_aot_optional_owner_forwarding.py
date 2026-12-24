@@ -12,7 +12,7 @@ from tests.python.aot_package.support.fixtures import _source_package
 def test_package_optional_query_members_use_exact_paths_without_repeated_scans():
     from types import SimpleNamespace
     from taichi_forge.aot._component import Array
-    from taichi_forge.aot._package_optional import project_owned_records
+    from taichi_forge.aot._package_export.owners.optional import project_owned_records
     from taichi_forge.types import primitive_types
 
     class Unrelated(dict):

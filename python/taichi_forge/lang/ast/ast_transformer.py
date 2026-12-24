@@ -2073,7 +2073,7 @@ class ASTTransformer(Builder):
         ) else ()
         scalar_helpers = compilation.static_preparation.scalar_functions if (
             compilation is not None and compilation.static_preparation is not None) else ()
-        from taichi_forge.aot._package_targets import backend_constant, backend_query, target_condition
+        from taichi_forge.aot._package_export.sources.targets import backend_constant, backend_query, target_condition
 
         target_config = impl.current_cfg()
         targets = (('lang.impl.current_cfg', impl.current_cfg), ('cfg', target_config),
@@ -2174,7 +2174,7 @@ class ASTTransformer(Builder):
     @staticmethod
     def portable_device_predicate(ctx, predicate):
         """Return a prepare-time predicate for a source-level device comparison."""
-        from taichi_forge.aot._package_targets import prepare_condition
+        from taichi_forge.aot._package_export.sources.targets import prepare_condition
         from taichi_forge.lang import misc
         from taichi_forge.lang.enums import DeviceCapability
 
@@ -2296,7 +2296,7 @@ class ASTTransformer(Builder):
             if ASTTransformer.build_device_return(ctx, branch):
                 return node
         if device_mask is not None:
-            from taichi_forge.aot._package_errors import is_error_interface
+            from taichi_forge.aot._package_export.sources.errors import is_error_interface
             from taichi_forge.lang.misc import loop_config
 
             if all(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)

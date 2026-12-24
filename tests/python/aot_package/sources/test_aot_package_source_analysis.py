@@ -190,7 +190,7 @@ class Model:
 
 @test_utils.test(arch=ti.cpu, offline_cache=True)
 def test_package_cache_rejects_static_variants_before_decode(tmp_path, monkeypatch):
-    from taichi_forge.aot import _package_capture_cache
+    from taichi_forge.aot._package_export.compilation import capture_cache as _package_capture_cache
 
     ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
     source = """import taichi_forge as ti
@@ -248,7 +248,7 @@ class Model:
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 @pytest.mark.parametrize('value_kind', ['scalar', 'vector', 'struct', 'model_tensor', 'nested_tuple'])
 def test_package_library_keeps_local_template_references_inline(tmp_path, monkeypatch, value_kind):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     initialization, member = {
         'scalar': ('cursor = i', 'cursor'),
@@ -305,7 +305,7 @@ class Model:
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 @pytest.mark.parametrize('model_shape', [False, True])
 def test_package_library_keeps_shared_array_templates_inline(tmp_path, monkeypatch, model_shape):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.simt.block import SharedArray
 
     source = '''import taichi_forge as ti
@@ -354,7 +354,7 @@ class Model:
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_package_library_keeps_transitive_task_context_inline(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     source = '''import taichi_forge as ti
 @ti.data_oriented
@@ -440,7 +440,7 @@ class Model:
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_library_extracts_proven_serial_task_branch(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     source = '''import taichi_forge as ti
 @ti.data_oriented
@@ -501,7 +501,7 @@ class Model:
     ('leaf(x, **options)', True),
 ])
 def test_package_task_context_prunes_only_proven_template_calls(invocation, expected):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -529,7 +529,7 @@ def wrapper(x):
     'cooperative: ti.template() = ENABLED',
 ])
 def test_package_task_context_keeps_value_parameters_and_scoped_defaults(replacement):
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -551,7 +551,7 @@ def wrapper(x, ENABLED: ti.template()):
 def test_package_static_analysis_releases_finished_syntax_without_gc():
     import gc
     import weakref
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -580,7 +580,7 @@ def cooperative(enabled: ti.template()):
 
 
 def test_package_static_analysis_refreshes_after_in_place_syntax_change():
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -605,7 +605,7 @@ def helper(value):
 
 
 def test_package_task_context_does_not_call_same_named_kernel():
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = """import taichi_forge as ti
@@ -640,7 +640,7 @@ class Material:
 
 def test_package_task_context_resolves_methods_and_module_aliases():
     from types import ModuleType
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     sources, imported = [], {}
@@ -718,7 +718,7 @@ def unknown(plain: ti.template(), x):
 
 
 def test_package_static_analysis_keeps_same_named_function_syntax_distinct():
-    from taichi_forge.aot._package_static import StaticPreparation
+    from taichi_forge.aot._package_export.compilation.static import StaticPreparation
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     source = '''import taichi_forge as ti
@@ -804,7 +804,7 @@ class Model:
 @pytest.mark.parametrize("helper", ["func", "real_func"])
 def test_package_library_reuses_llvm_functions_before_emission(tmp_path, monkeypatch, helper):
     from collections import Counter
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.kernel_impl import Func
 
     snapshots = []
@@ -886,7 +886,7 @@ class Model:
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False, compile_tier='full')
 def test_package_library_reuses_guarded_function_closures(tmp_path, monkeypatch):
     from collections import Counter
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.kernel_impl import Func
 
     source = '''import taichi_forge as ti
@@ -981,7 +981,7 @@ def test_package_library_function_family_retirement(tmp_path, monkeypatch):
     from collections import Counter
     import gc
     import weakref
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
     from taichi_forge.lang.kernel_impl import Func
 
     source = '''import taichi_forge as ti

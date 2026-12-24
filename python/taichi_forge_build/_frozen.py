@@ -301,7 +301,7 @@ class FrozenBuildCache:
                 # use their line numbers to identify actual callers, so do
                 # not carry the old coordinates into the next frozen result.
                 if indexed and distribution and self.last and not (changes and "discovery" in changes):
-                    from taichi_forge.aot._package_sources import application_sources
+                    from taichi_forge.aot._package_export.sources.discovery import application_sources
 
                     try:
                         _, _, report = application_sources(roots, self.kernel_root, build_cache=self.producer_cache)
@@ -325,7 +325,7 @@ class FrozenBuildCache:
         if not self.key or not self.last:
             return None, None, None
         from taichi_forge_runtime.aot._indexed_library import IndexedLibrary, _object
-        from taichi_forge.aot._package_sources import application_sources
+        from taichi_forge.aot._package_export.sources.discovery import application_sources
 
         try:
             previous = Path(self.last["output"])
@@ -347,7 +347,7 @@ class FrozenBuildCache:
                 if report["local_roots"] != evidence["local_roots"]:
                     return None, None, None
                 if report["visited"] != evidence["visited"]:
-                    from taichi_forge.aot._package_sources import declaration_tail
+                    from taichi_forge.aot._package_export.sources.discovery import declaration_tail
 
                     old, new = set(evidence["visited"]), set(report["visited"])
                     if not (old < new or new < old):

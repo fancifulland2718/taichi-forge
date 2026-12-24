@@ -198,7 +198,7 @@ def test_package_field_shape_choices_share_unaffected_code(tmp_path, monkeypatch
 @pytest.mark.parametrize('kind', ['shape', 'dtype', 'source', 'child', 'two_axes'])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_layout_choices_visit_default_once(tmp_path, monkeypatch, kind):
-    from taichi_forge.aot import _package_variants
+    from taichi_forge.aot._package_export.compilation import variants as _package_variants
 
     source = {
         'shape': FIELD_SHAPE_CHOICE_SOURCE,
@@ -276,7 +276,7 @@ FIELD_DTYPE_CHOICE_SOURCE = (
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_borrowed_group_witness_reuse(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     source = '''
 import taichi_forge as ti
@@ -366,7 +366,7 @@ class Model:
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_full_borrowed_owner_witness_reuse(tmp_path, monkeypatch):
-    from taichi_forge.aot._package_owner_graph import OwnerGraph
+    from taichi_forge.aot._package_export.owners.owner_graph import OwnerGraph
 
     source = '''
 import taichi_forge as ti

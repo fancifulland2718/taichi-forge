@@ -140,8 +140,8 @@ def compile_values(request, table):
     """First compile the edited functions themselves. A changed interface needs its users."""
     from taichi_forge._lib import core
     from taichi_forge.aot._component import _definition
-    from taichi_forge.aot._package_capture_cache import _annotation, _syntax
-    from taichi_forge.aot._package_helper_relink import value_proof
+    from taichi_forge.aot._package_export.compilation.capture_cache import _annotation, _syntax
+    from taichi_forge.aot._package_export.compilation.helper_relink import value_proof
     from taichi_forge.lang import impl
     from taichi_forge.aot._function_unit import emit_function_unit, parameter_type
     from taichi_forge.lang._function_library import outlined_function, resolves_tensor_constructor
@@ -355,7 +355,7 @@ def refresh_sources(base, source_root, compiled, modules=None, formula_updates=N
             # Record only expressions covered by this typed publication.
             # Replay still checks the live binding and the entire caller.
             import ast
-            from taichi_forge.aot._package_declaration_replay import _formula_binding
+            from taichi_forge.aot._package_export.compilation.declaration_replay import _formula_binding
 
             updates = {name for name in compiled if name.rpartition(".")[0] == module}
             for name in updates:

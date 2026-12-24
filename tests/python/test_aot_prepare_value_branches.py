@@ -4,7 +4,7 @@ import ast
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.aot._package_static import StaticPreparation
+from taichi_forge.aot._package_export.compilation.static import StaticPreparation
 from taichi_forge.tools._compiled_host import decorator_resolver
 from taichi_forge_runtime.aot import Runtime, load_package
 

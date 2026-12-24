@@ -342,7 +342,7 @@ def test_package_required_resource_can_select_nondefault_borrow_layout(tmp_path,
 def test_package_rejected_layout_retires_capture_before_next_selection(tmp_path, monkeypatch):
     import weakref
     from taichi_forge.aot._component import _Capture
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     captures, discarded = [], []
     original_init, original_discard = _Capture.__init__, PackageCompilation.discard_capture

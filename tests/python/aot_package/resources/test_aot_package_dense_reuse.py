@@ -206,7 +206,7 @@ def test_package_dense_slots_retain_runtime_source_aliases(tmp_path, monkeypatch
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_dense_slots_reject_changed_native_alias_topology(monkeypatch):
     from taichi_forge.aot._component import Component, DenseField, Dimension
-    from taichi_forge.aot._package_compilation import PackageCompilation
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
 
     @ti.data_oriented
     class Owner:

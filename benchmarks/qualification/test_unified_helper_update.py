@@ -69,7 +69,7 @@ def test_partial_entry_preserves_whole_package_record_sharing():
 def test_partial_projection_reuses_only_matching_host_slots(tmp_path):
     from types import SimpleNamespace
     import pytest
-    from taichi_forge.aot._package_host_source import ProjectedHost
+    from taichi_forge.aot._package_export.sources.host_source import ProjectedHost
     from taichi_forge.aot._package_numerical_slice import NumericalSlice
 
     projected = SimpleNamespace(source="x(@, #)\n", names=("changed", "untouched"),

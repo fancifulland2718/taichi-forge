@@ -16,7 +16,7 @@ from tests.python.aot_package.support.fixtures import _source_package
 
 def test_projected_field_group_extents_keep_the_allocation_scope():
     from types import SimpleNamespace
-    from taichi_forge.aot._package_fields import HostFieldDimensions
+    from taichi_forge.aot._package_export.resources.fields import HostFieldDimensions
 
     schema = {
         "a": {"kind": "dense_field", "dimension_sources": {"n": "self.n"}},
@@ -45,7 +45,7 @@ def test_projected_field_group_extents_keep_the_allocation_scope():
 @pytest.mark.parametrize("projection", ["prepare_static", "dynamic_storage_condition"])
 def test_outer_storage_guard_respects_projected_numerical_domain(projection):
     from types import SimpleNamespace
-    from taichi_forge.aot._package_variants import compile_static_variants
+    from taichi_forge.aot._package_export.compilation.variants import compile_static_variants
 
     entry = SimpleNamespace(_primal=SimpleNamespace())
     captures = []
@@ -65,7 +65,7 @@ def test_outer_storage_guard_respects_projected_numerical_domain(projection):
 
 def test_prepare_option_invalidates_only_captures_that_read_it():
     from types import SimpleNamespace
-    from taichi_forge.aot._package_build_cache import PackageBuildCache
+    from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
 
     kernel = SimpleNamespace(func=test_prepare_option_invalidates_only_captures_that_read_it,
                              _package_factory_entry=True, opt_level=0)

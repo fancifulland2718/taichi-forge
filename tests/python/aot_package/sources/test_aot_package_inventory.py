@@ -349,8 +349,8 @@ def append_step(solver, builder):
 def test_package_input_analysis_releases_namespaces_without_gc(tmp_path, monkeypatch, failure, iteration):
     import gc
     import weakref
-    from taichi_forge.aot import _package_function_inputs as inputs
-    from taichi_forge.aot._package_source_sequences import SourceSequences
+    from taichi_forge.aot._package_export.owners import function_inputs as inputs
+    from taichi_forge.aot._package_export.sources.source_sequences import SourceSequences
 
     class Namespace(dict):
         pass
@@ -422,7 +422,7 @@ def test_package_input_analysis_reuses_repeated_dispatch_contexts(tmp_path, monk
         counts.append(sum(
             entry.callcount for entry in profile.getstats()
             if getattr(entry.code, 'co_name', None) == 'build_context'
-            and entry.code.co_filename.endswith('_package_function_inputs.py')
+            and entry.code.co_filename.replace('\\', '/').endswith('/_package_export/owners/function_inputs.py')
         ))
         assert package.model.constructors == 0
         assert ti.lang.impl.get_runtime().get_num_compiled_functions() == 0

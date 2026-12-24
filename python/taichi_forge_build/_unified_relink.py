@@ -125,7 +125,7 @@ def dependency_key(symbol, record, is_capture):
 
 
 def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False, formula_calls=()):
-    from taichi_forge.aot._package_build_cache import _capture_digest
+    from taichi_forge.aot._package_export.compilation.build_cache import _capture_digest
 
     packed = base64.b64decode(record["object"], validate=True)
     checksum = record["digest"] if is_capture else symbol

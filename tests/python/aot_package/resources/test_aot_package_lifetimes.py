@@ -226,7 +226,7 @@ def test_package_field_like_rejects_unproved_layouts(tmp_path, monkeypatch, fail
 
 
 def test_package_allocation_slice_preserves_layout_dependencies():
-    from taichi_forge.aot._package_resource_slice import AllocationSchema
+    from taichi_forge.aot._package_export.resources.resource_slice import AllocationSchema
 
     schema = {
         "unrelated": {"kind": "borrowed_field", "source_path": ["missing"]},
@@ -275,7 +275,7 @@ def test_package_allocation_slice_preserves_layout_dependencies():
 
 
 def test_package_allocation_slice_follows_owner_alias_members():
-    from taichi_forge.aot._package_resource_slice import allocation_schema
+    from taichi_forge.aot._package_export.resources.resource_slice import allocation_schema
 
     schema = {
         'storage': {'kind': 'owner_input'},
@@ -293,7 +293,7 @@ def test_package_allocation_slice_follows_owner_alias_members():
 def test_package_allocation_slice_releases_temporary_schema_without_gc():
     import gc
     import weakref
-    from taichi_forge.aot._package_resource_slice import allocation_schema
+    from taichi_forge.aot._package_export.resources.resource_slice import allocation_schema
 
     class Schema(dict):
         pass
@@ -316,7 +316,7 @@ def test_package_allocation_slice_releases_temporary_schema_without_gc():
 def test_package_field_witness_releases_construction_references_without_gc(failure):
     import gc
     import weakref
-    from taichi_forge.aot._package_fields import construct_fields
+    from taichi_forge.aot._package_export.resources.fields import construct_fields
 
     class Owner:
         pass
@@ -353,7 +353,7 @@ def test_package_field_witness_releases_construction_references_without_gc(failu
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_package_witness_tracebacks_use_declarations_and_restore_caller(monkeypatch, failure):
     from types import SimpleNamespace
-    from taichi_forge.aot._package_fields import construct_fields
+    from taichi_forge.aot._package_export.resources.fields import construct_fields
     from taichi_forge.lang import util
 
     owner, trees = SimpleNamespace(), []
@@ -394,7 +394,7 @@ def test_package_witness_tracebacks_use_declarations_and_restore_caller(monkeypa
 def test_package_type_resolution_releases_build_references_without_gc(failure):
     import gc
     import weakref
-    from taichi_forge.aot._package_types import resolve_type
+    from taichi_forge.aot._package_export.sources.types import resolve_type
 
     class Mapping(dict):
         pass
@@ -435,7 +435,7 @@ def test_package_type_resolution_releases_build_references_without_gc(failure):
 def test_package_function_signatures_are_shared_only_within_one_discovery(monkeypatch):
     import inspect
     from types import ModuleType
-    from taichi_forge.aot._package_function_inputs import discover
+    from taichi_forge.aot._package_export.owners.function_inputs import discover
 
     class Model:
         def __init__(self, count=1):
@@ -465,7 +465,7 @@ def test_package_function_input_discovery_releases_source_inventory_without_gc()
     import gc
     import types
     import weakref
-    from taichi_forge.aot._package_function_inputs import discover
+    from taichi_forge.aot._package_export.owners.function_inputs import discover
 
     def ordinary():
         pass
@@ -495,7 +495,7 @@ def test_package_constructor_input_resolution_releases_sources_without_gc(failur
     import gc
     import types
     import weakref
-    from taichi_forge.aot._package_inputs import resolve_inputs
+    from taichi_forge.aot._package_export.owners.inputs import resolve_inputs
 
     class Inventory(dict):
         pass
@@ -540,7 +540,7 @@ def test_package_field_like_resolution_releases_inventory_without_gc(failure):
     import gc
     import types
     import weakref
-    from taichi_forge.aot._package_field_like import resolve_field_likes
+    from taichi_forge.aot._package_export.resources.field_like import resolve_field_likes
     from taichi_forge.tools._compiled_host import decorator_resolver
 
     class Inventory(dict):
@@ -583,7 +583,7 @@ def test_package_dimension_relations_release_environment_without_gc(failure):
     import gc
     import weakref
     from taichi_forge.aot._component import Dimension
-    from taichi_forge.aot._package_records import dimension_relations
+    from taichi_forge.aot._package_export.owners.records import dimension_relations
 
     class Environment(ti.aot.Component):
         pass
@@ -658,7 +658,7 @@ def test_package_host_projection_releases_build_references_without_gc(failure, d
 
 
 def test_package_host_source_cache_relocates_identifiers_only(tmp_path, monkeypatch):
-    from taichi_forge.aot import _package_host_source as host
+    from taichi_forge.aot._package_export.sources import host_source as host
 
     def project(prefix, symbols):
         tree = ast.parse(prefix + "\nresult = call(None, None, None)\n")
