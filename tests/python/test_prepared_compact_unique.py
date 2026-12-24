@@ -30,7 +30,7 @@ def test_prepared_compact_vector_subranges_and_changing_predicates(monkeypatch, 
         view(output, slices=slice(3, n + 3)),
         count,
     )
-    import taichi_forge.algorithms._prepared_compact as module
+    import taichi_forge.algorithms._prepared._prepared_compact as module
 
     def cold_path(*args, **kwargs):
         raise AssertionError("storage description entered prepared replay")

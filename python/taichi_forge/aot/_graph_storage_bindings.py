@@ -1,7 +1,7 @@
 """Deployment-owned Field publication and retained-array snapshots."""
 
-from taichi_forge.graph._lowering_array_data import ArraySnapshot
-from taichi_forge.graph._lowering_arrays import (
+from taichi_forge.graph._lowering.array_data import ArraySnapshot
+from taichi_forge.graph._lowering.arrays import (
     RetainedArrayBindings as _RetainedArrayBindings,
     _SOURCE_NDARRAY_TYPES,
     _field_key,

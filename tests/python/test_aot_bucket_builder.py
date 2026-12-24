@@ -114,7 +114,7 @@ def test_bucket_native_registry_runtime_only_and_borrowed(tmp_path):
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, cpu_max_num_threads=4
 )
 def test_bucket_sequence_cold_and_cached_export(tmp_path, monkeypatch):
-    from taichi_forge.algorithms._primitive_definitions import BucketBuilderDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import BucketBuilderDefinition
     from taichi_forge.graph._native_definition import NativeOperationBinding
 
     for key, value in (

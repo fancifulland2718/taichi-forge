@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.algorithms import _views
+from taichi_forge.algorithms._planning import _views
 from tests import test_utils
 from taichi_forge.lang import impl
 from taichi_forge.lang._storage_view import (

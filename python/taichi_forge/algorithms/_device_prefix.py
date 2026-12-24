@@ -19,7 +19,7 @@ from taichi_forge._kernels import (
     device_prefix_stage_flags_ndarray,
 )
 from taichi_forge.algorithms import _algorithms as _alg
-from taichi_forge.algorithms._scan_executor import PrefixSumExecutor
+from taichi_forge.algorithms._operations._scan_executor import PrefixSumExecutor
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang import impl
 from taichi_forge.lang.device_extent import DeviceDispatchState, DeviceExtent

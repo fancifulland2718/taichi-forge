@@ -2,7 +2,7 @@
 
 import ctypes
 
-from taichi_forge.graph._native_algorithm import _GraphSegmentedScanRecipeSource
+from taichi_forge.graph._operators._native_algorithm import _GraphSegmentedScanRecipeSource
 from taichi_forge.graph._recipes.families import (
     GraphRuntimeFragmentProvider,
     _fragment,

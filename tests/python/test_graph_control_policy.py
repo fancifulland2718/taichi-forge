@@ -6,8 +6,9 @@ import weakref
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph import _control, _observations
-from taichi_forge.graph._control_policy import ControlPolicy
+from taichi_forge.graph._control_flow import _control
+from taichi_forge.graph._execution import _observations
+from taichi_forge.graph._control_flow._control_policy import ControlPolicy
 from taichi_forge.graph._graph import _cuda_structured_control_routes
 from tests import test_utils
 
@@ -516,7 +517,7 @@ def test_idle_choice_rejects_foreign_frame_before_launch(monkeypatch, choice):
 @pytest.mark.parametrize("masked", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_idle_choice_rebinds_latched_selector(monkeypatch, choice, masked):
-    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _RotatingChoicePolicy
 
     require_routes()
     monkeypatch.setenv("TI_GRAPH_OBSERVATION_SLOTS", "3")
@@ -1359,7 +1360,7 @@ def test_short_guarded_waits_match_the_whole_sampling_pattern(count, period):
 
 
 def test_control_windows_match_consumer_positions_and_actual_captures():
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy
 
     p = _ObservedControlPolicy()
     binding = Binding()
@@ -1404,7 +1405,7 @@ def test_control_windows_match_consumer_positions_and_actual_captures():
 
 @pytest.mark.parametrize("period", range(2, 9))
 def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(period):
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy
 
     p, v = _ObservedControlPolicy(), Binding()
     clock = 0
@@ -1444,7 +1445,7 @@ def test_observed_control_matches_complete_cycles_without_timing_consumer_gaps(p
 @pytest.mark.parametrize("period", [2, 3, 5, 8])
 @pytest.mark.parametrize("winner", [False, True])
 def test_joined_choice_compares_complete_rotations_and_reviews_both(period, winner):
-    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _RotatingChoicePolicy
 
     policy, binding = _RotatingChoicePolicy(), Binding()
 
@@ -1479,7 +1480,7 @@ def test_joined_choice_compares_complete_rotations_and_reviews_both(period, winn
     (75, 160, True), (90, 160, False), (70, 180, False), (110, 160, False), (75, 220, False),
 ])
 def test_joined_choice_compares_disjoint_cycle_costs_at_same_parity(long_first, short_mask, long_mask, expected):
-    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _RotatingChoicePolicy
 
     policy, binding = _RotatingChoicePolicy(), Binding()
     for i in range(14):
@@ -1495,7 +1496,7 @@ def test_joined_choice_compares_disjoint_cycle_costs_at_same_parity(long_first, 
 @pytest.mark.parametrize("lengths", [(1,), (2,), (3,), (1, 2), (1, 3, 5), (1, 1, 1, 1, 1)])
 @pytest.mark.parametrize("winner", [False, True])
 def test_joined_choice_keeps_short_waits_and_whole_consumer_cycles(lengths, winner):
-    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _RotatingChoicePolicy
 
     p, binding = _RotatingChoicePolicy(), Binding()
     tick = 0
@@ -1535,7 +1536,7 @@ def test_joined_choice_keeps_short_waits_and_whole_consumer_cycles(lengths, winn
 
 
 def test_short_choice_discards_partial_evidence_on_rebind_and_delayed_wait():
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy, _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy, _RotatingChoicePolicy
 
     p, binding = _RotatingChoicePolicy(), Binding()
     for _ in range(3):
@@ -1558,7 +1559,7 @@ def test_short_choice_discards_partial_evidence_on_rebind_and_delayed_wait():
 
 
 def test_joined_choice_rejects_parity_bias_missed_capture_and_binding_change():
-    from taichi_forge.graph._control_policy import _RotatingChoicePolicy
+    from taichi_forge.graph._control_flow._control_policy import _RotatingChoicePolicy
 
     policy, binding = _RotatingChoicePolicy(), Binding()
     for i in range(12):
@@ -1584,7 +1585,7 @@ def test_joined_choice_rejects_parity_bias_missed_capture_and_binding_change():
 
 
 def test_rotating_display_needs_two_full_matches_and_forgets_old_positions():
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy
 
     p, v = _ObservedControlPolicy(), Binding()
     for i in range(15):
@@ -1604,7 +1605,7 @@ def test_rotating_display_needs_two_full_matches_and_forgets_old_positions():
 
 
 def test_observed_control_matches_capture_only_cycle_and_drops_interrupted_evidence():
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy
 
     p, v = _ObservedControlPolicy(), Binding()
     for _ in range(2):
@@ -1630,7 +1631,7 @@ def test_observed_control_matches_capture_only_cycle_and_drops_interrupted_evide
 
 
 def test_observed_control_discards_a_long_gap_instead_of_learning_the_suffix():
-    from taichi_forge.graph._control_policy import _ObservedControlPolicy
+    from taichi_forge.graph._control_flow._control_policy import _ObservedControlPolicy
 
     p, v = _ObservedControlPolicy(), Binding()
     for _ in range(4):

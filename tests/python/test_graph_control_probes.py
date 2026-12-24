@@ -2,7 +2,8 @@
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph import _control, _instances, _snapshot_replay
+from taichi_forge.graph._control_flow import _control
+from taichi_forge.graph._execution import _instances, _snapshot_replay
 from tests import test_utils
 
 S = ti.types.ndarray(ti.i32, ndim=0)

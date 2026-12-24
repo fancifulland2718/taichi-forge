@@ -36,7 +36,7 @@ def test_persistent_sort_snapshot_and_shared_capture(storage, monkeypatch):
         builder.append_native(recording)
         graphs.append(builder.compile())
     # Any ordinary provider call would invalidate the persistent replay claim.
-    from taichi_forge.algorithms import _prepared_recording
+    from taichi_forge.algorithms._prepared import _prepared_recording
 
     def unexpected(*args, **kwargs):
         raise AssertionError("persistent recording fell back to host provider execution")
@@ -83,7 +83,7 @@ def test_persistent_compact_columns_refresh_and_retirement(monkeypatch):
     builder.append_native(recording)
     graph = builder.compile()
     plan.close()
-    from taichi_forge.algorithms import _prepared_recording
+    from taichi_forge.algorithms._prepared import _prepared_recording
 
     def unexpected(*args, **kwargs):
         raise AssertionError("persistent compact invoked the ordinary provider")

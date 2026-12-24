@@ -22,7 +22,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_optional_execution_snapshot_does_not_replace_execution_failure():
-    from taichi_forge.graph._trial_observations import _execution_boundary
+    from taichi_forge.graph._control_flow._trial_observations import _execution_boundary
 
     def unavailable():
         raise RuntimeError("external executor cannot expose a route")
@@ -36,7 +36,7 @@ def test_optional_execution_snapshot_does_not_replace_execution_failure():
 @pytest.mark.parametrize("failure_phase", (None, "materialization", "objective", "observation", "cleanup", "protocol"))
 def test_trial_boundary_evidence_survives_each_failure_without_inventing_memory(failure_phase):
     from compileiq.forge_support import TrialCleanupV2, TrialFailureV2, TrialOutcomeV2
-    from taichi_forge.graph._trial_observations import _PROVENANCE_KEY, _boundary_markdown, _trial_boundaries
+    from taichi_forge.graph._control_flow._trial_observations import _PROVENANCE_KEY, _boundary_markdown, _trial_boundaries
 
     events = []
     recipe = SimpleNamespace(planned_physical_id="planned", recipe_id="recipe")

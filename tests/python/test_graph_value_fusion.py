@@ -13,7 +13,7 @@ from taichi_forge.graph._graph import (
     _GraphSpec,
     gen_cpp_kernel,
 )
-from taichi_forge.graph._segmented_reduce_kernels import reduction_kernel
+from taichi_forge.graph._operators._segmented_reduce_kernels import reduction_kernel
 from taichi_forge.lang import impl
 from tests import test_utils
 

@@ -8,7 +8,7 @@ Only the expanded plan/code are deployed, never this registry or Python calls.
 from dataclasses import dataclass
 
 from taichi_forge._lib import core as _ti_core
-from taichi_forge.algorithms._consecutive_definition import unique_helper
+from taichi_forge.algorithms._operations._consecutive_definition import unique_helper
 
 
 @dataclass(frozen=True)

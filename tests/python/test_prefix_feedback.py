@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.algorithms import _providers
+from taichi_forge.algorithms._planning import _providers
 from tests import test_utils
 
 

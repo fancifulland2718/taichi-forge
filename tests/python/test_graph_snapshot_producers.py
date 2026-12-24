@@ -3,7 +3,7 @@
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph import _instances
+from taichi_forge.graph._execution import _instances
 from tests import test_utils
 
 

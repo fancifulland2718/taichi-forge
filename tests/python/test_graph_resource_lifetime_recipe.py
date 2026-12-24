@@ -239,7 +239,7 @@ def test_resource_usage_components_compose_and_have_actual_distinct_pool_topolog
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_resource_recipe_fork_search_and_fresh_definition_resolve(monkeypatch):
-    from taichi_forge.graph import _trial_observations
+    from taichi_forge.graph._control_flow import _trial_observations
 
     definition = _definition(groups=1)
     providers = _providers()

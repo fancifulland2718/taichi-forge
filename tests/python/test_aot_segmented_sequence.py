@@ -105,7 +105,7 @@ def test_segmented_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_segmented_sequence_shared_workspace_and_cold_export(tmp_path, monkeypatch):
-    from taichi_forge.algorithms._segmented_definition import SegmentedDefinition
+    from taichi_forge.algorithms._operations._segmented_definition import SegmentedDefinition
 
     def no_redefine(*args, **kwargs):
         raise AssertionError("Equivalent segmented requests must reuse the frozen definition")

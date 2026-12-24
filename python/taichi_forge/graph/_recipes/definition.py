@@ -485,7 +485,7 @@ class GraphDefinition:
         Publish bindings on the materialized executor to amortize preparation.
         Binding-specific shape, alias and lifetime checks still occur there.
         """
-        from taichi_forge.graph._execution_selection import select_execution_recipe
+        from taichi_forge.graph._execution._execution_selection import select_execution_recipe
 
         return select_execution_recipe(self, queue=queue, binding_reuse=binding_reuse)
 

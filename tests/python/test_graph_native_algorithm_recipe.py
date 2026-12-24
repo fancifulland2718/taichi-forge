@@ -127,7 +127,7 @@ def test_graph_native_segmented_scan_materializes_complete_domain(
                     "strategy"
                 ]
                 if strategy == "global_scan_segment_correction":
-                    from taichi_forge.graph._retained_scan import RetainedScanRecording
+                    from taichi_forge.graph._operators._retained_scan import RetainedScanRecording
 
                     def reject_host_provider(*_args, **_kwargs):
                         raise AssertionError("retained scan replay entered a host provider")
@@ -186,7 +186,7 @@ def test_graph_native_segmented_scan_materializes_complete_domain(
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 @pytest.mark.parametrize("dtype,inclusive", ((ti.i32, False), (ti.u32, True)))
 def test_retained_global_scan_survives_arena_growth_clear_and_preserves_padding(dtype, inclusive):
-    from taichi_forge.graph._retained_scan import scan_workspace_bytes
+    from taichi_forge.graph._operators._retained_scan import scan_workspace_bytes
 
     # More than two hierarchy levels, empty segments, modular overflow, and
     # unused capacity exercise the real scan/correction/lifetime contract.

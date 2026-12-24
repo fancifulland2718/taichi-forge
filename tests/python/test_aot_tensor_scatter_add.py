@@ -30,7 +30,7 @@ class _Parent(NativeGraphNode, NativeGraphExecutable):
 @pytest.mark.parametrize("case", ["matrix", "vector64", "wide_integer"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, cpu_max_num_threads=4)
 def test_tensor_scatter_add_cold_warm_parent_mutation_and_gradient(tmp_path, case, monkeypatch):
-    from taichi_forge.algorithms._primitive_definitions import ScatterAddDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import ScatterAddDefinition
     from taichi_forge.graph._native_definition import NativeOperationBinding
 
     vector = case == "vector64"

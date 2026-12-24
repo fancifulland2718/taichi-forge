@@ -15,7 +15,7 @@ from tests import test_utils
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_scan_definition_is_shared_and_replay_stays_direct(monkeypatch):
     from taichi_forge.algorithms import _algorithms as algorithms
-    from taichi_forge.algorithms._primitive_definitions import ScanDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import ScanDefinition
     from taichi_forge.graph._native_definition import NativeDefinition
 
     values = ti.ndarray(ti.i32, 17)

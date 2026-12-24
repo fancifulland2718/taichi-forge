@@ -115,7 +115,7 @@ def test_prepared_sort_cold_binding_stability_and_graph(storage, monkeypatch):
     physical_id = plan.report()["physical_plan_id"]
 
     # Execution must not rebuild Python storage descriptors or call public sort.
-    import taichi_forge.algorithms._prepared_primitive as prepared
+    import taichi_forge.algorithms._prepared._prepared_primitive as prepared
 
     def unexpected(*args, **kwargs):
         raise AssertionError("cold preparation repeated in steady execution")

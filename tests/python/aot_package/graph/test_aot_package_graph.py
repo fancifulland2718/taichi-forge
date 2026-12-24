@@ -977,7 +977,7 @@ class Model:
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_package_graph_shares_jit_pacer_and_completion_sets(tmp_path, monkeypatch):
-    from taichi_forge.graph._submission import _new_submission_lane
+    from taichi_forge.graph._execution._submission import _new_submission_lane
     from taichi_forge.lang import impl
     from taichi_forge.lang.exception import TaichiRuntimeError
     from taichi_forge_runtime.aot import CompletionSet

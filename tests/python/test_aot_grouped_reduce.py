@@ -40,7 +40,7 @@ def test_f32_indexed_add_contention_and_overwrite():
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, cpu_max_num_threads=4
 )
 def test_grouped_reduce_sequence_runtime_only_and_borrowed(tmp_path, monkeypatch):
-    from taichi_forge.algorithms._primitive_definitions import GroupedReduceDefinition
+    from taichi_forge.algorithms._planning._primitive_definitions import GroupedReduceDefinition
     from taichi_forge.graph._native_definition import NativeOperationBinding
 
     module = ti.aot.Module()

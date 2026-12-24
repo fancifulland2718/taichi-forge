@@ -177,7 +177,7 @@ class PreparedRasterDraw:
 
     def _export_aot_preparation(self, context):
         """Lower device preparation only; the caller must also export the draw."""
-        from taichi_forge.graph._lowering_calls import lower_array_template_call
+        from taichi_forge.graph._lowering.calls import lower_array_template_call
         from taichi_forge.lang.exception import TaichiRuntimeError
 
         if self.has_host_upload:
@@ -201,7 +201,7 @@ class PreparedRasterDraw:
         return buffers
 
     def _kernel(self, kernel, *args):
-        from taichi_forge.graph._lowering_calls import freeze_array_template_call
+        from taichi_forge.graph._lowering.calls import freeze_array_template_call
 
         # Compilation and allocation must finish before Graph.submit's batch.
         self._compiled_updates.append(freeze_array_template_call(kernel, args))

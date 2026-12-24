@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from contextlib import contextmanager
 from typing import Callable, Dict, Tuple
 
-from taichi_forge.algorithms._primitive_capabilities import (
+from taichi_forge.algorithms._planning._primitive_capabilities import (
     primitive_ad_capability,
 )
 from taichi_forge.lang import impl
@@ -146,7 +146,7 @@ def native_autodiff_method(
 
 
 def policy_entry_point(kind):
-    from taichi_forge.algorithms._primitive_capabilities import primitive_capability
+    from taichi_forge.algorithms._planning._primitive_capabilities import primitive_capability
 
     return primitive_capability(kind).entry_points[0] + "()"
 

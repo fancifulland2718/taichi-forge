@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph import _dispatch
+from taichi_forge.graph._construction import _dispatch
 from taichi_forge._lib import core as ti_core
 from taichi_forge.graph import _graph as graph_impl
 from taichi_forge.graph._ir import InternalNdarrayRequirement

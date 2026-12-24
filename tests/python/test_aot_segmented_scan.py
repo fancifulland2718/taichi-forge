@@ -34,7 +34,7 @@ def consume(artifact, kind):
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_retained_scan_native_extent_alias_and_retirement(tmp_path):
-    from taichi_forge.graph._retained_scan import scan_workspace_bytes
+    from taichi_forge.graph._operators._retained_scan import scan_workspace_bytes
 
     module = ti.aot.Module()
     for dtype in (ti.i32, ti.u32):

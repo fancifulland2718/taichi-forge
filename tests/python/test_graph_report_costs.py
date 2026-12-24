@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from taichi_forge.graph._report_costs import (
+from taichi_forge.graph._reporting._report_costs import (
     _cost_evidence,
     _cost_observations,
     _cost_profiles,
@@ -13,7 +13,7 @@ from taichi_forge.graph._report_costs import (
     _separate_cost_metrics,
 )
 from taichi_forge.graph._reuse import GraphEvaluationContract
-from taichi_forge.graph._report_measurements import (
+from taichi_forge.graph._reporting._report_measurements import (
     _metric_definitions,
     _measurement_definitions,
     _measurement_markdown,
@@ -156,8 +156,8 @@ def test_cost_sources_are_projected_without_inferring_a_clock_or_adding_objectiv
 
 
 def test_search_ledger_keeps_failed_unselected_and_prior_trials_without_summing_overlaps():
-    from taichi_forge.graph._report_costs import _search_cost_ledger, _search_cost_markdown
-    from taichi_forge.graph._trial_observations import _PROVENANCE_KEY
+    from taichi_forge.graph._reporting._report_costs import _search_cost_ledger, _search_cost_markdown
+    from taichi_forge.graph._control_flow._trial_observations import _PROVENANCE_KEY
 
     def record(recipe, index, failed, timings):
         return {
@@ -250,7 +250,7 @@ def test_break_even_does_not_invent_usable_savings(case, expected):
 
 
 def test_overlap_and_single_samples_are_reported_not_converted_to_an_adoption_gate():
-    from taichi_forge.graph._report_context import _cost_markdown
+    from taichi_forge.graph._reporting._report_context import _cost_markdown
 
     observations = {"baseline": _samples(((1, 2, 7), (1, 2, 13))), "candidate": _samples(((31, 2, 8),))}
     result = _cost_evidence(_candidate(), _candidate("baseline"), {"wall": _PROFILE}, observations)["wall"][
@@ -266,7 +266,7 @@ def test_overlap_and_single_samples_are_reported_not_converted_to_an_adoption_ga
 
 
 def test_human_context_keeps_unknown_provider_fields_and_groups_equal_physical_tasks():
-    from taichi_forge.graph._report_context import _context_markdown
+    from taichi_forge.graph._reporting._report_context import _context_markdown
 
     context = {
         "workload": None,
@@ -301,7 +301,7 @@ def test_human_context_keeps_unknown_provider_fields_and_groups_equal_physical_t
 
 
 def test_provider_preparation_rendering_preserves_scope_without_inventing_lifecycle_costs():
-    from taichi_forge.graph._report_context import _cost_markdown, _provider_preparation_markdown
+    from taichi_forge.graph._reporting._report_context import _cost_markdown, _provider_preparation_markdown
 
     observation = {
         "host_setup_seconds": 0.0125,

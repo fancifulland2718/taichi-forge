@@ -1,7 +1,7 @@
 import pytest
 
 import taichi_forge as ti
-from taichi_forge.graph import _control
+from taichi_forge.graph._control_flow import _control
 from taichi_forge.graph import _graph as graph_impl
 from taichi_forge.graph._native import ProviderOwnedNdarrayBinding
 from taichi_forge.lang.exception import TaichiRuntimeError
