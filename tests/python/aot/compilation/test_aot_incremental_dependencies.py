@@ -9,6 +9,65 @@ import pytest
 import taichi_forge as ti
 
 
+def test_publication_projects_live_calls_and_missing_resource_proofs(tmp_path, monkeypatch):
+    import zipfile
+    from taichi_forge_build import _value_functions as values
+    from taichi_forge_build._unified_relink import View, load_dependency_rows
+
+    source = tmp_path / "src"
+    source.mkdir()
+    name = "projected_calls"
+    (source / (name + ".py")).write_text("""import taichi_forge as ti
+@ti.real_func
+def twice(x: ti.i32) -> ti.i32:
+    return x * 2
+@ti.data_oriented
+class Model:
+    def __init__(self, enabled: bool, passes: int):
+        self.enabled = enabled
+        self.passes = passes
+        s = ti.experimental.ResourceScope(self)
+        s.static("enabled", choices=(False, True))
+        s.static("passes", choices=(0, 1))
+        s.output = s.field(ti.i32, shape=())
+        s.workspace = s.field(ti.i32, shape=()) if self.enabled else None
+    @ti.kernel
+    def step(self):
+        result = 11
+        for _ in ti.static(range(self.passes)):
+            result = self.workspace[None] + 3
+        self.output[None] = twice(result)
+""", encoding="utf8")
+    cache, out = tmp_path / "cache", tmp_path / "package"
+    ti.aot.export_package([name], out, source_root=source, files_only=True, arch=[ti.cpu],
+                          distribution={"name": name, "default": name, "exports": {name: name}},
+                          artifact_format="unified-bc-library", build_cache=cache)
+    state = json.loads((cache / "unified/latest.json").read_bytes())
+    records = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+    assert records["captures"] and records["rejections"]
+    with zipfile.ZipFile(out / "code.tcm") as archive:
+        manifest = View(out, archive).manifest
+        rows, excluded, imports = {}, set(), {}
+        routes = values.value_function_index(records, manifest, excluded, dependency_rows=rows, root_imports=imports)
+        assert load_dependency_rows(cache / "unified", state) == rows
+        assert values.value_types(routes) == state["value_types"]
+
+        projections = {}
+        for section in ("captures", "rejections"):
+            for scope, group in records[section].items():
+                for symbol, record in group.items():
+                    values.project_capture(projections, scope, symbol, record, values._payload(record))
+
+        def unexpected(record):
+            pytest.fail("A fresh projection reopened a compressed capture")
+
+        monkeypatch.setattr(values, "_payload", unexpected)
+        live, blocked, units = {}, set(), {}
+        assert values.value_function_index(records, manifest, blocked, dependency_rows=live,
+                                           root_imports=units, projections=projections) == routes
+        assert (live, blocked, units) == (rows, excluded, imports)
+
+
 def test_borrowed_producer_records_survive_aliases_and_projection_upgrade():
     from types import SimpleNamespace
     from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache

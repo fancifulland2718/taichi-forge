@@ -442,6 +442,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
+        self.call_projections = None
         self.inactive_rejection_hits = 0
         self.unreplayable_callables = set()
         self.layout_records = {}
@@ -787,8 +788,13 @@ class PackageBuildCache:
         except (KeyError, AttributeError, OSError, ValueError, TypeError, TaichiCompilationError):
             return
         digest = _capture_digest(scope.key, "missing", compressed)
-        self.rejections.setdefault(scope.key, {})[digest] = dict(
-            object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+        record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+        self.rejections.setdefault(scope.key, {})[digest] = record
+        if self.call_projections is not None:
+            from taichi_forge_build._value_functions import project_capture
+
+            project_capture(self.call_projections, scope.key, digest, record,
+                            (context.missing_resource, facts, contract))
         return digest
 
     def reject_if_missing(self, scope, component, owner, kernel, signature, resources, layouts, *, expected=None):
@@ -867,9 +873,14 @@ class PackageBuildCache:
         # Per-object compression leaves unrelated owners opaque during lookup
         # and preserves the original declaration traversal order on recovery.
         compressed = zlib.compress(payload.encode("utf8"), 1)
-        return dict(object=base64.b64encode(compressed).decode("ascii"),
-                    digest=_capture_digest(scope_key, symbol, compressed),
-                    variant=PackageBuildCache._variant(facts))
+        record = dict(object=base64.b64encode(compressed).decode("ascii"),
+                      digest=_capture_digest(scope_key, symbol, compressed),
+                      variant=PackageBuildCache._variant(facts))
+        if self.call_projections is not None:
+            from taichi_forge_build._value_functions import project_capture
+
+            project_capture(self.call_projections, scope_key, symbol, record, (native, entry, facts))
+        return record
 
     def family_key(self, scope, fixed):
         from taichi_forge_runtime._static_values import static_key

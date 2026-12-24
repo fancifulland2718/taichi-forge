@@ -267,6 +267,8 @@ def _worker(request, *, previous_declarations=None):
             from ._package_export.compilation.helper_relink import HelperRelinker
             proofs = previous.get("value_proofs") if selection is not None and previous else None
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files, value_proofs=proofs)
+            if selection is None:
+                cache.call_projections = {}
             bodies = directory.parent / "bodies"
             if (bodies / "baseline-path").is_file():
                 cache.recover_root = _packed_root_recovery(bodies, files)
@@ -342,9 +344,19 @@ def _worker(request, *, previous_declarations=None):
         # The incremental linker merges its own selected rows with the baseline.
         dependency_rows = {} if selection is None else None
         prior_rows = load_dependency_rows(Path(cache_dir) / "unified", previous) if selection is None else None
-        value_routes = value_function_index(declarations, manifest, exclusions,
-                                            dependency_rows=dependency_rows, prior_rows=prior_rows,
-                                            root_imports=root_imports)
+        # A retry can also contain restored captures with no live projection.
+        # Their short-lived JSON trees have no cycles. Avoid repeatedly scanning
+        # the engine during this private worker phase, including on recovery.
+        automatic = gc.isenabled()
+        gc.disable()
+        try:
+            value_routes = value_function_index(declarations, manifest, exclusions,
+                                                dependency_rows=dependency_rows, prior_rows=prior_rows,
+                                                root_imports=root_imports, projections=cache.call_projections)
+        finally:
+            cache.call_projections = None
+            if automatic:
+                gc.enable()
         if dependency_rows is not None:
             rows_digest = write_dependency_rows(directory.parent, dependency_rows)
         del prior_rows, dependency_rows

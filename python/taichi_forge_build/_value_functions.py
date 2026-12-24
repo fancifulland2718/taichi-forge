@@ -12,12 +12,37 @@ from pathlib import Path
 from ._sealed_callers import _payload
 
 
+def _call_projection(scope, record, payload, capture, project, saved=None):
+    from ._unified_relink import dependency_row
+
+    facts = payload[2 if capture else 1]
+    native = json.loads(payload[0]) if capture else None
+    imports = native["imports"] if capture else None
+    uses = {".".join(ref[:2]) for *_, ref in facts["maps"]["functions"]}
+    leaves = {".".join(ref[:2]): variants for ref, _, variants in facts.get("typed_leaves", ())}
+    row = saved or (dependency_row(scope, record, payload, imports) if project else None)
+    return native["unit"] if capture else None, imports, uses - leaves.keys(), leaves, row
+
+
+def project_capture(projections, scope, symbol, record, payload):
+    """Take publication facts before compression discards the decoded capture."""
+    from ._unified_relink import dependency_key, encoded
+
+    capture = "digest" in record
+    key = dependency_key(symbol, record, capture)
+    unit, _, untyped, leaves, row = _call_projection(scope, record, payload, capture, True)
+    # Keep a compact snapshot, independent of mutable frontend objects. The
+    # dependency row already contains the ordered imports. Never pin the ABI
+    # maps or the full capture until the final manifest is available.
+    projections[key] = encoded((unit, sorted(untyped), leaves, row))
+
+
 def value_function_index(records, manifest, exclusions=None, *, dependency_rows=None, prior_rows=None,
-                         root_imports=None):
+                         root_imports=None, projections=None):
     """Record typed outlined uses at publication. Missing or inlined uses need their callers."""
     from taichi_forge_runtime.aot._package_manifest import decode_manifest
 
-    from ._unified_relink import dependency_key, dependency_row
+    from ._unified_relink import dependency_key
 
     entries = decode_manifest(dict(manifest))["entries"]
     blocked = set(records.get("unreplayable_callables", ()))
@@ -30,22 +55,24 @@ def value_function_index(records, manifest, exclusions=None, *, dependency_rows=
                 capture = section == "captures"
                 if capture and symbol not in entries:
                     continue
-                payload = _payload(record)
-                facts = payload[2 if capture else 1]
-                native = json.loads(payload[0]) if capture else None
-                imports = native["imports"] if capture else None
+                # Fold in declaration order, after the manifest selects the
+                # published symbols. Restored records may have no live projection.
+                key = dependency_key(symbol, record, capture)
+                packed = projections.get(key) if projections is not None else None
+                if packed is not None:
+                    unit, untyped, leaves, row = json.loads(packed)
+                    imports = row[3]
+                else:
+                    saved = prior_rows.get(key) if prior_rows else None
+                    unit, imports, untyped, leaves, row = _call_projection(
+                        scope, record, _payload(record), capture, dependency_rows is not None, saved
+                    )
                 if capture and root_imports is not None:
-                    unit = native["unit"]
                     if root_imports.setdefault(unit, imports) != imports:
                         raise ValueError("Conflicting imports for native root " + unit)
-                # Reuse this decode for the first incremental edit as well.
                 if dependency_rows is not None:
-                    key = dependency_key(symbol, record, capture)
-                    saved = prior_rows.get(key) if prior_rows else None
-                    dependency_rows[key] = saved or dependency_row(scope, record, payload, imports)
-                uses = {".".join(ref[:2]) for *_, ref in facts["maps"]["functions"]}
-                leaves = {".".join(ref[:2]): variants for ref, _, variants in facts.get("typed_leaves", ())}
-                blocked.update(uses - leaves.keys())
+                    dependency_rows[key] = row
+                blocked.update(untyped)
                 if capture:
                     seen.add(symbol)
                     observed = defaultdict(set)
