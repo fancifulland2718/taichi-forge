@@ -103,6 +103,25 @@ def test_unordered_sphere_pairs_reorder_and_failure():
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)
+def test_open_spheres_require_resolved_radius_sum():
+    x = np.array([[0, 0], [0.5, 0]], "f")
+    m = RadiusIndex(2, 2, 1, closed=False, unordered=True, capacity=1)
+    m.rebuild(x, np.zeros(2, "i"), np.array([0, 1], "i"))
+    r = ti.field(ti.f32, shape=2)
+    r.from_numpy(np.array([0.5, 0.0], "f"))
+    assert m.cache(radii=r) == 0
+    r[1] = 0.125
+    assert m.cache(radii=r) == 1
+    # 0.5 + 2^-60 rounds to 0.5 even in f64. Do not silently drop the pair.
+    r[1] = 2.0**-60
+    with pytest.raises(ValueError, match="unresolved"):
+        m.cache(radii=r)
+    assert visible_edges(m) == 0
+    with pytest.raises(ValueError, match="unresolved"):
+        m.check(cached=True)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
 def test_short_capacity_hides_previously_nonempty_rows():
     x = np.zeros((4, 2), "f")
     x[:, 0] = [0, 0.25, 0.5, 1.25]

@@ -198,16 +198,17 @@ class RadiusIndex:
     @ti.func
     def within(self, i, j):
         """Same-group pair predicate, also usable for a brute-force control."""
-        return self._within(i, j, ti.cast(self.radius, ti.f64))
+        return self._within(i, j, ti.cast(self.radius, ti.f64), ti.f64(0.0))
 
     @ti.func
-    def _within(self, i, j, r):
+    def _within(self, i, j, ri, rj):
         yes = 0
         eligible = ti.static(self.include_self) or i != j
         if ti.static(self.unordered):
             eligible = self.source[i] < self.source[j]
         if self.group[i] == self.group[j] and eligible:
             a, b = ti.cast(self.x[i], ti.f64), ti.cast(self.x[j], ti.f64)
+            r = ri + rj
             d = (a - b).norm_sqr()
             if ti.abs(d - r * r) > r * r * 1.0e-13:
                 yes = ti.cast(d < r * r, ti.i32)
@@ -217,7 +218,9 @@ class RadiusIndex:
                 scale = ti.cast(2.0**29 / self.width, ti.f64)
                 limit = ti.cast(r * scale, ti.i64)
                 total = ti.cast(0, ti.i64)
-                valid = ti.cast(limit, ti.f64) == r * scale
+                # The rounded sum alone can land on the lattice even if a
+                # much smaller radius was lost. Recover it by subtraction.
+                valid = ti.cast(limit, ti.f64) == r * scale and r - ti.max(ri, rj) == ti.min(ri, rj)
                 for k in ti.static(range(self.dim)):
                     if a[k] != b[k]:
                         u, v = a[k] * scale, b[k] * scale
@@ -277,8 +280,7 @@ class RadiusIndex:
             if ti.static(radii is None):
                 hit = self.accepts(i, j, bucket.cell)
             elif self.member(i, j, bucket.cell):
-                r = ti.cast(radii[i], ti.f64) + ti.cast(radii[j], ti.f64)
-                hit = self._within(i, j, r)
+                hit = self._within(i, j, ti.cast(radii[i], ti.f64), ti.cast(radii[j], ti.f64))
             if hit:
                 if ti.static(write):
                     self.ids[dst + count] = j
@@ -325,7 +327,7 @@ class RadiusIndex:
                         while mask != 0:
                             # The bits below the first hit change from 0 to 1.
                             prev = mask - ti.u32(1)
-                            local = ti.math.popcnt(prev & ~mask)
+                            local = ti.cast(ti.math.popcnt(prev & ~mask), ti.i32)
                             self.ids[dst] = self.order[bucket.begin + local]
                             mask &= prev
                             dst += 1
