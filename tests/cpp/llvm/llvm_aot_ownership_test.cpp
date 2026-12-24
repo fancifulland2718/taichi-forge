@@ -67,7 +67,7 @@ TEST(LLVMAotLaunchPolicy, ProjectsIndependentEntriesAndRoundTripsExistingWire) {
   output.finalize();
   LLVMCompiledKernel loaded_first, loaded_second;
   BinaryInputSerializer input;
-  input.initialize(output.data.data());
+  input.initialize(output.data.data(), output.data.size());
   input(loaded_first);
   input(loaded_second);
   EXPECT_EQ(cuda::make_persisted_task_launch_policy(loaded_first.tasks)->identity,

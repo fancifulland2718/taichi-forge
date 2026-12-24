@@ -34,7 +34,7 @@ class BinIoPair {
 
     T res{};
     BinaryInputSerializer is;
-    is.initialize(os.data.data());
+    is.initialize(os.data.data(), os.data.size());
     is(res);  // deserialize
 
     // This is just to make sure TextSerializer also works
@@ -82,6 +82,48 @@ TEST(Serialization, SplitStr) {
     EXPECT_EQ(kArr[i], expected[i]);
   }
 #undef STR
+}
+
+TEST(Serialization, BoundedFileAndMemoryAgree) {
+  const auto path = ::testing::TempDir() + "forge-reader-roundtrip.tcb";
+  const std::vector<uint32_t> source{13, 17, 29};
+  write_to_binary_file(source, path);
+  std::vector<uint32_t> dest;
+  EXPECT_TRUE(read_from_binary_file(dest, path));
+  EXPECT_EQ(dest, source);
+  std::ofstream(path, std::ios::binary).put('x');
+  EXPECT_FALSE(read_from_binary_file(dest, path));
+  EXPECT_EQ(dest, source);
+  std::remove(path.c_str());
+}
+
+TEST(Serialization, BoundedTransactionalRead) {
+  BinaryOutputSerializer output;
+  output.initialize();
+  const std::vector<std::string> source{"one", "two"};
+  output(source);
+  output.finalize();
+  auto data = output.data;
+  std::vector<std::string> dest{"old"};
+  for (size_t i = 0; i < data.size(); ++i) {
+    std::memcpy(data.data(), &i, sizeof(i));
+    EXPECT_FALSE(read_from_binary(dest, data.data(), i));
+    EXPECT_EQ(dest, std::vector<std::string>{"old"});
+  }
+  data = output.data;
+  size_t n = 0;
+  EXPECT_TRUE(read_from_binary(n, data.data(), data.size(), false));
+  EXPECT_EQ(n, 2);
+  BinaryInputSerializer reader;
+  ASSERT_TRUE(reader.initialize(data.data(), data.size(), 2 * sizeof(std::string) + 5));
+  std::vector<std::string> scratch;
+  EXPECT_THROW(reader(scratch), std::length_error);
+  EXPECT_TRUE(read_from_binary(dest, data.data(), data.size()));
+  EXPECT_EQ(dest, source);
+  n = size_t(-1);
+  std::memcpy(data.data() + sizeof(n), &n, sizeof(n));
+  EXPECT_FALSE(read_from_binary(dest, data.data(), data.size()));
+  EXPECT_EQ(dest, source);
 }
 
 TEST(Serialization, Basic) {

@@ -243,34 +243,16 @@ class Serializer {
 };
 
 inline std::vector<uint8_t> read_data_from_file(const std::string &fn) {
-  std::vector<uint8_t> data;
-  std::FILE *f = fopen(fn.c_str(), "rb");
-  if (f == nullptr) {
-    TI_DEBUG("Cannot open file: {}", fn);
-    return std::vector<uint8_t>();
-  }
-  if (ends_with(fn, ".zip")) {
-    std::fclose(f);
-    // Read zip file, e.g. particles.tcb.zip
+  if (ends_with(fn, ".zip"))
     return zip::read(fn);
-  } else {
-    // Read uncompressed file, e.g. particles.tcb
-    TI_ASSERT(f != nullptr);
-    std::size_t length = 0;
-    while (true) {
-      size_t limit = 1 << 8;
-      data.resize(data.size() + limit);
-      void *ptr = reinterpret_cast<void *>(&data[length]);
-      size_t length_tmp = fread(ptr, sizeof(uint8_t), limit, f);
-      length += length_tmp;
-      if (length_tmp < limit) {
-        break;
-      }
-    }
-    std::fclose(f);
-    data.resize(length);
-    return data;
-  }
+  std::ifstream input(fn, std::ios::binary | std::ios::ate);
+  if (!input || input.tellg() < 0 || input.tellg() > (1LL << 30))
+    return {};
+  std::vector<uint8_t> data(static_cast<size_t>(input.tellg()));
+  input.seekg(0);
+  if (!input.read(reinterpret_cast<char *>(data.data()), data.size()))
+    return {};
+  return data;
 }
 
 inline void write_data_to_file(const std::string &fn,
@@ -315,12 +297,7 @@ class BinarySerializer : public Serializer {
   typename std::enable_if<!writing_, bool>::type initialize(
       const std::string &fn) {
     data = read_data_from_file(fn);
-    if (data.size() == 0) {
-      return false;
-    }
-    c_data = reinterpret_cast<uint8_t *>(&data[0]);
-    head = sizeof(std::size_t);
-    return true;
+    return initialize(data.data(), data.size());
   }
 
   void write_to_file(const std::string &fn) {
@@ -363,24 +340,28 @@ class BinarySerializer : public Serializer {
   }
 
   template <bool writing_ = writing>
-  typename std::enable_if<!writing_, void>::type initialize(
-      void *raw_data,
-      std::size_t preserved_ = std::size_t(0)) {
-    if (preserved_ != 0) {
-      TI_ASSERT(raw_data == nullptr);
-      data.resize(preserved_);
-      c_data = &data[0];
-    } else {
-      TI_ASSERT(raw_data != nullptr);
-      c_data = reinterpret_cast<uint8_t *>(raw_data);
+  typename std::enable_if<!writing_, bool>::type initialize(
+      const void *raw_data, size_t length, size_t budget = size_t{1} << 30) {
+    head = preserved = 0;
+    assets.clear();
+    remaining_ = budget;
+    c_data = static_cast<uint8_t *>(const_cast<void *>(raw_data));
+    if (!c_data || length < sizeof(size_t))
+      return false;
+    preserved = length;
+    if (retrieve_length() != length) {
+      preserved = 0;
+      return false;
     }
-    head = sizeof(std::size_t);
-    preserved = 0;
+    head = sizeof(size_t);
+    return true;
   }
 
-  template <bool writing_ = writing>
-  typename std::enable_if<!writing_, std::size_t>::type retrieve_length() {
-    return *reinterpret_cast<std::size_t *>(c_data);
+  size_t retrieve_length() const {
+    size_t length;
+    require(sizeof(length), preserved);
+    std::memcpy(&length, c_data, sizeof(length));
+    return length;
   }
 
   void finalize() {
@@ -406,6 +387,33 @@ class BinarySerializer : public Serializer {
   }
 
  private:
+  size_t remaining_ = 0;
+
+  static void require(size_t count, size_t available) {
+    if (count > available)
+      throw std::length_error("Invalid binary size or allocation limit");
+  }
+
+  const uint8_t *take(size_t bytes) {
+    require(head, preserved);
+    require(bytes, preserved - head);
+    head += bytes;
+    return c_data + (head - bytes);
+  }
+
+  void charge(size_t count, size_t width) {
+    require(count, remaining_ / width);
+    remaining_ -= count * width;
+  }
+
+  size_t count(size_t width) {
+    size_t n;
+    process(n);
+    require(n, size_t{1} << 26);
+    charge(n, width);
+    return n;
+  }
+
   // std::string
   void process(const std::string &val_) {
     auto &val = get_writable(val_);
@@ -413,9 +421,8 @@ class BinarySerializer : public Serializer {
       std::vector<char> val_vector(val.begin(), val.end());
       this->process(val_vector);
     } else {
-      std::vector<char> val_vector;
-      this->process(val_vector);
-      val = std::string(val_vector.begin(), val_vector.end());
+      const auto n = count(1);
+      val.assign(reinterpret_cast<const char *>(take(n)), n);
     }
   }
 
@@ -427,17 +434,12 @@ class BinarySerializer : public Serializer {
         this->process(val[i]);
       }
     } else {
-      // TODO: why do I have to let it write to tmp, otherwise I get Sig Fault?
-      // Take care of std::vector<bool> ...
-      using Traw = typename type::remove_cvref_t<T>;
-      std::vector<
-          std::conditional_t<std::is_same<Traw, bool>::value, uint8, Traw>>
-          tmp(n);
-      for (std::size_t i = 0; i < n; i++) {
-        this->process(tmp[i]);
-      }
-      std::memcpy(const_cast<typename std::remove_cv<T>::type *>(val), &tmp[0],
-                  sizeof(tmp[0]) * tmp.size());
+      auto &dest = get_writable(val);
+      if constexpr (is_elementary_type_v<T> && !std::is_same_v<T, bool>)
+        std::memcpy(dest, take(sizeof(val)), sizeof(val));
+      else
+        for (auto &item : dest)
+          process(item);
     }
   }
 
@@ -465,10 +467,11 @@ class BinarySerializer : public Serializer {
         std::memcpy(&data[head], &val, sizeof(T));
       }
     } else {
-      // get_writable(val) =
-      //    *reinterpret_cast<typename std::remove_reference<T>::type *>(
-      //        &c_data[head]);
-      std::memcpy(&get_writable(val), &c_data[head], sizeof(T));
+      const auto *src = take(sizeof(T));
+      if constexpr (std::is_same_v<T, bool>)
+        require(*src, 1);
+      std::memcpy(&get_writable(val), src, sizeof(T));
+      return;
     }
     head += sizeof(T);
   }
@@ -494,6 +497,7 @@ class BinarySerializer : public Serializer {
       std::size_t original_addr;
       this->process(original_addr);
       if (original_addr != 0) {
+        charge(1, sizeof(T) + 64);
         val = std::make_unique<T>();
         assets.insert(std::make_pair(original_addr, val.get()));
         this->process(*val);
@@ -525,6 +529,7 @@ class BinarySerializer : public Serializer {
       this->process(name);
       this->process(original_addr);
       if (original_addr != 0) {
+        charge(1, sizeof(T) + 64);
         val = create_instance_unique<T>(name);
         assets.insert(std::make_pair(original_addr, val.get()));
         val->binary_io(nullptr, *this);
@@ -551,7 +556,8 @@ class BinarySerializer : public Serializer {
       std::size_t val_ptr = 0;
       this->process(val_ptr);
       if (val_ptr != 0) {
-        TI_ASSERT(assets.find(val_ptr) != assets.end());
+        if (assets.find(val_ptr) == assets.end())
+          throw std::invalid_argument("Unknown serialized pointer");
         val = reinterpret_cast<typename std::remove_pointer<T>::type *>(
             assets[val_ptr]);
       }
@@ -587,15 +593,25 @@ class BinarySerializer : public Serializer {
   template <typename T>
   void process(const std::vector<T> &val_) {
     auto &val = get_writable(val_);
-    if (writing) {
-      this->process(val.size());
+    if constexpr (writing) {
+      process(val.size());
+      for (size_t i = 0; i < val.size(); ++i)
+        process(val[i]);
     } else {
-      std::size_t n = 0;
-      this->process(n);
-      val.resize(n);
-    }
-    for (std::size_t i = 0; i < val.size(); i++) {
-      this->process(val[i]);
+      const size_t n = count(sizeof(T));
+      if constexpr (is_elementary_type_v<T> && !std::is_same_v<T, bool>) {
+        const auto *src = take(n * sizeof(T));
+        val.resize(n);
+        if (n)
+          std::memcpy(val.data(), src, n * sizeof(T));
+      } else {
+        val.clear();
+        for (size_t i = 0; i < n; ++i) {
+          T item{};
+          process(item);
+          val.emplace_back(std::move(item));
+        }
+      }
     }
   }
 
@@ -652,10 +668,9 @@ class BinarySerializer : public Serializer {
     } else {
       auto &wval = get_writable(val);
       wval.clear();
-      std::size_t n = 0;
-      this->process(n);
-      for (std::size_t i = 0; i < n; i++) {
-        typename M::value_type record;
+      const size_t n = count(sizeof(typename M::value_type) + 64);
+      for (size_t i = 0; i < n; i++) {
+        std::pair<typename M::key_type, typename M::mapped_type> record{};
         this->process(record);
         wval.insert(std::move(record));
       }
@@ -951,25 +966,28 @@ bool read_from_binary(T &t,
                       const void *bin,
                       std::size_t len,
                       bool match_all = true) {
-  BinaryInputSerializer reader;
-  reader.initialize(const_cast<void *>(bin));
-  if (len != reader.retrieve_length()) {
+  try {
+    BinaryInputSerializer reader;
+    if (!reader.initialize(bin, len))
+      return false;
+    T result{};
+    reader(result);
+    if (match_all && reader.head != len)
+      return false;
+    if constexpr (std::is_array_v<T>)
+      std::move(std::begin(result), std::end(result), std::begin(t));
+    else
+      t = std::move(result);
+    return true;
+  } catch (const std::exception &) {
     return false;
   }
-  reader(t);
-  auto head = reader.head;
-  return match_all ? head == len : head <= len;
 }
 
 template <typename T>
 bool read_from_binary_file(T &t, const std::string &file_name) {
-  BinaryInputSerializer reader;
-  if (!reader.initialize(file_name)) {
-    return false;
-  }
-  reader(t);
-  reader.finalize();
-  return true;
+  const auto data = read_data_from_file(file_name);
+  return read_from_binary(t, data.data(), data.size());
 }
 
 template <typename T>

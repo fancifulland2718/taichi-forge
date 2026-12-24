@@ -390,7 +390,7 @@ TEST(HostRangeBounds, CompositeProgramsCheckArithmeticAndMutableInputs) {
   output(range);
   output.finalize();
   BinaryInputSerializer input;
-  input.initialize(output.data.data());
+  input.initialize(output.data.data(), output.data.size());
   input(decoded);
   EXPECT_EQ(range.host_launch, decoded.host_launch);
 }
@@ -506,7 +506,7 @@ TEST(HostRangeBounds, CodecAndCloneRetainTheFrozenProof) {
   output(bounds);
   output.finalize();
   BinaryInputSerializer input;
-  input.initialize(output.data.data());
+  input.initialize(output.data.data(), output.data.size());
   RangeForBounds decoded;
   input(decoded);
   ASSERT_TRUE(decoded.host_launch);
@@ -688,7 +688,7 @@ TEST(RangeForBounds, SharedCodecPreservesSignedAndUnknownSources) {
     output.finalize();
     RangeForBounds decoded;
     BinaryInputSerializer input;
-    input.initialize(output.data.data());
+    input.initialize(output.data.data(), output.data.size());
     input(decoded);
     EXPECT_TRUE(decoded.valid());
     EXPECT_EQ(decoded.begin.kind, original.begin.kind);
@@ -736,7 +736,7 @@ TEST(RangeForBounds, BackendManifestsProjectTheSameCompiledFacts) {
     task_output(llvm_task);
     task_output.finalize();
     BinaryInputSerializer task_input;
-    task_input.initialize(task_output.data.data());
+    task_input.initialize(task_output.data.data(), task_output.data.size());
     OffloadedTask decoded_task;
     task_input(decoded_task);
     EXPECT_EQ(decoded_task.range_bounds->begin.value, -9);
@@ -780,7 +780,7 @@ TEST(RangeForBounds, LlvmRangeProofSurvivesCodecAndChecksPhysicalContract) {
   output(task);
   output.finalize();
   BinaryInputSerializer input;
-  input.initialize(output.data.data());
+  input.initialize(output.data.data(), output.data.size());
   OffloadedTask decoded;
   input(decoded);
   EXPECT_EQ(decoded.device_range_dispatch_version, 1);
