@@ -7,6 +7,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/SourceMgr.h"
 #include "taichi/codegen/llvm/forward_private_values.h"
+#include "taichi/codegen/llvm/forward_private_vector_lanes.h"
 
 namespace taichi::lang::LLVM {
 
@@ -198,6 +199,98 @@ TEST(ForwardPrivateValues, ForwardsOnlyProvenPrivateFrameMembers) {
   count = guard.getInstructionCount();
   forward_private_values(guard, true);
   EXPECT_EQ(guard.getInstructionCount(), count);
+  EXPECT_FALSE(llvm::verifyModule(*module));
+}
+
+TEST(ForwardPrivateValues, PublishesVectorLanesWithoutPrivateMemory) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define float @constructed(float %x, float %y, i1 %take) {
+      %v = alloca <2 x float>
+      %a = insertelement <2 x float> poison, float %x, i32 0
+      %b = insertelement <2 x float> %a, float %y, i32 1
+      store <2 x float> %b, ptr %v
+      br i1 %take, label %left, label %right
+    left:
+      %first = load float, ptr %v
+      ret float %first
+    right:
+      %p = getelementptr float, ptr %v, i32 1
+      %second = load float, ptr %p
+      ret float %second
+    }
+    define i32 @computed(ptr %data) {
+      %v = alloca <3 x i32>
+      %input = load <3 x i32>, ptr %data
+      store <3 x i32> %input, ptr %v
+      store <3 x i32> zeroinitializer, ptr %data
+      %p = getelementptr i32, ptr %v, i32 2
+      %a = load i32, ptr %p
+      %b = load i32, ptr %p
+      %c = add i32 %a, %b
+      ret i32 %c
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &constructed = *module->getFunction("constructed");
+  forward_private_vector_lanes(constructed);
+  ASSERT_EQ(constructed.getInstructionCount(), 3u);
+  EXPECT_EQ(std::next(constructed.begin())->getTerminator()->getOperand(0),
+            constructed.getArg(0));
+  EXPECT_EQ(constructed.back().getTerminator()->getOperand(0),
+            constructed.getArg(1));
+  auto &computed = *module->getFunction("computed");
+  forward_private_vector_lanes(computed);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  ASSERT_EQ(computed.getInstructionCount(), 5u);
+  auto &block = computed.getEntryBlock();
+  auto *sum = llvm::cast<llvm::BinaryOperator>(block.getTerminator()->getOperand(0));
+  auto *lane = llvm::cast<llvm::ExtractElementInst>(sum->getOperand(0));
+  EXPECT_EQ(lane, sum->getOperand(1));
+  EXPECT_EQ(lane->getVectorOperand(), &block.front());
+  EXPECT_EQ(llvm::cast<llvm::ConstantInt>(lane->getIndexOperand())->getZExtValue(), 2u);
+}
+
+TEST(ForwardPrivateValues, RejectsPartialOrObservableVectorPromotion) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    declare void @escape(ptr)
+    define i32 @guard(i32 %i, i1 %cond) {
+      %dynamic = alloca <2 x i32>
+      %escaped = alloca <2 x i32>
+      %volatile = alloca <2 x i32>
+      %atomic = alloca <2 x i32>
+      %partial = alloca <2 x i32>
+      %join = alloca <2 x i32>
+      store <2 x i32> zeroinitializer, ptr %dynamic
+      store <2 x i32> zeroinitializer, ptr %escaped
+      store <2 x i32> zeroinitializer, ptr %volatile
+      store <2 x i32> zeroinitializer, ptr %atomic
+      store <2 x i32> zeroinitializer, ptr %partial
+      %d = getelementptr i32, ptr %dynamic, i32 %i
+      %u = load i32, ptr %dynamic
+      %v = load i32, ptr %d
+      %p = getelementptr i32, ptr %escaped, i32 1
+      call void @escape(ptr %p)
+      %w = load volatile i32, ptr %volatile
+      %a = load atomic i32, ptr %atomic monotonic, align 4
+      store i32 %i, ptr %partial
+      br i1 %cond, label %write, label %merge
+    write:
+      store <2 x i32> zeroinitializer, ptr %join
+      br label %merge
+    merge:
+      %r = load i32, ptr %join
+      ret i32 %r
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("guard");
+  auto count = fn.getInstructionCount();
+  forward_private_vector_lanes(fn);
+  EXPECT_EQ(fn.getInstructionCount(), count);
   EXPECT_FALSE(llvm::verifyModule(*module));
 }
 

@@ -718,6 +718,8 @@ class KernelReader {
   ExactProductMode product_mode_;
   std::unordered_map<const llvm::AllocaInst *, bool> ordered_product_sums_;
   std::unordered_map<const llvm::Value *, Stmt *> values_;
+  const llvm::Instruction *last_projection_{nullptr};
+  Stmt *projection_storage_{nullptr};
   std::unordered_set<const BB *> visited_;
   std::unordered_map<BB *, unsigned> block_order_;
   std::vector<BB *> range_latches_;
@@ -1557,9 +1559,17 @@ class KernelReader {
         }
         if (source->is<MatrixOfMatrixPtrStmt>())
           return block.push_back<MatrixPtrStmt>(source, arg(1));
-        auto *storage = block.push_back<AllocaStmt>(scalar_type(inst.getOperand(0)->getType()));
-        block.push_back<LocalStoreStmt>(storage, source);
-        auto *lane = block.push_back<MatrixPtrStmt>(storage, arg(1));
+        // Adjacent projections of one SSA vector can share its read-only
+        // local snapshot. Never reuse storage across blocks or other sources.
+        auto *previous = inst.getPrevNode();
+        if (!previous || previous != last_projection_ ||
+            previous->getOperand(0) != inst.getOperand(0) ||
+            projection_storage_->parent != &block) {
+          projection_storage_ = block.push_back<AllocaStmt>(scalar_type(inst.getOperand(0)->getType()));
+          block.push_back<LocalStoreStmt>(projection_storage_, source);
+        }
+        last_projection_ = &inst;
+        auto *lane = block.push_back<MatrixPtrStmt>(projection_storage_, arg(1));
         return block.push_back<LocalLoadStmt>(lane);
       }
       case I::BitCast:

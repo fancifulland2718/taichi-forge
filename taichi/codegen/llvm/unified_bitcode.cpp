@@ -1,5 +1,6 @@
 #include "taichi/codegen/llvm/unified_bitcode.h"
 #include "taichi/codegen/llvm/forward_private_values.h"
+#include "taichi/codegen/llvm/forward_private_vector_lanes.h"
 
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -156,6 +157,7 @@ void simplify_private_computations(llvm::Module &module) {
     else
       llvm::cast<llvm::StoreInst>(access)->setVolatile(false);
   }
+  forward_private_vector_lanes(entry);
 }
 
 std::string serialize(llvm::Module &module, bool simplify,

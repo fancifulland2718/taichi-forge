@@ -3966,6 +3966,55 @@ def test_unified_inspects_nested_descriptor_forwarding(tmp_path):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_vector_lanes_preserve_snapshots(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    vec = ti.types.vector(3, ti.i32)
+
+    @ti.real_func
+    def project(v: vec, scale: ti.i32) -> ti.i32:
+        a = v * scale
+        b = v + ti.Vector([3, 5, 7])
+        return a[2] - a[0] + b[1] * 2 + a[2]
+
+    @ti.kernel
+    def step(values: ti.types.ndarray(vec, 1), out: ti.types.ndarray(ti.i32, 1), mode: ti.i32):
+        for i in out:
+            original = values[i]
+            values[i] = ti.Vector([0, 0, 0])
+            if mode:
+                out[i] = project(original, 3) + original[0]
+            else:
+                out[i] = original[1] - project(original, 2)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "lanes.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (19,), element_shape=(3,))) as values, closing(
+            runtime.ndarray("i32", (19,))
+        ) as out:
+            for batch, mode in enumerate((1, 0, 1)):
+                inputs = np.arange(57, dtype=np.int32).reshape(19, 3) - batch * 11
+                values.from_numpy(inputs)
+                bound = kernel.bind(values, out, Scalar("i32", mode))
+                with bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                x, y, z = inputs.T
+                p = (2 * z - x) * (3 if mode else 2) + (y + 5) * 2
+                np.testing.assert_array_equal(out.to_numpy(), p + x if mode else y - p)
+                np.testing.assert_array_equal(values.to_numpy(), np.zeros_like(inputs))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
     from contextlib import closing
 
