@@ -78,6 +78,46 @@ True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调
 运行 `python benchmarks/torch_cuda_exchange.py` 可按相同完成边界对照同步 Host、设备串行、
 手写事件与预绑定周期。
 
+### 重建后复用交换声明
+
+运行 `python -m taichi_forge.examples.graph.torch_rebind`，对比普通内核的 SoA 实例和重建运行时后
+容量更大的 AoS 实例。声明只保存成员列宽、世界顺序、控制时序和槽数，不持有 Field、回调、绑定、流或设备缓冲。
+
+```python
+spec = ti.interop.TorchCudaExchangeSpec(
+    observations={"q": 2, "v": 2}, commands={"force": 2},
+    worlds=(5, 1, 3), period=4, delay=2,
+)
+with spec.bind(
+    observations={"v": state.velocity, "q": state.position},
+    commands={"force": force}, graph=True,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+传入的成员名必须与声明完全一致。绑定时即使调换字典顺序，视图仍按声明顺序排列。
+每次绑定都重新校验当前 Field 的类型、尺寸、布局、别名、寿命和世界范围。
+容量可以改变，所有已声明的世界编号仍须有效。执行器自行提交整组命令时，用 `apply=apply_controls` 替换命令 Field 映射。
+
+| 变化 | 处理方式 |
+| --- | --- |
+| 同一份有效存储上切换物理执行方式 | 保留交换和待生效命令，应用负责维持所属流顺序与物理接受规则。 |
+| 仅部分世界结束 | 报告局部复位，其他命令和接受步号仍有效。 |
+| 交换 Field 所在的树退役 | 该绑定停止推进，归还借用并关闭。若退役的是读者输出，请在下次采样前换用新读者。 |
+| 重建运行时、布局或存储 | 完成需要保留的工作，在拆除前关闭交换，重新绑定新 Field。依赖原资源的流、策略、读者和物理回调也要重新创建。 |
+
+每次绑定都从第零步、全零代次和空队列开始，不能续接在途回合。`drain()` 等待已提交的工作，
+不会让排队命令生效。关闭会丢弃待生效命令。不同绑定有各自的队列，若访问同一求解器，仍由应用安排顺序。
+
+`graph=False` 选择普通传输内核，`graph=True` 选择预绑定 JIT Graph。
+`prepare_cycle` 预先绑定 Python 控制循环。两者都不创建 `Graph.prepare` 独立执行域，也不加载 AOT 模块。
+其他模式值和非 CUDA 运行时会被拒绝。
+
+读者未通过校验时，报错会标出内核名及编译器提供的访问分析阻碍原因。
+在示例的三行输出上，直接遍历输出 Field 会得到不透明的访问摘要。
+示例改用明确的三行范围与静态两列。两种执行方式都在采样前完成相同的只读校验。
+
 ### 应用报告复位与接收命令
 
 运行 `python -m taichi_forge.examples.graph.torch_episodes` 可复现采样后、命令生效前的局部超时。

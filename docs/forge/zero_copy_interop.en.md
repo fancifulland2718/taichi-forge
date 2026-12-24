@@ -94,6 +94,56 @@ kernels. AOT plans, Vulkan and CUDA Graph capture are outside this interface.
 Run `python benchmarks/torch_cuda_exchange.py` to compare synchronized Host,
 resident serial, manual events and the prepared cycle with identical boundaries.
 
+### Reuse one declaration after a rebuild
+
+Run `python -m taichi_forge.examples.graph.torch_rebind` to compare an ordinary
+SoA run with a larger AoS run after a runtime reset. The same declaration
+describes the column counts, row order, timing and slot counts. It contains
+no Fields, callbacks, bindings, streams or device buffers.
+
+```python
+spec = ti.interop.TorchCudaExchangeSpec(
+    observations={"q": 2, "v": 2}, commands={"force": 2},
+    worlds=(5, 1, 3), period=4, delay=2,
+)
+with spec.bind(
+    observations={"v": state.velocity, "q": state.position},
+    commands={"force": force}, graph=True,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+Supply the exact member names. Views follow declaration order regardless of
+mapping order at binding. Each binding checks current Field types, extents,
+layout, aliases, lifetimes and world range. A different capacity works if all
+declared worlds still fit. For an actuator that owns the transaction, supply
+`apply=apply_controls` in place of the command Fields.
+
+| Change | Action |
+| --- | --- |
+| Application selects a different physics path over the same live storage | Keep the exchange and its pending commands. The application must preserve owner-stream order and physics acceptance. |
+| Only a subset of worlds ends | Report a local reset. Other commands and the accepted tick stay live. |
+| A Field tree retires | Stop advancing that binding. Return outstanding leases and close it. A retired reader output requires a new reader before the next sample. |
+| New Program, layout or storage | Finish required work, close before teardown and bind fresh Fields. Recreate streams, policy or reader closures and physics callbacks that depend on old resources. |
+
+Every binding starts at tick zero with zero generations and an empty queue.
+It cannot continue an in-flight episode. `drain()` waits for submitted work
+without applying queued commands. Closing discards pending commands. Active
+bindings have independent queues but still require application ordering if
+they access the same solver.
+
+`graph=False` selects ordinary transfer kernels. `graph=True` selects
+prebound JIT Graphs. `prepare_cycle` prepares the Python control loop.
+Neither option creates an independent `Graph.prepare` execution domain or
+loads an AOT module. Other mode values and non-CUDA runtimes are rejected.
+
+When a Forge reader is rejected, the error includes its name and the
+compiler's access analysis blocker when available. In the three-row example,
+iterating over the output Field produces opaque effects. The example uses an
+explicit range over the three live rows and two static columns. The same
+read-only check runs before sampling on both paths.
+
 ### Application resets and actuator writes
 
 Run `python -m taichi_forge.examples.graph.torch_episodes` for a timeout between
