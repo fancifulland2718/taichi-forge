@@ -35,6 +35,15 @@ inline bool collect_private_accesses(
   return true;
 }
 
+inline void order_private_accesses(
+    llvm::SmallVectorImpl<llvm::Instruction *> &accesses) {
+  llvm::sort(accesses, [](llvm::Instruction *a, llvm::Instruction *b) {
+    if (a->getParent() != b->getParent())
+      return std::less<llvm::BasicBlock *>()(a->getParent(), b->getParent());
+    return a->comesBefore(b);
+  });
+}
+
 // After inlining, a helper's argument and return records can be private.
 // Resolve complete numeric fields before the reader allocates their lanes.
 // A remaining call, unsupported address calculation or observable access
@@ -146,11 +155,7 @@ inline void forward_private_values(llvm::Function &fn,
     if (!collect_private_accesses(slot, accesses))
       continue;
     // Group by block. The dominance checks below do not depend on block order.
-    llvm::sort(accesses, [](llvm::Instruction *a, llvm::Instruction *b) {
-      if (a->getParent() != b->getParent())
-        return std::less<llvm::BasicBlock *>()(a->getParent(), b->getParent());
-      return a->comesBefore(b);
-    });
+    order_private_accesses(accesses);
 
     bool nonlocal = false;
     unsigned writes = 0;

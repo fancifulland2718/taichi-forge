@@ -1,6 +1,7 @@
 #include "taichi/codegen/llvm/unified_bitcode.h"
 #include "taichi/codegen/llvm/forward_private_values.h"
 #include "taichi/codegen/llvm/forward_private_vector_lanes.h"
+#include "taichi/codegen/llvm/simplify_private_paths.h"
 
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -142,6 +143,13 @@ void simplify_private_computations(llvm::Module &module) {
   // Publish the same private value once, before any caller imports this
   // function. Keep floating point operations opaque until forwarding ends.
   forward_private_values(entry);
+  forward_private_vector_lanes(entry);
+  simplify_private_paths(entry);
+  // Forwarding exposes constants and duplicate expressions. Reuse the
+  // protected pipeline before restoring FP operations and device accesses.
+  // The assignment folds can remove whole blocks.
+  functions.invalidate(entry, llvm::PreservedAnalyses::none());
+  pipeline.run(entry, functions);
   for (auto [call, inst] : math) {
     for (unsigned i = 0; i < inst->getNumOperands(); ++i)
       inst->setOperand(i, call->getArgOperand(i + 1));
@@ -157,7 +165,6 @@ void simplify_private_computations(llvm::Module &module) {
     else
       llvm::cast<llvm::StoreInst>(access)->setVolatile(false);
   }
-  forward_private_vector_lanes(entry);
 }
 
 std::string serialize(llvm::Module &module, bool simplify,

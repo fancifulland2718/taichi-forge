@@ -8,6 +8,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "taichi/codegen/llvm/forward_private_values.h"
 #include "taichi/codegen/llvm/promote_task_locals.h"
+#include "taichi/codegen/llvm/simplify_private_paths.h"
 #include "taichi/codegen/llvm/forward_private_vector_lanes.h"
 
 namespace taichi::lang::LLVM {
@@ -354,6 +355,110 @@ TEST(ForwardPrivateValues, PromotesOnlyTaskPrivateJoinsAndLoopState) {
   auto *next = fn.back().getTerminator()->getOperand(0);
   EXPECT_EQ(iter->getIncomingValueForBlock(&loop), next);
   EXPECT_EQ(llvm::cast<llvm::Instruction>(next)->getOperand(0), iter);
+}
+
+TEST(ForwardPrivateValues, PublishesSimultaneousAssignmentsAsValues) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @swap(i1 %flip, i32 %a, i32 %b) {
+      %x = alloca i32
+      %y = alloca i32
+      store i32 %a, ptr %x
+      store i32 %b, ptr %y
+      br i1 %flip, label %update, label %join
+    update:
+      store i32 %b, ptr %x
+      store i32 %a, ptr %y
+      br label %join
+    join:
+      %l = load i32, ptr %x
+      %r = load i32, ptr %y
+      %out = sub i32 %l, %r
+      ret i32 %out
+    }
+    define i32 @loop(i1 %cond, i32 %x) {
+      %a = alloca i32
+      store i32 0, ptr %a
+      br label %body
+    body:
+      %i = load i32, ptr %a
+      %next = add i32 %i, 1
+      store i32 %next, ptr %a
+      %read = load i32, ptr %a
+      br i1 %cond, label %left, label %right
+    left:
+      store i32 %read, ptr %a
+      br label %end
+    right:
+      store i32 %x, ptr %a
+      br label %end
+    end:
+      %v = load i32, ptr %a
+      %more = icmp slt i32 %v, 16
+      br i1 %more, label %body, label %exit
+    exit:
+      ret i32 %v
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("swap");
+  auto &loop = *module->getFunction("loop");
+  simplify_private_paths(fn);
+  simplify_private_paths(loop);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  auto &diff = fn.back().front();
+  ASSERT_EQ(diff.getOpcode(), llvm::Instruction::Sub);
+  for (int i = 0; i < 2; ++i) {
+    auto *v = llvm::dyn_cast<llvm::SelectInst>(diff.getOperand(i));
+    ASSERT_NE(v, nullptr);
+    EXPECT_EQ(v->getCondition(), fn.getArg(0));
+    EXPECT_EQ(v->getTrueValue(), fn.getArg(2 - i));
+    EXPECT_EQ(v->getFalseValue(), fn.getArg(1 + i));
+  }
+  auto &body = *std::next(loop.begin());
+  EXPECT_EQ(llvm::count_if(body, [](auto &i) {
+              return llvm::isa<llvm::LoadInst>(i);
+            }), 1);
+  EXPECT_TRUE(llvm::isa<llvm::AllocaInst>(loop.front().front()));
+  EXPECT_TRUE(llvm::any_of(body, [](auto &i) {
+    return llvm::isa<llvm::SelectInst>(i);
+  }));
+}
+
+TEST(ForwardPrivateValues, KeepsGuardedAndObservableOperationsConditional) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(R"(
+    define i32 @guard(i1 %test, ptr %dev) {
+      %local = alloca i32
+      store i32 0, ptr %local
+      br i1 %test, label %yes, label %join
+    yes:
+      %x = load i32, ptr %dev
+      store i32 %x, ptr %local
+      br label %join
+    join:
+      %a = load i32, ptr %local
+      br i1 %test, label %publish, label %done
+    publish:
+      store i32 %a, ptr %dev
+      br label %done
+    done:
+      ret i32 %a
+    }
+  )", error, context);
+  ASSERT_NE(module, nullptr);
+  auto &fn = *module->getFunction("guard");
+  auto n = fn.getInstructionCount();
+  simplify_private_paths(fn);
+  ASSERT_FALSE(llvm::verifyModule(*module));
+  EXPECT_EQ(fn.getInstructionCount(), n);
+  EXPECT_EQ(fn.size(), 5u);
+  auto &read = std::next(fn.begin())->front();
+  auto &write = std::next(fn.begin(), 3)->front();
+  EXPECT_EQ(llvm::cast<llvm::LoadInst>(read).getPointerOperand(), fn.getArg(1));
+  EXPECT_EQ(llvm::cast<llvm::StoreInst>(write).getPointerOperand(), fn.getArg(1));
 }
 
 }  // namespace taichi::lang::LLVM

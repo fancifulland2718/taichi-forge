@@ -4015,6 +4015,78 @@ def test_unified_private_vector_lanes_preserve_snapshots(tmp_path):
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_unified_private_joins_keep_guarded_reads_and_loop_state(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def choose(x: ti.i32, y: ti.i32, enable: ti.i32) -> ti.i32:
+        u = x
+        v = y
+        if enable != 0:
+            u = y
+            v = x
+        if u < v:
+            v = 7
+        k = 0
+        while k < 3:
+            if k == 1 and enable != 0:
+                u = u + k
+            else:
+                u = u - v
+            k += 1
+        return 3 * u + v
+
+    @ti.kernel
+    def probe(src: ti.types.ndarray(ti.i32, 1), dst: ti.types.ndarray(ti.i32, 1), mode: ti.i32):
+        for i in dst:
+            x = src[i]
+            y = src[i] + 9
+            a = ti.Vector([x, y, x + y]) * 2
+            u = choose(a[0], a[1], mode ^ (i & 1))
+            if i > 0:
+                u += src[i-1]
+            for j in range(3):
+                if j < mode:
+                    u += a[2]
+            dst[i] = u
+
+    inputs = np.arange(-60, 61, dtype=np.int32)
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(probe)
+    archive = tmp_path / "joins.tcm"
+    module.archive(str(archive))
+    arch = ti.cfg.arch.name
+    ti.reset()
+
+    def reference(i, mode):
+        x = int(inputs[i])
+        u, v = 2 * x, 2 * (x + 9)
+        enable = mode ^ (i & 1)
+        if enable:
+            u, v = v, u
+        if u < v:
+            v = 7
+        for k in range(3):
+            u = u + k if k == 1 and enable else u - v
+        return 3 * u + v + (int(inputs[i - 1]) if i else 0) + mode * (4 * x + 18)
+
+    with Runtime(arch) as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("probe")
+        with closing(runtime.ndarray("i32", inputs.shape)) as src, closing(
+            runtime.ndarray("i32", inputs.shape)
+        ) as dst:
+            src.from_numpy(inputs)
+            for mode in (0, 1, 2, 3, 0):
+                bound = kernel.bind(src, dst, Scalar("i32", mode))
+                with bound.prepare(specialize=True, constant_args=(2,)) as call:
+                    call.submit().wait()
+                np.testing.assert_array_equal(dst.to_numpy(), [reference(i, mode) for i in range(len(inputs))])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
     from contextlib import closing
 
