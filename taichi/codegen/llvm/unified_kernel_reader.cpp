@@ -556,6 +556,10 @@ void expand_bound_calls(
   }
 }
 
+// Sharing can hide a use of the probed scalar. Postpone large callees
+// in both CPU paths, but inline every surviving call for the proof.
+enum class CpuCalls { eager, defer, share };
+
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
 // calls do not cause repeated reads.
@@ -563,7 +567,8 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const UnifiedUnitLoader &loader, Arch arch,
                     const DeviceCapabilityConfig &caps,
                     const std::map<std::string, std::string> &bindings,
-                    UnifiedArgumentReads *summary = nullptr, bool share_cpu = false) {
+                    UnifiedArgumentReads *summary = nullptr,
+                    CpuCalls cpu_calls = CpuCalls::eager) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
   std::unordered_set<llvm::Function *> shared, deferred;
   ReadTable summaries;
@@ -630,12 +635,12 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
-        if (share_cpu && shareable_cpu_body(*target))
+        if (cpu_calls == CpuCalls::share && shareable_cpu_body(*target))
           shared.insert(target);
       }
       if (summary || shared.count(target))
         continue;
-      if (share_cpu && &fn != &entry &&
+      if (cpu_calls != CpuCalls::eager && &fn != &entry &&
           target->getInstructionCount() >= min_body_instructions)
         deferred.insert(target);
       else
@@ -2224,20 +2229,23 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
   const auto &options = signature.description;
-  const bool share_cpu =
-      arch_is_cpu(arch) && !needs_bound_device && !constant_int_args.empty() &&
+  const bool defer_cpu =
+      arch_is_cpu(arch) && !constant_int_args.empty() &&
       !reverse && storage.empty() && absent_inputs.empty() &&
       options.obj.inner.count("debug") && !bool(options["debug"]) &&
       options.obj.inner.count("llvm_opt_level") &&
       int(options["llvm_opt_level"]) > 0;
+  auto cpu_calls = CpuCalls::eager;
+  if (defer_cpu)
+    cpu_calls = needs_bound_device ? CpuCalls::defer : CpuCalls::share;
   import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
-                 nullptr, share_cpu);
+                 nullptr, cpu_calls);
   // CPU literal calls and scalar reuse probes inline their frames even
   // when sharing is disabled. Resolve their predicates before checking
   // device-only operations or the live uses of an unfixed argument.
   const bool cpu_frames = arch_is_cpu(arch) && !reverse &&
                           bitcode.find("forge.fn.") != std::string::npos;
-  clean_body(entry, share_cpu || cpu_frames);
+  clean_body(entry, defer_cpu || cpu_frames);
   restore_parallel_locals(*entry);
   if (!absent_inputs.empty()) {
     for (int slot : absent_inputs) {

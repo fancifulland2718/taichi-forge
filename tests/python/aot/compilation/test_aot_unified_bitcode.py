@@ -4993,6 +4993,72 @@ def test_unified_private_values_across_helper_branches_and_iterations(tmp_path):
                 np.testing.assert_array_equal(values.to_numpy(), expected)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_unified_prunes_inactive_calls_when_probing_forwarded_scalar(tmp_path):
+    from contextlib import closing
+
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    @ti.real_func
+    def tile(x: ti.types.ndarray(ti.i32, 1), base: ti.i32) -> ti.i32:
+        value = base
+        for i in ti.static(range(24)):
+            value += x[i]
+        return value
+
+    @ti.real_func
+    def large(x: ti.types.ndarray(ti.i32, 1), gain: ti.i32) -> ti.i32:
+        value = gain
+        for j in ti.static(range(40)):
+            value = tile(x, value)
+        x[0] = value
+        return value
+
+    @ti.real_func
+    def guarded(x: ti.types.ndarray(ti.i32, 1), active: ti.i32, gain: ti.i32) -> ti.i32:
+        result = 7
+        if active:
+            result = large(x, gain)
+        return result
+
+    @ti.kernel
+    def step(x: ti.types.ndarray(ti.i32, 1), active: ti.i32, gain: ti.i32):
+        x[1] = guarded(x, active, gain)
+
+    module = ti.aot.Module(artifact_format="unified-bc-library")
+    module.add_kernel(step)
+    archive = tmp_path / "guarded.tcm"
+    module.archive(str(archive))
+    ti.reset()
+    with Runtime("cpu") as runtime, runtime.load_module(archive) as loaded:
+        kernel = loaded.kernel("step")
+        with closing(runtime.ndarray("i32", (24,))) as x:
+            inlines = []
+            for epoch, (active, gain) in enumerate(((0, 2), (0, 3), (0, 4), (1, 5), (1, 6))):
+                values = np.arange(24, dtype=np.int32) + epoch
+                x.from_numpy(values)
+                bound = kernel.bind(x, Scalar("i32", active), Scalar("i32", gain))
+                with ti.compile_profile() as profile, bound.prepare(specialize=True, constant_args=(1, 2)) as call:
+                    call.submit().wait()
+                if active:
+                    values[0] = gain + 40 * values.sum()
+                values[1] = values[0] if active else 7
+                np.testing.assert_array_equal(x.to_numpy(), values)
+                records = profile.records(include_python=False)
+
+                def calls(name):
+                    return sum(int(row["calls"]) for row in records if row["path"].endswith(name))
+
+                assert calls("cpp.unified.prepare.compile") == int(epoch in (0, 3, 4))
+                assert calls("check_forwarded_scalar") == int(epoch in (1, 4))
+                inlines.append(calls("cpp.unified.prepare.inline_helper"))
+            # The reuse proof sees the same disabled branch as the first
+            # compilation. It must not expand the extra, effectful callee.
+            assert inlines[0] == inlines[1] < inlines[3]
+            assert inlines[2] == 0
+
+
 @pytest.mark.parametrize("writes", [False, True])
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_unified_shares_repeated_cpu_helper_after_binding(tmp_path, writes):
