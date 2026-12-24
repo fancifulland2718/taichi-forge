@@ -3931,6 +3931,10 @@ static mz_bool mz_zip_reader_read_central_dir(mz_zip_archive *pZip,
       ((num_this_disk != 1) || (cdir_disk_index != 1)))
     return mz_zip_set_error(pZip, MZ_ZIP_UNSUPPORTED_MULTIDISK);
 
+  /* Bound directory allocations before miniz builds its offset tables. */
+  if (pZip->m_total_files > 262144 || cdir_size > (64U << 20))
+    return mz_zip_set_error(pZip, MZ_ZIP_ARCHIVE_TOO_LARGE);
+
   if (cdir_size <
       (mz_uint64)pZip->m_total_files * MZ_ZIP_CENTRAL_DIR_HEADER_SIZE)
     return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);

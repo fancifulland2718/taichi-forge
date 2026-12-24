@@ -2,6 +2,7 @@
 #include "gtest/gtest.h"
 #include "taichi/common/miniz.h"
 #include "taichi/common/virtual_dir.h"
+#include "taichi/common/zip.h"
 
 namespace taichi::io {
 namespace {
@@ -43,6 +44,29 @@ TEST(VirtualDir, ZipOwnsCompressedSourceAndSupportsPrefixReads) {
     ASSERT_TRUE(dir->load_file("large", full));
     EXPECT_EQ(std::string(full.begin(), full.end()), std::string(8192, 'x'));
   }
+}
+
+TEST(VirtualDir, PrefixConsumesFullBudgetBeforeAllocation) {
+  auto bytes = archive_bytes(MZ_BEST_COMPRESSION);
+  zip::ZipArchive full;
+  EXPECT_TRUE(zip::ZipArchive::try_from_bytes(bytes.data(), bytes.size(), full));
+  EXPECT_EQ(full.file_dict.at("large").size(), 8192);
+  auto dir = VirtualDir::from_zip(bytes.data(), bytes.size(), 8196);
+  ASSERT_NE(dir, nullptr);
+  char prefix;
+  EXPECT_EQ(dir->load_file("large", &prefix, 1), 1);
+  EXPECT_EQ(prefix, 'x');
+  bool allocated = false;
+  EXPECT_FALSE(dir->load_full("small", [&](size_t) {
+    allocated = true;
+    return &prefix;
+  }));
+  EXPECT_FALSE(allocated);
+  auto retry = VirtualDir::from_zip(bytes.data(), bytes.size(), 5);
+  std::vector<char> data;
+  EXPECT_TRUE(retry->load_file("small", data));
+  EXPECT_FALSE(retry->load_file("small", data));
+  EXPECT_EQ(data.size(), 5);
 }
 
 TEST(VirtualDir, FilesystemDoesNotPromiseImmutableContents) {

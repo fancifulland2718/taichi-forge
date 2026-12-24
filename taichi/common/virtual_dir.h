@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "taichi/common/core.h"
 
 namespace taichi {
@@ -17,6 +18,8 @@ struct TI_DLL_EXPORT VirtualDir {
   // Owns a copy of the compressed source. Entries are decompressed and CRC
   // checked on load_file(), so malformed unused payloads do not fail open().
   static std::unique_ptr<VirtualDir> from_zip(const void *data, size_t size);
+  static std::unique_ptr<VirtualDir> from_zip(const void *data, size_t size,
+                                              uint64_t expansion_budget);
   static std::unique_ptr<VirtualDir> from_fs_dir(const std::string &base_dir);
 
   // Get the `size` of the file at `path` in the virtual directory. Returns
@@ -35,20 +38,28 @@ struct TI_DLL_EXPORT VirtualDir {
     return false;
   }
 
+  // Acquire storage only after archive admission. The callback must not
+  // reenter the directory. Callers publish the buffer only on success.
+  using Allocate = std::function<void *(size_t)>;
+  virtual bool load_full(const std::string &path, const Allocate &allocate) const {
+    size_t size;
+    if (!get_file_size(path, size))
+      return false;
+    void *dst = allocate(size);
+    return (dst || !size) && load_file(path, dst, size) == size;
+  }
+
   template <typename T>
   bool load_file(const std::string &path, std::vector<T> &data) const {
-    size_t size = 0;
-
-    if (!get_file_size(path, size)) {
+    std::vector<T> result;
+    if (!load_full(path, [&](size_t size) -> void * {
+          if (size % sizeof(T))
+            return nullptr;
+          result.resize(size / sizeof(T));
+          return result.data();
+        }))
       return false;
-    }
-    if (size % sizeof(T) != 0) {
-      return false;
-    }
-    data.resize(size / sizeof(T));
-    if (load_file(path, data.data(), size) != size) {
-      return false;
-    }
+    data.swap(result);
     return true;
   }
 };

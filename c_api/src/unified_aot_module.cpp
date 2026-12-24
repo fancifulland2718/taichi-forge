@@ -91,11 +91,11 @@ const std::string &string_value(const liong::json::JsonValue &v) {
 }
 
 std::string read(const VirtualDir &source, const std::string &path) {
-  size_t size;
-  if (!source.get_file_size(path, size))
-    throw aot::ArtifactLoadError("Missing unified LLVM library member " + path);
-  std::string bytes(size, '\0');
-  if (source.load_file(path, bytes.data(), size) != size)
+  std::string bytes;
+  if (!source.load_full(path, [&](size_t size) {
+        bytes.resize(size);
+        return bytes.data();
+      }))
     throw aot::ArtifactLoadError("Incomplete unified LLVM library member " + path);
   return bytes;
 }
@@ -285,6 +285,24 @@ class SelectedDirectory final : public VirtualDir {
     auto it = members_.find(path);
     return it != members_.end() && archive_->get_file_size(it->second, size);
   }
+  bool load_full(const std::string &path, const Allocate &allocate) const override {
+    if (direct_)
+      return archive_->load_full(path, allocate);
+    auto it = members_.find(path);
+    if (it == members_.end())
+      return false;
+    void *data = nullptr;
+    size_t length = 0;
+    if (!archive_->load_full(it->second, [&](size_t n) {
+          length = n;
+          return data = allocate(n);
+        }))
+      return false;
+    if (LLVM::aot_artifact_sha256(llvm::StringRef(static_cast<const char *>(data),
+                                                 length)) != it->second.substr(8))
+      throw aot::ArtifactLoadError("Changed unified LLVM record " + path);
+    return true;
+  }
   size_t load_file(const std::string &path, void *data, size_t size) const override {
     if (direct_)
       return archive_->load_file(path, data, size);
@@ -313,8 +331,8 @@ class SelectedDirectory final : public VirtualDir {
     size_t size;
     if (!archive_->get_file_size(block.file, size) || size != block.total)
       throw aot::ArtifactLoadError("Invalid unified LLVM unit block size");
-    std::string bytes(size, '\0');
-    if (archive_->load_file(block.file, bytes.data(), size) != size)
+    auto bytes = read(*archive_, block.file);
+    if (bytes.size() != size)
       throw aot::ArtifactLoadError("Incomplete unified LLVM unit block");
     std::string result;
     result.reserve(block.sizes[location.lane]);

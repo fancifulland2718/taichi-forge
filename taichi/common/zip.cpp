@@ -1,46 +1,36 @@
 #include "taichi/common/zip.h"
+#include "taichi/common/archive_limits.h"
 #include "taichi/common/miniz.h"
 
 namespace taichi {
 namespace zip {
 
 bool ZipArchive::try_from_bytes(const void *data, size_t size, ZipArchive &ar) {
-  mz_bool succ = MZ_TRUE;
-  ar.file_dict.clear();
-
-  mz_zip_archive zip;
-  mz_zip_zero_struct(&zip);
-
-  {
-    succ &= mz_zip_reader_init_mem(&zip, data, size, 0);
-    if (succ != MZ_TRUE) {
-      goto fail;
-    }
+  if (!data || !size || size > kMaxInput)
+    return false;
+  mz_zip_archive zip{};
+  if (!mz_zip_reader_init_mem(&zip, data, size,
+                              MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY))
+    return false;
+  std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> guard(
+      &zip, mz_zip_reader_end);
+  ZipArchive result;
+  uint64_t remaining = kMaxExpanded;
+  for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); ++i) {
+    mz_zip_archive_file_stat stat;
+    if (!mz_zip_reader_file_stat(&zip, i, &stat) ||
+        !admit_member(stat.m_comp_size, stat.m_uncomp_size, size, remaining))
+      return false;
+    auto [it, inserted] = result.file_dict.try_emplace(stat.m_filename);
+    if (!inserted)
+      return false;
+    auto &bytes = it->second;
+    bytes.resize(static_cast<size_t>(stat.m_uncomp_size));
+    if (!mz_zip_reader_extract_to_mem(&zip, i, bytes.data(), bytes.size(), 0))
+      return false;
   }
-
-  {
-    mz_uint nfile = mz_zip_reader_get_num_files(&zip);
-    for (mz_uint i = 0; i < nfile; ++i) {
-      mz_zip_archive_file_stat file_stat;
-      succ &= mz_zip_reader_file_stat(&zip, i, &file_stat);
-      if (succ != MZ_TRUE) {
-        goto fail;
-      }
-
-      std::vector<uint8_t> file_data(file_stat.m_uncomp_size);
-      succ &= mz_zip_reader_extract_to_mem(&zip, i, file_data.data(),
-                                           file_data.size(), 0);
-      if (succ != MZ_TRUE) {
-        goto fail;
-      }
-      ar.file_dict[file_stat.m_filename] = std::move(file_data);
-    }
-  }
-
-fail:
-  succ &= mz_zip_reader_end(&zip);
-
-  return succ;
+  ar = std::move(result);
+  return true;
 }
 
 }  // namespace zip

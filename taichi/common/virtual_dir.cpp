@@ -1,4 +1,5 @@
 #include "taichi/common/virtual_dir.h"
+#include "taichi/common/archive_limits.h"
 #include "taichi/common/miniz.h"
 
 #include <limits>
@@ -51,6 +52,7 @@ struct ZipArchiveVirtualDir : public VirtualDir {
   // Own compressed bytes, not an eagerly expanded copy of every entry. The
   // caller's .tcm buffer may be released immediately after from_zip().
   std::vector<uint8_t> bytes_;
+  mutable uint64_t remaining_ = zip::kMaxExpanded;
   mutable mz_zip_archive archive_{};
   mutable std::mutex reader_mutex_;
   std::unordered_map<std::string, std::pair<mz_uint, size_t>> entries_;
@@ -69,7 +71,7 @@ struct ZipArchiveVirtualDir : public VirtualDir {
   static std::unique_ptr<VirtualDir> create(const std::string &archive_path) {
     std::fstream f(archive_path,
                    std::ios::in | std::ios::binary | std::ios::ate);
-    if (!f.is_open() || f.tellg() < 0)
+    if (!f.is_open() || f.tellg() < 0 || uint64_t(f.tellg()) > zip::kMaxInput)
       return nullptr;
     std::vector<uint8_t> archive_data(static_cast<size_t>(f.tellg()));
     f.seekg(std::ios::beg);
@@ -78,25 +80,28 @@ struct ZipArchiveVirtualDir : public VirtualDir {
       return nullptr;
     return from_bytes(std::move(archive_data));
   }
-  static std::unique_ptr<VirtualDir> from_zip(const void *data, size_t size) {
-    if (!data || size == 0)
+  static std::unique_ptr<ZipArchiveVirtualDir> from_zip(const void *data, size_t size) {
+    if (!data || !size || size > zip::kMaxInput)
       return nullptr;
     const auto *begin = static_cast<const uint8_t *>(data);
     return from_bytes(std::vector<uint8_t>(begin, begin + size));
   }
-  static std::unique_ptr<VirtualDir> from_bytes(std::vector<uint8_t> bytes) {
+  static std::unique_ptr<ZipArchiveVirtualDir> from_bytes(std::vector<uint8_t> bytes) {
     auto dir = std::make_unique<ZipArchiveVirtualDir>(std::move(bytes));
     auto *archive = &dir->archive_;
     if (!mz_zip_reader_init_mem(archive, dir->bytes_.data(), dir->bytes_.size(),
-                                0)) {
+                                MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)) {
       return nullptr;
     }
+    uint64_t available = zip::kMaxExpanded;
+    dir->entries_.reserve(mz_zip_reader_get_num_files(archive));
     for (mz_uint i = 0; i < mz_zip_reader_get_num_files(archive); ++i) {
       if (mz_zip_reader_is_file_a_directory(archive, i))
         continue;
       mz_zip_archive_file_stat stat;
       if (!mz_zip_reader_file_stat(archive, i, &stat) ||
-          stat.m_uncomp_size > std::numeric_limits<size_t>::max())
+          !zip::admit_member(stat.m_comp_size, stat.m_uncomp_size,
+                             dir->bytes_.size(), available))
         return nullptr;
       const auto length = mz_zip_reader_get_filename(archive, i, nullptr, 0);
       if (length == 0)
@@ -123,6 +128,20 @@ struct ZipArchiveVirtualDir : public VirtualDir {
     size = it->second.second;
     return true;
   }
+  bool load_full(const std::string &path, const Allocate &allocate) const override {
+    auto it = entries_.find(path);
+    if (it == entries_.end())
+      return false;
+    const auto [index, size] = it->second;
+    std::lock_guard<std::mutex> lock(reader_mutex_);
+    if (size > remaining_)
+      return false;
+    remaining_ -= size;
+    auto *data = allocate(size);
+    return (data || !size) &&
+           mz_zip_reader_extract_to_mem(&archive_, index, data, size, 0);
+  }
+
   size_t load_file(const std::string &path,
                    void *data,
                    size_t size) const override {
@@ -133,6 +152,10 @@ struct ZipArchiveVirtualDir : public VirtualDir {
 
     const size_t n = std::min(size, it->second.second);
     std::lock_guard<std::mutex> lock(reader_mutex_);
+    // Prefix reads also inflate and verify the entire member.
+    if (!n || !data || it->second.second > remaining_)
+      return 0;
+    remaining_ -= it->second.second;
     if (n == it->second.second) {
       return mz_zip_reader_extract_to_mem(&archive_, it->second.first, data, n,
                                           0)
@@ -142,12 +165,15 @@ struct ZipArchiveVirtualDir : public VirtualDir {
     struct Prefix {
       void *data;
       size_t size;
-    } prefix{data, n};
+      size_t limit;
+    } prefix{data, n, it->second.second};
     // Preserve VirtualDir's prefix-read contract while checking the complete
     // entry's CRC. No temporary uncompressed entry buffer is retained.
     auto write = [](void *opaque, mz_uint64 offset, const void *src,
                     size_t count) -> size_t {
       auto &dst = *static_cast<Prefix *>(opaque);
+      if (offset > dst.limit || count > dst.limit - size_t(offset))
+        return 0;
       if (offset < dst.size) {
         std::memcpy(static_cast<uint8_t *>(dst.data) + size_t(offset), src,
                     std::min(count, dst.size - size_t(offset)));
@@ -204,6 +230,13 @@ std::unique_ptr<VirtualDir> VirtualDir::open(const std::string &path,
 std::unique_ptr<VirtualDir> VirtualDir::from_zip(const void *data,
                                                  size_t size) {
   return ZipArchiveVirtualDir::from_zip(data, size);
+}
+std::unique_ptr<VirtualDir> VirtualDir::from_zip(const void *data, size_t size,
+                                                uint64_t expansion_budget) {
+  auto result = ZipArchiveVirtualDir::from_zip(data, size);
+  if (result)
+    result->remaining_ = std::min(result->remaining_, expansion_budget);
+  return result;
 }
 std::unique_ptr<VirtualDir> VirtualDir::from_fs_dir(
     const std::string &base_dir) {
