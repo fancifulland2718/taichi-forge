@@ -3,11 +3,14 @@
 Run from a CUDA build with python benchmarks/torch_cuda_exchange.py.
 Add --map-size 512 for a velocity map on a second CUDA stream.
 Add --aos --forge-reader for interleaved joints and a Forge statistics kernel.
+Use --map-size 768 --extra-reader --summary-every 8 to read both Torch
+totals every eight periods with and without a host wait.
 The hand path intentionally uses the same gather/scatter kernels as the
 public exchange, with a fixed reader and no exceptions or rejections.
 """
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from time import perf_counter_ns
 from types import SimpleNamespace
 
@@ -85,7 +88,45 @@ class _ResetSchedule:
         return self.trace.get(tick - self.start)
 
 
-def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, audit=None):
+class _Summaries:
+    """Take identical snapshots at fixed period boundaries on every path."""
+
+    def __init__(self, reader, audit, periods, every):
+        self.reader, self.audit = reader, audit
+        self.every = every
+        self.stream = torch.cuda.Stream()
+        self.values = torch.empty((periods // every, len(audit.total)), device="cuda")
+        self.index = 0
+
+    def reset(self):
+        self.values.fill_(float("nan"))
+        self.index = 0
+
+    def wrap(self, cycle, scope):
+        def run():
+            cycle()
+            self.index += 1
+            if self.index % self.every == 0:
+                result = self.values[self.index // self.every - 1]
+                with scope(self.stream):
+                    torch.sum(self.reader.total, dim=(1, 2), out=result)
+                    result.add_(self.audit.total[:, 0])
+
+        return run
+
+
+def _with_drain(exchange):
+    @contextmanager
+    def read(stream):
+        exchange.drain()
+        with torch.cuda.stream(stream):
+            yield
+        stream.synchronize()
+
+    return read
+
+
+def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, audit=None, summaries=None):
     rows = options["worlds"]
     owner = torch.cuda.default_stream()
     asynchronous = kind in ("events", "events_owner")
@@ -204,6 +245,27 @@ def _reference(kind, options, delay, stream, step, reader, monitor, stats=None, 
         read.graph.close()
         write.graph.close()
 
+    if summaries is not None:
+        if asynchronous:
+            produced, returned = torch.cuda.Event(), torch.cuda.Event()
+
+            @contextmanager
+            def read_results(side):
+                last = (index - 1) % len(tails)
+                produced.record(owner)
+                side.wait_event(produced)
+                side.wait_event(tails[last])
+                side.wait_event(audit_tails[last])
+                with torch.cuda.stream(side):
+                    try:
+                        yield
+                    finally:
+                        returned.record(side)
+                        owner.wait_event(returned)
+
+            cycle = summaries.wrap(cycle, read_results)
+        else:
+            cycle = summaries.wrap(cycle, lambda _: nullcontext())
     return cycle, drain, close
 
 
@@ -220,12 +282,14 @@ def measure(
     reverse=False,
     forge_reader=False,
     extra_reader=False,
+    summary_every=0,
 ):
     stream, monitor = torch.cuda.Stream(), torch.cuda.Stream()
     owner = torch.cuda.default_stream()
     reader = _VelocityMap(len(options["worlds"]), map_size) if map_size else None
     stats = _joint_stats(len(options["worlds"])) if forge_reader else None
     audit = _CrossMoment(len(options["worlds"])) if extra_reader else None
+    summaries = _Summaries(reader, audit, periods, summary_every) if summary_every else None
     schedule = options.get("reset_at")
     paths = {}
     results = {}
@@ -235,6 +299,8 @@ def measure(
         names.extend(["events_owner", "exchange_owner"])
     elif stats is not None:
         names.append("exchange_owner")
+    if summaries is not None:
+        names.append("exchange_drain")
     if reverse:
         names.reverse()
 
@@ -242,6 +308,8 @@ def measure(
         reset()
         if schedule is not None:
             schedule.start = None
+        if summaries is not None:
+            summaries.reset()
         if audit is not None:
             audit.total.zero_()
         if reader is not None:
@@ -256,16 +324,19 @@ def measure(
             start = perf_counter_ns()
             if name.startswith("exchange"):
                 exchange = ti.interop.TorchCudaExchange(**options, delay=delay)
-                policy_stream = owner if name == "exchange_owner" else stream
+                policy_stream = stream if name == "exchange" else owner
                 readers = ((monitor, reader),) if reader is not None else ()
                 if audit is not None:
                     readers += ((stream, audit),)
                 if stats is not None:
                     readers += (stats.named,)
                 cycle = exchange.prepare_cycle(_policy, policy_stream, step, readers=readers)
+                if summaries is not None:
+                    scope = _with_drain(exchange) if name == "exchange_drain" else exchange.read_results
+                    cycle = summaries.wrap(cycle, scope)
                 paths[name] = cycle, exchange.drain, exchange.close
             else:
-                paths[name] = _reference(name, options, delay, stream, step, reader, monitor, stats, audit)
+                paths[name] = _reference(name, options, delay, stream, step, reader, monitor, stats, audit, summaries)
             owner.synchronize()
             prep = (perf_counter_ns() - start) / 1e6
             cycle, drain, _ = paths[name]
@@ -276,13 +347,16 @@ def measure(
             results[name] = prep, first, [], []
             states = []
             initialize()
-            for _ in range(periods if schedule is not None else 32):
+            for _ in range(periods if schedule is not None or summaries is not None else 32):
                 cycle()
                 states.append(snapshot())
             drain()
             if expected is None:
                 expected = np.array(states)
                 assert np.isfinite(expected).all()
+                if summaries is not None:
+                    expected_summaries = summaries.values.cpu()
+                    assert torch.isfinite(expected_summaries).all()
                 if audit is not None:
                     expected_audit = audit.total.cpu()
                     assert torch.isfinite(expected_audit).all()
@@ -294,6 +368,8 @@ def measure(
                     assert torch.isfinite(reference).all() and torch.count_nonzero(reference)
             else:
                 np.testing.assert_array_equal(states, expected)
+                if summaries is not None:
+                    torch.testing.assert_close(summaries.values.cpu(), expected_summaries, rtol=0, atol=0)
                 if audit is not None:
                     torch.testing.assert_close(audit.total.cpu(), expected_audit, rtol=0, atol=0)
                 if stats is not None:
@@ -310,7 +386,7 @@ def measure(
                 cycle, drain, _ = paths[name]
                 _, _, batches, latencies = results[name]
                 initialize()
-                for _ in range(periods if schedule is not None else 16):
+                for _ in range(periods if schedule is not None or summaries is not None else 16):
                     start = perf_counter_ns()
                     cycle()
                     drain()
@@ -321,6 +397,9 @@ def measure(
                     cycle()
                 drain()
                 batches.append((perf_counter_ns() - start) / periods / 1e6)
+                if summaries is not None:
+                    # Also check the history from the uninterrupted timed run.
+                    torch.testing.assert_close(summaries.values.cpu(), expected_summaries, rtol=0, atol=0)
 
         print(f"delay={delay}, map={map_size}, forge_reader={forge_reader}, milliseconds, median and p95")
         for name, (prep, first, batches, latencies) in results.items():
@@ -357,6 +436,7 @@ def main():
     parser.add_argument("--periods", type=int, default=128)
     parser.add_argument("--map-size", type=int, default=0, help="Width per world, zero disables the second reader")
     parser.add_argument("--reverse", action="store_true")
+    parser.add_argument("--summary-every", type=int, default=0, help="Read both Torch totals every N periods")
     parser.add_argument("--extra-reader", action="store_true", help="Also accumulate position times velocity in Torch")
     parser.add_argument("--resets", action="store_true", help="Replay irregular partial resets in every window")
     parser.add_argument("--aos", action="store_true", help="Interleave state, unused padding and commands")
@@ -366,6 +446,10 @@ def main():
         parser.error("Use zero or a map size of at least four")
     if min(args.worlds, args.windows, args.periods) <= 0:
         parser.error("All sizes must be positive")
+    if args.summary_every and (
+        args.summary_every < 0 or args.periods % args.summary_every or not (args.map_size and args.extra_reader)
+    ):
+        parser.error("--summary-every requires --map-size, --extra-reader and a positive divisor of --periods")
     ti.init(arch=ti.cuda, enable_fallback=False)
     shape = (args.worlds, 2)
     if args.aos:
@@ -431,6 +515,7 @@ def main():
             reverse=args.reverse,
             forge_reader=args.forge_reader,
             extra_reader=args.extra_reader,
+            summary_every=args.summary_every,
         )
         if args.aos:
             np.testing.assert_array_equal(state.pad.to_numpy(), 17)

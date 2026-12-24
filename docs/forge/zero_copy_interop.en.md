@@ -155,6 +155,10 @@ It does not prevent subsequent writes or include the consumer in `drain()`.
 
 Try `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
 for a synthetic reset schedule, two Torch readers and a Forge kernel.
+Add `--summary-every 8` to reduce both totals every eight periods.
+Compare the `window` numbers for `exchange_owner` (ordered on-device) and
+`exchange_drain` (host wait at each summary) against `events_owner` and
+`serial`. The `one` measurement drains every period on all paths.
 Compare with resident serial on the actual workload. A host wait at every
 sample can erase the benefit of asynchronous submission.
 

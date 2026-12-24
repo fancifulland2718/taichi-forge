@@ -126,7 +126,10 @@ exchange.drain()
 可用 `exchange.wait_on(stream)` 单向交接。它不阻止之后的覆盖，也不让 `drain()` 等待下游消费。
 
 运行 `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
-可测试合成复位序列、两个 Torch 读者和一个 Forge 内核。请用实际负载对照设备串行路径，
+可测试合成复位序列、两个 Torch 读者和一个 Forge 内核。加上 `--summary-every 8`，每八个周期对两项累计结果一起归约。
+用 `window` 对照设备排序的 `exchange_owner`、每次汇总主机等待的 `exchange_drain`、
+手写事件 `events_owner` 和设备串行 `serial`。`one` 列对所有路径逐周期排空。
+请用实际负载对照设备串行路径，
 每次采样都让主机等待可能抵消异步提交的收益。
 
 ### 在 Forge 内核中读取同一帧
