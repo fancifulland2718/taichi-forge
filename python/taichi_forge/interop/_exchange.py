@@ -146,6 +146,7 @@ class _Transfer:
                     group,
                     parts,
                     data=data,
+                    controlled=False,
                     binding=self.graph.bind({"ids": self.ids, "data": data}) if graph else None,
                 )
             )
@@ -164,6 +165,11 @@ def _join(slot, stream):
         if other != stream.cuda_stream:
             stream.wait_event(tail)
     _recycle(slot)
+
+
+def _keep_latest(latest, handle, tail):
+    if handle not in latest or tail[0] > latest[handle][0]:
+        latest[handle] = tail
 
 
 def _recycle(slot):
@@ -631,7 +637,7 @@ class TorchCudaExchange:
         self._check()
         return _Frame(self, self._publish())
 
-    def _publish(self, *, record=True):
+    def _publish(self, *, record=True, controlled=False):
         if self._writing or not self.due:
             raise RuntimeError("No sample due")
         for _ in range(len(self._output.slots)):
@@ -650,6 +656,7 @@ class TorchCudaExchange:
                 if record:
                     _record(slot.ready, self._owner)
                 slot.busy = True
+                slot.controlled = controlled
                 self._sampled = True
                 self.gather_bytes += self._output.row_bytes * len(self.worlds)
                 return slot
@@ -725,6 +732,24 @@ class TorchCudaExchange:
         if error is not None:
             raise error
 
+    def _join_readers(self, stream, ordered):
+        # A previous controller can still be updating its own result or
+        # reading feedback on a different stream. Reused slots have already
+        # joined the owner before this gather. Leave manual frames alone.
+        pending = []
+        latest = {}
+        for slot in self._output.slots:
+            if slot.tails and slot.controlled:
+                pending.append(slot)
+                for handle, tail in slot.tails.items():
+                    if handle not in ordered:
+                        _keep_latest(latest, handle, tail)
+        for _, event in latest.values():
+            stream.wait_event(event)
+        # Keep all slot fences intact if any of the waits failed.
+        for slot in pending:
+            _recycle(slot)
+
     def _prepare_summary(self, readers, policy_stream, after_readers, every):
         _index(every, "summary_every", 1)
         if after_readers is None:
@@ -750,6 +775,10 @@ class TorchCudaExchange:
             and policy_stream.cuda_stream not in producers
         )
 
+        ordered = {stream.cuda_stream, self._owner.cuda_stream}
+        if join_policy:
+            ordered.add(policy_stream.cuda_stream)
+
         def summarize(slot, command):
             if (self.tick // self._period + 1) % every:
                 return
@@ -763,7 +792,7 @@ class TorchCudaExchange:
                     stream.wait_event(command.ready)
                 # All declared readers have returned. Their last uses now
                 # precede one summary completion, including on callback error.
-                _join(slot, stream)
+                self._join_readers(stream, ordered)
                 try:
                     callback(slot.group, self.tick, self.generation)
                 finally:
@@ -784,12 +813,13 @@ class TorchCudaExchange:
         command intact. Resume with advance() or the prepared cycle.
 
         An optional after_readers=(stream, callback) runs after the policy
-        and all declared readers, before the next publication. It receives
-        (observation, tick, generation) every summary_every samples counted
-        from tick zero. Borrow only this observation and application-owned
-        reader results. Physics can still be running when the callback's
-        device work executes. The policy may read the previous summary before
-        it is updated. The application handles missing and reset rows.
+        and outstanding prepared readers across samples, before the next
+        publication. It receives (observation, tick, generation) every
+        summary_every samples counted from tick zero. Borrow only this
+        observation and application-owned reader results. Physics can still
+        be running when the callback's device work executes. The policy
+        may read the previous summary before it is updated. The application
+        handles missing and reset rows.
         """
         self._check()
         if not callable(policy) or not isinstance(stream, self._cuda.Stream) or stream.device != self._device:
@@ -808,7 +838,7 @@ class TorchCudaExchange:
             if not self._free:
                 raise BufferError("All command slots busy")
             command = self._free[0]
-            obs = self._publish(record=signal)
+            obs = self._publish(record=signal, controlled=True)
             self._writing = True
             try:
                 # This sample follows every previous scatter on the owner.
@@ -1197,8 +1227,8 @@ class TorchCudaExchange:
         latest = {}
 
         def include(handle, tail):
-            if handle != stream.cuda_stream and (handle not in latest or tail[0] > latest[handle][0]):
-                latest[handle] = tail
+            if handle != stream.cuda_stream:
+                _keep_latest(latest, handle, tail)
 
         for slot in (*self._output.slots, *self._input.slots):
             for handle, tail in slot.tails.items():
