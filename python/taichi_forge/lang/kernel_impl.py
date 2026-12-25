@@ -624,6 +624,22 @@ class Func:
                     if actual != expected:
                         raise TaichiTypeError(f"Reference argument '{kernel_arg.name}' expects {expected}, got {actual}")
                     non_template_args.append(_ti_core.make_reference(value.ptr, dbg_info))
+                elif isinstance(anno, (texture_type.TextureType, texture_type.RWTextureType, ray_type.AccelerationStructureType)):
+                    from taichi_forge.lang._ray_query import AccelerationStructureAccessor
+                    from taichi_forge.lang._texture import RWTextureAccessor, TextureSampler
+
+                    if impl.current_cfg().arch != _ti_core.vulkan:
+                        raise TaichiTypeError("real_func graphics arguments require Vulkan")
+                    value = args[i]
+                    if isinstance(anno, ray_type.AccelerationStructureType):
+                        valid = isinstance(value, AccelerationStructureAccessor)
+                    elif isinstance(anno, texture_type.RWTextureType):
+                        valid = isinstance(value, RWTextureAccessor)
+                    else:
+                        valid = isinstance(value, TextureSampler)
+                    if not valid:
+                        raise TaichiTypeError(f"Expected a matching bound graphics resource for {kernel_arg.name}")
+                    non_template_args.append(value.ptr_expr)
                 elif isinstance(anno, ndarray_type.NdarrayType):
                     if not isinstance(args[i], AnyArray):
                         raise TaichiTypeError(
@@ -771,6 +787,10 @@ class Func:
                     )
             else:
                 if isinstance(annotation, ndarray_type.NdarrayType):
+                    pass
+                elif self.is_real_function and isinstance(
+                    annotation, (texture_type.TextureType, texture_type.RWTextureType, ray_type.AccelerationStructureType)
+                ):
                     pass
                 elif isinstance(annotation, MatrixType):
                     pass
@@ -926,6 +946,10 @@ class TaichiCallableTemplateMapper:
             )
         if isinstance(anno, texture_type.TextureType):
             descriptor = describe_annotation(anno)
+            if isinstance(arg, taichi_forge.lang._texture.TextureSampler):
+                if arg.num_dims != descriptor.ndim:
+                    raise TaichiRuntimeTypeError(f"TextureType dimension mismatch for argument {arg_name}")
+                return (arg.num_dims,)
             if not isinstance(arg, taichi_forge.lang._texture.Texture):
                 raise TaichiRuntimeTypeError(
                     f"Argument {arg_name} must be a texture, got {type(arg)}"
@@ -962,6 +986,10 @@ class TaichiCallableTemplateMapper:
             return (arg.num_dims, arg.capacity)
         if isinstance(anno, texture_type.RWTextureType):
             descriptor = describe_annotation(anno)
+            if isinstance(arg, taichi_forge.lang._texture.RWTextureAccessor):
+                if (arg.num_dims, arg.fmt, arg.lod) != (descriptor.ndim, descriptor.fmt, anno.lod):
+                    raise TaichiRuntimeTypeError(f"RWTextureType view mismatch for argument {arg_name}")
+                return arg.num_dims, arg.fmt, arg.lod
             if not isinstance(arg, taichi_forge.lang._texture.Texture):
                 raise TaichiRuntimeTypeError(
                     f"Argument {arg_name} must be a texture, got {type(arg)}"

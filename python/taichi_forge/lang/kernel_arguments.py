@@ -227,6 +227,7 @@ def decl_rw_texture_arg(num_dimensions, buffer_format, lod, name, *, _origin=Non
         _ti_core.make_rw_texture_ptr_expr(arg_id, num_dimensions, 0, buffer_format, lod, dbg_info),
         num_dimensions,
         buffer_format,
+        lod,
     )
 
 

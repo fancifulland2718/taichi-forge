@@ -1926,13 +1926,15 @@ std::optional<Expr> ASTBuilder::insert_func_call(Function *func,
   ExprGroup expanded_args;
   // Descriptor operands express the calling convention independently of
   // the inlining policy. Other array ABIs already pass individual leaves.
-  if (std::none_of(args.exprs.begin(), args.exprs.end(), [](const Expr &arg) {
-        return arg.is<ExternalTensorExpression>();
-      })) {
+  auto descriptor = [](const Expr &arg) {
+    return arg.is<ExternalTensorExpression>() || arg.is<TexturePtrExpression>() ||
+           arg.is<AccelerationStructurePtrExpression>();
+  };
+  if (std::none_of(args.exprs.begin(), args.exprs.end(), descriptor)) {
     expanded_args.exprs = expand_exprs(args.exprs);
   } else {
     for (const auto &arg : args.exprs) {
-      if (arg.is<ExternalTensorExpression>()) {
+      if (descriptor(arg)) {
         expanded_args.exprs.push_back(arg);
       } else {
         auto values = expand_exprs({arg});

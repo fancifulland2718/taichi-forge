@@ -473,8 +473,6 @@ class TaskCodegen : public IRVisitor {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
 
-    collect_ray_query_result_masks();
-    collect_resource_usage(task_ir_);
     ir_ = std::make_shared<spirv::IRBuilder>(
         arch_, caps_, params.omit_value_names, params.cas32_add_zero);
   }
@@ -510,6 +508,10 @@ class TaskCodegen : public IRVisitor {
     ir_->init_header();
     // Helper workgroup allocations are part of the calling task too.
     task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
+    collect_texture_uses(collect_resource_usage(task_ir_));
+    for (const auto &path : filtered_textures_)
+      TI_ERROR_IF(comparison_textures_.count(path),
+                  "A comparison texture cannot also use ordinary filtered sampling; use fetch for raw depth");
     emit_function_units(task_ir_);
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
@@ -5076,7 +5078,8 @@ class TaskCodegen : public IRVisitor {
   void visit(TexturePtrStmt *stmt) override {
     spirv::Value val;
 
-    auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+    const auto arg_id = descriptor_path(
+        stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
     if (stmt->collection_capacity > 0) {
       spirv::Value array;
       const auto found = argid_to_tex_value_.find(arg_id);
@@ -5181,7 +5184,8 @@ class TaskCodegen : public IRVisitor {
       } else if (stmt->op == TextureOpType::kFetchTexel) {
         // Texel fetch
         const auto *ptr = stmt->texture_ptr->as<TexturePtrStmt>();
-        const auto &arg_id = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+        const auto arg_id = descriptor_path(
+            ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
         val = ir_->fetch_texel(tex, args, lod, comparison_textures_.count(arg_id) != 0);
       }
       ir_->register_value(stmt->raw_name(), val);
@@ -5267,8 +5271,9 @@ class TaskCodegen : public IRVisitor {
 
   // Run once for this task and each reachable helper body, independently of
   // the number of descriptor bindings. Reuse the same walk for list effects.
-  void collect_resource_usage(IRNode *body) {
-    const auto ops = irpass::analysis::gather_statements(body, [&](Stmt *item) {
+  std::vector<Stmt *> collect_resource_usage(IRNode *body) {
+    std::vector<Stmt *> queries;
+    auto uses = irpass::analysis::gather_statements(body, [&](Stmt *item) {
       if (listgen_reuse_) {
         if (auto *lookup = item->cast<SNodeLookupStmt>()) {
           if (lookup->activate)
@@ -5312,44 +5317,66 @@ class TaskCodegen : public IRVisitor {
           }
         }
       }
+      if (auto *call = item->cast<FuncCallStmt>()) {
+        for (auto *arg : call->args)
+          if (auto *ptr = arg->cast<TexturePtrStmt>(); ptr && !ptr->is_storage)
+            return true;
+      }
+      if (auto *op = item->cast<InternalFuncStmt>();
+          op && (op->func_name == "vulkan_ray_query_closest" ||
+                 op->func_name == "vulkan_ray_query_candidate" ||
+                 op->func_name == "vulkan_ray_query_committed"))
+        queries.push_back(op);
       return item->is<TextureOpStmt>();
     });
-    for (const auto *item : ops) {
-      const auto *op = item->as<TextureOpStmt>();
-      if (op->op == TextureOpType::kSampleCompare || op->op == TextureOpType::kSampleLod ||
-          op->op == TextureOpType::kSampleGrad) {
-        const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-        sampling_textures_.insert(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id);
+    if (!queries.empty())
+      collect_ray_query_result_masks(body, queries);
+    return uses;
+  }
+
+  // Decide the sampler type before emitting any function. A formal may reach
+  // several entry bindings. Propagate one path at a time, even through cycles,
+  // without enumerating combinations of unrelated resources.
+  void collect_texture_uses(const std::vector<Stmt *> &uses,
+                            int formal = -1,
+                            const std::vector<int> &root = {}) {
+    for (auto *item : uses) {
+      if (auto *call = item->cast<FuncCallStmt>()) {
+        auto &layout = function_layout(call->func);
+        for (const auto &[operand, index] : layout.descriptor_operands) {
+          if (call->func->parameter_list[index].ptype != ParameterType::kTexture)
+            continue;
+          auto *ptr = call->args.at(operand)->as<TexturePtrStmt>();
+          const auto &path = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+          if (formal >= 0 && path.front() != formal)
+            continue;
+          const auto &binding = formal < 0 ? path : root;
+          if (texture_paths_.emplace(call->func, index, binding).second)
+            collect_texture_uses(layout.texture_uses, index, binding);
+        }
+        continue;
       }
+      auto *op = item->as<TextureOpStmt>();
+      auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
+      const auto &path = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+      if (formal >= 0 && path.front() != formal)
+        continue;
+      const auto &binding = formal < 0 ? path : root;
       if (op->op == TextureOpType::kSampleCompare) {
-        const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-        comparison_textures_.insert(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id);
+        comparison_textures_.insert(binding);
+        sampling_textures_.insert(binding);
+      } else if (op->op == TextureOpType::kSampleLod ||
+                 op->op == TextureOpType::kSampleGrad) {
+        filtered_textures_.insert(binding);
+        sampling_textures_.insert(binding);
       }
-    }
-    for (const auto *item : ops) {
-      const auto *op = item->as<TextureOpStmt>();
-      const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-      TI_ERROR_IF(comparison_textures_.count(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id) &&
-                      (op->op == TextureOpType::kSampleLod || op->op == TextureOpType::kSampleGrad),
-                  "A comparison texture cannot also use ordinary filtered sampling; use fetch for raw depth");
     }
   }
 
-  void collect_ray_query_result_masks() {
+  void collect_ray_query_result_masks(IRNode *body,
+                                      const std::vector<Stmt *> &calls) {
     constexpr std::uint32_t kAllRayQueryMembers = (1u << 9) - 1u;
-    const auto calls = irpass::analysis::gather_statements(
-        task_ir_, [](Stmt *stmt) {
-          const auto *call = stmt->cast<InternalFuncStmt>();
-          return call != nullptr &&
-                 (call->func_name == "vulkan_ray_query_closest" ||
-                  call->func_name == "vulkan_ray_query_candidate" ||
-                  call->func_name == "vulkan_ray_query_committed");
-        });
-    // Compute-only tasks have no result members to analyze. Avoid building
-    // a full reverse-use map for every unrelated physics/array shader.
-    if (calls.empty())
-      return;
-    const auto usages = irpass::analysis::gather_statement_usages(task_ir_);
+    const auto usages = irpass::analysis::gather_statement_usages(body);
     for (Stmt *call : calls) {
       std::uint32_t mask = 0;
       if (const auto found = usages.find(call); found != usages.end()) {
@@ -5369,7 +5396,8 @@ class TaskCodegen : public IRVisitor {
   }
 
   void visit(AccelerationStructurePtrStmt *stmt) override {
-    const auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+    const auto arg_id = descriptor_path(
+        stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
     spirv::Value value;
     if (const auto found = argid_to_acceleration_structure_value_.find(arg_id);
         found != argid_to_acceleration_structure_value_.end()) {
@@ -6759,13 +6787,14 @@ class TaskCodegen : public IRVisitor {
                            members);
   }
 
-  // Values use ordinary OpFunctionParameter slots. An ndarray operand is a
+  // Values use ordinary OpFunctionParameter slots. A resource operand is a
   // declaration path in the enclosing task. The buffer address, offset and
   // shape remain part of the dispatch binding.
   using DescriptorPaths = std::map<int, std::vector<int>>;
   struct FunctionLayout {
     std::vector<SType> value_types;
     std::map<size_t, int> descriptor_operands;
+    std::vector<Stmt *> texture_uses;
     std::vector<DynamicSharedArray> shared_arrays;
     size_t open_variants{0};
     size_t discovered_variants{0};
@@ -6847,11 +6876,28 @@ class TaskCodegen : public IRVisitor {
                                           const DescriptorPaths &caller) {
     DescriptorPaths bindings;
     for (const auto &[operand, parameter] : layout.descriptor_operands) {
-      auto *origin = call->args.at(operand)->cast<ArgLoadStmt>();
+      auto *arg = call->args.at(operand);
       const auto &formal = call->func->parameter_list.at(parameter);
-      TI_ERROR_IF(
-          !irpass::analysis::whole_ndarray_argument(formal, origin),
-          "SPIR-V array function arguments require matching whole ndarray bindings");
+      ArgLoadStmt *origin = nullptr;
+      if (formal.ptype == ParameterType::kNdarray) {
+        origin = arg->cast<ArgLoadStmt>();
+        TI_ERROR_IF(
+            !irpass::analysis::whole_ndarray_argument(formal, origin),
+            "SPIR-V array function arguments require matching whole ndarray bindings");
+      } else if (formal.ptype == ParameterType::kAccelerationStructure) {
+        auto *ptr = arg->cast<AccelerationStructurePtrStmt>();
+        TI_ERROR_IF(!ptr, "Expected a bound acceleration structure");
+        origin = ptr->arg_load_stmt->as<ArgLoadStmt>();
+      } else {
+        auto *ptr = arg->cast<TexturePtrStmt>();
+        bool storage = formal.ptype == ParameterType::kRWTexture;
+        TI_ERROR_IF(!ptr || ptr->collection_capacity || ptr->is_storage != storage ||
+                        ptr->dimensions != formal.total_dim ||
+                        (storage && (ptr->format != formal.format ||
+                                     ptr->lod != formal.texture_lod)),
+                    "Vulkan real_func requires a matching texture view");
+        origin = ptr->arg_load_stmt->as<ArgLoadStmt>();
+      }
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
@@ -7558,6 +7604,11 @@ class TaskCodegen : public IRVisitor {
       arguments[i] = ir_->load_variable(loop.slots[i], arguments[i].stype);
   }
 
+  static bool image_resource(ParameterType type) {
+    return type == ParameterType::kTexture || type == ParameterType::kRWTexture ||
+           type == ParameterType::kAccelerationStructure;
+  }
+
   // Field paths use this task's root bindings. Pointer recycling is inline
   // on Vulkan. List generation and traversal still belong to the kernel.
   // A forwarded ndarray must still originate in an explicit parameter.
@@ -7593,8 +7644,17 @@ class TaskCodegen : public IRVisitor {
       }
       return false;
     };
+    auto resource = [&](const std::vector<int> &path) {
+      return array(path) ||
+             (path.size() == 1 && path[0] >= 0 &&
+              size_t(path[0]) < function.parameter_list.size() &&
+              image_resource(function.parameter_list[path[0]].ptype));
+    };
     if (auto *arg = s->cast<ArgLoadStmt>())
-      return arg->is_ptr && !array(arg->arg_id);
+      return arg->is_ptr && !resource(arg->arg_id);
+    if (s->is<TexturePtrStmt>() || s->is<TextureOpStmt>() ||
+        s->is<AccelerationStructurePtrStmt>())
+      return false;
     // A helper can walk its own serial range. It cannot refer to a
     // caller's offloaded loop index or introduce another parallel task.
     if (auto *index = s->cast<LoopIndexStmt>())
@@ -7632,10 +7692,12 @@ class TaskCodegen : public IRVisitor {
       return op->with_runtime_context ||
              !(name == "workgroupBarrier" || name == "workgroupMemoryBarrier" ||
                name == "localInvocationId" || name == "vkGlobalThreadIdx" ||
+               name.rfind("composite_extract_", 0) == 0 ||
+               name.rfind("vulkan_ray_query_", 0) == 0 ||
                name.rfind("subgroup", 0) == 0);
     }
     if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
-      return !array(shape->arg_id);
+      return !resource(shape->arg_id);
     if (s->is<ExternalPtrStmt>() || s->is<DynamicSharedPtrStmt>())
       return !addressable(s);
     if (auto *load = s->cast<GlobalLoadStmt>())
@@ -7654,16 +7716,16 @@ class TaskCodegen : public IRVisitor {
              s->is<IfStmt>() || s->is<ReturnStmt>());
   }
 
-  size_t emit_function_unit(FuncCallStmt *invocation, PendingFunction *caller) {
-    auto *function = invocation->func;
+  FunctionLayout &function_layout(Function *function) {
     auto [iter, inserted] = function_layouts_.try_emplace(function);
     auto &layout = iter->second;
     if (inserted) {
       if (!function->backend_inline()) {
         for (const auto &parameter : function->parameter_list) {
           TI_ERROR_IF(parameter.ptype != ParameterType::kScalar &&
-                          parameter.ptype != ParameterType::kNdarray,
-                      "SPIR-V real_func requires values or whole ndarrays. "
+                          parameter.ptype != ParameterType::kNdarray &&
+                          !image_resource(parameter.ptype),
+                      "SPIR-V real_func requires values or whole resources. "
                       "Use ti.func for other resources.");
         }
         const auto unsupported = irpass::analysis::gather_statements(
@@ -7677,9 +7739,10 @@ class TaskCodegen : public IRVisitor {
       }
       // Decide the physical type before emitting any workgroup load/store.
       // Every descriptor specialization of this body uses the same decision.
-      collect_resource_usage(function->ir.get());
+      layout.texture_uses = collect_resource_usage(function->ir.get());
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
-        if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
+        auto type = function->parameter_list[i].ptype;
+        if (type == ParameterType::kNdarray || image_resource(type)) {
           auto operand =
               layout.value_types.size() + layout.descriptor_operands.size();
           layout.descriptor_operands.emplace(operand, static_cast<int>(i));
@@ -7689,6 +7752,12 @@ class TaskCodegen : public IRVisitor {
         }
       }
     }
+    return layout;
+  }
+
+  size_t emit_function_unit(FuncCallStmt *invocation, PendingFunction *caller) {
+    auto *function = invocation->func;
+    auto &layout = function_layout(function);
     const DescriptorPaths empty;
     const auto &parent = caller ? caller->first.second : empty;
     auto bindings = call_descriptors(invocation, layout, parent);
@@ -10452,6 +10521,8 @@ class TaskCodegen : public IRVisitor {
   };
   std::unordered_map<uint32_t, std::vector<DenseUse>> dense_uses_;
   std::vector<TextureBind> texture_binds_;
+  std::set<std::tuple<Function *, int, std::vector<int>>> texture_paths_;
+  std::set<std::vector<int>> filtered_textures_;
   std::set<std::vector<int>> comparison_textures_;
   spirv::Value model_block_x_;
   std::map<int, spirv::Value> model_shared_variables_;

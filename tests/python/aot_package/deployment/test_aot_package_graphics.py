@@ -214,7 +214,8 @@ def test_package_sampled_texture_inputs_preserve_live_data_and_bindings(tmp_path
 
 @test_utils.test(arch=ti.vulkan, offline_cache=True)
 @pytest.mark.parametrize("resource_kind", ("rw_texture", "acceleration_structure"))
-def test_package_vulkan_resource_parameters_keep_native_abi(tmp_path, monkeypatch, resource_kind):
+@pytest.mark.parametrize("helper", (False, True))
+def test_package_vulkan_resource_parameters_keep_native_abi(tmp_path, monkeypatch, resource_kind, helper):
     from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
 
     if resource_kind == "acceleration_structure" and not ti.hardware.ray.is_available():
@@ -252,6 +253,34 @@ class Model:
             ti.graph.Arg(ti.graph.ArgKind.SCALAR, 'gain', ti.f32))
         return builder.compile()
 """
+    if helper:
+        if resource_kind == "rw_texture":
+            helpers = """
+@ti.real_func
+def store(i: ti.i32, image: ti.types.rw_texture(2, fmt=ti.Format.rgba32f), gain: ti.f32):
+    image.store(ti.Vector([i, 0]), ti.Vector([gain + i, 0.0, 0.0, 1.0]))
+
+@ti.real_func
+def sample(i: ti.i32, image: ti.types.texture(2)) -> ti.f32:
+    return image.fetch(ti.Vector([i, 0]), 0).x
+
+@ti.real_func
+def forward(image: ti.types.texture(2), i: ti.i32) -> ti.f32:
+    return sample(i, image)
+"""
+            source = source.replace("image.store(ti.Vector([i, 0]), ti.Vector([gain + i, 0.0, 0.0, 1.0]))",
+                                    "store(i, image, gain)").replace("image.fetch(ti.Vector([i, 0]), 0).x",
+                                                                    "forward(image, i)")
+        else:
+            helpers = """
+@ti.real_func
+def distance(gain: ti.f32, scene: ti.types.acceleration_structure(), i: ti.i32) -> ti.f32:
+    hit = scene.trace_closest(ti.Vector([0.0, 0.0, 1.0]), ti.Vector([0.0, 0.0, -1.0]))
+    return hit.t + gain + i if hit.hit else -1.0
+"""
+            source = (source[:source.index("hit = scene.trace")] + "self.out[i] = distance(gain, scene, i)\n"
+                      + source[source.index("    def graph"):])
+        source = source.replace("@ti.data_oriented", helpers + "\n@ti.data_oriented")
     package = _source_package(tmp_path, monkeypatch, source)
     if resource_kind == "rw_texture":
         resource = ti.Texture(ti.Format.rgba32f, (5, 1))
@@ -267,6 +296,7 @@ class Model:
     if resource_kind == "rw_texture":
         normal.read(resource)
     expected = normal.out.to_numpy()
+    np.testing.assert_array_equal(expected, np.arange(5) + (3 if resource_kind == "rw_texture" else 4))
     ti.cfg.offline_cache_file_path = str(tmp_path / "native")
     caps = ['spirv_has_ray_query'] if resource_kind == 'acceleration_structure' else None
     cache = tmp_path / "cache"

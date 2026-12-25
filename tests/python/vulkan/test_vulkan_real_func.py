@@ -705,3 +705,53 @@ def test_spirv_real_func_local_range_and_matrix_argument():
         b = np.zeros(7, np.int32)
         run(a, b)
         np.testing.assert_array_equal(b, 7 + 3 * a.sum(axis=1))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_texture_sampling_follows_actual_binding():
+    sampler = ti.hardware.sampling.SamplerConfig(compare_op="less", min_filter="nearest", mag_filter="nearest")
+    depth = ti.Texture(ti.Format.depth32f, (2, 2), sampler=sampler)
+    color = ti.Texture(ti.Format.r32f, (2, 2))
+    pixels = ti.ndarray(ti.f32, (2, 2))
+    pixels.from_numpy(np.full((2, 2), 0.75, np.float32))
+    depth.from_ndarray(pixels)
+    pixels.from_numpy(np.full((2, 2), 0.25, np.float32))
+    color.from_ndarray(pixels)
+
+    @ti.real_func
+    def compare(t: ti.types.texture(2)) -> ti.f32:
+        return t.sample_compare(ti.Vector([0.25, 0.25]), 0.5)
+
+    @ti.real_func
+    def read(t: ti.types.texture(2)) -> ti.f32:
+        return t.sample_lod(ti.Vector([0.25, 0.25]), 0.0).x
+
+    @ti.real_func
+    def both(a: ti.types.texture(2), b: ti.types.texture(2)) -> ti.f32:
+        return compare(b) + read(a)
+
+    @ti.kernel
+    def run(a: ti.types.texture(2), b: ti.types.texture(2)) -> ti.f32:
+        return both(b, a)
+
+    assert run(depth, color) == 1.25
+    with pytest.raises(RuntimeError, match="comparison texture"):
+        @ti.kernel
+        def conflict(t: ti.types.texture(2)) -> ti.f32:
+            return both(t, t)
+
+        conflict(depth)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_storage_view_mismatch():
+    @ti.real_func
+    def store(t: ti.types.rw_texture(2, fmt=ti.Format.rgba16f)):
+        t.store(ti.Vector([0, 0]), ti.Vector([0.0, 0.0, 0.0, 1.0]))
+
+    @ti.kernel
+    def run(t: ti.types.rw_texture(2, fmt=ti.Format.rgba32f)):
+        store(t)
+
+    with pytest.raises((TypeError, ti.TaichiCompilationError), match="view mismatch"):
+        run(ti.Texture(ti.Format.rgba32f, (2, 2)))
