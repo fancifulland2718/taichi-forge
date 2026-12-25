@@ -348,46 +348,6 @@ std::string buffer_instance_name(BufferInfo b) {
   return {};
 }
 
-class SparseTopologyMutationDetector : public BasicStmtVisitor {
- public:
-  SparseTopologyMutationDetector() {
-    allow_undefined_visitor = true;
-    invoke_default_visitor = true;
-  }
-
-  using BasicStmtVisitor::visit;
-
-  void record_mutation(SNode *snode) {
-    may_mutate = true;
-    const int snode_id = snode ? snode->id
-                               : TaskAttributes::kSparseMutationUnknown;
-    if (mutation_snode_id == TaskAttributes::kSparseMutationNone) {
-      mutation_snode_id = snode_id;
-    } else if (mutation_snode_id != snode_id) {
-      mutation_snode_id = TaskAttributes::kSparseMutationUnknown;
-    }
-  }
-
-  void visit(SNodeLookupStmt *stmt) override {
-    if (stmt->activate) {
-      record_mutation(stmt->snode);
-    }
-  }
-
-  void visit(SNodeOpStmt *stmt) override {
-    if (stmt->op_type == SNodeOpType::activate ||
-        stmt->op_type == SNodeOpType::deactivate ||
-        stmt->op_type == SNodeOpType::append ||
-        stmt->op_type == SNodeOpType::allocate ||
-        stmt->op_type == SNodeOpType::clear) {
-      record_mutation(stmt->snode);
-    }
-  }
-
-  bool may_mutate{false};
-  int mutation_snode_id{TaskAttributes::kSparseMutationNone};
-};
-
 // Classify the immutable lowered body before assigning shader-local IDs.
 // Descriptor variants of a function and separate offloads use the same plan.
 struct ShaderBodyPlan : BasicStmtVisitor {
@@ -607,20 +567,10 @@ class TaskCodegen : public IRVisitor {
       return;
     }
 
-    SparseTopologyMutationDetector mutation;
-    stmt->accept(&mutation);
-    // The emitted layouts are this task's transitive call closure. A helper
-    // can invalidate a cached list even if the kernel never touches the tree.
-    for (const auto &[function, layout] : function_layouts_)
-      function->ir->accept(&mutation);
     TI_ASSERT_INFO(
-        !mutation.may_mutate ||
-            mutation.mutation_snode_id != TaskAttributes::kSparseMutationNone,
-        "Sparse topology mutation detector must report a concrete SNode id "
-        "or kSparseMutationUnknown when may_mutate_sparse_topology=true");
-    task_attribs_.may_mutate_sparse_topology = mutation.may_mutate;
-    task_attribs_.sparse_mutation_snode_id = mutation.mutation_snode_id;
-
+        !task_attribs_.may_mutate_sparse_topology ||
+            task_attribs_.sparse_mutation_snode_id != TaskAttributes::kSparseMutationNone,
+        "Sparse topology mutation requires a concrete node or an unknown target");
     if (stmt->task_type == OffloadedTaskType::listgen &&
         stmt->snode != nullptr && stmt->snode->parent != nullptr) {
       task_attribs_.sparse_list_op = TaskAttributes::kSparseListOpListgen;
@@ -5092,8 +5042,33 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
+  void record_sparse_mutation(SNode *node) {
+    auto &target = task_attribs_.sparse_mutation_snode_id;
+    const int id = node ? node->id : TaskAttributes::kSparseMutationUnknown;
+    if (target == TaskAttributes::kSparseMutationNone)
+      target = id;
+    else if (target != id)
+      target = TaskAttributes::kSparseMutationUnknown;
+    task_attribs_.may_mutate_sparse_topology = true;
+  }
+
+  // Run once for this task and each reachable helper body, independently of
+  // the number of descriptor bindings. Reuse the same walk for list effects.
   void collect_resource_usage(IRNode *body) {
     const auto ops = irpass::analysis::gather_statements(body, [&](Stmt *item) {
+      if (listgen_reuse_) {
+        if (auto *lookup = item->cast<SNodeLookupStmt>()) {
+          if (lookup->activate)
+            record_sparse_mutation(lookup->snode);
+        } else if (auto *op = item->cast<SNodeOpStmt>()) {
+          if (op->op_type == SNodeOpType::activate ||
+              op->op_type == SNodeOpType::deactivate ||
+              op->op_type == SNodeOpType::append ||
+              op->op_type == SNodeOpType::allocate ||
+              op->op_type == SNodeOpType::clear)
+            record_sparse_mutation(op->snode);
+        }
+      }
       if (const auto *atomic = item->cast<AtomicOpStmt>()) {
         const auto *alloca = shared_allocation(atomic->dest);
         const auto *dynamic = atomic->dest->cast<DynamicSharedPtrStmt>();
