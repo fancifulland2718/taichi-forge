@@ -185,10 +185,11 @@ def test_cpu_prepare_specializes_only_fixed_range_chunks(tmp_path, cleanup):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 @pytest.mark.parametrize("fold_dimensions", [False, True])
-def test_prepared_bitcode_specialization_keeps_shapes_and_instances_independent(tmp_path, fold_dimensions, monkeypatch):
+@pytest.mark.parametrize("decorator", [ti.func, ti.real_func])
+def test_prepared_bitcode_specialization_keeps_shapes_and_instances_independent(
+    tmp_path, fold_dimensions, monkeypatch, decorator
+):
     from taichi_forge_runtime.aot import Scalar
-
-    decorator = ti.func if ti.cfg.arch == ti.vulkan else ti.real_func
 
     @decorator
     def helper(value: ti.i32) -> ti.i32:

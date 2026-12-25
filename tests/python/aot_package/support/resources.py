@@ -93,12 +93,16 @@ class Rows:
             'result': ti.f32,
         }, shape=scope.dim('n'))
 
+    @ti.func
+    def touch(self, i, j, gain):
+        self.rows.J[i][j] += gain * (i + j)
+
     @ti.kernel
     def step(self, gain: ti.f32):
         for i in self.rows.J:
             total = 0.0
             for j in range(self.layout.dof):
-                self.rows.J[i][j] += gain * (i + j)
+                self.touch(i, j, gain)
                 total += self.rows.J[i][j]
             self.rows.result[i] = total
             self.rows.fixed[i] = ti.Vector([gain, i, 3])
@@ -115,11 +119,15 @@ class Reader:
         scope.source = Model(n, dof)
         scope.borrow('alias', self.source.v, source_scope=True)
 
+    @ti.func
+    def touch(self, i, j, gain):
+        self.alias[i][j] = gain * (i + j)
+
     @ti.kernel
     def step(self, gain: ti.f32):
         for i in self.alias:
             for j in range(self.alias.n):
-                self.alias[i][j] = gain * (i + j)
+                self.touch(i, j, gain)
 """
 
 

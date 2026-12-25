@@ -924,8 +924,6 @@ def test_package_model_local_tensors_use_invocation_workspace(tmp_path, monkeypa
     if helper_kind == "library" and ti.cfg.arch not in (ti.x64, ti.cuda):
         pytest.skip("bc-library requires x64 or CUDA")
     if helper_kind != "func":
-        if ti.cfg.arch == ti.vulkan:
-            pytest.skip("Vulkan does not support real functions")
         decorator = "func" if helper_kind == "library" else "real_func"
         source = source.replace("@ti.func\n    def solve(self, i, gain):",
                                 f"@ti.{decorator}\n    def solve(self, i: ti.i32, gain: ti.f32) -> ti.f32:")
@@ -981,9 +979,19 @@ def test_package_model_local_tensors_use_invocation_workspace(tmp_path, monkeypa
                 np.testing.assert_array_equal(np.frombuffer(model.result.read(), np.float32), expected)
             runtime.wait()
             def resource_snapshot():
-                # Each model may promote its one ordinary entry on reuse.
-                # Scalar changes must not retain historical prepared calls.
-                assert sum(kind == 'prepared' for kind, _ in runtime._resources) <= len(models)
+                # A binding may retain one alternate scalar frame. Neither
+                # frame may own extra scratch or leave retired handles behind.
+                prepared_handles = set()
+                for model in models:
+                    current, = model._forge_package_calls.values()
+                    other = current._alternate
+                    if other is not None:
+                        assert other._alternate is None
+                        assert other.workspaces == current.workspaces
+                    for frame in (current, other):
+                        if frame is not None and frame.prepared is not None:
+                            prepared_handles.add(frame.prepared._handle)
+                assert {h for kind, h in runtime._resources if kind == 'prepared'} == prepared_handles
                 return {item for item in runtime._resources if item[0] != 'prepared'}
             resources = resource_snapshot()
             original_array = runtime.ndarray
@@ -1118,7 +1126,7 @@ def test_package_model_local_tensors_use_invocation_workspace(tmp_path, monkeypa
     assert "MODEL_LOCAL_TENSOR_SOURCE_FREE_OK" in result.stdout
 
 
-@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_real_local_workspaces_share_code_across_call_ranges(tmp_path, monkeypatch):
     source = MODEL_LOCAL_TENSOR_SOURCE.replace(
         "@ti.func\n    def solve(self, i, gain):",
@@ -1153,7 +1161,7 @@ def test_package_real_local_workspaces_share_code_across_call_ranges(tmp_path, m
 
 
 @pytest.mark.parametrize("failure", ["device_extent", "mutable_alias", "device_range", "real_device_range", "recursive_real_func"])
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.vulkan], offline_cache=False)
 def test_package_rejects_unproven_model_local_workspaces(tmp_path, monkeypatch, failure):
     source = MODEL_LOCAL_TENSOR_SOURCE
     if failure == "device_extent":
