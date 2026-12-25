@@ -112,12 +112,12 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
         if vulkan_spirv and names:
             from taichi_forge.aot._package import PackageExportError
 
-            if names != [(0, "n0_axis0")] or record["op"] != "pointer":
+            if record["op"] != "pointer" or nodes:
                 raise PackageExportError(
-                    "Vulkan SPIR-V supports a symbolic leading pointer axis only. "
-                    "Use finite scope.static choices or unified-bc-library for inner sparse extents."
+                    "Vulkan SPIR-V requires fixed bitmasked block extents. "
+                    "Use finite scope.static choices or unified-bc-library for variable blocks."
                 )
-            native.ptr._declare_vulkan_runtime_rows()
+            native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native
         params.extend((native.ptr, axis, name) for axis, name in names)
     return nodes, params, expressions

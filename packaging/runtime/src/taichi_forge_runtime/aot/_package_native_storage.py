@@ -63,17 +63,19 @@ class NativeStorage:
                 # A read accessor identifies exactly one tree in SPIR-V kernel
                 # metadata. The native module resolves the actual tree IDs.
                 bindings = []
-                for layout in layouts.values():
+                for group, layout in layouts.items():
                     field = next(iter(layout["members"].values()), None)
                     if not field or not field.get("read"):
                         raise ValueError("Missing SPIR-V storage field accessor")
                     axes = dimensions[layout["slot"]]
                     if not axes:
                         bindings.append(field["read"])
-                    elif axes.keys() == {"n0_axis0"}:
-                        bindings.append({"accessor": field["read"], "rows": axes["n0_axis0"]})
-                    else:
-                        raise ValueError("SPIR-V storage requires a single leading pointer axis")
+                        continue
+                    rank = len(self.groups[group]["nodes"][0]["axes"])
+                    shape = [axes.get(f"n0_axis{i}") for i in range(rank)]
+                    if sum(size is not None for size in shape) != len(axes):
+                        raise ValueError("SPIR-V storage requires root pointer dimensions")
+                    bindings.append({"accessor": field["read"], "shape": shape})
             else:
                 bindings = dimensions
             view = self.package._module._bind_native_storage(bindings)

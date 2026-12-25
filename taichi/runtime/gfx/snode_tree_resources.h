@@ -48,6 +48,9 @@ SNodeTreeResources describe_snode_tree_resources(
 struct SNodeTreeResourceSource {
   int tree_id{-1};
   const SNodeTreeResources *resources{nullptr};
+  // Runtime pointer dimensions after axis 0, in axis order. The logical
+  // root slot table is followed by these immutable words on the device.
+  std::vector<uint32_t> inner_extents{};
 };
 
 // Validate cold layout facts before allocating any device storage. The same

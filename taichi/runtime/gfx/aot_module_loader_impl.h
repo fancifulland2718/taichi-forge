@@ -78,12 +78,12 @@ TI_DLL_EXPORT std::unique_ptr<AotSNodeInstance> make_aot_snode_instance(
 TI_DLL_EXPORT std::unique_ptr<AotSNodeInstance> make_aot_snode_instance(
     std::shared_ptr<aot::Module> code);
 
-// Bind fixed trees by their field accessors and materialize kernel views
+// Bind instance trees by their field accessors and materialize kernel views
 // only when requested by the owning package instance.
 TI_DLL_EXPORT std::unique_ptr<aot::Module> bind_aot_snode_module(
     std::shared_ptr<aot::Module> code,
     const std::vector<std::string> &accessors,
-    const std::map<std::string, uint32_t> &rows = {});
+    const std::map<std::string, std::vector<uint32_t>> &shapes = {});
 
 TI_DLL_EXPORT std::string fixed_snode_plan_layouts(
     aot::Module *module, const std::vector<std::string> &entries);

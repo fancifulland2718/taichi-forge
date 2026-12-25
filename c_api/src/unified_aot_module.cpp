@@ -1801,21 +1801,30 @@ TiAotModule ti_bind_unified_snode_module_ext(TiRuntime runtime, TiAotModule modu
 #ifdef TI_WITH_VULKAN
     if (rt.arch == taichi::Arch::vulkan && specification.is_arr()) {
       std::vector<std::string> accessors;
-      std::map<std::string, uint32_t> rows;
+      std::map<std::string, std::vector<uint32_t>> shapes;
       for (const auto &item : specification.elems()) {
         if (item.is_str()) {
           accessors.push_back(static_cast<const std::string &>(item));
           continue;
         }
         if (!item.is_obj() || item.obj.inner.size() != 2 ||
-            !item.obj.inner.count("accessor") || !item.obj.inner.count("rows") ||
-            !item["accessor"].is_str() || item["rows"].ty != liong::json::L_JSON_INT ||
-            item["rows"].num_int <= 0 || item["rows"].num_int > INT32_MAX)
-          throw MemoryBindingError("Expected a sparse field accessor and positive Vulkan row count");
+            !item.obj.inner.count("accessor") || !item.obj.inner.count("shape") ||
+            !item["accessor"].is_str() || !item["shape"].is_arr())
+          throw MemoryBindingError("Expected a sparse field accessor and Vulkan grid shape");
         accessors.push_back(static_cast<const std::string &>(item["accessor"]));
-        rows.emplace(accessors.back(), static_cast<uint32_t>(item["rows"].num_int));
+        auto &axes = shapes[accessors.back()];
+        for (const auto &axis : item["shape"].elems()) {
+          if (axis.is_null()) {
+            axes.push_back(0);
+          } else if (axis.ty == liong::json::L_JSON_INT &&
+                     axis.num_int > 0 && axis.num_int <= INT32_MAX) {
+            axes.push_back(static_cast<uint32_t>(axis.num_int));
+          } else {
+            throw MemoryBindingError("Vulkan sparse grid axis must be a positive integer");
+          }
+        }
       }
-      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors, rows);
+      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors, shapes);
       return reinterpret_cast<TiAotModule>(new AotModule(rt, std::move(view)));
     }
 #endif

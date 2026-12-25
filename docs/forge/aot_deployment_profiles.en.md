@@ -283,17 +283,23 @@ owns its active cells and values. The runtime identifies each tree through
 a field reader and binds numerical entries on demand. Instances share the
 specialized code.
 
-If only the leading axis of the root pointer varies, use `scope.dim("rows")`
-in the example above. The constructor fixes the row count. Each instance
-sizes its slots, payload pool and list capacity accordingly. All row counts
-share the same shader, which reads the slot count from the bound root buffer
-length. Reading a field's `.shape` inside a kernel or real function returns
-the instance's actual shape, including derived extents such as `self.rows * 2`.
+Each root pointer axis can use a constant, a finite static choice or a
+`scope.dim` extent. Use ordered axes from `ti.i` through `ti.ijkl`. For
+example, declare `scope.dim("rows")` and `scope.dim("cols")`, use
+`(self.rows, self.cols)` for the pointer and `(self.rows * 2, self.cols * 2)`
+for the field. All grid sizes with the same static layout share code.
+Field `.shape` reads in kernels and real functions return the instance's
+actual shape.
+
+The constructor fixes the dimensions. Each instance sizes its slots,
+payload pool and traversal list accordingly. The shader derives the slot
+count from the root buffer length. Each variable axis after the first
+occupies four bytes at the end of the slot table, written once at binding.
 This layout requires an independent pool with deterministic slots and an
-ambient zero cell. Rows must be positive and the resulting buffers must fit
-shader addressing and device limits. For runtime sizes on other axes or
-bitmasked blocks, use `unified-bc-library`. Dynamic list appends and hash
-nodes remain unsupported.
+ambient zero cell. Extents must be positive and fit shader addressing and
+device buffer limits. Bitmasked block sizes must be known at export.
+Use `unified-bc-library` for runtime block sizes. Dynamic list appends
+and hash nodes remain unsupported.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

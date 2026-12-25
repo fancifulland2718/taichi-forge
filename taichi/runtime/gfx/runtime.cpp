@@ -8617,8 +8617,16 @@ std::vector<int> GfxRuntime::allocate_aot_snode_trees(
   std::size_t allocated = 0;
   try {
     for (; allocated < sources.size(); ++allocated) {
-      materialize_snode_tree_resources(ids[allocated],
-                                       *sources[allocated].resources);
+      const auto &source = sources[allocated];
+      if (source.inner_extents.empty()) {
+        materialize_snode_tree_resources(ids[allocated], *source.resources);
+      } else {
+        // The slot table keeps its logical size and all original offsets.
+        // Only the physical buffer includes the immutable grid dimensions.
+        auto layout = *source.resources;
+        layout.root_size += sizeof(uint32_t) * source.inner_extents.size();
+        materialize_snode_tree_resources(ids[allocated], layout);
+      }
       domain.source_to_runtime_tree->at(sources[allocated].tree_id) =
           ids[allocated];
     }
@@ -8631,6 +8639,16 @@ std::vector<int> GfxRuntime::allocate_aot_snode_trees(
     auto commands =
         create_command_list_checked(*stream, "initializing sparse diagnostics");
     commands->buffer_fill(buffer->get_ptr(), kBufferSizeEntireSize, 0);
+    // Initialize the trailer in the existing cold submission. No additional
+    // descriptor, launch argument or per-dispatch upload is needed.
+    for (size_t i = 0; i < sources.size(); ++i) {
+      auto offset = sources[i].resources->root_size;
+      for (uint32_t extent : sources[i].inner_extents) {
+        commands->buffer_fill(root_buffers_[ids[i]]->get_ptr(offset),
+                              sizeof(uint32_t), extent);
+        offset += sizeof(uint32_t);
+      }
+    }
     stream->submit_synced(commands.get());
     domain.buffer = std::move(buffer);
     TI_ASSERT(sparse_diagnostic_domains_.emplace(ids.front(), std::move(domain))

@@ -595,7 +595,7 @@ class AotModuleImpl : public aot::Module {
     } else {
       std::vector<SNodeTreeResourceSource> sources;
       for (const auto &entry : ti_aot_data_.snode_tree_resources)
-        sources.push_back({entry.producer_tree_id, &entry.resources});
+        sources.push_back(entry.source());
       root_bindings_ = runtime_->allocate_aot_snode_trees(sources);
     }
     owns_runtime_resources_ = true;
@@ -619,13 +619,13 @@ class AotModuleImpl : public aot::Module {
       std::shared_ptr<aot::Module> code,
       const std::vector<std::string> &entries,
       bool accessors_only = false,
-      const std::map<std::string, uint32_t> &rows = {}) {
+      const std::map<std::string, std::vector<uint32_t>> &shapes = {}) {
     TI_ERROR_IF(is_corrupted() || !owns_runtime_resources_,
                 "SNode instances require an allocated valid GFX AOT module");
     if (entries.empty())
       throw std::invalid_argument("SNode instances require an entry closure");
     std::set<int> trees;
-    std::map<int, SNodeTreeResources> resized;
+    std::map<int, AotSNodeTreeResources> resized;
     std::map<std::string, std::size_t> selected;
     for (const auto &name : entries) {
       const auto found = kernel_indices_.find(name);
@@ -637,18 +637,18 @@ class AotModuleImpl : public aot::Module {
         if (used.size() != 1 || !trees.insert(used.front()).second)
           throw std::invalid_argument("Expected one distinct tree per sparse field accessor");
         const auto &tree = ti_aot_data_.snode_tree_resources.at(used.front());
-        auto count = rows.find(name);
-        if (count != rows.end())
-          resized.emplace(used.front(), tree.bind_rows(count->second));
-        else if (tree.slots_per_row)
-          throw std::invalid_argument("Missing Vulkan sparse row count");
+        const auto shape = shapes.find(name);
+        if (shape != shapes.end())
+          resized.emplace(used.front(), tree.bind_shape(shape->second));
+        else if (tree.runtime_axes)
+          throw std::invalid_argument("Missing Vulkan sparse grid shape");
       } else {
         selected.emplace(name, found->second);
         trees.insert(used.begin(), used.end());
       }
     }
-    if (resized.size() != rows.size())
-      throw std::invalid_argument("Unexpected Vulkan sparse row binding");
+    if (resized.size() != shapes.size())
+      throw std::invalid_argument("Unexpected Vulkan sparse grid binding");
     if (!trees.empty() && ti_aot_data_.snode_tree_resources.empty())
       throw std::invalid_argument(
           "SNode instances require authoritative GFX tree resource recipes");
@@ -666,9 +666,7 @@ class AotModuleImpl : public aot::Module {
     for (int id : trees) {
       const auto &tree = ti_aot_data_.snode_tree_resources.at(id);
       auto layout = resized.find(id);
-      sources.push_back({tree.producer_tree_id, layout == resized.end()
-                                                   ? &tree.resources
-                                                   : &layout->second});
+      sources.push_back((layout == resized.end() ? tree : layout->second).source());
     }
     result->allocated_roots_ = runtime_->allocate_aot_snode_trees(sources);
     std::size_t position = 0;
@@ -1259,12 +1257,12 @@ class BoundSNodeModule final : public aot::Module {
 std::unique_ptr<aot::Module> bind_aot_snode_module(
     std::shared_ptr<aot::Module> code,
     const std::vector<std::string> &accessors,
-    const std::map<std::string, uint32_t> &rows) {
+    const std::map<std::string, std::vector<uint32_t>> &shapes) {
   auto *owner = dynamic_cast<AotModuleImpl *>(code.get());
   if (!owner || owner->arch() != Arch::vulkan)
     throw std::invalid_argument("Fixed storage requires a Vulkan AOT code owner");
   return std::make_unique<BoundSNodeModule>(
-      *owner, owner->instantiate(std::move(code), accessors, /*accessors_only=*/true, rows));
+      *owner, owner->instantiate(std::move(code), accessors, /*accessors_only=*/true, shapes));
 }
 
 std::unique_ptr<aot::Module> make_aot_module(std::any mod_params,

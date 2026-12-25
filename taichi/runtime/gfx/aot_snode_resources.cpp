@@ -139,8 +139,14 @@ AotSNodeTreeResources AotSNodeTreeResources::from_compiled(
   result.producer_tree_id = tree_id;
   result.storage_kind = classify_storage(compiled.root);
   result.resources = describe_snode_tree_resources(compiled);
-  if (compiled.root->ch.size() == 1 && compiled.root->ch.front()->vulkan_runtime_rows)
-    result.slots_per_row = compiled.root->ch.front()->extractors[0].acc_shape;
+  if (compiled.root->ch.size() == 1) {
+    const auto &node = *compiled.root->ch.front();
+    result.runtime_axes = node.vulkan_runtime_axes;
+    if (result.runtime_axes) {
+      for (int axis = 0; axis < node.num_active_indices; ++axis)
+        result.pointer_shape.push_back(node.extractors[axis].shape);
+    }
+  }
   result.validate();
   return result;
 }
@@ -178,41 +184,68 @@ void AotSNodeTreeResources::validate() const {
        !resources.pointer_pools.empty() || !resources.hash_watches.empty()))
     throw std::invalid_argument("Dense AOT storage contains sparse resources");
   validate_snode_tree_resources(resources);
-  if (slots_per_row) {
+  if (runtime_axes || !pointer_shape.empty()) {
+    if (!runtime_axes || pointer_shape.empty() || pointer_shape.size() > 4 ||
+        (runtime_axes >> pointer_shape.size()))
+      throw std::invalid_argument("Invalid Vulkan pointer axis mask");
     if (storage_kind != StorageKind::Sparse || resources.pointer_pools.size() != 1 ||
         !resources.hash_watches.empty())
-      throw std::invalid_argument("Expected a single Vulkan row-addressed pool");
+      throw std::invalid_argument("Expected a single Vulkan pointer grid pool");
     const auto &pool = resources.pointer_pools.front();
     const auto &c = pool.contract;
+    uint64_t slots = 1;
+    for (uint32_t extent : pointer_shape) {
+      if (!extent || slots > c.pool_capacity / extent)
+        throw std::invalid_argument("Invalid Vulkan pointer shape");
+      slots *= extent;
+    }
     if (!c.deterministic_slot || c.has_freelist || !c.has_ambient_zone ||
         c.ambient_offset >= c.pool_data_offset || c.pool_buffer_binding_id < 0 ||
-        c.pool_capacity % slots_per_row || resources.root_size != 4ull * c.pool_capacity ||
+        slots != c.pool_capacity || resources.root_size != 4ull * c.pool_capacity ||
         !resources.listgen_capacity_entries ||
         resources.listgen_capacity_entries % c.pool_capacity ||
         pool.independent_size != c.pool_data_offset + uint64_t(c.pool_capacity) * c.cell_stride_bytes)
-      throw std::invalid_argument("Incompatible Vulkan sparse row layout");
+      throw std::invalid_argument("Incompatible Vulkan sparse grid layout");
   }
 }
 
-SNodeTreeResources AotSNodeTreeResources::bind_rows(uint32_t rows) const {
-  // validate() has already checked the on-disk witness. Preserve every
-  // offset and stride and resize only the three instance-owned extents.
-  if (!slots_per_row || !rows)
-    throw std::invalid_argument("Expected a positive Vulkan sparse row count");
-  auto result = resources;
-  auto &pool = result.pointer_pools.front();
+SNodeTreeResourceSource AotSNodeTreeResources::source() const {
+  SNodeTreeResourceSource result{producer_tree_id, &resources};
+  for (size_t i = 1; i < pointer_shape.size(); ++i)
+    if (runtime_axes & (1u << i))
+      result.inner_extents.push_back(pointer_shape[i]);
+  return result;
+}
+
+AotSNodeTreeResources AotSNodeTreeResources::bind_shape(
+    const std::vector<uint32_t> &axes) const {
+  // Zero is the internal representation of a null (fixed) axis binding.
+  if (!runtime_axes || axes.size() != pointer_shape.size())
+    throw std::invalid_argument("Unexpected Vulkan sparse grid rank");
+  auto result = *this;
+  auto &layout = result.resources;
+  auto &pool = layout.pointer_pools.front();
   auto &c = pool.contract;
-  const uint64_t capacity = uint64_t(rows) * slots_per_row;
-  const auto inner = result.listgen_capacity_entries / c.pool_capacity;
-  const auto max_bytes = std::numeric_limits<uint32_t>::max();
-  if (capacity > max_bytes / 4 || capacity > (max_bytes - c.pool_data_offset) / c.cell_stride_bytes ||
+  const auto inner = layout.listgen_capacity_entries / c.pool_capacity;
+  constexpr auto max_bytes = std::numeric_limits<uint32_t>::max();
+  uint64_t capacity = 1;
+  for (size_t i = 0; i < axes.size(); ++i) {
+    if (bool(runtime_axes & (1u << i)) != bool(axes[i]))
+      throw std::invalid_argument("Missing or unexpected Vulkan sparse axis");
+    if (axes[i])
+      result.pointer_shape[i] = axes[i];
+    capacity *= result.pointer_shape[i];
+    if (capacity > max_bytes / 4)
+      throw std::invalid_argument("Vulkan sparse grid exceeds shader addressing");
+  }
+  if (capacity > (max_bytes - c.pool_data_offset) / c.cell_stride_bytes ||
       capacity > (max_bytes / 4 - 1) / inner)
-    throw std::invalid_argument("Vulkan sparse row extent exceeds shader addressing");
-  result.root_size = 4 * capacity;
-  result.listgen_capacity_entries = capacity * inner;
+    throw std::invalid_argument("Vulkan sparse grid exceeds shader addressing");
+  layout.root_size = 4 * capacity;
+  layout.listgen_capacity_entries = capacity * inner;
   c.pool_capacity = static_cast<uint32_t>(capacity);
   pool.independent_size = c.pool_data_offset + capacity * c.cell_stride_bytes;
-  validate_snode_tree_resources(result);
+  result.validate();
   return result;
 }
 
@@ -221,8 +254,13 @@ JsonValue AotSNodeTreeResources::json_serialize_fields() const {
   Writer writer;
   writer("producer_tree_id", producer_tree_id);
   writer("storage_kind", storage_kind);
-  if (slots_per_row)
-    writer("slots_per_row", slots_per_row);
+  if (runtime_axes) {
+    writer("runtime_axes", runtime_axes);
+    JsonArray axes;
+    for (auto size : pointer_shape)
+      axes.inner.emplace_back(JsonValue(size));
+    writer.object.inner.emplace("pointer_shape", JsonValue(std::move(axes)));
+  }
   writer("root_size", resources.root_size);
   writer("listgen_capacity_entries", resources.listgen_capacity_entries);
   JsonArray ids, pools, watches;
@@ -259,10 +297,12 @@ void AotSNodeTreeResources::json_deserialize_fields(const JsonObject &object,
   Reader reader{object};
   reader("producer_tree_id", decoded.producer_tree_id);
   reader("storage_kind", decoded.storage_kind);
-  if (object.inner.count("slots_per_row")) {
-    reader("slots_per_row", decoded.slots_per_row);
-    if (!decoded.slots_per_row)
-      throw std::invalid_argument("Missing Vulkan sparse row stride");
+  if (object.inner.count("runtime_axes") || object.inner.count("pointer_shape")) {
+    reader("runtime_axes", decoded.runtime_axes);
+    if (!decoded.runtime_axes)
+      throw std::invalid_argument("Missing Vulkan runtime pointer axes");
+    for (const auto &value : array(object, "pointer_shape"))
+      decoded.pointer_shape.push_back(read_integer<uint32_t>(value));
   }
   reader("root_size", decoded.resources.root_size);
   reader("listgen_capacity_entries",

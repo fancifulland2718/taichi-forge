@@ -76,11 +76,12 @@ void bind_storage(py::module &m) {
       .def_readonly("type", &SNode::type)
       .def_readonly("id", &SNode::id)
       .def_readonly("runtime_local_id", &SNode::runtime_local_id)
-      .def("_declare_vulkan_runtime_rows", [](SNode &node) {
+      .def("_declare_vulkan_runtime_axes", [](SNode &node, uint32_t axes) {
         TI_ERROR_IF(node.type != SNodeType::pointer || node.depth != 1 ||
-                        !node.extractors[0].active,
-                    "Vulkan runtime rows require a leading pointer axis");
-        node.vulkan_runtime_rows = true;
+                        node.num_active_indices > 4 || !axes ||
+                        (axes >> node.num_active_indices),
+                    "Expected Vulkan root pointer axes in the declared rank");
+        node.vulkan_runtime_axes = static_cast<uint8_t>(axes);
       })
       .def("get_snode_tree_id", &SNode::get_snode_tree_id)
       .def_readonly("offset", &SNode::index_offsets)

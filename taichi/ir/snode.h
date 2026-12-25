@@ -114,8 +114,8 @@ class SNode {
   std::size_t offset_bytes_in_parent_cell{0};
   DataType dt;
   bool has_ambient{false};
-  // AOT-only root pointer. Axis 0 varies per instance, all inner strides stay fixed.
-  bool vulkan_runtime_rows{false};
+  // AOT-only root pointer. Bit k selects an instance-bound grid axis.
+  uint8_t vulkan_runtime_axes{0};
   TypedConstant ambient_val;
   // Note: parent will not be set until structural nodes are compiled!
   SNode *parent{nullptr};

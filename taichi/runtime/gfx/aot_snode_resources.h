@@ -23,9 +23,12 @@ struct AotSNodeTreeResources {
   int producer_tree_id{-1};
   StorageKind storage_kind{StorageKind::PlainDense};
   SNodeTreeResources resources;
-  // Zero denotes fixed storage. Otherwise only the outer row count varies.
-  uint32_t slots_per_row{0};
-  SNodeTreeResources bind_rows(uint32_t rows) const;
+  // The physical witness is also the default layout for an unbound module.
+  // Only marked pointer axes can change. Descendant blocks stay static.
+  uint32_t runtime_axes{0};
+  std::vector<uint32_t> pointer_shape;
+  AotSNodeTreeResources bind_shape(const std::vector<uint32_t> &axes) const;
+  SNodeTreeResourceSource source() const;
 
   static StorageKind classify_storage(const SNode *root);
   static AotSNodeTreeResources from_compiled(

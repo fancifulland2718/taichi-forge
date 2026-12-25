@@ -77,7 +77,27 @@ void ScalarPointerLowerer::run() {
       lowered_indices.push_back(extracted);
       strides.push_back(snode->extractors[k].shape);
     }
-    // linearize
+    // The first axis never enters the row-major stride. For variable
+    // inner axes preserve the pointer length queries through simplification
+    // instead of folding the construction witness into a constant stride.
+    if ((snode->vulkan_runtime_axes >> 1) && !lowered_indices.empty()) {
+      Stmt *flat = lowered_indices.front();
+      for (int axis = 1; axis < (int)lowered_indices.size(); ++axis) {
+        Stmt *extent;
+        if (snode->vulkan_runtime_axes & (1u << axis)) {
+          auto *index = lowered_->push_back<ConstStmt>(TypedConstant(axis));
+          extent = lowered_->push_back<SNodeOpStmt>(SNodeOpType::length, snode,
+                                                   last, index);
+        } else {
+          extent = lowered_->push_back<ConstStmt>(TypedConstant(strides[axis]));
+        }
+        flat = lowered_->push_back<BinaryOpStmt>(BinaryOpType::mul, flat, extent);
+        flat = lowered_->push_back<BinaryOpStmt>(BinaryOpType::add, flat,
+                                                lowered_indices[axis]);
+      }
+      lowered_indices = {flat};
+      strides = {1};
+    }
     auto *linearized =
         lowered_->push_back<LinearizeStmt>(lowered_indices, strides);
 
