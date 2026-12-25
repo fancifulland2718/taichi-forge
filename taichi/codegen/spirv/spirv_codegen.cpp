@@ -6948,14 +6948,16 @@ class TaskCodegen : public IRVisitor {
     std::vector<Stmt *> suffix;
     std::vector<Stmt *> live;
     std::vector<size_t> loops;
+    std::set<int> arguments;
+    std::vector<FrameColumn> saved;
     bool emitted{false};
   };
   struct CallStack {
     static constexpr int capacity = 64;
     const CycleLayout *cycle{nullptr};
     Value depth, entry_depth, result;
-    std::vector<FrameColumn> arguments;
-    std::map<Stmt *, FrameColumn> saved;
+    FrameColumn return_pc;
+    std::map<uint32_t, std::vector<FrameColumn>> columns;
     std::map<Stmt *, SType> array_types;
     std::vector<Continuation> sites;
     std::unordered_set<FuncCallStmt *> tail_calls;
@@ -6988,9 +6990,15 @@ class TaskCodegen : public IRVisitor {
           available.insert(stmt.get());
       }
     }
+    auto record_argument = [&](Stmt *stmt) {
+      if (auto *arg = stmt->cast<ArgLoadStmt>())
+        site.arguments.insert(arg->arg_id.front());
+    };
     auto keep = [&](Stmt *input) {
-      if (available.count(input) && used.insert(input).second)
+      if (available.count(input) && used.insert(input).second) {
+        record_argument(input);
         site.live.push_back(input);
+      }
     };
     size_t next_loop = 0;
     for (size_t index = 0; index < site.suffix.size(); ++index) {
@@ -7002,6 +7010,7 @@ class TaskCodegen : public IRVisitor {
         walk_scope(stmt, [&](Stmt *s) { available.erase(s); });
       }
       walk_scope(stmt, [&](Stmt *user) {
+        record_argument(user);
         for (auto *input : user->get_operands()) {
           if (!available.count(input))
             continue;
@@ -7015,6 +7024,10 @@ class TaskCodegen : public IRVisitor {
           keep(input);
         }
       });
+      // A return in a branch also ends its enclosing block on this path.
+      // Inside loops keep the bounds and state used to reconstruct the loop.
+      if (next_loop == site.loops.size() && stmt->is<ReturnStmt>())
+        break;
     }
     return site;
   }
@@ -7070,14 +7083,23 @@ class TaskCodegen : public IRVisitor {
                      compose_function_value(current_function_->ret_type, zeros, index));
     }
     ir_->start_label(push);
-    // The dispatch slot holds the caller's continuation on the stack.
-    for (size_t i = 0; i < stack.arguments.size(); ++i) {
-      const auto &column = stack.arguments[i];
-      auto value = i + 1 == stack.arguments.size()
-                       ? ir_->int_immediate_number(type, int(pc))
-                       : ir_->load_variable(loop.slots[i], column.type);
-      ir_->store_variable(frame_address(column, depth), value);
-    }
+    ir_->store_variable(frame_address(stack.return_pc, depth),
+                        ir_->int_immediate_number(type, int(pc)));
+    // Each depth has exactly one continuation. Sites reuse columns of
+    // identical SPIR-V type, even when their live values are unrelated.
+    std::map<uint32_t, size_t> used;
+    site->saved.clear();
+    auto save = [&](Value value) {
+      auto &columns = stack.columns[value.stype.id];
+      auto index = used[value.stype.id]++;
+      if (index == columns.size())
+        columns.push_back(frame_column(value.stype));
+      site->saved.push_back(columns[index]);
+      ir_->store_variable(frame_address(columns[index], depth), value);
+    };
+    for (int arg : site->arguments)
+      if (!function_descriptors_.count(arg))
+        save(function_arguments_.at(arg));
     for (auto *s : site->live) {
       if (rematerialize(s))
         continue;
@@ -7099,10 +7121,7 @@ class TaskCodegen : public IRVisitor {
         TI_ERROR_IF(value.stype.flag == TypeKind::kPtr,
                     "Vulkan recursive real_func cannot suspend a pointer");
       }
-      auto [it, added] = stack.saved.try_emplace(s);
-      if (added)
-        it->second = frame_column(value.stype);
-      ir_->store_variable(frame_address(it->second, depth), value);
+      save(value);
     }
     ir_->store_variable(stack.depth, ir_->add(depth, ir_->const_i32_one_));
   }
@@ -7131,29 +7150,34 @@ class TaskCodegen : public IRVisitor {
       ir_->store_variable(stack.result, value);
     auto index = ir_->sub(depth, ir_->const_i32_one_);
     ir_->store_variable(stack.depth, index);
-    for (size_t i = 0; i < stack.arguments.size(); ++i) {
-      const auto &column = stack.arguments[i];
-      auto value = ir_->load_variable(frame_address(column, index), column.type);
-      ir_->store_variable(loop.slots[i], value);
-    }
+    auto pc = ir_->load_variable(frame_address(stack.return_pc, index),
+                                 stack.return_pc.type);
+    ir_->store_variable(loop.slots.back(), pc);
     transfer_frame();
   }
 
   void resume_call(const Continuation &site) {
     auto &stack = *tail_loop_->stack;
     auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    size_t next = 0;
+    auto restore = [&] {
+      const auto &column = site.saved.at(next++);
+      return ir_->load_variable(frame_address(column, depth), column.type);
+    };
+    for (int arg : site.arguments)
+      if (!function_descriptors_.count(arg))
+        function_arguments_.at(arg) = restore();
     for (auto *s : site.live) {
       if (rematerialize(s)) {
         s->accept(this);
         continue;
       }
-      const auto &column = stack.saved.at(s);
-      auto value = ir_->load_variable(frame_address(column, depth), column.type);
+      auto value = restore();
       if (s->is<AllocaStmt>()) {
         if (auto it = local_values_.find(s); it != local_values_.end()) {
           it->second = value;
         } else {
-          auto ptr = ir_->alloca_variable(column.type);
+          auto ptr = ir_->alloca_variable(value.stype);
           ir_->register_value(s->raw_name(), ptr);
           ir_->store_variable(ptr, value);
         }
@@ -7210,8 +7234,7 @@ class TaskCodegen : public IRVisitor {
         stack->result = ir_->alloca_variable(stack->cycle->empty_result.stype);
       else if (!function->rets.empty())
         stack->result = ir_->alloca_variable(function_result_type(function));
-      for (auto argument : arguments)
-        stack->arguments.push_back(frame_column(argument.stype));
+      stack->return_pc = frame_column(ir_->i32_type());
       loop.stack = std::move(stack);
     }
     loop.fold = std::move(fold);

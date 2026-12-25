@@ -1013,6 +1013,66 @@ def test_package_vulkan_real_function_recursive_serial_loops(tmp_path, monkeypat
         assert np.frombuffer(a.read(), np.int32)[0] == 16
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_shared_frame_columns(tmp_path, monkeypatch):
+    from tests.python.aot_package.support.resources import _shader_bytes
+
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, 1)
+
+        @ti.real_func
+        def keep(a: arr, n: ti.i32, salt: ti.i32, tag: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 7
+            if n % 2:
+                before = a[n]
+                c = a[n + 1]
+                return (keep(a, n - 1, salt, tag) - before) ^ c
+            x = a[n] * tag
+            y = a[n + 1] + salt
+            return (keep(a, n - 1, salt, tag) ^ x) - y
+
+        @ti.kernel
+        def run(a: arr, n: ti.i32, salt: ti.i32, tag: ti.i32) -> ti.i32:
+            return keep(a, n, salt, tag)
+    """, initializer="from .model import run\n")
+    sdk = tmp_path / "sdk"
+    ti.aot.export_package(package.model, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with zipfile.ZipFile(sdk / "code.tcm") as archive:
+        shader, = [name for name in archive.namelist() if name.endswith((".spv", ".spv.b4"))]
+        words = np.frombuffer(_shader_bytes(archive, shader), dtype="<u4")
+        arrays, pointers = set(), set()
+        columns = 0
+        pos = 5
+        while pos < len(words):
+            width, opcode = divmod(int(words[pos]), 1 << 16)
+            assert width > 0
+            if opcode == 28:  # OpTypeArray
+                arrays.add(words[pos + 1])
+            elif opcode == 32 and words[pos + 3] in arrays:  # OpTypePointer
+                pointers.add(words[pos + 1])
+            elif opcode == 59 and words[pos + 3] == 7 and words[pos + 1] in pointers:  # Function OpVariable
+                columns += 1
+            pos += width
+        # One return location and two live i32 values, shared by both branches.
+        assert columns <= 3
+
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as library:
+        run = library.module("definition_fixture.model").run
+        a = runtime.ndarray("i32", 66)
+        a.write(np.arange(66, dtype=np.int32).tobytes())
+        for depth, salt, tag in ((64, 3, 2), (17, 5, 7), (1, 0, 1)):
+            expected = 7
+            for n in range(1, depth + 1):
+                if n % 2:
+                    expected = (expected - n) ^ (n + 1)
+                else:
+                    expected = (expected ^ (n * tag)) - (n + 1 + salt)
+            assert run(a, depth, salt, tag) == expected
+
+
 @pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_mixed_tail_calls(tmp_path, monkeypatch, artifact):
