@@ -6445,8 +6445,8 @@ class TaskCodegen : public IRVisitor {
     std::vector<SType> value_types;
     std::map<size_t, int> descriptor_operands;
     std::vector<DynamicSharedArray> shared_arrays;
-    const DescriptorPaths *open_bindings{nullptr};
-    FuncCallStmt *rotation{nullptr};
+    size_t open_variants{0};
+    size_t discovered_variants{0};
   };
 
   // A helper's argument offsets are local to its own ABI. Follow only direct
@@ -6533,26 +6533,6 @@ class TaskCodegen : public IRVisitor {
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
-  }
-
-  // A direct recursive call can move whole descriptors around a closed
-  // cycle. Prove the orbit closes within one state per descriptor before
-  // emitting another variant. Independent permutations could otherwise
-  // generate a factorial number of bodies for a single source function.
-  static bool closed_rotation(FuncCallStmt *call, FunctionLayout &layout) {
-    if (layout.rotation)
-      return layout.rotation == call ||
-             call_descriptors(layout.rotation, layout, {}) ==
-                 call_descriptors(call, layout, {});
-    auto paths = *layout.open_bindings;
-    for (size_t i = 0; i < layout.descriptor_operands.size(); ++i) {
-      paths = call_descriptors(call, layout, paths);
-      if (paths == *layout.open_bindings) {
-        layout.rotation = call;
-        return true;
-      }
-    }
-    return false;
   }
 
   // A single self-call can unwind without a device call stack if its only
@@ -6932,14 +6912,18 @@ class TaskCodegen : public IRVisitor {
     if (!fresh)
       return unit.symbol.id ? kFinished : unit.position;
 
-    if (layout.open_bindings) {
-      TI_ERROR_IF(!caller || caller->first.first != function ||
-                      !closed_rotation(invocation, layout),
-                  "Vulkan recursive real_func requires fixed bindings or "
-                  "one closed rotation with at most one state per descriptor");
-    } else {
-      layout.open_bindings = &it->first.second;
-    }
+    // The (function, descriptor paths) key closes both cycles and converging
+    // paths such as f(a,b) -> f(b,b). Charge only newly discovered states
+    // while this function is active. Multiple recursive call sites can
+    // otherwise generate factorially many permutations in one shader.
+    if (!layout.open_variants)
+      layout.discovered_variants = 0;
+    const size_t arity = layout.descriptor_operands.size();
+    ++layout.discovered_variants;
+    TI_ERROR_IF(layout.discovered_variants > 1 + arity * arity,
+                "Vulkan recursive real_func descriptor bindings exceed "
+                "the per-function state budget of {}", 1 + arity * arity);
+    ++layout.open_variants;
     unit.position = pending_functions_.size();
     pending_functions_.push_back(&*it);
     const auto low = emit_function_units(function->ir.get(), &*it);
@@ -6962,8 +6946,7 @@ class TaskCodegen : public IRVisitor {
       auto &member = *pending_functions_[i];
       auto *callee = member.first.first;
       auto &layout = function_layouts_.at(callee);
-      layout.open_bindings = nullptr;
-      layout.rotation = nullptr;
+      --layout.open_variants;
       if (i != first) {
         TI_ERROR_IF(function_result_type(callee).id != result.id ||
                         !std::equal(parameters.begin(), parameters.end(),

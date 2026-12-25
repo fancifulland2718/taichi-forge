@@ -405,7 +405,7 @@ def test_spirv_real_func_rotates_descriptors():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_open_descriptor_mapping():
+def test_spirv_real_func_converges_to_aliased_descriptors():
     arr = ti.types.ndarray(ti.i32, ndim=1)
 
     @ti.real_func
@@ -418,8 +418,7 @@ def test_spirv_real_func_rejects_open_descriptor_mapping():
     def run(a: arr, b: arr) -> ti.i32:
         return collapse(a, b, 4)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*bindings"):
-        run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32))
+    assert run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32)) == 2
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

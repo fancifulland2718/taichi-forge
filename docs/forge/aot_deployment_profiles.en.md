@@ -225,11 +225,11 @@ paths. Distinct paths can require separate SPIR-V functions for one helper.
 Produce can lower a tail call such as `return fold(a, n - 1, acc + a[n - 1])`
 to a loop when the caller forwards the results unchanged and in order.
 Mutually recursive functions with matching flattened value parameters and
-return layouts share a loop with one state per body. Direct self-calls may
-also rotate whole ndarrays, as in `return walk(b, c, a, n - 1)`. Use one
-permutation that restores the original bindings within as many steps as
-there are array parameters. Each state preserves its bindings, shapes and
-access effects. The shader contains no recursive calls.
+return layouts share a loop with one state per body. Recursive calls may
+reorder or alias whole ndarrays, as in `return walk(b, b, n - 1)`. Only
+reachable binding states are generated. Each retains its shapes and access
+effects. To bound shader growth, one recursive expansion admits at most
+1 + N² states for a function with N array parameters. The shader contains no recursive calls.
 
 Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
 when each level combines one `i32` result with a scalar parameter or constant
@@ -243,7 +243,7 @@ in return order without a call stack. For example, after
 `v = fold(src, dst, n - 1) + src[n - 1]`, store `v` in `dst[n - 1]` and
 return it. Void functions can exit early using `return`. Strict mode
 preserves rounding at each addition or subtraction. Avoid carrying an
-earlier read across the call. Arbitrary array permutations, calls inside
+earlier read across the call. Calls inside
 loops and recursion requiring per-frame local state remain unsupported.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package

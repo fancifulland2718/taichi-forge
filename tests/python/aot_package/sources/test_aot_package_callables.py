@@ -769,6 +769,47 @@ def test_package_vulkan_real_function_void_return(tmp_path, monkeypatch):
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_converging_bindings(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def visit(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return a[0] + b.shape[0]
+            a[0] += n
+            if n % 2 == 0:
+                return visit(b, a, n - 1)
+            return visit(b, b, n - 1)
+
+        @ti.kernel
+        def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            return visit(a, b, n)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        effects = kernel["ctx_attribs"]["arr_access"]
+        assert sorted((item["key"], item["value"]) for item in effects) == [([0], 3), ([1], 3), ([2], 0)]
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        a, b = runtime.ndarray("i32", 2), runtime.ndarray("i32", 5)
+        for n in (0, 1, 2, 3, 8, 4096):
+            values = [np.full(2, 4, np.int32), np.full(5, 9, np.int32)]
+            a.write(values[0].tobytes())
+            b.write(values[1].tobytes())
+            x, y = values
+            for i in range(n, 0, -1):
+                x[0] += i
+                x, y = (y, x) if i % 2 == 0 else (y, y)
+            assert run(a, b, n) == x[0] + len(y)
+            for actual, expected in zip((a, b), values):
+                np.testing.assert_array_equal(np.frombuffer(actual.read(), np.int32), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n // 2)")
     package = _source_package(tmp_path, monkeypatch, source)
