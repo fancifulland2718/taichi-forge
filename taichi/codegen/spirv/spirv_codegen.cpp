@@ -7144,13 +7144,14 @@ class TaskCodegen : public IRVisitor {
     FuncCallStmt *call;
     std::vector<Stmt *> suffix;
     std::vector<Stmt *> live;
+    std::vector<AllocaStmt *> fresh;
     std::vector<size_t> loops;
     std::set<int> arguments;
     std::vector<FrameColumn> saved;
     bool emitted{false};
   };
   struct CallStack {
-    static constexpr int capacity = 64;
+    int capacity{0};  // Zero means the depth counter alone is sufficient.
     const CycleLayout *cycle{nullptr};
     Value depth, entry_depth, result;
     FrameColumn return_pc;
@@ -7206,6 +7207,19 @@ class TaskCodegen : public IRVisitor {
         ++next_loop;
         walk_scope(stmt, [&](Stmt *s) { available.erase(s); });
       }
+      // Fast lowering may keep temporaries for the callee result or the
+      // return value. If the first use is an unconditional whole-slot
+      // store, recreate the slot without spilling its dead contents.
+      // A store inside a conditional or a loop cannot prove this.
+      if (auto *store = stmt->cast<LocalStoreStmt>()) {
+        auto *slot = store->dest->cast<AllocaStmt>();
+        if (slot && !slot->is_shared && !used.count(slot) &&
+            slot->ret_type.ptr_removed()->is<PrimitiveType>() &&
+            slot->ret_type.ptr_removed() == store->val->ret_type &&
+            available.erase(slot)) {
+          site.fresh.push_back(slot);
+        }
+      }
       walk_scope(stmt, [&](Stmt *user) {
         record_argument(user);
         for (auto *input : user->get_operands()) {
@@ -7229,9 +7243,9 @@ class TaskCodegen : public IRVisitor {
     return site;
   }
 
-  FrameColumn frame_column(SType type) {
-    return {type, ir_->alloca_variable(
-                      ir_->get_array_type(type, CallStack::capacity))};
+  FrameColumn frame_column(SType type, int capacity) {
+    TI_ASSERT(capacity > 0);
+    return {type, ir_->alloca_variable(ir_->get_array_type(type, capacity))};
   }
 
   Value frame_address(const FrameColumn &column, Value index) {
@@ -7245,26 +7259,57 @@ class TaskCodegen : public IRVisitor {
     return s->is<ConstStmt>() || s->is<ArgLoadStmt>() || s->is<GetRootStmt>();
   }
 
-  void suspend_call(FuncCallStmt *call) {
-    auto &loop = *tail_loop_;
-    auto &stack = *loop.stack;
-    auto site = std::find_if(stack.sites.begin(), stack.sites.end(),
-                             [&](const auto &s) {
-                               return s.owner == stack.owner && s.call == call;
-                             });
-    TI_ASSERT(site != stack.sites.end());
-    site->emitted = true;
-    const auto pc = stack.entries + (site - stack.sites.begin());
+  // Estimate the private columns before declaring any OpTypeArray. A
+  // single continuation has an implicit return address. Scalar columns
+  // are shared by type across sites. Charge aggregates separately since
+  // even matching array shapes can have distinct SPIR-V type IDs.
+  int frame_capacity(const CallStack &stack, size_t first) const {
+    constexpr size_t target_bytes = 4096;
+    constexpr size_t min_depth = 64;
+    size_t bytes = stack.sites.size() > 1 ? 4 : 0;
+    std::map<const Type *, size_t> peak;
+    for (const auto &site : stack.sites) {
+      std::map<const Type *, size_t> used;
+      auto account = [&](DataType dt) {
+        if (auto *tensor = dt->cast<TensorType>()) {
+          bytes += size_t(tensor->get_num_elements()) *
+                   std::max(4, data_type_size(tensor->get_element_type()));
+        } else if (dt->is<PrimitiveType>() && data_type_size(dt) > 0) {
+          if (++used[dt] > peak[dt]) {
+            peak[dt] = used[dt];
+            bytes += std::max(4, data_type_size(dt));
+          }
+        } else {
+          // Opaque or compound values retain the previous depth.
+          bytes = target_bytes;
+        }
+      };
+      const auto &[fn, bindings] = pending_functions_[first + site.owner]->first;
+      for (int arg : site.arguments)
+        if (!bindings.count(arg))
+          account(fn->args_type->elements()[arg].type);
+      for (auto *s : site.live) {
+        if (rematerialize(s))
+          continue;
+        if (s->is<RangeForStmt>())
+          account(PrimitiveType::i32);
+        else
+          account(s->ret_type.ptr_removed());
+      }
+    }
+    return bytes ? int(std::max(min_depth, target_bytes / bytes)) : 0;
+  }
+
+  void check_frame_capacity(const CallStack &stack, Value depth) {
     auto type = ir_->i32_type();
-    auto depth = ir_->load_variable(stack.depth, type);
     auto full = ir_->new_label(), push = ir_->new_label();
-    auto limit = ir_->int_immediate_number(type, CallStack::capacity);
+    auto limit = ir_->int_immediate_number(type, stack.capacity);
     auto room = ir_->lt(depth, limit);
     ir_->make_inst(spv::OpSelectionMerge, push, spv::SelectionControlMaskNone);
     ir_->make_inst(spv::OpBranchConditional, room, push, full);
     ir_->start_label(full);
     record_capacity_overflow(0, nullptr, SparseOverflowKind::CallStack,
-                             CallStack::capacity);
+                             stack.capacity);
     if (stack.cycle && stack.cycle->empty_result.id) {
       ir_->make_inst(spv::OpReturnValue, stack.cycle->empty_result);
     } else if (current_function_->rets.empty()) {
@@ -7280,8 +7325,25 @@ class TaskCodegen : public IRVisitor {
                      compose_function_value(current_function_->ret_type, zeros, index));
     }
     ir_->start_label(push);
-    ir_->store_variable(frame_address(stack.return_pc, depth),
-                        ir_->int_immediate_number(type, int(pc)));
+  }
+
+  void suspend_call(FuncCallStmt *call) {
+    auto &loop = *tail_loop_;
+    auto &stack = *loop.stack;
+    auto site = std::find_if(stack.sites.begin(), stack.sites.end(),
+                             [&](const auto &s) {
+                               return s.owner == stack.owner && s.call == call;
+                             });
+    TI_ASSERT(site != stack.sites.end());
+    site->emitted = true;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    if (stack.capacity)
+      check_frame_capacity(stack, depth);
+    if (stack.sites.size() > 1) {
+      const auto pc = stack.entries + (site - stack.sites.begin());
+      ir_->store_variable(frame_address(stack.return_pc, depth),
+                          ir_->int_immediate_number(ir_->i32_type(), int(pc)));
+    }
     // Each depth has exactly one continuation. Sites reuse columns of
     // identical SPIR-V type, even when their live values are unrelated.
     std::map<uint32_t, size_t> used;
@@ -7290,7 +7352,7 @@ class TaskCodegen : public IRVisitor {
       auto &columns = stack.columns[value.stype.id];
       auto index = used[value.stype.id]++;
       if (index == columns.size())
-        columns.push_back(frame_column(value.stype));
+        columns.push_back(frame_column(value.stype, stack.capacity));
       site->saved.push_back(columns[index]);
       ir_->store_variable(frame_address(columns[index], depth), value);
     };
@@ -7347,8 +7409,10 @@ class TaskCodegen : public IRVisitor {
       ir_->store_variable(stack.result, value);
     auto index = ir_->sub(depth, ir_->const_i32_one_);
     ir_->store_variable(stack.depth, index);
-    auto pc = ir_->load_variable(frame_address(stack.return_pc, index),
-                                 stack.return_pc.type);
+    auto pc = stack.sites.size() > 1
+                  ? ir_->load_variable(frame_address(stack.return_pc, index),
+                                       stack.return_pc.type)
+                  : ir_->int_immediate_number(ir_->i32_type(), int(stack.entries));
     ir_->store_variable(loop.slots.back(), pc);
     transfer_frame();
   }
@@ -7364,6 +7428,8 @@ class TaskCodegen : public IRVisitor {
     for (int arg : site.arguments)
       if (!function_descriptors_.count(arg))
         function_arguments_.at(arg) = restore();
+    for (auto *slot : site.fresh)
+      slot->accept(this);
     for (auto *s : site.live) {
       if (rematerialize(s)) {
         s->accept(this);
@@ -7431,7 +7497,8 @@ class TaskCodegen : public IRVisitor {
         stack->result = ir_->alloca_variable(stack->cycle->empty_result.stype);
       else if (!function->rets.empty())
         stack->result = ir_->alloca_variable(function_result_type(function));
-      stack->return_pc = frame_column(ir_->i32_type());
+      if (stack->sites.size() > 1)
+        stack->return_pc = frame_column(ir_->i32_type(), stack->capacity);
       loop.stack = std::move(stack);
     }
     loop.fold = std::move(fold);
@@ -7708,6 +7775,7 @@ class TaskCodegen : public IRVisitor {
             }
           }
         }
+        stack->capacity = frame_capacity(*stack, first);
         if (count == 1)
           arguments.push_back(ir_->const_i32_zero_);
       }

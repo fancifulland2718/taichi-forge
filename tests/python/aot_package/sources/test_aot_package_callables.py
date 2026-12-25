@@ -867,6 +867,20 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
             previous = select_saved(a, n - 1)
             return previous + saved[n % 3]
 
+        @ti.real_func
+        def conditional(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 0
+            saved = n * 7
+            previous = conditional(n - 1)
+            if n % 2:
+                saved = 1
+            return previous + saved
+
+        @ti.kernel
+        def branch(n: ti.i32) -> ti.i32:
+            return conditional(n)
+
         @ti.kernel
         def indexed(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
             return select_saved(a, n)
@@ -878,7 +892,7 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
         @ti.kernel
         def apply(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
             return visit(a, n)
-    """, initializer="from .model import run, apply, indexed\n")
+    """, initializer="from .model import run, apply, indexed, branch\n")
     dest = tmp_path / "sdk"
     ti.aot.export_package(package.model, dest, arch=ti.vulkan, artifact_format=artifact)
     ti.reset()
@@ -888,11 +902,14 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
         a = runtime.ndarray("i32", 1)
         a.write(np.array([7], np.int32).tobytes())
         assert model.indexed(a, 3) == 15
-        a.write(np.array([7], np.int32).tobytes())
-        assert model.apply(a, 2) == -8
-        assert np.frombuffer(a.read(), np.int32)[0] == 1
-        with pytest.raises(AotError, match="real_func stack overflow.*64"):
-            model.apply(a, 65)
+        # A conditional overwrite cannot discard the old value on even levels.
+        assert model.branch(97) == sum(1 if i % 2 else i * 7 for i in range(1, 98))
+        for n in (2, 65, 257, 1024):
+            a.write(np.array([7], np.int32).tobytes())
+            assert model.apply(a, n) == 1 - 7 - sum(range(2, n + 1))
+            assert np.frombuffer(a.read(), np.int32)[0] == 1
+        with pytest.raises(AotError, match="real_func stack overflow.*capacity 1024 "):
+            model.apply(a, 1025)
             runtime.wait()
         assert model.run(6) == 8
 
@@ -1061,9 +1078,9 @@ def test_package_vulkan_real_function_shared_frame_columns(tmp_path, monkeypatch
 
     with Runtime("vulkan") as runtime, load_package(runtime, sdk) as library:
         run = library.module("definition_fixture.model").run
-        a = runtime.ndarray("i32", 66)
-        a.write(np.arange(66, dtype=np.int32).tobytes())
-        for depth, salt, tag in ((64, 3, 2), (17, 5, 7), (1, 0, 1)):
+        a = runtime.ndarray("i32", 344)
+        a.write(np.arange(344, dtype=np.int32).tobytes())
+        for depth, salt, tag in ((341, 3, 2), (64, 3, 2), (17, 5, 7), (1, 0, 1)):
             expected = 7
             for n in range(1, depth + 1):
                 if n % 2:
@@ -1071,6 +1088,9 @@ def test_package_vulkan_real_function_shared_frame_columns(tmp_path, monkeypatch
                 else:
                     expected = (expected ^ (n * tag)) - (n + 1 + salt)
             assert run(a, depth, salt, tag) == expected
+        with pytest.raises(AotError, match="real_func stack overflow.*capacity 341 "):
+            run(a, 342, 3, 2)
+            runtime.wait()
 
 
 @pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])

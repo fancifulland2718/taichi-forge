@@ -250,8 +250,14 @@ For branching recursion and earlier reads that must survive a call, Vulkan
 JIT and Prepare can also use a private stack, as can SPIR-V Produce. The
 compiler saves arguments and live values, including private scalars and
 fixed-size local tensors. A vector index can vary at runtime. The caller
-resumes with its own buffer bindings. Each invocation can
-suspend 64 calls. Exceeding this limit reports an error at synchronization.
+resumes with its own buffer bindings. A single return location is implicit.
+If there is nothing else to save, only a depth counter is needed.
+Otherwise the compiler targets 4 KiB of private storage per invocation
+per recursive group, with room for at least 64 suspended calls. One saved
+32-bit value allows 1,024 calls. Two sites sharing two 32-bit columns
+need a third word for the return location, allowing 341 calls. Actual
+device allocation may differ. Synchronization reports overflow with the
+group's depth limit.
 Discard the failed dispatch's outputs. Earlier writes are not rolled back.
 The stack-free loops above have no such depth limit. Even when another
 branch needs a frame, a proven tail call forwarding the same result type

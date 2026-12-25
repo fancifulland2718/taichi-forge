@@ -459,16 +459,34 @@ def test_spirv_real_func_saves_changing_float_argument():
     def run(n: ti.i32) -> ti.f32:
         return total(n, 0.1)
 
-    for n in (1, 4, 64):
-        terms = np.arange(n, dtype=np.float32) + np.float32(0.1)
+    # Only x is live on return. The one continuation needs no PC column.
+    for n in (1, 4, 64, 65, 257, 1024):
+        terms = np.full(n, np.float32(1))
+        terms[0] = np.float32(0.1)
         expected = np.float32(1)
-        for term in reversed(terms):
+        for term in reversed(np.cumsum(terms, dtype=np.float32)):
             expected += term
         assert run(n) == pytest.approx(expected)
-    with pytest.raises(RuntimeError, match="real_func stack overflow.*64"):
-        run(65)
+    with pytest.raises(RuntimeError, match="real_func stack overflow.*capacity 1024 "):
+        run(1025)
         ti.sync()
     assert run(2) == pytest.approx(2.2)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_resumes_with_only_a_depth_counter():
+    @ti.real_func
+    def visit(n: ti.i32, state: ti.i32) -> ti.i32:
+        if n <= 0:
+            return state
+        # No inverse step is needed. Only the child result survives.
+        return 10 - visit(n - 1, state ^ 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return visit(n, 2)
+
+    assert [run(n) for n in (0, 1, 4096, 4097)] == [2, 7, 2, 7]
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
