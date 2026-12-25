@@ -4,7 +4,7 @@ import taichi_forge as ti
 from taichi_forge.geometry._differential.tet4 import signed_tet_moments, volume_moments
 
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 TET = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])

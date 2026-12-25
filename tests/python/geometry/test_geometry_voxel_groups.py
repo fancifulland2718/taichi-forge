@@ -3,7 +3,7 @@ import pytest
 import taichi_forge as ti
 
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 def check_groups(index, points, groups, sources):

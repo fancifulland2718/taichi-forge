@@ -5,7 +5,7 @@ import taichi_forge as ti
 from benchmarks.geometry_radius_direct import PairCapacityError, open_ball
 from benchmarks.geometry_radius_rows import OrderedRows, reference, sum_differences, sum_values
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)

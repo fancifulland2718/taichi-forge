@@ -11,7 +11,7 @@ from benchmarks.geometry_radius_direct import (
     reference,
 )
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 @test_utils.test(arch=ARCHS, fast_math=False)

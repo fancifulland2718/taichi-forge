@@ -6,7 +6,7 @@ import pytest
 import taichi_forge as ti
 
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 example = run_path(str(Path(ti.__file__).parent / "examples/features/deforming_shell_moments.py"))

@@ -5,7 +5,7 @@ import taichi_forge as ti
 from benchmarks.geometry_radius_direct import PairCapacityError
 from benchmarks.geometry_radius_rebuild import Trial, crossing_motion
 from tests import test_utils
-from tests.python.test_geometry import ARCHS
+from tests.python.geometry.test_geometry import ARCHS
 
 
 def test_rebuild_motion_switches_neighbors():
