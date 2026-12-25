@@ -27,7 +27,7 @@ def _decode(value):
     return value
 
 
-def _bindings(node, stable, formulas=None, *, scalar_module=None):
+def _bindings(node, stable, formulas=None, *, standalone_module=None):
     from taichi_forge_build._kernel_edits import formula_calls
     from taichi_forge_build._scalar_ops import bound_literals
 
@@ -37,7 +37,7 @@ def _bindings(node, stable, formulas=None, *, scalar_module=None):
     # Local arithmetic may change. Keep the resource reads, writes, callees,
     # static tests and type annotations visible to declaration resolution.
     args = ast.dump(node.args)
-    call_module = scalar_module or module
+    call_module = standalone_module or module
     local = formula_calls(node, formulas, call_module) if call_module else {}
 
     def reads(n):
@@ -163,7 +163,7 @@ def _peer_methods(module, schemas, definitions, function_inputs):
 
 def record_sources(sources, hosts, function_inputs, factory_calls, imported, inventory):
     """Index resolved schemas before the numerical pass projects or consumes them."""
-    from taichi_forge_build._kernel_edits import dsl_modules, local_formulas, scalar_kernel_module
+    from taichi_forge_build._kernel_edits import dsl_modules, formula_kernel_module, local_formulas, scalar_function
     from ..owners.input_families import source_class
 
     records = {}
@@ -191,14 +191,18 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                 if stable is None:
                     _, stable = dsl_modules(tree.body)
                     candidates = local_formulas(tree.body, stable)
-                scalar = None if d.get("owner") else scalar_kernel_module(d["node"], stable)
+                standalone = None if d.get("owner") else formula_kernel_module(d["node"], stable)
                 bindings[d["name"]] = _bindings(d["node"], stable if d.get("owner") else (), candidates,
-                                                scalar_module=scalar)
-                if inventory is not None and candidates and scalar:
+                                                standalone_module=standalone)
+                if inventory is not None and candidates and standalone:
                     kernel = vars(imported[name]).get(d["name"])
                     if (inspect.isfunction(kernel) and vars(kernel).get("_is_wrapped_kernel") is True
                             and id(kernel) not in inventory):
                         unobserved.append(d["name"])
+                        if not d["node"].returns:
+                            digest = _recording_body(d["node"], stable, candidates)
+                            if digest:
+                                recorded[d["name"]] = digest
                 elif inventory is not None and candidates and d.get("owner"):
                     cls = vars(imported[name]).get(source_class(tree, d["owner"]))
                     if inspect.isclass(cls):
@@ -208,13 +212,16 @@ def record_sources(sources, hosts, function_inputs, factory_calls, imported, inv
                                 unobserved.append(d["name"])
                             elif digest := _recording_body(d["node"], stable, candidates):
                                 recorded[d["name"]] = digest
-            elif (inventory is not None and d["kind"] == "func" and not d.get("owner")
-                  and not d.get("closure_definition") and not d.get("error_interface")):
+            elif (inventory is not None and not d.get("owner") and not d.get("closure_definition")
+                  and not d.get("error_interface")
+                  and (d["kind"] == "func" or d["kind"] == "real_func" and scalar_function(d["node"]))):
                 namespace = vars(imported[name])
                 if d["name"] in namespace:
                     # Another kernel may already use this formula in a recording.
                     # Only an unchanged definition can gain an independent caller.
-                    consulted = id(namespace[d["name"]]) in inventory
+                    # Typed functions have a separately published implementation.
+                    # Require its exact body, refreshed by typed publications only.
+                    consulted = d["kind"] == "real_func" or id(namespace[d["name"]]) in inventory
                     binding = _formula_binding(d["node"], namespace, exact=consulted)
                     if binding:
                         targets = observed if consulted else formulas
@@ -284,7 +291,7 @@ def owner_sources(records, modules):
 
 def select(records, modules, kernels, source_root, manifest, *, helper=None, formula_calls=()):
     """Follow only the owners needed to build the selected implementations."""
-    from taichi_forge_build._kernel_edits import _definitions, dsl_modules, local_formulas, scalar_kernel_module
+    from taichi_forge_build._kernel_edits import _definitions, dsl_modules, formula_kernel_module, local_formulas
     from taichi_forge_build._unified_relink import source_module
 
     if not records or any("host" not in records.get(m, {}) for m in modules):
@@ -339,9 +346,16 @@ def select(records, modules, kernels, source_root, manifest, *, helper=None, for
         node = definitions.get(key)
         if node is None:
             return None
-        scalar = None if "." in key else scalar_kernel_module(node, stable)
-        if _bindings(node, stable if "." in key else (), candidates, scalar_module=scalar) != record["bindings"].get(key):
+        standalone = None if "." in key else formula_kernel_module(node, stable)
+        binding = _bindings(node, stable if "." in key else (), candidates, standalone_module=standalone)
+        if binding != record["bindings"].get(key):
             return None
+        if formula_calls and "." not in key and not node.returns:
+            # Even a kernel excluded from recordings must preserve the
+            # whole loop and its accesses when changing an element call.
+            prior = record.get("recorded_kernels", {}).get(key)
+            if not standalone or not prior or _recording_body(node, stable, candidates) != prior:
+                return None
         if formula_calls and key not in record.get("unobserved_kernels", ()):
             prior = record.get("recorded_kernels", {}).get(key)
             if (len(kernels) != 1 or helper or not prior

@@ -267,6 +267,8 @@ def _worker(request, *, previous_declarations=None):
             from ._package_export.compilation.helper_relink import HelperRelinker
             proofs = previous.get("value_proofs") if selection is not None and previous else None
             cache.relinker = HelperRelinker(directory.parent, cache.capture_syntax, files, value_proofs=proofs)
+            if selection is None:
+                cache.call_projections = {}
             bodies = directory.parent / "bodies"
             if (bodies / "baseline-path").is_file():
                 cache.recover_root = _packed_root_recovery(bodies, files)
@@ -329,7 +331,10 @@ def _worker(request, *, previous_declarations=None):
                 root_imports[native["unit"]] = native["imports"]
             else:
                 declarations["uncaptured_imports"] = sorted(native_imports)
-            (directory.parent / "portable-declarations.json").write_bytes(_bytes(declarations))
+            from taichi_forge_build._declaration_history import write_declarations
+
+            with (directory.parent / "portable-declarations.json").open("wb") as stream:
+                write_declarations(stream, declarations)
     # Link the encoded documents directly after retiring the compiler. Passing
     # them through individual scratch files would require a second lookup and
     # read per entry even for a two-root incremental rebuild.
@@ -342,9 +347,19 @@ def _worker(request, *, previous_declarations=None):
         # The incremental linker merges its own selected rows with the baseline.
         dependency_rows = {} if selection is None else None
         prior_rows = load_dependency_rows(Path(cache_dir) / "unified", previous) if selection is None else None
-        value_routes = value_function_index(declarations, manifest, exclusions,
-                                            dependency_rows=dependency_rows, prior_rows=prior_rows,
-                                            root_imports=root_imports)
+        # A retry can also contain restored captures with no live projection.
+        # Their short-lived JSON trees have no cycles. Avoid repeatedly scanning
+        # the engine during this private worker phase, including on recovery.
+        automatic = gc.isenabled()
+        gc.disable()
+        try:
+            value_routes = value_function_index(declarations, manifest, exclusions,
+                                                dependency_rows=dependency_rows, prior_rows=prior_rows,
+                                                root_imports=root_imports, projections=cache.call_projections)
+        finally:
+            cache.call_projections = None
+            if automatic:
+                gc.enable()
         if dependency_rows is not None:
             rows_digest = write_dependency_rows(directory.parent, dependency_rows)
         del prior_rows, dependency_rows
@@ -854,6 +869,15 @@ def _save_retry(directory, workspace, cache, builder):
         _write_retry(directory, workspace, cache, scratch)
 
 
+def _write_retry_captures(archive, records):
+    from taichi_forge_build._declaration_history import write_declarations
+
+    info = zipfile.ZipInfo("captures.json", date_time=(2000, 12, 1, 0, 0, 0))
+    info.compress_type = zipfile.ZIP_DEFLATED
+    with archive.open(info, "w") as stream:
+        write_declarations(stream, records)
+
+
 def _write_retry(directory, workspace, cache, scratch):
     from taichi_forge_build._digests import file_digest
 
@@ -873,8 +897,8 @@ def _write_retry(directory, workspace, cache, scratch):
             for entry in index.read_text(encoding="ascii").split():
                 if not baseline.copy_to(archive, "records/" + entry.rsplit("/", 1)[-1]):
                     return
-        _write_member(archive, "captures.json", _bytes(dict(
-            captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets)))
+        _write_retry_captures(archive, dict(
+            captures=cache.captures, layouts=cache.layout_records, call_offsets=cache.call_offsets))
     receipt = workspace / "retry.json"
     receipt.write_bytes(_bytes(dict(version=1, context=cache.object_context, digest=file_digest(path))))
     directory.mkdir(parents=True, exist_ok=True)
@@ -1084,7 +1108,8 @@ def _spawn_worker(request):
     request_path = workspace / "request.json"
     env = os.environ.copy()
     if "toolchain_files" in request:
-        env.update(PYTHONPYCACHEPREFIX=str(workspace / "bytecode"), PYTHONDONTWRITEBYTECODE="1")
+        prefix = request.pop("tool_bytecode", str(workspace / "bytecode"))
+        env.update(PYTHONPYCACHEPREFIX=prefix, PYTHONDONTWRITEBYTECODE="1")
     env["PYTHONPATH"] = os.pathsep.join(str(Path(path or ".").resolve()) for path in sys.path)
     # A Program owns the frontend's field trees, kernel factories and target
     # selection. Isolate those lifetimes from the caller and from one another.
@@ -1128,7 +1153,11 @@ def _produce(output, root_files, targets, capability_sets, options, source_root,
             request["staging"] = str(staging)
             if log:
                 log.stage("run producer worker")
-            run_worker(request)
+            if frozen is not None and frozen.key is not None:
+                with frozen.preparing_tool_bytecode(workspace) as prefix:
+                    run_worker(dict(request, tool_bytecode=prefix))
+            else:
+                run_worker(request)
             if log:
                 log.stage("publish package and cache")
             document = json.loads((staging / "package.json").read_bytes())

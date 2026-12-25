@@ -1,6 +1,7 @@
 """Instance-owned SNode storage for projected Host objects."""
 
 from contextlib import closing
+from math import prod
 
 from .._dimensions import evaluate_extent
 from ._package_values import StructField, dimension_value, owner_type, path_value
@@ -13,6 +14,7 @@ class NativeStorage:
         self.module = None
         self.kernels = {}
         self.layouts = {}
+        self.extents = {}
         self.owner = owner
 
     def group(self, name):
@@ -22,12 +24,27 @@ class NativeStorage:
             self.groups[name] = spec
         return self.groups[name]
 
+    def _extents(self, spec):
+        return {
+            symbol: evaluate_extent(fact["expression"], lambda key: path_value(self.owner, fact["paths"][key]))
+            for symbol, fact in spec["dimensions"].items()
+        }
+
+    def freeze_layouts(self):
+        self.layouts = {name: self.layout(name) for name in self.groups}
+        self.extents = {name: self._extents(spec) for name, spec in self.groups.items()}
+
     def layout(self, name):
-        if self.module is not None:
+        if name in self.layouts:
             return self.layouts[name]
         variants = self.group(name)["slots"]
+
+        def selected(key, expected):
+            value = dimension_value(self.owner, key)
+            return type(value) is type(expected) and value == expected
+
         matches = [item for item in variants if all(
-            dimension_value(self.owner, key) is value for key, value in item["conditions"].items())]
+            selected(key, value) for key, value in item["conditions"].items())]
         if len(matches) != 1:
             raise ValueError(f"Native storage group {name!r} has an ambiguous or missing layout")
         return matches[0]
@@ -39,11 +56,34 @@ class NativeStorage:
             for group, spec in self.groups.items():
                 layouts[group] = self.layout(group)
                 slot = layouts[group]["slot"]
-                dimensions[slot] = {
-                    symbol: evaluate_extent(fact["expression"], lambda key: path_value(self.owner, fact["paths"][key]))
-                    for symbol, fact in spec["dimensions"].items()
-                }
-            view = self.package._module._bind_native_storage(dimensions)
+                dimensions[slot] = self._extents(spec)
+                if dimensions[slot] != self.extents[group]:
+                    raise ValueError("Native storage dimensions changed after field construction")
+            unified = self.package._manifest.get("artifact_format") == "unified-bc-library"
+            if self.package.runtime.arch == "vulkan" and not unified:
+                # A read accessor identifies exactly one tree in SPIR-V kernel
+                # metadata. The native module resolves the actual tree IDs.
+                bindings = []
+                for group, layout in layouts.items():
+                    field = next(iter(layout["members"].values()), None)
+                    if not field or not field.get("read"):
+                        raise ValueError("Missing SPIR-V storage field accessor")
+                    axes = dimensions[layout["slot"]]
+                    if not axes:
+                        bindings.append(field["read"])
+                        continue
+                    nodes = self.groups[group]["nodes"]
+                    # Match the shader's physical axis bits, including gaps.
+                    # Missing and fixed axes both have null bindings.
+                    depth = len(nodes) if any(not key.startswith("n0_axis") for key in axes) else 1
+                    rank = 1 + max("ijkl".index(axis) for node in nodes[:depth] for axis in node["axes"])
+                    shape = [axes.get(f"n{level}_axis{i}") for level in range(depth) for i in range(rank)]
+                    if sum(size is not None for size in shape) != len(axes):
+                        raise ValueError("Unknown SPIR-V storage axis")
+                    bindings.append({"accessor": field["read"], "shape": shape})
+            else:
+                bindings = dimensions
+            view = self.package._module._bind_native_storage(bindings)
             self.package._native_views.add(view)
             self.layouts = layouts
             self.module = view
@@ -56,6 +96,7 @@ class NativeStorage:
             self.module = None
         self.kernels.clear()
         self.layouts.clear()
+        self.extents.clear()
 
     def kernel(self, name):
         if name not in self.kernels:
@@ -120,6 +161,19 @@ def field(state, group, name):
     spec = state.group(group)["members"][name]
     shape = tuple(evaluate_extent(expr, lambda key: dimension_value(state.owner, key))
                   for expr in spec["shape_expressions"])
+    # The traversal list stores a logical coordinate in one u32. A hash
+    # domain can exceed this limit even when its physical pool is small.
+    if any(node["op"] == "hash" for node in state.group(group)["nodes"]) and prod(shape) > 2**32:
+        raise ValueError("Sparse hash coordinates exceed 32-bit list addressing")
+
+    # As with dense groups, a numerical shape capture reads the immutable
+    # extent fixed at field construction, including derived axes.
+    declaration = state.package._manifest["owners"][owner_type(state.owner)][name]
+    for axis, size in zip(declaration["shape"], shape):
+        if isinstance(axis, str) and axis.startswith("_forge_package_extent_"):
+            if getattr(state.owner, axis, size) != size:
+                raise ValueError("Shared dimension changed between resource groups")
+            setattr(state.owner, axis, size)
 
     def member(path, element):
         if element["kind"] == "struct":

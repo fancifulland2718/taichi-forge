@@ -57,6 +57,17 @@ class CompiledKernelData : public lang::CompiledKernelData {
 
   Err check() const override;
 
+  // Unlinked CPU object or null-terminated CUDA PTX for a verified entry.
+  // Several launches can register the same immutable compilation result.
+  std::shared_ptr<const std::string> registration_code() const {
+    return std::atomic_load(&registration_code_);
+  }
+
+  void set_registration_code(std::string bytes) const {
+    std::atomic_store(&registration_code_,
+                      std::make_shared<const std::string>(std::move(bytes)));
+  }
+
   const InternalData &get_internal_data() const {
     return data_;
   }
@@ -69,6 +80,7 @@ class CompiledKernelData : public lang::CompiledKernelData {
  private:
   Arch arch_;
   InternalData data_;
+  mutable std::shared_ptr<const std::string> registration_code_;
 };
 
 }  // namespace LLVM

@@ -86,6 +86,7 @@
 #endif  // defined(_M_X64) || defined(__x86_64)
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -202,11 +203,29 @@ Program::Program(Arch desired_arch, bool compile_only)
     // Python programs already resolve TI_* and explicit ti.init overrides.
     config.vulkan_cas32_add_zero =
         get_environ_config("TI_VULKAN_CAS32_ADD_ZERO", 0) != 0;
+    // Unified Vulkan builds SPIR-V on the consumer. Pin its private stack
+    // policy once when creating the standalone compiler, before cache lookup.
+    config.vulkan_stack_limit = 0;
+    if (const char *limit = std::getenv("TI_VULKAN_STACK_LIMIT"); limit && *limit) {
+      const char *end = limit + std::strlen(limit);
+      const auto parsed = std::from_chars(limit, end, config.vulkan_stack_limit);
+      TI_ERROR_IF(parsed.ec != std::errc{} || parsed.ptr != end,
+                  "TI_VULKAN_STACK_LIMIT must be an unsigned 32-bit byte count");
+    }
     // Standalone unified Vulkan has no frontend to supply cache settings.
     // Borrowed runtimes keep the caller's Program and its explicit policy.
     const char *enabled = std::getenv("TI_OFFLINE_CACHE");
     config.offline_cache = !enabled || !*enabled || std::stoi(enabled) != 0;
     if (const char *path = std::getenv("TI_OFFLINE_CACHE_FILE_PATH"); path && *path)
+      config.offline_cache_file_path = path;
+  } else if (compile_only &&
+             (arch_is_cpu(desired_arch) || desired_arch == Arch::cuda)) {
+    // Standalone CPU and CUDA consumers opt in to a private deployment cache.
+    // Never infer permission to persist executable code from a default path.
+    const char *enabled = std::getenv("TI_OFFLINE_CACHE");
+    const char *path = std::getenv("TI_OFFLINE_CACHE_FILE_PATH");
+    config.offline_cache = enabled && std::string(enabled) == "1" && path && *path;
+    if (config.offline_cache)
       config.offline_cache_file_path = path;
   }
   config.fit();

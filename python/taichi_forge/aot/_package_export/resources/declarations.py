@@ -1052,6 +1052,14 @@ def scope_declarations(
     context_reads = _context_dimension_reads(constructor, contexts, operation, stores)
     context_extents = {}
 
+    sparse_axes = set()
+
+    def sparse_dimension(node):
+        # Finite static quantities may select an entire physical tree. Do
+        # not widen the dimension language for unrelated allocations.
+        sparse_axes.update(ast.walk(node))
+        return dimension(node)
+
     def dimension(node, bindings=None, selection_scope=None):
         """Only the already-declared dimension algebra; no model-value evaluation."""
         bindings = bindings or {}
@@ -1123,6 +1131,12 @@ def scope_declarations(
                 item = declarations.get(name, (earlier or {}).get(name, {}))
                 if (item.get("kind") == "dimension" and not member_stores.get(name)
                         and all(current_conditions.get(key) is value for key, value in item.get("conditions", {}).items())):
+                    if binding in scopes:
+                        allowed.add(id(node.value))
+                    return Extent(("dim", name))
+                if (node in sparse_axes and item.get("kind") == "static"
+                        and not item.get("kernel_only") and not item.get("conditions")
+                        and all(tag == "int" and 0 < value <= 2**31 - 1 for tag, value in item["choices"])):
                     if binding in scopes:
                         allowed.add(id(node.value))
                     return Extent(("dim", name))
@@ -2184,7 +2198,7 @@ def scope_declarations(
         # preparation passes must still validate every allocation and use.
         return finish({name: item for name, item in declarations.items() if item["kind"] == "static"})
 
-    from .native_storage import owner_member, read_node
+    from .native_storage import owner_member, placement_matches, read_node
 
     storage_nodes = {}
     conditional_fields = set()
@@ -2192,7 +2206,7 @@ def scope_declarations(
         current_conditions = conditions
         call = statement.value if isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign)) else None
         scope, method = operation(call)
-        native_node = read_node(statement, storage_nodes, dimension, lambda value: qualified_kind(value, kind),
+        native_node = read_node(statement, storage_nodes, sparse_dimension, lambda value: qualified_kind(value, kind),
                                 lambda node, message: fail(module, node, message))
         if native_node is not None:
             if conditions or member_stores[native_node] != 1:
@@ -2851,6 +2865,8 @@ def scope_declarations(
             )
             original_args.update((k.arg, k.value) for k in call.keywords)
             shape_node = original_args["shape"]
+            if owner_member(original_args.get("placement")) in storage_nodes:
+                sparse_axes.update(ast.walk(shape_node))
             shape, shape_policy = declared_shape(scope, shape_node)
             if not isinstance(shape, tuple):
                 fail(module, shape_node, "ResourceScope Field shape requires declared dimensions and their algebra")
@@ -2934,7 +2950,7 @@ def scope_declarations(
             sparse = storage_nodes.get(owner_member(placement_node))
             if sparse is not None:
                 if (order is not None or order_policy is not None or layout == "SOA"
-                        or shape_policy or tuple(extent.expression for extent in shape) != sparse["shape"]):
+                        or shape_policy or not placement_matches(shape, sparse["shape"])):
                     fail(module, call, "Sparse Field shape must retain its native placement dimension relations")
                 group = sparse["group"]
             elif placement_node is not None:
@@ -3250,7 +3266,12 @@ def scope_declarations(
     sparse_guards = {}
     for item in declarations.values():
         if item.get("storage_nodes"):
-            sparse_guards.setdefault(item["group"], set()).update(item.get("conditions", ()))
+            guards = sparse_guards.setdefault(item["group"], set())
+            guards.update(item.get("conditions", ()))
+            for node in item["storage_nodes"]:
+                for expression in (*node["shape_expressions"], *node.get("option_expressions", {}).values()):
+                    guards.update(key for key in extent_dependencies(expression)
+                                  if declarations.get(key, {}).get("kind") == "static")
     for item in declarations.values():
         if item.get("storage_nodes"):
             item["storage_flags"] = sorted(sparse_guards[item["group"]])

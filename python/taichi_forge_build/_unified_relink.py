@@ -34,6 +34,7 @@ def write_linked_manifest(view, manifest, out, *, distribution=None):
 
 class View:
     value_edits = None
+    retired_units = ()
 
     def __init__(self, path, archive, *, editable=False):
         self.path = path
@@ -66,7 +67,8 @@ def _capture_signature(facts, formula_calls=()):
     # inventory and the compiled callables themselves are checked separately.
     # The same call signature, logical callees and guards can be captured
     # with or without native relocation information for a subsequent build.
-    separate = ("sources", "maps", "typed_leaves", "mixed_value_calls", "method_units", "method_calls",
+    separate = ("sources", "maps", "typed_leaves", "mixed_value_calls", "shared_value_calls",
+                "method_units", "method_calls",
                 "inactive_suites", "inactive_inline_operands")
     inputs = {k: v for k, v in facts.items() if k not in separate}
     maps = dict(facts["maps"])
@@ -124,7 +126,7 @@ def dependency_key(symbol, record, is_capture):
     return _PROJECTION_VERSION + (record["digest"] if is_capture else symbol + ":" + encoded(record["variant"]).decode())
 
 
-def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False, formula_calls=()):
+def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False, formula_calls=(), typed_calls=None):
     from taichi_forge.aot._package_export.compilation.build_cache import _capture_digest
 
     packed = base64.b64decode(record["object"], validate=True)
@@ -132,6 +134,13 @@ def _dependency_row(scope, symbol, record, is_capture, *, compare_body=False, fo
     if _capture_digest(scope, symbol if is_capture else "missing", packed) != checksum:
         raise ValueError("Damaged producer dependency record")
     result = json.loads(zlib.decompress(packed))
+    if is_capture and typed_calls is not None:
+        # Only the newly compiled slice needs this evidence. Keep all visits,
+        # even those with no recorded calls, without retaining the captures.
+        facts = result[2]
+        calls = [(ref, variants) for ref, _, variants in facts.get("typed_leaves", ())]
+        calls.extend(facts.get("shared_value_calls", ()))
+        typed_calls[symbol].append(calls)
     imports = json.loads(result[0])["imports"] if is_capture else None
     return dependency_row(scope, record, result, imports, compare_body=compare_body, formula_calls=formula_calls)
 
@@ -157,8 +166,9 @@ def dependency_row(scope, record, result, imports, *, compare_body=False, formul
 
 
 def dependency_index(records, *, previous=None, projected=None, edited_kernels=(), edited_helpers=None,
-                     formula_calls=()):
+                     formula_calls=(), collect_calls=False):
     """Capture records include transitive device calls and unsuccessful choices."""
+    typed_calls = defaultdict(list) if collect_calls and previous is None else None
     if isinstance(records, bytes):
         records = json.loads(records)
     changed = set(edited_kernels).union(edited_helpers) if edited_helpers is not None else None
@@ -180,7 +190,7 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                     if prior is not None and prior[1] not in changed and changed.isdisjoint(prior[2]):
                         key, row = legacy_key, prior
                 if row is None:
-                    row = _dependency_row(scope, symbol, record, is_capture)
+                    row = _dependency_row(scope, symbol, record, is_capture, typed_calls=typed_calls)
                 if projected is not None:
                     projected[key] = row
                 if row[1] in edited_kernels:
@@ -204,6 +214,7 @@ def dependency_index(records, *, previous=None, projected=None, edited_kernels=(
                     else:
                         rejected[key].append(signature)
     return dict(users={k: sorted(v) for k, v in users.items()}, origins=origins, imports=imports,
+                typed_calls=typed_calls or {},
                 uncaptured_imports=records.get("uncaptured_imports"),
                 unreplayable_callables=records.get("unreplayable_callables"),
                 captures={k: sorted(v) for k, v in captures.items()},
@@ -513,7 +524,10 @@ def _write_entries(old, part, roots, manifest, removed, new_symbols, signatures,
             fresh, defaults = part.value_edits.bind(manifest, getattr(part, "linked_value_types", {}), implementations)
         restore_direct_units(routes, implementations, old.archive, defaults)
         retired = superseded_units(roots, imports, routes, implementations)
-        _stage_units(old, part, (new_units | defaults.keys()) - retired, (old_units - live) | retired,
+        # An override can hide a body while its import slot is still live.
+        # Only slots without any remaining consumer can lose relocation data.
+        old.retired_units = old_units - live
+        _stage_units(old, part, (new_units | defaults.keys()) - retired, old.retired_units | retired,
                      directory, defaults)
         linker._write_library(target, old.archive, roots, records(), directory, manifest, value_bindings=bindings,
                               value_routes=routes, implementations=implementations, fresh_values=fresh,

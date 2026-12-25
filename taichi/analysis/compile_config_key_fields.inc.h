@@ -186,6 +186,7 @@
         CACHE_VALUE(std::string("vulkan-dense-tensor-update-v1"));
       CACHE_VALUE(std::string("vulkan-whole-workgroup-launch-v1"));
       CACHE_OPTIONAL_FLAG(vulkan_cas32_add_zero);
+      CACHE_FIELD(vulkan_stack_limit);
       if (!config.fast_math) {
         CACHE_VALUE(std::string("vulkan-float-roundtrip-v2"));
       }

@@ -11,6 +11,7 @@ import zipfile
 import pytest
 import taichi_forge as ti
 from tests import test_utils
+from tests.python.aot.storage.sparse_shader_checks import check_sparse_shaders
 from tests.python.storage.test_hash_snode_cpu import _collision_keys
 
 
@@ -25,7 +26,7 @@ def test_aot_hash_module_isolation_and_gradients(tmp_path, nested):
     unused[0] = 17
     values = ti.field(ti.f32, needs_grad=True)
     builder = ti.FieldsBuilder()
-    outer = builder.hash(ti.i, 64, expected_active=4) if nested else builder.hash(ti.i, 64, capacity=8)
+    outer = builder.hash(ti.i, 64, expected_active=4, hash_load_factor=0.5) if nested else builder.hash(ti.i, 64, capacity=8)
     if nested:
         outer.hash(ti.j, 8, capacity=4).dense(ti.k, 2).place(values, values.grad)
     else:
@@ -112,8 +113,11 @@ def test_aot_hash_module_isolation_and_gradients(tmp_path, nested):
         assert "Failed to retire" not in result.stdout + result.stderr
     with zipfile.ZipFile(artifact) as archive:
         metadata = json.loads(archive.read("metadata.json" if arch == "vulkan" else "aot_metadata.json"))
+        if arch == "vulkan":
+            check_sparse_shaders(archive, metadata)
     if arch == "vulkan":
-        assert metadata["metadata_version"] == 17
-        assert any(tree["storage_kind"] == 2 for tree in metadata["snode_tree_resources"])
+        sparse, = (tree for tree in metadata["snode_tree_resources"] if tree["storage_kind"] == 2)
+        # Eight outer hash slots, each with four inner slots and two dense lanes.
+        assert sparse["listgen_capacity_entries"] == (8 * 4 * 2 if nested else 8)
     else:
         assert metadata["resource_binding"] == ("sparse_v2" if arch == "cuda" else "sparse_v1")

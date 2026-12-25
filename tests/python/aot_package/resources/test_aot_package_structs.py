@@ -246,11 +246,10 @@ def test_package_local_struct_checks_actual_type_before_allocation(tmp_path, mon
         assert set(runtime._resources) == before
 
 
-@pytest.mark.parametrize("real_helper,local_struct", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("real_helper", [False, True])
+@pytest.mark.parametrize("local_struct", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_infers_model_tensor_axes_without_constructor_samples(tmp_path, monkeypatch, real_helper, local_struct):
-    if real_helper and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
     source = _local_struct_source() if local_struct else MODEL_TENSOR_SOURCE
     if real_helper:
         source = source.replace(

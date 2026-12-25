@@ -304,7 +304,8 @@ TEST(GfxSNodeResources, FixedListsArePrivateAndInvalidateOnlyAffectedTopology) {
   resources.listgen_capacity_entries = 1;
   runtime.materialize_snode_tree_resources(0, resources);
   runtime.materialize_snode_tree_resources(1, resources);
-  auto make_kernel = [&](int root, bool mutation, bool reader_only = false) {
+  auto make_kernel = [&](int root, bool mutation, bool reader_only = false,
+                         const gfx::GfxRuntime::KernelHandle *code = nullptr) {
     DeviceCapabilityConfig caps;
     caps.set(DeviceCapability::spirv_version, 0x10300);
     spirv::IRBuilder builder(Arch::vulkan, &caps);
@@ -361,6 +362,8 @@ TEST(GfxSNodeResources, FixedListsArePrivateAndInvalidateOnlyAffectedTopology) {
     }
     params.kernel_attribs.tasks_attribs.push_back(task);
     params.task_spirv_source_codes = {builder.finalize()};
+    if (code)
+      return runtime.register_taichi_kernel_resource_view(std::move(params), *code);
     return runtime.register_taichi_kernel(std::move(params));
   };
   CallableBase callable;
@@ -407,6 +410,13 @@ TEST(GfxSNodeResources, FixedListsArePrivateAndInvalidateOnlyAffectedTopology) {
   // Only a few KiB are allocated; the one-invocation kernels stay unchanged.
   resources.listgen_capacity_entries = 4096;
   runtime.materialize_snode_tree_resources(2, resources);
+  // A grid-stride writer has the same dispatch width at every model size.
+  // Its private list must hold the bound tree's entries plus the count.
+  const auto resized = make_kernel(2, false, false, &list);
+  auto larger = prepare(resized, 2);
+  EXPECT_EQ(larger->snapshot_stats().known_persistent_control_bytes,
+            (4096 + 1) * sizeof(uint32_t));
+  larger.reset();
   runtime.launch_kernel(list, context);
   fixed->launch_prepared();  // Its own list is independent of runtime growth.
   runtime.launch_kernel(list,
@@ -430,7 +440,7 @@ TEST(GfxSNodeResources, FixedListsArePrivateAndInvalidateOnlyAffectedTopology) {
   EXPECT_ANY_THROW(consuming->launch_prepared());
   unrelated->launch_prepared();
   check(1, 2);
-  runtime.release_aot_resources({other_mutation}, {1, 2});
+  runtime.release_aot_resources({other_mutation, resized}, {1, 2});
 }
 
 TEST(GfxSNodeResources, SparseLoansPreflightWholeGraphsAndRetireGenerations) {
@@ -888,7 +898,7 @@ TEST(GfxSNodeResources, HashCapacityAndCounterOffsetsRemainPhysical) {
   inner.snode = &nested;
   inner.hash_table_capacity = 8;
   auto resources = gfx::describe_snode_tree_resources(compiled);
-  EXPECT_EQ(resources.listgen_capacity_entries, 64);
+  EXPECT_EQ(resources.listgen_capacity_entries, 16 * 4 * 8);
   ASSERT_EQ(resources.hash_watches.size(), 1);
   EXPECT_EQ(resources.hash_watches[0].snode_id, hash.id);
   EXPECT_EQ(resources.hash_watches[0].active_count_offset, 160);

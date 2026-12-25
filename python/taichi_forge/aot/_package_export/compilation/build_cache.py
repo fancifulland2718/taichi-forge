@@ -442,6 +442,7 @@ class PackageBuildCache:
         self.objects = {}
         self.captures = {}
         self.rejections = {}
+        self.call_projections = None
         self.inactive_rejection_hits = 0
         self.unreplayable_callables = set()
         self.layout_records = {}
@@ -475,6 +476,9 @@ class PackageBuildCache:
             raise ValueError("build_cache requires x64/CUDA bc-library, CPU bc, Vulkan default export or unified-bc-library")
         self.objects_enabled = impl.current_cfg().offline_cache and (
             arch in (core.x64, core.arm64, core.vulkan) or artifact_format == "unified-bc-library"
+        )
+        self.vulkan_values = (
+            {} if self.objects_enabled and arch == core.vulkan and artifact_format != "unified-bc-library" else None
         )
         self.build_settings = dict(
             config=core._build_cache_config_key(impl.current_cfg(), impl.get_runtime().prog.get_device_caps(), True),
@@ -646,6 +650,14 @@ class PackageBuildCache:
         native = module._aot_builder._build_object_key(symbol, code.kernel.compiled_kernels[code.key])
         if not native:
             return
+        if self.vulkan_values is not None and "\n" not in native and code.functions:
+            from taichi_forge.lang.exception import TaichiCompilationError
+            from . import vulkan_relink
+
+            try:
+                vulkan_relink.observe(code, facts, self.capture_syntax)
+            except (KeyError, AttributeError, OSError, TypeError, ValueError, SyntaxError, TaichiCompilationError):
+                pass  # A regular object can still be reused without relinking.
         if self.relinker is not None:
             obj = json.loads(native)
             leaves = self.relinker.observe(code, *observations, facts, native=obj)
@@ -787,8 +799,13 @@ class PackageBuildCache:
         except (KeyError, AttributeError, OSError, ValueError, TypeError, TaichiCompilationError):
             return
         digest = _capture_digest(scope.key, "missing", compressed)
-        self.rejections.setdefault(scope.key, {})[digest] = dict(
-            object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+        record = dict(object=base64.b64encode(compressed).decode("ascii"), variant=self._variant(facts))
+        self.rejections.setdefault(scope.key, {})[digest] = record
+        if self.call_projections is not None:
+            from taichi_forge_build._value_functions import project_capture
+
+            project_capture(self.call_projections, scope.key, digest, record,
+                            (context.missing_resource, facts, contract))
         return digest
 
     def reject_if_missing(self, scope, component, owner, kernel, signature, resources, layouts, *, expected=None):
@@ -867,9 +884,14 @@ class PackageBuildCache:
         # Per-object compression leaves unrelated owners opaque during lookup
         # and preserves the original declaration traversal order on recovery.
         compressed = zlib.compress(payload.encode("utf8"), 1)
-        return dict(object=base64.b64encode(compressed).decode("ascii"),
-                    digest=_capture_digest(scope_key, symbol, compressed),
-                    variant=PackageBuildCache._variant(facts))
+        record = dict(object=base64.b64encode(compressed).decode("ascii"),
+                      digest=_capture_digest(scope_key, symbol, compressed),
+                      variant=PackageBuildCache._variant(facts))
+        if self.call_projections is not None:
+            from taichi_forge_build._value_functions import project_capture
+
+            project_capture(self.call_projections, scope_key, symbol, record, (native, entry, facts))
+        return record
 
     def family_key(self, scope, fixed):
         from taichi_forge_runtime._static_values import static_key
@@ -928,6 +950,8 @@ class PackageBuildCache:
                 if record["digest"] != _capture_digest(scope.key, symbol, compressed):
                     continue
                 native, entry, facts = json.loads(zlib.decompress(compressed))
+                if "vulkan_object" in facts:
+                    continue  # An older receipt names a replacement without a lexical symbol.
                 entry = _map_entry_layouts(entry, self._load_layout)
                 facts = _map_layout_facts(facts, self._load_layout)
                 key = kernel.func, "component_" + str(len(kernel._component_candidates)), kernel.autodiff_mode
@@ -941,6 +965,10 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
+                if self.vulkan_values is not None and "vulkan_values" in facts:
+                    from . import vulkan_relink
+
+                    changes = vulkan_relink.changes(code, facts, self.capture_syntax)
                 prior = None
                 if compilation.portable and not changes and facts.get("inactive_thresholds"):
                     prior = restore_inactive(code, facts, self.capture_syntax)
@@ -991,18 +1019,27 @@ class PackageBuildCache:
                     symbol = entry["entry"] = definition_symbol(code)
                     if symbol in module._exported_kernels:
                         continue
-                    if changes:
+                    if changes and self.relinker:
                         obj = json.loads(native)
                         if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol, facts):
                             continue
                         native = json.dumps(obj, separators=(",", ":"))
                         if not allocation_updates:
                             code._package_relinked_capture_digest = record["digest"]
-                    record = self._capture_record(scope.key, symbol, native, entry, facts)
+                    if "vulkan_objects" not in facts:
+                        record = self._capture_record(scope.key, symbol, native, entry, facts)
+                relinked = "vulkan_objects" in facts
+                if relinked:
+                    if self.vulkan_values is None or "vulkan_values" not in facts:
+                        continue
+                    if not vulkan_relink.restore(module._aot_builder, symbol, native, code, facts, self.vulkan_values):
+                        continue
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):
                 continue
-            if not self._restore_native(module._aot_builder, symbol, native, tree_ids):
+            if relinked:
+                record = self._capture_record(scope.key, symbol, native, entry, facts)
+            elif not self._restore_native(module._aot_builder, symbol, native, tree_ids):
                 continue
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
                 self.relinker.retain(json.loads(native), self.previous, self.call_offsets,

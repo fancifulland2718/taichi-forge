@@ -140,7 +140,20 @@ These calls prepare eligible entries automatically. Prepare binds instance resou
 
 Unified libraries specialize on array dimensions the kernel reads and on supported integer scalars explicitly selected for binding. Vulkan reuses code according to the layout words read across the specialized tasks. For example, changing the row width of an array used only in a removed branch can reuse the prepared code. Bind the full signature for each call. Storage and graph resources remain instance-specific.
 
+With `fast_math` enabled, CUDA and Vulkan Prepare can evaluate branches on bound integers before inlining large nested helpers. For example, when a fixed flag disables a computation, Prepare still verifies its dependencies but can skip expanding its body. A flag supplied at run time keeps both paths available, including their writes.
+
+The numerical policy comes from the exported signature. With `fast_math`, changing the inlining order can let the device compiler regroup sums or fuse a multiply and an add. For example, a dot product can round differently even when the same elements contribute. If a color channel crosses a quantization boundary, its integer value can change. If a calculation relies on separate product rounding, export it with `fast_math=False`. Strict floating-point and exact-product paths retain their original inlining order.
+
 The standalone Vulkan Runtime uses the Forge offline cache by default. Set `TI_OFFLINE_CACHE_FILE_PATH` to choose a local directory or `TI_OFFLINE_CACHE=0` to disable it before launching the process. A borrowed Runtime follows the existing Program configuration. Only kernels with a persistent identity can reuse device code across processes. Array bindings, offsets and graphs still belong to the current instance.
+
+Standalone CPU and CUDA runtimes keep Forge compilation results in memory by default. To reuse them across processes, set both `TI_OFFLINE_CACHE=1` and `TI_OFFLINE_CACHE_FILE_PATH` before creating the Runtime. Give each application a trusted, writable local directory. It holds executable code. Checksums detect damage or misplaced files but cannot authenticate writers. You can delete the cache and prepare again from the package.
+
+The runtime still verifies the new payload and the selected dependencies. For immutable packages with all inputs present and no instance storage dependencies, an entry can reuse LLVM bitcode and the following compilation results across release directories.
+
+- CPU entries retain unlinked object code for matching host features. Each process still resolves symbols and relocates the object.
+- CUDA entries retain LLVM-generated PTX for the current target and features. Provider selection, driver module loading and resource binding still run on the current device. The driver manages its own cache and may compile PTX again on a miss. Experimental exact-product lowering bypasses this Forge cache.
+
+The key covers the selected implementation, signature, specialized facts, effective compiler configuration, target and toolchain. Dynamic values still come from each submission. Instances, bindings and handles remain local. New records are written on normal Runtime shutdown. Early exit can require recompilation. Debug builds, mutable directories and ineligible entries keep their existing paths. The consumer cache is separate from `code.tcm` and the producer cache.
 
 For Vulkan entries in immutable archives without SNode storage or absent resources, Prepare can summarize shape, layout and stride accesses along the selected helper calls. Loading still verifies the root and the helpers it uses. When the accesses are resolved, the compiler can look up device code before inlining helpers and rebuilding numerical IR. Unresolved forwarding and raw pointer access use the full reader.
 
@@ -236,11 +249,13 @@ The descriptor addresses eight sections by digest. Definitions use ordered refer
 
 To update a migrated distribution, publish a completed export to another fresh path with `previous="dist/indexed"`. Publication checks each previous section against the new serialized records and regenerates missing or damaged objects. It still reads the unified manifest, checks the round trip and copies the payloads. The new directory is self-contained. Retire an older distribution only after consumers have switched. Publishing an incomplete producer slice cannot supply missing application modules.
 
-On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source. External bytecode under `sys.pycache_prefix` is scoped by source digest.
+On opening a unified library, the runtime verifies all payloads, including Host modules that have yet to be imported. Imports execute on demand from the verified source snapshot. This avoids a second source read and retains a copy of the Host source in memory while the package is open. In-package timestamp bytecode cannot replace the verified source.
+
+To reuse Host bytecode across releases, run `python -X pycache_prefix=/path/to/private-cache app.py`. Keep a trusted, writable directory outside the releases for each application. This Python setting is independent of the Forge numerical code cache. Verified source can reuse bytecode after a directory move or timestamp change. The cache key includes the source digest and retains Python's bytecode filename, cache tag and optimization suffix. Each package executes the module in its own namespace. Tracebacks use the current source path. The first run pays for writing bytecode. Restrict write access to trusted processes because the cache contains executable code.
 
 #### Delivering an update between indexed releases
 
-On the producer, keep the exact previous version 4 directory and finish the new version 4 export first. Write the packet to a new path outside both directories on a filesystem supporting hard links.
+On the producer, keep the exact previous release directory and finish the new export first. Both indexed libraries must use format version 4 or later and be supported by the runtime. Write the packet to a new path outside both directories on a filesystem supporting hard links.
 
 ```python
 from taichi_forge_runtime.aot import open_indexed_library

@@ -216,24 +216,212 @@ or bind model resources.
 ## Vulkan device packages
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and
-shader code within one `code.tcm`. Produce lowers `@ti.real_func`
-calls with values and whole ndarray arguments. Helpers can use conditionals,
+shader code within one `code.tcm`. Deploy the complete package directory.
+Produce generates SPIR-V. Prepare can still fold arguments from instance
+bindings, reuse specialized code and create pipelines through the driver.
+
+The following boundaries apply to `ti.aot.export_package`.
+
+| Path | Supported use | Conditions |
+| --- | --- | --- |
+| Public kernels | Scalars, vectors, matrices, structs and ndarrays | Specify array element types and ranks. Component capture excludes autodiff and gradient-bearing array arguments |
+| Graphics resources | Sampled textures, storage images and acceleration structures | Declare target capabilities. Ray queries require device support |
+| Helpers | Explicit `@ti.real_func` and eligible typed helpers | Pass values, whole ndarrays, sampled textures, storage images and acceleration structures. Keep texture collections at the kernel boundary |
+| Graphs and instances | Record and replay exported entries, update live arguments and create multiple models from a package | Respect instance bindings and lifetimes. Bound static choices at export |
+| Incremental exports | Whole package reuse and eligible entry object reuse with offline caching | Sources, resource contracts, targets and compiler configuration affect reuse. Shader fragment sharing alone does not guarantee that all callers survive a helper body edit |
+
+Vulkan JIT and device packages support `ti.types.texture`, `ti.types.rw_texture`
+and `ti.types.acceleration_structure` arguments to `@ti.real_func`. Nested calls
+follow the actual kernel bindings. Match the dimensions, format and mip level
+of storage images. A single binding cannot combine comparison sampling and
+ordinary filtered sampling. The device must support the graphics features used.
+
+With `build_cache` and offline caching enabled, an entry can call several pure
+scalar `@ti.real_func` helpers directly or through unchanged intermediate
+functions. Produce distinguishes helpers by module and qualified name, so two
+initially identical bodies can change independently. For local arithmetic edits,
+Produce compiles each changed helper once per compilation policy and applies
+all required replacements to each cached caller. Later edits retain previous
+replacements. Comment-only changes reuse existing objects. A missing helper
+object can be rebuilt on its own. If the target shader already imports
+`GLSL.std.450`, the linker can reuse it for supported scalar operations
+such as `ti.sqrt`, `ti.abs`, `ti.sin` and `ti.cos`.
+
+The linker checks signatures, dependencies and resource contracts, preserves
+caller constants and validates each modified SPIR-V module. Changed signatures,
+inlined calls, ambiguous dependencies or missing caller objects can require
+rebuilding the affected entries. Link symbols stay in the producer cache.
+Deployment does not require that cache.
+
+Helpers can use conditionals,
 serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
 stores and supported atomics. Nested calls preserve the caller's descriptor
 paths. Distinct paths can require separate SPIR-V functions for one helper.
 
-A direct self-call such as `return fold(a, n - 1, acc + a[n - 1])` can lower
-to a loop when the ndarray bindings stay fixed and the caller returns the
-results unchanged and in order. This uses no recursive shader calls. Calls
-inside loops, mutual recursion, and work after a recursive call such as
-`return n + sum_to(n - 1)` are outside this subset.
+Produce can lower a tail call such as `return fold(a, n - 1, acc + a[n - 1])`
+to a loop when the caller forwards the results unchanged and in order.
+Mutually recursive functions share a loop. When parameter lists differ,
+the compiler assigns slots by scalar type and preserves each caller's
+argument order. Different return layouts use the private stack described
+below. Each caller extracts its callee's result type. Recursive calls may
+reorder or alias whole ndarrays, as in `return walk(b, b, n - 1)`. Only
+reachable binding states are generated. Each retains its shapes and access
+effects. To bound shader growth, one recursive expansion admits at most
+1 + N² states for a function with N descriptor parameters. The shader contains no recursive calls.
+
+Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
+when each level combines one `i32` result with a scalar parameter or constant
+using the same addition, multiplication or bitwise XOR.
+
+A single top-level self-call can also be followed by floating-point math
+or resource writes. One or more `i32` counters may each advance by their own
+nonzero constant step. Keep all other scalars and array bindings fixed. A
+second loop restores the counters at each level and runs the straight-line code
+in return order without a call stack. For example, after
+`v = fold(src, dst, n - 1) + src[n - 1]`, store `v` in `dst[n - 1]` and
+return it. Void functions can exit early using `return`. Strict mode
+preserves rounding at each addition or subtraction.
+
+For branching recursion and earlier reads that must survive a call, Vulkan
+JIT and Prepare can also use a private stack, as can SPIR-V Produce. The
+compiler saves arguments and live values, including private scalars and
+fixed-size local tensors. A vector index can vary at runtime. The caller
+resumes with its own buffer bindings. A single return location is implicit.
+If there is nothing else to save, only a depth counter is needed.
+By default the compiler targets 4 KiB of private storage per invocation
+per recursive group, with room for at least 64 suspended calls. One saved
+32-bit value allows 1,024 calls. Two sites sharing two 32-bit columns
+need a third word for the return location, allowing 341 calls. Actual
+device allocation may differ. Synchronization reports overflow with the
+group's depth limit.
+Discard the failed dispatch's outputs. Earlier writes are not rolled back.
+The stack-free loops above have no such depth limit. Even when another
+branch needs a frame, a proven tail call forwarding the same result type
+can reuse the current return location without another frame. Calls inside serial
+`range` and `while` loops can suspend. The caller resumes at the statement
+after the call in the same iteration. Keep pointers and shared allocations
+out of suspended state. A unified numerical unit can encode recursive peers
+with void, scalar and ordered numeric tuple returns together. Its consumer
+chooses the backend lowering.
+
+Use `ti.init(arch=ti.vulkan, vulkan_stack_limit=8192)` to budget 8 KiB
+per invocation per recursive group. The unit is bytes. Zero selects the
+adaptive default. A positive budget allows as many complete frames as
+fit, even below 64. For example, one saved `f32` at a single return
+location allows 2,048 calls with 8 KiB. Compilation fails if one frame
+cannot fit. Stack-free paths do not consume this budget.
+
+- JIT and `vulkan-spirv` export use the active program's configuration.
+  An explicit keyword overrides `TI_VULKAN_STACK_LIMIT` set before
+  initialization. Re-export a device package to change its budget.
+  Its shaders already contain the array lengths.
+- A unified package generates its shaders during Vulkan Prepare. Set
+  `TI_VULKAN_STACK_LIMIT` before creating the standalone compiler, or
+  use the active program's configuration with a borrowed runtime.
+- Changing the budget changes the Vulkan compilation cache key and can
+  affect driver memory use and occupancy.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
-export can turn declared model resources into explicit arguments. Static
-`SharedArray` storage belongs to the calling workgroup and counts against
-the task budget. Every lane must reach workgroup barriers in the same order.
-Keep parallel dispatch in the kernel and model-sized shared allocations
-in its parallel range. Sparse topology mutation is outside this subset.
+export can turn declared model resources into explicit arguments. With Vulkan
+sparse support enabled, ordinary JIT and low-level `ti.aot.Module` real functions
+can access pointer, bitmasked, hash and dynamic fields. They can query and
+change activity on hash entries, append to a dynamic list, read its length
+and clear it. Changes in nested calls invalidate affected cached lists. The
+kernel still owns sparse traversal.
+
+Definition packages can place model fields on a pointer node or its
+bitmasked child through `ResourceScope`. A `vulkan-spirv` package can use
+constant extents or finite positive integer choices. For example, declare
+`scope.static("rows", choices=(3, 257))`, then use `(self.rows, 5)` on the
+pointer and `(self.rows * 2, 10)` on its field. Produce specializes the
+required tree layouts and entries. Each instance selects one of these
+layouts. More choices can increase package size.
+Field shapes are checked axis by axis. For example,
+a `(3, 5)` pointer grid with a bitmasked child of width 2 on each axis has
+shape `(6, 10)`. Each model selects the layout for its optional fields and
+owns its active cells and values. The runtime identifies each tree through
+a field reader and binds numerical entries on demand. Instances share the
+specialized code.
+
+Each root pointer axis can use a constant, a finite static choice or a
+`scope.dim` extent. Use an ordered subset of `i`, `j`, `k` and `l`, such as `ti.ik`. For
+example, declare `scope.dim("rows")` and `scope.dim("cols")`, use
+`(self.rows, self.cols)` for the pointer and `(self.rows * 2, self.cols * 2)`
+for the field. All grid sizes with the same static layout share code.
+Field `.shape` reads in kernels and real functions return the instance's
+actual shape.
+
+A root pointer can own a chain of bitmasked blocks with fields on the
+innermost block. Each level can introduce axes or split existing ones.
+Field shape includes only the axes in use, in physical axis order.
+Multiply extents along the same axis. For example, with
+`self.blocks = ti.root.pointer(ti.k, self.cols)` and
+`self.blocks.bitmasked(ti.i, self.rows)`, use shape `(self.rows, self.cols)`.
+This layout also works in unified packages on x64 and CUDA.
+
+Each axis at each level can use
+a constant, a static choice or a `scope.dim` extent. For outer blocks of
+`(self.h, self.w)` and inner blocks of `(self.x, self.y)`, declare the field
+shape as `(self.rows * self.h * self.x, self.cols * self.w * self.y)`.
+Produce fixes field types, member offsets and the leaf element size.
+Binding computes aligned strides from the inside out, including the mask
+at each level. Re-export packages that used the older variable block format.
+
+The constructor fixes the dimensions. Each instance sizes its slots,
+payload pool and traversal list accordingly. The shader derives the slot
+count from the root buffer length. Each variable axis except physical
+axis `i` occupies four bytes at the end of the slot table. If any block
+varies, each level adds two four-byte words for its cell count and aligned stride.
+Binding writes these values once. Each block has one mask word per group
+of up to 32 cells. Pointer deactivation clears the whole block.
+This layout requires an independent pool with deterministic slots and an
+ambient zero cell. Extents must be positive and fit shader addressing and
+device buffer limits.
+
+A `vulkan-spirv` package can also place fields directly on a root bitmasked
+node, a fixed-capacity hash table or a dynamic list. For example, use
+`self.table = ti.root.hash(ti.i, 64, capacity=8)` with a field of shape
+`(64,)`, or `self.queue = ti.root.dynamic(ti.i, 16, chunk_size=4)` with a
+field of shape `(16,)`. Use constants or positive integer `scope.static`
+choices for these extents. The integer options `capacity`, `expected_active`,
+`max_active` and `chunk_size` also accept expressions over these choices.
+For example, declare `scope.static("slots", choices=(64, 256))` and use
+`capacity=self.slots`. Pick the options for the model and target device.
+Each storage group selects layouts only for its own dependencies. Table masks
+and list strides are compiled into the shader, so use static choices for them
+and keep `hash_load_factor` a numeric literal.
+The list length and hash occupancy are instance state. Calling
+`ti.append(self.queue, [], value)` or `ti.length(self.queue, [])` captures
+the owning field group even without indexing a field. Synchronization
+reports overflow. `deactivate_all()` also works in recorded graphs.
+
+For one list per group, use a pointer, hash or bitmasked parent. For
+example, `self.bins = ti.root.pointer(ti.i, self.rows)` followed by
+`self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)` gives a field of
+shape `(self.rows, 8)`. Append and read lengths with the parent index.
+The list adds one independent axis and has a fixed capacity per group. A root
+pointer can use `scope.dim("rows")` to share one layout across group counts.
+
+Hash tables and dense blocks can add axes or split existing ones.
+For example, use `self.cells = self.bins.hash(ti.j, 8, capacity=4)`
+and `self.lanes = self.cells.dense(ti.k, 2)` for a field of shape
+`(self.rows, 8, 2)`. Each group holds up to four keys with two values
+per key. Traversal reserves space for the physical slots and returns
+logical keys. The flattened logical coordinate must fit in one unsigned
+32-bit word. Re-export older packages with nested hash tables.
+
+In a `vulkan-spirv` package, a parallel kernel range can call a
+`@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or
+through another helper. The shape can be fixed or use immutable model
+dimensions such as `(2, self.scratch + 1)`. Produce traces the extent through
+each call to the entry's scalar arguments. Prepare evaluates it per instance
+and checks the device's shared memory limit. Repeated calls to the same
+specialization in one shader share one allocation per declaration. Each
+entry assigns its own allocation IDs.
+
+All lanes must reach workgroup barriers in the same order. Keep parallel
+dispatch in the kernel. Model-sized allocations exclude serial callers,
+lane-dependent extents and recursive calls through the allocating helper.
 
 Produce shares equal ABI and dispatch records, instruction-aligned declarations
 and ordered lists of shader fragments within that package. Each task retains

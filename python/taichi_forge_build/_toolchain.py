@@ -172,6 +172,41 @@ def forge_sources(*, required=False):
             yield name, Path(directory).resolve()
 
 
+def loaded_interpreter_sources(modules, inputs):
+    """Already imported Python dependencies of the standalone export worker."""
+    from types import ModuleType
+
+    stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    installed = {Path(sysconfig.get_path(kind)).resolve() for kind in ("purelib", "platlib")}
+    excluded = tuple(root.resolve() for root in inputs)
+    for name, module in modules:
+        if not isinstance(name, str) or not isinstance(module, ModuleType):
+            continue
+        filename = vars(module).get("__file__")
+        if not isinstance(filename, str) or not filename.endswith(".py"):
+            continue
+        # A matching import name alone cannot establish provenance. Do not
+        # seed application overlays or other packages from the environment.
+        top = name.partition(".")[0]
+        if top == "numpy":
+            roots = installed
+        elif top in sys.stdlib_module_names:
+            roots = (stdlib,)
+        else:
+            continue
+        if not all(part.isidentifier() for part in name.split(".")):
+            continue
+        path = Path(filename)
+        relative = Path(*name.split("."))
+        if path.name == "__init__.py":
+            relative /= "__init__.py"
+        else:
+            relative = relative.with_suffix(".py")
+        if (any(path == root / relative for root in roots) and path.resolve() == path
+                and not any(path.is_relative_to(source) for source in excluded)):
+            yield str(path)
+
+
 def _pth_roots(site_dirs, search_path):
     """Include active path entries without running any site startup code again."""
     for directory in site_dirs:

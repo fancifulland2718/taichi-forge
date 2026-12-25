@@ -5,6 +5,8 @@
 #include <set>
 #include <unordered_map>
 
+#include "llvm/Config/llvm-config.h"
+#include "llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h"
 #include "taichi_core_impl.h"
 #include "argument_binding.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
@@ -28,6 +30,7 @@
 #include "taichi/system/profiler.h"
 #include "taichi/util/environ_config.h"
 #ifdef TI_WITH_CUDA
+#include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/runtime/cuda/kernel_launcher.h"
 #endif
 #ifdef TI_WITH_VULKAN
@@ -1242,6 +1245,72 @@ class UnifiedModule final : public aot::Module {
     nodes_.merge(nodes);
   }
 
+  std::string deployment_target() const {
+#ifdef TI_WITH_CUDA
+    if (arch() == Arch::cuda) {
+      auto &device = CUDAContext::get_instance();
+      return fmt::format(
+          "forge-unified-cuda-v2/{}/{}/{}/{}/{}/{}/{}/",
+          taichi::get_version_string(), taichi::get_commit_hash(),
+          taichi::get_forge_native_abi_revision(),
+          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+          device.get_mcpu(), device.get_mattrs());
+    }
+#endif
+    if (!arch_is_cpu(arch()))
+      return {};
+    static const auto host_target = [] {
+      auto host = llvm::orc::JITTargetMachineBuilder::detectHost();
+      if (!host) {
+        llvm::consumeError(host.takeError());
+        return std::string{};
+      }
+      return fmt::format(
+          "forge-unified-cpu-v3/{}/{}/{}/{}/{}/{}/{}/{}/",
+          taichi::get_version_string(), taichi::get_commit_hash(),
+          taichi::get_forge_native_abi_revision(),
+          taichi::get_forge_native_compiler_abi(), LLVM_VERSION_STRING,
+          host->getTargetTriple().str(), host->getCPU(),
+          host->getFeatures().getString());
+    }();
+    return host_target;
+  }
+
+  bool reusable_llvm(const CompileConfig &cfg) const {
+    // Experimental product lowering changes the materialized IR. Leave its
+    // source reconstruction and validation on the ordinary path.
+    return arch_is_cpu(arch()) ||
+           (arch() == Arch::cuda && !library_->exact_products &&
+            cfg.offline_cache && !cfg.debug && runtime_.owns_unified_compiler());
+  }
+
+  std::shared_ptr<KernelExecutionHandle> compile_entry(
+      Program &program,
+      const CompileConfig &cfg,
+      const DeviceCapabilityConfig &caps,
+      Kernel &kernel,
+      bool reusable,
+      std::function<std::unique_ptr<Kernel>()> restore) {
+    if (reusable && cfg.offline_cache && !cfg.debug &&
+        runtime_.owns_unified_compiler()) {
+      // The reader names a kernel by its verified closure, ABI and substituted
+      // facts. The compilation manager adds config, capabilities and schema.
+      // Never persist resource owners, launch handles or instance bindings.
+      const auto target = deployment_target();
+      if (target.empty())
+        return program.compile_kernel_execution_handle(cfg, caps, kernel, restore);
+      kernel.set_persistent_ir_identity(target + kernel.get_name());
+      if (restore) {
+        restore = [read = std::move(restore), target] {
+          auto full = read();
+          full->set_persistent_ir_identity(target + full->get_name());
+          return full;
+        };
+      }
+    }
+    return program.compile_kernel_execution_handle(cfg, caps, kernel, restore);
+  }
+
   std::shared_ptr<KernelExecutionHandle> materialize(const std::string &name,
                                                      const CompileConfig &cfg) {
     auto &program = runtime_.get_unified_compiler();
@@ -1258,10 +1327,10 @@ class UnifiedModule final : public aot::Module {
     // Direct calls use the verified generic interface as well. A different
     // cache key retains its dynamic arguments instead of a bound fact set.
     if (trees.empty() && directory_.is_immutable() && absent.empty() && !cfg.print_ir &&
-        (arch_is_cpu(arch()) || (arch() == Arch::vulkan && cfg.offline_cache))) {
+        (reusable_llvm(cfg) || (arch() == Arch::vulkan && cfg.offline_cache))) {
       auto kernel = LLVM::declare_unified_kernel(program, name, directory_.identity(name),
                                                  *signature, {}, caps, trees);
-      return program.compile_kernel_execution_handle(cfg, caps, *kernel, read_source);
+      return compile_entry(program, cfg, caps, *kernel, reusable_llvm(cfg), read_source);
     }
     auto kernel = read_source();
     return program.compile_kernel_execution_handle(cfg, caps, *kernel);
@@ -1450,11 +1519,11 @@ class UnifiedModule final : public aot::Module {
     const bool immutable_vulkan = arch() == Arch::vulkan && inspectable;
     std::function<std::unique_ptr<Kernel>()> restore_source;
     // Lookup already verified the immutable closure for this module. Probe
-    // the CPU compiler's in-memory key (including selected helpers, ABI and
+    // the compiler's code key (including selected helpers, ABI and
     // bound facts) before expanding it again. Storage and unavailable inputs
     // still require instance-specific validation. Launch state stays local.
-    const bool reusable_cpu = arch_is_cpu(arch()) && inspectable && trees.empty();
-    if (!unbound && (reusable_cpu || (immutable_vulkan && cfg.offline_cache)))
+    const bool reusable = inspectable && trees.empty() && reusable_llvm(cfg);
+    if (!unbound && (reusable || (immutable_vulkan && cfg.offline_cache)))
       restore_source = read_source;
     auto declare = [&] {
       return LLVM::declare_unified_kernel(program, name, identity, *signature, bound_facts, caps, trees);
@@ -1643,7 +1712,8 @@ class UnifiedModule final : public aot::Module {
     } else {
       kernel = restore_source ? declare() : read_source();
     }
-    auto execution = program.compile_kernel_execution_handle(cfg, caps, *kernel, restore_source);
+    auto execution = compile_entry(program, cfg, caps, *kernel, reusable,
+                                   std::move(restore_source));
     if (launcher_) {
       auto &data = dynamic_cast<const LLVM::CompiledKernelData &>(execution->compiled());
       const auto &abi = data.get_internal_data();
@@ -1726,9 +1796,40 @@ TiAotModule ti_bind_unified_snode_module_ext(TiRuntime runtime, TiAotModule modu
   if (!rt.owns_module(owner))
     throw MemoryBindingError("Storage instance requires a live module in this runtime");
   auto *unified = dynamic_cast<capi::UnifiedModule *>(&owner->get());
-  if (!unified)
-    throw MemoryBindingError("Storage specialization requires a unified module");
   auto specification = liong::json::parse_complete(std::string(description, description_size));
+  if (!unified) {
+#ifdef TI_WITH_VULKAN
+    if (rt.arch == taichi::Arch::vulkan && specification.is_arr()) {
+      std::vector<std::string> accessors;
+      std::map<std::string, std::vector<uint32_t>> shapes;
+      for (const auto &item : specification.elems()) {
+        if (item.is_str()) {
+          accessors.push_back(static_cast<const std::string &>(item));
+          continue;
+        }
+        if (!item.is_obj() || item.obj.inner.size() != 2 ||
+            !item.obj.inner.count("accessor") || !item.obj.inner.count("shape") ||
+            !item["accessor"].is_str() || !item["shape"].is_arr())
+          throw MemoryBindingError("Expected a sparse field accessor and Vulkan grid shape");
+        accessors.push_back(static_cast<const std::string &>(item["accessor"]));
+        auto &axes = shapes[accessors.back()];
+        for (const auto &axis : item["shape"].elems()) {
+          if (axis.is_null()) {
+            axes.push_back(0);
+          } else if (axis.ty == liong::json::L_JSON_INT &&
+                     axis.num_int > 0 && axis.num_int <= INT32_MAX) {
+            axes.push_back(static_cast<uint32_t>(axis.num_int));
+          } else {
+            throw MemoryBindingError("Vulkan sparse grid axis must be a positive integer");
+          }
+        }
+      }
+      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors, shapes);
+      return reinterpret_cast<TiAotModule>(new AotModule(rt, std::move(view)));
+    }
+#endif
+    throw MemoryBindingError("Storage specialization requires a unified module");
+  }
   capi::TreeDimensions dimensions;
   for (const auto &[key, axes] : specification.fields()) {
     size_t end;

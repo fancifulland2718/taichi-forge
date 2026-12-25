@@ -1615,8 +1615,9 @@ class Model:
             load_package(runtime, output)
 
 
+@pytest.mark.parametrize("real_helper", [False, True])
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
-def test_package_optional_query_helper_preserves_affine_group_dependencies(tmp_path, monkeypatch):
+def test_package_optional_query_helper_preserves_affine_group_dependencies(tmp_path, monkeypatch, real_helper):
     source = '''
 import taichi_forge as ti
 @ti.data_oriented
@@ -1656,8 +1657,7 @@ class Model:
             self.out[i] = value
 '''
     vulkan = ti.lang.impl.current_cfg().arch == ti.vulkan
-    # SPIR-V outlines regular helpers with a whole descriptor operand.
-    source = source.replace('@HELPER', '@ti.func' if vulkan else '@ti.real_func')
+    source = source.replace('@HELPER', '@ti.real_func' if real_helper else '@ti.func')
     package = _source_package(tmp_path, monkeypatch, source)
     inputs = [np.arange(7, dtype=np.float32) + offset for offset in (3, -5)]
     references = []

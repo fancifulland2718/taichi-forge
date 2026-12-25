@@ -190,6 +190,7 @@ def construct_fields(
         _ConditionalModelTensorField,
         _ConditionalRecord,
         _ModelTensorField,
+        _PlacementNode,
     )
     from taichi_forge_runtime._dimensions import evaluate_extent
     from ..owners.records import read_member, write_member
@@ -383,6 +384,12 @@ def construct_fields(
                 witness(name)
         if dimensions_only or not fields:
             return declarations
+        # Static layout choices are available before ordinary owner members
+        # are constructed. Use the same selection for fields and their tree.
+        for item in fields.values():
+            for key, value in item.get("storage_guards", {}).items():
+                if type(value) is int:
+                    write_member(owner, key, value, schema)
         typed = []
         for name, item in fields.items():
 
@@ -484,6 +491,7 @@ def construct_fields(
             recipes.setdefault(group, []).append((
                 name, element, tuple(concrete), item.get("layout"), item.get("order"),
                 tuple(item["allocation"]), tuple(item.get("placement", {}).get("declaration", ())),
+                tuple(sorted(item.get("storage_guards", {}).items())),
             ))
             # Several literal member declarations can originate at one source call.
             # Preserve their declaration order instead of replacing earlier members.
@@ -537,8 +545,11 @@ def construct_fields(
                 if item.get("storage_nodes") and group not in storage:
                     from .native_storage import create_nodes
 
-                    storage[group] = create_nodes(builder, item["storage_nodes"],
-                                                  lambda key: read_member(owner, key, schema))
+                    storage[group] = create_nodes(
+                        builder, item["storage_nodes"], lambda key: read_member(owner, key, schema),
+                        item["storage_guards"].keys(),
+                        vulkan_spirv=module._arch == ti.vulkan and module._artifact_format != "unified-bc-library",
+                    )
                 parent = (
                     storage[group][0][item["storage_nodes"][-1]["attribute"]]
                     if item.get("storage_nodes") else
@@ -561,9 +572,33 @@ def construct_fields(
                 values[group][name] = value
             setattr(owner, name, value)
 
+            if item.get("storage_nodes"):
+                from taichi_forge_runtime._dimensions import extent_dependencies
+
+                # Keep a path, never a live SNode or a witness tree ID.
+                field_path = (name,)
+                if item.get("struct_field"):
+                    field_path += (next(iter(value.field_dict)),)
+                for depth, level in enumerate(reversed(item["storage_nodes"]), 1):
+                    attribute = level["attribute"]
+                    if attribute in schema:
+                        raise ValueError(f"Storage node {attribute!r} conflicts with an owner declaration")
+                    if attribute not in vars(owner):
+                        setattr(owner, attribute, _PlacementNode(field_path, depth))
+
+                # Keep finite layout choices static. Only instance-dependent
+                # dimensions need a runtime capture when code reads .shape.
+                symbolic = {
+                    axis for axis, expression in item["dimension_expressions"].items()
+                    if extent_dependencies(expression).difference(item["storage_guards"])
+                }
+                model_shape = tuple(
+                    axis if axis in symbolic else size for axis, size in zip(item["shape"], concrete)
+                ) if symbolic else ()
+
             def field_declaration(element, spec):
                 if item.get("storage_nodes"):
-                    return FixedSNodeField(element, tuple(concrete), group)
+                    return FixedSNodeField(element, tuple(concrete), group, model_shape=model_shape)
                 guards = {**item.get("conditions", {}), **item.get("shape_guards", {}), **item.get("dtype_guards", {})}
                 if spec.get("model_tensor"):
                     if guards:

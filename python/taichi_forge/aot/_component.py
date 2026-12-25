@@ -782,12 +782,20 @@ class FixedSNodeField:
     dtype: object
     shape: tuple
     group: str
+    model_shape: tuple = ()
 
     @property
-    def schema(self):
+    def storage_schema(self):
         if not self.group or not isinstance(self.shape, tuple) or any(type(x) is not int or x <= 0 for x in self.shape):
             raise ValueError("Fixed SNode fields require a group and positive static extents")
         return ("fixed_snode_field", RuntimeValue(self.dtype).schema, self.shape, self.group)
+
+    @property
+    def schema(self):
+        # Track declared axes for reuse. Only an explicit .shape read adds
+        # dimension bindings to the numerical contract.
+        storage = self.storage_schema
+        return (*storage, self.model_shape) if self.model_shape else storage
 
     def validate(self, field):
         from taichi_forge.lang.field import Field
@@ -936,6 +944,14 @@ class _ResourceTemplate:
     slot: tuple
     name: str
     snode_depth: int = None
+
+
+@dataclass(frozen=True)
+class _PlacementNode:
+    """An owner-local path to a declared field and its named ancestor."""
+
+    field_path: tuple
+    depth: int
 
 
 @dataclass(frozen=True)
@@ -1321,9 +1337,13 @@ def _fixed_snode_group(component, owner, group):
         members[name] = nodes
     paths = {}
 
+    supported = {core.SNodeType.root, core.SNodeType.dense, core.SNodeType.pointer,
+                 core.SNodeType.bitmasked, core.SNodeType.place}
+    if impl.current_cfg().arch == core.vulkan:
+        supported.update((core.SNodeType.hash, core.SNodeType.dynamic))
+
     def visit(node, path):
-        if node.type not in (core.SNodeType.root, core.SNodeType.dense, core.SNodeType.pointer,
-                             core.SNodeType.bitmasked, core.SNodeType.place):
+        if node.type not in supported:
             raise TaichiCompilationError(f"Fixed component SNode type {node.type} is not qualified at {path}")
         paths[node.id] = path
         for index in range(node.get_num_ch()):
@@ -2436,15 +2456,26 @@ class _Capture:
                 self.attribute(ctx, path[-1], prefix=path[:-1])
             self.model_static_ranges.add(expression)
 
+    def _require_model_workgroup(self):
+        # A helper's internal loops are serial. Carry the requirement through
+        # nested calls and check each invocation at the actual kernel boundary.
+        if self._current_real_function is not None:
+            self._current_real_function["model_shared"] = True
+        elif self.local_tensor_scope is None:
+            raise TaichiCompilationError("Model-sized SharedArray requires a parallel kernel range")
+
     def shared_array(self, dtype, shape):
         from taichi_forge._lib import core
         from taichi_forge.lang._local_tensor import extent
 
         compilation = getattr(self.kernel, "_package_compilation", None)
-        if impl.current_cfg().arch not in (core.cuda, core.vulkan) and not getattr(compilation, "portable", False):
+        arch = impl.current_cfg().arch
+        portable = getattr(compilation, "portable", False)
+        if arch not in (core.cuda, core.vulkan) and not portable:
             raise TaichiCompilationError("Model-sized SharedArray requires a CUDA or Vulkan workgroup")
-        if self._current_real_function is not None or self.local_tensor_scope is None:
+        if self._current_real_function is not None and (arch != core.vulkan or portable):
             raise TaichiCompilationError("Model-sized SharedArray requires an inlined parallel kernel range")
+        self._require_model_workgroup()
         dimensions = tuple(extent(size) for size in shape)
         if not dimensions or any(item is None for item in dimensions):
             raise TaichiCompilationError("Model-sized SharedArray extents require immutable declared dimensions")
@@ -2525,6 +2556,24 @@ class _Capture:
         prefix = self._receiver_path(owner)
         return prefix is not None and type(self.declarations.get(_capture_id((*prefix, *path)))) is StaticValue
 
+    def snode_field_shape(self, ctx, value):
+        # Physical Field objects are layout witnesses. Only explicit shape
+        # reads need the declared extents in the numerical parameter list.
+        for name in self.fixed_members:
+            if self.expressions.get(name) is value:
+                shape = self.declarations[name].model_shape
+                if not shape:
+                    break
+
+                def resolve(axis):
+                    if not isinstance(axis, str):
+                        return axis
+                    path = self.component._paths[axis]
+                    return self.attribute(ctx, path[-1], prefix=path[:-1])
+
+                return tuple(resolve(axis) for axis in shape)
+        return value.shape
+
     def descriptor_shape_bound(self, ctx, subscript):
         """A constant axis of an ordinary argument descriptor needs no device read."""
         shape, axis = subscript.value, subscript.slice
@@ -2550,6 +2599,8 @@ class _Capture:
 
     def call_real_function(self, function, args):
         state, args = self.materialize_function(function, args)
+        if state.get("model_shared"):
+            self._require_model_workgroup()
         values, arguments = [], []
         for name in state["captures"]:
             if name is _LOCAL_TENSOR_INDEX:
@@ -2619,7 +2670,14 @@ class _Capture:
         if state is None:
             variant = function._next_real_function_variant_id
             function._next_real_function_variant_id += 1
-            key = core.FunctionKey(function.func.__name__, function.func_id, variant)
+            name = function.func.__name__
+            if (compilation is not None and compilation.capture_cache is not None
+                    and compilation.capture_cache.vulkan_values is not None
+                    and function.is_real_function and not function.classfunc and not function.template_slot_locations):
+                from ._package_export.compilation.vulkan_relink import value_symbol
+
+                name = value_symbol(function.func.__module__, function.func.__qualname__)
+            key = core.FunctionKey(name, function.func_id, variant)
             state = dict(key=key, compiling=True, recursive=False, captures=(), local_index=None,
                          definitions={(function, key.instance_id)})
             self._real_functions[identity] = state
@@ -2731,16 +2789,18 @@ class _Capture:
         if not isinstance(value, _ResourceTemplate):
             return value
         self.resource_templates[value.slot] = value.name if value.snode_depth is None else (value.name, value.snode_depth)
-        path = self.component._paths[value.name]
+        return self._capture_resource(ctx, self.component._paths[value.name], value.snode_depth)
+
+    def _capture_resource(self, ctx, path, snode_depth):
         # Record namespace presence just as the normal owner.record.field path
         # does, including optional records and borrowed source namespaces.
         for depth in range(1, len(path)):
             self.attribute(ctx, path[depth - 1], prefix=path[: depth - 1])
         field = self.attribute(ctx, path[-1], prefix=path[:-1])
-        if value.snode_depth is None:
+        if snode_depth is None:
             return field
         node = field.snode
-        for _ in range(value.snode_depth):
+        for _ in range(snode_depth):
             node = node.parent()
         return node
 
@@ -2770,6 +2830,10 @@ class _Capture:
         if declaration is None:
             namespace = self.component.read(self.owner, _capture_id(prefix)) if prefix else self.owner
             value = inspect.getattr_static(namespace, path[-1], None)
+            if isinstance(value, _PlacementNode):
+                # A node-only operation still captures its field's owner,
+                # guards and storage group, including in a real function.
+                return self._capture_resource(ctx, (*prefix, *value.field_path), value.depth)
             if getattr(value, "_is_taichi_function", False):
                 # Choosing a method depends on its implementation owner. Merely
                 # traversing that owner to read compatible data does not. The
@@ -3285,6 +3349,13 @@ class _Capture:
         if owner is self.owner:
             return self.attribute(ctx, name)
         if isinstance(owner, _RecordReference):
+            if name == "shape" and _capture_id((*owner.path, name)) not in self.declarations:
+                from taichi_forge.lang.struct import StructField
+
+                if isinstance(self.component.read(self.owner, _capture_id(owner.path)), StructField):
+                    member = self.record_field_members(owner)[0]
+                    if isinstance(self.declarations[_capture_id((*owner.path, member))], FixedSNodeField):
+                        return self.snode_field_shape(ctx, self.attribute(ctx, member, prefix=owner.path))
             if name == "keys":
                 from taichi_forge.lang.struct import StructField
 
@@ -3516,8 +3587,11 @@ class _Capture:
                 (path[0] if len(path) == 1 else path, binding)
                 for path, binding in sorted(self.resource_templates.items())]
         if self.fixed_groups:
-            self.contract.update(fixed_groups=self.fixed_groups, fixed_members=self.fixed_members,
-                                 fixed_captures=[(name, self.used[name]) for name in self.fixed_members])
+            self.contract.update(
+                fixed_groups=self.fixed_groups,
+                fixed_members=self.fixed_members,
+                fixed_captures=[(name, self.declarations[name].storage_schema) for name in self.fixed_members],
+            )
 
     def matches(self, component, owner, *, layouts=None):
         return self.dependency_mismatch(component, owner, layouts=layouts) is None

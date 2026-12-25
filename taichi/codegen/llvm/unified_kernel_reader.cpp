@@ -556,6 +556,11 @@ void expand_bound_calls(
   }
 }
 
+// Defer large descendants until their callers expose bound guards. Only
+// CPU code generation can retain a separate function. Scalar reuse probes
+// must still inline every surviving call to see all uses of the scalar.
+enum class HelperCalls { eager, defer, share_cpu };
+
 // Resolve only the selected root's callees. Every unit is verified once for
 // this materialization. Expand callees after their own dependencies so nested
 // calls do not cause repeated reads.
@@ -563,14 +568,17 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     const UnifiedUnitLoader &loader, Arch arch,
                     const DeviceCapabilityConfig &caps,
                     const std::map<std::string, std::string> &bindings,
-                    UnifiedArgumentReads *summary = nullptr, bool share_cpu = false) {
+                    UnifiedArgumentReads *summary = nullptr,
+                    HelperCalls policy = HelperCalls::eager) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
-  std::unordered_set<llvm::Function *> shared, deferred;
+  std::unordered_set<llvm::Function *> shared, deferred, visited;
   ReadTable summaries;
   bool resolved = true;
   std::unordered_set<std::string> active;
   llvm::Linker linker(module);
   std::function<void(llvm::Function &)> visit = [&](llvm::Function &fn) {
+    if (!visited.insert(&fn).second)
+      return;
     bool folded = fold_device_query(fn, "forge.builtin.unified_target_matches.i1.i32", [&](unsigned mask) {
       TI_ERROR_IF(!mask || mask > 7, "Invalid portable target mask");
       return (mask & portable_target_bit(arch)) != 0;
@@ -591,11 +599,22 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
       for (auto &inst : block)
         if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
           if (auto *target = call->getCalledFunction();
-              target && target->getName().starts_with("forge.fn."))
+              target && (target->getName().starts_with("forge.fn.") ||
+                         target->hasFnAttribute("forge.recursive")))
             calls.push_back(call);
     for (auto *call : calls) {
       auto *target = call->getCalledFunction();
       auto name = target->getName().str();
+      if (!target->isDeclaration() && target->hasFnAttribute("forge.recursive")) {
+        // Argument-use summaries require an acyclic closure. Fall back to
+        // the full binding contract instead of guessing a recursive summary.
+        if (summary) {
+          resolved = false;
+          return;
+        }
+        visit(*target);
+        continue;
+      }
       TI_ERROR_IF(active.count(name), "Recursive unified LLVM helper {}", name);
       if (target->isDeclaration()) {
         auto digest = name.substr(sizeof("forge.fn.") - 1);
@@ -630,17 +649,20 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
-        if (share_cpu && shareable_cpu_body(*target))
+        if (!target->hasFnAttribute("forge.recursive") &&
+            policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
           shared.insert(target);
       }
-      if (summary || shared.count(target))
+      if (summary || shared.count(target) || target->hasFnAttribute("forge.recursive"))
         continue;
-      if (share_cpu && &fn != &entry &&
+      if (policy != HelperCalls::eager && &fn != &entry &&
           target->getInstructionCount() >= min_body_instructions)
         deferred.insert(target);
       else
         inline_helper(call);
     }
+    if (fn.hasFnAttribute("forge.recursive"))
+      clean_body(&fn, /*inline_frames=*/false);
     if (summary && resolved) {
       if (&fn == &entry)
         expose_branch_predicates(fn);
@@ -827,6 +849,12 @@ class KernelReader {
 
   void read_entry(llvm::Function &function) {
     region(&function.getEntryBlock(), nullptr, nullptr, *kernel_.ir->as<Block>());
+    // Installing a body gathers transitive resource dependencies. Every peer
+    // of a recursive group must already own its IR before that traversal.
+    for (auto &[abi, target] : helpers_) {
+      target->set_function_body(std::move(target->ir));
+      irpass::type_check(target->ir.get(), kernel_.program->compile_config());
+    }
     for (auto *range : cpu_workgroups_) {
       if (!irpass::materialize_cpu_workgroup(*range, kernel_.program->compile_config(), needs_bound_device_ != nullptr))
         *needs_bound_device_ = true;
@@ -1040,12 +1068,23 @@ class KernelReader {
     }
   }
 
+  static void return_frame(Block &block, Slot &result) {
+    std::vector<Stmt *> values;
+    for (auto &field : result.fields)
+      values.push_back(block.push_back<LocalLoadStmt>(field.local));
+    block.push_back<ReturnStmt>(values);
+  }
+
   void read_helper(llvm::Function &fn,
+                   Callable &caller,
                    Function &target,
                    Slot &inputs,
                    Slot &result) {
     auto body = std::make_unique<Block>();
     auto &args = frames_[fn.getArg(1)];
+    const bool recursive = fn.hasFnAttribute("forge.recursive");
+    if (recursive)
+      recursive_result_ = &frames_[fn.getArg(2)];
     auto &ret = frames_[fn.getArg(2)];
     allocate_slot(*body, args, inputs.type);
     allocate_slot(*body, ret, result.type);
@@ -1057,7 +1096,7 @@ class KernelReader {
     for (size_t i = 0; i < src.size(); ++i) {
       if (auto *descriptor = src[i]->descriptor) {
         auto *base = descriptor->as<ArgLoadStmt>();
-        const auto &p = kernel_.nested_parameters.at(base->arg_id);
+        const auto &p = caller.nested_parameters.at(base->arg_id);
         auto type =
             descriptor->ret_type.ptr_removed()
                 ->as<StructType>()
@@ -1074,21 +1113,34 @@ class KernelReader {
         body->push_back<LocalStoreStmt>(dst[i]->local, arg);
       }
     }
-    target.insert_ret(scalar_type(ret.fields[0].type));
-    target.finalize_params();
+    for (const auto &field : ret.fields) {
+      TI_ERROR_IF(!field.local, "Unified helper result requires numeric values");
+      target.insert_ret(scalar_type(field.type));
+    }
+    // The standalone Vulkan compiler has no live JIT device. Use the
+    // layout selected for this kernel from the consuming runtime caps.
+    if (kernel_.arch == Arch::vulkan)
+      target.finalize_params_with_layout(kernel_.args_type->get_layout());
+    else
+      target.finalize_params();
     target.finalize_rets();
     region(&fn.getEntryBlock(), nullptr, nullptr, *body);
-    body->push_back<ReturnStmt>(
-        body->push_back<LocalLoadStmt>(ret.fields[0].local));
-    target.set_function_body(std::move(body));
-    irpass::type_check(target.ir.get(), kernel_.program->compile_config());
+    if (!recursive)
+      return_frame(*body, ret);
+    body->set_parent_callable(&target);
+    target.ir = std::move(body);
   }
 
   // One body per concrete ABI in this kernel. Descriptor types distinguish
   // opaque LLVM pointers. Resources and scalar values travel with each call.
   using HelperABI =
-      std::tuple<llvm::Function *, llvm::Type *, std::vector<const Type *>>;
-  std::map<HelperABI, Function *> helpers_;
+      std::tuple<llvm::Function *, llvm::Type *, llvm::Type *,
+                 std::vector<const Type *>>;
+  using HelperTable = std::map<HelperABI, Function *>;
+  HelperTable helpers_;
+  HelperTable *helper_table_{&helpers_};
+  Callable *callable_{&kernel_};
+  Slot *recursive_result_{nullptr};
 
   Stmt *helper_call(Block &block, const llvm::CallInst &call) {
     auto *fn = call.getCalledFunction();
@@ -1106,13 +1158,17 @@ class KernelReader {
       TI_ERROR_IF(!field->descriptor || !field->descriptor->is<ArgLoadStmt>(),
                   "Missing unified helper array descriptor");
       auto *base = field->descriptor->as<ArgLoadStmt>();
-      const auto &p = kernel_.nested_parameters.at(base->arg_id);
+      const auto &p = callable_->nested_parameters.at(base->arg_id);
       TI_ERROR_IF(p.ptype != ParameterType::kNdarray || !base->is_ptr ||
                       base->create_load,
                   "Invalid unified helper array descriptor");
       // Reconstruct the normal LLVM real-function ABI in the same leaf
       // order checked by forwarded_ndarray, including rank-zero padding.
       descriptors.push_back(base->ret_type);
+      if (kernel_.arch == Arch::vulkan) {
+        args.push_back(base);
+        continue;
+      }
       const int rank = p.total_dim - int(p.element_shape.size());
       if (rank == 0)
         args.push_back(block.push_back<ConstStmt>(TypedConstant(0)));
@@ -1133,7 +1189,7 @@ class KernelReader {
         args.push_back(address);
       }
     }
-    auto &target = helpers_[{fn, inputs.type, descriptors}];
+    auto &target = (*helper_table_)[{fn, inputs.type, result.type, descriptors}];
     if (!target) {
       TI_COMPILE_PROFILER("cpp.unified.prepare.shared_cpu_function");
       target = kernel_.create_inline_function(fn->getName().str());
@@ -1144,13 +1200,20 @@ class KernelReader {
                           product_mode_);
       // Lower one body per ABI. Let LLVM inline after the initial scalar
       // optimizations, when the caller's constants and layout are available.
-      target->set_backend_inline(true);
-      reader.read_helper(*fn, *target, inputs, result);
+      const bool recursive = fn->hasFnAttribute("forge.recursive");
+      target->set_backend_inline(!recursive);
+      reader.helper_table_ = helper_table_;
+      reader.callable_ = target;
+      reader.read_helper(*fn, *callable_, *target, inputs, result);
     }
     auto *invoke = block.push_back<FuncCallStmt>(target, args);
-    auto *returned =
-        block.push_back<GetElementStmt>(invoke, std::vector<int>{0});
-    return block.push_back<LocalStoreStmt>(result.fields[0].local, returned);
+    Stmt *last = invoke;
+    for (size_t i = 0; i < result.fields.size(); ++i) {
+      auto *returned = block.push_back<GetElementStmt>(
+          invoke, std::vector<int>{static_cast<int>(i)});
+      last = block.push_back<LocalStoreStmt>(result.fields[i].local, returned);
+    }
+    return last;
   }
 
   Stmt *port(Block &block, const llvm::CallInst &call) {
@@ -1165,7 +1228,7 @@ class KernelReader {
         operands.push_back(arg(i));
       return operands;
     };
-    if (name.starts_with("forge.fn."))
+    if (name.starts_with("forge.fn.") || fn->hasFnAttribute("forge.recursive"))
       return helper_call(block, call);
     if (name.starts_with("forge.arg.")) {
       std::vector<int> path;
@@ -1970,8 +2033,11 @@ class KernelReader {
           values_[&inst] = instruction(block, inst);
       }
       if (llvm::isa<llvm::ReturnInst>(term)) {
-        if (!results_.empty())
+        if (recursive_result_) {
+          return_frame(block, *recursive_result_);
+        } else if (!results_.empty()) {
           block.push_back<ReturnStmt>(std::exchange(results_, {}));
+        }
         return;
       }
       TI_ERROR_IF(!branch, "Invalid terminator in unified LLVM kernel");
@@ -2007,6 +2073,10 @@ class KernelReader {
           }
         }
         auto *join = branch_join(current, left, right);
+        if (recursive_result_ && !join && !end &&
+            llvm::isa<llvm::ReturnInst>(left->getTerminator()) &&
+            right->getSinglePredecessor() == current)
+          join = right;  // Keep the fallthrough after an early base-case return.
         // A nested branch with an early continue can postdominate beyond the
         // enclosing arm. Its fallthrough ends at the enclosing merge.
         if (end && (!join || !dominators_.properlyDominates(current, join) ||
@@ -2178,7 +2248,7 @@ std::unique_ptr<Kernel> declare_unified_kernel(
   // the resulting shader. SNode IDs alone are not persistent layout keys.
   if (arch == Arch::vulkan && storage.empty()) {
     kernel->set_persistent_ir_identity(fmt::format(
-        "forge-unified-vulkan-v1/{}/{}/{}/{}/{}", get_version_string(),
+        "forge-unified-vulkan-v3/{}/{}/{}/{}/{}", get_version_string(),
         get_commit_hash(), get_forge_native_abi_revision(), LLVM_VERSION_STRING,
         kernel->get_name()));
   }
@@ -2224,20 +2294,30 @@ std::unique_ptr<Kernel> read_bound_unified_kernel(
   if (!constant_int_args.empty())
     fold_empty_ranges(*entry);
   const auto &options = signature.description;
-  const bool share_cpu =
-      arch_is_cpu(arch) && !needs_bound_device && !constant_int_args.empty() &&
-      !reverse && storage.empty() && absent_inputs.empty() &&
-      options.obj.inner.count("debug") && !bool(options["debug"]) &&
-      options.obj.inner.count("llvm_opt_level") &&
-      int(options["llvm_opt_level"]) > 0;
+  const bool bound = !constant_int_args.empty() && !reverse &&
+                     storage.empty() && absent_inputs.empty() &&
+                     options.obj.inner.count("debug") && !bool(options["debug"]);
+  const bool defer_cpu = bound && arch_is_cpu(arch) &&
+                         options.obj.inner.count("llvm_opt_level") &&
+                         int(options["llvm_opt_level"]) > 0;
+  auto calls = HelperCalls::eager;
+  if (defer_cpu) {
+    calls = needs_bound_device ? HelperCalls::defer : HelperCalls::share_cpu;
+  } else if (bound && (arch == Arch::cuda || arch == Arch::vulkan) &&
+             products == ExactProductMode::off &&
+             options.obj.inner.count("fast_math") && bool(options["fast_math"])) {
+    // Earlier branch removal can change rounding after device optimization.
+    // Leave strict floating-point and exact-product lowering unchanged.
+    calls = HelperCalls::defer;
+  }
   import_helpers(*module, *entry, load_helper, arch, device_caps, bindings,
-                 nullptr, share_cpu);
+                 nullptr, calls);
   // CPU literal calls and scalar reuse probes inline their frames even
   // when sharing is disabled. Resolve their predicates before checking
   // device-only operations or the live uses of an unfixed argument.
   const bool cpu_frames = arch_is_cpu(arch) && !reverse &&
                           bitcode.find("forge.fn.") != std::string::npos;
-  clean_body(entry, share_cpu || cpu_frames);
+  clean_body(entry, defer_cpu || cpu_frames);
   restore_parallel_locals(*entry);
   if (!absent_inputs.empty()) {
     for (int slot : absent_inputs) {

@@ -1518,3 +1518,70 @@ def test_unified_host_imports_use_the_verified_snapshot(tmp_path, monkeypatch, e
     (tmp_path / "outside.py").write_bytes(b"raise AssertionError()\n")
     with pytest.raises(ValueError, match="unused"):
         open_host()
+
+
+def test_verified_host_reuses_code_across_publications(tmp_path, monkeypatch):
+    import importlib.util
+    import os
+    from taichi_forge_runtime.aot._package import _payload_digest
+    from taichi_forge_runtime.aot._unified_library import HostProjection, _HostSourceLoader, verified_host
+
+    prefix = tmp_path / "external"
+    monkeypatch.setattr(sys, "pycache_prefix", str(prefix))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    compiled = []
+    build = _HostSourceLoader.source_to_code
+
+    def observe(loader, data, path, *args, **kwargs):
+        compiled.append(Path(path))
+        return build(loader, data, path, *args, **kwargs)
+
+    monkeypatch.setattr(_HostSourceLoader, "source_to_code", observe)
+
+    def publish(name, value, stamp):
+        directory = (tmp_path / name).resolve()
+        host = directory / "host"
+        host.mkdir(parents=True, exist_ok=True)
+        path = host / "__init__.py"
+        path.write_text(f"items = [{value}]\ndef read(): return __name__, items\n", encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+        manifest = {"files": {"host/__init__.py": _payload_digest(path)}}
+        saved = verified_host(directory, manifest, _payload_digest)
+        return HostProjection(name, directory, manifest, sources=saved), path
+
+    def load(projection):
+        spec = projection.find_spec(projection.namespace)
+        result = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(result)
+        assert result.read.__code__.co_filename == result.__file__ == spec.origin
+        return result
+
+    first, source = publish("first", 11, 100)
+    a = load(first)
+    old, = prefix.rglob("*.pyc")
+    a.items.append(3)
+    other, moved = publish("other", 11, 200)
+    b = load(other)
+    assert compiled == [source]
+    assert b.read() == ("other", [11])
+    assert b.__file__ == str(moved)
+    assert a.read() == ("first", [11, 3])
+
+    updated, _ = publish("other", 22, 200)
+    assert load(updated).read() == ("other", [22])
+    assert load(other).read() == ("other", [11])
+    assert compiled == [source, moved]
+    files = list(prefix.rglob("*.pyc"))
+    assert len(files) == 2
+
+    # Neither a misplaced record nor a truncated header is a valid hit.
+    new, = (p for p in files if p != old)
+    new.write_bytes(old.read_bytes())
+    assert load(updated).read() == ("other", [22])
+    old.write_bytes(b"")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    assert load(first).read() == ("first", [11])
+    assert compiled == [source, moved, moved, source]
+    assert old.read_bytes() == b""
+    assert not list(first.directory.rglob("*.pyc"))
+    assert not list(other.directory.rglob("*.pyc"))

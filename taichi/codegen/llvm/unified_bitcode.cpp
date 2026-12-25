@@ -3,6 +3,9 @@
 #include "taichi/codegen/llvm/forward_private_vector_lanes.h"
 #include "taichi/codegen/llvm/simplify_private_paths.h"
 
+#include <algorithm>
+#include <unordered_set>
+
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -18,6 +21,7 @@
 #include "taichi/analysis/graph_kernel_calls.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/analysis/offline_cache_util.h"
+#include "taichi/ir/frontend_ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/type_utils.h"
@@ -43,8 +47,10 @@ struct CallOrder {
   std::ostringstream aliases;
 };
 
-std::string body_identity(Callable &callable, IRNode *source, bool simplify, LocalFunctions *closure,
-                          CallOrder *order = nullptr);
+using Closure = UnifiedFunctionOrder::Closure;
+std::string body_identity(Callable &callable, IRNode *source, bool simplify,
+                          Closure *closure, CallOrder *order = nullptr,
+                          std::vector<Function *> *direct = nullptr);
 
 void record_call_offsets(UnifiedCallIndex *calls, const std::string &digest,
                          const std::string &bytes, const llvm::Module &module) {
@@ -298,6 +304,39 @@ bool call_proof(Function &fn, std::unique_ptr<IRNode> &body) {
 
 // Operate before offload scheduling, SNode lowering and target data layout.
 // Port operations carry logical indices. The consumer supplies their ABI.
+// A recursive component cannot be named by hashing each member's imports.
+// Find peers only for bodies without an acyclic identity. Preserve discovery
+// order for deterministic local names and leave every outgoing edge external.
+std::vector<Function *> recursive_peers(Function &root) {
+  std::vector<Function *> reachable{&root};
+  std::map<Function *, std::vector<Function *>> callers;
+  callers.emplace(&root, std::vector<Function *>{});
+  for (size_t i = 0; i < reachable.size(); ++i) {
+    auto *fn = reachable[i];
+    if (!fn->source_ir())
+      continue;
+    for (auto *stmt : irpass::analysis::gather_statements(
+             fn->source_ir(), [](Stmt *s) {
+               return s->is<FrontendFuncCallStmt>() || s->is<FuncCallStmt>();
+             })) {
+      auto *child = stmt->is<FrontendFuncCallStmt>()
+                        ? stmt->as<FrontendFuncCallStmt>()->func
+                        : stmt->as<FuncCallStmt>()->func;
+      auto [it, first] = callers.try_emplace(child);
+      if (first)
+        reachable.push_back(child);
+      it->second.push_back(fn);
+    }
+  }
+  std::vector<Function *> path{&root};
+  std::unordered_set<Function *> members{&root};
+  for (size_t i = 0; i < path.size(); ++i)
+    for (auto *caller : callers.at(path[i]))
+      if (members.insert(caller).second)
+        path.push_back(caller);
+  return {path.begin() + 1, path.end()};
+}
+
 class UnitWriter final : public IRVisitor {
  public:
   UnitWriter(llvm::Module &module,
@@ -309,7 +348,9 @@ class UnitWriter final : public IRVisitor {
              bool simplify,
              const std::function<bool(const std::string &)> &restore_unit,
              UnifiedCallIndex *calls,
-             Function *callee = nullptr)
+             Function *callee = nullptr,
+             UnifiedFunctionOrder *order = nullptr,
+             llvm::Function *definition = nullptr)
       : module_(module),
         ctx_(module.getContext()),
         b_(ctx_),
@@ -321,6 +362,7 @@ class UnitWriter final : public IRVisitor {
         restore_unit_(restore_unit),
         calls_(calls),
         callee_(callee),
+        order_(order),
         simplify_(simplify) {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
@@ -329,8 +371,8 @@ class UnitWriter final : public IRVisitor {
     ctx_.setDiscardValueNames(true);
     std::vector<llvm::Type *> arguments(callee ? 3 : 1, b_.getPtrTy());
     auto *signature = llvm::FunctionType::get(b_.getVoidTy(), arguments, false);
-    entry_ = llvm::Function::Create(signature, llvm::Function::ExternalLinkage,
-                                    "entry", module_);
+    entry_ = definition ? definition : llvm::Function::Create(
+        signature, llvm::Function::ExternalLinkage, "entry", module_);
     b_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", entry_));
   }
 
@@ -352,6 +394,9 @@ class UnitWriter final : public IRVisitor {
   const std::function<bool(const std::string &)> &restore_unit_;
   UnifiedCallIndex *calls_;
   Function *callee_;
+  UnifiedFunctionOrder *order_;
+  const std::map<Function *, llvm::Function *> *group_{nullptr};
+  std::unordered_set<Function *> direct_;
   bool simplify_;
   llvm::Function *entry_;
   std::unordered_map<const Stmt *, llvm::Value *> values_;
@@ -710,36 +755,102 @@ class UnitWriter final : public IRVisitor {
                 "Unified LLVM requires a pre-device helper body: {}",
                 fn.get_name());
     functions_.emplace(&fn, std::string{});
-    auto key = stage == Function::IRStage::AST
-                   ? body_identity(fn, source, simplify_, nullptr)
-                   : std::string{};
-    if (!key.empty())
-      key = "helper:" + key;
-    auto found = identities_.find(key);
-    std::string digest;
-    if (found != identities_.end() &&
-        (helpers_.count(found->second) || (restore_unit_ && restore_unit_(found->second)))) {
-      digest = found->second;
-    } else {
-      llvm::LLVMContext context;
-      llvm::Module unit("forge.unified.helper", context);
-      auto ir = lower_body(fn, source, stage == Function::IRStage::AST);
-      UnitWriter(unit, helpers_, identities_, tree_ids_, node_ordinals_,
-                 functions_, simplify_, restore_unit_, calls_, &fn)
-          .write(*ir->as<Block>());
-      auto bytes = serialize(unit, simplify_);
-      digest = aot_artifact_sha256(bytes);
-      record_call_offsets(calls_, digest, bytes, unit);
-      helpers_.try_emplace(digest, std::move(bytes));
-      if (!key.empty())
-        identities_.insert_or_assign(key, digest);
+    const UnifiedFunctionOrder::Body *body = nullptr;
+    if (order_) {
+      auto it = order_->closure.find(&fn);
+      if (it != order_->closure.end() && !it->second.key.empty())
+        body = &it->second;
     }
-    functions_.at(&fn) = digest;
+    auto &digest = functions_.at(&fn);
+    auto available = [&](const std::string &unit) {
+      return helpers_.count(unit) || (restore_unit_ && restore_unit_(unit));
+    };
+    std::string key;
+    if (body && !body->callees.empty()) {
+      // Replay the live graph, including distinct names with identical code.
+      // A parent hit alone would lose transitive imports and relink targets.
+      const auto &branches = order_->helpers.branches;
+      auto prior = branches.find(body->key);
+      if (prior != branches.end() && available(prior->second.digest)) {
+        const auto &saved = prior->second;
+        bool match = body->callees.size() == saved.imports.size();
+        for (size_t i = 0; match && i < body->callees.size(); ++i)
+          match = helper_digest(*body->callees[i]) == saved.imports[i];
+        if (match) {
+          ++order_->helpers.reuses;
+          digest = saved.digest;
+          return digest;
+        }
+      }
+    } else if (stage == Function::IRStage::AST) {
+      key = body ? body->key : body_identity(fn, source, simplify_, nullptr);
+      if (!key.empty()) {
+        key = "helper:" + key;
+        auto found = identities_.find(key);
+        if (found != identities_.end() && available(found->second)) {
+          digest = found->second;
+          return digest;
+        }
+      }
+    }
+    llvm::LLVMContext context;
+    llvm::Module unit("forge.unified.helper", context);
+    auto ir = lower_body(fn, source, stage == Function::IRStage::AST);
+    UnitWriter writer(unit, helpers_, identities_, tree_ids_, node_ordinals_,
+                      functions_, simplify_, restore_unit_, calls_, &fn, order_);
+    using LocalGroup = std::map<Function *, llvm::Function *>;
+    LocalGroup local;
+    std::vector<Function *> peers;
+    if (!body && key.empty())
+      peers = recursive_peers(fn);
+    if (!peers.empty()) {
+      local[&fn] = writer.entry_;
+      for (auto *peer : peers)
+        local[peer] = llvm::Function::Create(
+            writer.entry_->getFunctionType(), llvm::Function::InternalLinkage,
+            "forge.peer", unit);
+      writer.group_ = &local;
+    }
+    writer.write(*ir->as<Block>());
+    for (auto *peer : peers) {
+      auto stage = peer->source_ir_stage();
+      TI_ERROR_IF(!peer->source_ir() || stage > Function::IRStage::InitialIR,
+                  "Missing pre-device recursive peer {}", peer->get_name());
+      auto child = lower_body(*peer, peer->source_ir(), stage == Function::IRStage::AST);
+      UnitWriter member(unit, helpers_, identities_, tree_ids_, node_ordinals_,
+                        functions_, simplify_, restore_unit_, calls_, peer, order_,
+                        local.at(peer));
+      member.group_ = &local;
+      member.write(*child->as<Block>());
+    }
+    auto bytes = serialize(unit, simplify_);
+    digest = aot_artifact_sha256(bytes);
+    record_call_offsets(calls_, digest, bytes, unit);
+    helpers_.try_emplace(digest, std::move(bytes));
+    if (order_)
+      ++order_->helpers.emissions;
+    if (!key.empty())
+      identities_.insert_or_assign(key, digest);
+    // Lowering may drop or inline a call. Only replay complete direct edges.
+    if (body && !body->callees.empty() &&
+        body->callees.size() == writer.direct_.size() &&
+        std::all_of(body->callees.begin(), body->callees.end(),
+                    [&](Function *child) { return writer.direct_.count(child); })) {
+      UnifiedHelperCache::Unit saved{digest, {}};
+      for (auto *child : body->callees)
+        saved.imports.push_back(functions_.at(child));
+      order_->helpers.branches.insert_or_assign(body->key, std::move(saved));
+    }
     return digest;
   }
   void visit(FuncCallStmt *s) override {
     auto &fn = *s->func;
-    const auto digest = helper_digest(fn);
+    if (callee_ && order_)
+      direct_.insert(&fn);
+    auto *local = &fn == callee_ ? entry_ : nullptr;
+    if (group_ && group_->count(&fn))
+      local = group_->at(&fn);
+    const auto digest = local ? std::string{} : helper_digest(fn);
     auto *inputs = argument_frame(fn);
     auto *args = private_storage(inputs);
     auto *results = private_storage(type(fn.ret_type));
@@ -774,7 +885,11 @@ class UnitWriter final : public IRVisitor {
     TI_ERROR_IF(next != s->args.size(), "Unified LLVM helper argument count mismatch");
     auto *sig = llvm::FunctionType::get(
         b_.getVoidTy(), {b_.getPtrTy(), b_.getPtrTy(), b_.getPtrTy()}, false);
-    b_.CreateCall(module_.getOrInsertFunction("forge.fn." + digest, sig),
+    // A local edge is part of the unit itself, never a digest of itself.
+    if (local)
+      entry_->addFnAttr("forge.recursive");
+    b_.CreateCall(local ? llvm::FunctionCallee(local)
+                        : module_.getOrInsertFunction("forge.fn." + digest, sig),
                   {entry_->getArg(0), args, results});
     values_[s] = results;
   }
@@ -1171,7 +1286,9 @@ class UnitWriter final : public IRVisitor {
     b_.CreateRetVoid();
   }
 };
-std::string body_identity(Callable &callable, IRNode *source, bool simplify, LocalFunctions *closure, CallOrder *order) {
+std::string body_identity(Callable &callable, IRNode *source, bool simplify,
+                          Closure *closure, CallOrder *order,
+                          std::vector<Function *> *direct) {
   std::ostringstream ast;
   std::vector<Function *> callees;
   if (!serialize_portable_leaf(source, ast, closure ? &callees : nullptr))
@@ -1200,21 +1317,22 @@ std::string body_identity(Callable &callable, IRNode *source, bool simplify, Loc
     }
     if (!callee->source_ir() || callee->source_ir_stage() != Function::IRStage::AST)
       return {};
-    auto found = closure->find(callee);
-    if (found == closure->end()) {
-      // The marker also rejects recursion. Keys live only for this root.
-      closure->emplace(callee, std::string{});
-      auto key = body_identity(*callee, callee->source_ir(), simplify, closure, order);
-      found = closure->find(callee);
-      found->second = std::move(key);
-    }
-    if (found->second.empty())
+    auto [slot, first] = closure->try_emplace(callee);
+    // The empty marker rejects recursion. References survive growth of the
+    // closure while visiting descendants, unlike iterators.
+    auto &body = slot->second;
+    if (first)
+      body.key = body_identity(*callee, callee->source_ir(), simplify, closure,
+                               order, &body.callees);
+    if (body.key.empty())
       return {};
-    serializer(found->second);
+    serializer(body.key);
     serializer(callee->backend_inline());
     serializer(callee->is_inline_template());
     serializer(callee->inline_returns_lvalue());
   }
+  if (direct)
+    *direct = std::move(callees);
   if (order)
     order->aliases << ')';
   serializer.finalize();
@@ -1238,11 +1356,12 @@ std::string emit_unified_value_function(Function &fn, bool simplify) {
 }
 
 std::string unified_root_identity(Kernel &kernel, bool simplify, UnifiedFunctionOrder *order) {
-  LocalFunctions closure;
-  if (!order)
+  if (!order) {
+    Closure closure;
     return body_identity(kernel, kernel.ir.get(), simplify, &closure);
+  }
   CallOrder calls;
-  auto key = body_identity(kernel, kernel.ir.get(), simplify, &closure, &calls);
+  auto key = body_identity(kernel, kernel.ir.get(), simplify, &order->closure, &calls);
   if (!key.empty() && !calls.names.empty()) {
     order->names = std::move(calls.names);
     order->aliases = aot_artifact_sha256(calls.aliases.str());
@@ -1260,7 +1379,8 @@ std::string emit_indexed_unified_bitcode(
     bool simplify,
     std::vector<std::string> *imports,
     const std::function<bool(const std::string &)> &restore_unit,
-    UnifiedCallIndex *calls) {
+    UnifiedCallIndex *calls,
+    UnifiedFunctionOrder *order) {
   TI_ERROR_IF(!kernel.ir || !kernel.ir_is_ast(),
               "Unified LLVM requires live frontend IR");
   auto root = lower_body(kernel, kernel.ir.get(), true);
@@ -1270,7 +1390,8 @@ std::string emit_indexed_unified_bitcode(
   llvm::LLVMContext context;
   llvm::Module module("forge.unified", context);
   LocalFunctions functions;
-  UnitWriter(module, helpers, identities, tree_ids, node_ordinals, functions, simplify, restore_unit, calls)
+  UnitWriter(module, helpers, identities, tree_ids, node_ordinals, functions,
+             simplify, restore_unit, calls, nullptr, order)
       .write(*root->as<Block>());
   if (imports) {
     for (const auto &[function, digest] : functions)

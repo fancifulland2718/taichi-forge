@@ -46,8 +46,6 @@ class Model:
 def test_package_dense_fields_use_native_group_layout_and_dynamic_instances(tmp_path, monkeypatch, real_helper):
     from tests.python.aot.storage.test_aot_dense_snode_group import _compiled_nodes
 
-    if real_helper and ti.cfg.arch == ti.vulkan:
-        pytest.skip("Vulkan does not support real functions")
     source = FIELD_SOURCE
     if real_helper:
         source = source.replace("self.a[i, j] += gain * (i * 10 + j)", "self.touch(i, j, gain)")

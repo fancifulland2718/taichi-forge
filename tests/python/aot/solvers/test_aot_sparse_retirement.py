@@ -13,6 +13,96 @@ import zipfile
 import pytest
 import taichi_forge as ti
 from tests import test_utils
+from tests.python.aot.storage.sparse_shader_checks import check_sparse_shaders
+
+
+@pytest.mark.parametrize("kind", ["bitmasked", "pointer", "hash", "dynamic"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
+def test_aot_vulkan_real_func_sparse_list_invalidation(tmp_path, kind):
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    values = ti.field(ti.i32)
+    if kind == "hash":
+        blocks = ti.root.hash(ti.i, 8, capacity=4)
+    elif kind == "dynamic":
+        blocks = ti.root.dynamic(ti.i, 8, chunk_size=4)
+    else:
+        blocks = getattr(ti.root, kind)(ti.i, 8)
+    blocks.place(values)
+
+    @ti.real_func
+    def set_cell(i: ti.i32, x: ti.i32):
+        if ti.static(kind == "dynamic"):
+            if x == 0:
+                ti.deactivate(blocks, [])
+            else:
+                ti.append(blocks, [], x)
+        elif x == 0:
+            ti.deactivate(blocks, i)
+        else:
+            ti.activate(blocks, i)
+            values[i] = x
+
+    @ti.real_func
+    def update(i: ti.i32, x: ti.i32):
+        set_cell(i, x)
+
+    @ti.real_func
+    def read_cell(i: ti.i32) -> ti.i32:
+        if ti.static(kind == "dynamic"):
+            if i < ti.length(blocks, []):
+                return values[i]
+        elif ti.is_active(blocks, i):
+            return values[i]
+        return -1
+
+    @ti.kernel
+    def change(i: ti.i32, x: ti.i32):
+        update(i, x)
+
+    @ti.kernel
+    def gather(out: ti.types.ndarray(ti.i32, 1)):
+        for i in values:
+            out[0] += 1
+            out[1] += read_cell(i)
+        out[2] = read_cell(0 if ti.static(kind == "dynamic") else 3)
+
+    def check(call, read):
+        if kind == "dynamic":
+            cases = ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (0, 0, -1)), (3, 2, (1, 2, 2)))
+        else:
+            cases = ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (1, 9, -1)), (3, 2, (2, 11, 2)))
+        for i, x, result in cases:
+            call(i, x)
+            assert read() == result
+            assert read() == result
+
+    def jit_read():
+        out = np.zeros(3, np.int32)
+        gather(out)
+        return tuple(out)
+
+    check(change, jit_read)
+    module = ti.aot.Module(ti.vulkan)
+    module.add_kernel(change)
+    module.add_kernel(gather)
+    artifact = tmp_path / "sparse_functions.tcm"
+    module.archive(str(artifact))
+    with zipfile.ZipFile(artifact) as archive:
+        kernels = json.loads(archive.read("metadata.json"))["kernels"]
+        mutations = [t for k in kernels for t in k["tasks_attribs"] if t["may_mutate_sparse_topology"]]
+        assert len(mutations) == 1
+        assert mutations[0]["sparse_mutation_snode_id"] >= 0
+    with Runtime("vulkan") as runtime, runtime.load_module(str(artifact)) as loaded:
+        out = runtime.ndarray("i32", 3)
+
+        def read():
+            out.write(bytes(12))
+            loaded.kernel("gather")(out)
+            return struct.unpack("3i", out.read())
+
+        check(lambda i, x: loaded.kernel("change")(Scalar("i32", i), Scalar("i32", x)), read)
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
@@ -216,24 +306,7 @@ def _sparse_module(
     with zipfile.ZipFile(artifact) as archive:
         metadata = json.loads(archive.read("metadata.json" if arch == "vulkan" else "aot_metadata.json"))
         if arch == "vulkan":
-            # Repeated sparse tasks (e.g. list generation) may share a shader.
-            aliases = metadata.get("shader_aliases", [])
-            functions = metadata.get("shader_functions", [])
-            # Ballot list generation can also share a whole function (v21).
-            expected = 19 if aliases else 17
-            assert metadata["metadata_version"] == (21 if functions else expected)
-            members = set(archive.namelist())
-            split = {entry["key"] for entry in functions}
-            for entry in functions:
-                assert entry["key"] + ".spvroot" in members
-                assert entry["value"]
-                for ref in entry["value"]:
-                    assert f"data/{ref['sha256']}.bin" in members
-            for alias in aliases:
-                assert alias["key"] + ".spv" not in members
-                assert alias["key"] + ".spvroot" not in members
-                suffix = ".spvroot" if alias["value"] in split else ".spv"
-                assert alias["value"] + suffix in members
+            check_sparse_shaders(archive, metadata)
     if arch == "vulkan":
         assert len(metadata["snode_tree_resources"]) == len(metadata["root_buffer_sizes"])
         assert any(tree["storage_kind"] == 2 for tree in metadata["snode_tree_resources"])

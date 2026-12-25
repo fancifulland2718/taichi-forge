@@ -290,6 +290,76 @@ def test_same_vulkan_task_name_can_have_different_payloads(tmp_path):
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False, compile_tier="full")
+def test_portable_history_charges_only_displaced_definitions(tmp_path, monkeypatch):
+    from taichi_forge.aot._package_export.compilation.compiler import PackageCompilation
+    from tests.python.aot_package.support.fixtures import _source_package
+
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.data_oriented
+        class Model:
+            def __init__(self, scale, bias):
+                self.scale, self.bias = scale, bias
+                scope = ti.experimental.ResourceScope(self)
+                scope.static("scale", choices=(2, 3, 4))
+                scope.static("bias", choices=(0, 1))
+                scope.out = scope.field(ti.i32, shape=1)
+
+            @ti.func
+            def leaf(self, i: ti.i32) -> ti.i32:
+                return i * ti.static(self.scale)
+
+            @ti.func
+            def parent(self, i: ti.i32) -> ti.i32:
+                return self.leaf(i) + ti.static(self.bias)
+
+            @ti.func
+            def sibling(self, i: ti.i32) -> ti.i32:
+                return self.leaf(i) * 3
+
+            @ti.kernel
+            def wide(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i) + self.sibling(i)
+
+            @ti.kernel
+            def run(self):
+                for i in range(1):
+                    self.out[i] = self.parent(i)
+    """)
+    with PackageCompilation(portable=True) as compilation:
+        compilation.array_descriptor_arguments = True
+        compilation.attach(ti.aot.Module(artifact_format="unified-bc-library"), function_library=True)
+        compilation._prior_definition_limit = 1
+
+        def emit(scale, bias, name="run"):
+            owner = package.Model(scale, bias)
+            entry = compilation.entry(getattr(owner, name))
+            code = ti.aot.Component.from_owner(owner).compile(entry, owner=owner)
+            compilation.compile(code)
+            return {native for fn in compilation.functions.values() for native in fn.taichi_functions.values()}
+
+        first = emit(2, 0)
+        both = emit(2, 1)
+        # Both parents still call the current leaf. The old parent alone costs one slot.
+        assert len(first) == 2 and len(both) == 3 and first < both
+        assert emit(2, 0) == both
+        # Once the leaf changes, neither previous parent fits with its old leaf.
+        live = emit(3, 0)
+        assert len(live) <= 3
+        assert sum(native._definition_retired() for native in both) >= 2
+        assert len(emit(2, 1)) <= 3
+        wide = emit(2, 0, "wide")
+        assert len(wide) == 4
+        # The smaller working set can now retain an old parent and leaf
+        # without growing the total. A further edit cannot grow history.
+        narrow = emit(4, 1)
+        assert len(narrow) == 4 and len(narrow & wide) == 2
+        assert len(emit(4, 0)) <= 4
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False, compile_tier="full")
 @pytest.mark.parametrize("definition_limit, max_live", [(4, 6), (64, 34)])
 def test_portable_helper_history_counts_descendants_and_survives_failed_capture(
     tmp_path, monkeypatch, definition_limit, max_live

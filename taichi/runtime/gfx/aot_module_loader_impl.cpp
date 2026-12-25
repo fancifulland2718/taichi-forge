@@ -141,6 +141,7 @@ class SNodeInstanceImpl final : public AotSNodeInstance {
   GfxRuntime *runtime_;
   std::vector<int> allocated_roots_, root_bindings_;
   std::vector<GfxRuntime::KernelHandle> registrations_;
+  std::map<int, GfxRuntime::KernelHandle> views_;
   std::unordered_map<std::string, std::unique_ptr<KernelImpl>> kernels_;
 };
 
@@ -594,7 +595,7 @@ class AotModuleImpl : public aot::Module {
     } else {
       std::vector<SNodeTreeResourceSource> sources;
       for (const auto &entry : ti_aot_data_.snode_tree_resources)
-        sources.push_back({entry.producer_tree_id, &entry.resources});
+        sources.push_back(entry.source());
       root_bindings_ = runtime_->allocate_aot_snode_trees(sources);
     }
     owns_runtime_resources_ = true;
@@ -614,24 +615,40 @@ class AotModuleImpl : public aot::Module {
     }
   }
 
-  std::unique_ptr<AotSNodeInstance> instantiate(
+  std::unique_ptr<SNodeInstanceImpl> instantiate(
       std::shared_ptr<aot::Module> code,
-      const std::vector<std::string> &entries) {
+      const std::vector<std::string> &entries,
+      bool accessors_only = false,
+      const std::map<std::string, std::vector<uint32_t>> &shapes = {}) {
     TI_ERROR_IF(is_corrupted() || !owns_runtime_resources_,
                 "SNode instances require an allocated valid GFX AOT module");
     if (entries.empty())
       throw std::invalid_argument("SNode instances require an entry closure");
     std::set<int> trees;
+    std::map<int, AotSNodeTreeResources> resized;
     std::map<std::string, std::size_t> selected;
     for (const auto &name : entries) {
       const auto found = kernel_indices_.find(name);
       if (found == kernel_indices_.end())
         throw std::invalid_argument("Unknown SNode instance entry: " + name);
-      selected.emplace(name, found->second);
       const auto &used =
           ti_aot_data_.kernel_metadata[found->second].used_snode_tree_ids;
-      trees.insert(used.begin(), used.end());
+      if (accessors_only) {
+        if (used.size() != 1 || !trees.insert(used.front()).second)
+          throw std::invalid_argument("Expected one distinct tree per sparse field accessor");
+        const auto &tree = ti_aot_data_.snode_tree_resources.at(used.front());
+        const auto shape = shapes.find(name);
+        if (shape != shapes.end())
+          resized.emplace(used.front(), tree.bind_shape(shape->second));
+        else if (tree.runtime_axes || !tree.blocks.empty())
+          throw std::invalid_argument("Missing Vulkan sparse grid shape");
+      } else {
+        selected.emplace(name, found->second);
+        trees.insert(used.begin(), used.end());
+      }
     }
+    if (resized.size() != shapes.size())
+      throw std::invalid_argument("Unexpected Vulkan sparse grid binding");
     if (!trees.empty() && ti_aot_data_.snode_tree_resources.empty())
       throw std::invalid_argument(
           "SNode instances require authoritative GFX tree resource recipes");
@@ -648,37 +665,54 @@ class AotModuleImpl : public aot::Module {
     std::vector<SNodeTreeResourceSource> sources;
     for (int id : trees) {
       const auto &tree = ti_aot_data_.snode_tree_resources.at(id);
-      sources.push_back({tree.producer_tree_id, &tree.resources});
+      auto layout = resized.find(id);
+      sources.push_back((layout == resized.end() ? tree : layout->second).source());
     }
     result->allocated_roots_ = runtime_->allocate_aot_snode_trees(sources);
     std::size_t position = 0;
     for (int id : trees)
       result->root_bindings_[id] = result->allocated_roots_[position++];
 
-    std::map<int, GfxRuntime::KernelHandle> views;
-    for (const auto &[name, index] : selected) {
-      auto *original = originals.at(name);
-      TI_ASSERT(original != nullptr);
-      auto params = original->params();
-      params.root_buffer_bindings = result->root_bindings_;
-      params.snode_tree_ids = ti_aot_data_.kernel_metadata[index].used_snode_tree_ids;
-      for (int &id : params.snode_tree_ids)
-        id = result->root_bindings_.at(id);
-      params.sparse_diagnostic_domain = result->allocated_roots_.empty()
-          ? -1 : result->allocated_roots_.front();
-      const int code_id = original->handle().get_launch_id();
-      auto found = views.find(code_id);
-      if (found == views.end()) {
-        const auto handle = runtime_->register_taichi_kernel_resource_view(
-            params, original->handle());
-        result->registrations_.push_back(handle);
-        found = views.emplace(code_id, handle).first;
-      }
-      result->kernels_.emplace(name, std::make_unique<KernelImpl>(
-          runtime_, std::move(params), &found->second,
-          original->device_range_tasks()));
-    }
+    for (const auto &[name, original] : originals)
+      result->kernels_.emplace(name, instance_kernel(*result, name, original));
     return result;
+  }
+
+  std::unique_ptr<KernelImpl> instance_kernel(SNodeInstanceImpl &state,
+                                              const std::string &name,
+                                              KernelImpl *original = nullptr) {
+    const auto found = kernel_indices_.find(name);
+    if (found == kernel_indices_.end())
+      throw std::invalid_argument("Unknown SNode instance entry: " + name);
+    auto ids = ti_aot_data_.kernel_metadata[found->second].used_snode_tree_ids;
+    for (int &id : ids) {
+      id = state.root_bindings_.at(id);
+      if (id < 0)
+        throw std::invalid_argument("Kernel requires an unbound SNode tree: " + name);
+    }
+    if (!original)
+      original = dynamic_cast<KernelImpl *>(get_kernel(name));
+    TI_ASSERT(original != nullptr);
+    auto params = original->params();
+    params.root_buffer_bindings = state.root_bindings_;
+    params.snode_tree_ids = std::move(ids);
+    params.sparse_diagnostic_domain =
+        state.allocated_roots_.empty() ? -1 : state.allocated_roots_.front();
+    const int code_id = original->handle().get_launch_id();
+    auto view = state.views_.find(code_id);
+    if (view == state.views_.end()) {
+      if (state.registrations_.size() == state.registrations_.capacity())
+        state.registrations_.reserve(2 * state.registrations_.size() + 1);
+      const auto handle = runtime_->register_taichi_kernel_resource_view(
+          params, original->handle());
+      state.registrations_.push_back(handle);
+      view = state.views_.emplace(code_id, handle).first;
+    }
+    auto kernel = std::make_unique<KernelImpl>(
+        runtime_, std::move(params), &view->second, original->device_range_tasks());
+    kernel->value_parameter_types = original->value_parameter_types;
+    kernel->argument_origins = original->argument_origins;
+    return kernel;
   }
 
   std::unique_ptr<AotSNodeInstance> instantiate_all(std::shared_ptr<aot::Module> code) {
@@ -1169,7 +1203,67 @@ class AotModuleImpl : public aot::Module {
   Arch device_api_backend_;
 };
 
+// Host owners access the same immutable code through a private tree binding.
+// Resolving one kernel must not prepare every other entry touching these trees.
+class BoundSNodeModule final : public aot::Module {
+ public:
+  BoundSNodeModule(AotModuleImpl &owner, std::unique_ptr<SNodeInstanceImpl> state)
+      : owner_(owner), state_(std::move(state)) {
+    // The code owner already checked and attached both tables to the kernel.
+    value_parameters_loaded_ = argument_origins_loaded_ = true;
+  }
+
+  Arch arch() const override { return owner_.arch(); }
+  uint64_t version() const override { return owner_.version(); }
+  size_t get_root_size() const override { return 0; }
+
+  aot::Kernel *specialize_kernel(
+      aot::Kernel &kernel, LaunchContextBuilder &context,
+      const std::vector<uint32_t> &constant_args,
+      const std::vector<uint32_t> &private_workspaces) override {
+    // Specialize the code owner, then bind the result to this instance.
+    // The shared specialization cache must not retain retired tree IDs.
+    auto *source = owner_.get_kernel(kernel.name);
+    auto *code = owner_.specialize_kernel(*source, context, constant_args,
+                                          private_workspaces);
+    if (code == source)
+      return &kernel;
+    auto &view = specialized_[code];
+    if (!view)
+      view = owner_.instance_kernel(*state_, kernel.name,
+                                    static_cast<KernelImpl *>(code));
+    return view.get();
+  }
+
+ private:
+  std::unique_ptr<aot::Kernel> make_new_kernel(const std::string &name) override {
+    return owner_.instance_kernel(*state_, name);
+  }
+  std::unique_ptr<aot::KernelTemplate> make_new_kernel_template(
+      const std::string &) override {
+    return nullptr;
+  }
+  std::unique_ptr<aot::Field> make_new_field(const std::string &) override {
+    return nullptr;
+  }
+
+  AotModuleImpl &owner_;  // Kept alive by state_->code_.
+  std::unique_ptr<SNodeInstanceImpl> state_;
+  std::unordered_map<aot::Kernel *, std::unique_ptr<KernelImpl>> specialized_;
+};
+
 }  // namespace
+
+std::unique_ptr<aot::Module> bind_aot_snode_module(
+    std::shared_ptr<aot::Module> code,
+    const std::vector<std::string> &accessors,
+    const std::map<std::string, std::vector<uint32_t>> &shapes) {
+  auto *owner = dynamic_cast<AotModuleImpl *>(code.get());
+  if (!owner || owner->arch() != Arch::vulkan)
+    throw std::invalid_argument("Fixed storage requires a Vulkan AOT code owner");
+  return std::make_unique<BoundSNodeModule>(
+      *owner, owner->instantiate(std::move(code), accessors, /*accessors_only=*/true, shapes));
+}
 
 std::unique_ptr<aot::Module> make_aot_module(std::any mod_params,
                                              Arch device_api_backend) {

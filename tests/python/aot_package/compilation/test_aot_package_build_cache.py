@@ -734,7 +734,12 @@ def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkey
         monkeypatch.setitem(sys.modules, name, module)
     frozen = FrozenBuildCache(tmp_path / "cache", inputs=[app], toolchain=[tools], settings="unit")
     frozen.reuse(tmp_path / "previous")
-    prefix = Path(frozen._tool_bytecode(tmp_path))
+    with frozen.preparing_tool_bytecode(tmp_path) as folder:
+        prefix = Path(folder)
+        assert not (prefix / "prepared").exists()
+    assert (prefix / "prepared").read_text("ascii") == frozen.toolchain_identity(include_wheel_tools=False)
+    monkeypatch.setattr(frozen, "_compile_tools", lambda *_: pytest.fail("recompiled the same toolchain"))
+    assert Path(frozen._tool_bytecode(tmp_path)) == prefix
     pyc, = prefix.rglob("*.pyc")
     assert pyc.name.startswith("cached_tool.") and int.from_bytes(pyc.read_bytes()[4:8], "little") == 3
     for source in (tools / "cached_tool.py", app / "edited_app.py"):
@@ -744,6 +749,66 @@ def test_frozen_tool_bytecode_preserves_same_stamp_source_edits(tmp_path, monkey
     subprocess.run([sys.executable, "-I", "-B", "-X", "pycache_prefix=" + str(prefix), "-c",
                     "import sys; sys.path[:0]=sys.argv[1:]; import cached_tool, edited_app; "
                     "assert cached_tool.value == edited_app.value == 2", str(tools), str(app)], check=True)
+
+
+def test_frozen_tool_preparation_is_optional_and_joined(tmp_path, monkeypatch):
+    from taichi_forge_build import FrozenBuildCache
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    frozen = FrozenBuildCache(tmp_path / "cache", inputs=[], toolchain=[tools], settings="unit")
+    frozen.reuse(tmp_path / "missing")
+    events = []
+
+    class Failed:
+        def wait(self):
+            events.append("joined")
+            return 1
+
+    def start(prefix, work):
+        events.append("started")
+        return Failed()
+
+    monkeypatch.setattr(frozen, "_compile_tools", start)
+    with pytest.raises(OSError, match="producer failed"):
+        with frozen.preparing_tool_bytecode(tmp_path) as folder:
+            assert events == ["started"]
+            raise OSError("producer failed")
+    assert events == ["started", "joined"]
+    assert not (Path(folder) / "prepared").exists()
+
+    def unavailable(*args):
+        raise PermissionError("optional cache unavailable")
+
+    monkeypatch.setattr(frozen, "_compile_tools", unavailable)
+    with frozen.preparing_tool_bytecode(tmp_path) as fallback:
+        assert Path(fallback) == tmp_path / "bytecode"
+
+
+def test_worker_bytecode_requires_installed_interpreter_sources(tmp_path, monkeypatch):
+    from types import ModuleType
+    from taichi_forge_build import _toolchain
+
+    modules = []
+    lib, site, app = [tmp_path.resolve() / name for name in ("stdlib", "packages", "project")]
+
+    def loaded(name, file):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("pass")
+        module = ModuleType(name)
+        module.__file__ = str(file)
+        modules.append((name, module))
+        return str(file)
+
+    paths = {"stdlib": lib, "purelib": site, "platlib": site}
+    monkeypatch.setattr(_toolchain.sysconfig, "get_path", paths.__getitem__)
+    standard = loaded("ast", lib / "ast.py")
+    array = loaded("numpy", site / "numpy/__init__.py")
+    loaded("numpy.local", site / "numpy/local.py")
+    loaded("numpy.overlay", app / "numpy/overlay.py")
+    loaded("inspect", lib / "renamed.py")
+    loaded("unrelated", site / "unrelated.py")
+    assert list(_toolchain.loaded_interpreter_sources(modules, [app, site / "numpy/local.py"])) == [standard, array]
 
 
 def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, monkeypatch):
@@ -880,3 +945,169 @@ def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_reques
     assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {}) == {"targets": ["x64"]}
     kernel.write_text("value = 2")
     assert not recipe().reuse(output)
+
+
+@pytest.mark.parametrize("dtype", ("i32", "f32"))
+@test_utils.test(arch=ti.vulkan, offline_cache=True)
+def test_vulkan_relink_shared_value_function(tmp_path, monkeypatch, dtype):
+    from taichi_forge.lang.kernel_impl import Kernel
+
+    ti.cfg.offline_cache_file_path = str(tmp_path / "native")
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(x: ti.i32, y: ti.i32) -> ti.i32:
+    return x * 3 + y
+@ti.kernel
+def left(x: ti.i32) -> ti.i32:
+    return leaf(x, 2) + 2
+@ti.kernel
+def right(x: ti.i32) -> ti.i32:
+    return leaf(x, 1) - 3
+@ti.kernel
+def other(x: ti.i32) -> ti.i32:
+    return x + 19
+"""
+    if dtype == "f32":
+        source = source.replace("ti.i32", "ti.f32").replace("3 + y", "3.0 + y")
+    path = tmp_path / "src" / "linked_values.py"
+    path.parent.mkdir()
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, "linked_values", raising=False)
+    module = importlib.import_module("linked_values")
+    generated = []
+    original = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        generated.append(kernel.func.__name__)
+        return original(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+
+    def export(label, text, expected, values):
+        path.write_text(text, encoding="utf8")
+        exec(compile(text, str(path), "exec"), vars(module))
+        generated.clear()
+        output = tmp_path / label
+        ti.aot.export_package(module, output, artifact_format="vulkan-spirv", build_cache=tmp_path / "cache")
+        assert sorted(generated) == expected
+        with Runtime("vulkan") as runtime, load_package(runtime, output) as lib:
+            arg = 7.0 if dtype == "f32" else 7
+            assert (lib.host.left(arg), lib.host.right(arg), lib.host.other(arg)) == values
+        return (output / "code.tcm").read_bytes()
+
+    export("cold", source, ["left", "other", "right"], (25, 19, 26))
+    # Both callers refer to constants used by the old function as well.
+    # Changing its literal and operation must leave the caller operands intact.
+    formula = "x * 5 - y" if dtype == "i32" else "x * 5.0 - y"
+    edited = source.replace("x * 3 + y" if dtype == "i32" else "x * 3.0 + y", formula)
+    updated = export("changed", edited, ["invoke"], (35, 31, 26))
+    assert export("comment", edited + "\n# documentation\n", [], (35, 31, 26)) == updated
+    # Damage only one capture. Its sibling still uses the published value
+    # object and the unaffected entry requires no frontend work.
+    index = tmp_path / "cache" / "latest.json"
+    cache = json.loads(index.read_bytes())
+    manifest = json.loads((tmp_path / "comment/package.json").read_bytes())
+    left = next(k for k, v in manifest["entries"].items() if v["definition"].endswith(".left"))
+    next(group[left] for group in cache["captures"].values() if left in group)["object"] = "damaged"
+    index.write_text(json.dumps(cache), encoding="utf8")
+    export("recovered", edited + "\n# reload\n", ["left"], (35, 31, 26))
+    again = edited.replace(formula, "x + y * x")
+    export("again", again, ["invoke"], (23, 11, 26))
+    if dtype == "f32":
+        # Introduce a frontend module dependency, change its instruction,
+        # then remove the dependency. Import IDs differ between shaders.
+        root = again.replace("x + y * x", "ti.sqrt(x + y)")
+        export("root", root, ["invoke"], pytest.approx((5.0, 8 ** 0.5 - 3, 26.0), abs=1e-6))
+        absolute = root.replace("ti.sqrt(x + y)", "ti.abs(x - y)")
+        export("absolute", absolute, ["invoke"], (7, 3, 26))
+        export("plain", again, ["invoke"], (23, 11, 26))
+    # A concurrent caller edit still requires that caller to be lowered.
+    combined = source.replace("leaf(x, 2) + 2", "leaf(x, 2) + 4")
+    export("combined", combined, ["invoke", "left"], (27, 19, 26))
+    # Changing the signature invalidates both uses, even with compatible implicit casts.
+    changed_abi = combined.replace("y: ti." + dtype, "y: ti." + ("f32" if dtype == "i32" else "i32"))
+    export("abi", changed_abi, ["left", "right"], (27, 19, 26))
+    # A new dependency disqualifies the local formula. Recompute callers
+    # against the actual global and keep the unrelated object.
+    dependent = changed_abi.replace("@ti.real_func", "offset = 4\n@ti.real_func").replace("+ y\n", "+ y + offset\n")
+    with pytest.raises(ti.aot.PackageExportError, match="undeclared global/closure capture"):
+        export("undeclared", dependent, [], ())
+    declared = dependent.replace("offset = 4", "from typing import Final\noffset: Final[int] = 4")
+    export("dependency", declared, ["left", "right"], (31, 23, 26))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=True)
+def test_vulkan_relink_distinct_slots_with_identical_bodies(tmp_path, monkeypatch):
+    from taichi_forge.lang.kernel_impl import Kernel
+    from tests.python.aot_package.support.resources import _shader_bytes
+
+    ti.cfg.offline_cache_file_path = str(tmp_path / "native")
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(x: ti.i32) -> ti.i32:
+    return x * 3 + 2
+@ti.real_func
+def other(x: ti.i32) -> ti.i32:
+    return x * 3 + 2
+@ti.real_func
+def chain(x: ti.i32) -> ti.i32:
+    return other(x) + leaf(x) * 2
+@ti.kernel
+def left(x: ti.i32) -> ti.i32:
+    return leaf(x) + other(x) * 3 + 2
+@ti.kernel
+def right(x: ti.i32) -> ti.i32:
+    return chain(x) - 3
+@ti.kernel
+def split(x: ti.i32) -> ti.i32:
+    accum = leaf(x)
+    for i in range(3):
+        accum += other(x + i)
+    return accum + 11
+@ti.kernel
+def separate(x: ti.i32) -> ti.i32:
+    return x + 19
+"""
+    path = tmp_path / "src" / "distinct_slots.py"
+    path.parent.mkdir()
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, "distinct_slots", raising=False)
+    module = importlib.import_module("distinct_slots")
+    generated = []
+    original = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        generated.append(kernel.func.__name__)
+        return original(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+
+    def export(label, text, expected, a, b, slope):
+        path.write_text(text, encoding="utf8")
+        exec(compile(text, str(path), "exec"), vars(module))
+        generated.clear()
+        output = tmp_path / label
+        ti.aot.export_package(module, output, artifact_format="vulkan-spirv", build_cache=tmp_path / "cache")
+        assert sorted(generated) == expected
+        with Runtime("vulkan") as runtime, load_package(runtime, output) as lib:
+            assert lib.host.left(7) == a + 3 * b + 2
+            assert lib.host.right(7) == b + 2 * a - 3
+            # Serial, parallel and return tasks have different sets of callees.
+            assert lib.host.split(7) == a + 3 * b + 3 * slope + 11
+            assert lib.host.separate(7) == 26
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            for name in archive.namelist():
+                if name.endswith((".spv", ".spv.b4")):
+                    assert b"$ti.value." not in _shader_bytes(archive, name)
+        return (output / "code.tcm").read_bytes()
+
+    export("cold", source, ["left", "right", "separate", "split"], 23, 23, 3)
+    first = source.replace("3 + 2", "5 - 7", 1)
+    export("first", first, ["invoke"], 28, 23, 3)
+    second = first.replace("x * 3 + 2", "x * 7 - 4")
+    export("second", second, ["invoke"], 28, 45, 7)
+    both = second.replace("5 - 7", "2 + 1").replace("7 - 4", "4 - 9")
+    result = export("both", both, ["invoke", "invoke"], 15, 19, 4)
+    assert export("comment", both + "\n# keep both edits\n", [], 15, 19, 4) == result

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 
+#include "taichi/analysis/host_range_bounds.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/codegen/codegen_utils.h"
 #include "taichi/analysis/range_for_bounds.h"
@@ -33,6 +34,7 @@
 #include "taichi/util/line_appender.h"
 #include "taichi/codegen/spirv/kernel_utils.h"
 #include "taichi/codegen/spirv/spirv_ir_builder.h"
+#include "taichi/codegen/spirv/sparse_grid_layout.h"
 #include "taichi/codegen/spirv/spirv_redundancy_elimination.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/math/arithmetic.h"
@@ -347,60 +349,6 @@ std::string buffer_instance_name(BufferInfo b) {
   return {};
 }
 
-struct SparseTopologyMutationInfo {
-  bool may_mutate{false};
-  int snode_id{TaskAttributes::kSparseMutationNone};
-};
-
-class SparseTopologyMutationDetector : public BasicStmtVisitor {
- public:
-  SparseTopologyMutationDetector() {
-    allow_undefined_visitor = true;
-    invoke_default_visitor = true;
-  }
-
-  using BasicStmtVisitor::visit;
-
-  void record_mutation(SNode *snode) {
-    may_mutate = true;
-    const int snode_id = snode ? snode->id
-                               : TaskAttributes::kSparseMutationUnknown;
-    if (mutation_snode_id == TaskAttributes::kSparseMutationNone) {
-      mutation_snode_id = snode_id;
-    } else if (mutation_snode_id != snode_id) {
-      mutation_snode_id = TaskAttributes::kSparseMutationUnknown;
-    }
-  }
-
-  void visit(SNodeLookupStmt *stmt) override {
-    if (stmt->activate) {
-      record_mutation(stmt->snode);
-    }
-  }
-
-  void visit(SNodeOpStmt *stmt) override {
-    if (stmt->op_type == SNodeOpType::activate ||
-        stmt->op_type == SNodeOpType::deactivate ||
-        stmt->op_type == SNodeOpType::append ||
-        stmt->op_type == SNodeOpType::allocate ||
-        stmt->op_type == SNodeOpType::clear) {
-      record_mutation(stmt->snode);
-    }
-  }
-
-  bool may_mutate{false};
-  int mutation_snode_id{TaskAttributes::kSparseMutationNone};
-};
-
-SparseTopologyMutationInfo detect_sparse_topology_mutation(
-    OffloadedStmt *stmt) {
-  SparseTopologyMutationDetector detector;
-  stmt->accept(&detector);
-  return {detector.may_mutate,
-          detector.may_mutate ? detector.mutation_snode_id
-                              : TaskAttributes::kSparseMutationNone};
-}
-
 // Classify the immutable lowered body before assigning shader-local IDs.
 // Descriptor variants of a function and separate offloads use the same plan.
 struct ShaderBodyPlan : BasicStmtVisitor {
@@ -495,6 +443,7 @@ class TaskCodegen : public IRVisitor {
     bool omit_value_names{false};
     bool cas32_add_zero{false};
     bool preserve_float_roundtrips{false};
+    uint32_t vulkan_stack_limit{0};
     uint32_t compute_units{0};
     uint32_t subgroup_size{0};
   };
@@ -506,6 +455,7 @@ class TaskCodegen : public IRVisitor {
         caps_(params.caps),
         compact_aot_(params.omit_value_names),
         preserve_float_roundtrips_(params.preserve_float_roundtrips),
+        vulkan_stack_limit_(params.vulkan_stack_limit),
         compute_units_(params.compute_units),
         subgroup_size_(params.subgroup_size),
         task_ir_(params.task_ir),
@@ -523,8 +473,6 @@ class TaskCodegen : public IRVisitor {
     allow_undefined_visitor = true;
     invoke_default_visitor = true;
 
-    collect_ray_query_result_masks();
-    collect_resource_usage(task_ir_);
     ir_ = std::make_shared<spirv::IRBuilder>(
         arch_, caps_, params.omit_value_names, params.cas32_add_zero);
   }
@@ -560,6 +508,10 @@ class TaskCodegen : public IRVisitor {
     ir_->init_header();
     // Helper workgroup allocations are part of the calling task too.
     task_attribs_.static_shared_array_bytes = task_ir_->bls_size;
+    collect_texture_uses(collect_resource_usage(task_ir_));
+    for (const auto &path : filtered_textures_)
+      TI_ERROR_IF(comparison_textures_.count(path),
+                  "A comparison texture cannot also use ordinary filtered sampling; use fetch for raw depth");
     emit_function_units(task_ir_);
     kernel_function_ = ir_->new_function();  // void main();
     ir_->debug_name(spv::OpName, kernel_function_, "main");
@@ -620,15 +572,10 @@ class TaskCodegen : public IRVisitor {
       return;
     }
 
-    auto mutation = detect_sparse_topology_mutation(stmt);
     TI_ASSERT_INFO(
-        !mutation.may_mutate ||
-            mutation.snode_id != TaskAttributes::kSparseMutationNone,
-        "Sparse topology mutation detector must report a concrete SNode id "
-        "or kSparseMutationUnknown when may_mutate_sparse_topology=true");
-    task_attribs_.may_mutate_sparse_topology = mutation.may_mutate;
-    task_attribs_.sparse_mutation_snode_id = mutation.snode_id;
-
+        !task_attribs_.may_mutate_sparse_topology ||
+            task_attribs_.sparse_mutation_snode_id != TaskAttributes::kSparseMutationNone,
+        "Sparse topology mutation requires a concrete node or an unknown target");
     if (stmt->task_type == OffloadedTaskType::listgen &&
         stmt->snode != nullptr && stmt->snode->parent != nullptr) {
       task_attribs_.sparse_list_op = TaskAttributes::kSparseListOpListgen;
@@ -781,7 +728,17 @@ class TaskCodegen : public IRVisitor {
       auto elem_num = tensor_type->get_num_elements();
       spirv::SType elem_type =
           local_storage_type(alloca, tensor_type->get_element_type());
-      spirv::SType arr_type = ir_->get_array_type(elem_type, elem_num);
+      // Different continuation cases can lower the same local. Whole-array
+      // spills and restores must use the same SPIR-V array type ID.
+      spirv::SType arr_type;
+      if (tail_loop_ && tail_loop_->stack && !alloca->is_shared) {
+        auto [it, first] = tail_loop_->stack->array_types.try_emplace(alloca);
+        if (first)
+          it->second = ir_->get_array_type(elem_type, elem_num);
+        arr_type = it->second;
+      } else {
+        arr_type = ir_->get_array_type(elem_type, elem_num);
+      }
       if (alloca->is_shared) {  // for shared memory / workgroup memory
         constexpr int kSharedArrayAlignment = 8;
         const int shared_array_bytes =
@@ -884,7 +841,23 @@ class TaskCodegen : public IRVisitor {
       array = ir_->alloca_workgroup_array(
           ir_->workgroup_array_type(element, length));
       shared_array_binds_.push_back(array);
-      task_attribs_.model_shared_arrays.push_back(stmt->layout);
+      if (current_function_) {
+        TI_ERROR_IF(task_ir_->task_type != OffloadedTaskType::range_for,
+                    "Model-sized SharedArray requires a parallel kernel range");
+        DynamicSharedArray layout;
+        layout.allocation_id = stmt->allocation_id;
+        layout.element_bytes = data_type_size(dt);
+        for (auto *size : stmt->shape) {
+          auto bound = describe_host_range_bound(size, current_function_->args_type);
+          TI_ERROR_IF(!bound,
+                      "SharedArray dimensions must use immutable arguments");
+          layout.extents.push_back(std::move(*bound));
+        }
+        function_layouts_.at(current_function_).shared_arrays.push_back(
+            std::move(layout));
+      } else {
+        task_attribs_.model_shared_arrays.push_back(stmt->layout);
+      }
     }
     auto pointer = ir_->get_pointer_type(element, spv::StorageClassWorkgroup);
     ir_->register_value(
@@ -1233,9 +1206,7 @@ class TaskCodegen : public IRVisitor {
     auto bitmask_word_ptr =
         ir_->make_value(spv::OpShiftLeftLogical, ptr_dt, bitmask_word_index,
                         ir_->uint_immediate_number(ir_->u32_type(), 2));
-    bitmask_word_ptr = ir_->add(
-        bitmask_word_ptr,
-        make_pointer(desc.cell_stride * desc.snode->num_cells_per_container));
+    bitmask_word_ptr = ir_->add(bitmask_word_ptr, mask_offset(desc));
     bitmask_word_ptr = ir_->add(parent_ptr, bitmask_word_ptr);
     bitmask_word_ptr = ir_->make_value(
         spv::OpShiftRightLogical, ir_->u32_type(), bitmask_word_ptr,
@@ -1470,6 +1441,35 @@ class TaskCodegen : public IRVisitor {
     auto stride = ir_->uint_immediate_number(
         u32_t, static_cast<uint32_t>(desc.hash_compact_child_pool_stride));
     return ir_->add(pool_base, ir_->mul(slot_u32, stride));
+  }
+
+  // Clear the payload, mask and any alignment padding before deterministic
+  // slot reuse. Keep code size independent of the block volume.
+  void zero_block(spirv::Value buffer, spirv::Value address, spirv::Value bytes) {
+    const auto u32 = ir_->u32_type();
+    auto end = ir_->add(address, bytes);
+    auto entry = ir_->current_label();
+    auto head = ir_->new_label();
+    auto body = ir_->new_label();
+    auto next = ir_->new_label();
+    auto done = ir_->new_label();
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(head);
+    auto cursor = ir_->make_phi(u32, 2);
+    cursor.set_incoming(0, address, entry);
+    auto more = ir_->make_value(spv::OpULessThan, ir_->bool_type(), cursor, end);
+    ir_->make_inst(spv::OpLoopMerge, done, next, spv::LoopControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, more, body, done);
+    ir_->start_label(body);
+    auto word = ir_->make_value(spv::OpShiftRightLogical, u32, cursor,
+                                ir_->uint_immediate_number(u32, 2));
+    ir_->store_variable(ir_->struct_array_access(u32, buffer, word),
+                        ir_->uint_immediate_number(u32, 0));
+    ir_->make_inst(spv::OpBranch, next);
+    ir_->start_label(next);
+    cursor.set_incoming(1, ir_->add(cursor, ir_->uint_immediate_number(u32, 4)), next);
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(done);
   }
 
   void zero_u32_region(spirv::Value buffer,
@@ -1742,10 +1742,10 @@ class TaskCodegen : public IRVisitor {
     return ir_->struct_array_access(u32_t, buffer, len_word_idx);
   }
 
-  void record_sparse_allocator_overflow(int root_id,
-                                        const SNode *sn,
-                                        SparseOverflowKind kind,
-                                        uint32_t capacity) {
+  void record_capacity_overflow(int root_id,
+                                const SNode *sn,
+                                SparseOverflowKind kind,
+                                uint32_t capacity) {
     auto u32_t = ir_->u32_type();
     mark_buffer_access(BufferType::HashOverflow,
                        BufferBind::kAccessReadWrite);
@@ -1775,7 +1775,7 @@ class TaskCodegen : public IRVisitor {
       ir_->store_variable(ptr, ir_->uint_immediate_number(u32_t, value));
     };
     store_diag(1, static_cast<uint32_t>(root_id));
-    store_diag(2, static_cast<uint32_t>(sn->id));
+    store_diag(2, sn ? static_cast<uint32_t>(sn->id) : 0);
     store_diag(3, capacity);
     store_diag(4, 0);
     store_diag(5, static_cast<uint32_t>(kind));
@@ -1900,8 +1900,7 @@ class TaskCodegen : public IRVisitor {
     ir_->make_inst(spv::OpBranch, after_activate);
 
     ir_->start_label(overflow_label);
-    record_sparse_allocator_overflow(root_id, sn,
-                                     SparseOverflowKind::Dynamic, capacity);
+    record_capacity_overflow(root_id, sn, SparseOverflowKind::Dynamic, capacity);
     ir_->make_inst(spv::OpBranch, after_activate);
     ir_->start_label(after_activate);
   }
@@ -2703,7 +2702,7 @@ class TaskCodegen : public IRVisitor {
         ir_->make_inst(spv::OpBranch, after_publish);
 
         ir_->start_label(overflow_label);
-        record_sparse_allocator_overflow(
+        record_capacity_overflow(
             root_id, sn, SparseOverflowKind::Pointer,
             contract.pool_capacity);
         // Release waiters without publishing an out-of-range pool slot.
@@ -2936,7 +2935,7 @@ class TaskCodegen : public IRVisitor {
       ir_->make_inst(spv::OpBranchConditional, overflow, overflow_label,
                      after_overflow_label);
       ir_->start_label(overflow_label);
-      record_sparse_allocator_overflow(
+      record_capacity_overflow(
           root_id, sn, SparseOverflowKind::Pointer, contract.pool_capacity);
       ir_->make_inst(spv::OpBranch, after_overflow_label);
       ir_->start_label(after_overflow_label);
@@ -2954,6 +2953,9 @@ class TaskCodegen : public IRVisitor {
     } else {
       final_slot = ir_->load_variable(slot_ptr, u32_t);
     }
+
+    if (sn->vulkan_runtime_block())
+      return block_address(sn, final_slot);
 
     // effective_slot = (final_slot == 0) ? 0 : (final_slot - 1)
     auto is_zero = ir_->make_value(spv::OpIEqual, ir_->bool_type(), final_slot,
@@ -3087,18 +3089,29 @@ class TaskCodegen : public IRVisitor {
                      done_label);
 
       ir_->start_label(clear_label);
-      auto cell_stride_v =
-          ir_->uint_immediate_number(u32_t, contract.cell_stride_bytes);
-      auto pool_offset_v =
-          ir_->uint_immediate_number(u32_t, contract.pool_data_offset);
-      auto effective_slot =
-          ir_->sub(old_slot, ir_->uint_immediate_number(u32_t, 1));
-      auto cell_offset =
-          ir_->add(pool_offset_v, ir_->mul(effective_slot, cell_stride_v));
-      if (contract.cell_stride_bytes % 4 == 0) {
-        zero_u32_region(pool_meta_buffer, cell_offset,
-                        contract.cell_stride_bytes,
-                        "Vulkan pointer deterministic-slot deactivate clear");
+      if (sn->vulkan_runtime_block()) {
+        zero_block(pool_meta_buffer, block_address(sn, old_slot),
+                   layout_word(sn, grid_layout(sn).blocks.front().stride));
+        hash_device_memory_barrier();
+      } else if (contract.cell_stride_bytes % 4 == 0) {
+        auto cell_stride_v =
+            ir_->uint_immediate_number(u32_t, contract.cell_stride_bytes);
+        auto pool_offset_v =
+            ir_->uint_immediate_number(u32_t, contract.pool_data_offset);
+        auto effective_slot =
+            ir_->sub(old_slot, ir_->uint_immediate_number(u32_t, 1));
+        auto cell_offset =
+            ir_->add(pool_offset_v, ir_->mul(effective_slot, cell_stride_v));
+        // Inline small cells. A fully unrolled 32 x 32 i32 bitmasked
+        // block would otherwise emit 1,056 stores in this shader.
+        constexpr uint32_t kMaxInlineWords = 16;
+        if (contract.cell_stride_bytes > kMaxInlineWords * sizeof(uint32_t)) {
+          zero_block(pool_meta_buffer, cell_offset, cell_stride_v);
+        } else {
+          zero_u32_region(pool_meta_buffer, cell_offset,
+                          contract.cell_stride_bytes,
+                          "Vulkan pointer deterministic-slot deactivate clear");
+        }
         hash_device_memory_barrier();
       }
       ir_->make_inst(spv::OpBranch, done_label);
@@ -3208,7 +3221,141 @@ class TaskCodegen : public IRVisitor {
     }
   }
 
+  static SparseGridLayout grid_layout(const SNode *grid) {
+    SparseGridLayout layout(grid->vulkan_runtime_axes);
+    auto *block = grid->vulkan_runtime_block();
+    while (block) {
+      layout.append(block->vulkan_runtime_axes);
+      block = block->ch.size() == 1 && block->ch.front()->type == SNodeType::bitmasked
+                  ? block->ch.front().get()
+                  : nullptr;
+    }
+    return layout;
+  }
+
+  static const SNode *block_grid(const SNode *block) {
+    while (block->type == SNodeType::bitmasked)
+      block = block->parent;
+    return block;
+  }
+
+  spirv::Value layout_word(const SNode *grid, uint32_t from_end) {
+    const auto root_id = snode_to_root_.at(grid->id);
+    auto root = get_buffer_value(BufferInfo(BufferType::Root, root_id),
+                                 PrimitiveType::u32);
+    return ir_->grid_layout_word(root, from_end);
+  }
+
+  spirv::Value grid_extent(const SNode *node, int axis) {
+    TI_ASSERT(axis >= 0 && axis < taichi_max_num_indices);
+    if (!(node->vulkan_runtime_axes & (1u << axis)))
+      return ir_->uint_immediate_number(ir_->u32_type(), node->extractors[axis].shape);
+    if (node->type == SNodeType::bitmasked) {
+      const auto *grid = block_grid(node);
+      return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 2).axis(axis));
+    }
+    TI_ASSERT(axis > 0);
+    return layout_word(node, grid_layout(node).pointer_axis(axis));
+  }
+
+  spirv::Value block_cells(const SNode *node) {
+    if (!node->vulkan_runtime_axes)
+      return make_pointer(node->num_cells_per_container);
+    const auto *grid = block_grid(node);
+    return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 2).cells());
+  }
+
+  static bool has_block_stride(const SNode *node) {
+    return node->type == SNodeType::bitmasked && node->ch.size() == 1 &&
+           node->ch.front()->type == SNodeType::bitmasked &&
+           block_grid(node)->vulkan_runtime_block();
+  }
+
+  // At every non-leaf level a cell is exactly one child container.
+  spirv::Value cell_stride(const SNodeDescriptor &desc) {
+    const auto *node = desc.snode;
+    if (has_block_stride(node)) {
+      const auto *grid = block_grid(node);
+      return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 1).stride);
+    }
+    return make_pointer(desc.cell_stride);
+  }
+
+  spirv::Value mask_offset(const SNodeDescriptor &desc) {
+    const auto *node = desc.snode;
+    if (node->vulkan_runtime_axes || has_block_stride(node))
+      return ir_->mul(cell_stride(desc), block_cells(node));
+    return make_pointer(desc.cell_stride * node->num_cells_per_container);
+  }
+
+  // Slot zero names the ambient block. The first live slot immediately
+  // follows it, so every slot uses the same address calculation.
+  spirv::Value block_address(const SNode *grid, spirv::Value slot) {
+    auto stride = layout_word(grid, grid_layout(grid).blocks.front().stride);
+    const auto &contract =
+        compiled_structs_[snode_to_root_.at(grid->id)].pointer_contracts.at(grid->id);
+    return ir_->add(make_pointer(contract.ambient_offset), ir_->mul(slot, stride));
+  }
+
+  spirv::Value axis_coordinate(const SNode *node, int axis, spirv::Value flat) {
+    const auto u32 = ir_->u32_type();
+    auto varies = [&](int k) {
+      return (node->vulkan_runtime_axes & (1u << k)) || node->extractors[k].shape > 1;
+    };
+    if (!varies(axis))
+      return ir_->uint_immediate_number(u32, 0);
+    for (int k = taichi_max_num_indices - 1; k > axis; --k) {
+      if (varies(k))
+        flat = ir_->make_value(spv::OpUDiv, u32, flat, grid_extent(node, k));
+    }
+    if (axis > 0)
+      flat = ir_->make_value(spv::OpUMod, u32, flat, grid_extent(node, axis));
+    return flat;
+  }
+
+  // The active list stores the scan index directly: pointer slot followed
+  // by local block indices. Decode only the coordinates the loop uses.
+  spirv::Value grid_coordinate(const SNode *grid,
+                               const SNode *node,
+                               int axis,
+                               spirv::Value flat) {
+    const auto u32 = ir_->u32_type();
+    auto imm = [&](uint32_t n) { return ir_->uint_immediate_number(u32, n); };
+    if (node != grid && grid->vulkan_runtime_block()) {
+      const auto count = block_cells(node);
+      const auto outer = ir_->make_value(spv::OpUDiv, u32, flat, count);
+      const auto inner = ir_->make_value(spv::OpUMod, u32, flat, count);
+      const auto parent = grid_coordinate(grid, node->parent, axis, outer);
+      return ir_->add(ir_->mul(parent, grid_extent(node, axis)),
+                      axis_coordinate(node, axis, inner));
+    }
+    spirv::Value offset;
+    uint32_t scale = 1;
+    for (; node != grid; node = node->parent) {
+      const auto &e = node->extractors[axis];
+      if (e.active && e.shape > 1) {
+        auto local = flat;
+        if (e.acc_shape > 1)
+          local = ir_->make_value(spv::OpUDiv, u32, flat, imm(e.acc_shape));
+        local = ir_->make_value(spv::OpUMod, u32, local, imm(e.shape));
+        offset = scale == 1 ? local : ir_->add(offset, ir_->mul(local, imm(scale)));
+        scale *= e.shape;
+      }
+      if (node->num_cells_per_container > 1)
+        flat = ir_->make_value(spv::OpUDiv, u32, flat,
+                               imm(node->num_cells_per_container));
+    }
+    flat = axis_coordinate(grid, axis, flat);
+    return scale == 1 ? flat : ir_->add(ir_->mul(flat, imm(scale)), offset);
+  }
+
   void visit(SNodeOpStmt *stmt) override {
+    if (stmt->op_type == SNodeOpType::length && stmt->snode->vulkan_runtime_axes) {
+      const int axis = stmt->val->as<ConstStmt>()->val.val_i32;
+      ir_->register_value(stmt->raw_name(),
+                          ir_->cast(ir_->i32_type(), grid_extent(stmt->snode, axis)));
+      return;
+    }
     const int root_id = snode_to_root_.at(stmt->snode->id);
     std::string parent = stmt->ptr->raw_name();
     spirv::Value parent_val = ir_->query_value(parent);
@@ -3255,28 +3402,14 @@ class TaskCodegen : public IRVisitor {
           const auto &snode_descs =
               compiled_structs_[root_id].snode_descriptors;
           const auto &desc = snode_descs.at(stmt->snode->id);
-          const uint32_t cell_stride =
-              static_cast<uint32_t>(desc.cell_stride);
-          TI_ASSERT_INFO(
-              cell_stride % 4 == 0,
-              "bitmasked_clear_data_on_deactivate requires 4-byte aligned "
-              "cell_stride; got {} for snode id={}",
-              cell_stride, stmt->snode->id);
           auto buffer = container_buffer_value(stmt->snode, root_id);
-          auto cell_byte_off = ir_->mul(
-              idx_u32, ir_->uint_immediate_number(u32_t, cell_stride));
-          cell_byte_off = ir_->add(parent_val, cell_byte_off);
-          auto zero_v = ir_->uint_immediate_number(u32_t, 0);
-          const uint32_t num_words = cell_stride / 4u;
-          for (uint32_t w = 0; w < num_words; ++w) {
-            auto wbyte = ir_->add(
-                cell_byte_off,
-                ir_->uint_immediate_number(u32_t, w * 4u));
-            auto windex = ir_->make_value(
-                spv::OpShiftRightLogical, u32_t, wbyte,
-                ir_->uint_immediate_number(u32_t, 2));
-            auto wptr = ir_->struct_array_access(u32_t, buffer, windex);
-            ir_->store_variable(wptr, zero_v);
+          auto stride = cell_stride(desc);
+          auto offset = ir_->add(parent_val, ir_->mul(idx_u32, stride));
+          if (has_block_stride(stmt->snode)) {
+            zero_block(buffer, offset, stride);
+          } else {
+            zero_u32_region(buffer, offset, static_cast<uint32_t>(desc.cell_stride),
+                            "Vulkan bitmasked deactivate clear");
           }
           ir_->make_inst(spv::OpBranch, merge_lbl);
           ir_->start_label(merge_lbl);
@@ -3401,7 +3534,7 @@ class TaskCodegen : public IRVisitor {
         (void)ir_->make_value(spv::OpAtomicUMin, u32_t, len_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, cap);
-        record_sparse_allocator_overflow(
+        record_capacity_overflow(
             root_id, stmt->snode, SparseOverflowKind::Dynamic, capacity);
         ir_->make_inst(spv::OpBranch, after_append);
         ir_->start_label(after_append);
@@ -3559,7 +3692,7 @@ class TaskCodegen : public IRVisitor {
 
       spirv::Value input_index_val = ir_->cast(
           parent_val.stype, ir_->query_value(stmt->input_index->raw_name()));
-      spirv::Value stride = make_pointer(desc.cell_stride);
+      spirv::Value stride = cell_stride(desc);
       spirv::Value offset = ir_->mul(input_index_val, stride);
       val = ir_->add(parent_val, offset);
       // C-2.5: forward chunk_idx from parent (dense lookup advances byte
@@ -3646,6 +3779,28 @@ class TaskCodegen : public IRVisitor {
         const auto *loop_sn = stmt->loop->as<OffloadedStmt>()->snode;
         TI_ASSERT(loop_sn != nullptr);
         const int axis = stmt->index;
+        const auto *root = loop_sn->get_root();
+        const auto runtime_axes = root->ch.size() == 1
+                                      ? root->ch.front()->vulkan_runtime_axes
+                                      : 0;
+        // The direct hash scan packs the key followed by the local dense
+        // indices, even when the children introduce earlier logical axes.
+        const SNode *ancestor = loop_sn;
+        while (ancestor->type == SNodeType::dense)
+          ancestor = ancestor->parent;
+        if (ancestor->type == SNodeType::hash && ancestor->parent == root &&
+            ancestor != loop_sn) {
+          auto coord = grid_coordinate(ancestor, loop_sn, axis, flat);
+          ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), coord));
+          return;
+        }
+        if ((runtime_axes >> 1) ||
+            (loop_sn->type == SNodeType::bitmasked && root->ch.size() == 1 &&
+             root->ch.front()->vulkan_runtime_block())) {
+          auto coord = grid_coordinate(root->ch.front().get(), loop_sn, axis, flat);
+          ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), coord));
+          return;
+        }
         // Phase 1d-A: the listgen emits a flat index relative to the entire
         // path from root down to the loop SNode, so the per-axis shape used
         // in decoding must be the cumulative `num_elements_from_root` rather
@@ -3665,6 +3820,12 @@ class TaskCodegen : public IRVisitor {
           val = ir_->make_value(
               spv::OpUDiv, ir_->u32_type(), val,
               ir_->uint_immediate_number(ir_->u32_type(), acc_shape));
+        }
+        // With fixed inner strides keep the ordinary flattened list. Its
+        // outer coordinate is already bounded by the actual slot count.
+        if (axis == 0 && runtime_axes) {
+          ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), val));
+          return;
         }
         if (shape == 1) {
           val = ir_->uint_immediate_number(ir_->u32_type(), 0);
@@ -3925,18 +4086,29 @@ class TaskCodegen : public IRVisitor {
   void visit(ReturnStmt *stmt) override {
     if (current_function_) {
       if (stmt->values.empty()) {
-        ir_->make_inst(spv::OpReturn);
-        gen_label_ = true;
+        finish_void_function();
         return;
       }
       std::vector<Value> values;
       for (auto *value : stmt->values)
         values.push_back(ir_->query_value(value->raw_name()));
+      if (tail_loop_ && tail_loop_->fold.op != spv::OpNop) {
+        TI_ASSERT(values.size() == 1 && values[0].stype.id == ir_->i32_type().id);
+        auto acc = ir_->load_variable(tail_loop_->accumulator, ir_->i32_type());
+        values[0] = ir_->make_value(tail_loop_->fold.op, ir_->i32_type(), acc, values[0]);
+      }
       size_t index = 0;
       auto result =
           compose_function_value(current_function_->ret_type, values, index);
       TI_ASSERT(index == values.size());
-      ir_->make_inst(spv::OpReturnValue, result);
+      if (tail_loop_ && tail_loop_->stack) {
+        return_to_caller(result);
+      } else if (tail_loop_ && tail_loop_->fold.replay) {
+        ir_->store_variable(tail_loop_->fold.replay->result, result);
+        ir_->make_inst(spv::OpBranch, tail_loop_->merge);
+      } else {
+        ir_->make_inst(spv::OpReturnValue, result);
+      }
       gen_label_ = true;
       return;
     }
@@ -4754,9 +4926,15 @@ class TaskCodegen : public IRVisitor {
     bin_value = ir_->cast(dst_type, bin_value);  \
   }
 
-    BINARY_OP_TO_SPIRV_ARTHIMATIC(add, add)
-    BINARY_OP_TO_SPIRV_ARTHIMATIC(sub, sub)
-    else if (op_type == BinaryOpType::mul) {
+    else if (op_type == BinaryOpType::add || op_type == BinaryOpType::sub) {
+      bin_value = op_type == BinaryOpType::add ? ir_->add(lhs_value, rhs_value)
+                                               : ir_->sub(lhs_value, rhs_value);
+      // Keep the per-frame rounding of a strict floating-point recurrence.
+      if (preserve_float_roundtrips_ && tail_loop_ && tail_loop_->fold.replay &&
+          is_real(bin_value.stype.dt))
+        ir_->decorate(spv::OpDecorate, bin_value, spv::DecorationNoContraction);
+      bin_value = ir_->cast(dst_type, bin_value);
+    } else if (op_type == BinaryOpType::mul) {
       bin_value = ir_->mul(lhs_value, rhs_value);
       // A subsequent add/sub must observe the rounded product in strict
       // Vulkan mode, including cancellation in geometric predicates.
@@ -4900,7 +5078,8 @@ class TaskCodegen : public IRVisitor {
   void visit(TexturePtrStmt *stmt) override {
     spirv::Value val;
 
-    auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+    const auto arg_id = descriptor_path(
+        stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
     if (stmt->collection_capacity > 0) {
       spirv::Value array;
       const auto found = argid_to_tex_value_.find(arg_id);
@@ -5005,7 +5184,8 @@ class TaskCodegen : public IRVisitor {
       } else if (stmt->op == TextureOpType::kFetchTexel) {
         // Texel fetch
         const auto *ptr = stmt->texture_ptr->as<TexturePtrStmt>();
-        const auto &arg_id = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+        const auto arg_id = descriptor_path(
+            ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
         val = ir_->fetch_texel(tex, args, lod, comparison_textures_.count(arg_id) != 0);
       }
       ir_->register_value(stmt->raw_name(), val);
@@ -5079,8 +5259,34 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
-  void collect_resource_usage(IRNode *body) {
-    const auto ops = irpass::analysis::gather_statements(body, [&](Stmt *item) {
+  void record_sparse_mutation(SNode *node) {
+    auto &target = task_attribs_.sparse_mutation_snode_id;
+    const int id = node ? node->id : TaskAttributes::kSparseMutationUnknown;
+    if (target == TaskAttributes::kSparseMutationNone)
+      target = id;
+    else if (target != id)
+      target = TaskAttributes::kSparseMutationUnknown;
+    task_attribs_.may_mutate_sparse_topology = true;
+  }
+
+  // Run once for this task and each reachable helper body, independently of
+  // the number of descriptor bindings. Reuse the same walk for list effects.
+  std::vector<Stmt *> collect_resource_usage(IRNode *body) {
+    std::vector<Stmt *> queries;
+    auto uses = irpass::analysis::gather_statements(body, [&](Stmt *item) {
+      if (listgen_reuse_) {
+        if (auto *lookup = item->cast<SNodeLookupStmt>()) {
+          if (lookup->activate)
+            record_sparse_mutation(lookup->snode);
+        } else if (auto *op = item->cast<SNodeOpStmt>()) {
+          if (op->op_type == SNodeOpType::activate ||
+              op->op_type == SNodeOpType::deactivate ||
+              op->op_type == SNodeOpType::append ||
+              op->op_type == SNodeOpType::allocate ||
+              op->op_type == SNodeOpType::clear)
+            record_sparse_mutation(op->snode);
+        }
+      }
       if (const auto *atomic = item->cast<AtomicOpStmt>()) {
         const auto *alloca = shared_allocation(atomic->dest);
         const auto *dynamic = atomic->dest->cast<DynamicSharedPtrStmt>();
@@ -5111,44 +5317,66 @@ class TaskCodegen : public IRVisitor {
           }
         }
       }
+      if (auto *call = item->cast<FuncCallStmt>()) {
+        for (auto *arg : call->args)
+          if (auto *ptr = arg->cast<TexturePtrStmt>(); ptr && !ptr->is_storage)
+            return true;
+      }
+      if (auto *op = item->cast<InternalFuncStmt>();
+          op && (op->func_name == "vulkan_ray_query_closest" ||
+                 op->func_name == "vulkan_ray_query_candidate" ||
+                 op->func_name == "vulkan_ray_query_committed"))
+        queries.push_back(op);
       return item->is<TextureOpStmt>();
     });
-    for (const auto *item : ops) {
-      const auto *op = item->as<TextureOpStmt>();
-      if (op->op == TextureOpType::kSampleCompare || op->op == TextureOpType::kSampleLod ||
-          op->op == TextureOpType::kSampleGrad) {
-        const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-        sampling_textures_.insert(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id);
+    if (!queries.empty())
+      collect_ray_query_result_masks(body, queries);
+    return uses;
+  }
+
+  // Decide the sampler type before emitting any function. A formal may reach
+  // several entry bindings. Propagate one path at a time, even through cycles,
+  // without enumerating combinations of unrelated resources.
+  void collect_texture_uses(const std::vector<Stmt *> &uses,
+                            int formal = -1,
+                            const std::vector<int> &root = {}) {
+    for (auto *item : uses) {
+      if (auto *call = item->cast<FuncCallStmt>()) {
+        auto &layout = function_layout(call->func);
+        for (const auto &[operand, index] : layout.descriptor_operands) {
+          if (call->func->parameter_list[index].ptype != ParameterType::kTexture)
+            continue;
+          auto *ptr = call->args.at(operand)->as<TexturePtrStmt>();
+          const auto &path = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+          if (formal >= 0 && path.front() != formal)
+            continue;
+          const auto &binding = formal < 0 ? path : root;
+          if (texture_paths_.emplace(call->func, index, binding).second)
+            collect_texture_uses(layout.texture_uses, index, binding);
+        }
+        continue;
       }
+      auto *op = item->as<TextureOpStmt>();
+      auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
+      const auto &path = ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+      if (formal >= 0 && path.front() != formal)
+        continue;
+      const auto &binding = formal < 0 ? path : root;
       if (op->op == TextureOpType::kSampleCompare) {
-        const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-        comparison_textures_.insert(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id);
+        comparison_textures_.insert(binding);
+        sampling_textures_.insert(binding);
+      } else if (op->op == TextureOpType::kSampleLod ||
+                 op->op == TextureOpType::kSampleGrad) {
+        filtered_textures_.insert(binding);
+        sampling_textures_.insert(binding);
       }
-    }
-    for (const auto *item : ops) {
-      const auto *op = item->as<TextureOpStmt>();
-      const auto *ptr = op->texture_ptr->as<TexturePtrStmt>();
-      TI_ERROR_IF(comparison_textures_.count(ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id) &&
-                      (op->op == TextureOpType::kSampleLod || op->op == TextureOpType::kSampleGrad),
-                  "A comparison texture cannot also use ordinary filtered sampling; use fetch for raw depth");
     }
   }
 
-  void collect_ray_query_result_masks() {
+  void collect_ray_query_result_masks(IRNode *body,
+                                      const std::vector<Stmt *> &calls) {
     constexpr std::uint32_t kAllRayQueryMembers = (1u << 9) - 1u;
-    const auto calls = irpass::analysis::gather_statements(
-        task_ir_, [](Stmt *stmt) {
-          const auto *call = stmt->cast<InternalFuncStmt>();
-          return call != nullptr &&
-                 (call->func_name == "vulkan_ray_query_closest" ||
-                  call->func_name == "vulkan_ray_query_candidate" ||
-                  call->func_name == "vulkan_ray_query_committed");
-        });
-    // Compute-only tasks have no result members to analyze. Avoid building
-    // a full reverse-use map for every unrelated physics/array shader.
-    if (calls.empty())
-      return;
-    const auto usages = irpass::analysis::gather_statement_usages(task_ir_);
+    const auto usages = irpass::analysis::gather_statement_usages(body);
     for (Stmt *call : calls) {
       std::uint32_t mask = 0;
       if (const auto found = usages.find(call); found != usages.end()) {
@@ -5168,7 +5396,8 @@ class TaskCodegen : public IRVisitor {
   }
 
   void visit(AccelerationStructurePtrStmt *stmt) override {
-    const auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+    const auto arg_id = descriptor_path(
+        stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id, function_descriptors_);
     spirv::Value value;
     if (const auto found = argid_to_acceleration_structure_value_.find(arg_id);
         found != argid_to_acceleration_structure_value_.end()) {
@@ -6242,7 +6471,88 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(merge_label);
   }
 
+  // Unlike a leaf search, continuation liveness includes operands of
+  // container statements, notably guards and range bounds.
+  static void walk_scope(IRNode *root, const std::function<void(Stmt *)> &apply) {
+    struct Walker : BasicStmtVisitor {
+      const std::function<void(Stmt *)> &apply;
+      explicit Walker(const std::function<void(Stmt *)> &f) : apply(f) {
+        invoke_default_visitor = true;
+      }
+      using BasicStmtVisitor::visit;
+      void preprocess_container_stmt(Stmt *s) override {
+        apply(s);
+      }
+      void visit(Stmt *s) override {
+        apply(s);
+      }
+    } walker(apply);
+    root->accept(&walker);
+  }
+
+  // A branch out of a nested SPIR-V loop must first reach its own merge.
+  // After a push or pop, propagate the transfer outwards one loop at a time.
+  void transfer_frame() {
+    ir_->make_inst(spv::OpBranch, merge_label_stack_.empty()
+                                      ? tail_loop_->again
+                                      : current_merge_label());
+  }
+
+  void finish_serial_loop() {
+    if (!tail_loop_ || !tail_loop_->stack)
+      return;
+    const auto &stack = *tail_loop_->stack;
+    auto changed = ir_->ne(ir_->load_variable(stack.depth, ir_->i32_type()),
+                           stack.entry_depth);
+    auto transfer = ir_->new_label(), next = ir_->new_label();
+    ir_->make_inst(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, changed, transfer, next);
+    ir_->start_label(transfer);
+    transfer_frame();
+    ir_->start_label(next);
+  }
+
+  Value first_iteration(spirv::Label initial, spirv::Label again) {
+    auto first = ir_->make_phi(ir_->i32_type(), 2);
+    first.set_incoming(0, ir_->const_i32_one_, initial);
+    first.set_incoming(1, ir_->const_i32_zero_, again);
+    return first;
+  }
+
+  // The first iteration resumes after the call. Later iterations start
+  // at the normal loop header, including any break/continue or side effects.
+  void emit_loop_body(Block *body,
+                      Value first,
+                      const std::function<void()> &resume) {
+    if (!resume) {
+      body->accept(this);
+      return;
+    }
+    auto partial = ir_->new_label(), full = ir_->new_label();
+    auto merge = ir_->new_label();
+    auto condition = ir_->ne(first, ir_->const_i32_zero_);
+    ir_->make_inst(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, condition, partial, full);
+    ir_->start_label(partial);
+    resume();
+    finish_block(merge);
+    // Both arms lower the same IR names. Clear only the nested scope,
+    // retaining the loop index and all dominating values of the caller.
+    walk_scope(body, [&](Stmt *s) {
+      ir_->forget_statement_value(s->raw_name());
+    });
+    ir_->start_label(full);
+    body->accept(this);
+    finish_block(merge);
+    ir_->start_label(merge);
+  }
+
   void visit(RangeForStmt *for_stmt) override {
+    emit_range_loop(for_stmt, {});
+  }
+
+  void emit_range_loop(RangeForStmt *for_stmt,
+                       const std::function<void()> &resume) {
     auto loop_var_name = for_stmt->raw_name();
     // Must get init label after making value(to make sure they are correct)
     spirv::Label init_label = ir_->current_label();
@@ -6263,10 +6573,15 @@ class TaskCodegen : public IRVisitor {
       init_value = ir_->sub(end_, ir_->const_i32_one_);
       extent_value = begin_;
     }
+    if (resume) {
+      init_value = ir_->query_value(loop_var_name);
+      ir_->forget_statement_value(loop_var_name);
+    }
     ir_->make_inst(spv::OpBranch, head_label);
 
     // Loop head
     ir_->start_label(head_label);
+    auto first = resume ? first_iteration(init_label, continue_label) : Value{};
     spirv::PhiValue loop_var = ir_->make_phi(init_value.stype, 2);
     loop_var.set_incoming(0, init_value, init_label);
     spirv::Value loop_cond;
@@ -6284,7 +6599,7 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(body_label);
     push_loop_control_labels(continue_label, merge_label);
     ir_->register_value(loop_var_name, spirv::Value(loop_var));
-    for_stmt->body->accept(this);
+    emit_loop_body(for_stmt->body.get(), first, resume);
     pop_loop_control_labels();
     finish_block(continue_label);
 
@@ -6300,9 +6615,15 @@ class TaskCodegen : public IRVisitor {
     ir_->make_inst(spv::OpBranch, head_label);
     // loop merge
     ir_->start_label(merge_label);
+    finish_serial_loop();
   }
 
   void visit(WhileStmt *stmt) override {
+    emit_while_loop(stmt, {});
+  }
+
+  void emit_while_loop(WhileStmt *stmt, const std::function<void()> &resume) {
+    auto initial = ir_->current_label();
     spirv::Label head_label = ir_->new_label();
     spirv::Label body_label = ir_->new_label();
     spirv::Label continue_label = ir_->new_label();
@@ -6311,6 +6632,7 @@ class TaskCodegen : public IRVisitor {
 
     // Loop head
     ir_->start_label(head_label);
+    auto first = resume ? first_iteration(initial, continue_label) : Value{};
     ir_->make_inst(spv::OpLoopMerge, merge_label, continue_label,
                    spv::LoopControlMaskNone);
     ir_->make_inst(spv::OpBranch, body_label);
@@ -6318,7 +6640,7 @@ class TaskCodegen : public IRVisitor {
     // loop body
     ir_->start_label(body_label);
     push_loop_control_labels(continue_label, merge_label);
-    stmt->body->accept(this);
+    emit_loop_body(stmt->body.get(), first, resume);
     pop_loop_control_labels();
     finish_block(continue_label);
 
@@ -6328,6 +6650,7 @@ class TaskCodegen : public IRVisitor {
 
     // loop merge
     ir_->start_label(merge_label);
+    finish_serial_loop();
   }
 
   void visit(WhileControlStmt *stmt) override {
@@ -6373,21 +6696,60 @@ class TaskCodegen : public IRVisitor {
         arguments.push_back(ir_->query_value(stmt->args[i]->raw_name()));
     }
     const auto bindings = call_descriptors(stmt, layout, function_descriptors_);
-    if (stmt->func == current_function_) {
-      TI_ERROR_IF(bindings != function_descriptors_,
-                  "Vulkan recursive real_func cannot switch ndarray bindings");
-      TI_ASSERT(tail_loop_ && arguments.size() == tail_loop_->slots.size());
+    const auto &target = function_units_.at({stmt->func, bindings});
+    if (target.cycle) {
+      auto source = std::move(arguments);
+      arguments.clear();
+      for (const auto &t : target.cycle->types)
+        arguments.push_back(ir_->get_zero(t));
+      const auto &lanes = target.cycle->lanes.at(stmt->func);
+      TI_ASSERT(source.size() == lanes.size());
+      for (size_t i = 0; i < lanes.size(); ++i)
+        arguments[lanes[i]] = source[i];
+    }
+    if (target.entry >= 0)
+      arguments.push_back(ir_->int_immediate_number(ir_->i32_type(), target.entry));
+    if (tail_loop_ && tail_loop_->symbol_id == target.symbol.id) {
+      if (tail_loop_->stack) {
+        if (target.entry < 0)
+          arguments.push_back(ir_->const_i32_zero_);
+        if (!tail_loop_->stack->tail_calls.count(stmt))
+          suspend_call(stmt);
+      }
+      TI_ASSERT(arguments.size() == tail_loop_->slots.size());
+      const auto &fold = tail_loop_->fold;
+      if (auto it = fold.operands.find(stmt); it != fold.operands.end()) {
+        auto type = ir_->i32_type();
+        auto *arg = it->second->cast<ArgLoadStmt>();
+        auto value = arg ? function_arguments_.at(arg->arg_id[0])
+                         : ir_->int_immediate_number(
+                               type, it->second->as<ConstStmt>()->val.val_int32());
+        auto slot = tail_loop_->accumulator;
+        ir_->store_variable(slot, ir_->make_value(
+                                      fold.op, type, ir_->load_variable(slot, type), value));
+      }
+      if (fold.replay) {
+        // Count calls, since an individual counter may wrap before the
+        // other arguments reach their initial values.
+        auto depth = ir_->load_variable(fold.replay->depth, ir_->i32_type());
+        ir_->store_variable(fold.replay->depth,
+                            ir_->add(depth, ir_->const_i32_one_));
+      }
       // Evaluate all arguments first, including permutations such as f(b, a).
       for (size_t i = 0; i < arguments.size(); ++i)
         ir_->store_variable(tail_loop_->slots[i], arguments[i]);
-      ir_->make_inst(spv::OpBranch, tail_loop_->again);
+      transfer_frame();
       gen_label_ = true;
       return;
     }
-    auto value = ir_->make_value(spv::OpFunctionCall,
-                                 function_result_type(stmt->func),
-                                 function_units_.at({stmt->func, bindings}), arguments);
-    ir_->register_value(stmt->raw_name(), value);
+    if (!layout.shared_arrays.empty())
+      bind_function_shared_arrays(stmt, layout);
+    auto result = target.cycle && target.cycle->empty_result.id
+                      ? target.cycle->empty_result.stype
+                      : function_result_type(stmt->func);
+    auto value = ir_->make_value(spv::OpFunctionCall, result, target.symbol, arguments);
+    ir_->register_value(stmt->raw_name(),
+                        unpack_result(target.cycle.get(), stmt->func, value));
   }
 
  private:
@@ -6425,14 +6787,76 @@ class TaskCodegen : public IRVisitor {
                            members);
   }
 
-  // Values use ordinary OpFunctionParameter slots. An ndarray operand is a
+  // Values use ordinary OpFunctionParameter slots. A resource operand is a
   // declaration path in the enclosing task. The buffer address, offset and
   // shape remain part of the dispatch binding.
   using DescriptorPaths = std::map<int, std::vector<int>>;
   struct FunctionLayout {
     std::vector<SType> value_types;
     std::map<size_t, int> descriptor_operands;
+    std::vector<Stmt *> texture_uses;
+    std::vector<DynamicSharedArray> shared_arrays;
+    size_t open_variants{0};
+    size_t discovered_variants{0};
   };
+
+  // A helper's argument offsets are local to its own ABI. Follow only direct
+  // scalar captures through each call, retaining the existing checked extent
+  // expression until it is relative to the immutable kernel argument image.
+  void bind_function_shared_arrays(FuncCallStmt *call,
+                                   const FunctionLayout &layout) {
+    const auto *source = call->func->args_type;
+    const auto *target = current_function_ ? current_function_->args_type
+                                           : ctx_attribs_->args_type();
+    std::map<uint64_t, uint64_t> offsets;
+    size_t operand = 0;
+    for (int i = 0; i < int(source->elements().size()); ++i) {
+      const auto *type = source->elements()[i].type;
+      if (layout.descriptor_operands.count(operand)) {
+        ++operand;
+      } else if (auto *structure = type->cast<lang::StructType>()) {
+        operand += structure->get_flattened_num_elements();
+      } else if (auto *tensor = type->cast<TensorType>()) {
+        operand += tensor->get_num_elements();
+      } else {
+        auto *arg = call->args.at(operand++)->cast<ArgLoadStmt>();
+        if (type == PrimitiveType::i32 && arg && !arg->is_ptr &&
+            arg->create_load && arg->arg_depth == 0 && arg->arg_id.size() == 1 &&
+            arg->ret_type == PrimitiveType::i32)
+          offsets.emplace(source->get_element_offset({i}),
+                          target->get_element_offset(arg->arg_id));
+      }
+    }
+    auto rebind = [&](uint64_t &offset) {
+      auto it = offsets.find(offset);
+      TI_ERROR_IF(it == offsets.end(),
+                  "Vulkan real_func SharedArray requires immutable scalar captures");
+      offset = it->second;
+    };
+    auto &arrays = current_function_
+                       ? function_layouts_.at(current_function_).shared_arrays
+                       : task_attribs_.model_shared_arrays;
+    for (auto array : layout.shared_arrays) {
+      for (auto &extent : array.extents) {
+        for (auto &offset : extent.offsets)
+          rebind(offset);
+        for (auto &node : extent.program)
+          if (node.is_input())
+            rebind(node.offset);
+      }
+      // One Workgroup variable per declaration in this shader. Every call
+      // must agree on its size, including calls via different parents.
+      auto existing = std::find_if(arrays.begin(), arrays.end(), [&](const auto &a) {
+        return a.allocation_id == array.allocation_id;
+      });
+      if (existing == arrays.end())
+        arrays.push_back(std::move(array));
+      else
+        TI_ERROR_IF(!(*existing == array),
+                    "Conflicting real_func SharedArray bindings");
+    }
+  }
+
   SType function_result_type(const Function *function) {
     return function->rets.empty() ? ir_->void_type() : ir_->value_type(function->ret_type);
   }
@@ -6452,20 +6876,121 @@ class TaskCodegen : public IRVisitor {
                                           const DescriptorPaths &caller) {
     DescriptorPaths bindings;
     for (const auto &[operand, parameter] : layout.descriptor_operands) {
-      auto *origin = call->args.at(operand)->cast<ArgLoadStmt>();
+      auto *arg = call->args.at(operand);
       const auto &formal = call->func->parameter_list.at(parameter);
-      TI_ERROR_IF(
-          !irpass::analysis::whole_ndarray_argument(formal, origin),
-          "SPIR-V array function arguments require matching whole ndarray bindings");
+      ArgLoadStmt *origin = nullptr;
+      if (formal.ptype == ParameterType::kNdarray) {
+        origin = arg->cast<ArgLoadStmt>();
+        TI_ERROR_IF(
+            !irpass::analysis::whole_ndarray_argument(formal, origin),
+            "SPIR-V array function arguments require matching whole ndarray bindings");
+      } else if (formal.ptype == ParameterType::kAccelerationStructure) {
+        auto *ptr = arg->cast<AccelerationStructurePtrStmt>();
+        TI_ERROR_IF(!ptr, "Expected a bound acceleration structure");
+        origin = ptr->arg_load_stmt->as<ArgLoadStmt>();
+      } else {
+        auto *ptr = arg->cast<TexturePtrStmt>();
+        bool storage = formal.ptype == ParameterType::kRWTexture;
+        TI_ERROR_IF(!ptr || ptr->collection_capacity || ptr->is_storage != storage ||
+                        ptr->dimensions != formal.total_dim ||
+                        (storage && (ptr->format != formal.format ||
+                                     ptr->lod != formal.texture_lod)),
+                    "Vulkan real_func requires a matching texture view");
+        origin = ptr->arg_load_stmt->as<ArgLoadStmt>();
+      }
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
   }
 
-  // Vulkan shaders must have an acyclic call graph. A direct tail call
-  // needs no return stack. Prove that the suffix only forwards its results
-  // through new private temporaries, in order, with no pending operations.
-  static bool returns_call_result(FuncCallStmt *call) {
+  // Restore each independent i32 step before executing the original
+  // suffix, including the order of float operations, loads and writes.
+  struct ReturnReplay {
+    struct Step {
+      size_t slot;
+      spv::Op inverse;
+      int32_t amount;
+    };
+    FuncCallStmt *call;
+    std::vector<Step> steps;
+    std::vector<Stmt *> suffix;
+    Value depth, result;
+  };
+
+  static bool plan_return_replay(FuncCallStmt *call,
+                                 const FunctionLayout &layout,
+                                 ReturnReplay &plan) {
+    auto *block = call->parent;
+    if (block->parent_stmt() ||
+        call->args.size() != call->func->parameter_list.size())
+      return false;
+    size_t slot = 0;
+    for (size_t i = 0; i < call->args.size(); ++i) {
+      if (layout.descriptor_operands.count(i))
+        continue;  // The single-state component already proved fixed bindings.
+      Stmt *source = call->args[i];
+      if (auto *op = source->cast<BinaryOpStmt>()) {
+        auto *step = op->rhs->cast<ConstStmt>();
+        if (!step || op->is_bit_vectorized ||
+            op->ret_type != PrimitiveType::i32 ||
+            step->ret_type != PrimitiveType::i32 ||
+            (op->op_type != BinaryOpType::sub &&
+             op->op_type != BinaryOpType::add))
+          return false;
+        const auto amount = step->val.val_int32();
+        if (!amount)
+          return false;
+        const auto inverse =
+            op->op_type == BinaryOpType::sub ? spv::OpIAdd : spv::OpISub;
+        plan.steps.push_back({slot, inverse, amount});
+        source = op->lhs;
+      }
+      auto *arg = source->cast<ArgLoadStmt>();
+      if (!arg || arg->is_ptr || !arg->create_load ||
+          arg->arg_id.size() != 1 || arg->arg_id.front() != int(i))
+        return false;
+      ++slot;
+    }
+    if (plan.steps.empty())
+      return false;
+
+    // No local value or resource read from the descent may leak into a
+    // restored frame. Only argument loads, constants and root addresses can
+    // be rematerialized across the split.
+    plan.call = call;
+    std::unordered_set<Stmt *> available{call};
+    for (size_t i = block->locate(call) + 1; i < block->size(); ++i) {
+      auto *stmt = block->statements[i].get();
+      if (stmt->is_container_statement() || stmt->is<DynamicSharedPtrStmt>() ||
+          (stmt->is<AllocaStmt>() && stmt->as<AllocaStmt>()->is_shared))
+        return false;
+      for (int j = 0; j < stmt->num_operands(); ++j) {
+        auto *input = stmt->operand(j);
+        if (!input || !available.insert(input).second)
+          continue;
+        if (!input->is<ArgLoadStmt>() && !input->is<ConstStmt>() &&
+            !input->is<GetRootStmt>())
+          return false;
+        plan.suffix.push_back(input);
+      }
+      plan.suffix.push_back(stmt);
+      available.insert(stmt);
+      if (stmt->is<ReturnStmt>())
+        return true;
+    }
+    return call->func->rets.empty();  // Implicit void return.
+  }
+
+  struct ReturnFold {
+    std::unique_ptr<ReturnReplay> replay;
+    spv::Op op{spv::OpNop};
+    std::unordered_map<FuncCallStmt *, Stmt *> operands;
+  };
+
+  // A recursive edge may forward its results through private temporaries or
+  // combine one i32 result with an immutable scalar. All edges must use the
+  // same associative operation. Never reorder floating point or memory effects.
+  static bool returns_call_result(FuncCallStmt *call, ReturnFold &fold) {
     auto *block = call->parent;
     for (auto *parent = block->parent_stmt(); parent;
          parent = parent->parent->parent_stmt()) {
@@ -6473,51 +6998,171 @@ class TaskCodegen : public IRVisitor {
         return false;  // Cannot branch out of an enclosing SPIR-V loop.
     }
     std::unordered_map<Stmt *, int> result;
-    std::unordered_set<Stmt *> slots;
-    for (size_t i = block->locate(call) + 1; i < block->size(); ++i) {
-      auto *stmt = block->statements[i].get();
-      if (auto *slot = stmt->cast<AllocaStmt>(); slot && !slot->is_shared) {
-        slots.insert(slot);
-      } else if (auto *element = stmt->cast<GetElementStmt>()) {
-        if (element->src != call || element->index.size() != 1)
-          return false;
-        result[stmt] = element->index[0];
-      } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
-        if (!result.count(load->src))
-          return false;
-        result[stmt] = result.at(load->src);
-      } else if (auto *store = stmt->cast<LocalStoreStmt>()) {
-        if (!slots.count(store->dest) || !result.count(store->val) ||
-            store->dest->ret_type.ptr_removed() != store->val->ret_type)
-          return false;
-        result[store->dest] = result.at(store->val);
-      } else if (auto *ret = stmt->cast<ReturnStmt>()) {
-        if (ret->values.size() != call->func->rets.size())
-          return false;
-        for (size_t j = 0; j < ret->values.size(); ++j) {
-          auto value = result.find(ret->values[j]);
-          if (value == result.end() || value->second != static_cast<int>(j))
+    constexpr int combined = -1;
+    auto *start = static_cast<Stmt *>(call);
+    while (block) {
+      for (size_t i = block->locate(start) + 1; i < block->size(); ++i) {
+        auto *stmt = block->statements[i].get();
+        if (auto *slot = stmt->cast<AllocaStmt>(); slot && !slot->is_shared)
+          continue;
+        if (auto *element = stmt->cast<GetElementStmt>()) {
+          if (element->src != call || element->index.size() != 1)
             return false;
+          result[stmt] = element->index[0];
+        } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
+          if (!result.count(load->src))
+            return false;
+          result[stmt] = result.at(load->src);
+        } else if (auto *store = stmt->cast<LocalStoreStmt>()) {
+          auto *slot = store->dest->cast<AllocaStmt>();
+          if (!slot || slot->is_shared || !result.count(store->val) ||
+              slot->ret_type.ptr_removed() != store->val->ret_type)
+            return false;
+          result[slot] = result.at(store->val);
+        } else if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+          if (arg->is_ptr || !arg->create_load)
+            return false;
+        } else if (auto *binary = stmt->cast<BinaryOpStmt>()) {
+          if (call->func->rets.size() != 1 || binary->ret_type != PrimitiveType::i32 ||
+              binary->is_bit_vectorized || fold.operands.count(call))
+            return false;
+          auto *value = binary->lhs;
+          auto *other = binary->rhs;
+          if (!result.count(value))
+            std::swap(value, other);
+          if (!result.count(value) || result.at(value) != 0 ||
+              value->ret_type != PrimitiveType::i32 ||
+              other->ret_type != PrimitiveType::i32)
+            return false;
+          auto *arg = other->cast<ArgLoadStmt>();
+          if (!other->is<ConstStmt>() &&
+              (!arg || arg->is_ptr || !arg->create_load || arg->arg_id.size() != 1))
+            return false;
+          spv::Op op;
+          switch (binary->op_type) {
+            case BinaryOpType::add:
+              op = spv::OpIAdd;
+              break;
+            case BinaryOpType::mul:
+              op = spv::OpIMul;
+              break;
+            case BinaryOpType::bit_xor:
+              op = spv::OpBitwiseXor;
+              break;
+            default:
+              return false;
+          }
+          if (fold.op != spv::OpNop && fold.op != op)
+            return false;
+          fold.op = op;
+          fold.operands.emplace(call, other);
+          result[stmt] = combined;
+        } else if (auto *ret = stmt->cast<ReturnStmt>()) {
+          if (ret->values.size() != call->func->rets.size())
+            return false;
+          for (size_t j = 0; j < ret->values.size(); ++j) {
+            auto value = result.find(ret->values[j]);
+            const int expected = fold.operands.count(call) ? combined : int(j);
+            if (value == result.end() || value->second != expected)
+              return false;
+          }
+          return true;
+        } else if (!stmt->is<ConstStmt>()) {
+          return false;
         }
-        return true;
-      } else {
-        return false;
       }
+      // A branch can assign a private result returned by its parent block.
+      start = block->parent_stmt();
+      block = start ? start->parent : nullptr;
     }
-    return false;
+    return call->func->rets.empty();
   }
 
-  bool emit_function_units(IRNode *root,
-                           const DescriptorPaths &caller = {},
-                           Function *owner = nullptr) {
-    bool tail = false;
+  // Discover strongly connected components over actual descriptor variants.
+  // Finished callees have a symbol. Only edges to still-open variants must
+  // satisfy the recursive return proof.
+  // A cycle has a single SPIR-V signature. Allocate one slot per occurrence
+  // of each scalar type up to the maximum used by any member. Descriptors
+  // remain paths into the original task and never occupy value slots.
+  struct CycleLayout {
+    std::vector<SType> types;
+    std::map<Function *, std::vector<size_t>> lanes;
+    std::map<uint32_t, uint32_t> results;
+    Value empty_result;
+  };
+
+  std::shared_ptr<CycleLayout> cycle_layout(size_t first) {
+    auto *root = pending_functions_[first]->first.first;
+    const auto &parameters = function_layouts_.at(root).value_types;
+    const auto result = function_result_type(root);
+    bool inputs_differ = false, results_differ = false;
+    for (size_t i = first + 1; i < pending_functions_.size(); ++i) {
+      auto *fn = pending_functions_[i]->first.first;
+      const auto &args = function_layouts_.at(fn).value_types;
+      inputs_differ |= !std::equal(parameters.begin(), parameters.end(),
+                                   args.begin(), args.end(),
+                                   [](auto &a, auto &b) { return a.id == b.id; });
+      results_differ |= function_result_type(fn).id != result.id;
+    }
+    if (!inputs_differ && !results_differ)
+      return nullptr;
+    auto layout = std::make_shared<CycleLayout>();
+    std::map<std::pair<uint32_t, size_t>, size_t> slots;
+    std::vector<SType> results;
+    for (size_t i = first; i < pending_functions_.size(); ++i) {
+      auto *fn = pending_functions_[i]->first.first;
+      auto [it, fresh] = layout->lanes.try_emplace(fn);
+      if (!fresh)
+        continue;
+      std::map<uint32_t, size_t> used;
+      for (auto &type : function_layouts_.at(fn).value_types) {
+        auto key = std::make_pair(type.id, used[type.id]++);
+        auto [slot, added] = slots.try_emplace(key, layout->types.size());
+        if (added)
+          layout->types.push_back(type);
+        it->second.push_back(slot->second);
+      }
+      if (results_differ && !fn->rets.empty()) {
+        auto type = function_result_type(fn);
+        if (layout->results.emplace(type.id, results.size()).second)
+          results.push_back(type);
+      }
+    }
+    // Only mixed result layouts need an envelope. The continuation already
+    // identifies the callee, so there is no additional runtime tag.
+    if (results_differ)
+      layout->empty_result = ir_->zero_record(results);
+    return layout;
+  }
+
+  Value unpack_result(const CycleLayout *layout, Function *callee, Value value) {
+    if (!layout || !layout->empty_result.id || callee->rets.empty())
+      return value;
+    auto type = function_result_type(callee);
+    return ir_->make_value(spv::OpCompositeExtract, type, value,
+                           layout->results.at(type.id));
+  }
+
+  struct FunctionUnit {
+    Value symbol;
+    std::shared_ptr<CycleLayout> cycle;
+    size_t position{0};
+    int entry{-1};
+    std::vector<FuncCallStmt *> recursive_edges;
+  };
+  using FunctionUnits =
+      std::map<std::pair<Function *, DescriptorPaths>, FunctionUnit>;
+  using PendingFunction = FunctionUnits::value_type;
+  static constexpr size_t kFinished = std::numeric_limits<size_t>::max();
+
+  size_t emit_function_units(IRNode *root, PendingFunction *owner = nullptr) {
+    size_t low = kFinished;
     auto emit = [&](FuncCallStmt *call) {
-      if (call->func == owner) {
-        TI_ERROR_IF(!returns_call_result(call),
-                    "Vulkan recursive real_func requires a direct tail return");
-        tail = true;
-      } else {
-        emit_function_unit(call, caller);
+      const auto link = emit_function_unit(call, owner);
+      if (link != kFinished) {
+        TI_ASSERT(owner);
+        owner->second.recursive_edges.push_back(call);
+        low = std::min(low, link);
       }
     };
     if (compact_aot_) {
@@ -6531,16 +7176,415 @@ class TaskCodegen : public IRVisitor {
                root, [](Stmt *s) { return s->is<FuncCallStmt>(); }))
         emit(stmt->as<FuncCallStmt>());
     }
-    return tail;
+    return low;
+  }
+
+  // Vulkan shaders cannot contain a cyclic call graph. If a call cannot be
+  // folded or replayed, suspend just the live part of its caller. A state is
+  // either a function entry or the suffix starting after a particular call
+  // with the caller's descriptor bindings. Private arrays belong to one lane.
+  struct FrameColumn {
+    SType type;
+    Value storage;
+  };
+  struct Continuation {
+    size_t owner;
+    FuncCallStmt *call;
+    std::vector<Stmt *> suffix;
+    std::vector<Stmt *> live;
+    std::vector<AllocaStmt *> fresh;
+    std::vector<size_t> loops;
+    std::set<int> arguments;
+    std::vector<FrameColumn> saved;
+    bool emitted{false};
+  };
+  struct CallStack {
+    int capacity{0};  // Zero means the depth counter alone is sufficient.
+    const CycleLayout *cycle{nullptr};
+    Value depth, entry_depth, result;
+    FrameColumn return_pc;
+    std::map<uint32_t, std::vector<FrameColumn>> columns;
+    std::map<Stmt *, SType> array_types;
+    std::vector<Continuation> sites;
+    std::unordered_set<FuncCallStmt *> tail_calls;
+    size_t owner{0};
+    size_t entries{0};
+  };
+
+  static Continuation plan_continuation(size_t owner, FuncCallStmt *call) {
+    Continuation site{owner, call};
+    std::unordered_set<Stmt *> available, used;
+    // On resumption finish the branch we were in, then its enclosing
+    // blocks. In particular, never evaluate a side-effecting guard twice.
+    for (Stmt *at = call; at; at = at->parent->parent_stmt()) {
+      if (at->is<RangeForStmt>() || at->is<WhileStmt>()) {
+        site.loops.push_back(site.suffix.size());
+        site.suffix.push_back(at);
+        if (at->is<RangeForStmt>() && used.insert(at).second)
+          site.live.push_back(at);
+      } else {
+        TI_ERROR_IF(at != call && !at->is<IfStmt>(),
+                    "Vulkan recursive real_func cannot suspend this scope");
+      }
+      bool past = false;
+      for (auto &stmt : at->parent->statements) {
+        if (stmt.get() == at)
+          past = true;
+        else if (past)
+          site.suffix.push_back(stmt.get());
+        else
+          available.insert(stmt.get());
+      }
+    }
+    auto record_argument = [&](Stmt *stmt) {
+      if (auto *arg = stmt->cast<ArgLoadStmt>())
+        site.arguments.insert(arg->arg_id.front());
+    };
+    auto keep = [&](Stmt *input) {
+      if (available.count(input) && used.insert(input).second) {
+        record_argument(input);
+        site.live.push_back(input);
+      }
+    };
+    size_t next_loop = 0;
+    for (size_t index = 0; index < site.suffix.size(); ++index) {
+      auto *stmt = site.suffix[index];
+      // The next iteration defines its own locals, even when a statement
+      // with the same IR identity executed before this call.
+      if (next_loop < site.loops.size() && index == site.loops[next_loop]) {
+        ++next_loop;
+        walk_scope(stmt, [&](Stmt *s) { available.erase(s); });
+      }
+      // Fast lowering may keep temporaries for the callee result or the
+      // return value. If the first use is an unconditional whole-slot
+      // store, recreate the slot without spilling its dead contents.
+      // A store inside a conditional or a loop cannot prove this.
+      if (auto *store = stmt->cast<LocalStoreStmt>()) {
+        auto *slot = store->dest->cast<AllocaStmt>();
+        if (slot && !slot->is_shared && !used.count(slot) &&
+            slot->ret_type.ptr_removed()->is<PrimitiveType>() &&
+            slot->ret_type.ptr_removed() == store->val->ret_type &&
+            available.erase(slot)) {
+          site.fresh.push_back(slot);
+        }
+      }
+      walk_scope(stmt, [&](Stmt *user) {
+        record_argument(user);
+        for (auto *input : user->get_operands()) {
+          if (!available.count(input))
+            continue;
+          // Rebuild a local element address from the saved array and
+          // index. A pointer into the child's storage must never escape.
+          if (auto *ptr = input->cast<MatrixPtrStmt>();
+              ptr && ptr->origin->is<AllocaStmt>()) {
+            keep(ptr->origin);
+            keep(ptr->offset);
+          }
+          keep(input);
+        }
+      });
+      // A return in a branch also ends its enclosing block on this path.
+      // Inside loops keep the bounds and state used to reconstruct the loop.
+      if (next_loop == site.loops.size() && stmt->is<ReturnStmt>())
+        break;
+    }
+    return site;
+  }
+
+  FrameColumn frame_column(SType type, int capacity) {
+    TI_ASSERT(capacity > 0);
+    return {type, ir_->alloca_variable(ir_->get_array_type(type, capacity))};
+  }
+
+  Value frame_address(const FrameColumn &column, Value index) {
+    auto ptr = ir_->get_pointer_type(column.type, spv::StorageClassFunction);
+    return ir_->make_value(spv::OpAccessChain, ptr, column.storage, index);
+  }
+
+  static bool rematerialize(Stmt *s) {
+    if (auto *ptr = s->cast<MatrixPtrStmt>())
+      return ptr->origin->is<AllocaStmt>();
+    return s->is<ConstStmt>() || s->is<ArgLoadStmt>() || s->is<GetRootStmt>();
+  }
+
+  // Private return values use the callable's logical shape, without the
+  // padding of the host argument buffer. Round narrow scalars up to a word.
+  static size_t frame_value_bytes(DataType type) {
+    if (auto *structure = type->cast<lang::StructType>()) {
+      size_t total = 0;
+      for (const auto &member : structure->elements())
+        total += frame_value_bytes(member.type);
+      return total;
+    }
+    if (auto *tensor = type->cast<TensorType>())
+      return size_t(tensor->get_num_elements()) *
+             frame_value_bytes(tensor->get_element_type());
+    TI_ERROR_IF(!type->is<PrimitiveType>() || data_type_size(type) <= 0,
+                "Cannot size Vulkan real_func frame value of type {}",
+                type->to_string());
+    return std::max(4, data_type_size(type));
+  }
+
+  // Estimate the private columns before declaring any OpTypeArray. A
+  // single continuation has an implicit return address. Scalar columns
+  // are shared by type across sites. Charge aggregates separately since
+  // even matching array shapes can have distinct SPIR-V type IDs.
+  int frame_capacity(const CallStack &stack, size_t first) const {
+    constexpr size_t target_bytes = 4096;
+    constexpr size_t min_depth = 64;
+    size_t bytes = stack.sites.size() > 1 ? 4 : 0;
+    std::map<const Type *, size_t> peak;
+    for (const auto &site : stack.sites) {
+      std::map<const Type *, size_t> used;
+      auto account = [&](DataType dt) {
+        if (dt->is<PrimitiveType>() && data_type_size(dt) > 0) {
+          if (++used[dt] <= peak[dt])
+            return;
+          peak[dt] = used[dt];
+        } else if (!vulkan_stack_limit_ && !dt->is<TensorType>()) {
+          // Preserve the conservative default for compound returns.
+          bytes = target_bytes;
+          return;
+        }
+        bytes += frame_value_bytes(dt);
+      };
+      const auto &[fn, bindings] = pending_functions_[first + site.owner]->first;
+      for (int arg : site.arguments)
+        if (!bindings.count(arg))
+          account(fn->args_type->elements()[arg].type);
+      for (auto *s : site.live) {
+        if (rematerialize(s))
+          continue;
+        if (s->is<RangeForStmt>())
+          account(PrimitiveType::i32);
+        else
+          account(s->ret_type.ptr_removed());
+      }
+    }
+    if (!bytes)
+      return 0;
+    if (!vulkan_stack_limit_)
+      return int(std::max(min_depth, target_bytes / bytes));
+    TI_ERROR_IF(bytes > vulkan_stack_limit_,
+                "vulkan_stack_limit={} bytes cannot hold one real_func "
+                "frame ({} bytes required)", vulkan_stack_limit_, bytes);
+    return int(vulkan_stack_limit_ / bytes);
+  }
+
+  void check_frame_capacity(const CallStack &stack, Value depth) {
+    auto type = ir_->i32_type();
+    auto full = ir_->new_label(), push = ir_->new_label();
+    auto limit = ir_->int_immediate_number(type, stack.capacity);
+    auto room = ir_->lt(depth, limit);
+    ir_->make_inst(spv::OpSelectionMerge, push, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, room, push, full);
+    ir_->start_label(full);
+    record_capacity_overflow(0, nullptr, SparseOverflowKind::CallStack,
+                             stack.capacity);
+    if (stack.cycle && stack.cycle->empty_result.id) {
+      ir_->make_inst(spv::OpReturnValue, stack.cycle->empty_result);
+    } else if (current_function_->rets.empty()) {
+      ir_->make_inst(spv::OpReturn);
+    } else {
+      std::vector<SType> types;
+      flatten_function_types(current_function_->ret_type, types);
+      std::vector<Value> zeros;
+      for (auto t : types)
+        zeros.push_back(ir_->get_zero(t));
+      size_t index = 0;
+      ir_->make_inst(spv::OpReturnValue,
+                     compose_function_value(current_function_->ret_type, zeros, index));
+    }
+    ir_->start_label(push);
+  }
+
+  void suspend_call(FuncCallStmt *call) {
+    auto &loop = *tail_loop_;
+    auto &stack = *loop.stack;
+    auto site = std::find_if(stack.sites.begin(), stack.sites.end(),
+                             [&](const auto &s) {
+                               return s.owner == stack.owner && s.call == call;
+                             });
+    TI_ASSERT(site != stack.sites.end());
+    site->emitted = true;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    if (stack.capacity)
+      check_frame_capacity(stack, depth);
+    if (stack.sites.size() > 1) {
+      const auto pc = stack.entries + (site - stack.sites.begin());
+      ir_->store_variable(frame_address(stack.return_pc, depth),
+                          ir_->int_immediate_number(ir_->i32_type(), int(pc)));
+    }
+    // Each depth has exactly one continuation. Sites reuse columns of
+    // identical SPIR-V type, even when their live values are unrelated.
+    std::map<uint32_t, size_t> used;
+    site->saved.clear();
+    auto save = [&](Value value) {
+      auto &columns = stack.columns[value.stype.id];
+      auto index = used[value.stype.id]++;
+      if (index == columns.size())
+        columns.push_back(frame_column(value.stype, stack.capacity));
+      site->saved.push_back(columns[index]);
+      ir_->store_variable(frame_address(columns[index], depth), value);
+    };
+    for (int arg : site->arguments)
+      if (!function_descriptors_.count(arg))
+        save(function_arguments_.at(arg));
+    for (auto *s : site->live) {
+      if (rematerialize(s))
+        continue;
+      Value value;
+      if (auto *slot = s->cast<AllocaStmt>()) {
+        auto dt = slot->ret_type.ptr_removed();
+        TI_ERROR_IF(slot->is_shared ||
+                        !(dt->is<PrimitiveType>() || dt->is<TensorType>()),
+                    "Vulkan recursive real_func requires private local storage across a call");
+        if (auto it = local_values_.find(slot); it != local_values_.end()) {
+          value = it->second;
+        } else {
+          auto type = dt->is<TensorType>() ? stack.array_types.at(slot)
+                                          : ir_->get_primitive_type(dt);
+          value = ir_->load_variable(ir_->query_value(slot->raw_name()), type);
+        }
+      } else {
+        value = ir_->query_value(s->raw_name());
+        TI_ERROR_IF(value.stype.flag == TypeKind::kPtr,
+                    "Vulkan recursive real_func cannot suspend a pointer");
+      }
+      save(value);
+    }
+    ir_->store_variable(stack.depth, ir_->add(depth, ir_->const_i32_one_));
+  }
+
+  void return_to_caller(Value value) {
+    auto &loop = *tail_loop_;
+    auto &stack = *loop.stack;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    if (stack.cycle && stack.cycle->empty_result.id) {
+      auto empty = stack.cycle->empty_result;
+      value = value.id ? ir_->make_value(spv::OpCompositeInsert, empty.stype, value,
+                                         empty, stack.cycle->results.at(value.stype.id))
+                       : empty;
+    }
+    auto done = ir_->new_label(), pop = ir_->new_label();
+    auto empty = ir_->eq(depth, ir_->const_i32_zero_);
+    ir_->make_inst(spv::OpSelectionMerge, pop, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, empty, done, pop);
+    ir_->start_label(done);
+    if (value.id)
+      ir_->make_inst(spv::OpReturnValue, value);
+    else
+      ir_->make_inst(spv::OpReturn);
+    ir_->start_label(pop);
+    if (value.id)
+      ir_->store_variable(stack.result, value);
+    auto index = ir_->sub(depth, ir_->const_i32_one_);
+    ir_->store_variable(stack.depth, index);
+    auto pc = stack.sites.size() > 1
+                  ? ir_->load_variable(frame_address(stack.return_pc, index),
+                                       stack.return_pc.type)
+                  : ir_->int_immediate_number(ir_->i32_type(), int(stack.entries));
+    ir_->store_variable(loop.slots.back(), pc);
+    transfer_frame();
+  }
+
+  void resume_call(const Continuation &site) {
+    auto &stack = *tail_loop_->stack;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    size_t next = 0;
+    auto restore = [&] {
+      const auto &column = site.saved.at(next++);
+      return ir_->load_variable(frame_address(column, depth), column.type);
+    };
+    for (int arg : site.arguments)
+      if (!function_descriptors_.count(arg))
+        function_arguments_.at(arg) = restore();
+    for (auto *slot : site.fresh)
+      slot->accept(this);
+    for (auto *s : site.live) {
+      if (rematerialize(s)) {
+        s->accept(this);
+        continue;
+      }
+      auto value = restore();
+      if (s->is<AllocaStmt>()) {
+        if (auto it = local_values_.find(s); it != local_values_.end()) {
+          it->second = value;
+        } else {
+          auto ptr = ir_->alloca_variable(value.stype);
+          ir_->register_value(s->raw_name(), ptr);
+          ir_->store_variable(ptr, value);
+        }
+      } else {
+        ir_->register_value(s->raw_name(), value);
+      }
+    }
+    auto *callee = site.call->func;
+    if (!callee->rets.empty()) {
+      auto type = stack.cycle && stack.cycle->empty_result.id
+                      ? stack.cycle->empty_result.stype
+                      : function_result_type(callee);
+      auto result = ir_->load_variable(stack.result, type);
+      ir_->register_value(site.call->raw_name(), unpack_result(stack.cycle, callee, result));
+    }
+    resume_suffix(site, site.loops.size());
+  }
+
+  void resume_suffix(const Continuation &site, size_t level) {
+    size_t begin = 0;
+    if (level) {
+      auto index = site.loops.at(level - 1);
+      auto *loop = site.suffix.at(index);
+      auto resume = [&] { resume_suffix(site, level - 1); };
+      if (auto *range = loop->cast<RangeForStmt>())
+        emit_range_loop(range, resume);
+      else
+        emit_while_loop(loop->as<WhileStmt>(), resume);
+      begin = index + 1;
+    }
+    auto end = level < site.loops.size() ? site.loops[level] : site.suffix.size();
+    for (size_t i = begin; i < end && !gen_label_; ++i)
+      site.suffix[i]->accept(this);
   }
 
   struct TailLoop {
+    std::unique_ptr<CallStack> stack;
+    uint32_t symbol_id{0};
     spirv::Label head, again, merge;
     std::vector<Value> slots;
+    ReturnFold fold;
+    Value accumulator;
   };
 
-  void begin_tail_loop(std::vector<Value> &arguments) {
+  void begin_tail_loop(std::vector<Value> &arguments,
+                       ReturnFold fold,
+                       std::unique_ptr<CallStack> stack,
+                       Function *function) {
     auto &loop = tail_loop_.emplace();
+    if (stack) {
+      stack->depth = ir_->alloca_variable(ir_->i32_type());
+      ir_->store_variable(stack->depth, ir_->const_i32_zero_);
+      if (stack->cycle && stack->cycle->empty_result.id)
+        stack->result = ir_->alloca_variable(stack->cycle->empty_result.stype);
+      else if (!function->rets.empty())
+        stack->result = ir_->alloca_variable(function_result_type(function));
+      if (stack->sites.size() > 1)
+        stack->return_pc = frame_column(ir_->i32_type(), stack->capacity);
+      loop.stack = std::move(stack);
+    }
+    loop.fold = std::move(fold);
+    if (auto *plan = loop.fold.replay.get()) {
+      plan->depth = ir_->alloca_variable(ir_->i32_type());
+      ir_->store_variable(plan->depth, ir_->const_i32_zero_);
+      if (!plan->call->func->rets.empty())
+        plan->result = ir_->alloca_variable(function_result_type(plan->call->func));
+    }
+    if (loop.fold.op != spv::OpNop) {
+      auto type = ir_->i32_type();
+      loop.accumulator = ir_->alloca_variable(type);
+      ir_->store_variable(loop.accumulator, ir_->int_immediate_number(
+                                                type, loop.fold.op == spv::OpIMul ? 1 : 0));
+    }
     loop.head = ir_->new_label();
     loop.again = ir_->new_label();
     loop.merge = ir_->new_label();
@@ -6560,8 +7604,13 @@ class TaskCodegen : public IRVisitor {
       arguments[i] = ir_->load_variable(loop.slots[i], arguments[i].stype);
   }
 
-  // Field paths use this task's root bindings. Sparse activation and list
-  // mutation need separate task-level tracking, so only admit dense paths.
+  static bool image_resource(ParameterType type) {
+    return type == ParameterType::kTexture || type == ParameterType::kRWTexture ||
+           type == ParameterType::kAccelerationStructure;
+  }
+
+  // Field paths use this task's root bindings. Pointer recycling is inline
+  // on Vulkan. List generation and traversal still belong to the kernel.
   // A forwarded ndarray must still originate in an explicit parameter.
   static bool unsupported_function_op(Stmt *s, const Function &function) {
     auto array = [&](const std::vector<int> &path) {
@@ -6569,16 +7618,24 @@ class TaskCodegen : public IRVisitor {
              size_t(path[0]) < function.parameter_list.size() &&
              function.parameter_list[path[0]].ptype == ParameterType::kNdarray;
     };
-    auto dense = [](const SNode *node) {
+    auto field_node = [](const SNode *node) {
       return node && (node->type == SNodeType::root ||
                       node->type == SNodeType::dense ||
+                      node->type == SNodeType::pointer ||
+                      node->type == SNodeType::bitmasked ||
+                      node->type == SNodeType::hash ||
+#if defined(TI_VULKAN_DYNAMIC)
+                      node->type == SNodeType::dynamic ||
+#endif
                       node->type == SNodeType::place);
     };
     auto addressable = [&](Stmt *ptr) {
+      if (ptr->is<DynamicSharedPtrStmt>())
+        return true;
       while (auto *component = ptr->cast<MatrixPtrStmt>())
         ptr = component->origin;
       if (auto *field = ptr->cast<GetChStmt>())
-        return dense(field->output_snode);
+        return field_node(field->output_snode);
       if (auto *slot = ptr->cast<AllocaStmt>())
         return slot->is_shared;
       if (auto *address = ptr->cast<ExternalPtrStmt>()) {
@@ -6587,8 +7644,17 @@ class TaskCodegen : public IRVisitor {
       }
       return false;
     };
+    auto resource = [&](const std::vector<int> &path) {
+      return array(path) ||
+             (path.size() == 1 && path[0] >= 0 &&
+              size_t(path[0]) < function.parameter_list.size() &&
+              image_resource(function.parameter_list[path[0]].ptype));
+    };
     if (auto *arg = s->cast<ArgLoadStmt>())
-      return arg->is_ptr && !array(arg->arg_id);
+      return arg->is_ptr && !resource(arg->arg_id);
+    if (s->is<TexturePtrStmt>() || s->is<TextureOpStmt>() ||
+        s->is<AccelerationStructurePtrStmt>())
+      return false;
     // A helper can walk its own serial range. It cannot refer to a
     // caller's offloaded loop index or introduce another parallel task.
     if (auto *index = s->cast<LoopIndexStmt>())
@@ -6597,21 +7663,42 @@ class TaskCodegen : public IRVisitor {
       return !next->scope || !(next->scope->is<RangeForStmt>() ||
                                next->scope->is<WhileStmt>());
     if (auto *root = s->cast<GetRootStmt>())
-      return !dense(root->root());
+      return !field_node(root->root());
     if (auto *lookup = s->cast<SNodeLookupStmt>())
-      return !dense(lookup->snode);
+      return !field_node(lookup->snode);
     if (auto *child = s->cast<GetChStmt>())
-      return !dense(child->input_snode) || !dense(child->output_snode);
+      return !field_node(child->input_snode) || !field_node(child->output_snode);
+    if (auto *op = s->cast<SNodeOpStmt>()) {
+      if (op->op_type == SNodeOpType::length && op->snode->vulkan_runtime_axes)
+        return false;
+#if defined(TI_VULKAN_DYNAMIC)
+      if (op->snode->type == SNodeType::dynamic) {
+        return op->op_type != SNodeOpType::allocate &&
+               op->op_type != SNodeOpType::length &&
+               op->op_type != SNodeOpType::activate &&
+               op->op_type != SNodeOpType::deactivate &&
+               op->op_type != SNodeOpType::is_active;
+      }
+#endif
+      return (op->snode->type != SNodeType::pointer &&
+              op->snode->type != SNodeType::hash &&
+              op->snode->type != SNodeType::bitmasked) ||
+             (op->op_type != SNodeOpType::activate &&
+              op->op_type != SNodeOpType::deactivate &&
+              op->op_type != SNodeOpType::is_active);
+    }
     if (auto *op = s->cast<InternalFuncStmt>()) {
       const auto &name = op->func_name;
       return op->with_runtime_context ||
              !(name == "workgroupBarrier" || name == "workgroupMemoryBarrier" ||
                name == "localInvocationId" || name == "vkGlobalThreadIdx" ||
+               name.rfind("composite_extract_", 0) == 0 ||
+               name.rfind("vulkan_ray_query_", 0) == 0 ||
                name.rfind("subgroup", 0) == 0);
     }
     if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
-      return !array(shape->arg_id);
-    if (s->is<ExternalPtrStmt>())
+      return !resource(shape->arg_id);
+    if (s->is<ExternalPtrStmt>() || s->is<DynamicSharedPtrStmt>())
       return !addressable(s);
     if (auto *load = s->cast<GlobalLoadStmt>())
       return !addressable(load->src);
@@ -6629,17 +7716,16 @@ class TaskCodegen : public IRVisitor {
              s->is<IfStmt>() || s->is<ReturnStmt>());
   }
 
-  void emit_function_unit(FuncCallStmt *invocation,
-                          const DescriptorPaths &caller) {
-    auto *function = invocation->func;
+  FunctionLayout &function_layout(Function *function) {
     auto [iter, inserted] = function_layouts_.try_emplace(function);
     auto &layout = iter->second;
     if (inserted) {
       if (!function->backend_inline()) {
         for (const auto &parameter : function->parameter_list) {
           TI_ERROR_IF(parameter.ptype != ParameterType::kScalar &&
-                          parameter.ptype != ParameterType::kNdarray,
-                      "SPIR-V real_func requires values or whole ndarrays. "
+                          parameter.ptype != ParameterType::kNdarray &&
+                          !image_resource(parameter.ptype),
+                      "SPIR-V real_func requires values or whole resources. "
                       "Use ti.func for other resources.");
         }
         const auto unsupported = irpass::analysis::gather_statements(
@@ -6653,9 +7739,10 @@ class TaskCodegen : public IRVisitor {
       }
       // Decide the physical type before emitting any workgroup load/store.
       // Every descriptor specialization of this body uses the same decision.
-      collect_resource_usage(function->ir.get());
+      layout.texture_uses = collect_resource_usage(function->ir.get());
       for (size_t i = 0; i < function->parameter_list.size(); ++i) {
-        if (function->parameter_list[i].ptype == ParameterType::kNdarray) {
+        auto type = function->parameter_list[i].ptype;
+        if (type == ParameterType::kNdarray || image_resource(type)) {
           auto operand =
               layout.value_types.size() + layout.descriptor_operands.size();
           layout.descriptor_operands.emplace(operand, static_cast<int>(i));
@@ -6665,25 +7752,257 @@ class TaskCodegen : public IRVisitor {
         }
       }
     }
-    auto bindings = call_descriptors(invocation, layout, caller);
-    auto key = std::make_pair(function, bindings);
-    if (function_units_.count(key))
-      return;
-    TI_ERROR_IF(!active_functions_.insert(function).second,
-                "Vulkan recursive real_func cannot form a mutual call cycle");
-    const bool tail = emit_function_units(function->ir.get(), bindings, function);
-    active_functions_.erase(function);
+    return layout;
+  }
+
+  size_t emit_function_unit(FuncCallStmt *invocation, PendingFunction *caller) {
+    auto *function = invocation->func;
+    auto &layout = function_layout(function);
+    const DescriptorPaths empty;
+    const auto &parent = caller ? caller->first.second : empty;
+    auto bindings = call_descriptors(invocation, layout, parent);
+    auto [it, fresh] =
+        function_units_.try_emplace(std::make_pair(function, std::move(bindings)));
+    auto &unit = it->second;
+    if (!fresh)
+      return unit.symbol.id ? kFinished : unit.position;
+
+    // The (function, descriptor paths) key closes both cycles and converging
+    // paths such as f(a,b) -> f(b,b). Charge only newly discovered states
+    // while this function is active. Multiple recursive call sites can
+    // otherwise generate factorially many permutations in one shader.
+    if (!layout.open_variants)
+      layout.discovered_variants = 0;
+    const size_t arity = layout.descriptor_operands.size();
+    ++layout.discovered_variants;
+    TI_ERROR_IF(layout.discovered_variants > 1 + arity * arity,
+                "Vulkan recursive real_func descriptor bindings exceed "
+                "the per-function state budget of {}", 1 + arity * arity);
+    ++layout.open_variants;
+    unit.position = pending_functions_.size();
+    pending_functions_.push_back(&*it);
+    const auto low = emit_function_units(function->ir.get(), &*it);
+    if (low < unit.position)
+      return low;
+    emit_function_component(unit.position);
+    pending_functions_.resize(unit.position);
+    return kFinished;
+  }
+
+  void emit_function_component(size_t first) {
     TI_COMPILE_PROFILER("cpp.compile.spirv.function_body_emit");
-    const auto &parameters = layout.value_types;
-    auto result = function_result_type(function);
-    auto symbol = ir_->new_function(result, parameters);
-    function_units_[std::move(key)] = symbol;
-    auto arguments = ir_->start_function(symbol, result, parameters,
+    auto *function = pending_functions_[first]->first.first;
+    const auto &parameters = function_layouts_.at(function).value_types;
+    const size_t count = pending_functions_.size() - first;
+    auto cycle = count > 1 ? cycle_layout(first) : nullptr;
+    const bool mixed_result = cycle && cycle->empty_result.id;
+    const auto result = mixed_result ? cycle->empty_result.stype
+                                     : function_result_type(function);
+    const bool recursive = !pending_functions_[first]->second.recursive_edges.empty();
+    ReturnFold fold;
+    bool suspend = mixed_result;
+    for (size_t i = first; i < pending_functions_.size(); ++i) {
+      auto &member = *pending_functions_[i];
+      auto *callee = member.first.first;
+      auto &layout = function_layouts_.at(callee);
+      --layout.open_variants;
+      member.second.cycle = cycle;
+      for (auto *call : member.second.recursive_edges) {
+        // An unconditional self-call needs an earlier exit, even in a void
+        // function where falling through the end normally implies a return.
+        auto *block = call->parent;
+        if (!block->parent_stmt() && call->func == callee) {
+          bool exit = false;
+          for (const auto &stmt : block->statements) {
+            if (stmt.get() == call)
+              break;
+            if (irpass::analysis::any_statement(
+                    stmt.get(), [](Stmt *s) { return s->is<ReturnStmt>(); })) {
+              exit = true;
+              break;
+            }
+          }
+          TI_ERROR_IF(!exit, "Vulkan recursive real_func has no exit before "
+                             "its unconditional self-call");
+        }
+        // Descriptor variants share one immutable body and return proof.
+        if (suspend || fold.operands.count(call) || returns_call_result(call, fold))
+          continue;
+        fold = {};
+        fold.replay = std::make_unique<ReturnReplay>();
+        suspend = count != 1 || member.second.recursive_edges.size() != 1 ||
+                  !plan_return_replay(call, layout, *fold.replay);
+      }
+    }
+
+    // A single body keeps its original ABI. A cycle adds one private selector
+    // and shares one set of parallel-assignment slots across all its entries.
+    std::vector<SType> dispatch;
+    if (count > 1) {
+      dispatch = cycle ? cycle->types : parameters;
+      dispatch.push_back(ir_->i32_type());
+    }
+    const auto &types = count > 1 ? dispatch : parameters;
+    auto symbol = ir_->new_function(result, types);
+    if (compact_aot_ && !recursive && !function->backend_inline() &&
+        function->func_key.func_name.rfind("$ti.value.", 0) == 0)
+      ir_->debug_name(spv::OpName, symbol, function->func_key.func_name);
+    auto arguments = ir_->start_function(symbol, result, types,
                                          function->backend_inline());
-    if (tail)
-      begin_tail_loop(arguments);
+    if (recursive) {
+      std::unique_ptr<CallStack> stack;
+      if (suspend) {
+        fold = {};
+        stack = std::make_unique<CallStack>();
+        stack->entries = count;
+        stack->cycle = cycle.get();
+        for (size_t i = 0; i < count; ++i) {
+          auto &member = *pending_functions_[first + i];
+          auto caller_type = function_result_type(member.first.first);
+          for (auto *call : member.second.recursive_edges) {
+            // A sibling may need a frame, but forwarding the same result
+            // directly can reuse the current caller's continuation. A fold
+            // still has arithmetic to do and must resume in this mode.
+            ReturnFold proof;
+            if (function_result_type(call->func).id == caller_type.id &&
+                returns_call_result(call, proof) && proof.operands.empty()) {
+              stack->tail_calls.insert(call);
+            } else {
+              stack->sites.push_back(plan_continuation(i, call));
+            }
+          }
+        }
+        stack->capacity = frame_capacity(*stack, first);
+        if (count == 1)
+          arguments.push_back(ir_->const_i32_zero_);
+      }
+      begin_tail_loop(arguments, std::move(fold), std::move(stack), function);
+      tail_loop_->symbol_id = symbol.id;
+    }
+    std::vector<spirv::Label> cases;
+    spirv::Label merge;
+    for (size_t i = 0; i < count; ++i) {
+      auto &unit = pending_functions_[first + i]->second;
+      unit.symbol = symbol;
+      if (count > 1)
+        unit.entry = static_cast<int>(i);
+    }
+    auto *stack = suspend ? tail_loop_->stack.get() : nullptr;
+    if (stack)
+      stack->entry_depth = ir_->load_variable(stack->depth, ir_->i32_type());
+    const size_t states = count + (stack ? stack->sites.size() : 0);
+    if (states > 1) {
+      for (size_t i = 0; i < states; ++i)
+        cases.push_back(ir_->new_label());
+      merge = ir_->new_label();
+      std::vector<uint32_t> targets;
+      for (uint32_t i = 0; i < cases.size(); ++i) {
+        targets.push_back(i);
+        targets.push_back(cases[i].id);
+      }
+      ir_->make_inst(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+      ir_->make_inst(spv::OpSwitch, arguments.back(), merge, targets);
+      arguments.pop_back();
+    }
+    for (size_t i = 0; i < states; ++i) {
+      if (states > 1) {
+        ir_->start_label(cases[i]);
+        ir_->clear_statement_values();
+      }
+      const auto *site = i < count ? nullptr : &stack->sites[i - count];
+      // Fast compilation can retain dead statements after a return.
+      if (site && !site->emitted) {
+        ir_->make_inst(spv::OpUnreachable);
+        continue;
+      }
+      const size_t owner = site ? site->owner : i;
+      if (stack)
+        stack->owner = owner;
+      const auto &[callee, paths] = pending_functions_[first + owner]->first;
+      if (cycle) {
+        std::vector<Value> inputs;
+        for (auto index : cycle->lanes.at(callee))
+          inputs.push_back(arguments[index]);
+        begin_function_body(callee, paths, inputs);
+      } else {
+        begin_function_body(callee, paths, arguments);
+      }
+      if (site)
+        resume_call(*site);
+      else
+        callee->ir->accept(this);
+      end_function_body(callee);
+    }
+    if (states > 1) {
+      ir_->start_label(merge);
+      ir_->make_inst(spv::OpUnreachable);
+    }
+    if (recursive) {
+      ir_->start_label(tail_loop_->again);
+      ir_->make_inst(spv::OpBranch, tail_loop_->head);
+      ir_->start_label(tail_loop_->merge);
+      if (tail_loop_->fold.replay)
+        emit_return_replay(function, pending_functions_[first]->first.second, arguments);
+      else
+        ir_->make_inst(spv::OpUnreachable);
+      tail_loop_.reset();
+    }
+    ir_->make_inst(spv::OpFunctionEnd);
+  }
+
+  // The descent exits with the terminating frame's arguments and value.
+  // Restore one caller at a time. The suffix consumes the previous result
+  // just as it would after an ordinary function call.
+  void emit_return_replay(Function *function, const DescriptorPaths &bindings,
+                          const std::vector<Value> &arguments) {
+    auto &loop = *tail_loop_;
+    auto &plan = *loop.fold.replay;
+    const auto head = ir_->new_label();
+    const auto body = ir_->new_label();
+    const auto done = ir_->new_label();
+    loop.merge = ir_->new_label();
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(head);
+    auto type = ir_->i32_type();
+    auto depth = ir_->load_variable(plan.depth, type);
+    auto more = ir_->ne(depth, ir_->const_i32_zero_);
+    ir_->make_inst(spv::OpLoopMerge, done, loop.merge, spv::LoopControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, more, body, done);
+    ir_->start_label(body);
+    ir_->store_variable(plan.depth, ir_->sub(depth, ir_->const_i32_one_));
+    for (const auto &step : plan.steps) {
+      auto slot = loop.slots[step.slot];
+      auto current = ir_->load_variable(slot, type);
+      auto amount = ir_->int_immediate_number(type, step.amount);
+      ir_->store_variable(slot, ir_->make_value(step.inverse, type, current, amount));
+    }
+    std::vector<Value> frame;
+    for (size_t i = 0; i < arguments.size(); ++i)
+      frame.push_back(ir_->load_variable(loop.slots[i], arguments[i].stype));
+
+    ir_->clear_statement_values();
+    begin_function_body(function, bindings, frame);
+    const auto result = function_result_type(function);
+    if (!function->rets.empty())
+      ir_->register_value(plan.call->raw_name(),
+                          ir_->load_variable(plan.result, result));
+    for (auto *stmt : plan.suffix)
+      stmt->accept(this);
+    end_function_body(function);
+    ir_->start_label(loop.merge);
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(done);
+    if (function->rets.empty())
+      ir_->make_inst(spv::OpReturn);
+    else
+      ir_->make_inst(spv::OpReturnValue, ir_->load_variable(plan.result, result));
+  }
+
+  void begin_function_body(Function *function,
+                           const DescriptorPaths &bindings,
+                           const std::vector<Value> &arguments) {
     current_function_ = function;
-    function_descriptors_ = std::move(bindings);
+    function_descriptors_ = bindings;
     size_t index = 0;
     function_arguments_.resize(function->parameter_list.size());
     for (size_t i = 0; i < function_arguments_.size(); ++i) {
@@ -6692,21 +8011,24 @@ class TaskCodegen : public IRVisitor {
             function->args_type->elements()[i].type, arguments, index);
     }
     TI_ASSERT(index == arguments.size());
-    function->ir->accept(this);
-    if (!gen_label_ && function->rets.empty()) {
+  }
+
+  void finish_void_function() {
+    if (tail_loop_ && tail_loop_->stack)
+      return_to_caller({});
+    else if (tail_loop_ && tail_loop_->fold.replay)
+      ir_->make_inst(spv::OpBranch, tail_loop_->merge);
+    else
       ir_->make_inst(spv::OpReturn);
-      gen_label_ = true;
-    }
+    gen_label_ = true;
+  }
+
+  void end_function_body(Function *function) {
+    if (!gen_label_ && function->rets.empty())
+      finish_void_function();
     TI_ASSERT_INFO(gen_label_, "SPIR-V value helper must end with a return");
-    if (tail) {
-      ir_->start_label(tail_loop_->again);
-      ir_->make_inst(spv::OpBranch, tail_loop_->head);
-      // All exits return directly. A structured loop still needs a merge.
-      ir_->start_label(tail_loop_->merge);
-      ir_->make_inst(spv::OpUnreachable);
-      tail_loop_.reset();
-    }
-    ir_->make_inst(spv::OpFunctionEnd);
+    TI_ERROR_IF(tail_loop_ && !function_layouts_.at(function).shared_arrays.empty(),
+                "Recursive real_func cannot rebind model-sized SharedArray");
     current_function_ = nullptr;
     function_descriptors_.clear();
     function_arguments_.clear();
@@ -7541,9 +8863,16 @@ class TaskCodegen : public IRVisitor {
     };
     for (auto *sn : path) total_cells *= scan_extent(sn);
 
-    task_attribs_.advisory_total_num_threads = (int)total_cells;
+    // A fixed dispatch walks the actual slot table, ignoring its optional
+    // dimension trailer. The number of slots need not match the witness.
+    const auto layout = grid_layout(path.front());
+    const bool variable_block = n > 1 && !layout.blocks.empty();
+    const bool runtime_axes = layout.pointer_axes || variable_block;
+    constexpr int grid_stride = 32 * 128;
+    task_attribs_.advisory_total_num_threads =
+        runtime_axes ? grid_stride : (int)total_cells;
     task_attribs_.advisory_num_threads_per_group =
-        std::min<int>(128, (int)total_cells);
+        std::min(128, task_attribs_.advisory_total_num_threads);
     if (task_attribs_.advisory_num_threads_per_group == 0) {
       task_attribs_.advisory_num_threads_per_group = 1;
     }
@@ -7576,15 +8905,40 @@ class TaskCodegen : public IRVisitor {
     };
 
     auto gid = ir_->cast(u32_t, ir_->get_global_invocation_id(0));
-    auto num_cells_const = ir_->uint_immediate_number(u32_t, total_cells);
+    auto limit = ir_->uint_immediate_number(u32_t, total_cells);
+    spirv::Label head, next;
+    spirv::Value cursor;
+    if (runtime_axes) {
+      auto slots = ir_->grid_buffer_length(level_buffer(0));
+      if (auto words = layout.words)
+        slots = ir_->sub(slots, ir_->uint_immediate_number(u32_t, words));
+      if (variable_block) {
+        limit = slots;
+        for (int k = 1; k < n; ++k)
+          limit = ir_->mul(limit, block_cells(path[k]));
+      } else {
+        limit = ir_->mul(slots, ir_->uint_immediate_number(
+            u32_t, total_cells / scan_extent(path.front())));
+      }
+      cursor = ir_->alloca_variable(u32_t);
+      ir_->store_variable(cursor, gid);
+      head = ir_->new_label();
+      next = ir_->new_label();
+      ir_->make_inst(spv::OpBranch, head);
+      ir_->start_label(head);
+      gid = ir_->load_variable(cursor, u32_t);
+    }
 
     // if (gid < total_cells) { ... }
     spirv::Label in_bounds = ir_->new_label();
     spirv::Label after_bounds = ir_->new_label();
     auto in_bounds_cond = ir_->make_value(spv::OpULessThan, ir_->bool_type(),
-                                          gid, num_cells_const);
-    ir_->make_inst(spv::OpSelectionMerge, after_bounds,
-                   spv::SelectionControlMaskNone);
+                                          gid, limit);
+    if (runtime_axes)
+      ir_->make_inst(spv::OpLoopMerge, after_bounds, next, spv::LoopControlMaskNone);
+    else
+      ir_->make_inst(spv::OpSelectionMerge, after_bounds,
+                     spv::SelectionControlMaskNone);
     ir_->make_inst(spv::OpBranchConditional, in_bounds_cond, in_bounds,
                    after_bounds);
     ir_->start_label(in_bounds);
@@ -7599,8 +8953,17 @@ class TaskCodegen : public IRVisitor {
     for (int k = n - 2; k >= 0; --k) acc[k] = acc[k + 1] * shape[k + 1];
 
     std::vector<spirv::Value> i_path(n);
-    for (int k = 0; k < n; ++k) {
-      if (shape[k] == 1) {
+    if (variable_block) {
+      auto flat = gid;
+      for (int k = n - 1; k > 0; --k) {
+        const auto count = block_cells(path[k]);
+        i_path[k] = ir_->make_value(spv::OpUMod, u32_t, flat, count);
+        flat = ir_->make_value(spv::OpUDiv, u32_t, flat, count);
+      }
+      i_path[0] = flat;
+    }
+    for (int k = 0; !variable_block && k < n; ++k) {
+      if (shape[k] == 1 && !(runtime_axes && k == 0)) {
         // Single-cell container -- index is always 0. Forcing the constant
         // here matters because the mod-by-1 elision would otherwise leak
         // bits from `gid` into bit-position / word-index math downstream.
@@ -7612,8 +8975,9 @@ class TaskCodegen : public IRVisitor {
         v = ir_->make_value(spv::OpUDiv, u32_t, v,
                             ir_->uint_immediate_number(u32_t, acc[k]));
       }
-      v = ir_->make_value(spv::OpUMod, u32_t, v,
-                          ir_->uint_immediate_number(u32_t, shape[k]));
+      if (!runtime_axes || k != 0)
+        v = ir_->make_value(spv::OpUMod, u32_t, v,
+                            ir_->uint_immediate_number(u32_t, shape[k]));
       i_path[k] = v;
     }
     std::vector<spirv::Value> coord_path = i_path;
@@ -7680,6 +9044,10 @@ class TaskCodegen : public IRVisitor {
             ir_->uint_immediate_number(u32_t, 0),
             ir_->uint_immediate_number(u32_t, 1));
         active = ir_->make_value(spv::OpBitwiseAnd, u32_t, active, bit);
+        if (variable_block) {
+          addr = block_address(path[k], slot_value);
+          continue;
+        }
         // effective_slot = (slot == 0) ? 0 : slot - 1; clamp avoids OOB on
         // inactive cells (the `active` bit will gate the listgen write).
         auto slot_minus_one =
@@ -7688,10 +9056,7 @@ class TaskCodegen : public IRVisitor {
             spv::OpSelect, u32_t, is_zero,
             ir_->uint_immediate_number(u32_t, 0), slot_minus_one);
       } else if (path[k]->type == SNodeType::bitmasked) {
-        auto mask_area_offset_const = ir_->uint_immediate_number(
-            u32_t,
-            (uint32_t)(desc_k.cell_stride * path[k]->num_cells_per_container));
-        auto mask_area = ir_->add(addr, mask_area_offset_const);
+        auto mask_area = ir_->add(addr, mask_offset(desc_k));
         auto word_idx = ir_->make_value(
             spv::OpShiftRightLogical, u32_t, i_path[k],
             ir_->uint_immediate_number(u32_t, 5));
@@ -7742,8 +9107,7 @@ class TaskCodegen : public IRVisitor {
 #endif
 
       if (k < n - 1) {
-        auto cell_stride_v =
-            ir_->uint_immediate_number(u32_t, (uint32_t)desc_k.cell_stride);
+        auto cell_stride_v = cell_stride(desc_k);
         if (path_k_is_pointer) {
           // Pool jump: addr = pool_offset + effective_slot * cell_stride.
           // The pointer SNode has a single child whose mem_offset is 0 in
@@ -7795,6 +9159,21 @@ class TaskCodegen : public IRVisitor {
     // byte-equivalent to the pre-§16.12 emission (modulo cache-key
     // changes which already invalidate old artifacts).
     auto compute_flat_global = [&]() -> spirv::Value {
+      if ((layout.pointer_axes >> 1) || variable_block) {
+        // grid_coordinate() decodes local *logical* indices. Most layouts
+        // already scan that order, but hash buckets must become their keys.
+        if (std::none_of(path.begin(), path.end(), [](const SNode *sn) {
+              return sn->type == SNodeType::hash;
+            }))
+          return gid;
+        auto flat = coord_path.front();
+        for (int k = 1; k < n; ++k) {
+          const auto extent = ir_->uint_immediate_number(
+              u32_t, path[k]->num_cells_per_container);
+          flat = ir_->add(ir_->mul(flat, extent), coord_path[k]);
+        }
+        return flat;
+      }
       bool path_active[taichi_max_num_indices] = {};
       for (int kk = 0; kk < n; ++kk) {
         for (int a = 0; a < taichi_max_num_indices; ++a) {
@@ -7810,13 +9189,18 @@ class TaskCodegen : public IRVisitor {
           if (!path[k]->extractors[a].active) continue;
           int local_acc = path[k]->extractors[a].acc_shape;
           int local_shape = path[k]->extractors[a].shape;
+          // A singleton axis contributes zero even when another axis
+          // gives this level a nonzero flat index. The leading pointer
+          // dimension may be a size-one witness for a larger binding.
+          if (local_shape == 1 && !(runtime_axes && k == 0 && a == 0))
+            continue;
           spirv::Value local = coord_path[k];
           if (local_acc > 1) {
             local = ir_->make_value(
                 spv::OpUDiv, u32_t, local,
                 ir_->uint_immediate_number(u32_t, local_acc));
           }
-          if (local_shape > 1) {
+          if (local_shape > 1 && !(runtime_axes && k == 0 && a == 0)) {
             local = ir_->make_value(
                 spv::OpUMod, u32_t, local,
                 ir_->uint_immediate_number(u32_t, local_shape));
@@ -7976,7 +9360,14 @@ class TaskCodegen : public IRVisitor {
       ir_->make_inst(spv::OpBranch, after_active);
       ir_->start_label(after_active);
     }
-    ir_->make_inst(spv::OpBranch, after_bounds);
+    if (runtime_axes) {
+      ir_->make_inst(spv::OpBranch, next);
+      ir_->start_label(next);
+      ir_->store_variable(cursor, ir_->add(gid, ir_->uint_immediate_number(u32_t, grid_stride)));
+      ir_->make_inst(spv::OpBranch, head);
+    } else {
+      ir_->make_inst(spv::OpBranch, after_bounds);
+    }
     ir_->start_label(after_bounds);
 
     ir_->make_inst(spv::OpReturn);
@@ -9086,6 +10477,7 @@ class TaskCodegen : public IRVisitor {
   spirv::Value args_buffer_value_;
   bool compact_aot_;
   bool preserve_float_roundtrips_;
+  const uint32_t vulkan_stack_limit_;
   const uint32_t compute_units_;
   const uint32_t subgroup_size_;
 
@@ -9132,6 +10524,8 @@ class TaskCodegen : public IRVisitor {
   };
   std::unordered_map<uint32_t, std::vector<DenseUse>> dense_uses_;
   std::vector<TextureBind> texture_binds_;
+  std::set<std::tuple<Function *, int, std::vector<int>>> texture_paths_;
+  std::set<std::vector<int>> filtered_textures_;
   std::set<std::vector<int>> comparison_textures_;
   spirv::Value model_block_x_;
   std::map<int, spirv::Value> model_shared_variables_;
@@ -9151,12 +10545,12 @@ class TaskCodegen : public IRVisitor {
   std::optional<TailLoop> tail_loop_;
   DescriptorPaths function_descriptors_;
   std::unordered_map<Function *, FunctionLayout> function_layouts_;
-  std::map<std::pair<Function *, DescriptorPaths>, Value> function_units_;
+  FunctionUnits function_units_;
+  std::vector<PendingFunction *> pending_functions_;
   std::map<std::pair<std::vector<int>, bool>, BufferInfo> function_array_buffers_;
   uint32_t stride_block_{0};
   std::map<std::tuple<std::vector<int>, int, int, uint32_t>, std::vector<Value>>
       block_strides_;
-  std::unordered_set<Function *> active_functions_;
   std::vector<Value> function_arguments_;
   std::unordered_map<Stmt *, Value> local_values_;
   spirv::Label kernel_return_label_;
@@ -9372,11 +10766,13 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
     std::vector<uint32_t> ids;
     std::vector<size_t> offsets;
     std::vector<Helper> helpers;
+    std::vector<uint32_t> entry_ids;
     size_t instruction_offset{5};
     size_t helper_start{0};
     uint32_t next{1};
     uint32_t entry{0};
     bool in_helper{false};
+    bool in_entry{false};
 
     uint32_t assign(uint32_t id) {
       if (!ids[id])
@@ -9392,7 +10788,8 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
         return SPV_REQUESTED_TERMINATION;
       s.entry = inst->words[2];
     } else if (inst->opcode == spv::OpFunction) {
-      s.in_helper = inst->result_id != s.entry;
+      s.in_entry = inst->result_id == s.entry;
+      s.in_helper = !s.in_entry;
       if (s.in_helper) {
         s.helper_start = s.instruction_offset;
         s.helpers.push_back({s.offsets.size(), 0, 0});
@@ -9406,9 +10803,13 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
       const uint32_t id = inst->words[operand.offset];
       if (!id || id >= s.ids.size() || operand.num_words != 1)
         return SPV_ERROR_INVALID_BINARY;
+      if (s.in_entry && operand.type == SPV_OPERAND_TYPE_RESULT_ID)
+        s.entry_ids.push_back(id);
       s.offsets.push_back(s.instruction_offset + operand.offset);
     }
     s.instruction_offset += inst->num_words;
+    if (inst->opcode == spv::OpFunctionEnd)
+      s.in_entry = false;
     if (inst->opcode == spv::OpFunctionEnd && s.in_helper) {
       auto &helper = s.helpers.back();
       helper.end = s.offsets.size();
@@ -9429,6 +10830,10 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
     for (size_t i = helper.begin; i < helper.end; ++i)
       state.assign(words[state.offsets[i]]);
   }
+  // A changed literal can add or remove a global declaration. Keep that
+  // change out of every SSA definition and use in the entry body.
+  for (auto id : state.entry_ids)
+    state.assign(id);
   for (const size_t offset : state.offsets)
     words[offset] = state.assign(words[offset]);
   words[3] = state.next;
@@ -9438,7 +10843,8 @@ std::unique_ptr<spvtools::Optimizer> make_optimizer(
     spv_target_env target_env,
     int spv_opt_level,
     bool skip_loop_unroll,
-    const std::vector<std::string> &disabled_passes) {
+    const std::vector<std::string> &disabled_passes,
+    bool unified_shader) {
   // SPIRV-Tools consumes registered passes during Run(), including partially
   // consumed state on failure. Each task needs its own optimizer so neither
   // compilation order nor worker-thread reuse can silently skip passes.
@@ -9508,6 +10914,11 @@ std::unique_ptr<spvtools::Optimizer> make_optimizer(
     if (enabled("BlockMerge"))
       opt->RegisterPass(spvtools::CreateBlockMergePass());
   }
+  // CCP and simplification can expose literal conditions after the first
+  // dead-branch pass. Finish these while the optimizer is live, before the
+  // unified shader is cached and bound to any particular array layout.
+  if (unified_shader && spv_opt_level >= 2 && enabled("DeadBranchElim"))
+    opt->RegisterPass(spvtools::CreateDeadBranchElimPass());
   return opt;
 }
 
@@ -9568,6 +10979,8 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     tp.omit_value_names = params_.omit_value_names;
     tp.cas32_add_zero = params_.cas32_add_zero;
     tp.preserve_float_roundtrips = params_.preserve_float_roundtrips;
+    if (params_.arch == Arch::vulkan)
+      tp.vulkan_stack_limit = params_.vulkan_stack_limit;
     tp.compute_units = params_.compute_units;
     tp.subgroup_size = params_.subgroup_size;
 
@@ -9600,7 +11013,10 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
       auto opt_begin = std::chrono::steady_clock::now();
       auto opt =
           make_optimizer(target_env_, task_spv_opt_level,
-                         params_.skip_loop_unroll, params_.disabled_passes);
+                         params_.skip_loop_unroll, params_.disabled_passes,
+                         params_.arch == Arch::vulkan && params_.omit_value_names &&
+                             !params_.kernel->ir_is_ast() &&
+                             params_.kernel->has_persistent_cache_source());
       opt_ok = opt->Run(optimized_spv.data(), optimized_spv.size(),
                         &optimized_spv, spirv_opt_options_);
       if (params_.vulkan_spv_stats) {

@@ -517,7 +517,7 @@ def compile_owner_variants(graph, identity, entry, arguments, *, template_args=N
             observed_flags = set(storage_selection(schema, environment, code))
             observed_flags.update(storage_flags.keys() & code.static.keys())
             for flag in observed_flags:
-                for value in (False, True):
+                for value in map(read_static_key, schema[flag]["choices"]):
                     schedule({**selection, tuple(environment._paths[aliases.get(flag, flag)]): value})
             bindings = owner_bindings(environment, schema, code.used)
             dependencies.append((code.used, code.static, bindings))
@@ -540,7 +540,7 @@ def compile_owner_variants(graph, identity, entry, arguments, *, template_args=N
         dependencies.extend(((), static, {}) for static in rejected)
         for static in rejected:
             for flag in storage_flags.keys() & static.keys():
-                for value in (False, True):
+                for value in map(read_static_key, schema[flag]["choices"]):
                     schedule({**selection, tuple(environment._paths[aliases.get(flag, flag)]): value})
         for used, static, bindings in dependencies:
             for name, policy in (

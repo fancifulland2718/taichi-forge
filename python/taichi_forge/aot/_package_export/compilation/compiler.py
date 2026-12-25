@@ -54,6 +54,7 @@ class PackageCompilation(FunctionLibrary):
         self._automatic_gc = None
         self._retained_functions = {}
         self._prior_functions = {}
+        self._live_definition_count = 0
         self._released = False
         self.object_kernel = None
         self.capture_cache = None
@@ -152,7 +153,7 @@ class PackageCompilation(FunctionLibrary):
                 return prior
         return None
 
-    def _remember_choices(self, previous):
+    def _remember_choices(self, previous, keep):
         # Portable discovery can alternate static choices across adjacent
         # entries. Keep only displaced, already validated implementations.
         # A parent needs every callee it references, even if another entry
@@ -165,17 +166,25 @@ class PackageCompilation(FunctionLibrary):
             recent.setdefault(identity, []).extend(states)
 
         prior = {}
-        leased = set()
+        # Charge only definitions that would otherwise be retired. Recompute
+        # each time so a shared child starts costing a slot as soon as the
+        # current working set drops it.
+        # A narrow entry can displace a wide family just before its next
+        # variant. Borrow vacated slots without raising the previous live
+        # count, capped at one extra history window even after a huge entry.
+        limit = self._prior_definition_limit
+        remaining = min(2 * limit, max(limit, self._live_definition_count - len(keep)))
         for identity, states in recent.items():
             active = self._retained_functions.get(identity)
             kept = []
             for state in states:
                 if state is active or any(s is state for s in kept):
                     continue
-                needed = leased | state["definitions"]
-                if len(needed) <= self._prior_definition_limit:
+                needed = state["definitions"] - keep
+                if len(needed) <= remaining:
                     kept.append(state)
-                    leased = needed
+                    keep.update(needed)
+                    remaining -= len(needed)
                     if len(kept) == self._prior_choice_limit:
                         break
             if kept:
@@ -196,6 +205,8 @@ class PackageCompilation(FunctionLibrary):
             (identity[0], state["key"].instance_id)
             for identity, state in available.items()
             if identity[0] in owned and not state["recursive"] and state["local_index"] is None
+            # Shared allocation IDs belong to one entry's capture.
+            and not state.get("model_shared")
             and "dependencies" in state and state["dependencies"].reusable()
             and (identity[0] not in touched or (identity[0], state["key"].instance_id) in current)
         }
@@ -208,14 +219,19 @@ class PackageCompilation(FunctionLibrary):
             identity: state for identity, state in available.items()
             if (identity[0], state["key"].instance_id) in eligible and state["definitions"] <= eligible
         }
+        keep = self._current_definitions()
         if self.portable:
-            self._remember_choices(previous)
-        return self._retained_definitions()
+            self._remember_choices(previous, keep)
+            self._live_definition_count = len(keep)
+        return keep
 
-    def _retained_definitions(self):
-        keep = {
+    def _current_definitions(self):
+        return {
             definition for state in self._retained_functions.values() for definition in state["definitions"]
         }
+
+    def _retained_definitions(self):
+        keep = self._current_definitions()
         for states in self._prior_functions.values():
             for state in states:
                 keep.update(state["definitions"])
@@ -387,6 +403,7 @@ class PackageCompilation(FunctionLibrary):
         self.exported.clear()
         self._retained_functions.clear()
         self._prior_functions.clear()
+        self._live_definition_count = 0
         self._release_functions()
         self.functions.clear()
         self._function_variants.clear()

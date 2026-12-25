@@ -48,6 +48,8 @@ SNodeTreeResources describe_snode_tree_resources(
 struct SNodeTreeResourceSource {
   int tree_id{-1};
   const SNodeTreeResources *resources{nullptr};
+  // Immutable grid and block layout words after the logical slot table.
+  std::vector<uint32_t> inner_extents{};
 };
 
 // Validate cold layout facts before allocating any device storage. The same

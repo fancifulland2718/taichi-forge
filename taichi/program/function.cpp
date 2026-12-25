@@ -35,6 +35,10 @@ void Function::set_function_body(const std::function<void()> &func) {
   std::ostringstream oss;
   gen_offline_cache_key(ir.get(), &oss, &source_snode_tree_dependencies_);
   ast_serialization_data_ = oss.str();
+  // The Vulkan producer retains this private link symbol in its cached
+  // shader. Equal bodies in different lexical slots must not exchange it.
+  if (arch == Arch::vulkan && func_key.func_name.rfind("$ti.value.", 0) == 0)
+    ast_serialization_data_->insert(0, func_key.func_name);
   if (backend_inline_)
     *ast_serialization_data_ = "backend_inline_v1:" + *ast_serialization_data_;
 }

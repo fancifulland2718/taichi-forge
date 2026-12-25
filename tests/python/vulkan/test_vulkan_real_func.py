@@ -5,6 +5,35 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_spirv_real_func_nested_singleton_axis():
+    values = ti.field(ti.i32)
+    grid = ti.root.pointer(ti.ij, (3, 7))
+    grid.bitmasked(ti.ij, (4, 8)).bitmasked(ti.ij, (2, 1)).place(values)
+
+    @ti.real_func
+    def put(i: ti.i32, j: ti.i32):
+        values[i, j] = i + j
+
+    @ti.kernel
+    def write():
+        put(7, 0)
+        put(23, 55)
+
+    @ti.kernel
+    def checksum() -> ti.i32:
+        result = 0
+        for i, j in values:
+            result += values[i, j] * (i * 101 + j)
+        return result
+
+    for _ in range(2):
+        write()
+        assert checksum() == 7 * 707 + 78 * (23 * 101 + 55)
+        grid.deactivate_all()
+        assert checksum() == 0
+
+
 @pytest.mark.parametrize("library", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_explicit_real_func_values(library):
@@ -174,7 +203,7 @@ def test_spirv_real_func_tail_return_preserves_result_order():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_mutual_recursion():
+def test_spirv_real_func_mutual_tail_recursion():
     @ti.real_func
     def even(n: ti.i32) -> ti.i32:
         if n <= 0:
@@ -188,15 +217,105 @@ def test_spirv_real_func_rejects_mutual_recursion():
         return even(n - 1)
 
     @ti.kernel
-    def run(n: ti.i32) -> ti.i32:
-        return even(n)
+    def run(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return even(n), odd(n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*mutual"):
-        run(4)
+    for n in (0, 1, 7, 4096):
+        assert tuple(run(n)) == (1 - n % 2, n % 2)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_recursion_cannot_discard_store():
+def test_spirv_real_func_mutual_recursion_with_different_parameters():
+    @ti.real_func
+    def first(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return second(n - 1, 1)
+
+    @ti.real_func
+    def second(n: ti.i32, x: ti.i32) -> ti.i32:
+        if n <= 0:
+            return x
+        return first(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return first(n)
+
+    for n in (0, 1, 4, 7, 4097):
+        assert run(n) == n % 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_mixed_tail_calls():
+    @ti.real_func
+    def walk(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 5
+        if n % 1024 == 0:
+            return n - walk(n - 1)
+        return walk(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return walk(n)
+
+    assert [run(n) for n in (0, 1023, 1024, 4097)] == [5, 5, 1019, 2053]
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_mutual_void_and_value():
+    @ti.real_func
+    def store(a: ti.types.ndarray(ti.i32, 1), n: ti.i32):
+        if n <= 0:
+            a[0] = 2
+            return
+        a[0] = value(a, n - 1, 3) + 1
+
+    @ti.real_func
+    def value(a: ti.types.ndarray(ti.i32, 1), n: ti.i32, inc: ti.i32) -> ti.i32:
+        store(a, n)
+        return a[0] + inc
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1), n: ti.i32) -> ti.i32:
+        store(a, n)
+        return a[0]
+
+    a = np.zeros(1, np.int32)
+    for n in (0, 3, 8, 2):
+        assert run(a, n) == 2 + 4 * n
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_replays_independent_steps():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def visit(x: ti.i32, a: arr, n: ti.i32, y: ti.i32) -> ti.i32:
+        if n <= 0:
+            return y
+        value = visit(x + 3, a, n - 1, y - 2)
+        a[n - 1] = x - value
+        return y + value
+
+    @ti.kernel
+    def run(a: arr, n: ti.i32) -> ti.i32:
+        return visit(5, a, n, 7)
+
+    for n in (0, 1, 17, 4097):
+        a = np.full(n + 1, -1, np.int32)
+        expected = a.copy()
+        result = 7 - 2 * n
+        for i in range(n):
+            expected[i] = 5 + 3 * (n - i - 1) - result
+            result += 7 - 2 * (n - i - 1)
+        assert run(a, n) == result
+        np.testing.assert_array_equal(a, expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_replays_stores_in_return_order():
     counter = ti.field(ti.i32, shape=())
 
     @ti.real_func
@@ -204,19 +323,80 @@ def test_spirv_real_func_recursion_cannot_discard_store():
         if n <= 0:
             return 0
         value = record(n - 1)
-        counter[None] += n
+        counter[None] = counter[None] * 10 + n
         return value
 
     @ti.kernel
     def run(n: ti.i32) -> ti.i32:
         return record(n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
-        run(4)
+    assert run(4) == 0
+    assert counter[None] == 1234
+    assert run(0) == 0
+    assert counter[None] == 1234
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_recursion_cannot_discard_work():
+def test_spirv_real_func_void_return_side_effects():
+    trace = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def visit(n: ti.i32):
+        if n >= 8:
+            return
+        trace[None] = trace[None] * 10 + n
+        visit(n + 2)
+        trace[None] = trace[None] * 10 + n
+
+    @ti.kernel
+    def run(n: ti.i32):
+        visit(n)
+
+    run(1)
+    assert trace[None] == 13577531
+    run(9)
+    assert trace[None] == 13577531
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_saves_read_across_call():
+    field = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def visit(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        saved = field[None]
+        field[None] = n
+        previous = visit(n - 1)
+        return previous - saved
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return visit(n)
+
+    assert run(4) == -8
+    assert field[None] == 1
+    assert run(2) == -2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_requires_an_exit_before_unconditional_recursion():
+    @ti.real_func
+    def visit(n: ti.i32):
+        visit(n + 1)
+
+    @ti.kernel
+    def run(n: ti.i32):
+        visit(n)
+
+    module = ti.aot.Module(ti.vulkan)
+    with pytest.raises(RuntimeError, match="recursive real_func has no exit"):
+        module.add_kernel(run)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_recursive_integer_reductions():
     @ti.real_func
     def sum_to(n: ti.i32) -> ti.i32:
         if n <= 0:
@@ -227,12 +407,187 @@ def test_spirv_real_func_recursion_cannot_discard_work():
     def run(n: ti.i32) -> ti.i32:
         return sum_to(n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
-        run(4)
+    @ti.real_func
+    def product(n: ti.i32) -> ti.i32:
+        if n <= 1:
+            return 1
+        return product(n - 1) * n
+
+    @ti.real_func
+    def parity(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 7
+        return 1 ^ parity(n - 1)
+
+    @ti.kernel
+    def pair(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return product(n), parity(n)
+
+    for n in (0, 1, 17, 4096):
+        assert run(n) == n * (n + 1) // 2
+    assert tuple(pair(7)) == (5040, 6)
+    assert tuple(pair(10)) == (3628800, 7)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, fast_math=False)
+def test_spirv_real_func_ordered_float_reduction():
+    @ti.real_func
+    def total(n: ti.i32, x: ti.f32) -> ti.f32:
+        if n <= 0:
+            return 1.0
+        return x + total(n - 1, x)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.f32:
+        return total(n, 0.1)
+
+    for n in (0, 1, 19, 4096):
+        data = np.full(n + 1, 0.1, np.float32)
+        data[0] = 1.0
+        assert run(n) == np.cumsum(data, dtype=np.float32)[-1]
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_tail_return_cannot_switch_resources():
+def test_spirv_real_func_saves_changing_float_argument():
+    @ti.real_func
+    def total(n: ti.i32, x: ti.f32) -> ti.f32:
+        if n <= 0:
+            return 1.0
+        return x + total(n - 1, x + 1.0)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.f32:
+        return total(n, 0.1)
+
+    # Only x is live on return. The one continuation needs no PC column.
+    for n in (1, 4, 64, 65, 257, 1024):
+        terms = np.full(n, np.float32(1))
+        terms[0] = np.float32(0.1)
+        expected = np.float32(1)
+        for term in reversed(np.cumsum(terms, dtype=np.float32)):
+            expected += term
+        assert run(n) == pytest.approx(expected)
+    with pytest.raises(RuntimeError, match="real_func stack overflow.*capacity 1024 "):
+        run(1025)
+        ti.sync()
+    assert run(2) == pytest.approx(2.2)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_resumes_with_only_a_depth_counter():
+    @ti.real_func
+    def visit(n: ti.i32, state: ti.i32) -> ti.i32:
+        if n <= 0:
+            return state
+        # No inverse step is needed. Only the child result survives.
+        return 10 - visit(n - 1, state ^ 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return visit(n, 2)
+
+    assert [run(n) for n in (0, 1, 4096, 4097)] == [2, 7, 2, 7]
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_resume_with_caller_bindings():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def visit(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 2
+        saved = a[0]
+        value = visit(b, a, n - 1)
+        a[0] = saved + value + a.shape[0]
+        return a[0] - n
+
+    @ti.kernel
+    def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        return visit(a, b, n)
+
+    a, b = np.array([2], np.int32), np.array([5, 9, 9], np.int32)
+    result = run(a, b, 3)
+    # Innermost a receives 2 + 2 + 1. The outer call must use its saved 2.
+    assert (result, a[0], b[0]) == (10, 13, 12)
+
+
+@pytest.mark.parametrize("matrix", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_preserves_dynamic_local_elements(matrix):
+    @ti.real_func
+    def visit(n: ti.i32, x: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        saved = ti.Matrix([[x, x + n], [2 * n, -1]]) if ti.static(matrix) else ti.Vector([x, x + n, 2 * n])
+        value = visit(n - 1, n)
+        lane = n % 3
+        if ti.static(matrix):
+            return value + saved[lane // 2, lane % 2]
+        else:
+            return value + saved[lane]
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = visit(i % 8, i)
+
+    a = np.zeros(32, np.int32)
+    run(a)
+    for i, value in enumerate(a):
+        x, expected = i, 1
+        for n in range(i % 8, 0, -1):
+            expected += (x, x + n, 2 * n)[n % 3]
+            x = n
+        assert value == expected
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_restores_loop_position_and_guard():
+    @ti.real_func
+    def count(n: ti.i32) -> ti.i32:
+        s = 1
+        for i in range(n):
+            skip = i % 2 == 0
+            sub = count(i)
+            if skip:
+                continue
+            s += sub
+            if s > 5:
+                break
+        return s
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = count(i % 9)
+
+    data = np.zeros(32, np.int32)
+    run(data)
+    np.testing.assert_array_equal(data, np.resize([1, 1, 2, 2, 4, 4, 8, 8, 8], data.shape))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_branching_private_frames():
+    @ti.real_func
+    def fib(n: ti.i32) -> ti.i32:
+        result = n
+        if n > 1:
+            result = fib(n - 1) + fib(n - 2)
+        return result
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = fib(i % 11)
+
+    data = np.zeros(128, np.int32)
+    run(data)
+    np.testing.assert_array_equal(data, np.resize([0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55], data.shape))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_tail_return_exchanges_resources():
     arr = ti.types.ndarray(ti.i32, ndim=1)
 
     @ti.real_func
@@ -245,8 +600,46 @@ def test_spirv_real_func_tail_return_cannot_switch_resources():
     def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
         return choose(a, b, n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*bindings"):
-        run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32), 3)
+    a = np.array([1], dtype=np.int32)
+    b = np.array([2], dtype=np.int32)
+    for n in (0, 1, 7, 4096):
+        assert run(a, b, n) == 1 + n % 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rotates_descriptors():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def rotate(a: arr, b: arr, c: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return a[0]
+        return rotate(b, c, a, n - 1)
+
+    @ti.kernel
+    def run(a: arr, b: arr, c: arr, n: ti.i32) -> ti.i32:
+        return rotate(a, b, c, n)
+
+    arrays = [np.array([i], dtype=np.int32) for i in (11, 15, 19)]
+    for n in (0, 1, 2, 3, 4096):
+        assert run(*arrays, n) == arrays[n % 3][0]
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_converges_to_aliased_descriptors():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def collapse(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return a[0]
+        return collapse(b, b, n - 1)
+
+    @ti.kernel
+    def run(a: arr, b: arr) -> ti.i32:
+        return collapse(a, b, 4)
+
+    assert run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32)) == 2
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
@@ -312,3 +705,53 @@ def test_spirv_real_func_local_range_and_matrix_argument():
         b = np.zeros(7, np.int32)
         run(a, b)
         np.testing.assert_array_equal(b, 7 + 3 * a.sum(axis=1))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_texture_sampling_follows_actual_binding():
+    sampler = ti.hardware.sampling.SamplerConfig(compare_op="less", min_filter="nearest", mag_filter="nearest")
+    depth = ti.Texture(ti.Format.depth32f, (2, 2), sampler=sampler)
+    color = ti.Texture(ti.Format.r32f, (2, 2))
+    pixels = ti.ndarray(ti.f32, (2, 2))
+    pixels.from_numpy(np.full((2, 2), 0.75, np.float32))
+    depth.from_ndarray(pixels)
+    pixels.from_numpy(np.full((2, 2), 0.25, np.float32))
+    color.from_ndarray(pixels)
+
+    @ti.real_func
+    def compare(t: ti.types.texture(2)) -> ti.f32:
+        return t.sample_compare(ti.Vector([0.25, 0.25]), 0.5)
+
+    @ti.real_func
+    def read(t: ti.types.texture(2)) -> ti.f32:
+        return t.sample_lod(ti.Vector([0.25, 0.25]), 0.0).x
+
+    @ti.real_func
+    def both(a: ti.types.texture(2), b: ti.types.texture(2)) -> ti.f32:
+        return compare(b) + read(a)
+
+    @ti.kernel
+    def run(a: ti.types.texture(2), b: ti.types.texture(2)) -> ti.f32:
+        return both(b, a)
+
+    assert run(depth, color) == 1.25
+    with pytest.raises(RuntimeError, match="comparison texture"):
+        @ti.kernel
+        def conflict(t: ti.types.texture(2)) -> ti.f32:
+            return both(t, t)
+
+        conflict(depth)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_storage_view_mismatch():
+    @ti.real_func
+    def store(t: ti.types.rw_texture(2, fmt=ti.Format.rgba16f)):
+        t.store(ti.Vector([0, 0]), ti.Vector([0.0, 0.0, 0.0, 1.0]))
+
+    @ti.kernel
+    def run(t: ti.types.rw_texture(2, fmt=ti.Format.rgba32f)):
+        store(t)
+
+    with pytest.raises((TypeError, ti.TaichiCompilationError), match="view mismatch"):
+        run(ti.Texture(ti.Format.rgba32f, (2, 2)))

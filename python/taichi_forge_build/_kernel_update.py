@@ -12,8 +12,10 @@ from taichi_forge_runtime.aot._archive import Archive as ZipFile
 from taichi_forge_runtime.aot._package_manifest import entry_dependencies, entry_headers
 
 from . import _root_update
+from ._declaration_history import write_declarations
 from ._helper_relink import (
-    _entry_dependencies, affected_entries, numerical_actions, replacement_symbols, unreferenced_helpers, unused_helper,
+    _entry_dependencies, affected_entries, matches_active_imports, numerical_actions, replacement_symbols,
+    unreferenced_helpers, unused_helper,
 )
 from ._numerical_slice import NeedsCallerBuild, SliceUnavailable
 from ._sealed_callers import SealedCallers
@@ -23,7 +25,9 @@ from ._unified_relink import (
 )
 
 
-def _retire_declarations(before, mapping):
+def _retire_declarations(before, mapping, retired_units):
+    for unit in retired_units:
+        before["call_offsets"].pop(unit, None)
     for rows in before["captures"].values():
         for old in rows.keys() & mapping.keys():
             del rows[old]
@@ -45,10 +49,10 @@ def _retire_declarations(before, mapping):
                 del projections[key]
 
 
-def _commit_declarations(before, after, mapping, removed_rejections, new_rejections):
+def _commit_declarations(before, after, mapping, removed_rejections, new_rejections, *, retired_units=()):
     # The ordinary producer indexed only selected actions. Keep every
     # unvisited scope, including its negative and layout proofs.
-    _retire_declarations(before, mapping)
+    _retire_declarations(before, mapping, retired_units)
     for key, rows in after["captures"].items():
         before["captures"].setdefault(key, {}).update(rows)
     for group in ("entry_families", "method_inputs", "layouts", "module_syntax",
@@ -89,13 +93,16 @@ def _restore_scalar_imports(view, deps, objects, selected):
                 deps["imports"][symbol] = native["imports"]
 
 
-def _scalar_formula_entry(view, deps, symbol, formulas):
+def _standalone_formula_entry(view, deps, symbol, formulas):
     """Remove only verified direct arithmetic edges from a standalone ABI comparison."""
     from ._helper_relink import _entry_dependencies
 
     entry = view.manifest["entries"][symbol]
-    if any(arg["kind"] != "value" for arg in entry["arguments"]):
-        raise SliceUnavailable("Expected scalar arguments for a formula edit")
+    arrays = [arg for arg in entry["arguments"] if arg["kind"] != "value"]
+    if arrays and (entry.get("resource_effects", {}).get("precision") != "compiler_proven"
+                   or any(arg["kind"] != "ndarray" or arg["ndim"] != 1
+                          or arg["element"]["kind"] != "scalar" for arg in arrays)):
+        raise SliceUnavailable("Expected scalar values or verified array elements for a formula edit")
     remaining = _entry_dependencies(entry, (), formula_calls=formulas)
     if any(remaining.values()):
         raise SliceUnavailable("Additional dependencies in a standalone formula caller")
@@ -305,11 +312,12 @@ def rebuild(work, request, recovery):
             raise ValueError("Declaration cache record does not belong to the frozen baseline")
         return raw
 
-    declarations = verified_declarations()
     local = work / "cache"
     catalog = local / "unified"
     records = local / "portable/declarations/latest.json"
-    before = json.loads(declarations)
+    # Drop the verified byte buffer before JSON allocates the declaration
+    # graph. Most edits replay in this process and never need a second copy.
+    before = json.loads(verified_declarations().decode("utf8"))
     # Standalone builds do not rewrite the (potentially large) declaration
     # file. Fold their exact definitions into existing observations only.
     for name, digest in state.pop("value_formulas", {}).items():
@@ -427,9 +435,10 @@ def rebuild(work, request, recovery):
                         before["module_syntax"].pop(module, None)
                         before.get("resolved_sources", {}).pop(module, None)
                     before.update(key=None, inputs={})
-                    _retire_declarations(before, dict.fromkeys(removed))
+                    _retire_declarations(before, dict.fromkeys(removed), old.retired_units)
                     records.parent.mkdir(parents=True)
-                    records.write_bytes(encoded(before))
+                    with records.open("wb") as stream:
+                        write_declarations(stream, before)
                     state.pop("link", None)
                     state.pop("host_queries", None)
                     state.update(tcm_sha256=document["tcm_sha256"],
@@ -606,7 +615,7 @@ def rebuild(work, request, recovery):
                  and (not mixed or single_pass))
 
         def build_selected():
-            nonlocal declarations, fresh
+            nonlocal fresh
             numerical_slice = dict(baseline=str(baseline), modules=modules, definitions=actions, **selection)
             numerical_slice["context_imports"] = {
                 name: row for name, row in old.manifest.get("host_contexts", {}).items()
@@ -630,7 +639,6 @@ def rebuild(work, request, recovery):
                     if log:
                         log.write("replay declarations in isolated linker" if replay else
                                   "discover selected declarations in isolated linker")
-                    declarations = None
                     prefix = None
                     if request.get("boundary"):
                         prefix = _producer_roots(source, old.manifest["module_roots"], origins, audit["local_roots"])
@@ -644,8 +652,9 @@ def rebuild(work, request, recovery):
                 raise SliceUnavailable("Source extension requires a fresh application")
             if not records.exists():
                 records.parent.mkdir(parents=True, exist_ok=True)
-                records.write_bytes(declarations if declarations is not None else verified_declarations())
-                declarations = None
+                # A separate producer needs the exact original bytes. Check
+                # the pin again, even if its pathname has not changed.
+                records.write_bytes(verified_declarations())
             export_library([importlib.import_module(m) for m in roots], compiled, old.document["targets"],
                            old.document["target_capabilities"], source, local, options=request.get("options"),
                            numerical_slice=numerical_slice)
@@ -694,8 +703,10 @@ def rebuild(work, request, recovery):
                     partial_state["value_exclusions"] = sorted(excluded)
                 direct_targets = sealed.bind_dispatch(old, part)
                 sealed.bind_host(old, part, direct_targets)
-            current_deps = dependency_index(current, projected=rows, edited_kernels=edited,
-                                            formula_calls=formula_calls)
+            current_deps = dependency_index(
+                current, projected=rows, edited_kernels=edited, formula_calls=formula_calls,
+                collect_calls=bool(kernels and not helpers and not formula_calls and old.index["version"] == 5),
+            )
             method_receivers = partial_state.get("method_receivers", {})
             if structural:
                 _restore_scalar_imports(part, current_deps, current["objects"], in_scope)
@@ -848,15 +859,21 @@ def rebuild(work, request, recovery):
                     row = old.manifest["entries"][symbol]
                     replacement = part.manifest["entries"][new]
                     if formula_calls:
-                        row = _scalar_formula_entry(old, deps, symbol, formula_calls)
-                        replacement = _scalar_formula_entry(part, current_deps, new, formula_calls)
+                        row = _standalone_formula_entry(old, deps, symbol, formula_calls)
+                        replacement = _standalone_formula_entry(part, current_deps, new, formula_calls)
                         if dict(row, symbol=new) != replacement or (symbol != new and new in old.manifest["entries"]):
-                            raise SliceUnavailable("Changed scalar caller contract")
+                            raise SliceUnavailable("Changed standalone caller contract")
                         continue
                     if (not _same_array_slots(row["arguments"], replacement["arguments"])
-                            or dict(row, symbol=new, arguments=replacement["arguments"]) != replacement
-                            or (symbol != new and new in old.manifest["entries"])
-                            or deps["imports"][symbol] != current_deps["imports"][new]):
+                            or dict(row, symbol=new, arguments=replacement["arguments"],
+                                    dependencies=replacement["dependencies"]) != replacement
+                            or (symbol != new and new in old.manifest["entries"])):
+                        return False
+                    prior, incoming = deps["imports"][symbol], current_deps["imports"][new]
+                    if prior == incoming and row["dependencies"] == replacement["dependencies"]:
+                        continue
+                    if (row["arguments"] != replacement["arguments"]
+                            or not matches_active_imports(old, row, replacement, deps, current_deps)):
                         return False
             if not (structural or family_root):
                 part.first_value_uses.update(new_routes(mapping))
@@ -897,8 +914,9 @@ def rebuild(work, request, recovery):
         for record in (before.get("resolved_sources") or {}).values():
             record.pop("formulas", None)
             record.pop("observed_formulas", None)
-    committed = _commit_declarations(before, current, mapping, removed, added)
-    records.write_bytes(encoded(committed))
+    committed = _commit_declarations(before, current, mapping, removed, added, retired_units=old.retired_units)
+    with records.open("wb") as stream:
+        write_declarations(stream, committed)
     excluded = set(partial_state.get("value_exclusions", ()))
     state["value_types"] = {name: variants for name, variants in getattr(part, "linked_value_types", table).items()
                             if (name in table or name in part.first_value_uses) and name not in excluded}

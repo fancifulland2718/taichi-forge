@@ -4,6 +4,8 @@ Only retired pins may refer to another pin. The producer's latest.json
 stays complete and whole-package hits need no reconstruction.
 """
 from hashlib import sha256
+import io
+import json
 import re
 import struct
 
@@ -11,6 +13,15 @@ import struct
 _MAGIC = b"\x00FDH1"
 _HEADER = struct.Struct("<5sB32s32s")
 _COPY = struct.Struct("<QQQ")  # literal length, source offset, copy length
+
+
+def write_declarations(stream, sections):
+    """Write the existing compact JSON without staging a whole engine in memory."""
+    text = io.TextIOWrapper(stream, encoding="ascii")
+    try:
+        json.dump(sections, text, separators=(",", ":"))
+    finally:
+        text.detach()  # The caller owns the file or ZIP member.
 
 
 def _chunks(raw):

@@ -442,6 +442,7 @@ std::vector<Value> IRBuilder::start_function(
                               function_.end());
   func_header_.clear();
   func_prologue_.clear();
+  grid_extents_.clear();
   function_.clear();
   value_name_tbl_.clear();
   ib_.begin(spv::OpFunction)
@@ -1060,6 +1061,20 @@ SType IRBuilder::get_struct_array_type(const SType &value_type,
   return struct_type;
 }
 
+Value IRBuilder::zero_record(const std::vector<SType> &members) {
+  TI_ASSERT(!members.empty());
+  SType type;
+  type.id = id_counter_++;
+  type.flag = TypeKind::kStruct;
+  auto &record = ib_.begin(spv::OpTypeStruct).add_seq(type);
+  for (const auto &member : members)
+    record.add_seq(member);
+  record.commit(&global_);
+  auto value = new_value(type, ValueKind::kConstant);
+  ib_.begin(spv::OpConstantNull).add_seq(type, value).commit(&global_);
+  return value;
+}
+
 SType IRBuilder::create_struct_type(
     std::vector<std::tuple<SType, std::string, size_t>> &components) {
   SType struct_type;
@@ -1189,6 +1204,43 @@ Value IRBuilder::buffer_argument(const SType &value_type,
                  descriptor_set);
   this->decorate(spv::OpDecorate, val, spv::DecorationBinding, binding);
   return val;
+}
+
+Value IRBuilder::grid_buffer_length(Value root) {
+  TI_ASSERT(root.flag == ValueKind::kStructArrayPtr);
+  // Only the trailer is immutable. Emit its loads in the function entry
+  // block so that they dominate every loop, continuation and branch.
+  auto &length = grid_extents_[{root.id, 0}];
+  if (!length.id) {
+    length = new_value(t_uint32_, ValueKind::kNormal);
+    ib_.begin(spv::OpArrayLength)
+        .add_seq(t_uint32_, length, root, 0u)
+        .commit(&func_prologue_);
+  }
+  return length;
+}
+
+Value IRBuilder::grid_layout_word(Value root, uint32_t from_end) {
+  TI_ASSERT(from_end > 0);
+  auto length = grid_buffer_length(root);
+  auto &extent = grid_extents_[{root.id, from_end}];
+  if (!extent.id) {
+    auto distance = uint_immediate_number(t_uint32_, from_end);
+    auto index = new_value(t_uint32_, ValueKind::kNormal);
+    ib_.begin(spv::OpISub)
+        .add_seq(t_uint32_, index, length, distance)
+        .commit(&func_prologue_);
+    auto type = get_pointer_type(t_uint32_, root.stype.storage_class);
+    auto ptr = new_value(type, ValueKind::kVariablePtr);
+    ib_.begin(spv::OpAccessChain)
+        .add_seq(type, ptr, root, const_i32_zero_, index)
+        .commit(&func_prologue_);
+    extent = new_value(t_uint32_, ValueKind::kNormal);
+    ib_.begin(spv::OpLoad)
+        .add_seq(t_uint32_, extent, ptr)
+        .commit(&func_prologue_);
+  }
+  return extent;
 }
 
 Value IRBuilder::struct_array_access(const SType &res_type,

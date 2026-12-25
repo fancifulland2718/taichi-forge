@@ -275,7 +275,15 @@ class StructCompiler {
       c.watermark_offset = static_cast<uint32_t>(cursor);
       cursor += 4;
       // B-2.b: 原 #if TI_VULKAN_POINTER_FREELIST 布局下放为运行时 policy_.freelist。
-      if (policy_.freelist) {
+      const bool dynamic_grid = desc.snode->vulkan_runtime_axes ||
+                                desc.snode->vulkan_runtime_block();
+      TI_ERROR_IF(dynamic_grid && (!indep_pool || !policy_.deterministic_slot ||
+                           !policy_.ambient_zone || capacity != worst_capacity ||
+                           c.allocator_kind != SpirvAllocatorContract::AllocatorKind::Bump ||
+                           root.ch.size() != 1 || root.ch.front().get() != desc.snode),
+                  "Vulkan runtime axes require one independent deterministic "
+                  "pointer pool with an ambient cell");
+      if (policy_.freelist && !dynamic_grid) {
         // G1.b: freelist_head + freelist_links[capacity]。零初始化由
         // 池 buffer 在 SNodeTreeManager 中通过 buffer_fill(0) 提供。
         c.has_freelist = true;
@@ -287,13 +295,20 @@ class StructCompiler {
       const auto payload_alignment =
           std::max(size_t(4), cell_alignments_.at(desc.snode->id));
       cursor = align_up(cursor, payload_alignment);
+      // The deterministic slot is the linear index. Reserve the zero cell
+      // before the payload so neither offset depends on the grid shape.
+      if (dynamic_grid) {
+        c.has_ambient_zone = true;
+        c.ambient_offset = static_cast<uint32_t>(cursor);
+        cursor = align_up(cursor + cell_bytes, payload_alignment);
+      }
       c.pool_data_offset = static_cast<uint32_t>(cursor);
       // C-2.5 (2026-05)：Chunked 路径 pool_cells = chunk_size_cells（仅
       // chunk[0] 容量；chunk[k>0] 在独立 DeviceAllocation 不计入 cursor）。
       // Bump 路径 pool_cells = capacity。
       cursor += static_cast<size_t>(cell_bytes) * pool_cells;
       // B-2.b: 原 #if TI_VULKAN_POINTER_AMBIENT_ZONE 下放为运行时 policy_.ambient_zone。
-      if (policy_.ambient_zone) {
+      if (policy_.ambient_zone && !dynamic_grid) {
         // G10-P2: 零初始化 cell-sized ambient zone。pointer_lookup_or_activate
         // (do_activate=false) 在 slot==0 时返回此偏移，使 inactive 读结果
         // 恒为 0（与 LLVM ambient_val_addr 语义一致）。容量溢出的失败写会暂时
@@ -446,6 +461,20 @@ class StructCompiler {
 
       if (sn->type == SNodeType::bitmasked) {
         container_alignment = std::max(cell_alignment, size_t(4));
+        if (sn->vulkan_runtime_axes) {
+          const auto *top = sn;
+          while (top->type == SNodeType::bitmasked) {
+            const auto *parent = top->parent;
+            TI_ERROR_IF(!parent || parent->ch.size() != 1,
+                        "Vulkan runtime blocks require a single chain");
+            top = parent;
+          }
+          TI_ERROR_IF(top->type != SNodeType::pointer || top->depth != 1,
+                      "Vulkan runtime blocks require a root pointer");
+          // Keep the mask word-aligned even for subword payloads.
+          cell_stride = align_up(cell_stride, size_t(4));
+          sn_desc.cell_stride = cell_stride;
+        }
         size_t num_cells = sn_desc.snode->num_cells_per_container;
         size_t bitmask_num_words =
             num_cells % 32 == 0 ? (num_cells / 32) : (num_cells / 32 + 1);

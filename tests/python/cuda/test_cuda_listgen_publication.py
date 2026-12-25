@@ -45,3 +45,36 @@ def test_multilevel_listgen_late_active_parents(reuse):
         clear()
         assert list(inspect()) == [0, 0]
 
+
+@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False, cuda_listgen_reuse=True)
+def test_sparse_list_rebuilt_after_nested_real_function_writes():
+    values = ti.field(ti.i32)
+    blocks = ti.root.pointer(ti.i, 8)
+    blocks.bitmasked(ti.i, 2).place(values)
+
+    @ti.real_func
+    def put(i: ti.i32, x: ti.i32):
+        values[i] = x
+
+    @ti.real_func
+    def nested(i: ti.i32, x: ti.i32):
+        put(i, x)
+
+    @ti.kernel
+    def write(i: ti.i32, x: ti.i32):
+        nested(i, x)
+
+    @ti.kernel
+    def total() -> ti.i32:
+        result = 0
+        for i in values:
+            result += (i + 1) * values[i]
+        return result
+
+    for i in (3, 12, 3):
+        assert total() == 0
+        write(i, 11)
+        assert values[i] == 11
+        assert total() == total() == (i + 1) * 11
+        blocks.deactivate_all()
+    assert total() == 0

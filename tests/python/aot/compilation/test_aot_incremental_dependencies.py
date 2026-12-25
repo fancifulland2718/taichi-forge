@@ -9,6 +9,65 @@ import pytest
 import taichi_forge as ti
 
 
+def test_publication_projects_live_calls_and_missing_resource_proofs(tmp_path, monkeypatch):
+    import zipfile
+    from taichi_forge_build import _value_functions as values
+    from taichi_forge_build._unified_relink import View, load_dependency_rows
+
+    source = tmp_path / "src"
+    source.mkdir()
+    name = "projected_calls"
+    (source / (name + ".py")).write_text("""import taichi_forge as ti
+@ti.real_func
+def twice(x: ti.i32) -> ti.i32:
+    return x * 2
+@ti.data_oriented
+class Model:
+    def __init__(self, enabled: bool, passes: int):
+        self.enabled = enabled
+        self.passes = passes
+        s = ti.experimental.ResourceScope(self)
+        s.static("enabled", choices=(False, True))
+        s.static("passes", choices=(0, 1))
+        s.output = s.field(ti.i32, shape=())
+        s.workspace = s.field(ti.i32, shape=()) if self.enabled else None
+    @ti.kernel
+    def step(self):
+        result = 11
+        for _ in ti.static(range(self.passes)):
+            result = self.workspace[None] + 3
+        self.output[None] = twice(result)
+""", encoding="utf8")
+    cache, out = tmp_path / "cache", tmp_path / "package"
+    ti.aot.export_package([name], out, source_root=source, files_only=True, arch=[ti.cpu],
+                          distribution={"name": name, "default": name, "exports": {name: name}},
+                          artifact_format="unified-bc-library", build_cache=cache)
+    state = json.loads((cache / "unified/latest.json").read_bytes())
+    records = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+    assert records["captures"] and records["rejections"]
+    with zipfile.ZipFile(out / "code.tcm") as archive:
+        manifest = View(out, archive).manifest
+        rows, excluded, imports = {}, set(), {}
+        routes = values.value_function_index(records, manifest, excluded, dependency_rows=rows, root_imports=imports)
+        assert load_dependency_rows(cache / "unified", state) == rows
+        assert values.value_types(routes) == state["value_types"]
+
+        projections = {}
+        for section in ("captures", "rejections"):
+            for scope, group in records[section].items():
+                for symbol, record in group.items():
+                    values.project_capture(projections, scope, symbol, record, values._payload(record))
+
+        def unexpected(record):
+            pytest.fail("A fresh projection reopened a compressed capture")
+
+        monkeypatch.setattr(values, "_payload", unexpected)
+        live, blocked, units = {}, set(), {}
+        assert values.value_function_index(records, manifest, blocked, dependency_rows=live,
+                                           root_imports=units, projections=projections) == routes
+        assert (live, blocked, units) == (rows, excluded, imports)
+
+
 def test_borrowed_producer_records_survive_aliases_and_projection_upgrade():
     from types import SimpleNamespace
     from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
@@ -63,7 +122,8 @@ def test_legacy_projection_refreshes_only_edited_dependencies(monkeypatch):
            "proof:[]": ["third", "caller", ["edited"], None]}
     reads = []
 
-    def project(scope, symbol, record, capture):
+    def project(scope, symbol, record, capture, *, typed_calls=None):
+        assert typed_calls is None
         reads.append(symbol)
         return [symbol, "peer" if symbol == "peer" else "caller",
                 ["later" if symbol == "peer" else "edited"], [] if capture else None]
@@ -732,6 +792,185 @@ def test_relinked_dependency_proof_requires_the_same_typed_calls():
         assert not _same_call_dependencies(old, other, left, right, set())
     for other in (entry("after", "different"), entry("after", methods=[["f", ["ops", "gain", "after"]]])):
         assert not _same_call_dependencies(old, view(), left, other, set())
+
+
+def test_shared_slots_are_evidence_for_the_caller_only():
+    from types import SimpleNamespace
+    from taichi_forge_build._helper_relink import matches_active_imports
+
+    calls = [dict(helper="ops.f", signature="f32", original="a", selected="b"),
+             dict(helper="ops.g", signature="f32", original="b", selected="b")]
+    library = SimpleNamespace(implementations=lambda *args, **kwargs: {"old": {"calls": calls}})
+    old = SimpleNamespace(index={"version": 5}, library=library)
+
+    def entry(symbol, version):
+        refs = [["f", ["ops", "f", version]], ["g", ["ops", "g", "stable"]]]
+        return dict(symbol=symbol, definition="ops.both", dependencies=dict(functions=refs))
+
+    left, right = entry("old", "before"), entry("new", "after")
+    f, g = [ref for _, ref in right["dependencies"]["functions"]]
+    first, second = [f, [["f32", "b"]]], [g, [["f32", "b"]]]
+
+    def matches(*visits, prior=("a", "b"), incoming=("b",)):
+        previous = dict(imports={"old": prior})
+        current = dict(imports={"new": incoming}, typed_calls={"new": visits})
+        return matches_active_imports(old, left, right, previous, current)
+
+    pair = [first, second]
+    assert matches(pair, pair)
+    assert not matches()
+    assert not matches(pair, [first])
+    assert not matches(pair, prior=("a",))
+    assert not matches(pair, incoming=("a", "b"))
+    for wrong in ([f, [["i32", "b"]]], [f, [["f32", "a"]]], [["ops", "f", "stale"], first[1]], second):
+        assert not matches([wrong, second])
+    assert not matches(pair, prior=("a", "b", "extra"))
+    assert matches(pair, prior=("a", "b", "extra"), incoming=("b", "extra"))
+    for row in (left, right):
+        row["dependencies"]["functions"].append(["h", ["ops", "h", "inline"]])
+    assert matches(pair)
+    left["dependencies"]["functions"][-1][1][-1] = "stale"
+    assert not matches(pair)
+    left["dependencies"]["functions"].pop()
+    right["dependencies"]["functions"].pop()
+    left["dependencies"]["functions"][0][0] = "renamed"
+    assert not matches(pair)
+
+
+def test_edit_standalone_caller_after_helpers_converge(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    path = src / "pair_ops.py"
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+
+    def build(label, left, right, bias):
+        path.write_text(f"""import taichi_forge as ti
+@ti.func
+def f(x):
+    return x + {left}
+@ti.func
+def g(x):
+    return x + {right}
+@ti.kernel
+def first(x: ti.i32) -> ti.i32:
+    return f(x)
+@ti.kernel
+def second(x: ti.i32) -> ti.i32:
+    return g(x)
+@ti.kernel
+def both(x: ti.i32) -> ti.i32:
+    return f(x) - g(x) + {bias}
+""")
+        out = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), out, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label != "seed":
+            assert "continuing with the package producer" not in log
+        if label in ("distinct", "joined"):
+            assert stats["rebuilt_kernel"] == "pair_ops.both" and stats["unified_root_emissions"] == 1
+        if label in ("change", "equal"):
+            assert stats["standalone_value_functions"] == ["pair_ops.f"]
+            assert stats["unified_root_emissions"] == 0
+        lib = open_indexed_library(out)
+        row, = lib.implementations("pair_ops.both").values()
+        if label == "equal":
+            assert len({call["original"] for call in row["calls"]}) == 2
+            assert len({call["selected"] for call in row["calls"]}) == 1
+        if label == "joined":
+            assert not row["calls"]  # Two logical callees now share one physical slot.
+            assert not {"pair_ops.f", "pair_ops.g"}.intersection(
+                json.loads((cache / "unified/latest.json").read_bytes())["value_types"])
+        with Runtime("cpu") as rt, load_package(rt, out) as package:
+            host = package.host
+            assert (host.first(5), host.second(5), host.both(5)) == (5 + left, 5 + right, left - right + bias)
+            rt.wait()
+        return lib.implementations("pair_ops.first"), lib.implementations("pair_ops.second")
+
+    build("seed", 1, 3, 0)
+    changed = build("change", 2, 3, 0)
+    assert build("distinct", 2, 3, 1) == changed
+    equal = build("equal", 3, 3, 1)
+    assert build("joined", 3, 3, 2) == equal
+    build("split", 3, 4, 2)
+    build("edit_again", 5, 4, 2)
+
+
+def test_relink_coalesced_calls_preserves_owner_and_other_callers(tmp_path, monkeypatch, capfd):
+    from taichi_forge_runtime.aot import Runtime, load_package, open_indexed_library
+
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    src.mkdir()
+    path = src / "bound_pair.py"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+
+    def build(label, a, b, offset):
+        path.write_text(f"""import taichi_forge as ti
+@ti.func
+def f(x):
+    return ti.max(x, {a})
+@ti.func
+def g(x):
+    return ti.max(x, {b})
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        scope.x = scope.field(ti.f32, shape=())
+
+    @ti.kernel
+    def left(self) -> ti.f32:
+        return f(self.x[None])
+
+    @ti.kernel
+    def right(self) -> ti.f32:
+        return g(self.x[None])
+
+    @ti.kernel
+    def both(self) -> ti.f32:
+        return f(self.x[None]) - g(self.x[None]) + {offset}
+""")
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        assert "continuing with the package producer" not in log
+        if label == "caller":
+            assert log.count("[AOT incremental] build selected definitions") == 1
+            assert stats["reused_declaration_modules"] == [path.stem]
+            assert stats["rebuilt_kernel"] == "bound_pair.Model.both"
+            assert stats["unified_root_emissions"] == 1
+        if label == "equal":
+            assert stats["standalone_value_functions"] == ["bound_pair.f"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            one, two = package.host.Model(), package.host.Model()
+            one.x[None], two.x[None] = 0.0, 4.0
+            assert (one.left(), one.right(), one.both()) == (a, b, a - b + offset)
+            assert (two.left(), two.right(), two.both()) == (4.0, 4.0, offset)
+            assert one.both() == a - b + offset
+        lib = open_indexed_library(dest)
+        return [lib.implementations("bound_pair.Model." + key) for key in ("left", "right")]
+
+    build("seed", 1.0, 2.0, 0.0)
+    shared = build("equal", 2.0, 2.0, 0.0)
+    assert build("caller", 2.0, 2.0, 1.0) == shared
+    build("split", 2.0, 3.0, 1.0)
+    build("next", 1.0, 3.0, 1.0)
 
 
 def test_rejoining_callers_store_only_the_selected_body(tmp_path):
@@ -1511,6 +1750,118 @@ def test_active_route_proof_requires_the_same_caller_abi_and_unit():
     assert _applied_calls(original, view({}, routes), mapping) == {"two": {"lib.cap"}}
     for fresh in ({"f32": {"base": ["b"]}}, {"f64": {"updated": ["b"]}}, {"f32": {"updated": ["a"]}}, {}):
         assert not _applied_calls(original, view({}, fresh), mapping)
+
+
+def test_element_formula_requires_the_same_typed_access():
+    import ast
+    from taichi_forge.aot._package_export.compilation.declaration_replay import _recording_body
+    from taichi_forge_build._kernel_edits import dsl_modules, formula_kernel_module, local_formulas
+
+    def binding(value, *, rank="1", dst="dst[i]", limit="n", arg="ti.i32", extra=""):
+        tree = ast.parse(f"""import taichi_forge as ti
+@ti.real_func
+def adjust(x: {arg}) -> ti.i32:
+    return x + 1
+{extra}
+@ti.kernel
+def copy(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim={rank}), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range({limit}):
+        {dst} = {value}
+""")
+        _, stable = dsl_modules(tree.body)
+        kernel = tree.body[-1]
+        if formula_kernel_module(kernel, stable):
+            return _recording_body(kernel, stable, local_formulas(tree.body, stable))
+        return None
+
+    direct = binding("src[i]")
+    assert direct and binding("adjust(src[i])") == direct
+    for value in ("adjust(src[0])", "adjust(src[i+1])", "adjust(dst[i])", "adjust(other[i])",
+                  "adjust(adjust(src[i]))", "adjust(x=src[i])", "opaque(src[i])"):
+        assert binding(value) != direct
+    for options in (dict(rank="2"), dict(dst="src[i]"), dict(limit="n+1"), dict(arg="ti.template()"),
+                    dict(extra="adjust = other")):
+        assert binding("adjust(src[i])", **options) != direct
+
+
+def test_real_function_rejoins_a_single_array_caller(tmp_path, monkeypatch, capfd):
+    import zipfile
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, load_package
+
+    src = tmp_path / "src"
+    src.mkdir()
+    cache = tmp_path / "cache"
+    path = src / "array_call.py"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.delitem(sys.modules, path.stem, raising=False)
+    monkeypatch.setenv("TI_AOT_BUILD_LOG", "1")
+    helper = path.stem + ".adjust"
+
+    def build(label, bias, connected):
+        path.write_text(f"""import taichi_forge as ti
+@ti.real_func
+def adjust(x: ti.i32) -> ti.i32:
+    return x + {bias}
+
+@ti.kernel
+def stable(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range(n):
+        dst[i] = adjust(src[i])
+
+@ti.kernel
+def edited(n: ti.i32, src: ti.types.ndarray(dtype=ti.i32, ndim=1), dst: ti.types.ndarray(dtype=ti.i32, ndim=1)):
+    for i in range(n):
+        dst[i] = {"adjust(src[i])" if connected else "src[i]"}
+""")
+        dest = tmp_path / label
+        try:
+            ti.aot.export_package(importlib.import_module(path.stem), dest, arch=[ti.cpu], source_root=src,
+                                  artifact_format="unified-bc-library", build_cache=cache)
+        finally:
+            sys.modules.pop(path.stem, None)
+        log = capfd.readouterr().err
+        stats = json.loads((cache / "unified/latest.json").read_bytes())["produce"]
+        if label != "seed":
+            assert "continuing with the package producer" not in log
+            if label in ("remove", "restore", "detach"):
+                assert stats.get("rebuilt_kernel") == path.stem + ".edited", log
+                assert stats["reused_declaration_modules"] == [path.stem]
+                assert stats["unified_root_emissions"] == 1
+            else:
+                assert stats["standalone_value_functions"] == [helper]
+                assert stats["value_function_emissions"] == 1 and stats["unified_root_emissions"] == 0
+        with zipfile.ZipFile(dest / "code.tcm") as archive:
+            routes, = json.loads(archive.read("value_routes.json"))[helper].values()
+            assert sum(map(len, routes.values())) == 1 + connected
+            entries = json.loads(archive.read("unified_llvm.json"))["entries"]
+        with Runtime("cpu") as rt, load_package(rt, dest) as package:
+            data = np.arange(5, dtype=np.int32)
+            out = np.full_like(data, -1)
+            package.host.stable(4, data, out)
+            package.host.edited(2, data, out)
+            rt.wait()
+            delta = bias if connected else 0
+            assert out.tolist() == [delta, 1 + delta, 2 + bias, 3 + bias, -1]
+        return set(entries.items())
+
+    def offsets():
+        records = json.loads((cache / "portable/declarations/latest.json").read_bytes())
+        return set(records["call_offsets"])
+
+    seed = build("seed", 7, True)
+    shared = offsets()
+    assert shared and build("both", 11, True) == seed
+    one = build("remove", 11, False)
+    assert len(seed & one) == 1
+    assert offsets() == shared  # The surviving caller still imports the original slot.
+    assert build("single", 13, False) == one
+    both = build("restore", 13, True)
+    assert len(seed & one & both) == 1
+    assert offsets() > shared
+    assert build("again", 9, True) == both
+    assert build("detach", 9, False) == one
+    assert offsets() == shared  # Drop only the rejoined caller and its private slot.
 
 
 def test_local_formula_calls_require_value_inputs():

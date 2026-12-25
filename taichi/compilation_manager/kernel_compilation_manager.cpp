@@ -4,13 +4,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
 
+#include "external/PicoSHA2/picosha2.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/codegen/compiled_kernel_data.h"
+#include "taichi/common/miniz.h"
 #include "taichi/compilation_manager/inproc_disk_mirror.h"
 #include "taichi/util/offline_cache.h"
 #include "taichi/compilation_manager/private_cache.h"
@@ -22,6 +25,58 @@ namespace {
 std::size_t persist_kernel(const std::string &filename,
                           const std::string &kernel_key,
                           const CompiledKernelData &compiled);
+
+// A valid .tic for a different specialization must also be a miss. Check
+// the complete file (including its length fields) before decoding any LLVM.
+std::string deployment_digest(const std::string &key, std::string_view bytes) {
+  picosha2::hash256_one_by_one hash;
+  hash.process(key.begin(), key.end());
+  hash.process(bytes.begin(), bytes.end());
+  hash.finish();
+  return picosha2::get_hash_hex_string(hash);
+}
+
+// The full ABI and graph metadata can dwarf the numerical code. Compress
+// one verified deployment record at a time, keeping plain TIC for incompressible
+// or oversized entries. The outer digest covers the header and payload.
+constexpr uint32_t kMaxPackedEntry = 64u << 20;
+constexpr size_t kPackedHeader = 1 + sizeof(uint32_t);
+
+void pack_deployment_entry(std::string &bytes) {
+  if (bytes.size() <= kPackedHeader || bytes.size() > kMaxPackedEntry)
+    return;
+  const auto size = static_cast<uint32_t>(bytes.size());
+  std::string packed(size, '\0');
+  packed[0] = 'Z';
+  std::memcpy(packed.data() + 1, &size, sizeof(size));
+  mz_ulong capacity = size - kPackedHeader;
+  if (mz_compress2(reinterpret_cast<unsigned char *>(packed.data() + kPackedHeader),
+                   &capacity, reinterpret_cast<const unsigned char *>(bytes.data()),
+                   size, 1) == MZ_OK && capacity + kPackedHeader < size) {
+    packed.resize(capacity + kPackedHeader);
+    bytes.swap(packed);
+  }
+}
+
+bool unpack_deployment_entry(std::string &bytes) {
+  if (bytes.empty() || bytes.front() != 'Z')
+    return !bytes.empty();
+  if (bytes.size() <= kPackedHeader)
+    return false;
+  uint32_t size;
+  std::memcpy(&size, bytes.data() + 1, sizeof(size));
+  if (size <= bytes.size() || size > kMaxPackedEntry)
+    return false;
+  std::string raw(size, '\0');
+  mz_ulong written = size, consumed = bytes.size() - kPackedHeader;
+  const auto *src = reinterpret_cast<const unsigned char *>(bytes.data());
+  if (mz_uncompress2(reinterpret_cast<unsigned char *>(raw.data()), &written,
+                     src + kPackedHeader, &consumed) != MZ_OK ||
+      written != size || consumed != bytes.size() - kPackedHeader)
+    return false;
+  bytes.swap(raw);
+  return true;
+}
 
 std::string cache_prefix_from_metadata_filename(
     const std::string &metadata_filename) {
@@ -249,7 +304,9 @@ KernelCompilationManager::load_or_compile_execution_handle(
     logical_kernel_key =
         make_kernel_semantic_key(compile_config, caps, kernel_def);
     if (disk_candidate) {
-      if (persisted_size == 0) {
+      // A new standalone entry gets its final code at
+      // registration. Publish the complete record once at owner teardown.
+      if (persisted_size == 0 && kernel_key.front() != 'U') {
         // Serialize only the new artifact, outside cache_mutex_. Do not
         // rewrite the growing metadata index after every kernel (O(N^2)).
         persisted_size =
@@ -370,6 +427,15 @@ void KernelCompilationManager::dump() {
     caching_kernels_.clear();
     updated_data_.clear();
     return;
+  }
+  // Keep serialization outside the cross-process metadata lock. Unused
+  // entries can still supply verified bitcode if no object was requested.
+  for (auto &[key, kernel] : caching_kernels_) {
+    if (key.front() == 'U' && kernel.cache_mode == CacheData::MemAndDiskCache &&
+        kernel.size == 0) {
+      kernel.size = persist_kernel(make_filename(key), key,
+                                   *kernel.compiled_kernel_data);
+    }
   }
   if (!offline_cache::lock_metadata_file(lock_path)) {
     TI_WARN("Offline-cache metadata lock {} is busy; skipping metadata dump "
@@ -964,16 +1030,19 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return ckd;
   };
 
-  if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
-    std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
-    if (auto ckd = deserialize_from(iss)) {
-      if (size)
-        *size = cached_bytes->size();
-      return ckd;
+  // Deployment caches are application-local. Do not mirror their
+  // serialized bytes across separately owned Programs and directories.
+  const bool deployment = kernel_key.front() == 'U';
+  if (!deployment) {
+    if (auto cached_bytes = InprocDiskMirror::get(kernel_key)) {
+      std::istringstream iss(*cached_bytes, std::ios::in | std::ios::binary);
+      if (auto ckd = deserialize_from(iss)) {
+        if (size)
+          *size = cached_bytes->size();
+        return ckd;
+      }
+      // Fall through to disk on corrupt mirror bytes.
     }
-    // If the mirrored bytes are somehow corrupt, fall through to disk —
-    // don't propagate the error as a hard miss. The disk copy (if any)
-    // will also re-populate the mirror below.
   }
 
   const auto filename = make_filename(kernel_key);
@@ -983,6 +1052,19 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
       !private_cache::inspect(path, false, false, &bytes) ||
       !private_cache::local_record(path, bytes, false))
     return nullptr;
+  const auto stored_size = bytes.size();
+  if (deployment) {
+    constexpr size_t digest_size = 64;
+    if (bytes.size() < digest_size)
+      return nullptr;
+    const auto length = bytes.size() - digest_size;
+    if (deployment_digest(kernel_key, std::string_view(bytes).substr(0, length)) !=
+        std::string_view(bytes).substr(length))
+      return nullptr;
+    bytes.resize(length);
+    if (!unpack_deployment_entry(bytes))
+      return nullptr;
+  }
 
   std::istringstream iss(bytes, std::ios::in | std::ios::binary);
   auto ckd = deserialize_from(iss);
@@ -991,9 +1073,10 @@ std::unique_ptr<CompiledKernelData> KernelCompilationManager::load_ckd(
     return nullptr;
   }
   if (size)
-    *size = bytes.size();
+    *size = stored_size;
   // Only cache well-formed bytes so that mirror hits are always valid.
-  InprocDiskMirror::put(kernel_key, std::move(bytes));
+  if (!deployment)
+    InprocDiskMirror::put(kernel_key, std::move(bytes));
   return ckd;
 }
 
@@ -1008,6 +1091,11 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   auto bytes = stream.str();
+  const bool deployment = kernel_key.front() == 'U';
+  if (deployment) {
+    pack_deployment_entry(bytes);
+    bytes += deployment_digest(kernel_key, bytes);
+  }
   const auto destination = std::filesystem::u8path(filename);
   std::error_code error;
   if (!private_cache::admissible(filename, true) ||
@@ -1054,7 +1142,8 @@ std::size_t persist_kernel(const std::string &filename,
     return 0;
   }
   const auto size = bytes.size();
-  InprocDiskMirror::put(kernel_key, std::move(bytes));
+  if (!deployment)
+    InprocDiskMirror::put(kernel_key, std::move(bytes));
   return size;
 }
 

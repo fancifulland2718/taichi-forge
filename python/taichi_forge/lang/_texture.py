@@ -123,10 +123,12 @@ class TextureCollectionAccessor:
 
 
 class RWTextureAccessor:
-    def __init__(self, ptr_expr, num_dims, buffer_format) -> None:
+    def __init__(self, ptr_expr, num_dims, buffer_format, lod=0) -> None:
         # taichi_python.TexturePtrExpression.
         self.ptr_expr = ptr_expr
         self.num_dims = num_dims
+        self.fmt = buffer_format
+        self.lod = lod
         self.sampled_type = rw_texture_sampled_type(buffer_format)
 
     def _extract_component(self, value, index):

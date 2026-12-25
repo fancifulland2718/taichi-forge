@@ -86,6 +86,8 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
   }
   std::map<std::string, std::uint64_t> streaming_export_statistics() override {
     return {{"unified_root_emissions", emissions_}, {"unified_root_reuses", hits_},
+            {"unified_helper_emissions", helper_cache_.emissions},
+            {"unified_branch_reuses", helper_cache_.reuses},
             {"unified_capture_restores", restored_}, {"unified_referenced_units", referenced_units_}};
   }
   std::string build_object(const std::string &name) const {
@@ -349,6 +351,7 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     TI_IO_DEF(bindings, offsets);
   };
   CallCatalog calls_;
+  UnifiedHelperCache helper_cache_;
 
   void remember_calls(const std::string &key, const UnifiedFunctionOrder &order) {
     // A lowered call can disappear or be inlined. Only save a complete
@@ -545,9 +548,10 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
         cc.option_source(CompileOption::advanced_optimization) == CompileOptionSource::derived;
     const bool simplify = !cc.debug && cc.llvm_opt_level > 0 &&
                           (cc.advanced_optimization || frontend_fast_default);
-    UnifiedFunctionOrder order;
+    // A cold builder can share implementations even without a replay catalog.
+    UnifiedFunctionOrder order{helper_cache_};
     auto key = trees.empty() && kernel->ir_is_ast()
-                   ? unified_root_identity(*kernel, simplify, cache_captures_ ? &order : nullptr)
+                   ? unified_root_identity(*kernel, simplify, &order)
                    : std::string{};
     auto found = roots_.find(key);
     if (found != roots_.end() && available(found->second.unit) &&
@@ -563,10 +567,11 @@ class UnifiedAotModuleBuilder final : public AotModuleBuilder {
     }
     ++emissions_;
     Root root;
-    auto bytes = emit_indexed_unified_bitcode(*kernel, root.effects, units_, helpers_,
-                                      trees, node_ordinals_, simplify, cache_captures_ ? &root.imports : nullptr,
-                                      [this](const std::string &digest) { return available(digest); },
-                                      cache_captures_ ? &last_calls_ : nullptr);
+    auto bytes = emit_indexed_unified_bitcode(
+        *kernel, root.effects, units_, helpers_, trees, node_ordinals_, simplify,
+        cache_captures_ ? &root.imports : nullptr,
+        [this](const std::string &digest) { return available(digest); },
+        cache_captures_ ? &last_calls_ : nullptr, &order);
     root.unit = aot_artifact_sha256(bytes);
     calls_.offsets.insert(last_calls_.offsets.begin(), last_calls_.offsets.end());
     remember_calls(key, order);

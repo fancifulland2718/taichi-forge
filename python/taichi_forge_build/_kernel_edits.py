@@ -219,6 +219,20 @@ def _stable_modules(statements, imports, definitions=()):
     return stable
 
 
+def _scalar_type(node, module):
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == module and node.attr in _SCALAR_DTYPES)
+
+
+def scalar_function(fn):
+    if len(fn.decorator_list) != 1:
+        return False
+    decorator, = fn.decorator_list
+    return (isinstance(decorator, ast.Attribute) and decorator.attr == "real_func"
+            and isinstance(decorator.value, ast.Name) and _scalar_type(fn.returns, decorator.value.id)
+            and all(_scalar_type(a.annotation, decorator.value.id) for a in fn.args.args))
+
+
 def local_formulas(functions, stable):
     """Candidate direct calls only. Declaration replay verifies the live formula."""
     definitions = {}
@@ -227,11 +241,13 @@ def local_formulas(functions, stable):
             continue
         decorator, = fn.decorator_list
         args = fn.args
-        if (isinstance(decorator, ast.Attribute) and decorator.attr == "func"
-                and isinstance(decorator.value, ast.Name) and decorator.value.id in stable
-                and not fn.name.startswith("__") and not fn.returns and args.args
-                and not (args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg)
-                and all(a.annotation is None for a in args.args)):
+        if (not isinstance(decorator, ast.Attribute) or not isinstance(decorator.value, ast.Name)
+                or decorator.value.id not in stable or fn.name.startswith("__") or not args.args
+                or args.posonlyargs or args.defaults or args.kwonlyargs or args.vararg or args.kwarg):
+            continue
+        if decorator.attr == "func" and not fn.returns and all(a.annotation is None for a in args.args):
+            definitions[fn.name] = fn
+        elif scalar_function(fn):
             definitions[fn.name] = fn
     names = _stable_modules(functions, definitions, set(definitions.values()))
     return {key: len(definitions[key].args.args) for key in names}
@@ -246,7 +262,7 @@ def scalar_result_changed(statements, name, signatures):
     if not arity:
         return False
     fn = next(node for node in statements if isinstance(node, ast.FunctionDef) and node.name == name)
-    if not isinstance(fn.body[-1], ast.Return) or any(not isinstance(s, ast.Assign) for s in fn.body[:-1]):
+    if fn.returns or not isinstance(fn.body[-1], ast.Return) or any(not isinstance(s, ast.Assign) for s in fn.body[:-1]):
         return False
     module = fn.decorator_list[0].value.id
     value = fn.body[-1].value
@@ -275,8 +291,51 @@ def scalar_result_changed(statements, name, signatures):
     return False
 
 
-def scalar_kernel_module(fn, stable):
-    """Only standalone kernels with a closed scalar interface can use this projection."""
+def element_assignment(fn, module):
+    """A scalar read and write at the loop index, with an optional unary call."""
+    if fn.returns or len(fn.body) != 1 or not isinstance(fn.body[0], ast.For):
+        return None
+    loop, = fn.body
+    if (not isinstance(loop.target, ast.Name) or loop.orelse or len(loop.body) != 1
+            or not isinstance(loop.body[0], ast.Assign) or len(loop.body[0].targets) != 1):
+        return None
+    bound = loop.iter
+    if (not isinstance(bound, ast.Call) or not isinstance(bound.func, ast.Name) or bound.func.id != "range"
+            or len(bound.args) != 1 or bound.keywords or not isinstance(bound.args[0], ast.Name)):
+        return None
+    arrays = set()
+    params = (*fn.args.posonlyargs, *fn.args.args)
+    if not any(p.arg == bound.args[0].id and _scalar_type(p.annotation, module) for p in params):
+        return None
+    for param in params:
+        t = param.annotation
+        if _scalar_type(t, module):
+            continue
+        if (not isinstance(t, ast.Call) or t.args or len(t.keywords) != 2
+                or not isinstance(t.func, ast.Attribute) or t.func.attr != "ndarray"
+                or not isinstance(t.func.value, ast.Attribute) or t.func.value.attr != "types"
+                or not isinstance(t.func.value.value, ast.Name) or t.func.value.value.id != module):
+            return None
+        options = {k.arg: k.value for k in t.keywords}
+        rank = options.get("ndim")
+        if (not _scalar_type(options.get("dtype"), module) or not isinstance(rank, ast.Constant)
+                or type(rank.value) is not int or rank.value != 1):
+            return None
+        arrays.add(param.arg)
+    assignment, = loop.body
+    value = assignment.value
+    if isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords:
+        value, = value.args
+    for item in (value, assignment.targets[0]):
+        if (not isinstance(item, ast.Subscript) or not isinstance(item.value, ast.Name)
+                or item.value.id not in arrays or loop.target.id in arrays
+                or not isinstance(item.slice, ast.Name) or item.slice.id != loop.target.id):
+            return None
+    return assignment
+
+
+def formula_kernel_module(fn, stable):
+    """Only standalone kernels with a closed value interface can use this projection."""
     if not stable or len(fn.decorator_list) != 1:
         return None
     decorator, = fn.decorator_list
@@ -285,11 +344,12 @@ def scalar_kernel_module(fn, stable):
         return None
     module = decorator.value.id
     args = fn.args
-    if args.defaults or args.kwonlyargs or args.vararg or args.kwarg or not fn.returns:
+    if args.defaults or args.kwonlyargs or args.vararg or args.kwarg:
         return None
+    if not fn.returns:
+        return module if element_assignment(fn, module) else None
     types = [p.annotation for p in (*args.posonlyargs, *args.args)] + [fn.returns]
-    if all(isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
-           and t.value.id == module and t.attr in _SCALAR_DTYPES for t in types):
+    if all(_scalar_type(t, module) for t in types):
         return module
     return None
 
@@ -298,10 +358,15 @@ def formula_calls(fn, formulas, module):
     """Identify direct value arguments. The producer still verifies the callee and inventory."""
     if not formulas:
         return {}
+    element = element_assignment(fn, module)
+    if element:
+        call = element.value
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and formulas.get(call.func.id) == 1:
+            return {call: call.func.id}
+        return {}
     calls = {}
     parameters = {p.arg for p in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs)
-                  if isinstance(p.annotation, ast.Attribute) and p.annotation.attr in _SCALAR_DTYPES
-                  and isinstance(p.annotation.value, ast.Name) and p.annotation.value.id == module}
+                  if _scalar_type(p.annotation, module)}
 
     def number(arg, values):
         return ((isinstance(arg, ast.Constant) and type(arg.value) in (float, int))
@@ -646,7 +711,7 @@ def source_bodies(raw, *, host_arguments=None, helper_scope=None, syntax=None):
         bound_module = static_owner[0] if static_owner and static_owner[0] in stable else None
         guards = []
         contract = []
-        call_module = bound_module if method else scalar_kernel_module(fn, stable)
+        call_module = bound_module if method else formula_kernel_module(fn, stable)
         candidates = formula_calls(fn, formulas, call_module) if call_module and kind == "kernel" else {}
         omitted = set()
         for stmt in fn.body:

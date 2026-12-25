@@ -998,6 +998,14 @@ class ASTTransformer(Builder):
         if node.value is None or node.value.ptr is None:
             if not ctx.is_real_function:
                 ctx.returned = ReturnStatus.ReturnedVoid
+            else:
+                # A bare return may be the only exit from a recursive helper.
+                # Unified capture must keep it before choosing a consumer.
+                if ctx.func.return_type is not None:
+                    raise TaichiSyntaxError("A function with a return type must return a value")
+                ctx.ast_builder.create_kernel_exprgroup_return(
+                    expr.make_expr_group(), _ti_core.DebugInfo(ctx.get_pos_info(node))
+                )
             return None
         if ctx.is_kernel or ctx.is_real_function:
             if ctx.is_real_function and getattr(ctx.func, "_infer_value_return", False):
@@ -1212,6 +1220,10 @@ class ASTTransformer(Builder):
 
         if ctx.deployment is not None:
             from taichi_forge.aot._component import _FieldReference, _OptionalArrayReference, _RecordReference
+
+            if node.attr == "shape" and isinstance(node.value.ptr, Field):
+                node.ptr = ctx.deployment.snode_field_shape(ctx, node.value.ptr)
+                return node.ptr
 
             if node.attr == "shape" and ctx.is_in_static_scope():
                 field = node.value.ptr

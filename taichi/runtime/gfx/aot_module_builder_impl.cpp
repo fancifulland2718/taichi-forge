@@ -285,8 +285,11 @@ std::string AotModuleBuilderImpl::build_object_key(const std::string &name,
                                   name, value_parameters_);
 }
 
-bool AotModuleBuilderImpl::restore_build_object(const std::string &name,
-                                                const std::string &record) {
+bool AotModuleBuilderImpl::restore_build_object(
+    const std::string &name,
+    const std::string &record,
+    const ResolveValue &resolve,
+    std::map<std::string, std::string> *keys) {
   if (config_.arch != Arch::vulkan || !config_.offline_cache ||
       kernel_names_.count(name))
     return false;
@@ -295,6 +298,45 @@ bool AotModuleBuilderImpl::restore_build_object(const std::string &name,
   const auto *spirv = dynamic_cast<const spirv::CompiledKernelData *>(object.get());
   if (!spirv || spirv->has_snode_tree_dependencies())
     return false;
+  std::optional<spirv::CompiledKernelData> edited;
+  if (keys) {
+    // Load every replacement before publishing any part of the entry.
+    // Keep references to disk objects alive through the private link.
+    std::vector<std::unique_ptr<lang::CompiledKernelData>> cached;
+    ValueShaders sources;
+    for (auto &[symbol, key] : *keys) {
+      const lang::CompiledKernelData *unit = nullptr;
+      if (!key.empty()) {
+        cached.push_back(compilation_manager_.load_build_object(key, config_.arch));
+        unit = cached.back().get();
+      }
+      // A missing value object invalidates only that definition. Resolve
+      // it lazily, after the original caller has been admitted.
+      if (!unit) {
+        auto *fn = resolve ? resolve(symbol) : nullptr;
+        if (!fn)
+          return false;
+        const auto request = resolve_kernel_compile_request(
+            config_, caps_, fn->get_compile_tier_override(), CompilePurpose::aot,
+            compile_options_);
+        unit = &compilation_manager_.load_or_compile(request, *fn);
+        key = fn->get_or_create_kernel_key_for_cache(request.config(),
+                                                    request.device_caps());
+      }
+      const auto *leaf = dynamic_cast<const spirv::CompiledKernelData *>(unit);
+      if (!leaf || leaf->has_snode_tree_dependencies() || key.empty())
+        return false;
+      const auto &source = leaf->get_internal_data().src.spirv_src;
+      if (source.size() != 1)
+        return false;
+      sources.emplace(symbol, &source.front());
+    }
+    auto data = spirv->get_internal_data();
+    if (!relink_aot_value_functions(data.src.spirv_src, sources))
+      return false;
+    edited.emplace(config_.arch, std::move(data));
+    spirv = &*edited;
+  }
   const auto &ctx = spirv->get_internal_data().metadata.kernel_attribs.ctx_attribs;
   if (!aot::restore_build_object_values(record, name, ctx.args_type(), value_parameters_))
     return false;
@@ -321,9 +363,13 @@ void AotModuleBuilderImpl::store_compiled_kernel(
   const AotKernelMetadata metadata{/*num_snode_trees=*/0,
                                    compiled.metadata.used_snode_tree_ids};
   const auto identity = kernel_identity(compiled.metadata.kernel_attribs, metadata);
+  auto shaders = compiled.src.spirv_src;
+  if (config_.arch == Arch::vulkan)
+    for (auto &shader : shaders)
+      strip_value_symbols(shader);
   const auto [begin, end] = kernel_identities_.equal_range(identity);
   const auto existing = std::find_if(begin, end, [&](const auto &candidate) {
-    return ti_aot_data_.spirv_codes[candidate.second] == compiled.src.spirv_src;
+    return ti_aot_data_.spirv_codes[candidate.second] == shaders;
   });
   const size_t index = existing == end ? ti_aot_data_.kernels.size()
                                        : existing->second;
@@ -348,7 +394,7 @@ void AotModuleBuilderImpl::store_compiled_kernel(
   ti_aot_data_.kernels.push_back(compiled.metadata.kernel_attribs);
   ti_aot_data_.kernels.back().name = identifier;
   ti_aot_data_.kernel_metadata.push_back(metadata);
-  ti_aot_data_.spirv_codes.push_back(compiled.src.spirv_src);
+  ti_aot_data_.spirv_codes.push_back(std::move(shaders));
 }
 
 void AotModuleBuilderImpl::add_field_per_backend(const std::string &identifier,

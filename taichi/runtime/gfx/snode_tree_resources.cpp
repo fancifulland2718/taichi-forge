@@ -153,18 +153,16 @@ SNodeTreeResources describe_snode_tree_resources(
   for (const auto &[id, desc] : compiled.snode_descriptors) {
     result.snode_ids.push_back(id);
     if (needs_list(desc.snode)) {
-      std::size_t entries = desc.total_num_cells_from_root;
-      std::size_t suffix = 1;
+      // Match the physical scan in SPIR-V list generation. A nested
+      // hash table has a separate set of slots in every parent cell.
+      std::size_t entries = 1;
       for (auto *node = desc.snode; node && node->type != SNodeType::root;
            node = node->parent) {
-        const auto it = compiled.snode_descriptors.find(node->id);
-        if (it != compiled.snode_descriptors.end() &&
-            node->type == SNodeType::hash &&
-            it->second.hash_table_capacity > 0) {
-          entries = checked_product(it->second.hash_table_capacity, suffix);
-          break;
-        }
-        suffix = checked_product(suffix, node->num_cells_per_container);
+        const auto cells = node->type == SNodeType::hash
+                               ? compiled.snode_descriptors.at(node->id)
+                                     .hash_table_capacity
+                               : node->num_cells_per_container;
+        entries = checked_product(entries, cells);
       }
       result.listgen_capacity_entries =
           std::max(result.listgen_capacity_entries, entries);

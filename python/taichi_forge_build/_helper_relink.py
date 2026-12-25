@@ -265,6 +265,44 @@ def _entry_dependencies(entry, helpers, applied=(), formula_calls=()):
     return dependencies
 
 
+def matches_active_imports(old, left, right, deps, current_deps):
+    """Check every direct, typed edge against the body actually selected before the edit."""
+    symbol = left["symbol"]
+    visits = current_deps.get("typed_calls", {}).get(right["symbol"])
+    if not visits or old.index["version"] != 5:
+        return False
+    prior = deps["imports"].get(symbol)
+    incoming = current_deps["imports"].get(right["symbol"])
+    if not prior or not incoming:
+        return False
+    calls = old.library.implementations(left["definition"], symbol=symbol)[symbol]["calls"]
+    active = {c["helper"] for c in calls if c["selected"] != c["original"]}
+    # Keep other imports and inline observations exact. Never explain a
+    # missing import by a selected body colliding with an unrelated unit.
+    original = {c["original"] for c in calls}
+    selected = {c["selected"] for c in calls}
+    retained = set(prior) - original
+    if (not active or not original.issubset(prior) or not retained.isdisjoint(selected)
+            or retained | selected != set(incoming)
+            or _entry_dependencies(left, (), active) != _entry_dependencies(right, (), active)):
+        return False
+    expected = sorted((c["helper"], c["signature"], c["selected"]) for c in calls)
+    names = {c["helper"] for c in calls}
+    bindings = {tuple(ref) for _, ref in right["dependencies"].get("functions", ())
+                if ".".join(ref[:2]) in names}
+    if names != {".".join(ref[:2]) for ref in bindings}:
+        return False
+    # Every fresh observation must identify the same source references and
+    # typed uses. Matching the set of imported units alone loses multiplicity.
+    for observed in visits:
+        if {tuple(ref) for ref, _ in observed} != bindings:
+            return False
+        rows = [(".".join(ref[:2]), abi, unit) for ref, variants in observed for abi, unit in variants]
+        if any(not unit for _, _, unit in rows) or sorted(rows) != expected:
+            return False
+    return True
+
+
 def _same_call_dependencies(old, part, left, right, helpers, applied=(), formula_calls=()):
     """Compare a rebuilt entry with the implementations its predecessor actually used."""
     prior = _entry_dependencies(left, helpers, applied, formula_calls)
@@ -379,7 +417,12 @@ def replacement_symbols(old, part, definitions, deps, current_deps, kernels, hel
             applied = _applied_calls(old, part, mapping)
         matching = applied.get(s, ()) if applied else ()
         if (left.keys() != right.keys() or any(left[k] != right[k] for k in left.keys() - replaced)
-                or not _same_call_dependencies(old, part, left, right, helpers, matching, formula_calls)
                 or new != s and new in old.manifest["entries"]):
             raise SliceUnavailable("Changed entry binding: " + left["definition"])
+        if not _same_call_dependencies(old, part, left, right, helpers, matching, formula_calls):
+            # The new caller can have fewer physical slots than the previous
+            # one. Require the same capture, dispatch and full typed uses.
+            if (field_edit or helpers or formula_calls or not kernels
+                    or not matches_active_imports(old, left, right, deps, current_deps)):
+                raise SliceUnavailable("Changed call dependencies: " + left["definition"])
     return mapping, _match_dispatch(old.manifest, part.manifest, mapping)

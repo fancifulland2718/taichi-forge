@@ -164,6 +164,7 @@ KernelCompiler::CKDPtr KernelCompiler::compile(
   params.subgroup_size = compile_config.gpu_subgroup_size;
   params.omit_value_names = compile_config.spirv_omit_value_names;
   params.cas32_add_zero = compile_config.vulkan_cas32_add_zero;
+  params.vulkan_stack_limit = compile_config.vulkan_stack_limit;
   params.preserve_float_roundtrips =
       params.arch == Arch::vulkan && !compile_config.fast_math;
   // P1.d + V1: compile_tier-aware SPIR-V opt level.

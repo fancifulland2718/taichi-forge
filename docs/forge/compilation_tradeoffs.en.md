@@ -232,8 +232,11 @@ still expand, and distinct `ti.template()` arguments still specialize it.
 Graph replay reduces repeated kernel submission work and complements this
 within-kernel function boundary.
 
-The supported backend boundary is LLVM (CPU/CUDA), with no Vulkan implementation;
-gradient kernels reject real functions. Function bodies execute serially within
+CPU and CUDA use LLVM. Vulkan supports explicit `@ti.real_func` calls with
+values and whole ndarrays, nested calls, compatible tail and mutual
+recursion, and selected integer reductions. See [Vulkan device packages](aot_deployment_profiles.en.md#vulkan-device-packages)
+for model-sized workgroup arrays and their restrictions. Gradient kernels
+reject real functions. Function bodies execute serially within
 each calling thread, and device calls, argument buffers and recursion stacks
 can increase runtime cost. A small pure-scalar or recursion check does not
 qualify Field or ndarray argument paths. The CUDA template-Field root-binding

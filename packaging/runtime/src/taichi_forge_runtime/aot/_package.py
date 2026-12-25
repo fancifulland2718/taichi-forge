@@ -1776,6 +1776,11 @@ def managed_class(package, cls):
         token = _construction.set((package, allocated, self, rollback))
         try:
             original(self, *args, **kwargs)
+            # Pin the layout while the owner's construction values still
+            # match its fields. Native allocation stays lazy until first use.
+            storage = getattr(self, "_forge_package_native_storage", None)
+            if storage is not None:
+                storage.freeze_layouts()
             from ._package_values import check_owner_bindings, selected_owner_declaration
 
             check_owner_bindings(

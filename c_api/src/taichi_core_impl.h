@@ -288,6 +288,9 @@ class Runtime {
   // create a compiler only on the first unified numerical lookup.
   std::shared_ptr<taichi::lang::Program> unified_compiler;
   taichi::lang::Program &get_unified_compiler();
+  bool owns_unified_compiler() const {
+    return !borrowed_fault_domain_;
+  }
 #endif
 
   virtual taichi::lang::Device &get() = 0;

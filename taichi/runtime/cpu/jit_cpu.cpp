@@ -7,6 +7,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ExecutionEngine/ExecutionEngine.h"
+#include "llvm/ExecutionEngine/ObjectCache.h"
 #include "llvm/ExecutionEngine/JITSymbol.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/CompileOnDemandLayer.h"
@@ -45,6 +46,8 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/TargetParser/Host.h"
 
+#include "taichi/codegen/llvm/compiled_kernel_data.h"
+#include "taichi/runtime/llvm/registration_object.h"
 #endif
 
 #include "taichi/jit/jit_module.h"
@@ -272,10 +275,34 @@ class JITModuleCPU : public JITModule {
   }
 };
 
+// The cache contains only the compiler output. ORC still resolves symbols,
+// relocates and registers each instance in its own execution session.
+class RegistrationCache final : public llvm::ObjectCache {
+ public:
+  std::unique_ptr<MemoryBuffer> getObject(const llvm::Module *module) override {
+    if (auto *compiled = LLVM::RegistrationObject::lookup(module)) {
+      if (auto bytes = compiled->registration_code()) {
+        TI_COMPILE_PROFILER("cpp.unified.cpu.restore_object");
+        return MemoryBuffer::getMemBufferCopy(*bytes);
+      }
+    }
+    return nullptr;
+  }
+
+  void notifyObjectCompiled(const llvm::Module *module,
+                            MemoryBufferRef object) override {
+    if (auto *compiled = LLVM::RegistrationObject::lookup(module)) {
+      TI_COMPILE_PROFILER("cpp.unified.cpu.capture_object");
+      compiled->set_registration_code(object.getBuffer().str());
+    }
+  }
+};
+
 class JITSessionCPU : public JITSession {
  private:
   ExecutionSession es_;
   ObjLayerT object_layer_;
+  RegistrationCache registration_cache_;
   IRCompileLayer compile_layer_;
   DataLayout dl_;
   MangleAndInterner mangle_;
@@ -306,7 +333,8 @@ class JITSessionCPU : public JITSession {
 #endif
         compile_layer_(es_,
                        object_layer_,
-                       std::make_unique<ConcurrentIRCompiler>(JTMB)),
+                       std::make_unique<ConcurrentIRCompiler>(
+                           JTMB, &registration_cache_)),
         dl_(DL),
         mangle_(es_, this->dl_),
         module_counter_(0) {

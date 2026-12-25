@@ -1110,6 +1110,7 @@ size_t align_up_to(size_t value, size_t alignment) {
 CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
     : ti_kernel_attribs_(*ti_params.ti_kernel_attribs),
       device_(ti_params.device),
+      required_listgen_capacity_entries_(ti_params.bound_listgen_entries),
       sparse_task_resources_(ti_params.sparse_task_resources),
       sparse_tree_uses_(ti_params.sparse_tree_uses),
       sparse_tree_permit_(ti_params.sparse_tree_permit),
@@ -1842,6 +1843,10 @@ namespace {
 void report_sparse_diagnostic(
     std::array<uint32_t, 6> aggregate,
     const std::shared_ptr<const SparseDiagnosticTreeMap> &trees) {
+  // A private stack belongs to an invocation, not to any resource tree.
+  if (aggregate[5] == uint32_t(spirv::SparseOverflowKind::CallStack))
+    TI_ERROR("Vulkan real_func stack overflow (capacity {} suspended calls)",
+             aggregate[3]);
   if (trees) {
     TI_ERROR_IF(aggregate[1] > uint32_t(std::numeric_limits<int>::max()),
                 "Sparse diagnostic contains an invalid source tree ID");
@@ -2049,9 +2054,18 @@ GfxRuntime::KernelHandle GfxRuntime::register_taichi_kernel_impl(
       const int local = bind.buffer.root_id[0];
       TI_ERROR_IF(local < 0 || static_cast<std::size_t>(local) >= reg_params.num_snode_trees,
                   "GFX task references invalid root {}", local);
-      if (!bound_roots.insert(local).second) continue;
       const int physical = reg_params.root_buffer_bindings.empty()
                                ? local : reg_params.root_buffer_bindings[local];
+      // A grid-stride list writer can emit more entries than its dispatch
+      // width. Size private replay lists from the actual bound tree, even
+      // when list reuse is off and the task has no sparse list ID.
+      if (shared_code && task.task_type == OffloadedTaskType::listgen) {
+        const auto tree = sparse_tree_storage_.find(physical);
+        if (tree != sparse_tree_storage_.end())
+          params.bound_listgen_entries = std::max(
+              params.bound_listgen_entries, tree->second->listgen_entries);
+      }
+      if (!bound_roots.insert(local).second) continue;
       TI_ERROR_IF(!recover_dependencies &&
                       std::find(reg_params.snode_tree_ids.begin(),
                                 reg_params.snode_tree_ids.end(),
@@ -8476,6 +8490,7 @@ void GfxRuntime::materialize_snode_tree_resources(
   add_root_buffer(root_id, resources.root_size);
   try {
     auto storage = std::make_shared<SparseTreeStorage>();
+    storage->listgen_entries = resources.listgen_capacity_entries;
     storage->root = root_buffers_[root_id];
     TI_ASSERT(snode_resource_trees_.emplace(root_id, resources.snode_ids).second);
     for (const auto &watch : resources.hash_watches) {
@@ -8613,8 +8628,16 @@ std::vector<int> GfxRuntime::allocate_aot_snode_trees(
   std::size_t allocated = 0;
   try {
     for (; allocated < sources.size(); ++allocated) {
-      materialize_snode_tree_resources(ids[allocated],
-                                       *sources[allocated].resources);
+      const auto &source = sources[allocated];
+      if (source.inner_extents.empty()) {
+        materialize_snode_tree_resources(ids[allocated], *source.resources);
+      } else {
+        // The slot table keeps its logical size and all original offsets.
+        // Only the physical buffer includes the immutable grid dimensions.
+        auto layout = *source.resources;
+        layout.root_size += sizeof(uint32_t) * source.inner_extents.size();
+        materialize_snode_tree_resources(ids[allocated], layout);
+      }
       domain.source_to_runtime_tree->at(sources[allocated].tree_id) =
           ids[allocated];
     }
@@ -8627,6 +8650,16 @@ std::vector<int> GfxRuntime::allocate_aot_snode_trees(
     auto commands =
         create_command_list_checked(*stream, "initializing sparse diagnostics");
     commands->buffer_fill(buffer->get_ptr(), kBufferSizeEntireSize, 0);
+    // Initialize the trailer in the existing cold submission. No additional
+    // descriptor, launch argument or per-dispatch upload is needed.
+    for (size_t i = 0; i < sources.size(); ++i) {
+      auto offset = sources[i].resources->root_size;
+      for (uint32_t extent : sources[i].inner_extents) {
+        commands->buffer_fill(root_buffers_[ids[i]]->get_ptr(offset),
+                              sizeof(uint32_t), extent);
+        offset += sizeof(uint32_t);
+      }
+    }
     stream->submit_synced(commands.get());
     domain.buffer = std::move(buffer);
     TI_ASSERT(sparse_diagnostic_domains_.emplace(ids.front(), std::move(domain))
@@ -9112,6 +9145,7 @@ GfxRuntime::RegisterParams run_codegen(
   params.caps = caps;
   params.enable_spv_opt = compile_config.external_optimization_level > 0;
   params.cas32_add_zero = compile_config.vulkan_cas32_add_zero;
+  params.vulkan_stack_limit = compile_config.vulkan_stack_limit;
   params.preserve_float_roundtrips =
       params.arch == Arch::vulkan && !compile_config.fast_math;
   params.vulkan_listgen_reuse = compile_config.vulkan_listgen_reuse;

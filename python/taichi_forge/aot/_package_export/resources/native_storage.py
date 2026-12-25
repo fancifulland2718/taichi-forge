@@ -1,4 +1,4 @@
-"""Project declared pointer/bitmasked placement through normal SNode construction."""
+"""Project sparse field placement through normal SNode construction."""
 
 import ast
 
@@ -16,35 +16,78 @@ def read_node(statement, nodes, dimension, qualified, fail):
     if name is None:
         return None
     call = statement.value
-    if qualified(call.func) == "root.pointer":
-        operation, parent = "pointer", None
-    elif (isinstance(call.func, ast.Attribute) and call.func.attr == "bitmasked"
+    root = qualified(call.func)
+    if root in ("root.pointer", "root.dynamic", "root.hash", "root.bitmasked"):
+        operation, parent = root.split(".")[1], None
+    elif (isinstance(call.func, ast.Attribute) and call.func.attr in ("bitmasked", "dynamic", "hash", "dense")
           and owner_member(call.func.value) in nodes):
-        operation, parent = "bitmasked", owner_member(call.func.value)
+        operation, parent = call.func.attr, owner_member(call.func.value)
+        if nodes[parent]["chain"][-1]["op"] == "dynamic":
+            fail(call, "Place list elements directly on the dynamic node")
     else:
         return None
-    if name in nodes or len(call.args) != 2 or call.keywords:
+    if name in nodes or not (len(call.args) == 2 or (operation == "dynamic" and len(call.args) == 3)):
         fail(call, "Sparse SNode construction requires a unique named owner member and explicit axes and extents")
+    allowed = {"dynamic": {"chunk_size"}, "hash": {"capacity", "max_active", "expected_active", "hash_load_factor"}}
+    options = {}
+    option_expressions = {}
+    arguments = [(option.arg, option.value) for option in call.keywords]
+    if len(call.args) == 3:
+        arguments.append(("chunk_size", call.args[2]))
+    for key, value in arguments:
+        if key not in allowed.get(operation, ()) or key in options or key in option_expressions:
+            fail(value, "Unexpected sparse SNode option")
+        if key != "hash_load_factor" and not isinstance(value, ast.Constant):
+            extent = dimension(value)
+            if not hasattr(extent, "expression"):
+                fail(value, f"Sparse SNode {key} requires a positive integer or a declared static extent")
+            option_expressions[key] = extent.expression
+            continue
+        types = (int, float) if key == "hash_load_factor" else (int,)
+        if not isinstance(value, ast.Constant) or type(value.value) not in types or value.value <= 0:
+            fail(value, f"Sparse SNode {key} requires a positive numeric literal")
+        options[key] = value.value
     axes = qualified(call.args[0])
-    if axes not in ("i", "ij", "ijk", "ijkl"):
-        fail(call.args[0], "Sparse SNode axes must be canonical and ordered")
+    if not axes or axes != "".join(axis for axis in "ijkl" if axis in axes):
+        fail(call.args[0], "Sparse SNode axes must be a named subset of ti.ijkl")
+    outer = nodes[parent]["extents"].copy() if parent is not None else {}
+    if operation == "dynamic" and (len(axes) != 1 or axes in outer):
+        fail(call.args[0], "A dynamic list requires one independent axis")
     extent = dimension(call.args[1])
     parts = extent if isinstance(extent, tuple) else (extent,) * len(axes)
     if len(parts) != len(axes) or any(not hasattr(value, "expression") for value in parts):
         fail(call.args[1], "Sparse SNode size requires declared dimensions or integer constants")
     local = tuple(value.expression for value in parts)
-    if parent is None:
-        shape = local
-        chain = ()
-    else:
-        if axes != nodes[parent]["axes"]:
-            fail(call, "Bitmasked SNode axes must match the parent pointer axes")
-        shape = tuple(("mul", a, b) for a, b in zip(nodes[parent]["shape"], local))
-        chain = nodes[parent]["chain"]
+    chain = nodes[parent]["chain"] if parent is not None else ()
+    # SNode.shape is in physical axis order, regardless of which layer
+    # first activates an axis. A later split multiplies only that axis.
+    for axis, size in zip(axes, local):
+        outer[axis] = ("mul", outer[axis], size) if axis in outer else size
+    shape = tuple(outer[axis] for axis in sorted(outer))
     node = dict(attribute=name, op=operation, parent=parent, axes=axes,
                 shape_expressions=local, declaration=[statement.lineno, statement.col_offset])
-    nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, axes=axes, chain=(*chain, node))
+    if options:
+        node["options"] = options
+    if option_expressions:
+        node["option_expressions"] = option_expressions
+    nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, extents=outer, chain=(*chain, node))
     return name
+
+
+def placement_matches(shape, placement):
+    """Compare symbolic axes structurally and constant axes by their exact extent."""
+    from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
+
+    if len(shape) != len(placement):
+        return False
+    for extent, expected in zip(shape, placement):
+        actual = extent.expression
+        if actual == expected:
+            continue
+        if (extent_dependencies(actual) or extent_dependencies(expected)
+                or evaluate_extent(actual, None) != evaluate_extent(expected, None)):
+            return False
+    return True
 
 
 def projected_assignment(statement, schema, runtime_name):
@@ -71,27 +114,56 @@ def projected_assignment(statement, schema, runtime_name):
             return statement
     return None
 
-def create_nodes(builder, chain, dimension):
-    from taichi_forge.lang.impl import index_nd
-    from taichi_forge_runtime._dimensions import evaluate_extent
+
+def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
+    from taichi_forge.lang.impl import axes
+    from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
 
     nodes = {}
     params = []
     expressions = {}
     native = builder
+    pointer_grid = chain[0]["op"] == "pointer"
+    grid_blocks = pointer_grid and all(node["op"] == "bitmasked" for node in chain[1:])
     for record in chain:
         sizes = []
         names = []
-        for axis, expr in enumerate(record["shape_expressions"]):
+        indices = ["ijkl".index(axis) for axis in record["axes"]]
+        for axis, expr in zip(indices, record["shape_expressions"]):
             size = evaluate_extent(expr, dimension)
             if not 0 < size <= 2**31 - 1:
                 raise ValueError("Sparse SNode axis must be a positive i32 extent")
             sizes.append(size)
-            if expr[0] != "const":
+            if extent_dependencies(expr).difference(fixed):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
-        native = getattr(native, record["op"])(index_nd(len(sizes)), tuple(sizes))
+        # The pointer slot count is read from the bound buffer. A plain
+        # bitmasked chain also carries one runtime stride per block level.
+        variable = grid_blocks or (pointer_grid and record is chain[0])
+        if (not grid_blocks and not vulkan_spirv) or (names and not variable):
+            from taichi_forge.aot._package import PackageExportError
+
+            raise PackageExportError(
+                "This sparse layout requires vulkan-spirv and constant or scope.static extents. "
+                "A root pointer may also use scope.dim."
+            )
+        size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
+        options = dict(record.get("options", {}))
+        for key, expr in record.get("option_expressions", {}).items():
+            # The table mask and list strides are compiled into the shader.
+            # Never freeze a runtime dimension to the export witness.
+            if extent_dependencies(expr).difference(fixed):
+                from taichi_forge.aot._package import PackageExportError
+
+                raise PackageExportError(f"Sparse SNode {key} requires a constant or scope.static extent")
+            value = evaluate_extent(expr, dimension)
+            if type(value) is not int or not 0 < value <= 2**31 - 1:
+                raise ValueError(f"Sparse SNode {key} must be a positive i32 extent")
+            options[key] = value
+        native = getattr(native, record["op"])(axes(*indices), size, **options)
+        if vulkan_spirv and names:
+            native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native
         params.extend((native.ptr, axis, name) for axis, name in names)
     return nodes, params, expressions
@@ -111,7 +183,17 @@ def register_tree(module, builder, chain, construction, witness_scope, group, gu
     package, owner_name, path = witness_scope
     owner_type = package + "." + owner_name
     key = json.dumps([owner_type, list(path), group, sorted(guards.items())], separators=(",", ":"))
-    slot = module._aot_builder._declare_unified_storage(root, parameters, key)
+    if module._artifact_format == "unified-bc-library":
+        slot = module._aot_builder._declare_unified_storage(root, parameters, key)
+    else:
+        from taichi_forge import vulkan
+        from taichi_forge.aot._package import PackageExportError
+
+        if module._arch != vulkan:
+            raise PackageExportError("Use unified-bc-library for symbolic sparse placement.")
+        # SPIR-V already carries the tree recipes and physical layout.
+        # Slots group accessors and numerical entries, independent of tree IDs.
+        slot = len(registry)
     paths = {}
 
     def visit(node, path):

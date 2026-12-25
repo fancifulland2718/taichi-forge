@@ -385,6 +385,9 @@ class IRBuilder {
                        bool has_buffer_layout = false);
   // Get a struct{ value_type[num_elems] } type
   SType get_struct_array_type(const SType &value_type, uint32_t num_elems);
+  // Undecorated function-local record, initialized to zero.
+  Value zero_record(const std::vector<SType> &members);
+
   // Construct a struct type
   SType create_struct_type(
       std::vector<std::tuple<SType, std::string, size_t>> &components);
@@ -411,6 +414,10 @@ class IRBuilder {
                               uint32_t binding,
                               uint32_t array_count,
                               const std::string &name);
+  // Immutable layout words follow the root pointer table.
+  Value grid_buffer_length(Value root);
+  Value grid_layout_word(Value root, uint32_t from_end);
+
   // For a flat array, optionally return the OpAccessChain for backpatching
   // before the current function segment is sealed.
   Value struct_array_access(const SType &res_type,
@@ -619,6 +626,16 @@ class IRBuilder {
   Value alloca_workgroup_array(const SType &type);
   Value load_variable(Value pointer, const SType &res_type);
   void store_variable(Value pointer, Value value);
+
+  // Distinct cases of a recursive dispatch loop can lower the same Taichi
+  // body with different bindings. Its statement names are local to each case.
+  void clear_statement_values() {
+    value_name_tbl_.clear();
+  }
+
+  void forget_statement_value(const std::string &name) {
+    value_name_tbl_.erase(name);
+  }
 
   // Register name to corresponding Value/VariablePointer
   void register_value(std::string name, Value value);
@@ -855,6 +872,9 @@ class IRBuilder {
   std::vector<uint32_t> func_header_;
   // Executable entry instructions after all Function variables.
   std::vector<uint32_t> func_prologue_;
+  // Keyed by root and distance from the end, local to this function.
+  // Distance zero holds the buffer length.
+  std::map<std::pair<uint32_t, uint32_t>, Value> grid_extents_;
   // Main Function segment
   std::vector<uint32_t> function_;
 };
