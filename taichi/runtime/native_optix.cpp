@@ -134,11 +134,16 @@ struct OptixBoundFaceRule {
   std::optional<NativeArrayBinding> primitives;
 };
 
+struct OptixAlphaParameters {
+  float cutoff;
+  uint32_t channel;
+  float lod;
+};
+
 struct OptixBoundAlphaMask {
   NativeArrayBinding uvs;
   std::shared_ptr<NativeSampledImage> image;
-  float cutoff{0.5f};
-  uint32_t channel{0};
+  OptixAlphaParameters sampling;
 };
 
 struct OptixQueryOperation {
@@ -275,6 +280,7 @@ void validate_query(Device &device, const OptixQueryOperation &op) {
   if (!op.alpha_masks.empty()) {
     if (op.alpha_masks.size() != op.scene->instance_count())
       throw std::invalid_argument("OptiX masks must match the instance count");
+    const bool micromap = op.scene->has_micromaps();
     for (size_t i = 0; i < op.alpha_masks.size(); ++i) {
       if (!op.alpha_masks[i]) continue;
       const auto &mask = *op.alpha_masks[i];
@@ -282,11 +288,17 @@ void validate_query(Device &device, const OptixQueryOperation &op) {
           mask.image->arch() != Arch::cuda)
         throw std::invalid_argument("OptiX mask requires a local managed CUDA image");
       const auto &p = mask.image->parameters();
-      if (p.dimension != ImageDimension::d2D || p.mip_levels != 1 ||
-          (p.format != BufferFormat::r32f && p.format != BufferFormat::rgba32f) ||
-          mask.channel >= (p.format == BufferFormat::r32f ? 1u : 4u) ||
-          !std::isfinite(mask.cutoff) || mask.cutoff < 0 || mask.cutoff > 1)
-        throw std::invalid_argument("OptiX mask requires a 2D r32f/rgba32f image and valid channel/cutoff");
+      const auto &[cutoff, channel, lod] = mask.sampling;
+      const bool scalar = p.format == BufferFormat::r8 || p.format == BufferFormat::r32f;
+      const bool normalized = p.format == BufferFormat::r8 || p.format == BufferFormat::rgba8;
+      if (p.dimension != ImageDimension::d2D ||
+          (!scalar && p.format != BufferFormat::rgba32f && p.format != BufferFormat::rgba8) ||
+          channel >= (scalar ? 1u : 4u) || !std::isfinite(cutoff) || cutoff < 0 || cutoff > 1)
+        throw std::invalid_argument("OptiX mask requires a 2D r8/rgba8/r32f/rgba32f image and valid channel/cutoff");
+      if (!p.mip_levels || !std::isfinite(lod) || lod < 0 || lod > p.mip_levels - 1)
+        throw std::invalid_argument("OptiX alpha LOD is outside the image mip chain");
+      if ((normalized || p.mip_levels > 1) && micromap)
+        throw std::invalid_argument("OptiX normalized or mipmapped masks cannot use opacity micromaps");
       if (op.scene->is_instances() && op.scene->instances().opaque[i])
         throw std::invalid_argument("OptiX opaque instance cannot bind an alpha mask");
       const auto &geometry = op.scene->is_instances()
@@ -723,6 +735,13 @@ class CudaOptixQuery final : public NativeOperation {
     const auto &api = context.lease->api;
     const auto &queries = context.lease->queries;
     const bool alpha = !lease_->images.empty();
+    const bool lod_table = std::any_of(
+        op_.alpha_masks.begin(), op_.alpha_masks.end(),
+        [](const auto &mask) { return mask && mask->sampling.lod != 0; });
+    if (!(api.info.features & TI_FORGE_OPTIX_FEATURE_ALPHA_MASK_LOD) &&
+        std::any_of(lease_->images.begin(), lease_->images.end(),
+                    [](const auto &image) { return image->parameters().mip_levels > 1; }))
+      throw std::invalid_argument("OptiX adapter does not support alpha mask LOD");
     const bool micromap = scene_->has_micromaps();
     const bool use_prepared = op_.graph_fixed_query && queries.prepare && !alpha && !micromap;
     faces_ = op_.front_only || bool(op_.faces) ||
@@ -776,10 +795,11 @@ class CudaOptixQuery final : public NativeOperation {
       }
       if (mask_table) {
         mask_records_offset = bytes_;
-        if (scene_->instance_count() >
-            (std::numeric_limits<size_t>::max() - bytes_) / sizeof(TiForgeOptixAlphaMask))
+        const size_t stride = sizeof(TiForgeOptixAlphaMask) + (lod_table ? sizeof(float) : 0);
+        if (scene_->instance_count() >= TI_FORGE_OPTIX_MASK_LOD_TABLE ||
+            scene_->instance_count() > (std::numeric_limits<size_t>::max() - bytes_) / stride)
           throw std::overflow_error("OptiX mask table size overflows");
-        bytes_ += size_t(scene_->instance_count()) * sizeof(TiForgeOptixAlphaMask);
+        bytes_ += size_t(scene_->instance_count()) * stride;
       }
       auto allocation = device().allocate_memory_unique({bytes_});
       if (allocation.second != RhiResult::success)
@@ -791,6 +811,7 @@ class CudaOptixQuery final : public NativeOperation {
         // Upload immutable mask descriptions once. Older adapters also require
         // zero-texture records for fully opaque first-hit traversal.
         std::vector<TiForgeOptixAlphaMask> masks(scene_->instance_count());
+        std::vector<float> lods(lod_table ? masks.size() : 0);
         for (size_t i = 0; i < op_.alpha_masks.size(); ++i) {
           if (!op_.alpha_masks[i]) continue;
           const auto &mask = *op_.alpha_masks[i];
@@ -799,11 +820,17 @@ class CudaOptixQuery final : public NativeOperation {
           // Use the same frozen topology as GAS construction, not a public
           // index array that the consumer may subsequently update.
           masks[i] = {address(mask.uvs), geometry.lease->desc.indices,
-                      mask.image->cuda_sampled_object(), mask.cutoff, mask.channel};
+                      mask.image->cuda_sampled_object(), mask.sampling.cutoff, mask.sampling.channel};
+          if (lod_table) lods[i] = mask.sampling.lod;
         }
         CUDADriver::get_instance().memcpy_host_to_device(
             reinterpret_cast<void *>(workspace_address_ + mask_records_offset), masks.data(),
             masks.size() * sizeof(TiForgeOptixAlphaMask));
+        if (lod_table)
+          CUDADriver::get_instance().memcpy_host_to_device(
+              reinterpret_cast<void *>(workspace_address_ + mask_records_offset +
+                                       masks.size() * sizeof(TiForgeOptixAlphaMask)),
+              lods.data(), lods.size() * sizeof(float));
       }
       if (faces_) {
         std::vector<TiForgeOptixFaceRule> records(scene_->instance_count(), {0, 1, 0});
@@ -854,6 +881,7 @@ class CudaOptixQuery final : public NativeOperation {
     if (mask_table) {
       query_.masks = workspace_address_ + mask_records_offset;
       query_.mask_count = scene_->instance_count();
+      if (lod_table) query_.mask_count |= TI_FORGE_OPTIX_MASK_LOD_TABLE;
     }
     if (use_prepared) {
       const TiForgeOptixFixedQueryDesc desc{
@@ -904,7 +932,12 @@ class CudaOptixQuery final : public NativeOperation {
   Device &device() const override { return scene_->device(); }
   size_t workspace_bytes() const override { return bytes_; }
   void validate_recording(NativeRecordingState &state) const override {
-    for (const auto &image : lease_->images) image->validate_sampling(state);
+    for (const auto &image : lease_->images) {
+      if (image->parameters().mip_levels > 1)
+        image->validate_complete_sampling(state);
+      else
+        image->validate_sampling(state);
+    }
   }
   NativeOperationMode execution_mode() const override {
     return NativeOperationMode::cuda_ordered;
@@ -1091,7 +1124,7 @@ void register_query(NativeOperationRegistry &registry) {
           if (integer(p["face_table_count"]) != tables)
             throw std::invalid_argument("OptiX face table count does not match face rules");
         }
-        std::vector<std::optional<std::pair<float, uint32_t>>> masks;
+        std::vector<std::optional<OptixAlphaParameters>> masks;
         if constexpr (Description::version == 3) {
           const auto &entries = p["alpha_masks"];
           if (!entries.is_arr() || entries.arr.inner.size() != modes.size())
@@ -1102,12 +1135,15 @@ void register_query(NativeOperationRegistry &registry) {
               masks.push_back(std::nullopt);
               continue;
             }
-            fields(entry, {"cutoff", "channel"});
+            fields(entry, {"cutoff", "channel", "lod"});
             const float cutoff = optional_f32(entry, "cutoff", 0.5f);
             const auto channel = optional_integer(entry, "channel").value_or(0);
             if (cutoff < 0 || cutoff > 1 || channel > 3)
               throw std::invalid_argument("OptiX alpha cutoff/channel is out of range");
-            masks.push_back(std::make_pair(cutoff, uint32_t(channel)));
+            const float lod = optional_f32(entry, "lod", 0.0f);
+            if (lod < 0)
+              throw std::invalid_argument("OptiX alpha LOD must be nonnegative");
+            masks.push_back(OptixAlphaParameters{cutoff, uint32_t(channel), lod});
             ++active;
           }
           if (integer(p["mask_count"]) != active)
@@ -1156,7 +1192,7 @@ void register_query(NativeOperationRegistry &registry) {
               op.alpha_masks.push_back(OptixBoundAlphaMask{
                   b.at("uvs" + suffix).array(),
                   b.at("image" + suffix).resource<NativeSampledImage>(),
-                  mask->first, mask->second});
+                  *mask});
             }
           }
           return op;

@@ -58,6 +58,7 @@ typedef enum TiForgeOptixFeature {
   TI_FORGE_OPTIX_FEATURE_FACE_FILTER_PER_PRIMITIVE = 1ull << 19,
   TI_FORGE_OPTIX_FEATURE_FACE_FILTER_ALPHA = 1ull << 20,
   TI_FORGE_OPTIX_FEATURE_PREPARED_FIXED_QUERY = 1ull << 21,
+  TI_FORGE_OPTIX_FEATURE_ALPHA_MASK_LOD = 1ull << 22,
 } TiForgeOptixFeature;
 
 typedef struct TiForgeOptixProviderInfo {
@@ -118,6 +119,12 @@ typedef struct TiForgeOptixAlphaMask {
   float cutoff;
   uint32_t channel;
 } TiForgeOptixAlphaMask;
+
+// With FEATURE_ALPHA_MASK_LOD, OR this bit into mask_count to append
+// float lod[instance_count] immediately after the unchanged mask array.
+// Entries are indexed by instance (including opaque slots). Without the
+// suffix the LOD is zero. Micromap queries do not support the suffix.
+#define TI_FORGE_OPTIX_MASK_LOD_TABLE 0x80000000u
 
 typedef struct TiForgeOptixAlphaTraceDesc {
   uint32_t struct_size;

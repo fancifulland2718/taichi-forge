@@ -66,6 +66,8 @@ _FACE_FILTER_TYPED = 1 << 17
 _FACE_FILTER_OCCLUSION = 1 << 18
 _FACE_FILTER_PER_PRIMITIVE = 1 << 19
 _FACE_FILTER_ALPHA = 1 << 20
+_ALPHA_MASK_LOD = 1 << 22
+_MASK_LOD_TABLE = 1 << 31
 _INSTANCE_FEATURES = (
     _SHARED_TRIANGLE_GAS | _MULTI_INSTANCE_IAS | _DEVICE_INSTANCE_TRANSFORM_UPDATE
 )
@@ -73,6 +75,7 @@ _OPTIONAL_FEATURE_REQUIREMENTS = {
     "typed_hits": _TYPED_HITS,
     "instances": _INSTANCE_FEATURES,
     "alpha_mask": _ALPHA_MASK,
+    "alpha_mask_lod": _ALPHA_MASK | _ALPHA_MASK_LOD,
     "opacity_micromap": _OPACITY_MICROMAP_IMPORT,
     "program": 1 << 14,
     "instance_sbt_offset": _INSTANCE_SBT_OFFSET,
@@ -771,7 +774,7 @@ class OptixProvider:
     """Owner of one bundled OptiX adapter and CUDA context view.
 
     ``required_features`` filters candidate adapters before context creation.
-    Names include program, typed_hits, instances, alpha_mask, opacity_micromap,
+    Names include program, typed_hits, instances, alpha_mask, alpha_mask_lod, opacity_micromap,
     instance_sbt_offset, occlusion, face_filter_typed, face_filter_occlusion,
     face_filter_per_primitive and face_filter_alpha. Use ("program",) for programmable PTX; default empty
     preserves legacy batch selection. Features never bypass runtime ABI checks.
@@ -1087,10 +1090,13 @@ class OptixFaceRuleTable:
 class OptixAlphaMask:
     """One instance's alpha rule using named UV and Texture Graph bindings.
 
-    UVs are packed f32 pairs per GAS vertex. The texture is CUDA 2D r32f or
-    rgba32f, sampled at normalized interpolated UVs with its existing sampler.
-    A candidate is accepted when the selected channel is >= cutoff. No mip,
-    arbitrary callback, blending or multi-layer transmission is implied.
+    UVs are packed f32 pairs per GAS vertex. Use a managed CUDA 2D r8, rgba8,
+    r32f or rgba32f texture. Single-channel formats require channel=0.
+    A candidate passes when the sampled channel (UNORM bytes divided by 255)
+    is >= cutoff. The caller supplies a fixed lod in [0, mip_levels - 1].
+    Initialize the mip chain before use. Sampler clamps and filtering apply,
+    including fractional LOD. Traversal does not estimate derivatives.
+    Opacity micromaps only support the original single-level float masks.
     UV axes match Texture.sample_lod, including non-square uploads. UV values
     must be finite; GAS triangle indices must remain unchanged. Update UV or
     texel values in place using normal device ordering; replace resources by
@@ -1102,6 +1108,7 @@ class OptixAlphaMask:
     texture: str
     cutoff: float = 0.5
     channel: int = 3
+    lod: float = 0.0
 
     def __post_init__(self):
         if any(
@@ -1119,6 +1126,31 @@ class OptixAlphaMask:
         if not 0 <= self.channel <= 3:
             raise ValueError("OptiX alpha channel must be in [0, 3]")
         object.__setattr__(self, "cutoff", float(ctypes.c_float(self.cutoff).value))
+        if isinstance(self.lod, bool) or not isinstance(self.lod, (float, int)):
+            raise TypeError("OptiX alpha LOD must be a real number")
+        try:
+            lod = ctypes.c_float(self.lod).value
+        except OverflowError as exc:
+            raise ValueError("OptiX alpha LOD must fit f32") from exc
+        if not math.isfinite(lod) or self.lod < 0:
+            raise ValueError("OptiX alpha LOD must be finite and nonnegative")
+        object.__setattr__(self, "lod", lod)
+
+    def _validate_texture(self, texture, recording):
+        from taichi_forge._lib import core
+
+        fmt, shape, levels, _ = texture._creation_metadata
+        scalar = fmt in (core.Format.r8, core.Format.r32f)
+        if len(shape) != 2 or not (scalar or fmt in (core.Format.rgba8, core.Format.rgba32f)):
+            raise TaichiRuntimeError("OptiX alpha requires a 2D r8/rgba8/r32f/rgba32f texture")
+        if scalar and self.channel != 0:
+            raise ValueError("OptiX single-channel alpha textures require channel=0")
+        if self.lod > levels - 1:
+            raise ValueError("OptiX alpha LOD is outside the texture mip chain")
+        if recording._micromap and (levels > 1 or fmt in (core.Format.r8, core.Format.rgba8)):
+            raise ValueError("OptiX normalized or mipmapped masks cannot use opacity micromaps")
+        if levels > 1 and not int(recording.scene.provider._loaded.api.info.features) & _ALPHA_MASK_LOD:
+            raise TaichiRuntimeError("OptiX adapter does not support alpha mask LOD")
 
 
 @instrument_hardware_recording("ray.query.batch.optix")
@@ -1323,7 +1355,7 @@ class OptixRayQueryRecording(BackendCommandRecording):
             face_rules=self._face_identity,
             alpha_masks=(
                 tuple(
-                    None if mask is None else (mask.uvs, mask.texture, mask.cutoff, mask.channel)
+                    None if mask is None else (mask.uvs, mask.texture, mask.cutoff, mask.channel, mask.lod)
                     for mask in alpha_masks
                 )
                 if alpha_masks is not None and any(mask is not None for mask in alpha_masks)
@@ -1476,9 +1508,13 @@ class OptixRayQueryRecording(BackendCommandRecording):
                     records[i] = _FaceRule(0, int(rule == "front_only"), 0)
         return records
 
-    def _mask_bindings(self, bindings):
-        from taichi_forge._lib import core
+    def _lod_words(self):
+        # Optional f32 per instance following the legacy table. Pad to a u64
+        # boundary for the face records that may follow in the same workspace.
+        masks = self.alpha_masks or ()
+        return (len(masks) + 1) // 2 if any(m and m.lod for m in masks) else 0
 
+    def _mask_bindings(self, bindings):
         values, descriptions, textures = [], [], []
         for index, mask in enumerate(self.alpha_masks or ()):
             if mask is None:
@@ -1501,16 +1537,9 @@ class OptixRayQueryRecording(BackendCommandRecording):
                 raise TaichiRuntimeError(
                     "OptiX alpha texture must belong to this CUDA runtime"
                 )
-            if (
-                texture.num_dims != 2
-                or texture.mip_levels != 1
-                or texture.fmt not in (core.Format.r32f, core.Format.rgba32f)
-            ):
-                raise TaichiRuntimeError(
-                    "OptiX alpha requires a single-level 2D r32f/rgba32f texture"
-                )
-            if texture.fmt == core.Format.r32f and mask.channel != 0:
-                raise ValueError("OptiX r32f alpha textures require channel=0")
+            mask._validate_texture(texture, self)
+            if texture.mip_levels > 1 and not texture.tex._has_complete_cuda_uploads():
+                raise TaichiRuntimeError("OptiX alpha requires initialization of every mip level")
             values.extend((uvs, gas._indices))
             descriptions.extend((description, gas._indices_description))
             textures.append(texture)
@@ -1567,7 +1596,8 @@ class OptixRayQueryRecording(BackendCommandRecording):
         masks_spec = self.alpha_masks or ()
         faces_spec = self.face_rules or ()
         launch_words = 8 if faces_spec else 6
-        workspace_words = launch_words + 4 * len(masks_spec) + 2 * len(faces_spec)
+        lod_words = self._lod_words()
+        workspace_words = launch_words + 4 * len(masks_spec) + lod_words + 2 * len(faces_spec)
         workspace = ScalarNdarray(u64, (workspace_words,))
         workspace_description = describe_storage(workspace)
         values = (
@@ -1608,6 +1638,9 @@ class OptixRayQueryRecording(BackendCommandRecording):
         host = np.zeros(workspace_words, dtype=np.uint64)
         masks_end = launch_words + 4 * len(masks_spec)
         host[launch_words:masks_end] = np.frombuffer(bytes(masks), dtype=np.uint64)
+        if lod_words:
+            host[masks_end:].view(np.float32)[:len(masks_spec)] = [m.lod if m else 0 for m in masks_spec]
+            masks_end += lod_words
         faces = self._face_records(storage.pointers[query_pointer_count + len(mask_values):])
         host[masks_end:] = np.frombuffer(bytes(faces), dtype=np.uint64)
         workspace.from_numpy(host)
@@ -1641,7 +1674,7 @@ class OptixRayQueryRecording(BackendCommandRecording):
             0,
             storage.pointers[-1] + 8 * launch_words if masks_spec else 0,
             storage.pointers[-1],
-            len(masks_spec),
+            len(masks_spec) | (_MASK_LOD_TABLE if lod_words else 0),
             int(self.any_hit),
             *((storage.pointers[-1] + 8 * masks_end, len(faces_spec), int(self._occlusion)) if faces_spec else ()),
         )
@@ -1673,6 +1706,7 @@ class OptixRayQueryRecording(BackendCommandRecording):
                     ),
                     (64 if self.face_rules is not None else 48)
                     + 32 * len(self.alpha_masks or ())
+                    + 8 * self._lod_words()
                     + 16 * len(self.face_rules or ()),
                     True,
                     "provider_generation",
@@ -1709,7 +1743,7 @@ class OptixRayQueryRecording(BackendCommandRecording):
                     None
                     if item.alpha_masks is None
                     else tuple(
-                        (None if mask is None else (mask.uvs, mask.texture, mask.cutoff, mask.channel))
+                        (None if mask is None else (mask.uvs, mask.texture, mask.cutoff, mask.channel, mask.lod))
                         for mask in item.alpha_masks
                     )
                 ),

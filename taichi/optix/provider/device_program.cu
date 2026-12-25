@@ -65,7 +65,7 @@ struct LaunchParams {
 #if TI_FORGE_OPTIX_TYPED >= 2
   const struct AlphaMask *masks;
   unsigned int any_hit;
-  unsigned int reserved;
+  unsigned int flags;
 #if TI_FORGE_OPTIX_TYPED == 3
   const struct FaceRule *faces;
   unsigned long long face_reserved;
@@ -101,7 +101,7 @@ __constant__ LaunchParams params;
 
 extern "C" __global__ void __miss__forge_batch_ray() {
 #if TI_FORGE_OPTIX_TYPED >= 2
-  if (params.reserved == 1) {
+  if (params.flags & 1u) {
     optixSetPayload_0(0u);
   }
 #endif
@@ -139,7 +139,7 @@ extern "C" __global__ void __raygen__forge_batch_ray_typed() {
   const unsigned int index = optixGetLaunchIndex().x;
   const RayRecord ray = params.rays[index];
 #if TI_FORGE_OPTIX_TYPED >= 2
-  if (params.reserved == 1) {
+  if (params.flags & 1u) {
     // Visibility needs no distance, indices, barycentrics or closest-hit shader.
     unsigned int occluded = 1;
     unsigned int flags = OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT |
@@ -228,7 +228,8 @@ extern "C" __global__ void __anyhit__forge_alpha_mask() {
 #endif
   if (!params.masks)
     return;
-  const AlphaMask mask = params.masks[optixGetInstanceIndex()];
+  const unsigned int instance = optixGetInstanceIndex();
+  const AlphaMask mask = params.masks[instance];
   if (!mask.texture) {
     return;
   }
@@ -242,7 +243,11 @@ extern "C" __global__ void __anyhit__forge_alpha_mask() {
   const float v = w * a[1] + bary.x * b[1] + bary.y * c[1];
   // Match Forge Texture.sample_lod: logical axis 0 is the outer array axis,
   // while CUDA's texture x coordinate addresses the innermost array axis.
-  const float4 sample = tex2D<float4>(mask.texture, v, u);
+  const unsigned int lod_count = params.flags >> 1;
+  const float lod = lod_count
+      ? reinterpret_cast<const float *>(params.masks + lod_count)[instance]
+      : 0.0f;
+  const float4 sample = tex2DLod<float4>(mask.texture, v, u, lod);
   const float alpha = mask.channel == 0 ? sample.x :
                       mask.channel == 1 ? sample.y :
                       mask.channel == 2 ? sample.z : sample.w;

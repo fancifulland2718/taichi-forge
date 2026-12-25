@@ -48,7 +48,7 @@ std::string active_optix_runtime_library_path;
 constexpr char kProviderName[] = "taichi-forge-optix";
 constexpr char kBuildIdentity[] =
     "forge-optix-provider-abi1-optix-abi" TI_FORGE_STRINGIFY(
-        OPTIX_ABI_VERSION) "-scene-refit2-typed1-instances2-alpha2-omm1-program1-occlusion1-faces1-query1";
+        OPTIX_ABI_VERSION) "-scene-refit2-typed1-instances2-alpha3-omm1-program1-occlusion1-faces1-query1";
 constexpr uint64_t kFeatures =
     TI_FORGE_OPTIX_FEATURE_TRIANGLE_GAS |
     TI_FORGE_OPTIX_FEATURE_SINGLE_INSTANCE_IAS |
@@ -62,6 +62,7 @@ constexpr uint64_t kFeatures =
     TI_FORGE_OPTIX_FEATURE_MULTI_INSTANCE_IAS |
     TI_FORGE_OPTIX_FEATURE_DEVICE_INSTANCE_TRANSFORM_UPDATE |
     TI_FORGE_OPTIX_FEATURE_ALPHA_MASK |
+    TI_FORGE_OPTIX_FEATURE_ALPHA_MASK_LOD |
     TI_FORGE_OPTIX_FEATURE_INSTANCE_OPACITY |
     TI_FORGE_OPTIX_FEATURE_OPACITY_MICROMAP_IMPORT |
     TI_FORGE_OPTIX_FEATURE_PROGRAMMABLE_PIPELINE |
@@ -204,7 +205,7 @@ struct AlphaLaunchParams {
   LaunchParams query;
   CUdeviceptr masks;
   uint32_t any_hit;
-  uint32_t reserved;
+  uint32_t flags;  // Bit 0: compact occlusion. Upper bits: optional LOD count.
 };
 static_assert(sizeof(AlphaLaunchParams) == 48,
               "Caller-owned alpha launch workspace must be 48 bytes");
@@ -1761,6 +1762,17 @@ TiForgeOptixResult trace_instance_scene_typed(
       "optixLaunch(typed instance scene)");
 }
 
+bool valid_mask_table(const TiForgeOptixAlphaTraceDesc &q, uint32_t count) {
+  return q.masks ? (q.mask_count & ~TI_FORGE_OPTIX_MASK_LOD_TABLE) == count
+                 : q.mask_count == 0;
+}
+
+uint32_t launch_flags(const TiForgeOptixAlphaTraceDesc &q, uint32_t occlusion) {
+  return occlusion | ((q.mask_count & TI_FORGE_OPTIX_MASK_LOD_TABLE)
+                          ? q.mask_count << 1
+                          : 0u);
+}
+
 template <typename SceneType, bool Micromap = false, bool Occlusion = false>
 TiForgeOptixResult launch_alpha(SceneType *scene,
                                uint32_t instance_count,
@@ -1771,8 +1783,8 @@ TiForgeOptixResult launch_alpha(SceneType *scene,
       (Occlusion ? (desc->hit_indices != 0 || desc->any_hit != 1)
                  : !desc->hit_indices) ||
       !desc->launch_params ||
-      (!(Occlusion && !desc->masks && desc->mask_count == 0) &&
-       (!desc->masks || desc->mask_count != instance_count)) ||
+      (!Occlusion && !desc->masks) || !valid_mask_table(*desc, instance_count) ||
+      (Micromap && (desc->mask_count & TI_FORGE_OPTIX_MASK_LOD_TABLE)) ||
       desc->any_hit > 1 ||
       !(Micromap ? scene->context->micromap_ready : scene->context->alpha_ready)
            .load(std::memory_order_acquire)) {
@@ -1785,7 +1797,7 @@ TiForgeOptixResult launch_alpha(SceneType *scene,
   if (!sbt) return fail(TI_FORGE_OPTIX_ERROR_LIFETIME, "alpha instance SBT compatibility is not prepared");
   const AlphaLaunchParams params{
       {desc->rays, desc->hits, scene->ias_handle, desc->hit_indices},
-      desc->masks, desc->any_hit, Occlusion ? 1u : 0u};
+      desc->masks, desc->any_hit, launch_flags(*desc, Occlusion)};
   auto result = cuda_check(cuMemcpyHtoDAsync(desc->launch_params, &params,
                                            sizeof(params), stream),
                            "cuMemcpyHtoDAsync(alpha launch params)");
@@ -1849,7 +1861,7 @@ TiForgeOptixResult launch_faces(SceneType *scene,
       desc->occlusion > 1 || q.any_hit > 1 ||
       (desc->occlusion ? (q.hit_indices != 0 || q.any_hit != 1)
                        : !q.hit_indices) ||
-      (q.masks ? q.mask_count != instance_count : q.mask_count != 0) ||
+      !valid_mask_table(q, instance_count) ||
       !scene->context->faces_ready.load(std::memory_order_acquire)) {
     return fail(TI_FORGE_OPTIX_ERROR_INVALID_ARGUMENT,
                 "invalid or unprepared face query");
@@ -1863,7 +1875,7 @@ TiForgeOptixResult launch_faces(SceneType *scene,
       {{q.rays, q.hits, scene->ias_handle, q.hit_indices},
        q.masks,
        q.any_hit,
-       desc->occlusion},
+       launch_flags(q, desc->occlusion)},
       desc->faces,
       0};
   const auto stream = reinterpret_cast<CUstream>(q.cuda_stream);

@@ -109,6 +109,9 @@ def test_baked_omm_microtriangle_queries_refit_and_retained_lifetime(format, ind
         mask = ti.hardware.ray.OptixAlphaMask("uvs", "alpha", channel=0)
         query = scene.record_typed(count, alpha_masks=(mask, None))
         bindings = dict(rays=rays, hits=hits, hit_indices=ids, uvs=uvs, alpha=texture)
+        for incompatible in (ti.Texture(ti.Format.r8, (2, 2)), ti.Texture(ti.Format.r32f, (2, 2), mip_levels=2)):
+            with pytest.raises(ValueError, match="opacity micromaps"):
+                query.prepare_graph_execute(dict(bindings, alpha=incompatible))
         builder = ti.graph.GraphBuilder()
         builder.append_native(query, admission="explicit")
         graph = builder.compile()

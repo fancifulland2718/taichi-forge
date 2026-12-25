@@ -127,8 +127,6 @@ def _scene(context, scene):
 
 
 def export_query(recording, context):
-    from taichi_forge._lib import core
-
     recording.validate_graph_lifetime()
     if recording.hit_indices is None and not recording._occlusion:
         raise TaichiRuntimeError("AOT OptiX recording export requires typed or compact occlusion queries")
@@ -137,11 +135,7 @@ def export_query(recording, context):
         else context.binding(recording.scene_binding, resource=True)))]
     for i, mask in enumerate(definition.masks):
         texture = context.source_images.require(mask.texture)
-        fmt, shape, mip_levels, _ = texture._creation_metadata
-        if len(shape) != 2 or mip_levels != 1 or fmt not in (core.Format.r32f, core.Format.rgba32f):
-            raise TaichiRuntimeError("AOT OptiX alpha requires a single-level 2D r32f/rgba32f texture")
-        if fmt == core.Format.r32f and mask.channel != 0:
-            raise ValueError("OptiX r32f alpha textures require channel=0")
+        mask._validate_texture(texture, recording)
         resources.append((f"image_{i}", NativeResourceReference(context.source_images.resource(context, mask.texture))))
     NativeOperationBinding(
         definition.native, definition.arrays(recording.rays, recording.hits, recording.hit_indices), resources=resources

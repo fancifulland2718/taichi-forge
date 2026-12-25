@@ -31,7 +31,10 @@ class OptixQueryDefinition:
         rules = tuple(
             "table" if not isinstance(v, str) else v for v in self.face_rules or ("two_sided",) * self.instance_count
         )
-        masks = tuple(None if v is None else dict(cutoff=v.cutoff, channel=v.channel) for v in self.alpha_masks or ())
+        masks = tuple(
+            None if v is None else dict(cutoff=v.cutoff, channel=v.channel, **({"lod": v.lod} if v.lod else {}))
+            for v in self.alpha_masks or ()
+        )
         mask_count = sum(v is not None for v in masks)
         parameters = dict(
             ray_count=self.ray_count,

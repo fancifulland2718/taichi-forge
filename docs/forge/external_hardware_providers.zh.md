@@ -767,7 +767,7 @@ mask 的约束保留。第一版在录制期明确拒绝面过滤与已导入 op
 改绑新存储或录制新策略。改变 ray 数量时重新录制，退休旧 Graph，并按原顺序关闭 scene
 和 provider。合格的 bound replay 不重新扫描表、分配存储、探测能力或打包指针。
 每个 prepared binding 的查询存储为 64 字节 launch 参数、每实例 16 字节规则描述，
-若带 alpha 则另加每实例 32 字节描述。逐 primitive 表另需调用方每 primitive 4 字节，
+若带 alpha 则另加每实例 32 字节描述和下文的可选 LOD 表。逐 primitive 表另需调用方每 primitive 4 字节，
 可共享。被动显存报告记录查询 workspace；驱动不透明 pipeline 显存仍为 unknown。
 固定 PTX 由 Forge 构建进 adapter；应用继续自行提供 OptiX runtime，无需编译 PTX。
 
@@ -801,21 +801,45 @@ graph.close()
 
 UV 使用每个 GAS vertex 一对紧凑 f32，支持 scalar `(vertex_count, 2)`、AOS vector-2
 以及合格 dense view。三角形沿用 GAS 原 index 数组，其拓扑/indices 必须保持不变。
-Texture 必须是受管 CUDA 单级二维 `r32f` 或 `rgba32f`；r32f 设置 `channel=0`，RGBA
-可选 0..3。cutoff 必须有限且在 [0,1]。采样沿用 Texture 的 min/mag filter 与寻址状态。
+绑定受管 CUDA 二维 `r8`、`rgba8`、`r32f` 或 `rgba32f`。单通道设 `channel=0`，RGBA
+可选 0..3。UNORM 字节按除以 255 的值采样。cutoff 必须有限且在 [0,1]。过滤和寻址沿用原采样器。
 UV 为有限 normalized 坐标，轴顺序同 Forge `Texture.sample_lod`，非方形上传也一致；
 不能把 Vulkan texture handle 直接用于此路径。
 
 设备插值 vertex UV，采样通道值 `>= cutoff` 时接受，拒绝后继续遍历。默认返回最近的已接受命中；
 `any_hit=True` 用于遮挡，返回首个接受命中而不保证最近。typed 距离/重心/整数索引与 miss 布局不变。
-不提供 mip/梯度 alpha 采样、多层透射、材质推断或自动渲染路线选择。
+
+多级纹理可用 `required_features=("alpha_mask_lod",)` 选择适配器。旧 alpha 适配器可用
+返回浮点数的单级纹理，包括 UNORM。多级纹理即使使用第 0 层也需要新能力。
+透明度微图可能在 any-hit 前完成分类，含微图的场景仅允许原有单级浮点遮罩。
+
+```python
+mask = ti.hardware.ray.OptixAlphaMask("uvs", "image", channel=3, cutoff=0.5, lod=1.0)
+closest = scene.record_typed(1, alpha_masks=(mask,))
+shadow = scene.record_occlusion(1, rays="short", alpha_masks=(mask,))
+```
+
+录制时为每个遮罩指定有限的 LOD，范围为 [0, mip_levels - 1]，默认 0。
+小数层级沿用采样器的层间过滤与钳位。遍历不提供屏幕导数。绑定前用
+`texture.from_ndarray(pixels, mip_level=i)` 初始化各层。改变 LOD 须重新录制，
+原位修改像素则在下一次有序提交时可见。
+
+运行 `python -m taichi_forge.examples.graph.optix_alpha_lod --archive cutout.tcm`。
+4 × 8 图在 UV (0.125, 0.375) 的第 0、1 层分别采到 0.2 和 0.8。
+最近命中从距离 2 的图元 1 切到距离 1 的图元 0，终点为 1.5 的短射线随之被挡住。
+把第 1 层该像素的 alpha 改为 51，前景重新透空。普通采样和射线查询共用一张图。
+导出时用 `pixels_0`、`pixels_1` 分别指定两层初值，由 `image/upload_mips` 一次上传。
+独立 CUDA Runtime 要先配置 OptiX 适配器，初始化一次后可重复提交，消费示例见
+`tests/python/aot/graphics/aot_optix_alpha_lod_probe.py`。
+即使内核段使用 CUDA Graph 重放，OptiX 查询仍按序独立分派。
 
 不透明几何也可直接调用 `record_typed(N, any_hit=True)`，无需 `alpha_masks` 参数。
 输出仍为 typed 命中，返回首个已接受候选而不保证最近。兼容旧 adapter 时只在准备期
 构造全空 mask 表，调用方无需 UV 或纹理；仅需要可见性时，`record_occlusion` 的输出更小。
 
 Graph 绑定时一次准备材质表、指针与参数缓冲。UV/texel 原位更新遵循既有设备排序；资源替换用
-`bindings.update(...)`。每个 prepared binding 额外请求 `48 + 32 * instance_count` 字节，
+`bindings.update(...)`。无面规则时每个遮罩绑定请求 `48 + 32 * instance_count` 字节。
+有非零 LOD 时另加每实例一个 f32，JIT 把此表总长向上对齐到 8 字节，
 此外还有调用方资源和共用 pipeline/SBT。recording memory report 表示单 binding 请求量，
 不是所有同时保留 binding 的总量，也不是 driver 实际驻留。保持资源/scene/provider 存活，
 先关闭 Graph 再关闭 scene；资源退役或 runtime reset 后不能继续使用。

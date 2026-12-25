@@ -982,7 +982,8 @@ Resize ray batches by recording again, retire old Graphs, and close scenes befor
 the provider as usual. No table scan, allocation, capability probe or repacking runs
 per ray or during qualified bound replay. Query-owned storage is 64 launch bytes plus
 16 bytes per instance and, when present, 32 alpha descriptor bytes per instance per
-prepared binding. Primitive tables additionally occupy 4 caller-owned bytes per
+prepared binding, plus the optional LOD table described below. Primitive tables
+additionally occupy 4 caller-owned bytes per
 primitive and may be shared. Passive memory reports include query workspace costs;
 opaque driver pipeline memory remains unknown. Forge builds the fixed PTX into its
 adapters; applications continue to supply the external OptiX runtime and need no PTX build.
@@ -1020,9 +1021,10 @@ graph.close()
 UVs are compact f32 pairs per GAS vertex, in scalar `(vertex_count, 2)` or
 AOS vector-2 storage, including qualified dense views. The GAS's original index
 array supplies each triangle; its topology/indices must remain unchanged.
-Texture bindings must be managed CUDA, single-level 2D `r32f` or `rgba32f`.
-Use `channel=0` for r32f; RGBA accepts 0..3. The cutoff is finite and in [0,1].
-The existing texture's min/mag filter and address state are used. UVs are
+Bind a managed CUDA 2D `r8`, `rgba8`, `r32f` or `rgba32f` texture.
+Use `channel=0` for single-channel images. RGBA accepts 0..3.
+UNORM channels sample as byte values divided by 255. The cutoff must be finite
+and in [0, 1]. Filtering and addressing follow the texture sampler. UVs are
 normalized, finite, and use the same axis order as Forge `Texture.sample_lod`,
 including non-square uploads. Vulkan texture handles cannot be reused here.
 
@@ -1030,8 +1032,34 @@ The device interpolates vertex UVs and accepts when the sampled channel is
 `>= cutoff`; a rejected hit continues traversal. The default returns the
 nearest accepted hit. `any_hit=True` returns the first accepted hit for
 occlusion, not necessarily the closest. Typed distance/barycentric/index and
-miss layouts remain unchanged. No mip/gradient alpha sampling, multi-layer
-transmission, material inference or automatic renderer selection is provided.
+miss layouts remain unchanged.
+
+For mip chains select a provider with `required_features=("alpha_mask_lod",)`.
+Older alpha adapters still support single-level float-returning textures, including
+UNORM. They reject mip chains even at LOD zero. Opacity micromaps may classify
+triangles before any-hit, so scenes with micromaps require single-level float masks.
+
+```python
+mask = ti.hardware.ray.OptixAlphaMask("uvs", "image", channel=3, cutoff=0.5, lod=1.0)
+closest = scene.record_typed(1, alpha_masks=(mask,))
+shadow = scene.record_occlusion(1, rays="short", alpha_masks=(mask,))
+```
+
+Supply a finite LOD in [0, mip_levels - 1] per mask when recording (default 0).
+Fractional values use the sampler's mip filter and clamps. Traversal supplies no
+screen derivatives. Initialize every level with `texture.from_ndarray(pixels, mip_level=i)`
+before binding. Changing LOD requires another recording. Updating a texel in place
+is visible on the next ordered submission.
+
+Run `python -m taichi_forge.examples.graph.optix_alpha_lod --archive cutout.tcm`.
+At UV (0.125, 0.375) the 4 × 8 image gives alpha 0.2 at level 0 and 0.8 at level 1.
+The closest primitive changes from 1 at distance 2 to 0 at distance 1. A ray
+ending at 1.5 becomes occluded. Editing the level-1 texel to 51 restores the hole.
+The ordinary sampler and queries share one image. Export assigns one seed per
+level (`pixels_0`, `pixels_1`) to `image/upload_mips`. In the standalone CUDA Runtime,
+configure the OptiX adapter, initialize once and submit the prepared plan repeatedly.
+See `tests/python/aot/graphics/aot_optix_alpha_lod_probe.py` for the consumer.
+OptiX launches remain ordered native dispatches even when a kernel segment uses CUDA Graph replay.
 
 `record_typed(N, any_hit=True)` also accepts opaque geometry without an
 `alpha_masks` argument. It preserves typed outputs and returns the first accepted
@@ -1041,8 +1069,10 @@ table prepared once; the caller does not supply UVs or textures. Compact
 
 Graph binding prepares the material table, pointers and parameter workspace
 once. Update UVs/texels in place with normal device ordering, or use
-`bindings.update(...)` to replace resources. Each prepared binding needs
-`48 + 32 * instance_count` bytes of workspace, in addition to caller resources
+`bindings.update(...)` to replace resources.
+For alpha queries without face rules the workspace starts at
+`48 + 32 * instance_count` bytes. A nonzero LOD adds one f32 per instance,
+rounded up to an 8-byte boundary for JIT. Account separately for caller resources
 and the shared pipeline/SBT. The recording memory report describes this
 per-binding request, not the number of simultaneously retained bindings or
 opaque driver residency. Keep resources/scene/provider live and close the

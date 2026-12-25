@@ -87,7 +87,7 @@ NativeTextureCollection::NativeTextureCollection(
 void NativeTextureCollection::validate_sampling(
     const NativeRecordingState &state) const {
   for (const auto &image : owners_)
-    image->validate_collection_sampling(state);
+    image->validate_complete_sampling(state);
 }
 
 void NativeTextureCollectionKernelBinding::validate_parameter(
