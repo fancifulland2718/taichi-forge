@@ -287,6 +287,7 @@ void bind_storage(py::module &m) {
       .def("device_allocation_ptr", &Texture::get_device_allocation_ptr_as_int)
       .def("from_ndarray", &Texture::from_ndarray)
       .def("from_ndarray_level", &Texture::from_ndarray_level)
+      .def("_has_complete_cuda_uploads", &Texture::has_complete_cuda_uploads)
       .def("from_snode", &Texture::from_snode);
 
   py::class_<TextureCollection>(m, "TextureCollection")

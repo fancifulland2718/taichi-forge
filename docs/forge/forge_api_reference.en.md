@@ -465,6 +465,47 @@ Supply `pixels_0` through `pixels_N` for all allocated levels to the
 `image/upload_mips` operation, or import a live initialized Texture into the
 same Program's borrowed Runtime. The archive contains no CUDA handles.
 
+#### Update one mip between two kernels
+
+Initialize **every level** once. Between the producer and sampling dispatches
+append a device copy to the same Graph. This example writes a 3 × 2 rectangle
+at (2, 1) in level 1 of a 16 × 8 r32f texture.
+
+```python
+update = ti.hardware.image.CudaBufferToImageRecording(
+    source="pixels", destination="image", mip_level=1, offset=(2, 1), extent=(3, 2)
+)
+builder.append_native(update, admission="auto")
+```
+
+Use a packed CUDA ndarray of shape `(3, 2)`. The producer writes
+`pixels[x, y]`, and the consumer reads `image.fetch(ti.Vector([x + 2, y + 1]), 1)`.
+Offsets and extents are in texels of the target mip. With no offset or extent
+the command replaces one complete level. With just an offset it copies the
+remaining rectangle. The source shape must match exactly. The default format
+is `ti.Format.r32f`. For packed RGBA8 pass `fmt=ti.Format.rgba8` and use
+four-component u8 vectors. Ordinary uploads still use `Texture.from_ndarray`.
+
+For Vulkan use `VulkanBufferToImageRecording` with the same binding names and
+`image_region=ti.hardware.image.VulkanImageRegion(mip_level=1, offset=(2, 1), extent=(3, 2))`.
+Use a packed `(2, 3)` array written as `pixels[y, x]` for this x-fastest raw copy.
+Vulkan records an ordered transfer between dispatches. The CUDA command uses
+stream capture with fixed copy endpoints. In-place changes reuse the binding.
+Changing the source or image requires a new binding and changing the region
+requires a new recording. No transfer transposes or converts the pixels.
+For CUDA's selected immutable binding frames, keep both copy endpoints
+fixed for the lifetime of the shared executable. A change needs an independent
+execution. The ordinary CUDA Graph can capture a new pair on rebind.
+
+For AOT, bind the texture via `source_bindings={"image": image}` and supply
+`resource_bindings={image: {f"pixels_{i}": f"seed{i}" for i in range(image.mip_levels)}}`.
+The standalone Runtime initializes its own image once with `image/upload_mips`.
+The replay body uses `image/update_region` on CUDA or `image/buffer_to_image`
+on Vulkan. Neither a patch nor an entire level initializes a mip chain.
+CUDA region updates use Runtime-owned sampled images. Imported textures
+remain available for sampling.
+Run `python -m taichi_forge.examples.graph.texture_mip_update` for the CUDA example.
+
 On capable Vulkan runtimes, the default complete-recipe provider set also offers
 immutable secondary-command frames for flat buffer/image Graphs. Sampled and
 storage images retain their existing Program owners; arguments, descriptors and

@@ -1,5 +1,6 @@
 """Public low-level image transfer commands."""
 
+from taichi_forge.hardware._cuda_image import CudaBufferToImageRecording
 from taichi_forge.hardware._image import (
     VulkanBufferImageLayout,
     VulkanBufferToImageRecording,
@@ -15,6 +16,7 @@ from taichi_forge.hardware._image import (
 from taichi_forge.hardware._spd import VulkanSpdPlan
 
 __all__ = [
+    "CudaBufferToImageRecording",
     "VulkanSpdPlan",
     "VulkanBufferImageLayout",
     "VulkanBufferToImageRecording",

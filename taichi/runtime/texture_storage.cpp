@@ -252,6 +252,23 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
 
 void CudaTextureStorage::upload_device(std::uint64_t source, uint32_t level) {
   upload(source, nullptr, false, level);
+  uploaded_levels_ |= uint32_t{1} << level;
+}
+
+bool CudaTextureStorage::has_complete_managed_uploads() const {
+  // A complete chain of uint32 extents has at most 32 levels.
+  return uploaded_levels_ == ((uint64_t{1} << levels_.size()) - 1);
+}
+
+void CudaTextureStorage::upload_region_async(std::uint64_t source,
+                                             void *stream,
+                                             uint32_t level,
+                                             uint32_t x,
+                                             uint32_t y,
+                                             uint32_t width,
+                                             uint32_t height) {
+  const std::array<uint32_t, 4> region{x, y, width, height};
+  upload(source, stream, true, level, &region);
 }
 
 void CudaTextureStorage::upload_device_async(std::uint64_t source,
@@ -263,7 +280,8 @@ void CudaTextureStorage::upload_device_async(std::uint64_t source,
 void CudaTextureStorage::upload(std::uint64_t source,
                                 void *stream,
                                 bool asynchronous,
-                                uint32_t level) {
+                                uint32_t level,
+                                const std::array<uint32_t, 4> *region) {
 #ifdef TI_WITH_CUDA
   TI_ERROR_IF(!source, "CUDA texture upload source is null");
   TI_ERROR_IF(level >= levels_.size(), "CUDA mip level outside allocated chain");
@@ -280,6 +298,19 @@ void CudaTextureStorage::upload(std::uint64_t source,
   copy.WidthInBytes = copy.srcPitch;
   copy.Height = extent(1);
   copy.Depth = extent(2);
+  if (region) {
+    // The contiguous axis of a CUDA ndarray of shape (width, height)
+    // is logical y. The physical array was allocated with reversed axes.
+    const auto [x, y, width, height] = *region;
+    TI_ERROR_IF(!width || !height || x >= extent(1) || y >= extent(0) ||
+                    width > extent(1) - x || height > extent(0) - y ||
+                    extent(2) != 1,
+                "CUDA image update exceeds the target mip");
+    copy.dstXInBytes = y * texel_bytes_;
+    copy.dstY = x;
+    copy.WidthInBytes = copy.srcPitch = height * texel_bytes_;
+    copy.Height = copy.srcHeight = width;
+  }
   auto guard = CUDAContext::get_instance().get_guard();
   auto &driver = CUDADriver::get_instance();
   TI_ERROR_IF(asynchronous && !driver.memcpy_3d_async.available(),

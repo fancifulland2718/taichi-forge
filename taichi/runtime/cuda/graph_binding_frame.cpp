@@ -331,6 +331,7 @@ std::shared_ptr<GraphBindingFrame> GraphBindingExecutor::prepare(
   try {
     data.packets.reserve(state.graph.dispatches.size());
     std::vector<std::size_t> argument_offsets;
+    std::vector<std::vector<std::uint64_t>> invariants;
     argument_offsets.reserve(state.graph.dispatches.size());
     for (std::size_t i = 0; i < state.graph.dispatches.size(); ++i) {
       const auto &dispatch = state.graph.dispatches[i];
@@ -340,6 +341,9 @@ std::shared_ptr<GraphBindingFrame> GraphBindingExecutor::prepare(
                     "CUDA provider binding-frame arguments do not match the fixed plan");
         // Provider descriptors/preprocessing only, never mathematical work.
         command.prepare(args, *state.program);
+        auto operands = command.binding_frame_invariants(args);
+        if (!operands.empty())
+          invariants.push_back(std::move(operands));
         data.packets.emplace_back();
         argument_offsets.push_back(0);
         continue;
@@ -438,6 +442,10 @@ std::shared_ptr<GraphBindingFrame> GraphBindingExecutor::prepare(
       TI_ERROR_IF(type != 0 /* kernel */ && !provider_memory,
                   "CUDA binding frame contains an unsupported node");
     }
+    // Reject changed multidimensional copy endpoints before CUDA can
+    // invalidate the shared executable. Other frames remain replayable.
+    if (!invariants.empty())
+      state.replay.validate_invariants(std::move(invariants));
     state.replay.prepare(data.graph, frame);
     state.program->mark_runtime_submission_pending();
     resource_guard.finish_external_access_epoch();

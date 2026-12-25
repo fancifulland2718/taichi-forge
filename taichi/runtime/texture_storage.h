@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -59,14 +60,27 @@ class CudaTextureStorage {
   // Enqueue the same packed transfer on the enclosing execution's stream.
   // Source and image remain leased through its completion.
   void upload_device_async(std::uint64_t source, void *stream, uint32_t level);
+  // A packed rectangle uses logical (x,y) coordinates. This never grants
+  // initialization of the target level, even when it covers that level.
+  void upload_region_async(std::uint64_t source,
+                           void *stream,
+                           uint32_t level,
+                           uint32_t x,
+                           uint32_t y,
+                           uint32_t width,
+                           uint32_t height);
+  bool has_complete_managed_uploads() const;
 
  private:
   void upload(std::uint64_t source, void *stream, bool asynchronous,
-              uint32_t level);
+              uint32_t level, const std::array<uint32_t, 4> *region = nullptr);
   void release() noexcept;
   void *array_{nullptr};
   void *mipmapped_array_{nullptr};
   std::vector<void *> levels_;
+  // Full uploads issued by the managed Texture. Native execution plans
+  // independently prove initialization in their recording state.
+  std::atomic<std::uint32_t> uploaded_levels_{0};
   std::uint64_t sampled_object_{0};
   std::uint64_t fetch_object_{0};
   std::array<std::size_t, 3> physical_extent_{};

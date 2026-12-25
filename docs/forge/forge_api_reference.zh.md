@@ -375,6 +375,39 @@ AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixel
 `pixels_N` 提供全部层级，或在同一 Program 的借用 Runtime 中导入已初始化的纹理。
 归档不包含 CUDA 句柄。
 
+#### 在两个内核之间更新一个 mip
+
+先一次性初始化**所有层级**。在生成像素的 dispatch 和采样 dispatch 之间，向同一张图加入设备拷贝。
+下面以 16×8 的 r32f 纹理为例，更新第 1 层中从 (2, 1) 开始的 3×2 区域。
+
+```python
+update = ti.hardware.image.CudaBufferToImageRecording(
+    source="pixels", destination="image", mip_level=1, offset=(2, 1), extent=(3, 2)
+)
+builder.append_native(update, admission="auto")
+```
+
+CUDA 使用形状为 `(3, 2)` 的紧密 ndarray。上游写 `pixels[x, y]`，下游用
+`image.fetch(ti.Vector([x + 2, y + 1]), 1)` 精确读取。偏移和尺寸均以目标层的纹素为单位。
+省略偏移和尺寸时覆盖整级，只指定偏移时覆盖从该点到层末的矩形。源尺寸须与矩形完全匹配。
+默认格式为 `ti.Format.r32f`。紧密 RGBA8 需指定 `fmt=ti.Format.rgba8`，每个元素是四通道 u8 向量。
+普通上传继续用 `Texture.from_ndarray`。
+
+Vulkan 使用相同绑定名，改用 `VulkanBufferToImageRecording`，传入
+`image_region=ti.hardware.image.VulkanImageRegion(mip_level=1, offset=(2, 1), extent=(3, 2))`。
+原始搬运要求 x 最快，本例用形状 `(2, 3)` 的紧密数组并写 `pixels[y, x]`。
+Vulkan 在两个 dispatch 之间按序录制传输。CUDA 在流捕获中固定拷贝两端。
+原位换值可复用原绑定，换源或纹理需要重新绑定，换区域需要新的录制。两端都不做隐式转置或类型转换。
+CUDA 普通图可在重新绑定时捕获新端点。若选择了复用同一可执行图的不可变绑定帧，
+拷贝两端须保持固定，换端点时应使用独立执行实例。
+
+导出 AOT 时通过 `source_bindings={"image": image}` 提供纹理，使用
+`resource_bindings={image: {f"pixels_{i}": f"seed{i}" for i in range(image.mip_levels)}}`
+指定各级初值。独立 Runtime 用 `image/upload_mips` 一次性初始化自有图像。重放主体在 CUDA
+使用 `image/update_region`，在 Vulkan 使用 `image/buffer_to_image`。局部更新和单级覆盖都不能初始化整链。
+CUDA 在这里使用 Runtime 自有的采样图像，导入的纹理仍可用于采样。
+运行 `python -m taichi_forge.examples.graph.texture_mip_update` 查看 CUDA 示例。
+
 支持此能力的 Vulkan runtime 中，默认完整 recipe provider 还提供 flat buffer/image Graph 的
 immutable secondary-command frame。sampled/storage image 复用 Program owner；`Graph.bind()`
 发布时准备参数、descriptor 和命令。录制包含闭合的 image layout 周期；上传、普通 kernel 或

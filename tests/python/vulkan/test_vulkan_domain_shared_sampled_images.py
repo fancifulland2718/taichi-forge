@@ -246,6 +246,12 @@ def test_shared_mip_chain_readers_hold_all_levels_until_last_retirement():
     outputs = [ti.ndarray(ti.f32, shape=4) for _ in range(2)]
     with ExitStack() as stack:
         stack.callback(reader.close)
+        # A transfer prepared before the loan must still check for readers
+        # at submission. Reuse the same binding when both readers retire.
+        updates = ti.graph.GraphBuilder()
+        updates.append_native(uploads[1], admission="auto")
+        writer = updates.compile()
+        bound = writer.bind(dict(source=levels[1], destination=texture))
         queues = domains(capacity=2, instance_capacity=1)
         for queue in queues:
             stack.callback(queue.close)
@@ -267,8 +273,12 @@ def test_shared_mip_chain_readers_hold_all_levels_until_last_retirement():
         calls[0].close()
         with pytest.raises((ValueError, RuntimeError), match="image loan"):
             uploads[1].execute(dict(source=levels[1], destination=texture))
+        with pytest.raises((ValueError, RuntimeError), match="image loan"):
+            writer.run(bound)
         calls[1].close()
-        uploads[1].execute(dict(source=levels[1], destination=texture))
+        writer.run(bound)
+        writer.close()
+        del bound, writer
         replacement = stack.enter_context(reader.prepare(
             dict(image=texture, output=outputs[0]), execution_domain=queues[0]))
         replacement.initialize()

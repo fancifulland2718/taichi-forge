@@ -31,6 +31,7 @@
 #include "taichi/program/graph_value_program.h"
 #include "taichi/program/graph_value_fusion.h"
 #include "taichi/program/cuda_scan_capture.h"
+#include "taichi/program/cuda_image_capture.h"
 #include "taichi/program/cuda_cublaslt_capture.h"
 #include "taichi/program/cuda_cutensor_capture.h"
 #include "taichi/program/cuda_cusparselt_capture.h"
@@ -215,6 +216,16 @@ void bind_graph_builder(py::module &m) {
            py::arg("writable"), py::arg("error_address") = 0)
       .def("_dispatch_cuda_capture_command",
            &GraphBuilder::dispatch_cuda_capture_command)
+      .def("_dispatch_cuda_image_update",
+           [](GraphBuilder &builder, Program *program, const aot::Arg &pixels,
+              const aot::Arg &image, BufferFormat format, uint32_t level,
+              std::array<uint32_t, 2> offset,
+              std::optional<std::array<uint32_t, 2>> extent) {
+             builder.dispatch_cuda_capture_command(
+                 make_cuda_image_update_command(program, pixels, image, format,
+                                                level, offset, extent),
+                 {pixels, image});
+           })
       .def("_dispatch_cuda_scan_capture_recipe",
            &GraphBuilder::dispatch_cuda_capture_scan, py::arg("program"),
            py::arg("values"), py::arg("workspace"), py::arg("num_items"),

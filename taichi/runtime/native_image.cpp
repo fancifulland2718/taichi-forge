@@ -358,6 +358,10 @@ void validate_pixels(Device &device,
 }
 
 #ifdef TI_WITH_CUDA
+struct ImageUpdateRegion {
+  uint32_t level, x, y, width, height;
+};
+
 class CudaSampledImage final : public NativeSampledImage {
  public:
   CudaSampledImage(NativePreparationContext &context,
@@ -426,6 +430,10 @@ class CudaSampledImage final : public NativeSampledImage {
   void upload_cuda(uint64_t source, void *stream, uint32_t level) override {
     storage_->upload_device_async(source, stream, level);
   }
+  void update_region(uint64_t source, void *stream, const ImageUpdateRegion &r) {
+    storage_->upload_region_async(source, stream, r.level, r.x, r.y, r.width,
+                                  r.height);
+  }
 
  private:
   Device &device_;
@@ -477,6 +485,99 @@ class CudaImageUpload final : public NativeOperation {
  private:
   std::shared_ptr<NativeSampledImage> image_;
   std::vector<uint64_t> sources_;
+};
+
+struct ImageUpdateRegionOperation {
+  static constexpr const char *kind = "image_update_region";
+  static constexpr uint32_t version = 1;
+  std::shared_ptr<CudaSampledImage> image;
+  NativeArrayBinding pixels;
+  ImageUpdateRegion region;
+};
+
+auto decode_image_update_region(const liong::json::JsonValue &p) {
+  using namespace operation_json;
+  fields(p, {"mip_level", "offset", "extent"});
+  if (p.obj.inner.size() != 3 || !p["offset"].is_arr() ||
+      p["offset"].arr.inner.size() != 2 || !p["extent"].is_arr() ||
+      p["extent"].arr.inner.size() != 2)
+    throw std::invalid_argument(
+        "Image update requires mip_level, offset [x,y] and extent [width,height]");
+  const auto u32 = [](const liong::json::JsonValue &value) {
+    const auto n = operation_json::integer(value);
+    if (n > UINT32_MAX)
+      throw std::invalid_argument("Image update coordinates must fit uint32");
+    return uint32_t(n);
+  };
+  const auto &offset = p["offset"].arr.inner;
+  const auto &extent = p["extent"].arr.inner;
+  const ImageUpdateRegion region{u32(p["mip_level"]), u32(offset[0]),
+                                 u32(offset[1]), u32(extent[0]), u32(extent[1])};
+  if (!region.width || !region.height)
+    throw std::invalid_argument("Image update extent must be positive");
+  return [region](const NativeOperationBindings &b) {
+    return ImageUpdateRegionOperation{
+        b.at("image").resource<CudaSampledImage>(), b.at("pixels").array(),
+        region};
+  };
+}
+
+void validate_image_update_region(Device &device,
+                                  const ImageUpdateRegionOperation &op) {
+  if (!op.image || &op.image->device() != &device ||
+      op.image->parameters().dimension != ImageDimension::d2D)
+    throw std::invalid_argument("Image update requires a local 2D CUDA image");
+  const auto &r = op.region;
+  auto mip = image_mip_parameters(op.image->parameters(), r.level);
+  if (uint64_t(r.x) + r.width > mip.x || uint64_t(r.y) + r.height > mip.y)
+    throw std::invalid_argument("Image update region exceeds its mip extent");
+  if (op.pixels.shape.size() != 2)
+    throw std::invalid_argument("Image update pixels require a 2D ndarray");
+  mip.x = r.width;
+  mip.y = r.height;
+  validate_pixels(device, mip, op.pixels);
+}
+
+class CudaImageUpdateRegion final : public NativeOperation {
+ public:
+  explicit CudaImageUpdateRegion(const ImageUpdateRegionOperation &op)
+      : image_(op.image),
+        region_(op.region),
+        source_(resolve_native_storage_range(Arch::cuda, op.pixels.pointer,
+                                             op.pixels.bytes).memory_offset) {
+  }
+  Arch arch() const override {
+    return Arch::cuda;
+  }
+  Device &device() const override {
+    return image_->device();
+  }
+  size_t workspace_bytes() const override {
+    return 0;
+  }
+  std::vector<uint64_t> cuda_binding_frame_invariants() const override {
+    // The immutable image owner fixes the CUDA array backing each level.
+    return {reinterpret_cast<std::uintptr_t>(image_.get()),
+            image_->cuda_sampled_object(), image_->cuda_fetch_object(),
+            source_, region_.level, region_.x, region_.y, region_.width,
+            region_.height};
+  }
+  std::optional<NativePreparationDependencies> preparation_dependencies()
+      const override {
+    return NativePreparationDependencies{{}, {image_.get()}};
+  }
+  void validate_recording(NativeRecordingState &state) const override {
+    // Untouched pixels and other levels depend on the preceding contents.
+    image_->validate_sampling(state);
+  }
+  void record_cuda(void *stream) override {
+    image_->update_region(source_, stream, region_);
+  }
+
+ private:
+  const std::shared_ptr<CudaSampledImage> image_;
+  const ImageUpdateRegion region_;
+  const uint64_t source_;
 };
 
 NativeOperationAvailability available() {
@@ -812,6 +913,15 @@ void register_image_operations(NativeOperationRegistry &registry) {
       Arch::cuda, NativeOperationMode::cuda_capture,
       [](Arch, Device &, const ImageUploadOperation &op) {
         return std::make_shared<CudaImageUpload>(op);
+      },
+      available);
+  registry.define<ImageUpdateRegionOperation>(validate_image_update_region);
+  registry.register_schema<ImageUpdateRegionOperation>(
+      "image", "update_region", {"image", "pixels"}, decode_image_update_region);
+  registry.register_factory<ImageUpdateRegionOperation>(
+      Arch::cuda, NativeOperationMode::cuda_capture,
+      [](Arch, Device &, const ImageUpdateRegionOperation &op) {
+        return std::make_shared<CudaImageUpdateRegion>(op);
       },
       available);
   registry.register_factory<ImageMipUploadOperation>(

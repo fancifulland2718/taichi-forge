@@ -375,6 +375,12 @@ class CudaGraphCaptureCommand {
   virtual std::vector<SNodeTreeDependency> snode_tree_dependencies() const {
     return {};
   }
+  // Only queried during immutable frame preparation. A captured command may
+  // include operands CUDA cannot replace via an executable graph update.
+  virtual std::vector<std::uint64_t> binding_frame_invariants(
+      const std::unordered_map<std::string, IValue> &) const {
+    return {};
+  }
 };
 
 struct CompiledGraphKernelInvocation;

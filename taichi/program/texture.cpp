@@ -397,6 +397,10 @@ std::uint64_t Texture::get_cuda_fetch_object() const {
   return cuda_texture_->fetch_object();
 }
 
+bool Texture::has_complete_cuda_uploads() const {
+  return cuda_texture_ && cuda_texture_->has_complete_managed_uploads();
+}
+
 void Texture::from_ndarray(Ndarray *ndarray) {
   from_ndarray_level(ndarray, 0);
 }

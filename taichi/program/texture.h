@@ -57,6 +57,7 @@ class TI_DLL_EXPORT Texture {
 
   std::uint64_t get_cuda_texture_object() const;
   std::uint64_t get_cuda_fetch_object() const;
+  bool has_complete_cuda_uploads() const;
 
   void from_ndarray(Ndarray *ndarray);
   void from_ndarray_level(Ndarray *ndarray, int level);
@@ -98,6 +99,7 @@ class TI_DLL_EXPORT Texture {
  private:
   friend class Program;
   friend class AotRuntimeClient;
+  friend class CudaImageUpdateCommand;
 
   void bind_runtime_resource_handle(RuntimeResourceHandle handle) noexcept {
     runtime_resource_handle_ = handle;
