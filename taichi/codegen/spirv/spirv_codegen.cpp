@@ -723,7 +723,17 @@ class TaskCodegen : public IRVisitor {
       auto elem_num = tensor_type->get_num_elements();
       spirv::SType elem_type =
           local_storage_type(alloca, tensor_type->get_element_type());
-      spirv::SType arr_type = ir_->get_array_type(elem_type, elem_num);
+      // Different continuation cases can lower the same local. Whole-array
+      // spills and restores must use the same SPIR-V array type ID.
+      spirv::SType arr_type;
+      if (tail_loop_ && tail_loop_->stack && !alloca->is_shared) {
+        auto [it, first] = tail_loop_->stack->array_types.try_emplace(alloca);
+        if (first)
+          it->second = ir_->get_array_type(elem_type, elem_num);
+        arr_type = it->second;
+      } else {
+        arr_type = ir_->get_array_type(elem_type, elem_num);
+      }
       if (alloca->is_shared) {  // for shared memory / workgroup memory
         constexpr int kSharedArrayAlignment = 8;
         const int shared_array_bytes =
@@ -6869,6 +6879,7 @@ class TaskCodegen : public IRVisitor {
     Value depth, entry_depth, result;
     std::vector<FrameColumn> arguments;
     std::map<Stmt *, FrameColumn> saved;
+    std::map<Stmt *, SType> array_types;
     std::vector<Continuation> sites;
     size_t owner{0};
     size_t entries{0};
@@ -6899,6 +6910,10 @@ class TaskCodegen : public IRVisitor {
           available.insert(stmt.get());
       }
     }
+    auto keep = [&](Stmt *input) {
+      if (available.count(input) && used.insert(input).second)
+        site.live.push_back(input);
+    };
     size_t next_loop = 0;
     for (size_t index = 0; index < site.suffix.size(); ++index) {
       auto *stmt = site.suffix[index];
@@ -6909,9 +6924,18 @@ class TaskCodegen : public IRVisitor {
         walk_scope(stmt, [&](Stmt *s) { available.erase(s); });
       }
       walk_scope(stmt, [&](Stmt *user) {
-        for (auto *input : user->get_operands())
-          if (available.count(input) && used.insert(input).second)
-            site.live.push_back(input);
+        for (auto *input : user->get_operands()) {
+          if (!available.count(input))
+            continue;
+          // Rebuild a local element address from the saved array and
+          // index. A pointer into the child's storage must never escape.
+          if (auto *ptr = input->cast<MatrixPtrStmt>();
+              ptr && ptr->origin->is<AllocaStmt>()) {
+            keep(ptr->origin);
+            keep(ptr->offset);
+          }
+          keep(input);
+        }
       });
     }
     return site;
@@ -6928,6 +6952,8 @@ class TaskCodegen : public IRVisitor {
   }
 
   static bool rematerialize(Stmt *s) {
+    if (auto *ptr = s->cast<MatrixPtrStmt>())
+      return ptr->origin->is<AllocaStmt>();
     return s->is<ConstStmt>() || s->is<ArgLoadStmt>() || s->is<GetRootStmt>();
   }
 
@@ -6978,13 +7004,16 @@ class TaskCodegen : public IRVisitor {
       Value value;
       if (auto *slot = s->cast<AllocaStmt>()) {
         auto dt = slot->ret_type.ptr_removed();
-        TI_ERROR_IF(slot->is_shared || !dt->is<PrimitiveType>(),
-                    "Vulkan recursive real_func requires a private scalar local across a call");
-        auto it = local_values_.find(slot);
-        value = it == local_values_.end()
-                    ? ir_->load_variable(ir_->query_value(slot->raw_name()),
-                                         ir_->get_primitive_type(dt))
-                    : it->second;
+        TI_ERROR_IF(slot->is_shared ||
+                        !(dt->is<PrimitiveType>() || dt->is<TensorType>()),
+                    "Vulkan recursive real_func requires private local storage across a call");
+        if (auto it = local_values_.find(slot); it != local_values_.end()) {
+          value = it->second;
+        } else {
+          auto type = dt->is<TensorType>() ? stack.array_types.at(slot)
+                                          : ir_->get_primitive_type(dt);
+          value = ir_->load_variable(ir_->query_value(slot->raw_name()), type);
+        }
       } else {
         value = ir_->query_value(s->raw_name());
         TI_ERROR_IF(value.stype.flag == TypeKind::kPtr,

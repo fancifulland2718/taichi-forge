@@ -397,6 +397,36 @@ def test_spirv_real_func_resume_with_caller_bindings():
     assert (result, a[0], b[0]) == (10, 13, 12)
 
 
+@pytest.mark.parametrize("matrix", [False, True])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_preserves_dynamic_local_elements(matrix):
+    @ti.real_func
+    def visit(n: ti.i32, x: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        saved = ti.Matrix([[x, x + n], [2 * n, -1]]) if ti.static(matrix) else ti.Vector([x, x + n, 2 * n])
+        value = visit(n - 1, n)
+        lane = n % 3
+        if ti.static(matrix):
+            return value + saved[lane // 2, lane % 2]
+        else:
+            return value + saved[lane]
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = visit(i % 8, i)
+
+    a = np.zeros(32, np.int32)
+    run(a)
+    for i, value in enumerate(a):
+        x, expected = i, 1
+        for n in range(i % 8, 0, -1):
+            expected += (x, x + n, 2 * n)[n % 3]
+            x = n
+        assert value == expected
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_real_func_restores_loop_position_and_guard():
     @ti.real_func

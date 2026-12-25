@@ -858,6 +858,19 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
             previous = visit(a, n - 1)
             return previous - saved
 
+        @ti.real_func
+        def select_saved(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 1
+            saved = ti.Vector([a[0], a[0] + n, n * 2])
+            a[0] = n
+            previous = select_saved(a, n - 1)
+            return previous + saved[n % 3]
+
+        @ti.kernel
+        def indexed(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
+            return select_saved(a, n)
+
         @ti.kernel
         def run(n: ti.i32) -> ti.i32:
             return fib(n)
@@ -865,7 +878,7 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
         @ti.kernel
         def apply(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
             return visit(a, n)
-    """, initializer="from .model import run, apply\n")
+    """, initializer="from .model import run, apply, indexed\n")
     dest = tmp_path / "sdk"
     ti.aot.export_package(package.model, dest, arch=ti.vulkan, artifact_format=artifact)
     ti.reset()
@@ -873,6 +886,8 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
         model = library.module("definition_fixture.model")
         assert [model.run(n) for n in (0, 1, 10, 7)] == [0, 1, 55, 13]
         a = runtime.ndarray("i32", 1)
+        a.write(np.array([7], np.int32).tobytes())
+        assert model.indexed(a, 3) == 15
         a.write(np.array([7], np.int32).tobytes())
         assert model.apply(a, 2) == -8
         assert np.frombuffer(a.read(), np.int32)[0] == 1

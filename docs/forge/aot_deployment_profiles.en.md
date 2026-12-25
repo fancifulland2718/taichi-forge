@@ -246,8 +246,9 @@ preserves rounding at each addition or subtraction.
 
 For branching recursion and earlier reads that must survive a call, Vulkan
 JIT and Prepare can also use a private stack, as can SPIR-V Produce. The
-compiler saves arguments and live values, including private scalar locals,
-and resumes the caller with its own buffer bindings. Each invocation can
+compiler saves arguments and live values, including private scalars and
+fixed-size local tensors. A vector index can vary at runtime. The caller
+resumes with its own buffer bindings. Each invocation can
 suspend 64 calls. Exceeding this limit reports an error at synchronization.
 Discard the failed dispatch's outputs. Earlier writes are not rolled back.
 The stack-free loops above have no such depth limit. Calls inside serial
