@@ -3269,7 +3269,7 @@ def scope_declarations(
             guards = sparse_guards.setdefault(item["group"], set())
             guards.update(item.get("conditions", ()))
             for node in item["storage_nodes"]:
-                for expression in node["shape_expressions"]:
+                for expression in (*node["shape_expressions"], *node.get("option_expressions", {}).values()):
                     guards.update(key for key in extent_dependencies(expression)
                                   if declarations.get(key, {}).get("kind") == "static")
     for item in declarations.values():

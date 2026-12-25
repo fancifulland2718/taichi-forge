@@ -30,12 +30,19 @@ def read_node(statement, nodes, dimension, qualified, fail):
         fail(call, "Sparse SNode construction requires a unique named owner member and explicit axes and extents")
     allowed = {"dynamic": {"chunk_size"}, "hash": {"capacity", "max_active", "expected_active", "hash_load_factor"}}
     options = {}
+    option_expressions = {}
     arguments = [(option.arg, option.value) for option in call.keywords]
     if len(call.args) == 3:
         arguments.append(("chunk_size", call.args[2]))
     for key, value in arguments:
-        if key not in allowed.get(operation, ()) or key in options:
+        if key not in allowed.get(operation, ()) or key in options or key in option_expressions:
             fail(value, "Unexpected sparse SNode option")
+        if key != "hash_load_factor" and not isinstance(value, ast.Constant):
+            extent = dimension(value)
+            if not hasattr(extent, "expression"):
+                fail(value, f"Sparse SNode {key} requires a positive integer or a declared static extent")
+            option_expressions[key] = extent.expression
+            continue
         types = (int, float) if key == "hash_load_factor" else (int,)
         if not isinstance(value, ast.Constant) or type(value.value) not in types or value.value <= 0:
             fail(value, f"Sparse SNode {key} requires a positive numeric literal")
@@ -61,6 +68,8 @@ def read_node(statement, nodes, dimension, qualified, fail):
                 shape_expressions=local, declaration=[statement.lineno, statement.col_offset])
     if options:
         node["options"] = options
+    if option_expressions:
+        node["option_expressions"] = option_expressions
     nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, extents=outer, chain=(*chain, node))
     return name
 
@@ -140,7 +149,19 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
                 "A root pointer may also use scope.dim."
             )
         size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
-        native = getattr(native, record["op"])(axes(*indices), size, **record.get("options", {}))
+        options = dict(record.get("options", {}))
+        for key, expr in record.get("option_expressions", {}).items():
+            # The table mask and list strides are compiled into the shader.
+            # Never freeze a runtime dimension to the export witness.
+            if extent_dependencies(expr).difference(fixed):
+                from taichi_forge.aot._package import PackageExportError
+
+                raise PackageExportError(f"Sparse SNode {key} requires a constant or scope.static extent")
+            value = evaluate_extent(expr, dimension)
+            if type(value) is not int or not 0 < value <= 2**31 - 1:
+                raise ValueError(f"Sparse SNode {key} must be a positive i32 extent")
+            options[key] = value
+        native = getattr(native, record["op"])(axes(*indices), size, **options)
         if vulkan_spirv and names:
             native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native

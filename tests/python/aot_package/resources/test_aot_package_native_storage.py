@@ -1065,7 +1065,7 @@ def test_package_vulkan_real_function_group_lists(tmp_path, monkeypatch, parent)
     "replacement, message",
     [
         ("ti.i, 8, chunk_size=2", "one independent axis"),
-        ("ti.j, 8, chunk_size=self.rows", "positive numeric literal"),
+        ("ti.j, 8, chunk_size=self.rows", "chunk_size requires a constant or scope.static"),
         ("ti.j, self.rows, chunk_size=2", "constant or scope.static"),
     ],
 )
@@ -1272,3 +1272,41 @@ def test_native_storage_requires_proven_field_extents(tmp_path, monkeypatch):
     with pytest.raises(ti.aot.PackageExportError, match="Sparse Field shape must retain"):
         ti.aot.export_package(definitions, tmp_path / "invalid", arch=ti.cpu, artifact_format="unified-bc-library")
     assert not (tmp_path / "invalid").exists()
+
+
+@pytest.mark.parametrize("sizing", ["capacity=self.slots", "expected_active=self.slots // 2, hash_load_factor=0.5"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_sparse_storage_policy(tmp_path, monkeypatch, sizing):
+    source = _LIST_AND_HASH.replace("def __init__(self):", "def __init__(self, slots, chunk):").replace(
+        "self.table = ti.root", """self.slots = slots
+        self.chunk = chunk
+        scope.static("slots", choices=(4, 16))
+        scope.static("chunk", choices=(2, 8))
+        self.table = ti.root""").replace("capacity=8", sizing).replace("chunk_size=4", "chunk_size=self.chunk")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "sparse_policy"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    for name in ("table", "queue"):
+        group = manifest["native_storage_groups"]["definition_fixture.model.Model:" + name]
+        assert len(group["slots"]) == 2
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        small, large = code.host.Model(4, 8), code.host.Model(16, 2)
+        for i in range(10):
+            large.push(i, 1)
+        for i in range(4):
+            small.push(i, 1)
+        assert (small.total(), large.total()) == (4020, 10110)
+        with pytest.raises(AotError, match="Hash SNode table overflow"):
+            small.push(4, 1)
+            runtime.wait()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_hash_does_not_freeze_runtime_capacity(tmp_path, monkeypatch):
+    source = _LIST_AND_HASH.replace("def __init__(self):", "def __init__(self, slots):").replace(
+        "self.table = ti.root", 'scope.dim("slots")\n        self.table = ti.root'
+    ).replace("capacity=8", "capacity=self.slots")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ValueError, match="capacity requires a constant or scope.static"):
+        ti.aot.export_package(definitions, tmp_path / "runtime_capacity", artifact_format="vulkan-spirv")
