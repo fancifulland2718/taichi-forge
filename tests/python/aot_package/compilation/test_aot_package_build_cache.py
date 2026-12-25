@@ -1052,6 +1052,12 @@ def left(x: ti.i32) -> ti.i32:
 def right(x: ti.i32) -> ti.i32:
     return chain(x) - 3
 @ti.kernel
+def split(x: ti.i32) -> ti.i32:
+    accum = leaf(x)
+    for i in range(3):
+        accum += other(x + i)
+    return accum + 11
+@ti.kernel
 def separate(x: ti.i32) -> ti.i32:
     return x + 19
 """
@@ -1070,7 +1076,7 @@ def separate(x: ti.i32) -> ti.i32:
 
     monkeypatch.setattr(Kernel, "materialize", track)
 
-    def export(label, text, expected, a, b):
+    def export(label, text, expected, a, b, slope):
         path.write_text(text, encoding="utf8")
         exec(compile(text, str(path), "exec"), vars(module))
         generated.clear()
@@ -1080,6 +1086,8 @@ def separate(x: ti.i32) -> ti.i32:
         with Runtime("vulkan") as runtime, load_package(runtime, output) as lib:
             assert lib.host.left(7) == a + 3 * b + 2
             assert lib.host.right(7) == b + 2 * a - 3
+            # Serial, parallel and return tasks have different sets of callees.
+            assert lib.host.split(7) == a + 3 * b + 3 * slope + 11
             assert lib.host.separate(7) == 26
         with zipfile.ZipFile(output / "code.tcm") as archive:
             for name in archive.namelist():
@@ -1087,11 +1095,11 @@ def separate(x: ti.i32) -> ti.i32:
                     assert b"$ti.value." not in _shader_bytes(archive, name)
         return (output / "code.tcm").read_bytes()
 
-    export("cold", source, ["left", "right", "separate"], 23, 23)
+    export("cold", source, ["left", "right", "separate", "split"], 23, 23, 3)
     first = source.replace("3 + 2", "5 - 7", 1)
-    export("first", first, ["invoke"], 28, 23)
+    export("first", first, ["invoke"], 28, 23, 3)
     second = first.replace("x * 3 + 2", "x * 7 - 4")
-    export("second", second, ["invoke"], 28, 45)
+    export("second", second, ["invoke"], 28, 45, 7)
     both = second.replace("5 - 7", "2 + 1").replace("7 - 4", "4 - 9")
-    result = export("both", both, ["invoke", "invoke"], 15, 19)
-    assert export("comment", both + "\n# keep both edits\n", [], 15, 19) == result
+    result = export("both", both, ["invoke", "invoke"], 15, 19, 4)
+    assert export("comment", both + "\n# keep both edits\n", [], 15, 19, 4) == result
