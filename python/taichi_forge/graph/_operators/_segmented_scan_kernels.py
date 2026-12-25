@@ -1,5 +1,8 @@
-"""Generated CUDA kernels for complete segmented-scan Graph recipes."""
+"""Device kernels for complete segmented-scan Graph recipes."""
 
+from functools import lru_cache
+
+from taichi_forge.graph._operators._reduction_ops import partition_identity, reduction_combiner
 from taichi_forge.lang import impl, ops, simt
 from taichi_forge.lang.kernel_impl import kernel
 from taichi_forge.lang.misc import loop_config
@@ -11,6 +14,30 @@ _SEGMENT_SCAN_KERNELS = {}
 _GLOBAL_CORRECTION_KERNELS = {}
 _SHUFFLE_SCAN_KERNELS = {}
 _GLOBAL_COPY_KERNELS = {}
+
+
+@lru_cache(maxsize=None)
+def segment_extrema_kernel(dtype, op):
+    """Fold each prefix locally. Subtracting a global prefix only works for sums."""
+    initial = partition_identity(dtype, op)
+    combine = reduction_combiner(dtype, op)
+
+    @kernel
+    def scan(
+        values: ndarray_type.ndarray(dtype=dtype, ndim=1),
+        offsets: ndarray_type.ndarray(dtype=i32, ndim=1),
+        output: ndarray_type.ndarray(dtype=dtype, ndim=1),
+        num_segments: i32,
+        inclusive: i32,
+    ):
+        for segment in range(num_segments):
+            acc = initial()
+            for index in range(offsets[segment], offsets[segment + 1]):
+                previous = acc
+                acc = combine(acc, values[index])
+                output[index] = acc if inclusive != 0 else previous
+
+    return scan
 
 
 def generated_global_copy_kernel(dtype, num_items):

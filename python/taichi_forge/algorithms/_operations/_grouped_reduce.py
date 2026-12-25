@@ -1630,6 +1630,12 @@ def _check_grouped_reduce_request(keys, values, output, op, method, workspace):
         raise ValueError(
             f"grouped reduce op must be one of {sorted(_SUPPORTED_GROUPED_REDUCE_OPS)}."
         )
+    _check_grouped_reduce_storage(keys, values, output, method)
+    if workspace is not None and not isinstance(workspace, GroupedReduceWorkspace):
+        raise TypeError("workspace must be a GroupedReduceWorkspace instance or None.")
+
+
+def _check_grouped_reduce_storage(keys, values, output, method):
     if not (_is_1d(keys) and _is_1d(values) and _is_1d(output)):
         raise ValueError("experimental_grouped_reduce() expects 1D keys, values, and output.")
     keys_is_member = _is_struct_scalar_member_view(keys)
@@ -1695,8 +1701,6 @@ def _check_grouped_reduce_request(keys, values, output, op, method, workspace):
                 "and output all to be ti.ndarray, except that scalar keys, "
                 "values, and output may be StructNdarray scalar member views."
             )
-    if workspace is not None and not isinstance(workspace, GroupedReduceWorkspace):
-        raise TypeError("workspace must be a GroupedReduceWorkspace instance or None.")
 
 
 def _grouped_reduce_value_type(dtype):

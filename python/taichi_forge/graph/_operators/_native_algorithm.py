@@ -6,18 +6,17 @@ import hashlib
 import json
 from pathlib import Path
 
-from taichi_forge._lib import core as _ti_core
 from taichi_forge.algorithms._algorithms import (
     _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_ITEMS,
     _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_SEGMENT_LENGTH,
     SegmentedWorkspace,
     _check_segmented_request,
-    _primitive_view,
     _prog_available,
     segmented_scan_sum_serial_ndarray,
 )
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._planning import _PRIMITIVE_SOURCE_FILES
+from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.graph._ir import (
     GraphAccess,
     NativeCallNode,
@@ -31,6 +30,7 @@ from taichi_forge.graph._optimization import (
 )
 from taichi_forge.hardware._memory import HardwareMemoryComponent, make_memory_report
 from taichi_forge.lang import impl
+from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.types.primitive_types import i32, u32
 from taichi_forge.graph._operators._segmented_scan_kernels import (
@@ -38,7 +38,9 @@ from taichi_forge.graph._operators._segmented_scan_kernels import (
     generated_global_correction_kernels,
     generated_segment_chunk_kernel,
     generated_segment_shuffle_kernel,
+    segment_extrema_kernel,
 )
+from taichi_forge.graph._operators._reduction_ops import reduction_backend, supports_cuda_segments
 from taichi_forge.graph._operators._retained_scan import RetainedScanRecording, scan_workspace_bytes
 
 _SERIAL_STRATEGY = "segment_local_serial"
@@ -69,6 +71,7 @@ _SOURCE_FILES = (
     "graph/_native.py",
     "graph/_operators/_native_algorithm.py",
     "graph/_operators/_segmented_scan_kernels.py",
+    "graph/_operators/_reduction_ops.py",
     "graph/_operators/_retained_scan.py",
     "graph/_optimization.py",
 )
@@ -180,7 +183,8 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
         self._bucket_indices = ()
         if strategy == _SERIAL_STRATEGY:
             self._serial_call = _FrozenKernelCall(
-                segmented_scan_sum_serial_ndarray,
+                segmented_scan_sum_serial_ndarray if source.operation == "sum"
+                else segment_extrema_kernel(source.values.dtype, source.operation),
                 source.values,
                 source.layout._offsets,
                 source.output,
@@ -316,6 +320,11 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
             }
         )
 
+    def _freeze_graph_recipe_source(self):
+        # Each materialization owns its plans and scratch. Keep the fixed
+        # arrays alive but never carry a launch plan across runtime resets.
+        return _GraphSegmentedScanNode(self._source, self._strategy)
+
     @property
     def graph_physical_plan_id(self):
         return f"graph-native-segmented-scan:{self._strategy}"
@@ -338,14 +347,14 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
     def backend_command_plan(self):
         if self._strategy in _CHUNK_STRATEGIES:
             return BackendCommandPlan(
-                backend="cuda",
+                backend=self._source.backend,
                 command_count=(2 if self._strategy == _HYBRID_STRATEGY else 1),
                 command_count_exact=True,
                 provider_replay=False,
                 fragmentation_reason="nested_cuda_graph_segmented_scan",
             )
         return BackendCommandPlan(
-            backend="cuda",
+            backend=self._source.backend,
             command_count=(1 if self._strategy == _SERIAL_STRATEGY else 4),
             command_count_exact=(self._strategy == _SERIAL_STRATEGY),
             provider_replay=False,
@@ -414,7 +423,7 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
             )
         return make_memory_report(
             "graph_native_segmented_scan",
-            "cuda",
+            self._source.backend,
             components,
             ownership_scope="graph_native_action",
         )
@@ -423,12 +432,18 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
         return ("graph_native_segmented_scan", id(self))
 
 
-class _GraphSegmentedScanNode(NativeGraphNode):
+class _GraphSegmentedScanNode(NativeGraphNode, FrozenNativeRecipeSource):
     def __init__(self, source, strategy):
         self._source = source
         self._strategy = strategy
 
+    def materialize(self):
+        return self.compile()
+
     def compile(self):
+        self._source.layout._require_current_runtime()
+        self._source.values._check_runtime()
+        self._source.output._check_runtime()
         return _GraphSegmentedScanExecutable(self._source, self._strategy)
 
 
@@ -436,60 +451,39 @@ class _GraphSegmentedScanRecipeSource:
     """Frozen semantics and both complete Graph-native physical strategies."""
 
     def __init__(self, values, layout, output, *, inclusive, operation):
-        if impl.current_cfg().arch != _ti_core.Arch.cuda:
-            raise TaichiRuntimeError(
-                "Graph-native segmented scan recipes are currently CUDA-only"
-            )
         if is_tape_active() or is_fwd_mode_active():
             raise TaichiRuntimeError(
                 "Graph-native segmented scan is unavailable during automatic "
                 "differentiation"
             )
-        if operation != "sum":
-            raise ValueError(
-                "Graph-native segmented scan currently supports only op='sum'"
-            )
+        if operation not in ("sum", "min", "max"):
+            raise ValueError("Graph-native segmented scan supports sum, min and max")
         if not isinstance(inclusive, bool):
             raise TypeError("Graph-native segmented scan inclusive must be bool")
-        modes = tuple(
-            _check_segmented_request(
-                "GraphBuilder.segmented_scan()",
-                values,
-                layout,
-                output,
-                method=method,
-                workspace=None,
-                scan=True,
-            )
-            for method in ("serial", "global_scan")
+        ndarray_mode, in_place = _check_segmented_request(
+            "GraphBuilder.segmented_scan()",
+            values,
+            layout,
+            output,
+            method="serial",
+            workspace=None,
+            scan=True,
         )
-        if modes[0] != modes[1] or not modes[0][0] or modes[0][1]:
-            raise TaichiRuntimeError(
-                "Graph-native segmented scan requires disjoint ndarray routes"
-            )
-        values_view = _primitive_view(values)
-        output_view = _primitive_view(output)
-        if (
-            values_view is None
-            or output_view is None
-            or not values_view.is_plain_ndarray
-            or not output_view.is_plain_ndarray
-            or values.dtype not in (i32, u32)
-            or output.dtype != values.dtype
-        ):
-            raise TaichiRuntimeError(
-                "Graph-native segmented scan requires disjoint plain 1D "
-                "i32/u32 ndarrays"
-            )
-        impl.get_runtime().materialize()
+        if not ndarray_mode or in_place:
+            raise TaichiRuntimeError("Graph-native segmented scan requires disjoint plain ndarrays")
+        if not isinstance(values, ScalarNdarray) or not isinstance(output, ScalarNdarray):
+            raise TypeError("Graph segment operations require scalar ndarrays")
+        values._check_runtime()
+        output._check_runtime()
+        self.backend = reduction_backend(values.dtype, operation)
+        self._cuda_chunks = supports_cuda_segments(self.backend, values.dtype, operation, layout)
         prog = impl.get_runtime().prog
-        if not _prog_available(
-            prog, "cuda_device_scan_available"
-        ) or not _prog_available(prog, "cuda_device_transform_available"):
-            raise TaichiRuntimeError(
-                "Graph-native segmented scan requires CUDA transform and scan "
-                "provider plans"
-            )
+        self._global_scan = (
+            self._cuda_chunks
+            and layout.num_items > 0
+            and _prog_available(prog, "cuda_device_scan_available")
+            and _prog_available(prog, "cuda_device_transform_available")
+        )
         self.values = values
         self.layout = layout
         self.output = output
@@ -501,7 +495,7 @@ class _GraphSegmentedScanRecipeSource:
         self.topology_fingerprint = _topology_fingerprint(layout, self.offsets)
         self.baseline_strategy = (
             _GLOBAL_STRATEGY
-            if layout.num_items >= _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_ITEMS
+            if self._global_scan and layout.num_items >= _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_ITEMS
             and layout.max_segment_length
             >= _SEGMENTED_SCAN_CUDA_GLOBAL_MIN_SEGMENT_LENGTH
             else _SERIAL_STRATEGY
@@ -512,7 +506,7 @@ class _GraphSegmentedScanRecipeSource:
 
     @property
     def semantics(self):
-        dtype = "i32" if self.values.dtype == i32 else "u32"
+        dtype = str(self.values.dtype)
         resource = {
             "storage": "plain_ndarray",
             "shape": [int(self.layout.capacity)],
@@ -586,28 +580,32 @@ class _GraphSegmentedScanRecipeSource:
                 "provider_shared_scope": "none",
             },
         )
-        global_scan = self._manifest(
-            _GLOBAL_STRATEGY,
-            [
-                _stage("copy_input", "taichi_dispatch"),
-                _stage("global_inclusive_scan", "cuda_retained_scan_recording"),
-                _stage("gather_segment_bases", "taichi_dispatch"),
-                _stage("apply_segment_correction", "taichi_dispatch"),
-            ],
-            {
-                "kind": _GLOBAL_STRATEGY,
-                "correction_block_dim": 128,
-                "correction_graph_nodes": 2,
-                "submission": "retained_cuda_graph",
-                "scan_scratch": "graph_bound_ndarray",
-                "scan_extent": int(self.layout.num_items),
-            },
-            {
-                "ownership": "graph_native_action",
-                "action_owned_bytes": self.action_owned_bytes(_GLOBAL_STRATEGY),
-                "provider_shared_scope": "none",
-            },
-        )
+        if not self._cuda_chunks:
+            return (serial,)
+        by_strategy = {serial.strategy: serial}
+        if self._global_scan:
+            by_strategy[_GLOBAL_STRATEGY] = self._manifest(
+                _GLOBAL_STRATEGY,
+                [
+                    _stage("copy_input", "taichi_dispatch"),
+                    _stage("global_inclusive_scan", "cuda_retained_scan_recording"),
+                    _stage("gather_segment_bases", "taichi_dispatch"),
+                    _stage("apply_segment_correction", "taichi_dispatch"),
+                ],
+                {
+                    "kind": _GLOBAL_STRATEGY,
+                    "correction_block_dim": 128,
+                    "correction_graph_nodes": 2,
+                    "submission": "retained_cuda_graph",
+                    "scan_scratch": "graph_bound_ndarray",
+                    "scan_extent": int(self.layout.num_items),
+                },
+                {
+                    "ownership": "graph_native_action",
+                    "action_owned_bytes": self.action_owned_bytes(_GLOBAL_STRATEGY),
+                    "provider_shared_scope": "none",
+                },
+            )
         warp = self._manifest(
             _WARP_STRATEGY,
             [_stage("warp_sized_segment_chunks", "taichi_dispatch")],
@@ -628,12 +626,8 @@ class _GraphSegmentedScanRecipeSource:
                 "provider_shared_scope": "none",
             },
         )
-        by_strategy = {
-            serial.strategy: serial,
-            global_scan.strategy: global_scan,
-            warp.strategy: warp,
-            block.strategy: block,
-        }
+        by_strategy[warp.strategy] = warp
+        by_strategy[block.strategy] = block
         for strategy, block_dim, stage_name in (
             (_WARP_SHUFFLE_STRATEGY, 32, "warp_register_segment_chunks"),
             (_BLOCK_SHUFFLE_STRATEGY, 128, "hierarchical_warp_segment_chunks"),

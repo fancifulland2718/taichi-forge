@@ -1167,11 +1167,11 @@ class _GraphNativeAlgorithmRecipeManifest:
             "output",
         }:
             raise ValueError("Graph native-algorithm semantics are incomplete")
-        if semantics.get("operation") != "sum" or semantics.get("dtype") not in (
-            "i32",
-            "u32",
+        ReductionSemantics.properties(semantics["operation"], semantics["dtype"])
+        if key[1] != "segment_local_serial" and (
+            semantics["operation"] != "sum" or semantics["dtype"] not in ("i32", "u32")
         ):
-            raise ValueError("Graph segmented scan typed semantics are unsupported")
+            raise ValueError("Specialized Graph segmented scan requires i32 or u32 sum")
         if not isinstance(semantics.get("inclusive"), bool):
             raise ValueError("Graph segmented scan inclusive mode must be bool")
         for name in ("capacity", "num_items", "num_segments", "max_segment_length"):

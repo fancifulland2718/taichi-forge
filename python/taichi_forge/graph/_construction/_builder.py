@@ -555,12 +555,10 @@ class _GraphAssembly:
         inclusive=True,
         op="sum",
     ):
-        """Append one typed Graph-native segmented-scan action.
+        """Scan disjoint scalar ndarrays within fixed segments on CPU, CUDA or Vulkan.
 
-        Forge freezes the immutable layout and fixed resource ABI at Graph
-        construction. Modified CompileIQ can then select between the complete
-        segment-local and global-scan/correction strategies during explicit
-        reconstruction; no provider or launch-parameter axis is exposed.
+        Use sum, min or max. Each exclusive prefix starts with the empty
+        reduction value. Only the active prefix of the output is written.
         """
 
         from taichi_forge.graph._operators._native_algorithm import (
@@ -586,12 +584,11 @@ class _GraphAssembly:
         return self
 
     def segmented_reduce(self, values, layout, output, *, op="sum"):
-        """Append a fixed-layout CUDA i32/u32 segmented sum.
+        """Reduce fixed segments of a scalar ndarray on CPU, CUDA or Vulkan.
 
-        Empty segments produce zero; arithmetic is modulo 2**32. Complete
-        recipes own segment-local or chunk/partial/finalize execution and
-        workspace. Launch dimensions are provider internals, not API axes.
-        Ordinary experimental_segmented_reduce() remains unchanged.
+        Write one sum, min or max per segment to a separate output. Empty
+        segments yield zero for sum, the opposite bound for integer extrema
+        and NaN for floating extrema. Integer addition wraps at the dtype width.
         """
         from taichi_forge.graph._operators._segmented_reduce import append_graph_segmented_reduce
 
@@ -604,13 +601,11 @@ class _GraphAssembly:
         return self
 
     def keyed_reduce(self, keys, values, output, *, op="sum"):
-        """Append one typed, fixed-resource keyed aggregation.
+        """Group values by unsorted i32 keys on CPU, CUDA or Vulkan.
 
-        The public i32 semantic operation intentionally has no provider
-        ``method`` parameter. Forge generates complete global-atomic,
-        and block-shared dense physical recipes when their
-        context applies, and the whole-Graph CompileIQ session selects among
-        them as opaque recipe tokens.
+        Each replay reads the current keys, ignores out-of-range keys and
+        overwrites every output group. Sum, min and max have the same empty
+        result as segmented_reduce. Output must be disjoint from both inputs.
         """
 
         from taichi_forge.graph._operators._aggregation import (

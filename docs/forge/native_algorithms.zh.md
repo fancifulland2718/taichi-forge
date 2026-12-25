@@ -329,14 +329,11 @@ f64 向量、8×8 i32 矩阵、索引变化、重复累加、前缀、父 Graph 
 显式下游梯度与 Vulkan 同步验证通过。4099 条记录、2×3 f32 样本不增加应用代码
 载荷或原生 workspace；120,940 字节的模块根快照与驱动分配另计。
 
-已物化的 CUDA `GraphBuilder.segmented_reduce()` recipe 可通过
-`Module.add_execution_plan()` 导出，输入/输出限不重叠的 scalar i32/u32 ndarray，
-layout 为 host 发布的不可变拓扑。导出保留选中的 serial、warp、block 或
-partial/finalize helper kernel。前三者仅保留 offsets；partial 路线仅保留分块/
-收尾边界与私有 partial，不携带未使用的原始 offsets 或逐元素 segment IDs。
-一个 plan 内重复拓扑数据共享；空 segment 写零，整数模加，导出不执行归约或读回
-设备拓扑，消费者无需 Python DSL 源码。该选中 Graph 路线不覆盖浮点 recipe
-或自动微分。
+通过 `Module.add_execution_plan()` 及源数组绑定，可为目标后端导出固定资源的
+`GraphBuilder.segmented_reduce()`、`segmented_scan()` 和 `keyed_reduce()`。
+计划保留不可变分段边界，键值在执行时提供。CUDA i32/u32 分段求和还可保留选定的
+warp、block 或 partial/finalize 内核。最后一种方案持有分块与收尾边界以及私有部分和。
+导出无需读回设备拓扑。这些动作不支持自动微分。
 
 `PrimitiveSequence.segmented_reduce()` 支持 CPU/CUDA/Vulkan 的 scalar
 i32/u32/f32/i64/u64/f64 与 host 发布的不可变布局。普通 ndarray 的 `auto`/`grouped`
@@ -837,8 +834,42 @@ serial scan 的 scratch 为零；global scan 可持有 provider storage 与每 s
 一个 base value。不可变 layout 可跨 Python submission thread 共享，但每个
 producer/Graph 必须使用独立 workspace。
 
-`GraphBuilder.segmented_scan()` 对固定、互不重叠的 1D i32/u32 ndarray 与不可变
-segment layout 提供独立的 CUDA 完整 recipe 域。默认 provider 保留 serial、shared-memory
+### 在同一张图里重放分段与按键运算
+
+CPU、CUDA 和 Vulkan 都可使用固定的一维标量 ndarray。输出与输入不得重叠。
+值和输出类型一致，支持 `i32`、`u32`、`f32`、`i64`、`u64`、`f64`。
+Vulkan 的 64 位整数要求 shaderInt64，双精度要求 shaderFloat64，双精度极值两者都需要。
+初始化 Taichi 并以 `np` 导入 NumPy 后，可用以下代码连续执行两次。
+
+```python
+layout = ti.algorithms.SegmentedLayout.from_offsets(np.array([0, 0, 2, 5], np.int32), capacity=7)
+values, prefix = (ti.ndarray(ti.f32, shape=7) for _ in range(2))
+totals, groups = (ti.ndarray(ti.f32, shape=3) for _ in range(2))
+keys = ti.ndarray(ti.i32, shape=7)
+builder = ti.graph.GraphBuilder()
+builder.segmented_reduce(values, layout, totals)
+builder.segmented_scan(values, layout, prefix, inclusive=False, op="max")
+builder.keyed_reduce(keys, values, groups)
+graph = builder.compile()
+for step in range(2):
+    values.from_numpy(np.arange(7, dtype=np.float32) + step)
+    keys.from_numpy(np.array([step, 2, -1, 2, 2, -1, -1], np.int32))
+    graph.run({})
+```
+
+主机发布的固定边界划出三段，其中第一段为空。分段归约每段写一个结果。
+段内扫描在边界重新开始，默认包含当前元素，末尾两个容量位置保持原值。
+按键归约每次读取整个未排序的 i32 键数组，忽略负数和超出输出范围的组号。
+第二次运行时第 0 组变空，求和结果重新置零。同图后续 dispatch 可直接读取这些数组。
+
+三个入口均支持 `sum`（默认）、`min` 和 `max`。空段、空组和排除式扫描的空前缀采用
+相同约定。求和返回零，整数最小值运算返回类型上界，最大值运算返回类型下界。
+浮点极值忽略 NaN，空输入或全 NaN 返回 NaN，−0 排在 +0 之前。
+整数求和按位宽回绕。浮点求和保持段内或组内输入顺序，不保证跨设备逐位相同。
+通用分段内核每段由一个线程处理。按键归约对 32 位整数使用原子操作，
+对浮点和 64 位值使用单个设备线程，优先保证顺序，吞吐量可能受限。
+
+仅 CUDA i32/u32 段内扫描**求和**的默认 provider 提供 serial、shared-memory
 chunk carry、global correction，以及混合段长下的 bucketed 策略，同时提供寄存器 shuffle
 和分层 warp carry。新方案执行精确的模 2^32 inclusive/exclusive sum，不分配 global scratch；
 分层方案每 block 使用 16 字节 shared memory，每 chunk 两个 block barrier，纯 warp 方案
@@ -855,11 +886,8 @@ arena 增长/清理不影响录制。它只处理 `num_items`，保持未使用 
 
 ### 完整 Graph 分段归约
 
-`GraphBuilder.segmented_reduce(values, layout, output, op="sum")` 为固定、互不重叠的普通
-1D i32/u32 ndarray 和 host 发布的不可变 segment offsets 增加 CUDA recipe 域。每段输出一个值，
-空段输出零，所有策略均执行精确模 2^32 求和；此入口不支持浮点重排或自动微分。已有
-`experimental_segmented_reduce()`、`PrimitiveSequence.segmented_reduce()` 的更广合同与 auto 分派不变；
-新 Graph 域的 baseline 是段内串行，并非已有 auto 路径。
+段内串行基线覆盖三个后端。下述额外策略限 CUDA i32/u32 求和。
+普通入口和 `PrimitiveSequence` 的分派保持不变。
 
 默认完整 recipe provider 发现段内串行、warp 协作、block 协作，以及段跨多个内部 chunk 时的
 partial/finalize 策略；不公开 block 参数。两阶段方案持有 tile offsets、段到 partial 的 offsets 和
@@ -875,7 +903,7 @@ partial 结果，精确 requested bytes 进入物理/资源报告，不冒称 dr
 
 ### 分段归约两侧的 pointwise 融合
 
-默认 CUDA complete-recipe provider 可在 `GraphBuilder.segmented_reduce()` 前后融合
+默认 CUDA complete-recipe provider 可在 `GraphBuilder.segmented_reduce()` 求和前后融合
 受支持的 pointwise producer/consumer。当前限紧凑一维 scalar i32/u32 数组和从零开始的精确范围，
 支持加、减、乘、cast、取负、位运算和 0–31 的常量 shift。
 浮点、random/atomic、条件 body、多 store、sparse/Field/view、任意函数调用及带 debug/bounds

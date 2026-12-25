@@ -115,13 +115,10 @@ def test_segmented_reduce_empty_domain_and_cold_semantic_rejections():
     aliased = ti.ndarray(ti.i32, shape=3)
     with pytest.raises(ValueError, match="alias"):
         ti.graph.GraphBuilder().segmented_reduce(aliased, layout, aliased)
-    with pytest.raises(ValueError, match="op='sum'"):
-        ti.graph.GraphBuilder().segmented_reduce(values, layout, output, op="min")
-    floats = ti.ndarray(ti.f32, shape=3)
-    with pytest.raises(ti.TaichiRuntimeError, match="i32/u32"):
-        ti.graph.GraphBuilder().segmented_reduce(
-            floats, layout, ti.ndarray(ti.f32, shape=3)
-        )
+    with pytest.raises(ValueError, match="sum"):
+        ti.graph.GraphBuilder().segmented_reduce(aliased, layout, output, op="product")
+    with pytest.raises(TypeError, match="matching"):
+        ti.graph.GraphBuilder().segmented_reduce(ti.ndarray(ti.f32, 3), layout, output)
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)

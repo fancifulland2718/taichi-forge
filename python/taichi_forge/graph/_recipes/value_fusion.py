@@ -380,7 +380,12 @@ class GraphValueFusionRecipeProvider(GraphRuntimeFragmentProvider):
             and not spec.snode_tree_dependency_info
         ):
             for source in spec._graph_native_algorithm_sources:
-                if not isinstance(source, _SegmentedReductionSource):
+                # The compiler rewrite reconstructs a modular 32-bit sum.
+                if (
+                    not isinstance(source, _SegmentedReductionSource)
+                    or source.operation != "sum"
+                    or str(source.values.dtype) not in ("i32", "u32")
+                ):
                     continue
                 index = source._recipe_node_index
                 producer = (

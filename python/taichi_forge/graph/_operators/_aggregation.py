@@ -4,15 +4,19 @@ from dataclasses import dataclass
 import hashlib
 import json
 
-from taichi_forge._lib import core as _ti_core
 from taichi_forge.algorithms._algorithms import (
     GroupedReduceWorkspace,
-    _check_grouped_reduce_request,
     _dtype_nbytes,
     _primitive_view,
     _prog_available,
     experimental_grouped_reduce,
 )
+from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.algorithms._operations._grouped_reduce import _check_grouped_reduce_storage
+from taichi_forge.algorithms._planning._views import _primitive_view_descriptor_key
+from taichi_forge.graph._operators._keyed_kernels import keyed_kernels
+from taichi_forge.graph._operators._reduction_ops import partition_properties, reduction_backend
+from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.graph._ir import (
     GraphAccess,
     NativeCallNode,
@@ -35,7 +39,11 @@ from taichi_forge.types.primitive_types import i32
 
 _ATOMIC_STRATEGY = "global_atomic"
 _BLOCK_SHARED_STRATEGY = "block_shared_dense"
+_SCATTER_STRATEGY = "integer_scatter"
+_ORDERED_STRATEGY = "ordered_scatter"
 _STRATEGY_METHOD = {
+    _SCATTER_STRATEGY: "forge_integer_scatter",
+    _ORDERED_STRATEGY: "forge_ordered_scatter",
     _ATOMIC_STRATEGY: "cuda_device",
     _BLOCK_SHARED_STRATEGY: "forge_block_shared_dense_v1",
 }
@@ -84,6 +92,8 @@ def _generated_block_shared_kernels(dtype, count, num_groups):
             simt.block.sync()
             if lane < num_groups and table[lane] != zero:
                 ops.atomic_add(output[lane], table[lane])
+            # Do not clear the table for another tile while other warps read it.
+            simt.block.sync()
 
     cached = (clear_kernel, aggregate_kernel)
     _GENERATED_BLOCK_SHARED_KERNELS[key] = cached
@@ -142,23 +152,34 @@ class _GraphKeyedAggregationRecipeManifest:
         semantics = payload.get("semantics")
         if (
             not isinstance(semantics, dict)
-            or semantics.get("operation") != "sum"
             or semantics.get("invalid_key_policy") != "ignore"
-            or semantics.get("associativity") != "modular_integer_sum"
-            or semantics.get("determinism") != "exact"
-            or semantics.get("dtype") != "i32"
-            or semantics.get("value_bytes") != 4
-            or not isinstance(semantics.get("count"), int)
-            or semantics["count"] <= 0
-            or not isinstance(semantics.get("num_groups"), int)
-            or semantics["num_groups"] <= 0
+            or any(type(semantics.get(k)) is not int or not 0 < semantics[k] <= 0x7FFFFFFF
+                   for k in ("count", "num_groups"))
         ):
             raise ValueError("keyed aggregation semantics are incomplete")
+        dtype, op = semantics.get("dtype"), semantics.get("operation")
+        identity, associativity, determinism = partition_properties(dtype, op)
+        if (
+            semantics.get("associativity") != associativity
+            or semantics.get("determinism") != determinism
+            or semantics.get("value_bytes") != int(dtype[1:]) // 8
+            or (op != "sum" and semantics.get("empty_group") != identity)
+        ):
+            raise ValueError("keyed aggregation numerical contract is invalid")
+        if strategy in (_ATOMIC_STRATEGY, _BLOCK_SHARED_STRATEGY):
+            if dtype != "i32" or op != "sum":
+                raise ValueError("specialized CUDA aggregation requires i32 sum")
+        elif (strategy == _SCATTER_STRATEGY) != (dtype in ("i32", "u32")):
+            raise ValueError("keyed aggregation dtype disagrees with its scatter strategy")
         workspace = payload.get("workspace")
         if not isinstance(workspace, dict):
             raise ValueError("keyed aggregation workspace is incomplete")
         topology = payload.get("topology")
-        if strategy == _ATOMIC_STRATEGY:
+        if strategy in (_SCATTER_STRATEGY, _ORDERED_STRATEGY):
+            expected_topology = dict(
+                kind=strategy, block_dim=0, stage_count=2, dense_group_limit=0, static_shared_bytes=0
+            )
+        elif strategy == _ATOMIC_STRATEGY:
             expected_topology = {
                 "kind": _ATOMIC_STRATEGY,
                 "block_dim": 0,
@@ -215,7 +236,7 @@ def _physical_stages(strategy):
                 "call_count": 1,
             },
         )
-    if strategy == _BLOCK_SHARED_STRATEGY:
+    if strategy in (_BLOCK_SHARED_STRATEGY, _SCATTER_STRATEGY, _ORDERED_STRATEGY):
         return (
             {
                 "name": "clear_dense_output",
@@ -223,7 +244,7 @@ def _physical_stages(strategy):
                 "call_count": 1,
             },
             {
-                "name": "block_shared_dense_reduce",
+                "name": "block_shared_dense_reduce" if strategy == _BLOCK_SHARED_STRATEGY else strategy,
                 "execution_kind": "fixed_taichi_kernel",
                 "call_count": 1,
             },
@@ -247,12 +268,11 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         )
         self._nested_graph = None
         self._nested_bindings = None
-        if strategy == _BLOCK_SHARED_STRATEGY:
-            clear, aggregate = _generated_block_shared_kernels(
-                source.values.dtype,
-                source.count,
-                source.num_groups,
-            )
+        if strategy != _ATOMIC_STRATEGY:
+            if strategy == _BLOCK_SHARED_STRATEGY:
+                clear, aggregate = _generated_block_shared_kernels(source.values.dtype, source.count, source.num_groups)
+            else:
+                clear, aggregate = keyed_kernels(source.values.dtype, source.operation, source.count, source.num_groups)
             from taichi_forge.graph._graph import Arg, ArgKind, GraphBuilder
 
             keys = Arg(ArgKind.NDARRAY, "keys", i32, ndim=1)
@@ -268,7 +288,7 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
                 source.output.dtype,
                 ndim=1,
             )
-            builder = GraphBuilder()
+            builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
             builder.dispatch(clear, output)
             builder.dispatch(aggregate, keys, values, output)
             self._nested_graph = builder.compile()
@@ -283,12 +303,17 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         self._program = None
         self._preparations = 0
 
+    def _freeze_graph_recipe_source(self):
+        # Each materialization owns its plans and scratch. Keep the fixed
+        # arrays alive but never carry a launch plan across runtime resets.
+        return _GraphKeyedAggregationNode(self._source, self._strategy)
+
     @property
     def graph_physical_plan_id(self):
         return f"graph-keyed-aggregation:{self._strategy}"
 
     def run(self):
-        if self._strategy == _BLOCK_SHARED_STRATEGY:
+        if self._nested_graph is not None:
             self._nested_graph.run(self._nested_bindings)
             return
         if self._plan is None:
@@ -312,6 +337,31 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         # Graph-owned action. Graph.run() has already rejected runtime drift.
         self._plan.invoke(self._program)
 
+    def _export_aot(self, context):
+        source = self._source
+        arrays = source.keys, source.values, source.output
+        keys, values, output = (context.retained_arrays.require(a) for a in arrays)
+        for name in dict.fromkeys((keys, values)):
+            context.binding_constraints.append(dict(kind="disjoint", left=name, right=output))
+        if self._nested_graph is not None:
+            context.bound_graph(self._nested_graph, self._nested_bindings)
+            return
+
+        # Only the CUDA global sum maps to the builtin. A selected shared
+        # table or ordered kernel must retain its own dispatches on reload.
+        from taichi_forge.algorithms._planning._primitive_definitions import GroupedReduceDefinition
+        from taichi_forge.algorithms._planning._plans import _native_plan_request_matches
+
+        definition = GroupedReduceDefinition(source.count, source.num_groups, i32)
+        semantic = definition.value_type, definition.op_id, source.count, source.num_groups
+        if self._strategy != _ATOMIC_STRATEGY or (self._plan is not None and (
+            self._plan.definition != definition
+            or self._plan.method_name != "cuda_device_grouped_reduce_atomic_ndarray"
+            or not _native_plan_request_matches(self._plan, "cuda_device_atomic", arrays, semantic)
+        )):
+            raise TaichiRuntimeError("AOT cannot reconstruct the selected keyed reduction")
+        definition.bind(*arrays).lower(context)
+
     @property
     def backend_command_plan(self):
         fixed_kernel_route = self._strategy != _ATOMIC_STRATEGY
@@ -319,12 +369,12 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         if self._strategy == _BLOCK_SHARED_STRATEGY:
             command_count = 1
         return BackendCommandPlan(
-            backend="cuda",
+            backend=self._source.backend,
             command_count=command_count,
             command_count_exact=fixed_kernel_route,
             provider_replay=not fixed_kernel_route,
             fragmentation_reason=(
-                "forge_block_shared_dense_pipeline"
+                ("forge_block_shared_dense_pipeline" if self._strategy == _BLOCK_SHARED_STRATEGY else self._method)
                 if fixed_kernel_route
                 else "provider_command_not_graph_integrated"
             ),
@@ -360,7 +410,7 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
     def _graph_provider_memory_report(self):
         return make_memory_report(
             "graph_keyed_aggregation",
-            "cuda",
+            self._source.backend,
             (),
             ownership_scope="graph_native_action",
         )
@@ -369,12 +419,18 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         return ("graph_keyed_aggregation", id(self))
 
 
-class _GraphKeyedAggregationNode(NativeGraphNode):
+class _GraphKeyedAggregationNode(NativeGraphNode, FrozenNativeRecipeSource):
     def __init__(self, source, strategy):
         self._source = source
         self._strategy = strategy
 
+    def materialize(self):
+        return self.compile()
+
     def compile(self):
+        self._source.keys._check_runtime()
+        self._source.values._check_runtime()
+        self._source.output._check_runtime()
         return _GraphKeyedAggregationExecutable(self._source, self._strategy)
 
 
@@ -382,41 +438,22 @@ class _GraphKeyedAggregationRecipeSource:
     """Frozen semantics and generated complete aggregation strategies."""
 
     def __init__(self, keys, values, output, *, operation):
-        if impl.current_cfg().arch != _ti_core.Arch.cuda:
-            raise TaichiRuntimeError(
-                "Graph keyed aggregation recipes are currently CUDA-only"
-            )
-        if operation != "sum":
-            raise ValueError("Graph keyed aggregation currently supports op='sum'")
-        _check_grouped_reduce_request(
-            keys,
-            values,
-            output,
-            operation,
-            "cuda_device",
-            None,
-        )
-        views = tuple(_primitive_view(item) for item in (keys, values, output))
-        if (
-            not all(isinstance(item, Ndarray) for item in (keys, values, output))
-            or not all(view is not None and view.is_plain_ndarray for view in views)
-            or keys.dtype != i32
-            or values.dtype != i32
-            or values.dtype != output.dtype
-            or keys.shape[0] != values.shape[0]
-        ):
-            raise TaichiRuntimeError(
-                "Graph keyed aggregation requires plain 1D i32 keys and i32 "
-                "value/output ndarrays"
-            )
-        impl.get_runtime().materialize()
-        if not _prog_available(
-            impl.get_runtime().prog,
-            "cuda_device_grouped_reduce_available",
-        ):
-            raise TaichiRuntimeError(
-                "Graph keyed aggregation requires CUDA grouped-reduce provider plans"
-            )
+        if is_tape_active() or is_fwd_mode_active():
+            raise TaichiRuntimeError("Graph keyed reduction does not support automatic differentiation")
+        if operation not in ("sum", "min", "max"):
+            raise ValueError("Graph keyed reduction supports sum, min and max")
+        _check_grouped_reduce_storage(keys, values, output, "auto")
+        arrays = keys, values, output
+        if not all(isinstance(item, Ndarray) for item in arrays):
+            raise TaichiRuntimeError("Graph keyed aggregation requires plain 1D ndarrays")
+        for item in arrays:
+            item._check_runtime()
+        views = tuple(_primitive_view(item) for item in arrays)
+        if not all(v is not None and v.is_plain_ndarray and not v.element_shape for v in views):
+            raise TaichiRuntimeError("Graph keyed aggregation requires plain scalar ndarrays")
+        if _primitive_view_descriptor_key(views[2]) in tuple(_primitive_view_descriptor_key(v) for v in views[:2]):
+            raise ValueError("Graph keyed aggregation output must not alias keys or values")
+        self.backend = reduction_backend(values.dtype, operation)
         self.keys = keys
         self.values = values
         self.output = output
@@ -429,6 +466,7 @@ class _GraphKeyedAggregationRecipeSource:
 
     @property
     def semantics(self):
+        identity, associativity, determinism = partition_properties(self.values.dtype, self.operation)
         return {
             "operation": self.operation,
             "dtype": str(self.values.dtype),
@@ -436,8 +474,9 @@ class _GraphKeyedAggregationRecipeSource:
             "num_groups": self.num_groups,
             "value_bytes": _dtype_nbytes(self.values.dtype),
             "invalid_key_policy": "ignore",
-            "associativity": "modular_integer_sum",
-            "determinism": "exact",
+            "associativity": associativity,
+            "determinism": determinism,
+            **({"empty_group": identity} if self.operation != "sum" else {}),
             "keys": {"dtype": "i32", "shape": [self.count], "fixed_resource": True},
             "values": {
                 "dtype": str(self.values.dtype),
@@ -475,9 +514,15 @@ class _GraphKeyedAggregationRecipeSource:
 
     def _build_manifests(self):
         result = []
-        strategies = [_ATOMIC_STRATEGY]
-        if self.num_groups <= _BLOCK_SHARED_MAX_GROUPS:
-            strategies.append(_BLOCK_SHARED_STRATEGY)
+        strategies = []
+        if self.backend == "cuda" and self.values.dtype == i32 and self.operation == "sum":
+            impl.get_runtime().materialize()
+            if _prog_available(impl.get_runtime().prog, "cuda_device_grouped_reduce_available"):
+                strategies.append(_ATOMIC_STRATEGY)
+            if self.num_groups <= _BLOCK_SHARED_MAX_GROUPS and self.count <= 2**31 - _BLOCK_SHARED_DIM:
+                strategies.append(_BLOCK_SHARED_STRATEGY)
+        if not strategies:
+            strategies.append(_SCATTER_STRATEGY if str(self.values.dtype) in ("i32", "u32") else _ORDERED_STRATEGY)
         for strategy in strategies:
             owned = self.action_owned_bytes(strategy)
             result.append(

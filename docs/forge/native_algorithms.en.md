@@ -434,16 +434,13 @@ Explicit downstream gradients and Vulkan synchronization validation also pass.
 A 4099-record, 2×3 f32 case adds no application code payload or native workspace;
 its 120,940-byte module-root snapshot and driver allocations are separate costs.
 
-Materialized CUDA `GraphBuilder.segmented_reduce()` recipes export through
-`Module.add_execution_plan()` for disjoint scalar i32/u32 ndarrays and immutable
-host-published segment layouts. Export preserves the selected serial, warp,
-block, or partial/finalize helper kernels. The first three retain only offsets;
-the partial route retains tile/final offsets and private partials, without unused
-original offsets or per-item segment IDs. Repeated identical topology data is
-shared within a plan. Empty segments write zero, integer sums wrap, and export
-does not execute the reduction or read device topology. Consumers need no Python
-DSL source. This selected Graph route does not cover floating-point recipes or
-automatic differentiation.
+Use `Module.add_execution_plan()` with source bindings to export fixed
+`GraphBuilder.segmented_reduce()`, `segmented_scan()` and `keyed_reduce()`
+actions for the target backend. The plan retains immutable segment offsets.
+Key values remain runtime data. CUDA segmented i32/u32 sums can also retain
+selected warp, block or partial/finalize kernels. The last route owns tile
+and final offsets and private partials. Export requires no device topology
+readback. These actions do not support automatic differentiation.
 
 `PrimitiveSequence.segmented_reduce()` exports CPU/CUDA/Vulkan scalar
 i32/u32/f32/i64/u64/f64 operations with host-published immutable layouts.
@@ -1078,8 +1075,49 @@ scratch; global scan can retain provider storage and one base value per
 segment. Immutable layouts may be shared across Python submission threads, but
 each producer/Graph needs an independent workspace.
 
-`GraphBuilder.segmented_scan()` has a separate CUDA complete-recipe domain for
-fixed, disjoint 1D i32/u32 arrays and immutable segment layouts. The default
+### Replay segment and group operations
+
+On CPU, CUDA and Vulkan, use fixed one-dimensional scalar ndarrays and keep
+outputs separate from inputs. Values and outputs share one dtype from
+`i32`, `u32`, `f32`, `i64`, `u64` and `f64`. Vulkan requires shaderInt64 for
+64-bit integers, shaderFloat64 for doubles and both for double extrema.
+With Taichi initialized and NumPy imported as `np`, try two replays.
+
+```python
+layout = ti.algorithms.SegmentedLayout.from_offsets(np.array([0, 0, 2, 5], np.int32), capacity=7)
+values, prefix = (ti.ndarray(ti.f32, shape=7) for _ in range(2))
+totals, groups = (ti.ndarray(ti.f32, shape=3) for _ in range(2))
+keys = ti.ndarray(ti.i32, shape=7)
+builder = ti.graph.GraphBuilder()
+builder.segmented_reduce(values, layout, totals)
+builder.segmented_scan(values, layout, prefix, inclusive=False, op="max")
+builder.keyed_reduce(keys, values, groups)
+graph = builder.compile()
+for step in range(2):
+    values.from_numpy(np.arange(7, dtype=np.float32) + step)
+    keys.from_numpy(np.array([step, 2, -1, 2, 2, -1, -1], np.int32))
+    graph.run({})
+```
+
+Immutable host offsets delimit three segments including one empty segment.
+Reduction writes one result per segment. Scan restarts at each boundary,
+includes the current item by default and preserves the two unused output slots.
+Keyed reduction reads the full array of unsorted i32 keys every run. It skips
+negative keys and keys outside the output range. Group 0 becomes empty on
+the second run and is reset to zero. A later dispatch can read these arrays
+directly in the same graph.
+
+All three actions accept `sum` (default), `min` and `max`. Empty segments,
+empty groups and empty exclusive prefixes use zero for sums, the type maximum
+for integer minimum and the type minimum for integer maximum. Floating extrema
+ignore NaNs, return NaN for empty or all-NaN inputs and order −0 below +0.
+Integer sums wrap at the dtype width. Floating sums use input order within
+each segment or group, with no cross-device bitwise guarantee. The portable
+segmented kernels assign one worker per segment. Keyed reduction uses atomics
+for 32-bit integers and a single device worker for floating and 64-bit values.
+The ordered route prioritizes reproducibility over throughput.
+
+For CUDA i32/u32 segmented scan **sums** only, the default
 recipe providers retain serial, shared-memory chunk carry, global correction,
 and (for mixed segment lengths) bucketed strategies, alongside register-shuffle
 and hierarchical-warp carry. The new strategies perform exact modulo-2^32
@@ -1102,14 +1140,9 @@ intermediate stores and cross-language lowering still need a separate contract.
 
 ### Complete Graph segmented reduction
 
-`GraphBuilder.segmented_reduce(values, layout, output, op="sum")` adds a
-separate CUDA recipe domain for fixed, disjoint plain 1D i32/u32 ndarrays and
-host-published immutable segment offsets. Output has one element per segment;
-empty segments produce zero and all strategies use exact modulo-2^32 sums.
-Floating-point reordering and automatic differentiation are not supported by
-this entry point. The existing `experimental_segmented_reduce()` and
-`PrimitiveSequence.segmented_reduce()` retain their broader contracts and auto
-dispatch behavior; the new Graph baseline is segment-serial, not that auto route.
+The segment-local baseline covers all three backends. The additional
+strategies below apply to CUDA i32/u32 sums. Ordinary primitive and
+`PrimitiveSequence` dispatch remain unchanged.
 
 The default complete-recipe providers discover serial, warp-owned and
 block-owned segments, plus chunk-partial/finalize when a segment spans multiple
@@ -1133,7 +1166,7 @@ for bounded i32/u32 producers/consumers, preserving all visible stores.
 ### Pointwise fusion around segmented reduction
 
 Default CUDA complete-recipe providers can fuse a supported pointwise producer
-or consumer around `GraphBuilder.segmented_reduce()`. The current domain is
+or consumer around a `GraphBuilder.segmented_reduce()` sum. The current domain is
 compact 1D scalar i32/u32 arrays with exact zero-based ranges: addition,
 subtraction, multiplication, casts, negation, bitwise operations and constant
 shifts from 0 to 31. Floating point, random/atomic operations, conditional

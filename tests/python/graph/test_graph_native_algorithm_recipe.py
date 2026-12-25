@@ -406,8 +406,17 @@ def test_graph_native_segmented_scan_recipe_composes_with_ordinary_dispatch():
     graph = builder.compile()
     search = compileiq_recipe_search(graph)
 
-    assert search.manifest()["families"] == ("native_algorithm",)
-    assert len(search.recipe_ids) == 6
+    # The ordinary clear dispatch also contributes kernel configurations.
+    # Check that all six scan choices survive and run every composed recipe.
+    assert set(search.manifest()["families"]) == {"native_algorithm", "kernel_configuration"}
+    source, = graph.definition._runtime_spec._graph_native_algorithm_sources
+    assert {source.baseline_strategy} | {
+        search.recipe_manifest(recipe)["native_algorithm_recipe_manifest"]["strategy"]
+        for recipe in search.recipe_ids
+        if "native_algorithm_recipe_manifest" in search.recipe_manifest(recipe)
+    } == {manifest.strategy for manifest in source.manifests()}
+    assert len(source.manifests()) == 6
+    assert len(search.recipe_ids) > len(source.manifests())
     assert graph.definition._runtime_spec._graph_memory_sources == ()
 
     host = (np.arange(capacity, dtype=np.int32) % 5) + 1
@@ -434,7 +443,7 @@ def test_graph_native_segmented_scan_recipe_composes_with_ordinary_dispatch():
                     scratch.to_numpy(), np.zeros(capacity, dtype=np.int32)
                 )
                 physical_ids.add(materialized.materialized_physical_id)
-    assert len(physical_ids) == 6
+    assert len(physical_ids) == len(search.recipe_ids)
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
@@ -698,14 +707,11 @@ def test_graph_keyed_aggregation_wide_domain_keeps_only_exact_atomic_recipe():
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_graph_keyed_aggregation_rejects_unscoped_floating_point_order():
+def test_graph_keyed_aggregation_rejects_non_i32_keys():
     count = 64
-    keys = ti.ndarray(ti.i32, shape=count)
+    keys = ti.ndarray(ti.u32, shape=count)
     values = ti.ndarray(ti.f32, shape=count)
     output = ti.ndarray(ti.f32, shape=8)
     builder = ti.graph.GraphBuilder()
-    with pytest.raises(
-        RuntimeError,
-        match="requires plain 1D i32 keys and i32 value/output ndarrays",
-    ):
+    with pytest.raises(TypeError, match="i32 keys"):
         builder.keyed_reduce(keys, values, output)

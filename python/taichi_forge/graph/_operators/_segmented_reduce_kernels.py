@@ -1,5 +1,6 @@
 """Device implementations for complete fixed-layout segmented reductions."""
 
+from taichi_forge.graph._operators._reduction_ops import partition_identity, reduction_combiner
 from taichi_forge.lang import impl, ops, simt
 from taichi_forge.lang.kernel_impl import kernel
 from taichi_forge.lang.misc import loop_config
@@ -10,21 +11,35 @@ from taichi_forge.types.primitive_types import i32, u32
 _KERNELS = {}
 
 
-def reduction_kernel(dtype, segment_count, *, block_dim=0):
-    """Reduce modulo 2**32, including signed storage, without atomics.
-
-    Serial, warp-owned and block-owned segments use the same numerical
-    contract. All lanes participate in shuffles/barriers, including empty
-    segments and partial tails. Blocks write distinct segment results.
-    """
-    if dtype not in (i32, u32) or block_dim not in (0, 32, 128):
+def reduction_kernel(dtype, segment_count, *, block_dim=0, op="sum"):
+    """One owner per segment, with optional cooperating CUDA lanes for 32-bit sums."""
+    if block_dim and (op != "sum" or dtype not in (i32, u32) or block_dim not in (32, 128)):
         raise ValueError("unsupported segmented reduction kernel topology")
-    key = (dtype, int(segment_count), block_dim)
+    key = (dtype, int(segment_count), block_dim, op)
     if key in _KERNELS:
         return _KERNELS[key]
 
-    if block_dim == 0:
+    if block_dim == 0 and (op != "sum" or dtype not in (i32, u32)):
+        combine = reduction_combiner(dtype, op)
+        initial = partition_identity(dtype, op)
 
+        @kernel
+        def reduce(
+            values: ndarray_type.ndarray(dtype=dtype, ndim=1),
+            offsets: ndarray_type.ndarray(dtype=i32, ndim=1),
+            output: ndarray_type.ndarray(dtype=dtype, ndim=1),
+        ):
+            for segment in range(segment_count):
+                begin, end = offsets[segment], offsets[segment + 1]
+                total = initial()
+                if begin < end:
+                    total = values[begin]
+                    for index in range(begin + 1, end):
+                        total = combine(total, values[index])
+                output[segment] = total
+
+    elif block_dim == 0:
+        # Keep the modular sum loop recognized by CUDA value fusion.
         @kernel
         def reduce(
             values: ndarray_type.ndarray(dtype=dtype, ndim=1),
@@ -77,6 +92,7 @@ def reduction_kernel(dtype, segment_count, *, block_dim=0):
                         for warp in impl.static(range(warp_count)):
                             block_total += totals[warp]
                         output[segment] = ops.cast(block_total, dtype)
+                    simt.block.sync()
 
     _KERNELS[key] = reduce
     return reduce

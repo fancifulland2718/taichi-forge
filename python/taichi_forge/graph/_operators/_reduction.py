@@ -14,6 +14,7 @@ from taichi_forge.graph._ir import (
     ResourceEffect,
     SequentialRegion,
 )
+from taichi_forge.graph._operators._reduction_ops import reduction_backend, reduction_combiner
 from taichi_forge.graph._optimization import _GraphReductionRecipeManifest, _strided_fold_layout
 from taichi_forge.lang import impl
 from taichi_forge.lang.exception import TaichiRuntimeError
@@ -58,32 +59,7 @@ def _strided_fold_kernel(dtype, op):
     key = (dtype, op)
     if key in _GENERATED_KERNELS:
         return _GENERATED_KERNELS[key]
-    floating = dtype in (ti.f32, ti.f64)
-    integer = ti.i64 if dtype == ti.f64 else ti.i32
-    magnitude = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
-    infinity = 0x7FF0000000000000 if dtype == ti.f64 else 0x7F800000
-
-    @ti.func
-    def combine(a, b):
-        result = a
-        if ti.static(op == "sum"):
-            result = a + b
-        elif ti.static(floating):
-            # Order IEEE bits with -0 below +0. Comparisons stay valid under
-            # fast math. Ignore NaNs unless the entire stripe consists of NaNs.
-            left = ti.bit_cast(a, integer)
-            right = ti.bit_cast(b, integer)
-            mask = integer(magnitude)
-            lhs = left ^ ti.select(left < 0, mask, integer(0))
-            rhs = right ^ ti.select(right < 0, mask, integer(0))
-            choose = rhs < lhs if ti.static(op == "min") else rhs > lhs
-            if (left & mask) > integer(infinity) or ((right & mask) <= integer(infinity) and choose):
-                result = b
-        elif ti.static(op == "min"):
-            result = ti.min(a, b)
-        else:
-            result = ti.max(a, b)
-        return result
+    combine = reduction_combiner(dtype, op)
 
     @ti.kernel
     def fold(
@@ -223,8 +199,6 @@ class _GraphReductionRecipeSource:
         from taichi_forge.graph._graph import ArgKind
 
         arch = impl.current_cfg().arch
-        if arch not in (_ti_core.Arch.x64, _ti_core.Arch.arm64, _ti_core.Arch.cuda, _ti_core.Arch.vulkan):
-            raise TaichiRuntimeError("Graph reduction requires CPU, CUDA or Vulkan")
         values = _require_symbolic_ndarray(values, "input", ArgKind.NDARRAY)
         output = _require_symbolic_ndarray(output, "output", ArgKind.NDARRAY)
         if values.name == output.name:
@@ -232,12 +206,7 @@ class _GraphReductionRecipeSource:
         dtype = values.dtype()
         if dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64) or output.dtype() != dtype:
             raise TypeError("Graph reduction input/output must share a 32- or 64-bit integer or floating dtype")
-        if arch == _ti_core.Arch.vulkan and dtype in (ti.i64, ti.u64, ti.f64):
-            caps = impl.get_runtime().prog.get_device_caps()
-            if dtype == ti.f64 and not caps.get("spirv_has_float64"):
-                raise TaichiRuntimeError("Vulkan f64 Graph reduction requires shaderFloat64")
-            if (dtype != ti.f64 or operation != "sum") and not caps.get("spirv_has_int64"):
-                raise TaichiRuntimeError("Vulkan 64-bit Graph reduction requires shaderInt64")
+        reduction_backend(dtype, operation)
         identity, associativity, order, determinism = ReductionSemantics.properties(operation, str(dtype))
         if determinism == "within_tolerance" and (absolute_tolerance is None or relative_tolerance is None):
             raise ValueError(f"{dtype} Graph reduction requires explicit absolute_tolerance and relative_tolerance")

@@ -22,7 +22,7 @@ from taichi_forge.hardware._cub_source_provider import (
 )
 from taichi_forge.hardware._native_adapter import validate_runtime_generation
 from taichi_forge.lang import impl
-from taichi_forge.types.primitive_types import u32
+from taichi_forge.types.primitive_types import i32, u32
 
 
 class CubSegmentedScanRecipeProvider(GraphRuntimeFragmentProvider):
@@ -71,6 +71,8 @@ class CubSegmentedScanRecipeProvider(GraphRuntimeFragmentProvider):
             source
             for source in definition._runtime_spec._graph_native_algorithm_sources
             if isinstance(source, _GraphSegmentedScanRecipeSource)
+            and source.operation == "sum"
+            and source.values.dtype in (i32, u32)
             and source.layout.num_items > 0
         )
 

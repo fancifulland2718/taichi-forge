@@ -5,9 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
-from taichi_forge._lib import core as _ti_core
 from taichi_forge.algorithms._algorithms import _check_segmented_request
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.graph._ir import (
     GraphAccess,
     NativeCallNode,
@@ -19,11 +19,13 @@ from taichi_forge.graph._native import (
     NativeGraphExecutable,
     NativeGraphNode,
 )
+from taichi_forge.graph._operators._reduction_ops import partition_properties, reduction_backend, supports_cuda_segments
 from taichi_forge.graph._operators._segmented_reduce_kernels import reduction_kernel
 from taichi_forge.hardware._memory import HardwareMemoryComponent, make_memory_report
 from taichi_forge.lang import impl
+from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.exception import TaichiRuntimeError
-from taichi_forge.types.primitive_types import i32, u32
+from taichi_forge.types.primitive_types import i32
 
 
 _SERIAL = "segment_serial"
@@ -50,7 +52,7 @@ def _implementation_id():
             name: hashlib.sha256(
                 (root / name).read_text(encoding="utf-8").encode()
             ).hexdigest()
-            for name in ("_segmented_reduce.py", "_segmented_reduce_kernels.py")
+            for name in ("_segmented_reduce.py", "_segmented_reduce_kernels.py", "_reduction_ops.py")
         }
     )
 
@@ -134,7 +136,7 @@ class _ReductionExecutable(NativeGraphExecutable):
         else:
             builder.dispatch(
                 reduction_kernel(
-                    dtype, source.layout.num_segments, block_dim=_BLOCK_DIMS[strategy]
+                    dtype, source.layout.num_segments, block_dim=_BLOCK_DIMS[strategy], op=source.operation
                 ),
                 values,
                 offsets,
@@ -151,6 +153,11 @@ class _ReductionExecutable(NativeGraphExecutable):
 
         export_segmented_reduce(self, context)
 
+    def _freeze_graph_recipe_source(self):
+        # Each materialization owns its plans and scratch. Keep the fixed
+        # arrays alive but never carry a launch plan across runtime resets.
+        return _ReductionNode(self._source, self._manifest)
+
     @property
     def graph_physical_plan_id(self):
         return self._manifest.recipe_id
@@ -158,7 +165,7 @@ class _ReductionExecutable(NativeGraphExecutable):
     @property
     def backend_command_plan(self):
         return BackendCommandPlan(
-            backend="cuda",
+            backend=self._source.backend,
             command_count=2 if self._manifest.strategy == _PARTIAL else 1,
             command_count_exact=True,
             provider_replay=False,
@@ -196,7 +203,7 @@ class _ReductionExecutable(NativeGraphExecutable):
         )
         return make_memory_report(
             "graph_segmented_reduce",
-            "cuda",
+            self._source.backend,
             components,
             ownership_scope="graph_native_action",
         )
@@ -205,26 +212,28 @@ class _ReductionExecutable(NativeGraphExecutable):
         return ("graph_segmented_reduce", id(self))
 
 
-class _ReductionNode(NativeGraphNode):
+class _ReductionNode(NativeGraphNode, FrozenNativeRecipeSource):
     def __init__(self, source, manifest):
         self._source, self._manifest = source, manifest
 
+    def materialize(self):
+        return self.compile()
+
     def compile(self):
+        self._source.layout._require_current_runtime()
+        self._source.values._check_runtime()
+        self._source.output._check_runtime()
         return _ReductionExecutable(self._source, self._manifest)
 
 
 class _SegmentedReductionSource:
     def __init__(self, values, layout, output, *, operation):
-        if impl.current_cfg().arch != _ti_core.Arch.cuda:
-            raise TaichiRuntimeError(
-                "Graph segmented reduction recipes currently require CUDA"
-            )
         if is_tape_active() or is_fwd_mode_active():
             raise TaichiRuntimeError(
                 "Graph segmented reduction recipes do not support automatic differentiation"
             )
-        if operation != "sum":
-            raise ValueError("Graph segmented reduction currently supports op='sum'")
+        if operation not in ("sum", "min", "max"):
+            raise ValueError("Graph segmented reduction supports sum, min and max")
         ndarray_mode, _ = _check_segmented_request(
             "GraphBuilder.segmented_reduce()",
             values,
@@ -234,10 +243,15 @@ class _SegmentedReductionSource:
             workspace=None,
             scan=False,
         )
-        if not ndarray_mode or values.dtype not in (i32, u32):
-            raise TaichiRuntimeError(
-                "Graph segmented reduction requires disjoint plain i32/u32 ndarrays"
-            )
+        if not ndarray_mode:
+            raise TaichiRuntimeError("Graph segmented reduction requires disjoint plain ndarrays")
+        if not isinstance(values, ScalarNdarray) or not isinstance(output, ScalarNdarray):
+            raise TypeError("Graph segment operations require scalar ndarrays")
+        values._check_runtime()
+        output._check_runtime()
+        self.backend = reduction_backend(values.dtype, operation)
+        self.operation = operation
+        cooperative = supports_cuda_segments(self.backend, values.dtype, operation, layout)
         if layout._offsets_host is None:
             raise TaichiRuntimeError(
                 "Graph segmented reduction requires host-published immutable segment offsets"
@@ -249,7 +263,7 @@ class _SegmentedReductionSource:
         # Expand only when a segment actually spans multiple chunks. Small
         # segments do not allocate a redundant partial/finalize candidate.
         self.partial_layout = None
-        if layout.max_segment_length > _CHUNK_ITEMS:
+        if cooperative and layout.max_segment_length > _CHUNK_ITEMS:
             tile_bounds, partial_bounds = [self.offsets[0]], [0]
             for begin, end in zip(self.offsets, self.offsets[1:]):
                 tile_bounds.extend(
@@ -257,9 +271,10 @@ class _SegmentedReductionSource:
                     for index in range(begin, end, _CHUNK_ITEMS)
                 )
                 partial_bounds.append(len(tile_bounds) - 1)
-            self.partial_layout = (tuple(tile_bounds), tuple(partial_bounds))
+            if len(tile_bounds) - 1 <= (2**31 - 1) // _BLOCK_DIMS[_PARTIAL]:
+                self.partial_layout = (tuple(tile_bounds), tuple(partial_bounds))
         strategies = [_SERIAL]
-        if layout.max_segment_length > 1:
+        if cooperative and layout.max_segment_length > 1:
             strategies.extend((_WARP, _BLOCK))
         if self.partial_layout is not None:
             strategies.append(_PARTIAL)
@@ -270,12 +285,13 @@ class _SegmentedReductionSource:
 
     @property
     def semantics(self):
+        identity, associativity, determinism = partition_properties(self.values.dtype, self.operation)
         return {
-            "operation": "sum",
+            "operation": self.operation,
             "dtype": str(self.values.dtype),
-            "associativity": "modular_integer_sum",
-            "determinism": "exact",
-            "empty_segment": "zero",
+            "associativity": associativity,
+            "determinism": determinism,
+            "empty_segment": "zero" if self.operation == "sum" else identity,
             "capacity": self.layout.capacity,
             "num_items": self.layout.num_items,
             "num_segments": self.layout.num_segments,

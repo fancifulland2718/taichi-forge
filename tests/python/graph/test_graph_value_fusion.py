@@ -252,7 +252,7 @@ def _copy_add(source: ti.types.ndarray(), target: ti.types.ndarray()):
         target[i] = source[i] + 9
 
 
-def _value_definition(*, extra_dispatches=False):
+def _value_definition(*, extra_dispatches=False, op="sum"):
     bindings, bounds, expected = _fixture(ti.u32)
     producer, consumer = _sources(ti.u32)
     layout = ti.algorithms.SegmentedLayout.from_offsets(
@@ -264,7 +264,7 @@ def _value_definition(*, extra_dispatches=False):
         bindings["suffix"] = ti.ndarray(ti.u32, shape=bindings["result"].shape)
         builder.dispatch(_copy_add, _array("source", ti.u32), _array("prefix", ti.u32))
     builder.dispatch(_produce, *producer[1])
-    builder.segmented_reduce(bindings["values"], layout, bindings["reduced"])
+    builder.segmented_reduce(bindings["values"], layout, bindings["reduced"], op=op)
     builder.dispatch(_consume, *consumer[1])
     if extra_dispatches:
         builder.dispatch(_copy_add, _array("result", ti.u32), _array("suffix", ti.u32))
@@ -286,6 +286,12 @@ def _value_recipes(definition):
         ).recipe
         result.append((recipe, facts))
     return result
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_segmented_extrema_do_not_offer_sum_fusion():
+    definition, _, _ = _value_definition(op="max")
+    assert not _value_recipes(definition)
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
