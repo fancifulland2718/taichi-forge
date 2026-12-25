@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <unordered_set>
 
 #ifdef TI_WITH_LLVM
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -137,6 +138,19 @@ class SparseTopologyMutationDetector : public BasicStmtVisitor {
  public:
   bool may_mutate{false};
   int mutation_snode_id{OffloadedTask::kSparseMutationNone};
+  std::unordered_set<const Function *> visited;
+
+  void visit(FuncCallStmt *stmt) override {
+    // A device helper can activate a cell without any access at its
+    // call site. Follow each specialization once, including cycles.
+    if (mutation_snode_id == OffloadedTask::kSparseMutationUnknown ||
+        !visited.insert(stmt->func).second)
+      return;
+    if (stmt->func->ir)
+      stmt->func->ir->accept(this);
+    else
+      record_mutation(nullptr);
+  }
 
   void record_mutation(SNode *snode) {
     may_mutate = true;
