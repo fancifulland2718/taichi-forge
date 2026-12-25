@@ -6436,6 +6436,7 @@ class TaskCodegen : public IRVisitor {
     std::map<size_t, int> descriptor_operands;
     std::vector<DynamicSharedArray> shared_arrays;
     const DescriptorPaths *open_bindings{nullptr};
+    FuncCallStmt *rotation{nullptr};
   };
 
   // A helper's argument offsets are local to its own ABI. Follow only direct
@@ -6522,6 +6523,26 @@ class TaskCodegen : public IRVisitor {
       bindings.emplace(parameter, descriptor_path(origin->arg_id, caller));
     }
     return bindings;
+  }
+
+  // A direct recursive call can move whole descriptors around a closed
+  // cycle. Prove the orbit closes within one state per descriptor before
+  // emitting another variant. Independent permutations could otherwise
+  // generate a factorial number of bodies for a single source function.
+  static bool closed_rotation(FuncCallStmt *call, FunctionLayout &layout) {
+    if (layout.rotation)
+      return layout.rotation == call ||
+             call_descriptors(layout.rotation, layout, {}) ==
+                 call_descriptors(call, layout, {});
+    auto paths = *layout.open_bindings;
+    for (size_t i = 0; i < layout.descriptor_operands.size(); ++i) {
+      paths = call_descriptors(call, layout, paths);
+      if (paths == *layout.open_bindings) {
+        layout.rotation = call;
+        return true;
+      }
+    }
+    return false;
   }
 
   struct ReturnFold {
@@ -6817,14 +6838,11 @@ class TaskCodegen : public IRVisitor {
     if (!fresh)
       return unit.symbol.id ? kFinished : unit.position;
 
-    // A direct exchange is closed after two calls. Do not enumerate arbitrary
-    // descriptor permutations or manufacture device pointers for them.
     if (layout.open_bindings) {
       TI_ERROR_IF(!caller || caller->first.first != function ||
-                      parent != *layout.open_bindings ||
-                      call_descriptors(invocation, layout, it->first.second) != parent,
+                      !closed_rotation(invocation, layout),
                   "Vulkan recursive real_func requires fixed bindings or "
-                  "a reversible pair exchange");
+                  "one closed rotation with at most one state per descriptor");
     } else {
       layout.open_bindings = &it->first.second;
     }
@@ -6851,6 +6869,7 @@ class TaskCodegen : public IRVisitor {
       auto *callee = member.first.first;
       auto &layout = function_layouts_.at(callee);
       layout.open_bindings = nullptr;
+      layout.rotation = nullptr;
       if (i != first) {
         TI_ERROR_IF(function_result_type(callee).id != result.id ||
                         !std::equal(parameters.begin(), parameters.end(),

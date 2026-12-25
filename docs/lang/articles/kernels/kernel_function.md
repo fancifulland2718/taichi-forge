@@ -402,7 +402,7 @@ Metaprogramming generally refers to the manipulation of programs with programs. 
 
 On CPU and CUDA, a real function can call itself recursively. Its recursion depth can depend on runtime values.
 
-On Vulkan, the compiler can turn a direct tail return such as `return fold(a, n - 1, acc + a[n - 1])` into a loop. Forward results unchanged and in order, outside other loops. Mutually recursive tail calls require matching flattened value parameters and return layouts. Direct self-calls may preserve their whole ndarray bindings or swap them in pairs. Vulkan can also accumulate an `i32` reduction such as `return n + sum_to(n - 1)` if every recursive step combines the result with a scalar parameter or constant using the same addition, multiplication or bitwise XOR. Floating-point reductions and stores after a recursive call remain unsupported.
+On Vulkan, the compiler can turn a direct tail return such as `return fold(a, n - 1, acc + a[n - 1])` into a loop. Forward results unchanged and in order, outside other loops. Mutually recursive tail calls require matching flattened value parameters and return layouts. Direct self-calls may keep whole ndarray bindings fixed or rotate them with one permutation whose period is at most the number of array parameters. Vulkan can also accumulate an `i32` reduction such as `return n + sum_to(n - 1)` if every recursive step combines the result with a scalar parameter or constant using the same addition, multiplication or bitwise XOR. Floating-point reductions and stores after a recursive call remain unsupported.
 
 #### Type hint
 

@@ -226,8 +226,10 @@ Produce can lower a tail call such as `return fold(a, n - 1, acc + a[n - 1])`
 to a loop when the caller forwards the results unchanged and in order.
 Mutually recursive functions with matching flattened value parameters and
 return layouts share a loop with one state per body. Direct self-calls may
-also exchange pairs of whole ndarrays, as in `return walk(b, a, n - 1)`.
-Each state preserves its array bindings, shapes and access effects. The
+also rotate whole ndarrays, as in `return walk(b, c, a, n - 1)`. Use one
+permutation that restores the original bindings within as many steps as
+there are array parameters. Each state preserves its bindings, shapes and
+access effects. The
 shader contains no recursive calls.
 
 Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
