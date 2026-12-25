@@ -1,5 +1,6 @@
 """Actual JIT/AOT queue sharing, sampler preservation and leased retirement."""
 
+from contextlib import closing
 import gc
 import json
 from pathlib import Path
@@ -138,10 +139,24 @@ def main(arch, artifact, result):
     other_image.close()
     raises(other)
     other.close()
+
     if arch == "vulkan":
         mip = ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2)
-        raises(lambda: second.import_texture(mip), "single-level")
+        with second.import_texture(mip) as borrowed, closing(second.ndarray("f32", (2,))) as values:
+            with other_module.kernel("fetch_mips").prepare(borrowed, values) as fetch:
+                # Upload after import so a copied or base-only view cannot pass.
+                for level, value in enumerate((3.0, 7.0)):
+                    texels = ti.ndarray(ti.f32, mip.mip_shape(level))
+                    texels.fill(value)
+                    ti.hardware.image.VulkanBufferToImageRecording(
+                        image_region=ti.hardware.image.VulkanImageRegion(mip_level=level)
+                    ).execute(dict(source=texels, destination=mip))
+                fetch()
+                np.testing.assert_array_equal(read(values), [3.0, 7.0])
         del mip
+    elif arch == "cuda":
+        # CUDA rejects managed mip chains before a texture can be borrowed.
+        raises(lambda: ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2), "2D Vulkan")
 
     # Owner reset retires calls and leases before destroying backend storage.
     texture = ti.Texture(ti.Format.r32f, (3, 5), sampler=sampler)
