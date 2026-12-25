@@ -403,6 +403,69 @@ def test_package_vulkan_real_function_dynamic_grid_coordinates(tmp_path, monkeyp
             assert model.total() == 0
 
 
+def _shader_opcodes(archive, name):
+    from tests.python.aot_package.support.resources import _shader_bytes
+
+    words = np.frombuffer(_shader_bytes(archive, name), dtype="<u4")
+    pos = 5
+    while pos < len(words):
+        width, opcode = divmod(int(words[pos]), 1 << 16)
+        assert width > 0
+        yield opcode
+        pos += width
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_large_fixed_block_clear(tmp_path, monkeypatch):
+    import zipfile
+
+    source = _DYNAMIC_GRID.replace("bitmasked(ti.ij, 2)", "bitmasked(ti.ij, 32)").replace("* 2", "* 32")
+    source += """
+    @ti.kernel
+    def activate_all(self):
+        for i, j in ti.ndrange(64, 96):
+            self.values[i, j] = 1
+
+    @ti.kernel
+    def active_count(self) -> ti.i32:
+        n = 0
+        for i, j in self.values:
+            n += 1
+        return n
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "large"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+
+    # A clear must not generate one OpStore per payload or mask word.
+    with zipfile.ZipFile(sdk / "code.tcm") as archive:
+        clears = [
+            list(_shader_opcodes(archive, name))
+            for name in archive.namelist()
+            if name.startswith("snode_deactivate_") and name.endswith((".spv", ".spv.b4"))
+        ]
+        assert max(ops.count(62) for ops in clears) < 32  # OpStore
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        model = code.host.Model(2, 3)
+        data = np.ones((64, 96), np.int32)
+        model.activate_all()
+        assert model.active_count() == data.size
+        np.testing.assert_array_equal(model.values.to_numpy(), data)
+        model.clear()
+        assert model.total() == 0
+        # Reactivating each pointer must expose neither old data nor old mask bits.
+        for i in (31, 63):
+            for j in (31, 63, 95):
+                model.write(i, j, 7)
+        data.fill(0)
+        data[31::32, 31::32] = 7
+        assert model.active_count() == 6
+        np.testing.assert_array_equal(model.values.to_numpy(), data)
+        i, j = np.indices(data.shape)
+        assert model.total() == (data * (i * 101 + j + 1)).sum()
+
+
 @pytest.mark.parametrize("with_block", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
 def test_package_vulkan_real_function_mixed_grid_strides(tmp_path, monkeypatch, with_block):
@@ -452,23 +515,16 @@ class Model:
     # through that root share a single length query in the function.
     import zipfile
 
-    from tests.python.aot_package.support.resources import _shader_bytes
-
     queries = []
     with zipfile.ZipFile(sdk / "code.tcm") as archive:
         for name in archive.namelist():
             if not name.startswith("total_") or not name.endswith((".spv", ".spv.b4")):
                 continue
-            words = np.frombuffer(_shader_bytes(archive, name), dtype="<u4")
-            pos = 5
-            while pos < len(words):
-                width, opcode = divmod(int(words[pos]), 1 << 16)
-                assert width > 0
+            for opcode in _shader_opcodes(archive, name):
                 if opcode == 54:  # OpFunction
                     queries.append(0)
                 elif opcode == 68:  # OpArrayLength
                     queries[-1] += 1
-                pos += width
     assert max(queries) == 1
 
     with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:

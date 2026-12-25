@@ -1439,8 +1439,8 @@ class TaskCodegen : public IRVisitor {
     return ir_->add(pool_base, ir_->mul(slot_u32, stride));
   }
 
-  // A variable block contains the payload, mask and any alignment padding.
-  // Clear its entire range before deterministic slot reuse.
+  // Clear the payload, mask and any alignment padding before deterministic
+  // slot reuse. Keep code size independent of the block volume.
   void zero_block(spirv::Value buffer, spirv::Value address, spirv::Value bytes) {
     const auto u32 = ir_->u32_type();
     auto end = ir_->add(address, bytes);
@@ -3098,9 +3098,16 @@ class TaskCodegen : public IRVisitor {
             ir_->sub(old_slot, ir_->uint_immediate_number(u32_t, 1));
         auto cell_offset =
             ir_->add(pool_offset_v, ir_->mul(effective_slot, cell_stride_v));
-        zero_u32_region(pool_meta_buffer, cell_offset,
-                        contract.cell_stride_bytes,
-                        "Vulkan pointer deterministic-slot deactivate clear");
+        // Inline small cells. A fully unrolled 32 x 32 i32 bitmasked
+        // block would otherwise emit 1,056 stores in this shader.
+        constexpr uint32_t kMaxInlineWords = 16;
+        if (contract.cell_stride_bytes > kMaxInlineWords * sizeof(uint32_t)) {
+          zero_block(pool_meta_buffer, cell_offset, cell_stride_v);
+        } else {
+          zero_u32_region(pool_meta_buffer, cell_offset,
+                          contract.cell_stride_bytes,
+                          "Vulkan pointer deterministic-slot deactivate clear");
+        }
         hash_device_memory_barrier();
       }
       ir_->make_inst(spv::OpBranch, done_label);
