@@ -242,8 +242,7 @@ DeviceGMRES::DeviceGMRES(
               "Device GMRES requires a non-empty square scalar f32 "
               "operator with int-sized extent.");
   rows_ = static_cast<int>(descriptor.domain.scalar_extent);
-  multi_dot_groups_ = std::min(
-      65535, (rows_ + 1024 - 1) / 1024);
+  multi_dot_groups_ = std::min(65535, 1 + (rows_ - 1) / 1024);
   if (stored_matrix_) {
     TI_ERROR_IF(stored_matrix_->num_rows() != rows_ ||
                     stored_matrix_->num_cols() != rows_ ||
@@ -252,6 +251,9 @@ DeviceGMRES::DeviceGMRES(
                 "descriptor.");
   }
   validate_controls();
+  // The flattened basis is a one-dimensional ndarray with int extent.
+  TI_ERROR_IF(rows_ > std::numeric_limits<int>::max() / (restart_ + 1),
+              "Device GMRES basis exceeds the supported ndarray extent.");
   operator_plan_ =
       std::make_unique<OperatorPlan>(program_, operator_handle.binding());
   validate_operator_solver_compatibility(
@@ -299,7 +301,7 @@ DeviceGMRES::~DeviceGMRES() {
 }
 
 void DeviceGMRES::validate_controls() const {
-  TI_ERROR_IF((restart_ != 8 && restart_ != 16 && restart_ != 32) ||
+  TI_ERROR_IF((restart_ < 1 || restart_ > 32) ||
                   max_iterations_ < 0 ||
                   !std::isfinite(absolute_tolerance_) ||
                   !std::isfinite(relative_tolerance_) ||
@@ -307,7 +309,7 @@ void DeviceGMRES::validate_controls() const {
                   relative_tolerance_ < 0.0f ||
                   (absolute_tolerance_ == 0.0f &&
                    relative_tolerance_ == 0.0f),
-              "Device GMRES requires restart 8, 16, or 32, non-negative "
+              "Device GMRES requires restart in [1, 32], non-negative "
               "iterations, and finite non-negative atol/rtol with at least "
               "one positive tolerance.");
 }

@@ -1280,10 +1280,8 @@ class BatchedSolvePlan:
             raise TaichiRuntimeError(
                 "fixed_budget_masked owns the full iteration budget"
             )
-        if policy == "host_check_every_k" and check_interval not in (4, 8):
-            raise TaichiRuntimeError(
-                "host_check_every_k currently supports K=4 or K=8"
-            )
+        if policy == "host_check_every_k" and check_interval > 2**31 - 1:
+            raise TaichiRuntimeError("check_interval must fit a positive int32")
         if policy == "device_convergent" and check_interval not in (
             1,
             2,

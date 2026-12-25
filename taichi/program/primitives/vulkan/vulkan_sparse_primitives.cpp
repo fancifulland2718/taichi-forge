@@ -3751,7 +3751,7 @@ std::size_t Program::vulkan_sparse_gmres_projection(
   TI_ERROR_IF(n == 0 || n > std::numeric_limits<uint32_t>::max() ||
                   basis_stride < n ||
                   basis_stride > std::numeric_limits<uint32_t>::max() ||
-                  (restart != 8 && restart != 16 && restart != 32) ||
+                  (restart < 1 || restart > 32) ||
                   step >= restart || pass > 1,
               "Vulkan sparse GMRES projection received invalid controls.");
   check_vulkan_sparse_f32_vector(
@@ -3931,9 +3931,8 @@ std::size_t Program::vulkan_sparse_gmres_combine(
               "Vulkan sparse GMRES basis combination received invalid "
               "geometry.");
   const std::size_t restart = coefficients->get_nelement();
-  TI_ERROR_IF(restart != 8 && restart != 16 && restart != 32,
-              "Vulkan sparse GMRES coefficients require restart 8, 16, or "
-              "32.");
+  TI_ERROR_IF(restart < 1 || restart > 32,
+              "Vulkan sparse GMRES coefficients require restart in [1, 32].");
   TI_ERROR_IF(!basis || basis->shape.size() != 1 ||
                   basis->get_element_data_type() != PrimitiveType::f32 ||
                   !basis->get_element_shape().empty() ||
@@ -4024,7 +4023,7 @@ std::size_t Program::vulkan_sparse_gmres_scalar(
   auto submission_guard = acquire_runtime_resource_submission_guard();
   TI_ERROR_IF(!vulkan_sparse_algebra_available(),
               "Vulkan sparse GMRES is only available on Vulkan.");
-  TI_ERROR_IF((restart != 8 && restart != 16 && restart != 32) ||
+  TI_ERROR_IF((restart < 1 || restart > 32) ||
                   max_iterations > std::numeric_limits<uint32_t>::max() ||
                   stage > 4 || step >= restart ||
                   !std::isfinite(absolute_tolerance) ||

@@ -384,15 +384,15 @@ def test_device_gmres_compiled_a_m_right_preconditioner(provider):
     )
     if provider == "graph":
         assert stats["operations"]["operator_compiled_graph_submissions"] > 0
+        # Ordinary operator execution exposes the last path without
+        # enabling the opt-in Graph diagnostic counters.
+        path = stats["identity"]["operator_backend_execution_path"]
         if ti.lang.impl.current_cfg().arch == ti.cuda:
-            assert stats["operations"]["operator_backend_replays"] > 0
+            assert path in ("cuda_exact_replay", "cuda_patched_replay")
         else:
-            assert stats["operations"]["operator_backend_replays"] == 0
-            assert (
-                stats["identity"]["operator_backend_execution_path"]
-                == "ordinary_graph_fallback"
-            )
-            assert stats["operations"]["operator_ordinary_fallbacks"] > 0
+            assert path == "ordinary_graph_fallback"
+        assert stats["operations"]["operator_backend_replays"] == 0
+        assert stats["operations"]["operator_ordinary_fallbacks"] == 0
 
     assert stats["identity"]["preconditioning_side"] == "right"
     assert stats["identity"]["preconditioner_method"] == "linear_operator"
@@ -474,6 +474,37 @@ def test_device_gmres_direct_and_replay_completion_equivalence(monkeypatch):
         rtol=1e-6,
         atol=1e-6,
     )
+
+
+@pytest.mark.parametrize("restart, budget", [(1, 1), (5, 6), (32, 32)])
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_gmres_restart_capacity_and_partial_cycle(restart, budget):
+    # A = I - lower shift and b = e0 give the first m coordinate vectors
+    # as a Krylov basis. All m steps are active, including the last slot at 32.
+    n = restart + 2
+    dense = np.eye(n, dtype=np.float32) - np.eye(n, k=-1, dtype=np.float32)
+    rhs = np.zeros(n, dtype=np.float32)
+    rhs[0] = 1
+    plan = ti.linalg.experimental.SolvePlan(
+        _operator(dense), method="gmres", restart=restart, max_iterations=budget, atol=1e-6
+    )
+    result = plan.solve(_vector(rhs))
+    assert result.reached_max_iterations and result.iterations == budget
+
+    # The first cycle leaves equal residuals 1/(m+1) on entries 0..m.
+    # A one-step tail minimizes ||r - alpha A r|| at alpha = 1/2.
+    expected = np.zeros(n)
+    expected[:restart] = np.arange(restart, 0, -1) / (restart + 1)
+    if budget == restart + 1:
+        expected[:restart + 1] += 0.5 / (restart + 1)
+    np.testing.assert_allclose(result.solution.to_numpy(), expected, rtol=3e-5, atol=3e-6)
+    assert result.residual_norm == pytest.approx(np.linalg.norm(rhs - dense @ expected), rel=3e-5)
+    stats = plan.statistics()
+    assert stats["identity"]["host_check_interval"] == restart
+    assert stats["operations"]["restart"] == restart
+    assert stats["operations"]["executed_iterations"] == budget
+    assert stats["operations"]["restart_cycles"] == (budget + restart - 1) // restart
+    assert stats["resources"]["basis_vector_count"] == restart + 1
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)

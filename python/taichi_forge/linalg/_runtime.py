@@ -5236,17 +5236,17 @@ class SolvePlan:
                 restart = 16
             if isinstance(restart, bool):
                 raise TaichiRuntimeError(
-                    f"{method.upper()} restart must be one of 8, 16, or 32"
+                    f"{method.upper()} restart must be an integer from 1 to 32"
                 )
             try:
                 restart = _operator.index(restart)
             except TypeError as exc:
                 raise TaichiRuntimeError(
-                    f"{method.upper()} restart must be one of 8, 16, or 32"
+                    f"{method.upper()} restart must be an integer from 1 to 32"
                 ) from exc
-            if restart not in (8, 16, 32):
+            if not 1 <= restart <= 32:
                 raise TaichiRuntimeError(
-                    f"{method.upper()} restart must be one of 8, 16, or 32"
+                    f"{method.upper()} restart must be an integer from 1 to 32"
                 )
         elif restart is not None:
             raise TaichiRuntimeError(
@@ -5492,17 +5492,17 @@ class SolvePlan:
             check_interval = expected_interval
         if isinstance(check_interval, bool):
             raise TaichiRuntimeError(
-                "check_interval must be a positive integer"
+                "check_interval must be a positive integer within int32 range"
             )
         try:
             check_interval = _operator.index(check_interval)
         except TypeError as exc:
             raise TaichiRuntimeError(
-                "check_interval must be a positive integer"
+                "check_interval must be a positive integer within int32 range"
             ) from exc
-        if check_interval <= 0:
+        if not 1 <= check_interval <= 2**31 - 1:
             raise TaichiRuntimeError(
-                "check_interval must be a positive integer"
+                "check_interval must be a positive integer within int32 range"
             )
         if policy not in (
             "host_check_every_k",
@@ -5524,7 +5524,7 @@ class SolvePlan:
                 "check_interval == restart"
             )
         if (
-            self.method not in ("gmres", "fgmres")
+            self.method not in ("cg", "pcg", "gmres", "fgmres")
             and policy == "host_check_every_k"
             and check_interval not in (4, 8)
         ):

@@ -496,6 +496,82 @@ def test_independent_batched_pcg_accepts_recordable_preconditioner_plan():
     assert preconditioner.statistics()["pins"] >= 1
 
 
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_independent_batched_host_check_cg_pcg_observations():
+    batch_size, system_size = 3, 8
+    diagonal = np.ones((batch_size, system_size), dtype=np.float32)
+    diagonal[1] = 2.0
+    diagonal[2] = np.arange(1, system_size + 1)
+    rhs_host = np.ones_like(diagonal)
+    rhs_host[0] = 0.0
+    rhs = _vector(rhs_host.ravel())
+    traits = ti.linalg.OperatorTraits.spd()
+    operator = ti.linalg.aslinearoperator(
+        _fixed_diagonal(diagonal.ravel()), traits=traits
+    )
+    inverse = ti.linalg.aslinearoperator(
+        _fixed_diagonal(1.0 / diagonal.ravel()), traits=traits
+    )
+    # The initial active count and intermediate chunk ends are read on
+    # the host. At the budget boundary the terminal packet suffices.
+    for method, interval, issued, checks in (
+        ("cg", 5, 7, 2),
+        ("pcg", 3, 3, 2),
+        ("pcg", 17, 7, 1),
+    ):
+        plan = ti.linalg.experimental.BatchedSolvePlan(
+            operator,
+            batch_size,
+            independent_systems=True,
+            method=method,
+            preconditioner=inverse if method == "pcg" else None,
+            max_iterations=7,
+            atol=1e-5,
+            execution_policy="host_check_every_k",
+            check_interval=interval,
+        )
+        result = plan.solve(rhs)
+        solution = result.solution.to_numpy().reshape(diagonal.shape)
+        if method == "cg":
+            assert result.iterations == (0, 1, 7)
+            assert result.reached_max_iterations == (False, False, True)
+            assert result.converged == (True, True, False)
+        else:
+            assert result.iterations == (0, 1, 1) and result.all_converged
+            np.testing.assert_allclose(solution, rhs_host / diagonal, atol=1e-6)
+        measured = np.linalg.norm(rhs_host - diagonal * solution, axis=1)
+        np.testing.assert_allclose(result.residual_norms, measured, rtol=2e-6, atol=1e-7)
+        stats = plan.statistics()
+        assert stats["execution_policy"] == "host_check_every_k"
+        assert stats["check_interval"] == interval
+        assert not stats["submission"]["qualified"]
+        assert stats["operations"]["last_issued_iterations"] == issued
+        assert stats["operations"]["host_checks"] == checks
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_independent_batched_host_check_interval_validation():
+    operator = ti.linalg.aslinearoperator(
+        _fixed_diagonal([1.0, 2.0]), traits=ti.linalg.OperatorTraits.spd()
+    )
+    batched_plan = ti.linalg.experimental.BatchedSolvePlan
+    default = batched_plan(operator, 2, independent_systems=True)
+    assert default.execution_policy == "host_check_every_k"
+    assert default.check_interval == 4
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(RuntimeError, match="check_interval"):
+            batched_plan(operator, 2, independent_systems=True, check_interval=invalid)
+    with pytest.raises(RuntimeError, match="full iteration budget"):
+        batched_plan(
+            operator,
+            2,
+            independent_systems=True,
+            execution_policy="fixed_budget_masked",
+            max_iterations=7,
+            check_interval=3,
+        )
+
+
 @test_utils.test(
     arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False
 )

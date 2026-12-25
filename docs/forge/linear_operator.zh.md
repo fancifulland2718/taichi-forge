@@ -740,8 +740,9 @@ BiCGSTAB 在 nonsingular 问题上仍可能停滞或 breakdown。它是低存储
 ### Restarted GMRES
 
 当 BiCGSTAB 的短 recurrence 不够稳健时，`method="gmres"` 为一般 square operator
-提供有界内存的 Krylov 路径。`restart` 是 plan 构造参数，只能取 `8`、`16` 或
-`32`，默认值为 `16`。
+提供有界内存的 Krylov 路径。构造计划时，`restart` 可取 1 至 32 的整数，
+默认值为 16。设备投影内核预留 32 个累加器。末周期仅使用剩余迭代预算，
+FGMRES 的循环预条件动作在重启后接续原有顺序。
 
 ```python
 plan = ti.linalg.experimental.SolvePlan(
@@ -963,7 +964,7 @@ plan = ti.linalg.experimental.SolvePlan(
 - CUDA 上满足资格的方形 matrix-free Kernel/Graph plan 也会自动选择
   `"host_check_every_k"`：CG、Kernel-PCG、MINRES 与 BiCGSTAB 使用 K=4，
   GMRES/FGMRES 使用 `check_interval == restart`。分块执行把 recurrence scalar
-  保留在 device 上，每个 chunk 只读取一次 terminal snapshot。非 GMRES 方法仍可
+  保留在 device 上，每个观测间隔只读取一次 terminal snapshot。非 GMRES 方法仍可
   显式选择 K=8；在支持的组合上也可显式使用 `"host_each_iteration"`。CUDA
   BiCGSTAB 的 compiled Graph provider 默认保留 `"host_each_iteration"`，因为短程收敛
   workload 上 K=4 没有表现出稳定收益；调用方仍可显式 opt in。
@@ -1059,8 +1060,11 @@ chunk submission。因此 chunked solve 最多可能多执行 `K - 1` 轮 masked
 tail。Vulkan fixed-budget execution 可以执行完整的 `max_iterations`，同时保留更早发生
 的逻辑终止结果。
 
-对于 CG/PCG/MINRES/BiCGSTAB，当更早终止比同步频率更重要时可选 `K=4`；
-当摊薄 host check 更重要时可选 `K=8`。GMRES 与 FGMRES 使用选定的 restart 作为观察 interval。
+支持 `host_check_every_k` 的 CG/PCG 计划接受有符号 32 位范围内的正整数
+`check_interval`。例如 K=5、预算为 12 时，若仍未终止，检查位置为 0、5、10、12。
+较长间隔可跨多次设备提交，期间不额外回读。即使已下发后续步骤，设备掩码仍保留
+首次满足停止条件的迭代数。MINRES 和 BiCGSTAB 仍限 4 或 8。
+GMRES 与 FGMRES 在所选重启边界检查。
 较快选择取决于 vector size、operator 成本、iteration count、driver 与 backend。
 不受支持的 policy 或 interval 会在 plan 构造时失败，不会静默 fallback。
 
@@ -1152,7 +1156,8 @@ backend capability 与资格边界约束；batch plan 不会经 host staging，�
 设备收敛图用同一份录制支持两类初值，保留初始调用。
 
 CPU 使用 `"host_each_iteration"`。CUDA 与 Vulkan 默认使用 K=4 的
-`"host_check_every_k"`；也可选择 K=8、显式 `"host_each_iteration"`、
+`"host_check_every_k"`。间隔接受有符号 32 位范围内的正整数，例如 K=5 或 8。
+还可显式选择 `"host_each_iteration"`、
 `"fixed_budget_masked"` 或显式 `"device_convergent"`。最后一种要求可录制的 f32 A/M
 action，且不会自动选中。host-check chunk 在观察到所有环境已终止前，可能发出 inactive tail
 iteration。recurrence 与 vector-update kernel 会屏蔽 inactive 环境，但整体 A/M provider

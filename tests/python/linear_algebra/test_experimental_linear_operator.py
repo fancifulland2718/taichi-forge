@@ -1294,6 +1294,68 @@ def test_experimental_fixed_linear_operator_pcg():
             plan.solve(updated_rhs)
 
 
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_experimental_host_check_cg_pcg_observation_boundaries():
+    diagonal = np.arange(1, 9, dtype=np.float32)
+    operator = ti.linalg.aslinearoperator(
+        _fixed_diagonal(diagonal), traits=ti.linalg.OperatorTraits.spd()
+    )
+    rhs = _vector(np.ones_like(diagonal))
+    # CG exhausts a partial final chunk. Jacobi PCG stops logically after
+    # one step, but its first host observation spans more than 16 steps.
+    for method, interval, budget, boundaries in (
+        ("cg", 3, 5, [0, 3, 5]),
+        ("pcg", 17, 19, [0, 17]),
+    ):
+        plan = ti.linalg.experimental.SolvePlan(
+            operator,
+            method=method,
+            preconditioner="jacobi" if method == "pcg" else None,
+            max_iterations=budget,
+            atol=1e-5,
+            execution_policy="host_check_every_k",
+            check_interval=interval,
+        )
+        result = plan.solve(rhs)
+        solution = result.solution.to_numpy()
+        if method == "cg":
+            assert result.reached_max_iterations and result.iterations == budget
+        else:
+            assert result.converged and result.iterations == 1
+            np.testing.assert_allclose(solution, 1.0 / diagonal, atol=1e-6)
+        assert result.residual_norm == pytest.approx(
+            np.linalg.norm(1.0 - diagonal * solution), rel=2e-5, abs=2e-6
+        )
+        stats = plan.statistics()
+        assert stats["identity"]["solver_execution_policy"] == "host_check_every_k"
+        assert stats["identity"]["host_check_interval"] == interval
+        operations = stats["operations"]
+        assert operations["last_logical_iterations"] == result.iterations
+        assert operations["last_executed_iterations"] == boundaries[-1]
+        assert operations["last_convergence_observation_boundaries"] == boundaries
+        assert operations["convergence_observations"] == len(boundaries)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_experimental_host_check_interval_validation():
+    operator = ti.linalg.aslinearoperator(
+        _fixed_diagonal([1.0, 2.0]), traits=ti.linalg.OperatorTraits.spd()
+    )
+    solve_plan = ti.linalg.experimental.SolvePlan
+    policy = "host_check_every_k"
+    assert solve_plan(operator, execution_policy=policy).check_interval == 4
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(RuntimeError, match="check_interval"):
+            solve_plan(operator, execution_policy=policy, check_interval=invalid)
+    for method in ("minres", "bicgstab"):
+        with pytest.raises(RuntimeError, match="K=4 or K=8"):
+            solve_plan(operator, method=method, execution_policy=policy, check_interval=3)
+    with pytest.raises(RuntimeError, match="check_interval == restart"):
+        solve_plan(operator, method="gmres", execution_policy=policy, check_interval=3)
+    with pytest.raises(RuntimeError, match="check_interval"):
+        solve_plan(operator, execution_policy="bounded_convergent", check_interval=3)
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_experimental_host_check_cg_chunk_contract():
     experimental = ti.linalg.experimental
@@ -1558,7 +1620,12 @@ def test_experimental_graph_provider_apply_and_cg():
             "compiled_graph"
         )
         assert stats["operations"]["operator_compiled_graph_submissions"] > 0
-        assert stats["operations"]["operator_backend_replays"] > 0
+        path = stats["identity"]["operator_backend_execution_path"]
+        if impl.current_cfg().arch == ti.cuda:
+            assert path in ("cuda_exact_replay", "cuda_patched_replay")
+        else:
+            assert path == "vulkan_replay"
+        assert stats["operations"]["operator_backend_replays"] == 0
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

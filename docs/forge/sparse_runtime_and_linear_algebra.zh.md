@@ -176,8 +176,8 @@ ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与
 | `experimental.SolvePlan(method="pcg")` | trait-qualified SPD operator 与 preconditioner | CSR Jacobi、BSR block-Jacobi 或 fixed-linear operator，`f32/f64` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` |
 | `experimental.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | identity、任意兼容 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
 | `experimental.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `experimental.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 8/16/32 | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `experimental.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 8/16/32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
+| `experimental.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
+| `experimental.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 1–32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
 
 Taichi 不会从 CSR/BSR shape 推断 symmetry、definiteness、nullspace 或
 conditioning，这些数学合同由调用方负责。
@@ -196,7 +196,7 @@ scale/sum/composition，并使用持久或 Graph-owned device workspace；其他
 `experimental.SolvePlan` 跨 RHS 调用保留 solver workspace，并返回同时包含 solution 与
 完整 terminal state 的 `SolveResult`。CUDA/Vulkan 为 short-recurrence solver 支持显式的
   4 或 8 iteration host-check chunk；restarted GMRES 与 FGMRES 改在选定的 restart boundary
-（8、16 或 32）观察状态，Vulkan 还支持 fixed-budget masked execution。两个 GPU
+（1 至 32）观察状态，Vulkan 还支持 fixed-budget masked execution。两个 GPU
 backend 使用相同的 absolute/relative true-residual 合同。该 API 不替代 mutable Eigen
 sparse matrix 或 direct factorization；它为 fixed 与 compiled operator 提供
   provider-neutral MINRES、BiCGSTAB、restarted GMRES 与 variable-linear FGMRES，而旧 `SparseMINRES` 和

@@ -194,12 +194,31 @@ def test_cpu_gmres_happy_breakdown_and_bicgstab_separation():
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_gmres_restart_range_and_default():
+    operator = _operator(np.eye(3, dtype=np.float64), ti.f64)
+    rhs = _vector([1.0, -2.0, 3.0], ti.f64)
+    for restart in (1, np.int64(5), 32, None):
+        options = {} if restart is None else {"restart": restart}
+        plan = ti.linalg.experimental.SolvePlan(operator, method="gmres", atol=1e-11, **options)
+        result = plan.solve(rhs)
+        assert result.converged and result.iterations == 1
+        np.testing.assert_allclose(result.solution.to_numpy(), rhs.to_numpy(), atol=1e-11, rtol=0)
+        m = 16 if restart is None else int(restart)
+        stats = plan.statistics()
+        assert stats["operations"]["restart"] == m
+        assert stats["identity"]["host_check_interval"] == 1
+        assert stats["resources"]["basis_vector_count"] == m + 1
+        assert stats["resources"]["persistent_scalar_count"] == m * m + 6 * m + 1
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_gmres_restart_and_provider_boundaries():
     operator = _operator(np.eye(3, dtype=np.float32), ti.f32)
-    with pytest.raises(Exception, match="restart must be one of"):
-        ti.linalg.experimental.SolvePlan(
-            operator, method="gmres", restart=4, atol=1e-6
-        )
+    for restart in (-1, 0, 33, False, True, 3.0, "5"):
+        with pytest.raises(ti.TaichiRuntimeError, match="restart"):
+            ti.linalg.experimental.SolvePlan(
+                operator, method="gmres", restart=restart, atol=1e-6
+            )
     with pytest.raises(Exception, match="accepted only"):
         ti.linalg.experimental.SolvePlan(
             operator, method="bicgstab", restart=8, atol=1e-6

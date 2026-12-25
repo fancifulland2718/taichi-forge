@@ -20,6 +20,8 @@
 
 namespace taichi::lang {
 
+constexpr int kMaxSolverChunkIterations = 16;
+
 #if defined(TI_WITH_CUDA)
 
 struct CudaSolverChunkReplayKey {
@@ -83,7 +85,7 @@ struct CudaSolverChunkReplayEntry {
 
 struct CudaSolverChunkReplayState {
   CUstream capture_stream{nullptr};
-  std::array<CudaSolverChunkReplayEntry, 17> entries;
+  std::array<CudaSolverChunkReplayEntry, kMaxSolverChunkIterations + 1> entries;
   bool disabled{false};
   std::string unavailable_reason{"not_built"};
 
@@ -221,6 +223,17 @@ struct VulkanSolverChunkReplayState {
 #endif
 
 namespace {
+
+// Physical recordings have bounded size. Only the last submission in
+// each requested interval (including a short final one) observes the state.
+int host_chunk_iterations(int issued, int budget, int interval) {
+  const int until_check = interval - issued % interval;
+  return std::min({kMaxSolverChunkIterations, until_check, budget - issued});
+}
+
+bool host_observation_due(int issued, int budget, int interval) {
+  return issued == budget || issued % interval == 0;
+}
 
 int bounded_chunk_iterations(std::uint64_t chunk_ordinal,
                              int chunk_limit,
@@ -604,9 +617,6 @@ void CUCG::configure_execution_policy(
               "CUDA CG execution policy must be configured before solve.");
   validate_sparse_solve_execution_policy(Arch::cuda, policy,
                                          host_check_interval);
-  TI_ERROR_IF(policy == SparseSolveExecutionPolicy::host_check_every_k &&
-                  host_check_interval != 4 && host_check_interval != 8,
-              "CUDA host_check_every_k currently supports K=4 or K=8.");
   TI_ERROR_IF(policy == SparseSolveExecutionPolicy::bounded_convergent &&
                   host_check_interval != 1 && host_check_interval != 2 &&
                   host_check_interval != 4 && host_check_interval != 8 &&
@@ -888,7 +898,7 @@ bool CUCG::try_submit_solver_chunk(
     cuda::CudaCGScalarState *state) {
 #if defined(TI_WITH_CUDA)
   if (!native_solver_chunk_eligible() || chunk_iterations <= 0 ||
-      chunk_iterations > 16) {
+      chunk_iterations > kMaxSolverChunkIterations) {
     return false;
   }
   if (!solver_chunk_replay_state_) {
@@ -1594,8 +1604,8 @@ void CUCG::solve_device_scalar(
                    : bounded_chunk_iterations(chunk_ordinal,
                                               host_check_interval_,
                                               max_iters_ - issued_iterations))
-            :
-        std::min(host_check_interval_, max_iters_ - issued_iterations);
+            : host_chunk_iterations(issued_iterations, max_iters_,
+                                    host_check_interval_);
     const bool submitted = try_submit_solver_chunk(
         prog, x, operator_generation, preconditioner_generation,
         chunk_iterations, reinterpret_cast<float *>(d_x), d_ax, d_r, d_p,
@@ -1638,6 +1648,10 @@ void CUCG::solve_device_scalar(
     if (has_preconditioner()) {
       preconditioner_apply_calls_ +=
           static_cast<std::uint64_t>(chunk_iterations);
+    }
+    if (execution_policy_ == SparseSolveExecutionPolicy::host_check_every_k &&
+        !host_observation_due(issued_iterations, max_iters_, host_check_interval_)) {
+      continue;
     }
     read_state(issued_iterations);
     if (verbose_) {
@@ -3569,9 +3583,6 @@ void VulkanCGIterationPlan::configure_execution_policy(
               "Vulkan CG execution policy must be configured before solve.");
   validate_sparse_solve_execution_policy(Arch::vulkan, policy,
                                          host_check_interval);
-  TI_ERROR_IF(policy == SparseSolveExecutionPolicy::host_check_every_k &&
-                  host_check_interval != 4 && host_check_interval != 8,
-              "Vulkan host_check_every_k currently supports K=4 or K=8.");
   TI_ERROR_IF(policy == SparseSolveExecutionPolicy::bounded_convergent &&
                   host_check_interval != 1 && host_check_interval != 2 &&
                   host_check_interval != 4 && host_check_interval != 8 &&
@@ -3826,8 +3837,9 @@ void VulkanCGIterationPlan::solve(Program *program,
                           : bounded_chunk_iterations(
                                 chunk_slot_index, host_check_interval_,
                                 fixed_iterations_ - executed_this_solve))
-                   : std::min(host_check_interval_,
-                              fixed_iterations_ - executed_this_solve))
+                   : host_chunk_iterations(executed_this_solve,
+                                           fixed_iterations_,
+                                           host_check_interval_))
             : (native_chunk_requested
                    ? std::min(8, fixed_iterations_ - executed_this_solve)
                    : fixed_iterations_ - executed_this_solve);
@@ -3970,7 +3982,10 @@ void VulkanCGIterationPlan::solve(Program *program,
           static_cast<std::uint64_t>(chunk_iterations);
     }
     ++chunk_slot_index;
-    if (host_check_every_k) {
+    if (host_check_every_k &&
+        (execution_policy_ == SparseSolveExecutionPolicy::bounded_convergent ||
+         host_observation_due(executed_this_solve, fixed_iterations_,
+                              host_check_interval_))) {
       int32_t chunk_status_host = 0;
       int32_t chunk_completed_host = 0;
       const Ndarray *sources[]{status_scalar_, completed_iterations_scalar_};

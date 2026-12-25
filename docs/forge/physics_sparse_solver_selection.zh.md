@@ -68,7 +68,7 @@ Newton iteration和nonlinear contact不属于线性runtime合同。
 
 `experimental.SolvePlan(method="gmres")` 是 restarted Arnoldi 备选。它支持兼容的
 CPU `f32/f64` host action，以及 CUDA/Vulkan `f32` fixed 或 compiled provider；
-可使用 identity 或 fixed-linear 右 preconditioner。restart 可为 8、16 或 32，plan
+可使用 identity 或 fixed-linear 右 preconditioner。restart 可取 1 至 32 的整数，plan
 会预分配完整 basis，并报告 basis/workspace bytes 与 logical/executed work。
 每个 restart boundary 都检查原系统真实 residual。这是通用线性代数 primitive，
 不提供 contact policy、active-set/Newton outer loop 或领域 preconditioner。
@@ -112,8 +112,8 @@ padding成统一6-lane BSR。
 | `experimental.SolvePlan(method="minres")` | 兼容 operator、identity，`f32/f64` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` |
 | `SparseBiCGSTAB` | mutable和fixed CSR/BSR capabilities | 不支持 | 不支持 |
 | `experimental.SolvePlan(method="bicgstab")` | 兼容 host action、identity/fixed-linear 右 preconditioner，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `experimental.SolvePlan(method="gmres")` | 兼容 host action、identity/fixed-linear 右 preconditioner，`f32/f64` | fixed CSR/BSR 或 compiled A/M、restart 8/16/32，`f32` | fixed CSR/BSR 或 compiled A/M、restart 8/16/32，`f32` |
-| `experimental.SolvePlan(method="fgmres")` | 兼容 host A/actions、variable-linear table，`f32/f64` | 兼容 device-native A/actions、restart 8/16/32，`f32` | 兼容 device-native A/actions、restart 8/16/32，`f32` |
+| `experimental.SolvePlan(method="gmres")` | 兼容 host action、identity/fixed-linear 右 preconditioner，`f32/f64` | fixed CSR/BSR 或 compiled A/M、restart 1–32，`f32` | fixed CSR/BSR 或 compiled A/M、restart 1–32，`f32` |
+| `experimental.SolvePlan(method="fgmres")` | 兼容 host A/actions、variable-linear table，`f32/f64` | 兼容 device-native A/actions、restart 1–32，`f32` | 兼容 device-native A/actions、restart 1–32，`f32` |
 | `MatrixFreeCG` | kernel/field路径 | kernel/field路径 | backend/dtype受支持时可用 |
 | `MatrixFreeBICGSTAB` | kernel/field路径 | kernel/field路径 | backend/dtype受支持时可用 |
 

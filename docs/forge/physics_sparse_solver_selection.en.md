@@ -79,7 +79,7 @@ linear runtime contract.
 `experimental.SolvePlan(method="gmres")` is the restarted Arnoldi alternative.
 It supports compatible CPU `f32/f64` host actions and CUDA/Vulkan `f32` fixed
 or compiled providers, with identity or fixed-linear right preconditioning.
-Restart 8, 16, and 32 are available; the plan preallocates its complete basis
+Restart accepts integers from 1 to 32. The plan preallocates its complete basis
 and reports basis/workspace bytes and logical versus executed work. It checks
 the original-system true residual at restart boundaries. This support is a
 general linear-algebra primitive: it does not provide contact policy, an
@@ -128,8 +128,8 @@ Run `python -m taichi_forge.examples.simulation.implicit_fvm --arch cuda --cells
 | `experimental.SolvePlan(method="minres")` | Compatible operator, identity, `f32/f64` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` |
 | `SparseBiCGSTAB` | Mutable and fixed CSR/BSR capabilities | Unsupported | Unsupported |
 | `experimental.SolvePlan(method="bicgstab")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
-| `experimental.SolvePlan(method="gmres")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, restart 8/16/32, `f32` | Fixed CSR/BSR or compiled A/M, restart 8/16/32, `f32` |
-| `experimental.SolvePlan(method="fgmres")` | Compatible host A/actions, variable-linear table, `f32/f64` | Compatible device-native A/actions, restart 8/16/32, `f32` | Compatible device-native A/actions, restart 8/16/32, `f32` |
+| `experimental.SolvePlan(method="gmres")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` |
+| `experimental.SolvePlan(method="fgmres")` | Compatible host A/actions, variable-linear table, `f32/f64` | Compatible device-native A/actions, restart 1–32, `f32` | Compatible device-native A/actions, restart 1–32, `f32` |
 | `MatrixFreeCG` | Kernel/field route | Kernel/field route | Available where the backend/dtype is supported |
 | `MatrixFreeBICGSTAB` | Kernel/field route | Kernel/field route | Available where the backend/dtype is supported |
 

@@ -53,8 +53,8 @@ class FixedSparseGMRES {
     TI_ERROR_IF(program_ && !arch_is_cpu(program_->compile_config().arch),
                 "Operator GMRES supports host-reference or CPU Program "
                 "bindings only.");
-    TI_ERROR_IF(restart_ != 8 && restart_ != 16 && restart_ != 32,
-                "GMRES restart must be one of 8, 16, or 32.");
+    TI_ERROR_IF(restart_ < 1 || restart_ > 32,
+                "GMRES restart must be between 1 and 32.");
     TI_ERROR_IF(max_iterations_ < 0,
                 "GMRES requires non-negative max_iterations.");
     TI_ERROR_IF(!std::isfinite(absolute_tolerance_) ||

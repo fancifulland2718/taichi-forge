@@ -149,6 +149,39 @@ def test_cpu_fgmres_cyclic_actions_z_basis_and_reuse(dtype):
     assert len(lifecycle["actions"]) == 2
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_fgmres_action_schedule_crosses_restart_boundary():
+    diagonal = np.array([1, 2, 4, 8, 16], dtype=np.float32)
+    operator = _operator(np.diag(diagonal), ti.f32)
+    identity = np.eye(len(diagonal), dtype=np.float32)
+    # Only the fourth action applies the exact inverse. Resetting the action
+    # index at the three-step restart would leave a nonzero final residual.
+    actions = (identity, 0.5 * identity, 2 * identity, np.diag(1 / diagonal))
+    variable = ti.linalg.experimental.PreconditionerPlan(
+        operator,
+        tuple(_operator(action, ti.f32) for action in actions),
+        behavior="variable_linear",
+    ).setup()
+    plan = ti.linalg.experimental.SolvePlan(
+        operator,
+        method="fgmres",
+        preconditioner=variable,
+        restart=3,
+        max_iterations=4,
+        atol=1e-5,
+        execution_policy="host_each_iteration" if ti.cfg.arch == ti.cpu else "host_check_every_k",
+    )
+    result = plan.solve(_vector(np.ones_like(diagonal), ti.f32))
+    assert result.converged and result.iterations == 4
+    np.testing.assert_allclose(result.solution.to_numpy(), 1 / diagonal, rtol=1e-5, atol=1e-6)
+    stats = plan.statistics()
+    assert stats["identity"]["preconditioner_action_count"] == 4
+    assert stats["operations"]["restart_cycles"] == 2
+    assert stats["operations"]["preconditioner_action_selections"] == 4
+    assert stats["resources"]["basis_vector_count"] == 4
+    assert stats["resources"]["preconditioned_basis_vector_count"] == 3
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_fgmres_behavior_boundaries_fail_closed():
     operator = _operator(np.eye(3, dtype=np.float32) * 2.0, ti.f32)
@@ -329,14 +362,15 @@ def test_device_fgmres_compiled_action_table_and_z_basis(provider):
     assert identity["operator_execution_kind"] == expected_execution_kind
     if provider == "graph":
         assert operations["operator_compiled_graph_submissions"] > 0
+        # Ordinary operator execution exposes the last path without
+        # enabling the opt-in Graph diagnostic counters.
+        path = stats["identity"]["operator_backend_execution_path"]
         if ti.lang.impl.current_cfg().arch == ti.cuda:
-            assert operations["operator_backend_replays"] > 0
+            assert path in ("cuda_exact_replay", "cuda_patched_replay")
         else:
-            assert operations["operator_backend_replays"] == 0
-            assert identity["operator_backend_execution_path"] == (
-                "ordinary_graph_fallback"
-            )
-            assert operations["operator_ordinary_fallbacks"] > 0
+            assert path == "ordinary_graph_fallback"
+        assert stats["operations"]["operator_backend_replays"] == 0
+        assert stats["operations"]["operator_ordinary_fallbacks"] == 0
     assert identity["solver_execution_policy"] == "host_check_every_k"
     assert identity["host_check_interval"] == 8
 

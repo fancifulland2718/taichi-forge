@@ -1964,7 +1964,7 @@ void driver_sparse_gmres_projection_f32(void *basis,
                                         void *stream) {
   TI_ERROR_IF(!basis || !work || !projection || !hessenberg || !state ||
                   num_items <= 0 || basis_stride < num_items ||
-                  (restart != 8 && restart != 16 && restart != 32) ||
+                  (restart < 1 || restart > 32) ||
                   step < 0 || step >= restart || pass < 0 || pass > 1,
               "CUDA Driver sparse GMRES projection received invalid "
               "geometry, controls, or a null pointer.");
@@ -2067,7 +2067,7 @@ void driver_sparse_gmres_scalar_f32(void *initial_residual_squared,
   TI_ERROR_IF(!initial_residual_squared || !rhs_squared || !dot0 || !dot1 ||
                   !hessenberg || !cosines || !sines || !g ||
                   !coefficients || !state ||
-                  (restart != 8 && restart != 16 && restart != 32) ||
+                  (restart < 1 || restart > 32) ||
                   max_iterations < 0 || stage < 0 || stage > 4 ||
                   step < 0 || step >= restart,
               "CUDA Driver sparse GMRES scalar stage received invalid "

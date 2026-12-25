@@ -877,8 +877,10 @@ GMRES-family method.
 
 `method="gmres"` provides a bounded-memory Krylov route for general square
 operators when BiCGSTAB's short recurrence is not sufficiently robust.
-`restart` is a plan-build parameter and must be `8`, `16`, or `32`; the
-default is `16`.
+`restart` accepts integers from 1 to 32 at plan construction and defaults
+to 16. Device projection kernels reserve 32 accumulators. The last cycle
+uses only the remaining iteration budget. FGMRES continues the cyclic
+preconditioner schedule across restarts.
 
 ```python
 plan = ti.linalg.experimental.SolvePlan(
@@ -1134,7 +1136,7 @@ plan = ti.linalg.experimental.SolvePlan(
   `"host_check_every_k"` automatically: CG, Kernel-PCG, MINRES, and BiCGSTAB
   use K=4, while GMRES/FGMRES use `check_interval == restart`. Chunked
   execution keeps recurrence scalars on the device and reads one terminal
-  snapshot per chunk. K=8 remains available for the non-GMRES methods, and
+  snapshot per observation interval. K=8 remains available for the non-GMRES methods, and
   explicit `"host_each_iteration"` remains available where supported. CUDA
   BiCGSTAB with a compiled Graph provider retains `"host_each_iteration"` by
   default because short converging solves did not show a stable K=4 benefit;
@@ -1255,10 +1257,13 @@ or otherwise inactive tail iterations. Vulkan fixed-budget execution may
 execute the full `max_iterations` while preserving an earlier logical
 termination result.
 
-For CG/PCG/MINRES/BiCGSTAB, use `K=4` when earlier termination is more
-important than synchronization frequency and `K=8` when amortizing host
-checks is more important. GMRES and FGMRES use their selected restart as the
-observation interval. The faster choice depends on vector size, operator cost, iteration
+For CG/PCG plans supporting `host_check_every_k`, choose a positive signed
+32-bit `check_interval`. For example, K=5 and a budget of 12 allow checks
+at 0, 5, 10 and 12 if the solve remains active. A large interval can span
+multiple device submissions without extra host checks. Device masks keep
+the first stopping iteration even when later steps have already been issued.
+MINRES and BiCGSTAB still accept 4 or 8. GMRES and FGMRES use their selected
+restart as the observation interval. The faster choice depends on vector size, operator cost, iteration
 count, driver, and backend. Unsupported policies and intervals fail during
 plan construction; they do not silently fall back.
 
@@ -1368,7 +1373,8 @@ of A to zero. The device-convergent graph accepts both starts in one recording
 and retains its initial application.
 
 CPU uses `"host_each_iteration"`. CUDA and Vulkan default to
-`"host_check_every_k"` with `K=4`; they also accept `K=8`, explicit
+`"host_check_every_k"` with `K=4`. A positive signed 32-bit interval is
+accepted, including `K=5` or `K=8`. Other options include explicit
 `"host_each_iteration"`, `"fixed_budget_masked"`, or explicit
 `"device_convergent"`. The latter requires recordable f32 A/M actions and is
 not selected automatically. A host-check chunk may issue inactive tail
