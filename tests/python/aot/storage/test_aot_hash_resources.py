@@ -11,6 +11,7 @@ import zipfile
 import pytest
 import taichi_forge as ti
 from tests import test_utils
+from tests.python.aot.storage.sparse_shader_checks import check_sparse_shaders
 from tests.python.storage.test_hash_snode_cpu import _collision_keys
 
 
@@ -112,8 +113,9 @@ def test_aot_hash_module_isolation_and_gradients(tmp_path, nested):
         assert "Failed to retire" not in result.stdout + result.stderr
     with zipfile.ZipFile(artifact) as archive:
         metadata = json.loads(archive.read("metadata.json" if arch == "vulkan" else "aot_metadata.json"))
+        if arch == "vulkan":
+            check_sparse_shaders(archive, metadata)
     if arch == "vulkan":
-        assert metadata["metadata_version"] == 17
         assert any(tree["storage_kind"] == 2 for tree in metadata["snode_tree_resources"])
     else:
         assert metadata["resource_binding"] == ("sparse_v2" if arch == "cuda" else "sparse_v1")
