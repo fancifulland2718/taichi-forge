@@ -1,5 +1,6 @@
 """Host graphics, sampled textures and resource validation."""
 
+import importlib
 import json
 import os
 from pathlib import Path
@@ -535,6 +536,47 @@ def test_package_host_texture_constructs_without_frontend(tmp_path, monkeypatch)
         timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_entry_local_ids_survive_different_literal_pools(tmp_path, monkeypatch):
+    # The first entry reuses small constants, the second introduces new ones.
+    # A shifted ID on every arithmetic result would dominate the stored delta.
+    source = """import taichi_forge as ti
+@ti.real_func
+def transform(x: ti.i32) -> ti.i32:
+    return x * 2 + 3
+"""
+    for bias in (1, 10):
+        source += f"""
+@ti.kernel
+def step_{bias}(x: ti.i32) -> ti.i32:
+    a = transform(x) + {bias}
+"""
+        for i in range(50):
+            source += f"    a = (a * {5 + i} + {bias + i}) % 7919\n"
+        source += "    return a\n"
+    path = tmp_path / "src" / "literal_pools.py"
+    path.parent.mkdir()
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, "literal_pools", raising=False)
+    module = importlib.import_module("literal_pools")
+    package = tmp_path / "sdk"
+    ti.aot.export_package(module, package, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(package / "code.tcm") as archive:
+        links = json.loads(archive.read("metadata.json"))["shader_functions"]
+        deltas = [ref for row in links if isinstance(row["value"], list)
+                  for ref in row["value"] if ref.get("base_sha256")]
+        # Less than one byte per four-byte word in the larger body.
+        body = max(deltas, key=lambda ref: ref["size_words"])
+        assert 0 < body["relocation_bytes"] < body["size_words"]
+    with Runtime("vulkan") as runtime, load_package(runtime, package) as lib:
+        for bias in (1, 10):
+            expected = 17 + bias
+            for i in range(50):
+                expected = (expected * (5 + i) + bias + i) % 7919
+            assert getattr(lib.host, f"step_{bias}")(7) == expected
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

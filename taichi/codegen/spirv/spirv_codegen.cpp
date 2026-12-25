@@ -10766,11 +10766,13 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
     std::vector<uint32_t> ids;
     std::vector<size_t> offsets;
     std::vector<Helper> helpers;
+    std::vector<uint32_t> entry_ids;
     size_t instruction_offset{5};
     size_t helper_start{0};
     uint32_t next{1};
     uint32_t entry{0};
     bool in_helper{false};
+    bool in_entry{false};
 
     uint32_t assign(uint32_t id) {
       if (!ids[id])
@@ -10786,7 +10788,8 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
         return SPV_REQUESTED_TERMINATION;
       s.entry = inst->words[2];
     } else if (inst->opcode == spv::OpFunction) {
-      s.in_helper = inst->result_id != s.entry;
+      s.in_entry = inst->result_id == s.entry;
+      s.in_helper = !s.in_entry;
       if (s.in_helper) {
         s.helper_start = s.instruction_offset;
         s.helpers.push_back({s.offsets.size(), 0, 0});
@@ -10800,9 +10803,13 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
       const uint32_t id = inst->words[operand.offset];
       if (!id || id >= s.ids.size() || operand.num_words != 1)
         return SPV_ERROR_INVALID_BINARY;
+      if (s.in_entry && operand.type == SPV_OPERAND_TYPE_RESULT_ID)
+        s.entry_ids.push_back(id);
       s.offsets.push_back(s.instruction_offset + operand.offset);
     }
     s.instruction_offset += inst->num_words;
+    if (inst->opcode == spv::OpFunctionEnd)
+      s.in_entry = false;
     if (inst->opcode == spv::OpFunctionEnd && s.in_helper) {
       auto &helper = s.helpers.back();
       helper.end = s.offsets.size();
@@ -10823,6 +10830,10 @@ void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
     for (size_t i = helper.begin; i < helper.end; ++i)
       state.assign(words[state.offsets[i]]);
   }
+  // A changed literal can add or remove a global declaration. Keep that
+  // change out of every SSA definition and use in the entry body.
+  for (auto id : state.entry_ids)
+    state.assign(id);
   for (const size_t offset : state.offsets)
     words[offset] = state.assign(words[offset]);
   words[3] = state.next;
