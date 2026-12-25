@@ -439,6 +439,30 @@ class Model:
     sdk = tmp_path / "mixed"
     ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
     ti.reset()
+
+    # One root in this traversal. Both dynamic axes and every access
+    # through that root share a single length query in the function.
+    import zipfile
+
+    from tests.python.aot_package.support.resources import _shader_bytes
+
+    queries = []
+    with zipfile.ZipFile(sdk / "code.tcm") as archive:
+        for name in archive.namelist():
+            if not name.startswith("total_") or not name.endswith((".spv", ".spv.b4")):
+                continue
+            words = np.frombuffer(_shader_bytes(archive, name), dtype="<u4")
+            pos = 5
+            while pos < len(words):
+                width, opcode = divmod(int(words[pos]), 1 << 16)
+                assert width > 0
+                if opcode == 54:  # OpFunction
+                    queries.append(0)
+                elif opcode == 68:  # OpArrayLength
+                    queries[-1] += 1
+                pos += width
+    assert max(queries) == 1
+
     with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
         for y, w in ((3, 7), (7, 3), (1, 1)):
             model = code.host.Model(y, w)
@@ -447,6 +471,49 @@ class Model:
             expected = np.zeros((3, y, 2, w), np.int32)
             expected[2, -1, 1, -1], expected[1, 0, 0, 0] = 11, 7
             np.testing.assert_array_equal(model.values.to_numpy(), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_distinct_grid_extents(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, rows, cols):
+        self.rows, self.cols = rows, cols
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim("rows")
+        scope.dim("cols")
+        self.left = ti.root.pointer(ti.ijk, (self.rows, self.cols, 2))
+        self.right = ti.root.pointer(ti.ijk, (self.cols, self.rows, 2))
+        scope.a = scope.field(ti.i32, shape=(self.rows, self.cols, 2), placement=self.left)
+        scope.b = scope.field(ti.i32, shape=(self.cols, self.rows, 2), placement=self.right)
+
+    @ti.real_func
+    def store(self, i: ti.i32, j: ti.i32, value: ti.i32):
+        if value > 0:
+            self.a[i, j, 1] = value
+        self.b[j, i, 0] = value + 1
+        self.a[i, j, 0] = value + 2
+
+    @ti.kernel
+    def write(self, i: ti.i32, j: ti.i32, value: ti.i32):
+        self.store(i, j, value)
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "distinct"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        model = code.host.Model(3, 7)
+        model.write(1, 1, 13)
+        model.write(1, 2, -5)
+        a, b = np.zeros((3, 7, 2), np.int32), np.zeros((7, 3, 2), np.int32)
+        a[1, 1], a[1, 2, 0] = [15, 13], -3
+        b[1, 1, 0], b[2, 1, 0] = 14, -4
+        np.testing.assert_array_equal(model.a.to_numpy(), a)
+        np.testing.assert_array_equal(model.b.to_numpy(), b)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)

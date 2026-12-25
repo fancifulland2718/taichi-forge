@@ -3192,10 +3192,8 @@ class TaskCodegen : public IRVisitor {
     const auto root_id = snode_to_root_.at(grid->id);
     auto root = get_buffer_value(BufferInfo(BufferType::Root, root_id),
                                  PrimitiveType::u32);
-    auto length = ir_->make_value(spv::OpArrayLength, u32, root, 0u);
-    auto from_end = grid_words(grid->vulkan_runtime_axes >> axis);
-    auto index = ir_->sub(length, ir_->uint_immediate_number(u32, from_end));
-    return ir_->load_variable(ir_->struct_array_access(u32, root, index), u32);
+    return ir_->pointer_grid_extent(
+        root, grid_words(grid->vulkan_runtime_axes >> axis));
   }
 
   // The active list stores the scan index directly: pointer slot followed
@@ -3206,24 +3204,32 @@ class TaskCodegen : public IRVisitor {
                                spirv::Value flat) {
     const auto u32 = ir_->u32_type();
     auto imm = [&](uint32_t n) { return ir_->uint_immediate_number(u32, n); };
-    auto offset = imm(0);
+    spirv::Value offset;
     uint32_t scale = 1;
     for (; node != grid; node = node->parent) {
       const auto &e = node->extractors[axis];
       if (e.active && e.shape > 1) {
-        auto local = ir_->make_value(spv::OpUDiv, u32, flat, imm(e.acc_shape));
+        auto local = flat;
+        if (e.acc_shape > 1)
+          local = ir_->make_value(spv::OpUDiv, u32, flat, imm(e.acc_shape));
         local = ir_->make_value(spv::OpUMod, u32, local, imm(e.shape));
-        offset = ir_->add(offset, ir_->mul(local, imm(scale)));
+        offset = scale == 1 ? local : ir_->add(offset, ir_->mul(local, imm(scale)));
         scale *= e.shape;
       }
-      flat = ir_->make_value(spv::OpUDiv, u32, flat,
-                             imm(node->num_cells_per_container));
+      if (node->num_cells_per_container > 1)
+        flat = ir_->make_value(spv::OpUDiv, u32, flat,
+                               imm(node->num_cells_per_container));
     }
-    for (int k = grid->num_active_indices - 1; k > axis; --k)
-      flat = ir_->make_value(spv::OpUDiv, u32, flat, grid_extent(grid, k));
+    if (!(grid->vulkan_runtime_axes & (1u << axis)) &&
+        grid->extractors[axis].shape == 1)
+      return scale == 1 ? imm(0) : offset;
+    for (int k = grid->num_active_indices - 1; k > axis; --k) {
+      if ((grid->vulkan_runtime_axes & (1u << k)) || grid->extractors[k].shape > 1)
+        flat = ir_->make_value(spv::OpUDiv, u32, flat, grid_extent(grid, k));
+    }
     if (axis > 0)
       flat = ir_->make_value(spv::OpUMod, u32, flat, grid_extent(grid, axis));
-    return ir_->add(ir_->mul(flat, imm(scale)), offset);
+    return scale == 1 ? flat : ir_->add(ir_->mul(flat, imm(scale)), offset);
   }
 
   void visit(SNodeOpStmt *stmt) override {
@@ -3671,7 +3677,10 @@ class TaskCodegen : public IRVisitor {
         TI_ASSERT(loop_sn != nullptr);
         const int axis = stmt->index;
         const auto *root = loop_sn->get_root();
-        if (root->ch.size() == 1 && root->ch.front()->vulkan_runtime_axes) {
+        const auto runtime_axes = root->ch.size() == 1
+                                      ? root->ch.front()->vulkan_runtime_axes
+                                      : 0;
+        if (runtime_axes >> 1) {
           auto coord = grid_coordinate(root->ch.front().get(), loop_sn, axis, flat);
           ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), coord));
           return;
@@ -3695,6 +3704,12 @@ class TaskCodegen : public IRVisitor {
           val = ir_->make_value(
               spv::OpUDiv, ir_->u32_type(), val,
               ir_->uint_immediate_number(ir_->u32_type(), acc_shape));
+        }
+        // With fixed inner strides keep the ordinary flattened list. Its
+        // outer coordinate is already bounded by the actual slot count.
+        if (axis == 0 && runtime_axes) {
+          ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), val));
+          return;
         }
         if (shape == 1) {
           val = ir_->uint_immediate_number(ir_->u32_type(), 0);
@@ -8824,7 +8839,7 @@ class TaskCodegen : public IRVisitor {
     // byte-equivalent to the pre-§16.12 emission (modulo cache-key
     // changes which already invalidate old artifacts).
     auto compute_flat_global = [&]() -> spirv::Value {
-      if (runtime_axes)
+      if (runtime_axes >> 1)
         return gid;
       bool path_active[taichi_max_num_indices] = {};
       for (int kk = 0; kk < n; ++kk) {
@@ -8847,7 +8862,7 @@ class TaskCodegen : public IRVisitor {
                 spv::OpUDiv, u32_t, local,
                 ir_->uint_immediate_number(u32_t, local_acc));
           }
-          if (local_shape > 1) {
+          if (local_shape > 1 && !(runtime_axes && k == 0 && a == 0)) {
             local = ir_->make_value(
                 spv::OpUMod, u32_t, local,
                 ir_->uint_immediate_number(u32_t, local_shape));

@@ -414,6 +414,9 @@ class IRBuilder {
                               uint32_t binding,
                               uint32_t array_count,
                               const std::string &name);
+  // Read an immutable extent from the root pointer table trailer.
+  Value pointer_grid_extent(Value root, uint32_t from_end);
+
   // For a flat array, optionally return the OpAccessChain for backpatching
   // before the current function segment is sealed.
   Value struct_array_access(const SType &res_type,
@@ -868,6 +871,9 @@ class IRBuilder {
   std::vector<uint32_t> func_header_;
   // Executable entry instructions after all Function variables.
   std::vector<uint32_t> func_prologue_;
+  // Per SPIR-V function and root. Word 0 is the buffer length, the
+  // remaining words are axis lengths indexed from the end of the buffer.
+  std::unordered_map<uint32_t, std::array<Value, 4>> grid_extents_;
   // Main Function segment
   std::vector<uint32_t> function_;
 };
