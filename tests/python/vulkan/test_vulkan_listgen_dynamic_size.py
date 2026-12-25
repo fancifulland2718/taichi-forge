@@ -16,7 +16,7 @@ def test_g4_listgen_reuse_adaptive_defaults_off():
 
 
 @pytest.mark.parametrize("ballot,opt_level", [(False, 0), (False, 1), (True, 0), (True, 1)])
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
+@test_utils.test(arch=ti.vulkan, compile_tier="balanced", offline_cache=False)
 def test_listgen_binds_only_consumed_pointer_pools(ballot, opt_level):
     # Configure before any storage/kernel materialization. Both optimized and
     # unoptimized shader interfaces must agree with the compiled binding plan.
@@ -465,6 +465,9 @@ def test_vulkan_spv_stats_structured_output(tmp_path, capfd, monkeypatch):
     vulkan_sparse_experimental=True,
     vulkan_spv_stats=True,
     vulkan_spv_stats_filter="all",
+    # The default fast tier skips the optimizer before adaptive selection.
+    compile_tier="balanced",
+    external_optimization_level=3,
     spirv_adaptive_opt=True,
     spirv_adaptive_opt_threshold=100000,
     offline_cache=False,
@@ -495,6 +498,7 @@ def test_vulkan_spirv_adaptive_opt_stats_smoke():
     adaptive = [item for item in stats if "adaptive_quick" in item["skipped_passes"]]
     assert adaptive
     assert any(item["is_listgen"] for item in adaptive)
+    assert not any(item["opt_run"] for item in adaptive)
 
 
 @test_utils.test(
