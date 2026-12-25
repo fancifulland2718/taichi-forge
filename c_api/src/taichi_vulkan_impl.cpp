@@ -8,8 +8,6 @@
 #ifdef ANDROID
 #define VK_KHR_android_surface 1
 #include "vulkan/vulkan_android.h"
-#else
-#include "GLFW/glfw3.h"
 #endif  // ANDROID
 
 namespace {
@@ -107,18 +105,13 @@ make_vulkan_runtime_creator_params() {
       VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
   };
 #else
-  std::vector<std::string> extensions = {
+  // A standalone compute runtime owns no window or GLFW lifetime.
+  // Window owners supply their surface extensions via the explicit Vulkan
+  // creation API, or create the device in the UI path.
+  const std::vector<std::string> extensions = {
       VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
       VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
   };
-
-  uint32_t glfw_ext_count = 0;
-  const char **glfw_extensions;
-  glfw_extensions = glfwGetRequiredInstanceExtensions(&glfw_ext_count);
-
-  for (int i = 0; i < glfw_ext_count; ++i) {
-    extensions.emplace_back(glfw_extensions[i]);
-  }
 #endif  // ANDROID
 
   // FIXME: (penguinliong) Vulkan runtime should be created outside.
