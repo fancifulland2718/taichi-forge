@@ -229,14 +229,22 @@ return layouts share a loop with one state per body. Direct self-calls may
 also rotate whole ndarrays, as in `return walk(b, c, a, n - 1)`. Use one
 permutation that restores the original bindings within as many steps as
 there are array parameters. Each state preserves its bindings, shapes and
-access effects. The
-shader contains no recursive calls.
+access effects. The shader contains no recursive calls.
 
 Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
 when each level combines one `i32` result with a scalar parameter or constant
-using the same addition, multiplication or bitwise XOR. Arbitrary array
-permutations, recursion inside loops, floating-point reductions and stores
-after a recursive call are excluded.
+using the same addition, multiplication or bitwise XOR.
+
+A single top-level self-call can also be followed by floating-point math
+or resource writes. One `i32` counter must advance by a nonzero constant
+step. Keep all other scalar arguments and array bindings fixed. A second
+loop restores the counter at each level and runs the straight-line code
+in return order without a call stack. For example, after
+`v = fold(src, dst, n - 1) + src[n - 1]`, store `v` in `dst[n - 1]` and
+return it. Void functions can exit early using `return`. Strict mode
+preserves rounding at each addition or subtraction. Avoid carrying an
+earlier read across the call. Arbitrary array permutations, calls inside
+loops and recursion requiring per-frame local state remain unsupported.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

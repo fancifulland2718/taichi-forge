@@ -218,7 +218,7 @@ def test_spirv_real_func_mutual_recursion_rejects_incompatible_slots():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_recursion_cannot_discard_store():
+def test_spirv_real_func_replays_stores_in_return_order():
     counter = ti.field(ti.i32, shape=())
 
     @ti.real_func
@@ -226,15 +226,75 @@ def test_spirv_real_func_recursion_cannot_discard_store():
         if n <= 0:
             return 0
         value = record(n - 1)
-        counter[None] += n
+        counter[None] = counter[None] * 10 + n
         return value
 
     @ti.kernel
     def run(n: ti.i32) -> ti.i32:
         return record(n)
 
+    assert run(4) == 0
+    assert counter[None] == 1234
+    assert run(0) == 0
+    assert counter[None] == 1234
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_void_return_side_effects():
+    trace = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def visit(n: ti.i32):
+        if n >= 8:
+            return
+        trace[None] = trace[None] * 10 + n
+        visit(n + 2)
+        trace[None] = trace[None] * 10 + n
+
+    @ti.kernel
+    def run(n: ti.i32):
+        visit(n)
+
+    run(1)
+    assert trace[None] == 13577531
+    run(9)
+    assert trace[None] == 13577531
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_stale_read_across_call():
+    field = ti.field(ti.i32, shape=())
+
+    @ti.real_func
+    def visit(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 1
+        saved = field[None]
+        field[None] = n
+        previous = visit(n - 1)
+        return previous - saved
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return visit(n)
+
     with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
         run(4)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_requires_an_exit_before_unconditional_recursion():
+    @ti.real_func
+    def visit(n: ti.i32):
+        visit(n + 1)
+
+    @ti.kernel
+    def run(n: ti.i32):
+        visit(n)
+
+    module = ti.aot.Module(ti.vulkan)
+    with pytest.raises(RuntimeError, match="recursive real_func has no exit"):
+        module.add_kernel(run)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
@@ -271,13 +331,31 @@ def test_spirv_real_func_recursive_integer_reductions():
     assert tuple(pair(10)) == (3628800, 7)
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_reordered_float_reduction():
+@test_utils.test(arch=ti.vulkan, offline_cache=False, fast_math=False)
+def test_spirv_real_func_ordered_float_reduction():
     @ti.real_func
     def total(n: ti.i32, x: ti.f32) -> ti.f32:
         if n <= 0:
             return 1.0
         return x + total(n - 1, x)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.f32:
+        return total(n, 0.1)
+
+    for n in (0, 1, 19, 4096):
+        data = np.full(n + 1, 0.1, np.float32)
+        data[0] = 1.0
+        assert run(n) == np.cumsum(data, dtype=np.float32)[-1]
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_unrecoverable_float_argument():
+    @ti.real_func
+    def total(n: ti.i32, x: ti.f32) -> ti.f32:
+        if n <= 0:
+            return 1.0
+        return x + total(n - 1, x + 1.0)
 
     @ti.kernel
     def run(n: ti.i32) -> ti.f32:

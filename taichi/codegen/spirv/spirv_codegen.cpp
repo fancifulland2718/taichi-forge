@@ -3883,8 +3883,7 @@ class TaskCodegen : public IRVisitor {
   void visit(ReturnStmt *stmt) override {
     if (current_function_) {
       if (stmt->values.empty()) {
-        ir_->make_inst(spv::OpReturn);
-        gen_label_ = true;
+        finish_void_function();
         return;
       }
       std::vector<Value> values;
@@ -3899,7 +3898,12 @@ class TaskCodegen : public IRVisitor {
       auto result =
           compose_function_value(current_function_->ret_type, values, index);
       TI_ASSERT(index == values.size());
-      ir_->make_inst(spv::OpReturnValue, result);
+      if (tail_loop_ && tail_loop_->fold.replay) {
+        ir_->store_variable(tail_loop_->fold.replay->result, result);
+        ir_->make_inst(spv::OpBranch, tail_loop_->merge);
+      } else {
+        ir_->make_inst(spv::OpReturnValue, result);
+      }
       gen_label_ = true;
       return;
     }
@@ -4717,9 +4721,15 @@ class TaskCodegen : public IRVisitor {
     bin_value = ir_->cast(dst_type, bin_value);  \
   }
 
-    BINARY_OP_TO_SPIRV_ARTHIMATIC(add, add)
-    BINARY_OP_TO_SPIRV_ARTHIMATIC(sub, sub)
-    else if (op_type == BinaryOpType::mul) {
+    else if (op_type == BinaryOpType::add || op_type == BinaryOpType::sub) {
+      bin_value = op_type == BinaryOpType::add ? ir_->add(lhs_value, rhs_value)
+                                               : ir_->sub(lhs_value, rhs_value);
+      // Keep the per-frame rounding of a strict floating-point recurrence.
+      if (preserve_float_roundtrips_ && tail_loop_ && tail_loop_->fold.replay &&
+          is_real(bin_value.stype.dt))
+        ir_->decorate(spv::OpDecorate, bin_value, spv::DecorationNoContraction);
+      bin_value = ir_->cast(dst_type, bin_value);
+    } else if (op_type == BinaryOpType::mul) {
       bin_value = ir_->mul(lhs_value, rhs_value);
       // A subsequent add/sub must observe the rounded product in strict
       // Vulkan mode, including cancellation in geometric predicates.
@@ -6545,7 +6555,86 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
+  // A single self-call can unwind without a device call stack if its only
+  // changing argument is an invertible i32 counter. Preserve the original
+  // suffix, including the order of float operations, loads and writes.
+  struct ReturnReplay {
+    FuncCallStmt *call;
+    size_t counter;
+    spv::Op inverse;
+    int32_t amount;
+    std::vector<Stmt *> suffix;
+    Value initial, result;
+  };
+
+  static bool plan_return_replay(FuncCallStmt *call,
+                                 const FunctionLayout &layout,
+                                 ReturnReplay &plan) {
+    auto *block = call->parent;
+    if (block->parent_stmt() ||
+        call->args.size() != call->func->parameter_list.size())
+      return false;
+    size_t slot = 0;
+    bool changed = false;
+    for (size_t i = 0; i < call->args.size(); ++i) {
+      if (layout.descriptor_operands.count(i))
+        continue;  // The single-state component already proved fixed bindings.
+      Stmt *source = call->args[i];
+      if (auto *op = source->cast<BinaryOpStmt>()) {
+        auto *step = op->rhs->cast<ConstStmt>();
+        if (changed || !step || op->is_bit_vectorized ||
+            op->ret_type != PrimitiveType::i32 ||
+            step->ret_type != PrimitiveType::i32 ||
+            (op->op_type != BinaryOpType::sub &&
+             op->op_type != BinaryOpType::add))
+          return false;
+        plan.counter = slot;
+        plan.amount = step->val.val_int32();
+        if (!plan.amount)
+          return false;
+        plan.inverse = op->op_type == BinaryOpType::sub ? spv::OpIAdd
+                                                        : spv::OpISub;
+        source = op->lhs;
+        changed = true;
+      }
+      auto *arg = source->cast<ArgLoadStmt>();
+      if (!arg || arg->is_ptr || !arg->create_load ||
+          arg->arg_id.size() != 1 || arg->arg_id.front() != int(i))
+        return false;
+      ++slot;
+    }
+    if (!changed)
+      return false;
+
+    // No local value or resource read from the descent may leak into a
+    // restored frame. Only argument loads, constants and root addresses can
+    // be rematerialized across the split.
+    plan.call = call;
+    std::unordered_set<Stmt *> available{call};
+    for (size_t i = block->locate(call) + 1; i < block->size(); ++i) {
+      auto *stmt = block->statements[i].get();
+      if (stmt->is_container_statement() || stmt->is<DynamicSharedPtrStmt>() ||
+          (stmt->is<AllocaStmt>() && stmt->as<AllocaStmt>()->is_shared))
+        return false;
+      for (int j = 0; j < stmt->num_operands(); ++j) {
+        auto *input = stmt->operand(j);
+        if (!input || !available.insert(input).second)
+          continue;
+        if (!input->is<ArgLoadStmt>() && !input->is<ConstStmt>() &&
+            !input->is<GetRootStmt>())
+          return false;
+        plan.suffix.push_back(input);
+      }
+      plan.suffix.push_back(stmt);
+      available.insert(stmt);
+      if (stmt->is<ReturnStmt>())
+        return true;
+    }
+    return call->func->rets.empty();  // Implicit void return.
+  }
+
   struct ReturnFold {
+    std::unique_ptr<ReturnReplay> replay;
     spv::Op op{spv::OpNop};
     std::unordered_map<FuncCallStmt *, Stmt *> operands;
   };
@@ -6638,7 +6727,7 @@ class TaskCodegen : public IRVisitor {
       start = block->parent_stmt();
       block = start ? start->parent : nullptr;
     }
-    return false;
+    return call->func->rets.empty();
   }
 
   // Discover strongly connected components over actual descriptor variants.
@@ -6690,6 +6779,11 @@ class TaskCodegen : public IRVisitor {
   void begin_tail_loop(std::vector<Value> &arguments, ReturnFold fold) {
     auto &loop = tail_loop_.emplace();
     loop.fold = std::move(fold);
+    if (auto *plan = loop.fold.replay.get()) {
+      plan->initial = arguments.at(plan->counter);
+      if (!plan->call->func->rets.empty())
+        plan->result = ir_->alloca_variable(function_result_type(plan->call->func));
+    }
     if (loop.fold.op != spv::OpNop) {
       auto type = ir_->i32_type();
       loop.accumulator = ir_->alloca_variable(type);
@@ -6879,11 +6973,33 @@ class TaskCodegen : public IRVisitor {
                     "value and return layouts");
       }
       for (auto *call : member.second.recursive_edges) {
+        // An unconditional self-call needs an earlier exit, even in a void
+        // function where falling through the end normally implies a return.
+        auto *block = call->parent;
+        if (!block->parent_stmt() && call->func == callee) {
+          bool exit = false;
+          for (const auto &stmt : block->statements) {
+            if (stmt.get() == call)
+              break;
+            if (irpass::analysis::any_statement(
+                    stmt.get(), [](Stmt *s) { return s->is<ReturnStmt>(); })) {
+              exit = true;
+              break;
+            }
+          }
+          TI_ERROR_IF(!exit, "Vulkan recursive real_func has no exit before "
+                             "its unconditional self-call");
+        }
         // Descriptor variants share one immutable body and return proof.
-        if (!fold.operands.count(call))
-          TI_ERROR_IF(!returns_call_result(call, fold),
-                      "Vulkan recursive real_func requires a tail return or "
-                      "a supported integer reduction");
+        if (fold.operands.count(call) || returns_call_result(call, fold))
+          continue;
+        fold = {};
+        fold.replay = std::make_unique<ReturnReplay>();
+        TI_ERROR_IF(count != 1 || member.second.recursive_edges.size() != 1 ||
+                        !plan_return_replay(call, layout, *fold.replay),
+                    "Vulkan recursive real_func requires a tail return, "
+                    "integer reduction or reversible counter with a "
+                    "self-contained return path");
       }
     }
 
@@ -6929,7 +7045,9 @@ class TaskCodegen : public IRVisitor {
         ir_->clear_statement_values();
       }
       const auto &[callee, paths] = pending_functions_[first + i]->first;
-      emit_function_body(callee, paths, arguments);
+      begin_function_body(callee, paths, arguments);
+      callee->ir->accept(this);
+      end_function_body(callee);
     }
     if (count > 1) {
       ir_->start_label(merge);
@@ -6939,15 +7057,62 @@ class TaskCodegen : public IRVisitor {
       ir_->start_label(tail_loop_->again);
       ir_->make_inst(spv::OpBranch, tail_loop_->head);
       ir_->start_label(tail_loop_->merge);
-      ir_->make_inst(spv::OpUnreachable);
+      if (tail_loop_->fold.replay)
+        emit_return_replay(function, pending_functions_[first]->first.second, arguments);
+      else
+        ir_->make_inst(spv::OpUnreachable);
       tail_loop_.reset();
     }
     ir_->make_inst(spv::OpFunctionEnd);
   }
 
-  void emit_function_body(Function *function,
-                          const DescriptorPaths &bindings,
+  // The descent exits with the terminating frame's arguments and value.
+  // Restore one caller at a time. The suffix consumes the previous result
+  // just as it would after an ordinary function call.
+  void emit_return_replay(Function *function, const DescriptorPaths &bindings,
                           const std::vector<Value> &arguments) {
+    auto &loop = *tail_loop_;
+    auto &plan = *loop.fold.replay;
+    const auto head = ir_->new_label();
+    const auto body = ir_->new_label();
+    const auto done = ir_->new_label();
+    loop.merge = ir_->new_label();
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(head);
+    auto type = ir_->i32_type();
+    auto counter = ir_->load_variable(loop.slots[plan.counter], type);
+    auto more = ir_->ne(counter, plan.initial);
+    ir_->make_inst(spv::OpLoopMerge, done, loop.merge, spv::LoopControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, more, body, done);
+    ir_->start_label(body);
+    auto restored = ir_->make_value(plan.inverse, type, counter,
+                                    ir_->int_immediate_number(type, plan.amount));
+    ir_->store_variable(loop.slots[plan.counter], restored);
+    std::vector<Value> frame;
+    for (size_t i = 0; i < arguments.size(); ++i)
+      frame.push_back(ir_->load_variable(loop.slots[i], arguments[i].stype));
+
+    ir_->clear_statement_values();
+    begin_function_body(function, bindings, frame);
+    const auto result = function_result_type(function);
+    if (!function->rets.empty())
+      ir_->register_value(plan.call->raw_name(),
+                          ir_->load_variable(plan.result, result));
+    for (auto *stmt : plan.suffix)
+      stmt->accept(this);
+    end_function_body(function);
+    ir_->start_label(loop.merge);
+    ir_->make_inst(spv::OpBranch, head);
+    ir_->start_label(done);
+    if (function->rets.empty())
+      ir_->make_inst(spv::OpReturn);
+    else
+      ir_->make_inst(spv::OpReturnValue, ir_->load_variable(plan.result, result));
+  }
+
+  void begin_function_body(Function *function,
+                           const DescriptorPaths &bindings,
+                           const std::vector<Value> &arguments) {
     current_function_ = function;
     function_descriptors_ = bindings;
     size_t index = 0;
@@ -6958,11 +7123,19 @@ class TaskCodegen : public IRVisitor {
             function->args_type->elements()[i].type, arguments, index);
     }
     TI_ASSERT(index == arguments.size());
-    function->ir->accept(this);
-    if (!gen_label_ && function->rets.empty()) {
+  }
+
+  void finish_void_function() {
+    if (tail_loop_ && tail_loop_->fold.replay)
+      ir_->make_inst(spv::OpBranch, tail_loop_->merge);
+    else
       ir_->make_inst(spv::OpReturn);
-      gen_label_ = true;
-    }
+    gen_label_ = true;
+  }
+
+  void end_function_body(Function *function) {
+    if (!gen_label_ && function->rets.empty())
+      finish_void_function();
     TI_ASSERT_INFO(gen_label_, "SPIR-V value helper must end with a return");
     TI_ERROR_IF(tail_loop_ && !function_layouts_.at(function).shared_arrays.empty(),
                 "Recursive real_func cannot rebind model-sized SharedArray");

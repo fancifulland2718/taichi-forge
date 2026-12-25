@@ -699,8 +699,78 @@ def test_package_vulkan_real_function_descriptor_rotation(tmp_path, monkeypatch)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_ordered_return(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.f32, ndim=1)
+
+        @ti.real_func
+        def fold(src: arr, dst: arr, n: ti.i32) -> ti.f32:
+            if n <= 0:
+                return 1.0
+            previous = fold(src, dst, n - 1)
+            value = previous + src[n - 1]
+            dst[n - 1] = value
+            return value
+
+        @ti.kernel
+        def run(src: arr, dst: arr, n: ti.i32) -> ti.f32:
+            return fold(src, dst, n)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        effects = kernel["ctx_attribs"]["arr_access"]
+        assert sorted((item["key"], item["value"]) for item in effects) == [
+            ([0], 1), ([1], 2), ([2], 0)
+        ]
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        data = np.tile(np.array([1e8, 0.1, -1e8, 0.2], np.float32), 1024)
+        sums = np.cumsum(np.concatenate(([np.float32(1)], data)), dtype=np.float32)
+        src, dst = [runtime.ndarray("f32", len(data)) for _ in range(2)]
+        src.write(data.tobytes())
+        for n in (0, 1, 7, len(data)):
+            expected = np.full_like(data, -1)
+            dst.write(expected.tobytes())
+            assert run(src, dst, n) == sums[n]
+            expected[:n] = sums[1:n + 1]
+            np.testing.assert_array_equal(np.frombuffer(dst.read(), np.float32), expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_void_return(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def visit(trace: arr, n: ti.i32):
+            if n >= 8:
+                return
+            trace[0] = trace[0] * 10 + n
+            visit(trace, n + 2)
+            trace[0] = trace[0] * 10 + n
+
+        @ti.kernel
+        def run(trace: arr, n: ti.i32):
+            visit(trace, n)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        trace = runtime.ndarray("i32", 1)
+        for n, expected in ((1, 13577531), (4, 4664), (8, 0)):
+            trace.write(np.zeros(1, np.int32).tobytes())
+            run(trace, n)
+            assert np.frombuffer(trace.read(), np.int32)[0] == expected
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
-    source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n - 1)")
+    source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n // 2)")
     package = _source_package(tmp_path, monkeypatch, source)
     with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
         ti.aot.export_package(package, tmp_path / "sdk")

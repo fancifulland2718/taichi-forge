@@ -576,8 +576,12 @@ class IRPrinter : public IRVisitor {
   }
 
   void visit(ReturnStmt *stmt) override {
-    print("{}{} : return {}", stmt->type_hint(), stmt->name(),
-          stmt->values_raw_names());
+    if (stmt->values.empty()) {
+      print("{} : return", stmt->name());
+    } else {
+      print("{}{} : return {}", stmt->type_hint(), stmt->name(),
+            stmt->values_raw_names());
+    }
     dbg_info_printer_(stmt);
   }
 
