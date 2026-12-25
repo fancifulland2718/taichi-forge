@@ -37,6 +37,7 @@ class KernelCodegen {
     bool omit_value_names{false};
     bool cas32_add_zero{false};
     bool preserve_float_roundtrips{false};
+    uint32_t vulkan_stack_limit{0};
     // Cap on workers when parallel_codegen is true. Mirrors
     // CompileConfig::num_compile_threads. Single-task kernels always run
     // serially regardless of this value.

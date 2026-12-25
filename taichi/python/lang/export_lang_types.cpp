@@ -432,6 +432,7 @@ void bind_language_types(py::module &m) {
       .def_readwrite("gfx_cmdlist_max_dispatches",
                      &CompileConfig::gfx_cmdlist_max_dispatches)
       .def_readwrite("cuda_stack_limit", &CompileConfig::cuda_stack_limit)
+      .def_readwrite("vulkan_stack_limit", &CompileConfig::vulkan_stack_limit)
       TI_COMPILE_OPTION_PROPERTY(external_optimization_level);
 #undef TI_COMPILE_OPTION_PROPERTY
 

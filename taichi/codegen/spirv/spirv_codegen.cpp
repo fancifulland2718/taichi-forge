@@ -443,6 +443,7 @@ class TaskCodegen : public IRVisitor {
     bool omit_value_names{false};
     bool cas32_add_zero{false};
     bool preserve_float_roundtrips{false};
+    uint32_t vulkan_stack_limit{0};
     uint32_t compute_units{0};
     uint32_t subgroup_size{0};
   };
@@ -454,6 +455,7 @@ class TaskCodegen : public IRVisitor {
         caps_(params.caps),
         compact_aot_(params.omit_value_names),
         preserve_float_roundtrips_(params.preserve_float_roundtrips),
+        vulkan_stack_limit_(params.vulkan_stack_limit),
         compute_units_(params.compute_units),
         subgroup_size_(params.subgroup_size),
         task_ir_(params.task_ir),
@@ -7259,6 +7261,24 @@ class TaskCodegen : public IRVisitor {
     return s->is<ConstStmt>() || s->is<ArgLoadStmt>() || s->is<GetRootStmt>();
   }
 
+  // Private return values use the callable's logical shape, without the
+  // padding of the host argument buffer. Round narrow scalars up to a word.
+  static size_t frame_value_bytes(DataType type) {
+    if (auto *structure = type->cast<lang::StructType>()) {
+      size_t total = 0;
+      for (const auto &member : structure->elements())
+        total += frame_value_bytes(member.type);
+      return total;
+    }
+    if (auto *tensor = type->cast<TensorType>())
+      return size_t(tensor->get_num_elements()) *
+             frame_value_bytes(tensor->get_element_type());
+    TI_ERROR_IF(!type->is<PrimitiveType>() || data_type_size(type) <= 0,
+                "Cannot size Vulkan real_func frame value of type {}",
+                type->to_string());
+    return std::max(4, data_type_size(type));
+  }
+
   // Estimate the private columns before declaring any OpTypeArray. A
   // single continuation has an implicit return address. Scalar columns
   // are shared by type across sites. Charge aggregates separately since
@@ -7271,18 +7291,16 @@ class TaskCodegen : public IRVisitor {
     for (const auto &site : stack.sites) {
       std::map<const Type *, size_t> used;
       auto account = [&](DataType dt) {
-        if (auto *tensor = dt->cast<TensorType>()) {
-          bytes += size_t(tensor->get_num_elements()) *
-                   std::max(4, data_type_size(tensor->get_element_type()));
-        } else if (dt->is<PrimitiveType>() && data_type_size(dt) > 0) {
-          if (++used[dt] > peak[dt]) {
-            peak[dt] = used[dt];
-            bytes += std::max(4, data_type_size(dt));
-          }
-        } else {
-          // Opaque or compound values retain the previous depth.
+        if (dt->is<PrimitiveType>() && data_type_size(dt) > 0) {
+          if (++used[dt] <= peak[dt])
+            return;
+          peak[dt] = used[dt];
+        } else if (!vulkan_stack_limit_ && !dt->is<TensorType>()) {
+          // Preserve the conservative default for compound returns.
           bytes = target_bytes;
+          return;
         }
+        bytes += frame_value_bytes(dt);
       };
       const auto &[fn, bindings] = pending_functions_[first + site.owner]->first;
       for (int arg : site.arguments)
@@ -7297,7 +7315,14 @@ class TaskCodegen : public IRVisitor {
           account(s->ret_type.ptr_removed());
       }
     }
-    return bytes ? int(std::max(min_depth, target_bytes / bytes)) : 0;
+    if (!bytes)
+      return 0;
+    if (!vulkan_stack_limit_)
+      return int(std::max(min_depth, target_bytes / bytes));
+    TI_ERROR_IF(bytes > vulkan_stack_limit_,
+                "vulkan_stack_limit={} bytes cannot hold one real_func "
+                "frame ({} bytes required)", vulkan_stack_limit_, bytes);
+    return int(vulkan_stack_limit_ / bytes);
   }
 
   void check_frame_capacity(const CallStack &stack, Value depth) {
@@ -10380,6 +10405,7 @@ class TaskCodegen : public IRVisitor {
   spirv::Value args_buffer_value_;
   bool compact_aot_;
   bool preserve_float_roundtrips_;
+  const uint32_t vulkan_stack_limit_;
   const uint32_t compute_units_;
   const uint32_t subgroup_size_;
 
@@ -10868,6 +10894,8 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     tp.omit_value_names = params_.omit_value_names;
     tp.cas32_add_zero = params_.cas32_add_zero;
     tp.preserve_float_roundtrips = params_.preserve_float_roundtrips;
+    if (params_.arch == Arch::vulkan)
+      tp.vulkan_stack_limit = params_.vulkan_stack_limit;
     tp.compute_units = params_.compute_units;
     tp.subgroup_size = params_.subgroup_size;
 

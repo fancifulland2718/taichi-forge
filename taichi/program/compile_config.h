@@ -590,6 +590,10 @@ struct CompileConfig {
   int gfx_cmdlist_max_dispatches{8};
 
   size_t cuda_stack_limit{0};
+  // Estimated private bytes per invocation and recursive Vulkan component.
+  // Zero selects the adaptive default. Positive values constrain SPIR-V
+  // frame arrays at compile time, independently of the CUDA driver limit.
+  uint32_t vulkan_stack_limit{0};
 
   // Diagnostic/selection provenance, deliberately excluded from code identity.
   // Python setters record assignments, including explicit False, 0 and 1.
