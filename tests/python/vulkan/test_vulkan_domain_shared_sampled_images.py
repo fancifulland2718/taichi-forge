@@ -222,29 +222,95 @@ def test_initialized_reader_without_replay_releases_loan():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_shared_image_rejects_multiple_mips_then_reuses_domain():
-    _, _, reader, _ = fixture_graphs()
-    source = ti.ndarray(ti.f32, (2, 2))
+def test_shared_mip_chain_readers_hold_all_levels_until_last_retirement():
+    @ti.kernel
+    def sample(image: ti.types.texture(2), output: ti.types.ndarray(ti.f32, 1)):
+        output[0] = image.fetch(ti.Vector([6, 4]), 0).x
+        output[1] = image.fetch(ti.Vector([2, 1]), 1).x
+        output[2] = image.fetch(ti.Vector([0, 0]), 2).x
+        output[3] = image.sample_lod(ti.Vector([0.5, 0.5]), 1.5).x
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(sample, ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "image", ndim=2),
+                     ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "output", ti.f32, ndim=1))
+    reader = builder.compile()
+    texture = ti.Texture(ti.Format.r32f, (7, 5), mip_levels=3,
+                         sampler=ti.hardware.sampling.SamplerConfig(mip_filter="linear"))
+    levels = [ti.ndarray(ti.f32, shape=n) for n in (35, 6, 1)]
+    uploads = [ti.hardware.image.VulkanBufferToImageRecording(
+        image_region=ti.hardware.image.VulkanImageRegion(mip_level=i)) for i in range(3)]
+    for upload, level, value in zip(uploads, levels, (11, 17, 29)):
+        level.fill(value)
+        upload.execute(dict(source=level, destination=texture))
+
+    outputs = [ti.ndarray(ti.f32, shape=4) for _ in range(2)]
+    with ExitStack() as stack:
+        stack.callback(reader.close)
+        queues = domains(capacity=2, instance_capacity=1)
+        for queue in queues:
+            stack.callback(queue.close)
+        calls = [stack.enter_context(reader.prepare(
+            dict(image=texture, output=output), execution_domain=queue))
+            for output, queue in zip(outputs, queues)]
+        for call in calls:
+            call.initialize()
+        tickets = [call.submit() for call in calls]
+        for ticket, output in zip(tickets, outputs):
+            ticket.wait()
+            ticket.close()
+            np.testing.assert_allclose(output.to_numpy(), [11, 17, 29, 23], atol=1e-5)
+
+        # A completed submission is still a live reader of the entire image.
+        levels[1].fill(41)
+        with pytest.raises((ValueError, RuntimeError), match="image loan"):
+            uploads[0].execute(dict(source=levels[0], destination=texture))
+        calls[0].close()
+        with pytest.raises((ValueError, RuntimeError), match="image loan"):
+            uploads[1].execute(dict(source=levels[1], destination=texture))
+        calls[1].close()
+        uploads[1].execute(dict(source=levels[1], destination=texture))
+        replacement = stack.enter_context(reader.prepare(
+            dict(image=texture, output=outputs[0]), execution_domain=queues[0]))
+        replacement.initialize()
+        reader.close()
+        del texture
+        ticket = replacement.submit()
+        ticket.wait()
+        ticket.close()
+        np.testing.assert_allclose(outputs[0].to_numpy(), [11, 41, 29, 35], atol=1e-5)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_shared_mip_chain_rejects_mixed_writer_then_reuses_domain():
+    sample, write, reader, _ = fixture_graphs()
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(sample, ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "image", ndim=2),
+                     ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "output", ti.f32, ndim=2))
+    builder.dispatch(write, ti.graph.Arg(ti.graph.ArgKind.RWTEXTURE, "writable", ndim=2,
+                                         fmt=ti.Format.r32f),
+                     ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "values", ti.f32, ndim=2))
+    mixed = builder.compile()
+    texture = ti.Texture(ti.Format.r32f, (2, 2), mip_levels=2)
+    values = ti.ndarray(ti.f32, (2, 2))
     output = ti.ndarray(ti.f32, (2, 2))
-    source.fill(29)
-    rejected = ti.Texture(ti.Format.r32f, (2, 2), mip_levels=2)
-    accepted = ti.Texture(ti.Format.r32f, (2, 2))
-    rejected.from_ndarray(source)
-    accepted.from_ndarray(source)
-    queues = domains(capacity=2, instance_capacity=1)
-    try:
-        with pytest.raises(RuntimeError, match="one mip and layer"):
-            reader.prepare(dict(image=rejected, output=output), execution_domain=queues[0])
-        call = reader.prepare(dict(image=accepted, output=output), execution_domain=queues[0])
+    values.fill(29)
+    texture.from_ndarray(values)
+    with ExitStack() as stack:
+        stack.callback(mixed.close)
+        stack.callback(reader.close)
+        queues = domains(capacity=2, instance_capacity=1)
+        for queue in queues:
+            stack.callback(queue.close)
+        with pytest.raises(RuntimeError, match="require sampled-only access"):
+            mixed.prepare(dict(image=texture, writable=texture, output=output, values=values),
+                          execution_domain=queues[0])
+        call = stack.enter_context(reader.prepare(
+            dict(image=texture, output=output), execution_domain=queues[0]))
         call.initialize()
         ticket = call.submit()
         ticket.wait()
         ticket.close()
         np.testing.assert_array_equal(output.to_numpy(), np.full((2, 2), 29, np.float32))
-        call.close()
-    finally:
-        for queue in queues:
-            queue.close()
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

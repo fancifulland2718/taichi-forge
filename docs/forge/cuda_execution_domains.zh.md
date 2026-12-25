@@ -87,8 +87,9 @@ Texture/native image 的共享边界见下段。Windows 验证覆盖
 双实例、下游显式 adjoint、准备失败清理和在途退休。
 
 `vulkan_execution_domain_shared_sampled_images` 支持同 Program、同设备及 compute
-queue family 的托管 color 2D Texture，当前限单 mip、单 layer 和普通 kernel dispatch
-序列。多个域可借用同一图像直接采样，不复制像素。冷准备保留原有资源 lease，将普通
+queue family 的托管 color 2D Texture，当前限单 layer 和普通 kernel dispatch
+序列。只读借用覆盖整条 mip 链，借用前应初始化所有可能采样的层级。
+多个域可借用同一图像直接采样，不复制像素。冷准备保留原有资源 lease，将普通
 队列的写入和 shader-read 转换封成可复用 timeline 前缀；各域在首次使用前等待该前缀。
 借用期间允许普通 sampled 读取，但拒绝上传、storage 写入、布局变更，以及需要
 transfer-src 布局的 Canvas 复制；提前录制的写者同样被拒绝，即使它最终恢复只读布局。
@@ -97,7 +98,7 @@ transfer-src 布局的 Canvas 复制；提前录制的写者同样被拒绝，�
 仅释放底层 prepared handle 不等于退休，在途工作和域仍持有许可。
 
 已有 raw VkImage 别名的图像不能进入该路线，借用期间也不能导入同一 VkImage 的新别名。
-外部内存别名、外部 queue family ownership 转移、共享图像控制流及多 mip/layer 不在此能力范围。
+外部内存别名、外部 queue family ownership 转移、共享图像控制流、部分 mip 范围及多 layer 不在此能力范围。
 Windows 验证覆盖双队列在途读取、关闭其中一个实例、准备失败清理、源视图删除及
 Program 退出；这不是完整渲染场景的吞吐结论。
 

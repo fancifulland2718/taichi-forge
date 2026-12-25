@@ -108,8 +108,10 @@ see below for shared external Texture/native image loans. Windows tests cover tw
 downstream explicit adjoints, failed preparation and retirement of pending work.
 
 `vulkan_execution_domain_shared_sampled_images` supports managed color 2D
-Textures from the same Program, device and compute queue family, currently with
-one mip, one layer and flat kernel dispatch sequences. Multiple domains sample
+Textures from the same Program, device and compute queue family with
+one layer and flat kernel dispatch sequences. The read loan covers the entire
+mip chain. Initialize every level that may be sampled before lending the image.
+Multiple domains sample
 the same image without copying pixels. Cold preparation retains its existing
 resource lease and seals ordinary-queue writes and the shader-read transition
 into a reusable timeline prefix. Each domain waits for that prefix before use.
@@ -124,8 +126,8 @@ instance: pending work and the domain retain permission.
 
 Images with existing raw VkImage aliases cannot enter this route, and new aliases
 of the same VkImage cannot be imported during a loan. External-memory aliasing,
-external queue-family ownership transfers, shared-image control flow and multiple mips or
-layers remain outside its scope. Windows tests cover pending readers on two
+external queue-family ownership transfers, shared-image control flow, partial
+mip ranges and array layers remain outside its scope. Windows tests cover pending readers on two
 queues, retiring one reader, failed preparation, source-view deletion and Program
 shutdown. This does not qualify full rendering-scene throughput.
 

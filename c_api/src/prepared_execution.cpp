@@ -545,6 +545,7 @@ struct PreparedExecution {
           const auto format = image->parameters().format;
           gfx::GfxRuntime::SharedImage use{handle, image->gfx_sampled_allocation(), image};
           use.depth_aspect = format == BufferFormat::depth16 || format == BufferFormat::depth32f;
+          use.mip_count = image->parameters().mip_levels;
           use.access = sampled_only ? gfx::SharedImageUse::read
                                     : gfx::SharedImageUse::exclusive;
           shared_images.push_back(std::move(use));

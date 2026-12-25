@@ -7635,18 +7635,24 @@ void GfxRuntime::prepare_fixed_shared_images(
     TI_ERROR_IF(image.allocation.device != device_ || !image.owner ||
                     managed == managed_images_.end() || managed->second != image.handle ||
                     workspace->private_images_.count(image.allocation.alloc_id) ||
-                    image.base_mip || image.mip_count != 1 ||
+                    image.base_mip || !image.mip_count ||
                     image.base_layer || image.layer_count != 1,
                 "Shared image requires its existing Texture registry lease");
     const auto native = std::get<0>(device->get_vk_image(image.allocation));
     const bool depth = native->format == VK_FORMAT_D16_UNORM ||
                        native->format == VK_FORMAT_D32_SFLOAT;
-    TI_ERROR_IF(native->mip_levels != 1 || native->array_layers != 1 ||
+    TI_ERROR_IF(native->array_layers != 1 ||
                     native->type != VK_IMAGE_TYPE_2D || !native->allocation ||
                     !(native->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
                     image.depth_aspect != depth ||
                     native->format == VK_FORMAT_D24_UNORM_S8_UINT,
-                "Shared image requires an owned color or depth 2D image with one mip and layer");
+                "Shared image requires an owned color or depth 2D image with one layer");
+    // The layout tracker, readiness prefix and lease cover the allocation.
+    // A sampled view may select any level, including two for mip filtering.
+    TI_ERROR_IF(image.mip_count != native->mip_levels,
+                "Shared image requires the complete mip chain");
+    TI_ERROR_IF(image.mip_count > 1 && image.access != SharedImageUse::read,
+                "Shared images with multiple mip levels require sampled-only access");
     const auto storage_key = image_storage_keys_.at(image.allocation.alloc_id);
     TI_ERROR_IF(std::count_if(image_storage_keys_.begin(), image_storage_keys_.end(),
                     [&](const auto &entry) { return entry.second == storage_key; }) != 1,
