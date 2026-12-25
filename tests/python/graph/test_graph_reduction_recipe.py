@@ -32,6 +32,211 @@ def _build_reduction_graph(
     return builder.compile()
 
 
+def _require_extrema_capabilities(dtype):
+    if ti.cfg.arch == ti.vulkan and dtype in (ti.i64, ti.u64, ti.f64):
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not caps.get("spirv_has_int64"):
+            pytest.skip("64-bit extrema require shaderInt64")
+        if dtype == ti.f64 and not caps.get("spirv_has_float64"):
+            pytest.skip("f64 extrema require shaderFloat64")
+
+
+def _reduction_samples(np_dtype):
+    # The final element of each sample is outside the declared reduction.
+    if np.issubdtype(np_dtype, np.floating):
+        delta = 0.25 if np_dtype == np.float32 else 2.0**-32
+        return ((-9.5, -3, -4, -1 - delta, -10 - delta, 23), (3.25, 9, 4, 1 + delta, 11 + delta, -7))
+    limits = np.iinfo(np_dtype)
+    if np.issubdtype(np_dtype, np.unsignedinteger):
+        high = 1 << (limits.bits - 1)
+        return ((high + 3, 3, 4, 2, limits.max, 1), (high + 1, 5, 8, 9, 7, limits.max))
+    return ((-9, -3, -4, -1, limits.min, 23), (3, 9, 4, 1, limits.max, -7))
+
+
+@pytest.mark.parametrize(
+    "dtype, np_dtype",
+    [
+        (ti.i32, np.int32), (ti.u32, np.uint32), (ti.f32, np.float32),
+        (ti.i64, np.int64), (ti.u64, np.uint64), (ti.f64, np.float64),
+    ],
+    ids=["i32", "u32", "f32", "i64", "u64", "f64"],
+)
+@test_utils.test(arch=[ti.x64, ti.cuda, ti.vulkan], offline_cache=False)
+def test_graph_reduction_replays_into_ordinary_consumers(dtype, np_dtype):
+    _require_extrema_capabilities(dtype)
+
+    @ti.kernel
+    def consume(source: ti.types.ndarray(dtype, ndim=1), result: ti.types.ndarray(dtype, ndim=1)):
+        result[0] = source[0]
+
+    count = 67  # Exercise a partial pass with uneven stripes before the final fold.
+    atol, rtol = (1e-4, 1e-5) if dtype == ti.f32 else (1e-13, 1e-13)
+    values, output = _reduction_arguments(dtype)
+    builder = ti.graph.GraphBuilder()
+    arrays = dict(values=ti.ndarray(dtype, count + 1), output=ti.ndarray(dtype, 2))
+    for op in ("sum", "min", "max"):
+        options = {}
+        if dtype in (ti.f32, ti.f64) and op == "sum":
+            options = dict(absolute_tolerance=atol, relative_tolerance=rtol)
+        # Save each result on the device before the next reduction overwrites it.
+        builder.reduce(values, output, count=count, op=op, **options)
+        result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, op, dtype, ndim=1)
+        builder.dispatch(consume, output, result)
+        arrays[op] = ti.ndarray(dtype, 1)
+
+    graph = builder.compile()
+    with pytest.raises(RuntimeError, match="disjoint storage"):
+        graph.bind(dict(arrays, output=arrays["values"]))
+    with pytest.raises(RuntimeError, match=f"at least {count} scalar elements"):
+        graph.bind(dict(arrays, values=ti.ndarray(dtype, count - 1)))
+    bindings = graph.bind(arrays)
+    arrays["output"].fill(123)
+    for sample in _reduction_samples(np_dtype):
+        host = np.full(count + 1, sample[0], dtype=np_dtype)
+        host[-len(sample):] = sample
+        arrays["values"].from_numpy(host)
+        graph.run(bindings)
+        active = host[:count]
+        expected_sum = active.sum(dtype=np_dtype)
+        if dtype in (ti.f32, ti.f64):
+            np.testing.assert_allclose(arrays["sum"].to_numpy()[0], expected_sum, atol=atol, rtol=rtol)
+        else:
+            assert arrays["sum"].to_numpy()[0] == expected_sum
+        assert arrays["min"].to_numpy()[0] == active.min()
+        assert arrays["max"].to_numpy()[0] == active.max()
+        np.testing.assert_array_equal(arrays["output"].to_numpy(), np.array([active.max(), 123], dtype=np_dtype))
+        np.testing.assert_array_equal(arrays["values"].to_numpy(), host)
+    graph.close()
+
+
+@test_utils.test(arch=[ti.x64, ti.cuda, ti.vulkan], offline_cache=False)
+def test_graph_reduction_drives_a_replayed_branch():
+    @ti.kernel
+    def is_positive(peak: ti.types.ndarray(ti.i32, ndim=1), predicate: ti.types.ndarray(ti.i32, ndim=0)):
+        predicate[None] = int(peak[0] > 0)
+
+    @ti.kernel
+    def publish(peak: ti.types.ndarray(ti.i32, ndim=1), result: ti.types.ndarray(ti.i32, ndim=0)):
+        result[None] = peak[0]
+
+    @ti.kernel
+    def clear(result: ti.types.ndarray(ti.i32, ndim=0)):
+        result[None] = 0
+
+    values, peak = _reduction_arguments(ti.i32)
+    predicate = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "predicate", ti.i32, ndim=0)
+    result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.i32, ndim=0)
+    builder = ti.graph.GraphBuilder()
+    builder.reduce(values, peak, count=67, op="max")
+    condition = builder.create_sequential()
+    condition.dispatch(is_positive, peak, predicate)
+    positive = builder.create_sequential()
+    positive.dispatch(publish, peak, result)
+    otherwise = builder.create_sequential()
+    otherwise.dispatch(clear, result)
+    builder.if_then_else(condition, positive, predicate=predicate, control_inputs=(peak,), else_region=otherwise)
+    graph = builder.compile()
+    arrays = dict(
+        values=ti.ndarray(ti.i32, 67), output=ti.ndarray(ti.i32, 1),
+        predicate=ti.ndarray(ti.i32, ()), result=ti.ndarray(ti.i32, ()),
+    )
+    bound = graph.bind(arrays)
+    for last in (9, -4, 3):
+        host = np.full(67, -7, dtype=np.int32)
+        host[-1] = last
+        arrays["values"].from_numpy(host)
+        graph.run(bound)
+        assert arrays["result"].to_numpy()[()] == max(last, 0)
+    graph.close()
+
+
+@pytest.mark.parametrize("dtype, np_dtype", [(ti.f32, np.float32), (ti.f64, np.float64)], ids=["f32", "f64"])
+@test_utils.test(arch=[ti.x64, ti.cuda, ti.vulkan], offline_cache=False)
+def test_graph_reduction_float_extrema_special_values(dtype, np_dtype):
+    _require_extrema_capabilities(dtype)
+    values, _ = _reduction_arguments(dtype)
+    arrays = dict(values=ti.ndarray(dtype, 3))
+    builder = ti.graph.GraphBuilder()
+    for op in ("min", "max"):
+        result = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, op, dtype, ndim=1)
+        builder.reduce(values, result, count=3, op=op)
+        arrays[op] = ti.ndarray(dtype, 1)
+    graph = builder.compile()
+    bindings = graph.bind(arrays)
+    for sample, expected in (
+        ((np.nan, -3.5, 2.25), (-3.5, 2.25)),
+        ((np.nan, np.nan, np.nan), (np.nan, np.nan)),
+        ((-np.inf, 1.0, np.inf), (-np.inf, np.inf)),
+        ((np.inf, np.inf, np.inf), (np.inf, np.inf)),
+        ((-np.inf, -np.inf, -np.inf), (-np.inf, -np.inf)),
+        ((-0.0, 0.0, np.nan), (-0.0, 0.0)),
+        ((0.0, -0.0, np.nan), (-0.0, 0.0)),
+    ):
+        arrays["values"].from_numpy(np.asarray(sample, dtype=np_dtype))
+        graph.run(bindings)
+        actual = [arrays[op].to_numpy()[0] for op in ("min", "max")]
+        np.testing.assert_array_equal(actual, expected)
+        if expected[0] == 0:
+            np.testing.assert_array_equal(np.signbit(actual), np.signbit(expected))
+    graph.close()
+
+
+@test_utils.test(arch=[ti.x64, ti.cuda, ti.vulkan], offline_cache=False)
+def test_graph_reduction_rejects_invalid_requests():
+    values, output = _reduction_arguments(ti.u32)
+    with pytest.raises(ValueError, match="distinct"):
+        ti.graph.GraphBuilder().reduce(values, values, count=3, op="min")
+    with pytest.raises(ValueError, match="count"):
+        ti.graph.GraphBuilder().reduce(values, output, count=0, op="max")
+    with pytest.raises(ValueError, match="count"):
+        ti.graph.GraphBuilder().reduce(values, output, count=2**31, op="min")
+    with pytest.raises(TypeError, match="relative_tolerance"):
+        ti.graph.GraphBuilder().reduce(values, output, count=1, relative_tolerance=False)
+    with pytest.raises(ValueError, match="sum.*min.*max"):
+        ti.graph.GraphBuilder().reduce(values, output, count=3, op="product")
+    with pytest.raises(TypeError, match="dtype"):
+        ti.graph.GraphBuilder().reduce(values, _reduction_arguments(ti.i32)[1], count=3)
+    with pytest.raises(ValueError, match="tolerance"):
+        ti.graph.GraphBuilder().reduce(*_reduction_arguments(ti.f32), count=3, op="min", absolute_tolerance=1.0)
+    for dtype in (ti.f32, ti.f64):
+        if dtype == ti.f64 and ti.cfg.arch == ti.vulkan:
+            if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+                continue
+        for missing in ({}, dict(absolute_tolerance=1e-5), dict(relative_tolerance=1e-5)):
+            with pytest.raises(ValueError, match="requires explicit"):
+                ti.graph.GraphBuilder().reduce(*_reduction_arguments(dtype), count=3, op="sum", **missing)
+
+
+@test_utils.test(arch=ti.x64, offline_cache=False)
+def test_graph_reduction_manifest_checks_operation_abi_and_workspace():
+    from taichi_forge.graph._optimization import _GraphReductionRecipeManifest
+
+    builder = ti.graph.GraphBuilder()
+    builder.reduce(*_reduction_arguments(ti.u64), count=67, op="min")
+    source, = builder.freeze()._runtime_spec._graph_reduction_sources
+    manifest, = source.manifests()
+    assert manifest.semantics["identity"] == 2**64 - 1
+    assert manifest.to_dict()["workspace"] == dict(
+        ownership="graph_instance", exclusive_submission=True, elements=3, bytes=24
+    )
+    for field, key, value in (
+        ("semantics", "operation", "max"),
+        ("workspace", "exclusive_submission", False),
+        ("workspace", "bytes", 12),
+        ("topology", "levels", 1),
+    ):
+        payload = manifest.to_dict()
+        del payload["recipe_id"]
+        payload[field][key] = value
+        with pytest.raises(ValueError, match="properties|layout"):
+            _GraphReductionRecipeManifest.from_payload(payload)
+    payload = manifest.to_dict()
+    del payload["recipe_id"]
+    payload["symbolic_abi"][1]["dtype"] = "u32"
+    with pytest.raises(ValueError, match="symbolic ABI"):
+        _GraphReductionRecipeManifest.from_payload(payload)
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_graph_reduction_compileiq_materializes_complete_typed_domain():
     count = 4097
@@ -328,8 +533,10 @@ def test_graph_reduction_recipe_composes_with_an_ordinary_dispatch():
     graph = builder.compile()
 
     search = compileiq_recipe_search(graph)
-    assert search.manifest()["families"] == ("graph_reduction",)
-    assert len(search.recipe_ids) == 4
+    # The copy kernel has its own three configurations, independent of the
+    # four CUDA sum recipes. Materialize every pair, including the baseline.
+    assert set(search.manifest()["families"]) == {"kernel_configuration", "graph_reduction"}
+    assert len(search.recipe_ids) == 3 * 4
 
     host_values = ((np.arange(count, dtype=np.int32) % 19) - 9).astype(np.int32)
     input_array = ti.ndarray(ti.i32, shape=count)

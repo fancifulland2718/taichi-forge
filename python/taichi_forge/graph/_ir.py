@@ -153,15 +153,31 @@ class ReductionSemantics:
     input: str
     output: str
 
-    def __post_init__(self):
-        if self.operation != "sum":
-            raise ValueError("Graph reduction currently supports only sum")
-        if self.dtype not in ("f32", "i32"):
+    @staticmethod
+    def properties(operation, dtype):
+        if dtype not in ("i32", "u32", "f32", "i64", "u64", "f64"):
             raise ValueError("Graph reduction dtype is unsupported")
+        if operation == "sum":
+            if dtype.startswith("f"):
+                return 0.0, "floating_point_declared_tolerance", "relaxed", "within_tolerance"
+            return 0, "modular_integer_sum", "unspecified_integer", "exact"
+        if operation not in ("min", "max"):
+            raise ValueError("Graph reduction supports sum, min and max")
+        if dtype.startswith("f"):
+            # A lone NaN yields to any number. Use a JSON-safe name for the
+            # neutral element; no sentinel is mixed into a nonempty reduction.
+            return "nan", "number_preferred_signed_zero", "unspecified", "exact"
+        bits = int(dtype[1:])
+        low = -(1 << (bits - 1)) if dtype.startswith("i") else 0
+        high = low + (1 << bits) - 1
+        return high if operation == "min" else low, "integer_extremum", "unspecified", "exact"
+
+    def __post_init__(self):
+        expected = self.properties(self.operation, self.dtype)
         if isinstance(self.count, bool) or not isinstance(self.count, int):
             raise TypeError("Graph reduction count must be an integer")
-        if self.count <= 0:
-            raise ValueError("Graph reduction count must be positive")
+        if not 1 <= self.count <= 0x7FFFFFFF:
+            raise ValueError("Graph reduction count must be in [1, 2^31-1]")
         if not isinstance(self.input, str) or not self.input:
             raise ValueError("Graph reduction input must be a nonempty resource")
         if not isinstance(self.output, str) or not self.output:
@@ -177,26 +193,14 @@ class ReductionSemantics:
             for value in tolerances
         ):
             raise ValueError("Graph reduction tolerances must be finite and nonnegative")
-        if self.dtype == "f32":
-            if (
-                self.identity != 0.0
-                or self.associativity != "floating_point_declared_tolerance"
-                or self.reduction_order != "relaxed"
-                or self.determinism != "within_tolerance"
-                or not any(float(value) > 0.0 for value in tolerances)
-            ):
-                raise ValueError(
-                    "f32 Graph reduction requires relaxed, positive-tolerance "
-                    "semantics"
-                )
-        elif (
-            self.identity != 0
-            or self.associativity != "modular_integer_sum"
-            or self.reduction_order != "unspecified_integer"
-            or self.determinism != "exact"
-            or any(float(value) != 0.0 for value in tolerances)
-        ):
-            raise ValueError("i32 Graph reduction requires exact modular semantics")
+        actual = self.identity, self.associativity, self.reduction_order, self.determinism
+        if isinstance(self.identity, bool) or actual != expected:
+            raise ValueError("Graph reduction properties do not match operation and dtype")
+        if self.determinism == "within_tolerance":
+            if not any(tolerances):
+                raise ValueError(f"{self.dtype} Graph reduction requires a positive tolerance")
+        elif any(tolerances):
+            raise ValueError(f"{self.dtype} Graph reduction tolerances must be zero")
 
     def to_dict(self):
         return {

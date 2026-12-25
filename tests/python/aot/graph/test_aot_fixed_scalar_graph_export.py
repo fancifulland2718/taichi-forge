@@ -125,12 +125,18 @@ def test_aot_fixed_scalar_graph_preserves_values_types_and_reverse(tmp_path):
         assert result.returncode == 0, result.stdout + result.stderr
 
 
-@test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_aot_labeled_reduction_preserves_memory_contracts():
+@pytest.mark.parametrize(
+    "dtype, np_dtype, op",
+    [(ti.i32, np.int32, "sum"), (ti.u32, np.uint32, "max"), (ti.f32, np.float32, "min")],
+    ids=["i32-sum", "u32-max", "f32-min"],
+)
+@test_utils.test(arch=[ti.x64, ti.cuda, ti.vulkan], offline_cache=False)
+def test_aot_labeled_reduction_preserves_memory_contracts(tmp_path, dtype, np_dtype, op):
+    count = 17 if op == "sum" else 67
     builder = ti.graph.GraphBuilder()
-    values = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "values", ti.i32, ndim=1)
-    output = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "output", ti.i32, ndim=1)
-    builder.reduce(values, output, count=17)
+    values = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "values", dtype, ndim=1)
+    output = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "output", dtype, ndim=1)
+    builder.reduce(values, output, count=count, op=op)
     graph = builder.compile()
     assert graph._spec.memory_layout_requirements
     assert graph._spec.memory_disjoint_pairs
@@ -142,6 +148,22 @@ def test_aot_labeled_reduction_preserves_memory_contracts():
     assert dict(kind="disjoint", left="output", right="values") in constraints
     assert all(operation.get("label") for operation in json.loads(plan.to_json())["operations"])
     graph.close()
+    artifact = tmp_path / "reduction.tcm"
+    module.archive(str(artifact))
+    with ti.aot.borrow_runtime() as runtime:
+        loaded = runtime.load_module(artifact)
+        arrays = dict(values=runtime.ndarray(str(dtype), count), output=runtime.ndarray(str(dtype), 1))
+        with loaded.prepare_execution("reduction", arrays) as execute:
+            for shift in (5, 1):
+                host = np.arange(count, dtype=np_dtype) + shift
+                if dtype == ti.u32:
+                    host[-1] = 0x80000000 + shift
+                elif dtype == ti.f32:
+                    host *= -0.25
+                arrays["values"].write(host.tobytes())
+                execute()
+                actual = np.frombuffer(arrays["output"].read(), dtype=np_dtype)[0]
+                assert actual == getattr(host, op)()
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

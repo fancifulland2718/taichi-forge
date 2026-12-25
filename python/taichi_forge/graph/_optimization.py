@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from taichi_forge.graph._ir import graph_ir_to_dict
+from taichi_forge.graph._ir import ReductionSemantics, graph_ir_to_dict
 
 
 _GRAPH_FUSION_QUALIFICATION_SCHEMA = "taichi_forge.graph_fusion_qualification.v1"
@@ -65,6 +65,7 @@ _GRAPH_BOUNDED_RECIPE_PREFIXES = {
 
 _GRAPH_REDUCTION_RECIPE_SCHEMA_VERSION = 2
 _GRAPH_REDUCTION_RECIPE_PREFIXES = {
+    "strided_fold": "graph-reduction:strided-fold:",
     "direct_atomic_tls": "graph-reduction:direct-atomic-tls:",
     "block_partial_finalize": "graph-reduction:block-partial-finalize:",
     "hierarchical_partial_finalize": ("graph-reduction:hierarchical-partial-finalize:"),
@@ -885,6 +886,23 @@ class _GraphBoundedExecutionRecipeManifest:
         return {"recipe_id": self.recipe_id, **json.loads(self.payload_json)}
 
 
+def _strided_fold_layout(semantics):
+    """Each lane folds a stripe; a final lane merges at most 4096 results."""
+    count = semantics.count
+    lanes = min(4096, (count + 31) // 32)
+    elements = lanes if lanes > 1 else 0
+    topology = dict(
+        kind="strided_fold", block_dim=0, items_per_thread=(count + lanes - 1) // lanes,
+        levels=2 if elements else 1, load="scalar_coalesced", in_block_reduction="serial_fold",
+    )
+    workspace = dict(
+        ownership="graph_instance" if elements else "none",
+        exclusive_submission=bool(elements), elements=elements,
+        bytes=elements * (int(semantics.dtype[1:]) // 8),
+    )
+    return lanes, topology, workspace
+
+
 @dataclass(frozen=True)
 class _GraphReductionRecipeManifest:
     """One complete typed reduction phase over an immutable Graph scope."""
@@ -940,48 +958,18 @@ class _GraphReductionRecipeManifest:
             "output",
         }:
             raise ValueError("Graph reduction typed semantics are incomplete")
-        if semantics.get("operation") != "sum":
-            raise ValueError("Graph reduction currently supports only sum")
-        if semantics.get("dtype") not in ("f32", "i32"):
-            raise ValueError("Graph reduction dtype is unsupported")
-        count = semantics.get("count")
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
-            raise ValueError("Graph reduction count must be positive")
-        for name in ("input", "output"):
-            if not isinstance(semantics.get(name), str) or not semantics[name]:
-                raise ValueError("Graph reduction resource names must be nonempty")
-        if semantics["input"] == semantics["output"]:
-            raise ValueError("Graph reduction input and output must be distinct")
-        if semantics["dtype"] == "f32":
-            if (
-                semantics.get("determinism") != "within_tolerance"
-                or semantics.get("reduction_order") != "relaxed"
-                or semantics.get("associativity") != "floating_point_declared_tolerance"
-            ):
-                raise ValueError("f32 Graph reduction requires relaxed typed semantics")
-            tolerances = (
-                semantics.get("absolute_tolerance"),
-                semantics.get("relative_tolerance"),
-            )
-            if any(
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or float(value) < 0.0
-                for value in tolerances
-            ) or not any(float(value) > 0.0 for value in tolerances):
-                raise ValueError("f32 Graph reduction requires a positive tolerance")
-        elif (
-            semantics.get("determinism") != "exact"
-            or semantics.get("reduction_order") != "unspecified_integer"
-            or semantics.get("associativity") != "modular_integer_sum"
-            or semantics.get("absolute_tolerance") != 0.0
-            or semantics.get("relative_tolerance") != 0.0
+        typed = ReductionSemantics(**semantics)
+        if strategy != "strided_fold" and (
+            typed.operation != "sum" or typed.dtype not in ("f32", "i32")
         ):
-            raise ValueError("i32 Graph reduction requires exact modular semantics")
+            raise ValueError("Specialized Graph reductions require i32 or f32 sum")
         abi = payload.get("symbolic_abi")
         if not isinstance(abi, list) or len(abi) != 2:
             raise ValueError("Graph reduction requires input/output symbolic ABI")
+        for entry, name in zip(abi, (typed.input, typed.output)):
+            if entry != dict(name=name, kind="ndarray", dtype=typed.dtype, rank=1, element_shape=[]):
+                raise ValueError("Graph reduction symbolic ABI disagrees with typed semantics")
+
         stages = payload.get("physical_stages")
         if not isinstance(stages, list) or not stages:
             raise ValueError("Graph reduction recipe requires physical stages")
@@ -1013,6 +1001,7 @@ class _GraphReductionRecipeManifest:
             or topology.get("in_block_reduction")
             not in (
                 "tls_atomic",
+                "serial_fold",
                 "shared_tree",
                 "warp_shuffle_shared_finalize",
             )
@@ -1032,13 +1021,24 @@ class _GraphReductionRecipeManifest:
             "bytes",
         }:
             raise ValueError("Graph reduction workspace contract is incomplete")
+        if not isinstance(workspace["exclusive_submission"], bool):
+            raise ValueError("Graph reduction workspace exclusivity must be boolean")
         if workspace["ownership"] not in ("none", "graph_instance"):
             raise ValueError("Graph reduction workspace ownership is invalid")
         for name in ("elements", "bytes"):
             value = workspace[name]
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError("Graph reduction workspace size is invalid")
-        if strategy == "direct_atomic_tls":
+        if strategy == "strided_fold":
+            _, expected_topology, expected_workspace = _strided_fold_layout(typed)
+            if (
+                topology != expected_topology
+                or workspace != expected_workspace
+                or len(stages) != topology["levels"]
+                or any(stage["dispatch_count"] != 1 for stage in stages)
+            ):
+                raise ValueError("Strided Graph reduction layout disagrees with typed semantics")
+        elif strategy == "direct_atomic_tls":
             if (
                 topology
                 != {

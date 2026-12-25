@@ -2172,6 +2172,22 @@ Windows CPU、CUDA、Vulkan 的独立原生部署测试覆盖 f32 标量/vector/
 Dense Field 专属 layout、生命周期、并发、AD 与后端行为见
 [Dense Field Graph](dense_field_graph.zh.md)。
 
+### `GraphBuilder.reduce(values, output, *, count, op="sum", absolute_tolerance=None, relative_tolerance=None, label=None)`
+
+将 `values` 的前 `count` 项归约到 `output[0]`。每次重放都会覆盖这一项，后续 dispatch 可以直接在设备上读取结果。
+
+```python
+values = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "values", ti.u32, ndim=1)
+peak = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "peak", ti.u32, ndim=1)
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, peak, count=67, op="max")
+graph = builder.compile()
+```
+
+- CPU、CUDA 和 Vulkan 支持 `sum`、`min`、`max`。输入与输出须为存储不重叠的一维标量数组，使用相同的 `i32`、`u32`、`f32`、`i64`、`u64` 或 `f64` 类型。固定数量须在 `[1, 2**31 - 1]` 内。Vulkan 的 64 位运算需要对应的着色器能力，f64 极值还需要 shaderInt64 做位比较。
+- 整数求和按元素位宽回绕。浮点求和允许改变加法顺序，需要显式给出非负且有限的绝对和相对容差，至少一项为正。其他操作的容差须省略或为零。
+- 浮点极值优先选择数值，全部为 NaN 时返回 NaN，负零排在正零之前。CUDA 保留 i32 和 f32 求和专用方案。通用路径按步长分组，数量超过 32 时用 Graph 私有工作区保存各组结果。
+
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 
 `Sequential.dispatch()` 提供相同的 keyword-only `template_args` 与 `label` 参数。`template_args` 在构图/编译期

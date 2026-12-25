@@ -2634,6 +2634,23 @@ is unchanged.
 Dense Field-specific layouts, lifetime, concurrency, AD, and backend behavior
 are documented in [Dense Field Graph](dense_field_graph.en.md).
 
+### `GraphBuilder.reduce(values, output, *, count, op="sum", absolute_tolerance=None, relative_tolerance=None, label=None)`
+
+Reduce the first `count` elements of `values` into `output[0]`. Each replay
+overwrites this element. A later dispatch can read it on the same device.
+
+```python
+values = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "values", ti.u32, ndim=1)
+peak = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "peak", ti.u32, ndim=1)
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, peak, count=67, op="max")
+graph = builder.compile()
+```
+
+- CPU, CUDA and Vulkan support `sum`, `min` and `max`. Use disjoint rank-one scalar arrays with matching `i32`, `u32`, `f32`, `i64`, `u64` or `f64` elements and a fixed count in `[1, 2**31 - 1]`. Vulkan needs the corresponding 64-bit shader capability. Floating-point 64-bit extrema also need shaderInt64 for bit comparisons.
+- Integer sums wrap at the element width. Floating sums allow reassociation and require explicit finite, nonnegative absolute and relative tolerances, at least one positive. Other operations require zero or omitted tolerances.
+- Floating extrema ignore NaNs when any number is present, return NaN for all-NaN input and order negative zero below positive zero. CUDA retains its specialized i32 and f32 sum recipes. The portable path uses disjoint stripes and a Graph-owned intermediate for counts above 32.
+
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 
 `Sequential.dispatch()` provides the same keyword-only `template_args` and

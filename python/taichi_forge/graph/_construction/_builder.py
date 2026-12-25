@@ -506,10 +506,13 @@ class _GraphAssembly:
     ):
         """Append one typed, complete Graph reduction phase.
 
-        The semantic API exposes operation, dtype, exact item count, and the
-        floating-point equivalence contract.  Physical direct/TLS versus
-        block-partial/finalize selection remains a private complete recipe
-        chosen only through the reviewed CompileIQ reconstruction path.
+        Reduce the first positive `count` elements of a rank-one array into
+        `output[0]` using sum (default), min or max. Both arrays must be
+        disjoint and have the same i32/u32/f32 or supported i64/u64/f64 dtype.
+        CPU, CUDA and Vulkan execute on device. Floating sums require both
+        tolerances with at least one positive. Extrema prefer numbers to NaNs
+        and order negative zero below positive zero. A subsequent dispatch
+        can read the result in the same Graph.
         """
 
         from taichi_forge.graph._operators._reduction import (

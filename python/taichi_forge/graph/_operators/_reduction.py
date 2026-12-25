@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import math
 import threading
 from dataclasses import asdict, replace
 
@@ -15,17 +14,12 @@ from taichi_forge.graph._ir import (
     ResourceEffect,
     SequentialRegion,
 )
-from taichi_forge.graph._optimization import _GraphReductionRecipeManifest
+from taichi_forge.graph._optimization import _GraphReductionRecipeManifest, _strided_fold_layout
 from taichi_forge.lang import impl
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 _BLOCK_DIM = 256
 _ITEMS_PER_THREAD = 4
-_REDUCTION_STRATEGIES = (
-    "direct_atomic_tls",
-    "block_partial_finalize",
-    "hierarchical_partial_finalize",
-)
 _GENERATED_BLOCK_ITEMS = ((256, 4), (128, 4), (64, 2))
 
 
@@ -57,6 +51,58 @@ _DIRECT_KERNELS = {
 }
 
 _GENERATED_KERNELS = {}
+
+
+def _strided_fold_kernel(dtype, op):
+    """Portable, nonempty stripes avoid atomics, subgroup assumptions and host staging."""
+    key = (dtype, op)
+    if key in _GENERATED_KERNELS:
+        return _GENERATED_KERNELS[key]
+    floating = dtype in (ti.f32, ti.f64)
+    integer = ti.i64 if dtype == ti.f64 else ti.i32
+    magnitude = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
+    infinity = 0x7FF0000000000000 if dtype == ti.f64 else 0x7F800000
+
+    @ti.func
+    def combine(a, b):
+        result = a
+        if ti.static(op == "sum"):
+            result = a + b
+        elif ti.static(floating):
+            # Order IEEE bits with -0 below +0. Comparisons stay valid under
+            # fast math. Ignore NaNs unless the entire stripe consists of NaNs.
+            left = ti.bit_cast(a, integer)
+            right = ti.bit_cast(b, integer)
+            mask = integer(magnitude)
+            lhs = left ^ ti.select(left < 0, mask, integer(0))
+            rhs = right ^ ti.select(right < 0, mask, integer(0))
+            choose = rhs < lhs if ti.static(op == "min") else rhs > lhs
+            if (left & mask) > integer(infinity) or ((right & mask) <= integer(infinity) and choose):
+                result = b
+        elif ti.static(op == "min"):
+            result = ti.min(a, b)
+        else:
+            result = ti.max(a, b)
+        return result
+
+    @ti.kernel
+    def fold(
+        values: ti.types.ndarray(dtype=dtype, ndim=1),
+        output: ti.types.ndarray(dtype=dtype, ndim=1),
+        count: ti.i32,
+        lanes: ti.i32,
+    ):
+        for lane in range(lanes):
+            index = lane
+            value = values[index]
+            # Check before incrementing: count may be INT32_MAX.
+            while index < count - lanes:
+                index += lanes
+                value = combine(value, values[index])
+            output[lane] = value
+
+    _GENERATED_KERNELS[key] = fold
+    return fold
 
 
 def _generated_reduction_kernels(dtype, block_dim, items_per_thread):
@@ -151,15 +197,6 @@ def _canonical_hash(value):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _required_tolerance(value, role):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"Graph reduction {role} must be a number")
-    value = float(value)
-    if not math.isfinite(value) or value < 0.0:
-        raise ValueError(f"Graph reduction {role} must be finite and nonnegative")
-    return value
-
-
 def _require_symbolic_ndarray(value, role, arg_kind):
     if getattr(value, "tag", None) != arg_kind:
         raise TypeError(f"Graph reduction {role} must be a symbolic ndarray")
@@ -171,7 +208,7 @@ def _require_symbolic_ndarray(value, role, arg_kind):
 
 
 class _GraphReductionRecipeSource:
-    """Frozen typed semantics plus two exact physical materializers."""
+    """Shared typed semantics with backend-specific physical candidates."""
 
     def __init__(
         self,
@@ -185,74 +222,42 @@ class _GraphReductionRecipeSource:
     ):
         from taichi_forge.graph._graph import ArgKind
 
-        if impl.current_cfg().arch != _ti_core.Arch.cuda:
-            raise TaichiRuntimeError(
-                "typed Graph reduction recipes are currently CUDA-only"
-            )
+        arch = impl.current_cfg().arch
+        if arch not in (_ti_core.Arch.x64, _ti_core.Arch.arm64, _ti_core.Arch.cuda, _ti_core.Arch.vulkan):
+            raise TaichiRuntimeError("Graph reduction requires CPU, CUDA or Vulkan")
         values = _require_symbolic_ndarray(values, "input", ArgKind.NDARRAY)
         output = _require_symbolic_ndarray(output, "output", ArgKind.NDARRAY)
         if values.name == output.name:
             raise ValueError("Graph reduction input and output must be distinct")
         dtype = values.dtype()
-        if dtype not in _DIRECT_KERNELS or output.dtype() != dtype:
-            raise TypeError(
-                "Graph reduction input/output must share scalar f32 or i32 dtype"
-            )
-        if operation != "sum":
-            raise ValueError("Graph reduction currently supports only op='sum'")
-        if isinstance(count, bool) or not isinstance(count, int):
-            raise TypeError("Graph reduction count must be an integer")
-        if not 1 <= count <= 0x7FFFFFFF:
-            raise ValueError("Graph reduction count must be in [1, 2^31-1]")
-
-        if dtype == ti.f32:
-            if absolute_tolerance is None or relative_tolerance is None:
-                raise ValueError(
-                    "f32 Graph reduction requires explicit absolute_tolerance "
-                    "and relative_tolerance"
-                )
-            absolute_tolerance = _required_tolerance(
-                absolute_tolerance, "absolute_tolerance"
-            )
-            relative_tolerance = _required_tolerance(
-                relative_tolerance, "relative_tolerance"
-            )
-            if absolute_tolerance == 0.0 and relative_tolerance == 0.0:
-                raise ValueError("f32 Graph reduction requires a positive tolerance")
-            semantics = ReductionSemantics(
-                operation="sum",
-                dtype="f32",
-                count=count,
-                identity=0.0,
-                associativity="floating_point_declared_tolerance",
-                reduction_order="relaxed",
-                determinism="within_tolerance",
-                absolute_tolerance=absolute_tolerance,
-                relative_tolerance=relative_tolerance,
-                input=values.name,
-                output=output.name,
-            )
-        else:
-            for value, role in (
-                (absolute_tolerance, "absolute_tolerance"),
-                (relative_tolerance, "relative_tolerance"),
-            ):
-                if value is not None and _required_tolerance(value, role) != 0.0:
-                    raise ValueError("i32 Graph reduction tolerances must be zero")
-            semantics = ReductionSemantics(
-                operation="sum",
-                dtype="i32",
-                count=count,
-                identity=0,
-                associativity="modular_integer_sum",
-                reduction_order="unspecified_integer",
-                determinism="exact",
-                absolute_tolerance=0.0,
-                relative_tolerance=0.0,
-                input=values.name,
-                output=output.name,
-            )
-
+        if dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64) or output.dtype() != dtype:
+            raise TypeError("Graph reduction input/output must share a 32- or 64-bit integer or floating dtype")
+        if arch == _ti_core.Arch.vulkan and dtype in (ti.i64, ti.u64, ti.f64):
+            caps = impl.get_runtime().prog.get_device_caps()
+            if dtype == ti.f64 and not caps.get("spirv_has_float64"):
+                raise TaichiRuntimeError("Vulkan f64 Graph reduction requires shaderFloat64")
+            if (dtype != ti.f64 or operation != "sum") and not caps.get("spirv_has_int64"):
+                raise TaichiRuntimeError("Vulkan 64-bit Graph reduction requires shaderInt64")
+        identity, associativity, order, determinism = ReductionSemantics.properties(operation, str(dtype))
+        if determinism == "within_tolerance" and (absolute_tolerance is None or relative_tolerance is None):
+            raise ValueError(f"{dtype} Graph reduction requires explicit absolute_tolerance and relative_tolerance")
+        for role, value in (("absolute_tolerance", absolute_tolerance), ("relative_tolerance", relative_tolerance)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                raise TypeError(f"Graph reduction {role} must be a number")
+        semantics = ReductionSemantics(
+            operation=operation,
+            dtype=str(dtype),
+            count=count,
+            identity=identity,
+            associativity=associativity,
+            reduction_order=order,
+            determinism=determinism,
+            absolute_tolerance=0.0 if absolute_tolerance is None else absolute_tolerance,
+            relative_tolerance=0.0 if relative_tolerance is None else relative_tolerance,
+            input=values.name,
+            output=output.name,
+        )
+        self._cuda_sum = arch == _ti_core.Arch.cuda and operation == "sum" and dtype in _DIRECT_KERNELS
         self.values = values
         self.output = output
         self.dtype = dtype
@@ -349,12 +354,6 @@ class _GraphReductionRecipeSource:
                 return
             from taichi_forge.graph._graph import gen_cpp_kernel
 
-            _, count, _, _ = self._symbolic_arguments("direct")
-            direct = _DIRECT_KERNELS[self.dtype]
-            direct_cpp = gen_cpp_kernel(
-                direct,
-                (self.values, self.output, count),
-            )
             semantics = self.semantics.to_dict()
             symbolic_abi = [
                 {
@@ -366,6 +365,32 @@ class _GraphReductionRecipeSource:
                 }
                 for value in (self.values, self.output)
             ]
+            if not self._cuda_sum:
+                lanes, topology, workspace = _strided_fold_layout(self.semantics)
+                fold = _strided_fold_kernel(self.dtype, self.semantics.operation)
+                partial, count, width, _ = self._symbolic_arguments("fold")
+                pairs = [(self.values, partial), (partial, self.output)] if lanes > 1 else [(self.values, self.output)]
+                stages = [
+                    self._stage(f"fold_{i}", gen_cpp_kernel(fold, (src, dst, count, width)))
+                    for i, (src, dst) in enumerate(pairs)
+                ]
+                manifest = _GraphReductionRecipeManifest.from_payload(
+                    {
+                        "strategy": "strided_fold",
+                        "semantics": semantics,
+                        "symbolic_abi": symbolic_abi,
+                        "topology": topology,
+                        "physical_stages": stages,
+                        "workspace": workspace,
+                    }
+                )
+                self._recipe_specs[manifest.recipe_id] = dict(levels=len(stages), lanes=lanes)
+                self.selected_recipe_id = manifest.recipe_id
+                self.selected_strategy = manifest.strategy
+                self._manifests = (manifest,)
+                return
+            _, count, _, _ = self._symbolic_arguments("direct")
+            direct_cpp = gen_cpp_kernel(_DIRECT_KERNELS[self.dtype], (self.values, self.output, count))
             element_bytes = _ti_core.data_type_size(self.dtype)
             direct_manifest = _GraphReductionRecipeManifest.from_payload(
                 {
@@ -558,7 +583,22 @@ class _GraphReductionRecipeSource:
         sequence = builder.create_sequential()
         recipe_spec = self._recipe_specs[manifest.recipe_id]
         label = "" if label is None else str(label)
-        if manifest.strategy == "direct_atomic_tls":
+        if manifest.strategy == "strided_fold":
+            fold = _strided_fold_kernel(self.dtype, self.semantics.operation)
+            lanes = recipe_spec["lanes"]
+            prefix = label or "graph_reduction"
+            count = sequence._bind_internal_scalar(f"{self.prefix}_count", ti.i32, self.semantics.count)
+            source = self.values
+            if lanes > 1:
+                partial = sequence.private_ndarray(
+                    f"{self.prefix}_partial", self.dtype, lanes, exclusive_submission=True
+                )
+                width = sequence._bind_internal_scalar(f"{self.prefix}_width", ti.i32, lanes)
+                sequence.dispatch(fold, source, partial, count, width, label=f"{prefix}/partial")
+                source, count = partial, width
+            one = sequence._bind_internal_scalar(f"{self.prefix}_one", ti.i32, 1)
+            sequence.dispatch(fold, source, self.output, count, one, label=f"{prefix}/finalize")
+        elif manifest.strategy == "direct_atomic_tls":
             _, count, _, _ = self._symbolic_arguments("direct")
             count = sequence._bind_internal_scalar(
                 count.name,
