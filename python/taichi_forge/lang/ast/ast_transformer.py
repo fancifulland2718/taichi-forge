@@ -998,8 +998,9 @@ class ASTTransformer(Builder):
         if node.value is None or node.value.ptr is None:
             if not ctx.is_real_function:
                 ctx.returned = ReturnStatus.ReturnedVoid
-            elif impl.current_cfg().arch == _ti_core.vulkan:
+            else:
                 # A bare return may be the only exit from a recursive helper.
+                # Unified capture must keep it before choosing a consumer.
                 if ctx.func.return_type is not None:
                     raise TaichiSyntaxError("A function with a return type must return a value")
                 ctx.ast_builder.create_kernel_exprgroup_return(

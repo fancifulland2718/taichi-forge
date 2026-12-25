@@ -912,6 +912,40 @@ def test_package_unified_real_function_mutual_frames(tmp_path, monkeypatch):
         assert [run(n) for n in range(5)] == [2, 4, -3, -5, 2]
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_unified_real_function_void_base_case(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def visit(a: arr, n: ti.i32):
+            if n <= 0:
+                return
+            saved = a[0]
+            a[0] = n
+            visit(a, n - 1)
+            a[0] += saved
+
+        @ti.kernel
+        def run(a: arr, n: ti.i32) -> ti.i32:
+            visit(a, n)
+            return a[0]
+    """, initializer="from .model import run\n")
+    arch = ti.cfg.arch
+    data = np.array([7], np.int32)
+    assert package.model.run(data, 2) == 10
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, arch=[arch], artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        a = runtime.ndarray("i32", 1)
+        a.write(np.array([7], np.int32).tobytes())
+        assert run(a, 0) == 7
+        assert run(a, 2) == 10
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace(
