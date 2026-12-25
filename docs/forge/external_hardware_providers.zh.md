@@ -51,8 +51,8 @@ cuTENSOR、AmgX 或 NCCL 绝不会触发 compiler rewrite。
 | Operation | 语义入口与准备 | Graph 与搜索边界 |
 | --- | --- | --- |
 | 固定 pattern 稀疏-稠密乘法 | `SparseMatrix.record_spmm(...)`，随后 `operation.prepare(input_array, output_array)` | CUDA f32 CSR / 紧凑 row-major 稠密数组；通过 `GraphBuilder.append_native()` 追加。显式 `ti.hardware.linalg.SparseSpmmRecipeProvider()` 将冻结的 direct/preprocessed 策略加入完整 recipe。 |
-| Batched 2D complex FFT | `ti.linalg.record_fft(...)`，随后 `operation.prepare()` | CUDA complex-f32，紧凑 `(H, W, 2)` 或 `(batch, H, W, 2)` 数组，输入输出分离。显式 `ti.hardware.fft.FftRecipeProvider()` 在 whole-transform baseline 外提供逐图像列计划，以及 native 支持时的跨 batch 列计划。 |
-| Batched 2D real FFT | `ti.linalg.record_fft(..., transform="r2c"/"c2r")`，随后 `operation.prepare()` | 紧凑 f32 real / Hermitian 半谱数组，支持完整录制 Graph 与 binding frame；real 路线不生成 complex 专属的分解/LTO 候选。C2R 输入可能被 vendor 覆写，Graph 已声明该 effect。 |
+| 批量一维、二维或三维复数 FFT | `ti.linalg.record_fft(...)`，随后 `operation.prepare()` | CUDA 紧凑 f32 数组，末轴长度为 2，依次存放实部和虚部。仅二维 C2C 可通过 `ti.hardware.fft.FftRecipeProvider()` 追加逐图像列计划，以及 native 支持时的跨 batch 列计划。 |
+| 批量一维、二维或三维实数 FFT | `ti.linalg.record_fft(..., transform="r2c"/"c2r")`，随后 `operation.prepare()` | CUDA 紧凑 f32 实数数组与 Hermitian 半谱数组。Graph 将 C2R 输入声明为可读写。 |
 | cuSOLVERDn device Cholesky | `provider.cholesky_plan(...).bind(...)`，随后 `binding.capture(...)` | 固定 factor/solve CUDA Graph 与 root 有序录制；不是内建 solver recipe generator 或 enclosing mixed capture。 |
 | CUTLASS matmul addon | `ti.linalg.record_matmul(...)` 加 `CutlassMatmulRecipeProvider(manifest_path)` | 显式 FP32 SIMT 完整 direct/split-K/epilogue region，用户构建 Toolkit addon；不偷偷改 TF32，不搜索裸 kernel 参数或隐式 provider 路由。 |
 | FidelityFX Parallel Sort | `ti.hardware.sort.VulkanParallelSortPlan(...)` | 固定 u32 stable key/payload sort、源码 JIT 与 root 有序录制；属于显式执行能力，不是固定 sort CompileIQ 轴。 |
@@ -67,7 +67,7 @@ cuTENSOR、AmgX 或 NCCL 绝不会触发 compiler rewrite。
 | AmgX | 下文的显式 provider plan 和 `binding.graph_action()` | host 控制的 Graph 组合及 AOT 重建；无 CUDA capture 或自动 recipe 选择。 |
 
 先准备数学 operation，再 freeze Graph。SpMM/FFT/matmul/contraction 要求显式的 finite-input / f32 tolerance 合同，
-Forge 不在每次 replay 扫描数值。默认 FFT 正向、逆向均不归一化，连续应用两者会将输入乘以 `H * W`。
+Forge 不在每次 replay 扫描数值。默认 FFT 正向、逆向均不归一化，连续应用两者会将输入乘以 `math.prod(dimensions)`。
 layout、精度和归一化属于语义要求，不是优化器选择。vendor 不开放的内部信息报告为 unknown，
 不能据此虚构内部 kernel 数。
 
@@ -124,7 +124,11 @@ typed capture recording 导出已提供；恢复要求匹配 cuBLASLt 版本，�
 
 ### FFT 与 SpMM 准备及复用
 
-两种分离 FFT 都先批量变换所有行，再利用输出数组原地变换列，无额外 dense transpose buffer。
+变换尺寸传入 `(N,)`、`(H, N)` 或 `(D, H, N)`。输入和输出使用不同的数组。C2C 在变换尺寸后追加
+实部和虚部所在的轴，仅当 `batch_count > 1` 时在最前面增加批轴。例如两组三维变换的输入和输出形状
+均为 `(2, D, H, N, 2)`。JIT 绑定和 AOT 准备都要求精确形状，即使标量总数相同也不能交换轴。
+
+两种二维 C2C 分解都先批量变换所有行，再利用输出数组原地变换列，无额外 dense transpose buffer。
 逐图像方案在列阶段调用 batch 数次；跨 batch 方案每列调用一次，单次批量处理独立图像。这改变物理
 launch 和访存组织，不改变数学归一化或布局；都不是通用赢家，whole-transform 也可能优于两者。
 `prepare()` 记录实际 workspace/准备事实；FFT provider domain 扩展使旧 provider-bound 搜索证据失效，
@@ -159,8 +163,11 @@ operation.prepare(
 
 默认 `output_scale=1` 保持不归一化行为；其他有限 f32 系数在 FFT 后应用。已有物理计划追加 Forge 缩放 kernel，
 可选 whole-transform LTO 候选则融合到 cuFFT store；两者数学目标相同。用现有 `FftRecipeProvider` 搜索完整
-recipe，准备候选不会选择它，也不启用 runtime auto。范围仍是紧凑、输入输出分离、batched 2D complex-f32；
+recipe，准备候选不会选择它，也不启用 runtime auto。仅二维 C2C 能将缩放融合到 store callback。
 不开放任意 callback 代码、通用 load/store 回调或可变 callerInfo 状态。
+独立缩放 kernel 使用 32 位有符号索引，因此非单位缩放的输出标量总数最多为 `2**31 - 1`，
+计入所有批次和复数分量。新版缩放 kernel 改变了带缩放的基准计划的物理标识。
+这些 Graph 可以复用兼容的计划准备信息，需重新选择执行方案。
 
 实数变换使用同一个语义入口：
 
@@ -176,16 +183,15 @@ inverse = ti.linalg.record_fft(
 )
 ```
 
-R2C 将标量 f32 `(H,W)` 映射到 interleaved half-spectrum `(H,W//2+1,2)`；C2R 反向转换。
-`batch_count > 1` 时在前面增加 batch 轴，width 可以为奇数或偶数。C2R 要求合法 Hermitian spectrum，
+R2C 仅将实数数组的最后一维 `N` 替换为 `(N // 2 + 1, 2)`，C2R 反向转换。其余轴保留，
+包括 `batch_count > 1` 时的批轴。`N` 可以为奇数或偶数。C2R 要求合法 Hermitian spectrum，
 包括实数 self-conjugate bins。**C2R 即使 out-of-place 也会覆盖输入**，recording 在 freeze 时声明该写依赖。
 每次 replay 前应重新生成 spectrum，通常由 Graph 内的上游 FFT/producer 完成；不会隐式复制来保留输入，
 也不会每次检查频谱对称性。默认不归一化，上面的 output_scale 显式实现归一化逆变换。
 
-实数 FFT 支持无 plan 的 preparation artifact 恢复、完整 Graph 搜索和 immutable binding frames；目前只提供
-whole-transform FFT plan，搜索的是外层 Graph 执行策略，不适用 C2C 分解或 LTO callback 候选。
-`prepare()` 只记录适用计划，`prepare(lto_callbacks=True)` 会在加载编译器前明确拒绝实数变换。
-这不改变独立 expert `CufftPlanND` 的支持范围，也不启用 runtime auto。输入变更遵循
+三种维度的实数 FFT 以及一维和三维 C2C 都只使用完整变换计划，支持无计划恢复、外层 Graph
+执行策略搜索、immutable binding frames 和显式缩放。`prepare(lto_callbacks=True)` 会在加载编译器前
+拒绝这些变换。Graph 对一维复用 `CufftPlan1D`，对二维和三维复用 `CufftPlanND`。输入变更遵循
 [cuFFT data-layout 合同](https://docs.nvidia.com/cuda/cufft/index.html#data-layout)。
 
 普通独立缩放不需要 NVRTC/nvJitLink。LTO 候选需要兼容的外部 cuFFT/NVRTC/nvJitLink 和 native callback-plan

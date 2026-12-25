@@ -60,8 +60,8 @@ entry is declared for that operation; it does not prohibit application providers
 | Operation | Semantic entry and preparation | Graph and search boundary |
 | --- | --- | --- |
 | Fixed-pattern sparse-dense product | `SparseMatrix.record_spmm(...)`, then `operation.prepare(input_array, output_array)` | CUDA f32 CSR / compact row-major dense arrays; append the operation with `GraphBuilder.append_native()`. Explicit `ti.hardware.linalg.SparseSpmmRecipeProvider()` adds frozen direct/preprocessed strategies to complete recipes. |
-| Batched 2D complex FFT | `ti.linalg.record_fft(...)`, then `operation.prepare()` | CUDA complex-f32, compact arrays `(H, W, 2)` or `(batch, H, W, 2)`, distinct input/output. Explicit `ti.hardware.fft.FftRecipeProvider()` adds separable per-image and, on capable runtimes, cross-batch column plans alongside the whole-transform baseline. |
-| Batched 2D real FFT | `ti.linalg.record_fft(..., transform="r2c"/"c2r")`, then `operation.prepare()` | Compact f32 real / Hermitian half-spectrum arrays; complete recorded Graphs and binding frames are supported. The real path does not expose complex-only separable/LTO candidates. C2R input may be overwritten by the vendor; this effect is declared in the Graph. |
+| Batched 1D, 2D or 3D complex FFT | `ti.linalg.record_fft(...)`, then `operation.prepare()` | CUDA compact f32 arrays with a final real/imaginary axis of length 2. For 2D C2C only, `ti.hardware.fft.FftRecipeProvider()` adds separable per-image and, on capable runtimes, cross-batch column plans. |
+| Batched 1D, 2D or 3D real FFT | `ti.linalg.record_fft(..., transform="r2c"/"c2r")`, then `operation.prepare()` | CUDA compact f32 real and Hermitian half-spectrum arrays. The Graph declares C2R input as read/write. |
 | cuSOLVERDn device Cholesky | `provider.cholesky_plan(...).bind(...)`, then `binding.capture(...)` | Fixed factor/solve CUDA Graph execution and root-ordered Graph recording; not a built-in solver recipe generator or enclosing mixed capture. |
 | CUTLASS matmul addon | `ti.linalg.record_matmul(...)` plus `CutlassMatmulRecipeProvider(manifest_path)` | Explicit FP32 SIMT complete direct/split-K/epilogue regions; caller-built Toolkit addon. No TF32 substitution, single-kernel knob search or implicit provider route. |
 | FidelityFX Parallel Sort | `ti.hardware.sort.VulkanParallelSortPlan(...)` | Fixed u32 stable key/payload sort, source JIT and root-ordered recording. An explicit execution facility, not a fixed-sort CompileIQ axis. |
@@ -78,7 +78,7 @@ entry is declared for that operation; it does not prohibit application providers
 Prepare mathematical operations before freezing the Graph. SpMM, FFT, matmul and contraction require
 explicit finite-input / f32 tolerance contracts; Forge does not scan values on
 each replay. By default FFT forward and inverse are both unnormalized, so applying both
-multiplies the input by `H * W`. Layout, precision and normalization are semantic
+multiplies the input by `math.prod(dimensions)`. Layout, precision and normalization are semantic
 requirements, not optimizer choices. Vendor internals not exposed by the library
 are reported as unknown, not fabricated kernel counts.
 
@@ -158,7 +158,13 @@ Graph workspace, and packing gains are not a claim of end-to-end GEMM speedup.
 
 ### FFT and SpMM preparation and reuse
 
-Both separable FFT strategies transform all rows first and use the output array
+Pass the transform extents as `(N,)`, `(H, N)` or `(D, H, N)`. Use distinct
+input and output arrays. For C2C, append a real/imaginary axis to the extents,
+then prepend the batch axis only when `batch_count > 1`. A batch of two 3D
+transforms therefore uses `(2, D, H, N, 2)` on both sides. JIT binding and
+AOT preparation require the exact shapes, even when scalar counts match.
+
+Both separable 2D C2C strategies transform all rows first and use the output array
 for in-place columns, without a dense transpose buffer. The per-image plan then
 executes columns once per image; the cross-batch plan executes once per column,
 batching independent images within each call. This changes physical launch and
@@ -210,8 +216,12 @@ f32 scales describe the same output for every candidate: the existing plans
 append a Forge scaling kernel, while the optional whole-transform LTO candidate
 fuses scaling into cuFFT stores. Add the existing `FftRecipeProvider` to search
 these complete recipes; preparation alone does not select or enable runtime auto.
-This remains compact, out-of-place, batched 2D complex-f32. General load/store
+Only 2D C2C can fuse the scale into a store callback. General load/store
 callbacks, arbitrary callback code and mutable callerInfo state are not exposed.
+Non-unit scales require at most `2**31 - 1` output scalars across all batches
+and complex lanes because the separate scaling kernel uses signed 32-bit indices.
+The new scaling kernel changes the physical identity of scaled baselines.
+Reuse compatible plan preparation facts and repeat selection for these Graphs.
 
 Real transforms use the same semantic entry:
 
@@ -227,22 +237,22 @@ inverse = ti.linalg.record_fft(
 )
 ```
 
-R2C maps scalar f32 `(H,W)` to an interleaved half-spectrum `(H,W//2+1,2)`;
-C2R reverses those shapes. Prepend the batch axis when `batch_count > 1`. The
-last width can be odd or even. C2R requires a valid Hermitian spectrum, including
+R2C replaces only the final real extent `N` with `(N // 2 + 1, 2)`. C2R
+reverses those shapes. Keep all preceding axes, including the batch axis
+when `batch_count > 1`. The last extent can be odd or even. C2R requires a
+valid Hermitian spectrum, including
 real self-conjugate bins. **C2R overwrites its input even out of place**; its
 recording declares that write at freeze time. Replenish the spectrum before
 each replay, normally through an upstream FFT/producer. There is no implicit
 preservation copy or per-replay symmetry check. The default is unnormalized;
 the scale above normalizes the inverse.
 
-Real FFTs support plan-free preparation artifacts, complete Graph search and
-immutable binding frames. They currently use only the whole-transform FFT plan:
-the enclosing Graph execution strategies are searchable, but C2C decomposition
-and LTO callback candidates do not apply. `prepare()` records only applicable
-plans, and `prepare(lto_callbacks=True)` rejects real transforms before compiler
-loading. This does not change the distinct expert `CufftPlanND` scope or enable
-runtime auto. Input mutation follows the [cuFFT data-layout contract](https://docs.nvidia.com/cuda/cufft/index.html#data-layout).
+Real FFTs of all three ranks and 1D/3D C2C use only the whole-transform plan.
+They support plan-free restoration, enclosing Graph search, immutable binding
+frames and explicit output scaling. `prepare(lto_callbacks=True)` rejects these
+transforms before compiler loading. The Graph reuses `CufftPlan1D` for rank 1
+and `CufftPlanND` for ranks 2 and 3. Input mutation follows the
+[cuFFT data-layout contract](https://docs.nvidia.com/cuda/cufft/index.html#data-layout).
 
 Ordinary scaling needs no NVRTC/nvJitLink. The optional LTO candidate requires
 compatible external cuFFT/NVRTC/nvJitLink runtimes and native callback-plan support;

@@ -16,7 +16,10 @@ def test_real_fft_rejects_inconsistent_directions_before_provider_loading():
 
 
 @pytest.mark.parametrize("transform", ("r2c", "c2r"))
-@pytest.mark.parametrize("dimensions,batch", (((15, 21), 1), ((32, 64), 2)))
+@pytest.mark.parametrize(
+    "dimensions,batch",
+    (pytest.param((9,), 2, id="1d"), ((15, 21), 1), ((32, 64), 2), pytest.param((2, 3, 8), 2, id="3d")),
+)
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_real_fft_scaled_frames_search_effects_and_plan_free_restore(monkeypatch, transform, dimensions, batch):
     from taichi_forge.linalg import _fft
@@ -51,12 +54,13 @@ def test_real_fft_scaled_frames_search_effects_and_plan_free_restore(monkeypatch
     catalog = definition.recipe_catalog(providers=providers)
     # No fictitious real-FFT algorithm candidate. Executor composition is real.
     assert not any(f.provider_namespace.endswith(".fft") for f in catalog.fragments)
-    arrays = {
-        name: ti.ndarray(ti.f32, shape) for name, shape in (("input", op._shape()), ("output", op._shape(output=True)))
-    }
     real_shape = dimensions if batch == 1 else (batch, *dimensions)
+    packed_shape = (*real_shape[:-1], dimensions[-1] // 2 + 1, 2)
+    shapes = (real_shape, packed_shape) if transform == "r2c" else (packed_shape, real_shape)
+    assert (op._shape(), op._shape(output=True)) == shapes
+    arrays = {name: ti.ndarray(ti.f32, shape) for name, shape in zip(("input", "output"), shapes)}
     signal = np.random.default_rng(602).uniform(-0.125, 0.125, real_shape).astype(np.float32)
-    spectrum = np.fft.rfft2(signal, axes=(-2, -1))
+    spectrum = np.fft.rfftn(signal, axes=tuple(range(-len(dimensions), 0)))
     initial = signal if transform == "r2c" else np.stack((spectrum.real, spectrum.imag), -1).astype(np.float32)
     expected = np.stack((spectrum.real, spectrum.imag), -1) * scale if transform == "r2c" else signal
     calls = []
@@ -83,7 +87,8 @@ def test_real_fft_scaled_frames_search_effects_and_plan_free_restore(monkeypatch
     assert decision.status == "selected"
     op.close()
     with monkeypatch.context() as cold:
-        cold.setattr(_fft, "CufftPlanND", lambda *a, **k: pytest.fail("restore must not create plans"))
+        for plan in ("CufftPlan1D", "CufftPlanND"):
+            cold.setattr(_fft, plan, lambda *a, **k: pytest.fail("restore must not create plans"))
         restored = operation(artifact)
         restored_builder = ti.graph.GraphBuilder()
         restored_builder.append_native(restored)

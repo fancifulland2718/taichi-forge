@@ -519,7 +519,7 @@ def test_hardware_recipe_discovery_explains_unmatched_semantics_without_reprobin
     operation.close()
 
 
-def _fft_definition(*, prepare=True, direction="forward", preparation=None, binding_frames=False):
+def _fft_definition(*, prepare=True, direction="forward", preparation=None, binding_frames=False, vary_maps=True):
     dimensions, batch = (24, 40), 3
     source = ti.linalg.record_fft(
         dimensions,
@@ -575,6 +575,8 @@ def _fft_definition(*, prepare=True, direction="forward", preparation=None, bind
         *_hardware_recipe_providers(binding_frames),
         ti.hardware.fft.FftRecipeProvider(),
     )
+    if not vary_maps:
+        providers = tuple(p for p in providers if not p.descriptor.namespace.endswith(".kernel_configuration"))
     return builder.freeze(), source, providers, bindings, expected
 
 
@@ -762,9 +764,14 @@ def test_fft_recipe_preparation_and_numerical_semantics_are_explicit():
     assert caught.value.error_key == "fft_plan_preparation_required"
     operation.prepare()
     catalog = definition.recipe_catalog(providers=providers)
-    # Grouped/ndrange rank-four maps currently lack fusion metadata; neither
-    # missing metadata nor unchanged maps are represented as fake candidates.
-    assert len(catalog.entries()) == len(operation.preparation_report())
+    # The trailing scale and shift can contribute independent kernel choices.
+    # Check FFT coverage separately, then execute the entire catalog below.
+    fft_choices = [
+        f.provider_metadata["family_selection"]["materialization_choice"]
+        for f in catalog.fragments
+        if f.provider_namespace.endswith(".fft")
+    ]
+    assert sorted(["whole_transform", *fft_choices]) == sorted(operation.preparation_report())
     with definition.materialization_context(
         provider_set=catalog.provider_set
     ) as context:
@@ -964,7 +971,9 @@ def test_fft_fresh_process_resolves_without_baseline_plan_and_materializes_only_
 
     if not ti.hardware.fft.is_available():
         pytest.skip("the optional cuFFT runtime is unavailable")
-    definition, operation, providers, bindings, expected = _fft_definition()
+    # The three evaluations here choose a cuFFT strategy. Keep the downstream
+    # kernels fixed in both processes so they cannot consume that budget.
+    definition, operation, providers, bindings, expected = _fft_definition(vary_maps=False)
 
     if selected_strategy not in operation.preparation_report():
         pytest.skip("FFT decomposition is unavailable")
@@ -1001,7 +1010,7 @@ from tests.python.graph.test_graph_hardware_recipe import _fft_definition
 ti.init(arch=ti.cuda,offline_cache=False)
 data=json.loads(Path(sys.argv[1]).read_text())
 assert ti.hardware.fft.cache_statistics().create_requests == 0
-definition,operation,providers,bindings,expected = _fft_definition(prepare=False, preparation=data['preparation'])
+definition,operation,providers,bindings,expected = _fft_definition(prepare=False, preparation=data['preparation'], vary_maps=False)
 assert ti.hardware.fft.cache_statistics().create_requests == 0
 assert not operation._plans
 selection=ti.graph.GraphRecipeSelectionArtifact.from_dict(data['selection'])
@@ -1077,7 +1086,15 @@ def test_fixed_library_binding_frames_prepare_without_execution_and_preserve_que
         definition, operation, providers, bindings, expected_output = factory(binding_frames=True)
         expected = {"output": expected_output}
     catalog = definition.recipe_catalog(providers=providers)
-    if composed:
+    if composed and family == "fft":
+        # Select the frame and FFT explicitly. Unrelated map configurations
+        # may otherwise exhaust the compatible-stage limit first.
+        fragments = tuple(
+            next(f.fragment_id for f in catalog.fragments if f.provider_namespace.endswith(suffix))
+            for suffix in (".binding_frames", ".fft")
+        )
+        catalog.compose(fragments, stage="fft-frame-contract")
+    elif composed:
         catalog.build_compatible_stage(candidate_limit=32)
     recipes = tuple(
         entry.recipe

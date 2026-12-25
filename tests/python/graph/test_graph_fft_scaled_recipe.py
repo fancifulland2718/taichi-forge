@@ -53,10 +53,11 @@ def _data(direction, scale, *, dimensions=(32, 64), batch_count=2):
     )
     arrays["input"].from_numpy(values)
     signal = values[..., 0] + 1j * values[..., 1]
+    axes = tuple(range(-len(dimensions), 0))
     expected = (
-        np.fft.fft2(signal, axes=(-2, -1))
+        np.fft.fftn(signal, axes=axes)
         if direction == "forward"
-        else np.fft.ifft2(signal, axes=(-2, -1)) * np.prod(dimensions)
+        else np.fft.ifftn(signal, axes=axes) * np.prod(dimensions)
     )
     return arrays, values, np.stack((expected.real, expected.imag), -1) * scale
 
@@ -97,17 +98,82 @@ def test_fft_scale_is_a_finite_semantic_value_not_a_provider_axis():
             )
 
 
-@pytest.mark.parametrize("direction,scale", (("forward", 0.25), ("inverse", -0.03125)))
+@test_utils.test(arch=ti.cpu)
+def test_fft_rejects_invalid_dimensions_before_provider_loading():
+    for dimensions in ((), (0,), (3, -1, 4), (2, 3, 4, 5)):
+        with pytest.raises(ValueError, match="dimensions|rank"):
+            ti.linalg.record_fft(
+                dimensions, absolute_tolerance=1e-5, relative_tolerance=1e-5
+            )
+
+
+@test_utils.test(arch=ti.cpu)
+def test_fft_scale_rejects_i32_output_overflow_before_provider_loading():
+    # Single-batch PlanMany distances fit int32, but two batches of the
+    # actual scalar output need 2**31 iterations on the separate scale path.
+    for transform, dimensions in (
+        ("c2c", (2**29,)),
+        ("r2c", (2**30 - 1,)),
+        ("c2r", (1024, 1024, 1024)),
+    ):
+        with pytest.raises(ValueError, match="output_scale.*output scalars"):
+            ti.linalg.record_fft(
+                dimensions,
+                transform=transform,
+                batch_count=2,
+                output_scale=0.5,
+                absolute_tolerance=1e-5,
+                relative_tolerance=1e-5,
+            )
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_fft_scale_lowering_change_preserves_plan_facts_only(monkeypatch):
+    from taichi_forge.linalg import _fft
+
+    # Reproduce the previous physical identity without running the old kernel.
+    with monkeypatch.context() as old:
+        old.setattr(_fft, "_SCALE_KERNEL_LOWERING", "forge_f32_scale_kernel_v1")
+        previous, operation, providers = _definition()
+        preparation = operation.preparation_artifact()
+        previous_fragments = {
+            f.planned_physical_id for f in providers[-1].fragments(previous)
+        }
+        operation.close()
+    before = ti.hardware.fft.cache_statistics().create_requests
+    current, restored, providers = _definition(preparation=preparation)
+    assert restored.preparation_artifact() == preparation
+    assert current.semantic_graph_id == previous.semantic_graph_id
+    assert current.baseline_recipe.planned_physical_id != previous.baseline_recipe.planned_physical_id
+    assert restored.physical_config("whole_transform")["postprocess"] == "forge_f32_scale_kernel_v2"
+    fragments = providers[-1].fragments(current)
+    assert len(fragments) == len(previous_fragments) > 0
+    for fragment in fragments:
+        assert fragment.planned_physical_id not in previous_fragments
+        assert fragment.tasks[-1].physical["lowering"] == "forge_f32_scale_kernel_v2"
+    assert ti.hardware.fft.cache_statistics().create_requests == before
+    restored.close()
+
+
+@pytest.mark.parametrize(
+    "direction,scale,dimensions,batch_count",
+    (
+        pytest.param("forward", 0.25, (32, 64), 2, id="forward-0.25"),
+        pytest.param("inverse", -0.03125, (15, 21), 1, id="inverse--0.03125"),
+        pytest.param("forward", 0.25, (11,), 2, id="1d-forward"),
+        pytest.param("inverse", -0.03125, (2, 3, 5), 2, id="3d-inverse"),
+    ),
+)
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_scaled_fft_plain_recipes_do_not_require_a_jit_library(
-    monkeypatch, direction, scale
+    monkeypatch, direction, scale, dimensions, batch_count
 ):
     monkeypatch.setattr(
         _fft_lto,
         "_library",
         lambda *a, **k: pytest.fail("plain FFT must not load a JIT library"),
     )
-    scope = {} if direction == "forward" else {"dimensions": (15, 21), "batch_count": 1}
+    scope = {"dimensions": dimensions, "batch_count": batch_count}
     definition, operation, providers = _definition(
         direction=direction, scale=scale, **scope
     )
@@ -118,16 +184,31 @@ def test_scaled_fft_plain_recipes_do_not_require_a_jit_library(
             raise RuntimeError("optional callback preparation unavailable")
 
         cold_failure.setattr(_fft_lto, "_StoreScaleCallback", unavailable)
-        with pytest.raises(RuntimeError, match="optional callback preparation"):
-            operation.prepare(lto_callbacks=True)
+        if len(dimensions) == 2:
+            with pytest.raises(RuntimeError, match="optional callback preparation"):
+                operation.prepare(lto_callbacks=True)
+        else:
+            assert tuple(prepared) == ("whole_transform",)
+            with pytest.raises(ValueError, match="2D C2C LTO"):
+                operation.prepare(lto_callbacks=True)
+            artifact = operation.preparation_artifact()
+            artifact["plans"]["row_batch_column_inplace"] = prepared["whole_transform"]
+            with pytest.raises(ValueError, match="2D C2C"):
+                _definition(direction=direction, scale=scale, preparation=artifact, **scope)
     assert operation.preparation_report() == prepared
     arrays, values, expected = _data(direction, scale, **scope)
     recipes = _framed_recipes(definition, providers)
-    assert len(recipes) == 3
+    assert len(recipes) == (3 if len(dimensions) == 2 else 1)
     operation.close()
-    for _, recipe in recipes:
+    for strategy, recipe in recipes:
         with definition.materialize(recipe, providers=providers) as result:
             graph = result.executor
+            if strategy == "whole_transform":
+                # Same scalar count and packing, different physical axes.
+                wrong = ti.ndarray(ti.f32, values.swapaxes(-3, -2).shape)
+                for name in ("input", "output"):
+                    with pytest.raises(RuntimeError, match="shape"):
+                        graph.bind({**arrays, name: wrong})
             bound = graph.bind(arrays)
             assert bound._version.execution_frame is not None
             graph.run(bound)
@@ -145,6 +226,7 @@ def test_scaled_fft_plain_recipes_do_not_require_a_jit_library(
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_scaled_fft_callback_search_resolve_and_replay_are_provider_owned(monkeypatch):
     definition, operation, providers = _definition(callbacks=True)
+    assert operation.physical_config("whole_transform_store_scale")["postprocess"] == "cufft_lto_store_scale_v1"
     preparation = operation.preparation_artifact()
     # Returned nested compiler facts cannot mutate the frozen source.
     changed = operation.preparation_report()

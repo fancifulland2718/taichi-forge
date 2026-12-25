@@ -14,19 +14,22 @@ from taichi_forge.graph._ir import GraphAccess, ResourceEffect
 from taichi_forge.graph._recipes.definition import _canonical_json, _digest
 from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.hardware._fft import (
+    CufftPlan1D,
     CufftPlanND,
     CufftRecording,
     _CufftPlanBase,
-    _positive_int,
+    _CufftPlanDefinition,
     _positive_int_tuple,
     _resolve_direction,
-    _transform_value,
 )
 from taichi_forge.hardware._admission import _current_cuda_device_scope
 from taichi_forge.hardware._native_adapter import native_recording_node, validate_runtime_generation
 from taichi_forge.hardware._retained import passive_dynamic_provider_scope
 from taichi_forge.lang import impl
 from taichi_forge.lang.exception import TaichiRuntimeError
+
+
+_SCALE_KERNEL_LOWERING = "forge_f32_scale_kernel_v2"
 
 
 class _SeparableFftPlan(_CufftPlanBase):
@@ -40,18 +43,24 @@ class _FftDescription:
 
     @property
     def transform(self):
-        return {"complex_to_complex": "c2c", "real_to_complex": "r2c", "complex_to_real": "c2r"}[
-            self.semantics["transform"]
-        ]
+        return self._plan_definition.transform
+
+    @property
+    def is_2d_c2c(self):
+        return self._plan_definition.rank == 2 and self.transform == "c2c"
 
     def _shape(self, output=False):
-        semantics = self.semantics
-        height, width = semantics["dimensions"]
-        complex_values = self.transform != ("c2r" if output else "r2c")
-        if complex_values and self.transform != "c2c":
-            width = width // 2 + 1
-        shape = (height, width, 2) if complex_values else (height, width)
-        return shape if semantics["batch_count"] == 1 else (semantics["batch_count"], *shape)
+        return self._plan_definition.shape(output=output)
+
+    def _create_whole_plan(self):
+        definition = self._plan_definition
+        if definition.rank == 1:
+            return CufftPlan1D(
+                definition.dimensions[0], batch_count=definition.batch_count, transform=definition.transform
+            )
+        return CufftPlanND(
+            definition.dimensions, batch_count=definition.batch_count, transform=definition.transform
+        )
 
     @property
     def output_scale(self):
@@ -82,10 +91,8 @@ class _FftDescription:
         return self.semantics["direction"]
 
     def physical_config(self, strategy):
-        if self.transform != "c2c" and strategy != "whole_transform":
-            raise ValueError(
-                "Real FFT currently has only the whole-transform plan; C2C decompositions/callbacks do not apply"
-            )
+        if strategy != "whole_transform" and not self.is_2d_c2c:
+            raise ValueError("Only 2D C2C supports FFT decompositions and store callbacks")
         if strategy not in (
             "whole_transform",
             "row_batch_column_inplace",
@@ -112,7 +119,7 @@ class _FftDescription:
         if self.output_scale != 1.0:
             config["output_scale"] = self.output_scale
             config["postprocess"] = (
-                "cufft_lto_store_scale_v1" if strategy == "whole_transform_store_scale" else "forge_f32_scale_kernel_v1"
+                "cufft_lto_store_scale_v1" if strategy == "whole_transform_store_scale" else _SCALE_KERNEL_LOWERING
             )
             if strategy != "whole_transform_store_scale":
                 config["phases"] += ("separate_output_scale",)
@@ -144,6 +151,7 @@ class _FftPlanCatalog(_FftDescription):
     """
 
     def __init__(self, operation, baseline=None):
+        self._plan_definition = operation._plan_definition
         self._semantics_json = operation._semantics_json
         self._component_json = operation._component_json
         self._preparation = operation._preparation
@@ -165,23 +173,21 @@ class _FftPlanCatalog(_FftDescription):
             plan = self._plans.get(strategy)
             if plan is None or plan.closed:
                 started = time.perf_counter()
-                semantics = self.semantics
+                definition = self._plan_definition
                 if strategy == "whole_transform":
-                    plan = CufftPlanND(
-                        semantics["dimensions"], batch_count=semantics["batch_count"], transform=self.transform
-                    )
+                    plan = self._create_whole_plan()
                 elif strategy in ("row_batch_column_inplace", "row_batch_cross_batch_columns"):
                     plan = _SeparableFftPlan(
-                        semantics["dimensions"],
-                        semantics["batch_count"],
+                        definition.dimensions,
+                        definition.batch_count,
                         cross_batch=strategy == "row_batch_cross_batch_columns",
                     )
                 elif strategy == "whole_transform_store_scale":
                     from taichi_forge.hardware._fft_lto import _CufftStoreScalePlan
 
                     plan = _CufftStoreScalePlan.prepare(
-                        semantics["dimensions"],
-                        semantics["batch_count"],
+                        definition.dimensions,
+                        definition.batch_count,
                         self.output_scale,
                         expected=self._preparation[strategy]["callback"],
                     )
@@ -218,16 +224,10 @@ class _FftPlanCatalog(_FftDescription):
             from taichi_forge.hardware._fft_kernels import output_scale_kernel
             from taichi_forge.types.primitive_types import f32
 
-            semantics = self.semantics
-            rank = len(self._shape(output=True))
+            shape = self._shape(output=True)
             builder.dispatch(
-                output_scale_kernel(
-                    tuple(semantics["dimensions"]),
-                    semantics["batch_count"],
-                    self.output_scale,
-                    transform=self.transform,
-                ),
-                Arg(ArgKind.NDARRAY, self.output, f32, ndim=rank),
+                output_scale_kernel(shape, self.output_scale),
+                Arg(ArgKind.NDARRAY, self.output, f32, ndim=len(shape)),
             )
 
 
@@ -260,7 +260,6 @@ class _FftCaptureDescription(_CudaGraphCaptureRecipe):
         from taichi_forge.graph._graph import Arg, ArgKind
         from taichi_forge.types.primitive_types import f32
 
-        semantics = self._source.semantics
         arguments = [
             Arg(ArgKind.NDARRAY, self._source.input, f32, ndim=len(self._source._shape())),
             Arg(ArgKind.NDARRAY, self._source.output, f32, ndim=len(self._source._shape(output=True))),
@@ -321,6 +320,7 @@ def _fft_physical_id(source, strategy):
 
 class _FftRecording(CufftRecording):
     _graph_binding_frame_capture_safe = True
+    graph_publish_time_binding_validation_stable = True
 
     def __init__(self, source, strategy, plan):
         super().__init__(
@@ -348,6 +348,15 @@ class _FftRecording(CufftRecording):
     def _freeze_graph_recipe_source(self):
         return _FrozenFftSource(self._graph_fft_source, self._graph_fft_strategy)
 
+    def validate_graph_bindings(self, bindings):
+        # Native capture checks the scalar counts. Also check the batch and
+        # transform axes when publishing a binding, before any scale dispatch.
+        source, destination = bindings[self.input], bindings[self.output]
+        self.plan._validate_array(source, self.input, self.plan.input_shape)
+        self.plan._validate_array(destination, self.output, self.plan.output_shape)
+        if source is destination:
+            raise TaichiRuntimeError("Graph FFT requires distinct input and output arrays")
+
     def _export_aot(self, context):
         source, strategy = self._graph_fft_source, self._graph_fft_strategy
         self.validate_graph_lifetime()
@@ -366,6 +375,10 @@ class _FftRecording(CufftRecording):
                     alignment=4,
                 )
             )
+        context.binding_constraints.append(
+            dict(kind="disjoint", left=context.binding(self.input), right=context.binding(self.output))
+        )
+        context.reconstructed_binding_validators.add(id(self))
         if strategy == "whole_transform":
             return super()._export_aot(context, expected_workspace_bytes=workspace)
         if strategy == "whole_transform_store_scale":
@@ -437,18 +450,15 @@ class _FftRecording(CufftRecording):
 
 
 class FftOperation(_FftDescription, NativeGraphNode):
-    """A compact batched 2D f32 transform with explicit tolerances.
+    """A compact batched 1D, 2D or 3D CUDA f32 transform with explicit tolerances.
 
-    C2C input and output are distinct scalar f32 arrays shaped (H, W, 2), or
-    (batch, H, W, 2) when batch > 1. The last axis is [real, imaginary].
-    By default both directions are unnormalized: inverse(forward(x)) = H * W * x.
-    Explicit output_scale is rounded to finite f32 and applied after the FFT;
-    output_scale=1/(H*W) therefore describes a normalized inverse transform.
-    Only CUDA is currently implemented. Values/qualification are caller-owned.
-    R2C uses real (H,W) input and (H,W//2+1,2) half-spectrum output; C2R
-    reverses those shapes and overwrites its Hermitian half-spectrum input.
-    Add the batch axis for batch > 1. Real plans currently use whole-transform
-    execution, composable with Graph binding frames, not C2C decompositions.
+    Input and output are distinct scalar f32 arrays. For dimensions (*D, N),
+    C2C uses (*D, N, 2) with a final [real, imaginary] axis. R2C maps
+    (*D, N) to (*D, N // 2 + 1, 2). C2R reverses those shapes and overwrites
+    its Hermitian half-spectrum input. Prepend batch_count only when it exceeds 1.
+    Both directions are unnormalized by default. The explicit output_scale is
+    rounded to finite f32 and applied after the FFT. Use 1 / math.prod(dimensions)
+    for a normalized inverse. Values and qualification are caller-owned.
     """
 
     def __init__(
@@ -466,10 +476,11 @@ class FftOperation(_FftDescription, NativeGraphNode):
         output_scale=1.0,
     ):
         dimensions = _positive_int_tuple(dimensions, "FFT dimensions")
-        batch_count = _positive_int(batch_count, "FFT batch_count")
-        if len(dimensions) != 2:
-            raise ValueError("Graph FFT currently requires exactly two transform dimensions")
-        _transform_value(transform)
+        if len(dimensions) > 3:
+            raise ValueError("Graph FFT requires rank 1, 2 or 3")
+        # Capture the same compact shape facts as the hardware plan even for
+        # plan-free restoration, without retaining a vendor handle.
+        self._plan_definition = _CufftPlanDefinition.normalize(dimensions, batch_count, transform, None, None)
         direction, _ = _resolve_direction(transform, direction)
         if any(not isinstance(name, str) or not name for name in (input, output)) or input == output:
             raise ValueError("Graph FFT needs two distinct nonempty binding names")
@@ -491,6 +502,10 @@ class FftOperation(_FftDescription, NativeGraphNode):
             raise ValueError("Graph FFT output_scale must be representable as finite f32") from exc
         if not math.isfinite(output_scale):
             raise ValueError("Graph FFT output_scale must be finite")
+        # The separate scaling kernel flattens every output lane into one
+        # signed i32 ndrange. This includes batches and any complex lanes.
+        if output_scale != 1.0 and self._plan_definition.output_storage_scalars > 2**31 - 1:
+            raise ValueError("Graph FFT output_scale requires at most 2**31-1 output scalars")
         self._semantics_json = _canonical_json(
             {
                 "operation": "fft_transform",
@@ -538,7 +553,7 @@ class FftOperation(_FftDescription, NativeGraphNode):
             self._catalog = _FftPlanCatalog(self)
             return
         started = time.perf_counter()
-        plan = CufftPlanND(dimensions, batch_count=batch_count, transform=transform)
+        plan = self._create_whole_plan()
         self._plans["whole_transform"] = plan
         self._component_json = _canonical_json(plan._retained_identity.to_dict()["provider_scope"])
         self._preparation["whole_transform"] = {
@@ -631,8 +646,8 @@ class FftOperation(_FftDescription, NativeGraphNode):
             raise TaichiRuntimeError("FFT operation has been closed")
         if not isinstance(lto_callbacks, bool):
             raise TypeError("lto_callbacks must be bool")
-        if lto_callbacks and self.transform != "c2c":
-            raise ValueError("Real FFT does not support the C2C LTO store callback")
+        if lto_callbacks and not self.is_2d_c2c:
+            raise ValueError("The 2D C2C LTO store callback requires a two-dimensional complex FFT")
         if not lto_callbacks and (nvrtc_library is not None or nvjitlink_library is not None):
             raise ValueError("JIT libraries require explicit lto_callbacks=True")
         if lto_callbacks and self.output_scale == 1.0:
@@ -643,25 +658,25 @@ class FftOperation(_FftDescription, NativeGraphNode):
             return self.preparation_report()
         baseline = self._plans["whole_transform"]
         baseline._validate_lifetime()
-        if self.transform != "c2c":
-            # A real physical plan is useful without inventing another named
-            # algorithm: enclosing Graph executor recipes remain searchable.
+        if not self.is_2d_c2c:
+            # Whole-plan transforms still participate in enclosing Graph recipes.
             return self.preparation_report()
+        definition = self._plan_definition
         info = baseline._runtime_prog._cuda_cufft_plan_memory_statistics(baseline._handle)
         if "separable" not in info:
             raise TaichiRuntimeError("Separable FFT plans are unavailable in this native runtime")
         strategies = ["row_batch_column_inplace"]
         if hasattr(baseline._runtime_prog, "_create_cuda_cufft_cross_batch_plan") and (
-            self.semantics["batch_count"],
-            self.semantics["dimensions"][1],
+            definition.batch_count,
+            definition.dimensions[1],
         ) != (1, 1):
             strategies.append("row_batch_cross_batch_columns")
         for strategy in strategies:
             if strategy not in self._plans:
                 started = time.perf_counter()
                 plan = _SeparableFftPlan(
-                    tuple(self.semantics["dimensions"]),
-                    self.semantics["batch_count"],
+                    definition.dimensions,
+                    definition.batch_count,
                     cross_batch=strategy == "row_batch_cross_batch_columns",
                 )
                 self._plans[strategy] = plan
@@ -675,8 +690,8 @@ class FftOperation(_FftDescription, NativeGraphNode):
 
             started = time.perf_counter()
             plan = _CufftStoreScalePlan.prepare(
-                tuple(self.semantics["dimensions"]),
-                self.semantics["batch_count"],
+                definition.dimensions,
+                definition.batch_count,
                 self.output_scale,
                 nvrtc_library=nvrtc_library,
                 nvjitlink_library=nvjitlink_library,
@@ -724,11 +739,17 @@ def record_fft(
     preparation=None,
     output_scale=1.0,
 ):
-    """Describe a 2D C2C/R2C/C2R FFT with explicit output_scale (default 1).
+    """Describe a compact 1D, 2D or 3D CUDA FFT with explicit output_scale (default 1).
 
+    Pass a sequence of transform extents, e.g. (N,) or (D, H, W). A batch
+    axis precedes those extents only when batch_count > 1. Complex values
+    use a trailing pair of f32 scalars. R2C halves only the last transform
+    extent to N // 2 + 1. Use output_scale=1 / math.prod(dimensions) for
+    normalized inverse transforms. Non-unit scales require at most 2**31-1
+    output scalars across the entire batch.
     C2R is inverse, overwrites its input, and requires a valid Hermitian
-    half-spectrum. Real transforms use the whole plan; the existing Graph
-    executor recipes can still optimize its enclosing dataflow.
+    half-spectrum. Only 2D C2C has decomposition and LTO candidates.
+    Whole plans still participate in enclosing Graph executor recipes.
 
     Call operation.prepare() before using the explicit FftRecipeProvider.
     Alternatively, pass a prior operation.preparation_artifact() as preparation

@@ -27,32 +27,36 @@ def case_info(case):
         "forward": ((5, 7), 2, 0.25),
         "inverse": ((8, 8), 1, -0.125),
         "real": ((3, 5), 2, 0.5),
+        "forward_1d": ((11,), 2, 0.25),
+        "real_3d": ((2, 3, 5), 2, 0.5),
     }[case]
+    real = case.startswith("real")
     prefix = (batch,) if batch > 1 else ()
-    input_shape = (*prefix, *dimensions, *((2,) if case != "real" else ()))
-    output_shape = (*prefix, dimensions[0], dimensions[1] // 2 + 1 if case == "real" else dimensions[1], 2)
+    input_shape = (*prefix, *dimensions) if real else (*prefix, *dimensions, 2)
+    width = dimensions[-1] // 2 + 1 if real else dimensions[-1]
+    output_shape = (*prefix, *dimensions[:-1], width, 2)
     shapes = dict(
         x=input_shape, dx=input_shape, y=output_shape, dy=output_shape, adjoint=output_shape, loss=(1,), dloss=(1,)
     )
-    return dimensions, batch, scale, shapes
+    return dimensions, batch, scale, real, shapes
 
 
 def reference(case, values):
     case = case.removeprefix("callback_")
-    dims, batch, scale, _ = case_info(case)
+    dims, batch, scale, real, _ = case_info(case)
     count = math.prod(dims)
     spectrum, derivative = [], []
     for b in range(batch):
-        if case == "real":
+        if real:
             signal = [complex(x) for x in values[b * count : (b + 1) * count]]
         else:
             signal = [complex(values[i], values[i + 1]) for i in range(2 * b * count, 2 * (b + 1) * count, 2)]
         transformed = dft([z.conjugate() for z in signal] if case == "inverse" else signal, dims)
         for index in range(count):
             column = index % dims[-1]
-            if case == "real" and column > dims[-1] // 2:
+            if real and column > dims[-1] // 2:
                 continue
-            weight = 2 if case == "real" and column != 0 and 2 * column != dims[-1] else 1
+            weight = 2 if real and column != 0 and 2 * column != dims[-1] else 1
             re, im = transformed[2 * index : 2 * index + 2]
             pair = (scale * re, scale * (-im if case == "inverse" else im))
             spectrum.extend(pair)
@@ -85,13 +89,13 @@ def main(mode, artifact, case):
         # Unselected dependency locations must not trigger library loading.
         runtime.configure_library("unused", "absent-unselected-library.dll")
         module = runtime.load_module(artifact)
-        _, _, _, shapes = case_info(case)
+        dimensions, _, _, real, shapes = case_info(case)
         strategies = (
             ("whole_transform_store_scale",)
             if callback
             else (
                 ("whole_transform",)
-                if case == "real"
+                if real or len(dimensions) != 2
                 else ("whole_transform", "row_batch_column_inplace", "row_batch_cross_batch_columns")
             )
         )
@@ -152,7 +156,7 @@ def main(mode, artifact, case):
                 # Already prepared owners retain library/code leases.
             wrong_shape = runtime.ndarray("f32", math.prod(shapes["x"]))
             raises(lambda: module.prepare_execution(strategy, dict(arrays, x=wrong_shape)))
-            if case != "real":
+            if not real:
                 raises(lambda: module.prepare_execution(strategy, dict(arrays, y=arrays["x"])))
             assert read(arrays["loss"]) == [-99]
             for factor in (1, -0.5, 0):

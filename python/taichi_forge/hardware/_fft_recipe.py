@@ -46,9 +46,8 @@ class FftRecipeProvider(GraphRuntimeFragmentProvider):
     def fragments(self, definition):
         fragments = []
         for path, region_id, source, _ in _sources(definition):
-            if source.transform != "c2c":
-                # Real regions already lower through the complete baseline and
-                # enclosing executor. Do not invent another FFT algorithm axis.
+            if not source.is_2d_c2c:
+                # The complete baseline handles every whole-plan-only region.
                 continue
             strategy = "row_batch_column_inplace"
             prepared = source.preparation_report()
@@ -61,12 +60,13 @@ class FftRecipeProvider(GraphRuntimeFragmentProvider):
             for strategy in prepared:
                 if strategy == "whole_transform":
                     continue
+                config = source.physical_config(strategy)
                 task = GraphFragmentTask.create(
                     f"{path}:{strategy}",
                     "retained_fft_transform",
                     physical={
                         "semantic_contract": source.semantics,
-                        "config": source.physical_config(strategy),
+                        "config": config,
                         "component": source.component,
                         "workspace_bytes": prepared[strategy]["workspace_bytes"],
                         "vendor_internal_kernel_topology": "unknown",
@@ -89,7 +89,7 @@ class FftRecipeProvider(GraphRuntimeFragmentProvider):
                             depends_on=(task.task_id,),
                             physical={
                                 "scale": source.output_scale,
-                                "lowering": "forge_f32_scale_kernel_v1",
+                                "lowering": config["postprocess"],
                             },
                         )
                     )
@@ -124,19 +124,27 @@ class FftRecipeProvider(GraphRuntimeFragmentProvider):
 
     def explain_discovery(self, definition):
         sources = tuple(_sources(definition))
-        count = sum(source.transform == "c2c" for _, _, source, _ in sources)
+        count = sum(source.is_2d_c2c for _, _, source, _ in sources)
+        real = sum(source.transform != "c2c" for _, _, source, _ in sources)
+        whole_c2c = len(sources) - count - real
+        if count:
+            reason = "prepared_batched_2d_sources"
+        elif whole_c2c:
+            reason = "whole_plan_with_enclosing_executor"
+        elif real:
+            reason = "real_whole_plan_with_enclosing_executor"
+        else:
+            reason = "no_frozen_fft_semantic_source"
         return {
             "source": "provider_declared_not_measured",
             "semantic_source_count": len(sources),
             "c2c_decomposition_source_count": count,
-            "real_whole_plan_source_count": len(sources) - count,
+            "c2c_whole_plan_only_source_count": whole_c2c,
+            "real_whole_plan_source_count": real,
             "real_plan_scope": "whole-transform baseline and enclosing Graph executor; no C2C decomposition/callback",
-            "reason": (
-                "prepared_batched_2d_sources" if count else
-                ("real_whole_plan_with_enclosing_executor" if sources else "no_frozen_fft_semantic_source")
-            ),
+            "reason": reason,
             "semantic_api": "ti.linalg.record_fft",
-            "scope": "CUDA complex-f32, compact batched 2D, prepared or imported expected facts",
+            "scope": "CUDA compact batched f32 FFTs of rank 1-3, with alternative plans for 2D C2C only",
         }
 
     def describe(self, definition, fragment_key):

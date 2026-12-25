@@ -15,7 +15,9 @@ from tests import test_utils
 from tests.python.aot.libraries.aot_fft_recipe_probe import case_info, reference
 
 
-@pytest.mark.parametrize("case", ("forward", "inverse", "real", "callback_forward", "callback_inverse"))
+@pytest.mark.parametrize(
+    "case", ("forward", "inverse", "real", "forward_1d", "real_3d", "callback_forward", "callback_inverse")
+)
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_selected_fft_export_and_adjoints(case, tmp_path, monkeypatch):
     from taichi_forge.hardware import _fft_lto
@@ -35,8 +37,7 @@ def test_selected_fft_export_and_adjoints(case, tmp_path, monkeypatch):
         monkeypatch.setattr(
             _fft_lto, "_library", lambda *_args, **_kwargs: pytest.fail("plain FFT loaded a JIT compiler")
         )
-    dimensions, batch, scale, shapes = case_info(case)
-    real = case == "real"
+    dimensions, batch, scale, real, shapes = case_info(case)
     width = dimensions[-1]
     axis = len(shapes["y"]) - 2
     forward = ti.linalg.record_fft(
@@ -141,7 +142,7 @@ def test_selected_fft_export_and_adjoints(case, tmp_path, monkeypatch):
         return result
 
     selected, aot_selected = recipes(definition), recipes(aot_definition)
-    assert len(selected) == (1 if real or callback else 3)
+    assert len(selected) == (1 if real or callback or len(dimensions) != 2 else 3)
     module = ti.aot.Module()
     for strategy, recipe in selected.items():
         with aot_definition.materialize(aot_selected[strategy], providers=providers) as product:
@@ -154,6 +155,8 @@ def test_selected_fft_export_and_adjoints(case, tmp_path, monkeypatch):
                     assert plan.data_entries == (resource["data"],)
                     continue
                 params = resource["parameters"]
+                assert params["dimensions"] == list(dimensions)
+                assert params["batch_count"] == batch
                 if callback:
                     assert params["store_callback"]["format"] == "cufft-store-scale-lto-v1"
                     assert "path" not in json.dumps(params)
