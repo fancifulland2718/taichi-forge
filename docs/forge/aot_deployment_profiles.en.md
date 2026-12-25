@@ -226,12 +226,26 @@ The following boundaries apply to `ti.aot.export_package`.
 | --- | --- | --- |
 | Public kernels | Scalars, vectors, matrices, structs and ndarrays | Specify array element types and ranks. Component capture excludes autodiff and gradient-bearing array arguments |
 | Graphics resources | Sampled textures, storage images and acceleration structures | Declare target capabilities. Ray queries require device support |
-| Helpers | Explicit `@ti.real_func` and eligible typed helpers | Direct real function parameters accept values and whole ndarrays. Some kernel resources cannot be passed directly to a helper |
+| Helpers | Explicit `@ti.real_func` and eligible typed helpers | Pass values, whole ndarrays, sampled textures, storage images and acceleration structures. Keep texture collections at the kernel boundary |
 | Graphs and instances | Record and replay exported entries, update live arguments and create multiple models from a package | Respect instance bindings and lifetimes. Bound static choices at export |
 | Incremental exports | Whole package reuse and eligible entry object reuse with offline caching | Sources, resource contracts, targets and compiler configuration affect reuse. Shader fragment sharing alone does not guarantee that all callers survive a helper body edit |
 
-Produce lowers `@ti.real_func`
-calls with values and whole ndarray arguments. Helpers can use conditionals,
+Vulkan JIT and device packages support `ti.types.texture`, `ti.types.rw_texture`
+and `ti.types.acceleration_structure` arguments to `@ti.real_func`. Nested calls
+follow the actual kernel bindings. Match the dimensions, format and mip level
+of storage images. A single binding cannot combine comparison sampling and
+ordinary filtered sampling. The device must support the graphics features used.
+
+With `build_cache` and offline caching enabled, an entry with one identifiable
+pure scalar `@ti.real_func` can reuse its caller after a body edit. Produce
+compiles the changed function once per compilation policy, checks the ABI,
+retains caller constants and validates each linked shader. Comment-only edits
+can reuse the published function object. Changed signatures or resource
+contracts, inlined calls, ambiguous dependencies and unavailable cache objects
+can require a rebuild of the affected entries. Deployment remains independent
+of the producer cache.
+
+Helpers can use conditionals,
 serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
 stores and supported atomics. Nested calls preserve the caller's descriptor
 paths. Distinct paths can require separate SPIR-V functions for one helper.
@@ -245,7 +259,7 @@ below. Each caller extracts its callee's result type. Recursive calls may
 reorder or alias whole ndarrays, as in `return walk(b, b, n - 1)`. Only
 reachable binding states are generated. Each retains its shapes and access
 effects. To bound shader growth, one recursive expansion admits at most
-1 + N² states for a function with N array parameters. The shader contains no recursive calls.
+1 + N² states for a function with N descriptor parameters. The shader contains no recursive calls.
 
 Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
 when each level combines one `i32` result with a scalar parameter or constant
@@ -361,7 +375,13 @@ node, a fixed-capacity hash table or a dynamic list. For example, use
 `self.table = ti.root.hash(ti.i, 64, capacity=8)` with a field of shape
 `(64,)`, or `self.queue = ti.root.dynamic(ti.i, 16, chunk_size=4)` with a
 field of shape `(16,)`. Use constants or positive integer `scope.static`
-choices for these extents and numeric literals for capacity options.
+choices for these extents. The integer options `capacity`, `expected_active`,
+`max_active` and `chunk_size` also accept expressions over these choices.
+For example, declare `scope.static("slots", choices=(64, 256))` and use
+`capacity=self.slots`. Pick the options for the model and target device.
+Each storage group selects layouts only for its own dependencies. Table masks
+and list strides are compiled into the shader, so use static choices for them
+and keep `hash_load_factor` a numeric literal.
 The list length and hash occupancy are instance state. Calling
 `ti.append(self.queue, [], value)` or `ti.length(self.queue, [])` captures
 the owning field group even without indexing a field. Synchronization
