@@ -37,6 +37,10 @@ def test_aot_cuda_rejects_unqualified_sampler_options():
         with runtime.native_resource("image", "sampled", parameters=dict(params, sampler=sampler)):
             pass
         for invalid, message in (
+            (dict(max_anisotropy=17), "max_anisotropy"),
+            (dict(max_anisotropy=1.5), "max_anisotropy"),
+            (dict(max_anisotropy=1.00000001), "max_anisotropy"),
+            (dict(max_anisotropy=2, min_filter="nearest", mag_filter="nearest"), "linear min and mag"),
             (dict(min_filter="nearest", mag_filter="linear"), "matching min and mag"),
             (dict(max_lod=-1.0), "max_lod"),
             (dict(min_lod=0.75, max_lod=0.5), "min_lod"),

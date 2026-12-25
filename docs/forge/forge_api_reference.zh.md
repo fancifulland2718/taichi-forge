@@ -341,16 +341,27 @@ for level in range(height.mip_levels):
 采样器先将 LOD 限制在设定区间及可用层级内，默认选择最近一级。
 整数 fetch 忽略采样器，CUDA 对未分配的层号返回零。坐标应在所选层范围内。
 支持 1、2、4 通道的 f16/f32 或归一化 u8/u16，要求 min/mag 过滤方式相同。
-单级纹理沿用基础采样器。LOD 偏置、比较、各向异性和最小值或最大值归约仍要求 Vulkan。
+单级纹理沿用基础采样器。LOD 偏置、比较和最小值或最大值归约仍要求 Vulkan。
 运行 `python -m taichi_forge.examples.graph.cuda_texture_mips` 可观察非零级更新后的原图重放。
 
-Vulkan kernel 内可调用 `grid.sample_grad(uv, duvdx, duvdy)` 指定二维采样 footprint。
-三个参数均为长度二的 f32 vector；梯度单位是每个输出采样点对应的 normalized UV 变化，
-轴顺序与 `uv` 一致。应用负责提供梯度，Forge 不推断屏幕导数。二维 `TextureCollection`
-成员同样支持该方法。各向异性 footprint 使用显式梯度；已有 LOD 时使用 `sample_lod(uv, lod)`。
+CUDA 和 Vulkan 内核可调用 `grid.sample_grad(uv, duvdx, duvdy)` 指定二维采样足迹。
+三个参数均为长度为二的 f32 向量。梯度表示每移动一个输出采样点时归一化 UV 的变化，
+轴顺序与 `uv` 一致。应用负责提供两个方向的梯度。Vulkan 的二维 `TextureCollection`
+成员同样支持该方法。各向异性足迹使用显式梯度。已有 LOD 时可用 `sample_lod(uv, lod)`。
 采样前须填充所有可能访问的 mip。Vulkan 按其
 [LOD operation](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-level-of-detail-operation)
 对显式或梯度推导的 LOD 应用 sampler bias 和上下限。过滤/LOD 要求属于画质语义，优化器不得擅自降低。
+
+CUDA 二维多级纹理可通过 `SamplerConfig(max_anisotropy=8)` 开启各向异性过滤。
+默认值 1 表示关闭。开启时，CUDA 接受 2 到 16 的整数上限，min/mag 均须使用线性过滤。
+若驱动无法通过 `cuTexObjectGetTextureDesc` 原值回读上限和过滤模式，创建纹理会失败。
+硬件根据足迹决定实际采样方式，相邻上限可能得到相同结果。单个 LOD 值不携带方向。
+
+运行 `python -m taichi_forge.examples.graph.texture_grad` 体验 CUDA 示例。
+支持 8 倍各向异性过滤的 Vulkan 设备可加 `--vulkan`，加 `--isotropic` 可对照默认采样器。
+在 64 × 32 的纹理上，两组梯度 `(8/64, 0)` 和 `(0, 1/32)` 让采样区域横跨竖条纹。
+改为 `(1/64, 0)` 和 `(0, 8/32)` 后，采样区域沿条纹延伸。示例还在同一绑定图中更新
+第一级的局部区域。固定 2 × 2 足迹时，采样值随写入内容变化，区域外相邻纹素的精确读数保持不变。
 
 `ti.hardware.image.VulkanImageRegion(mip_level=N)` 为显式 buffer/image copy 或 blit 选择层级；
 省略 extent 时使用该级剩余范围，不是基础层尺寸。不带 region 的 copy 和 `from_ndarray()` /

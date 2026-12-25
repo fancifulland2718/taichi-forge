@@ -414,20 +414,35 @@ The default mip filter picks the nearest level. Integer fetch ignores the
 sampler and returns zero for an unallocated CUDA level. Use in-range indices.
 CUDA supports one, two or four f16/f32 or normalized u8/u16 channels and
 requires matching min/mag filters. Single levels retain the basic sampler.
-LOD bias, comparison, anisotropy and min/max reduction require Vulkan.
+LOD bias, comparison and min/max reduction require Vulkan.
 Run `python -m taichi_forge.examples.graph.cuda_texture_mips` to update a
 nonzero level and replay a bound Graph.
 
-Inside a Vulkan kernel, `grid.sample_grad(uv, duvdx, duvdy)` supplies an explicit
-2D footprint. All three arguments are f32 vectors of length two; gradients are
+Inside a CUDA or Vulkan kernel, `grid.sample_grad(uv, duvdx, duvdy)` supplies an explicit
+2D footprint. All three arguments are f32 vectors of length two. Gradients are
 in normalized UV units per output sample, with the same axis order as `uv`.
-The application computes gradients; Forge does not infer screen-space
-derivatives. This method also works on a 2D `TextureCollection` member.
+The application supplies both derivatives. On Vulkan this method also works
+on a 2D `TextureCollection` member.
 Use explicit gradients for anisotropic footprints, or `sample_lod(uv, lod)`
 when the application already has an LOD. Populate all potentially accessed
 mips before sampling. Vulkan applies sampler bias and clamps to either the
 explicit or gradient-derived LOD, as defined by its
 [LOD operation](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-level-of-detail-operation).
+
+For a CUDA 2D mip chain, set `SamplerConfig(max_anisotropy=8)` to allow
+directional filtering. The default is 1 (off). CUDA accepts integer limits
+from 2 to 16 with linear min/mag filters. Creation fails if the driver
+cannot return the requested limit and filters via `cuTexObjectGetTextureDesc`.
+The hardware chooses the sample pattern for each footprint. Adjacent limits
+can give the same result. A scalar LOD alone carries no orientation.
+
+Run `python -m taichi_forge.examples.graph.texture_grad` on CUDA, or add
+`--vulkan` on a Vulkan device supporting 8x anisotropy. Add `--isotropic`
+for the default sampler. On a 64 × 32 image, derivatives `(8/64, 0)` and
+`(0, 1/32)` span a vertical stripe horizontally. Changing them to
+`(1/64, 0)` and `(0, 8/32)` follows the stripe. The same bound Graph also
+updates a patch on level one. At fixed 2 × 2 footprint, the sample follows
+the patch while an exact fetch next to it stays unchanged.
 Filter/LOD requirements are quality semantics, not
 parameters an optimizer may lower without caller consent.
 

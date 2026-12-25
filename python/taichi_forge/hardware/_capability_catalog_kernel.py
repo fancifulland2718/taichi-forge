@@ -79,6 +79,7 @@ def kernel_intrinsic_operations(_operation):
             layouts=("cuda_array",),
             numeric_contracts=(
                 "sample_lod:normalized_coords_explicit_lod_vec4_f32",
+                "sample_grad:explicit_gradients_2d_vec4_f32",
                 "fetch:integer_texel_coords_vec4_f32",
             ),
             deterministic=False,
@@ -96,6 +97,7 @@ def kernel_intrinsic_operations(_operation):
                 "Formats that cannot satisfy the existing vec4-f32 sampled contract fail before CUDA array allocation.",
                 "Cached CUDA Graph capture retains sampled texture generations; content uploads preserve the object and replacement uses a bounded executable slot. Capable runtimes also expose immutable binding-frame recipes with preparation-only parameter uploads and retained sampled resources.",
                 "Forge does not silently replace ndarray loads. AOT sampled images use explicit reconstruction or borrow the existing owner. Downstream kernel gradients do not differentiate texture sampling.",
+                "sample_grad takes two normalized 2D UV derivatives. Optional anisotropy requires 2D mip chains, linear min/mag filters, an integer limit from 2 to 16 and CUDA texture descriptor readback.",
             ),
         ),
         _operation(

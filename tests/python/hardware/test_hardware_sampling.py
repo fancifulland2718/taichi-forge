@@ -158,6 +158,16 @@ def test_cuda_mip_filter_and_lod_clamps_leave_fetch_exact():
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_rejects_extended_sampler_state_instead_of_ignoring_it():
     with pytest.raises(RuntimeError, match="basic sampler"):
+        ti.Texture(ti.Format.r32f, (4, 4), sampler=_config(max_anisotropy=2))
+    for ratio in (1.00000001, 1.5):
+        with pytest.raises(ValueError, match="max_anisotropy"):
+            ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2, sampler=_config(max_anisotropy=ratio))
+    with pytest.raises(RuntimeError, match="max_anisotropy"):
+        ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2, sampler=_config(max_anisotropy=17))
+    with pytest.raises(RuntimeError, match="linear min and mag"):
+        nearest = _config(max_anisotropy=2, min_filter="nearest", mag_filter="nearest")
+        ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2, sampler=nearest)
+    with pytest.raises(RuntimeError, match="basic sampler"):
         ti.Texture(ti.Format.r32f, (4, 4), sampler=_config(mip_filter="linear"))
     with pytest.raises(RuntimeError, match="basic sampler"):
         ti.Texture(ti.Format.depth32f, (4, 4), sampler=_config(compare_op="less"))
@@ -211,7 +221,7 @@ def test_vulkan_sample_grad_non_square_collection_and_graph_updates():
     graph.close()
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_sample_grad_rejects_invalid_derivative_shape_and_type():
     image = ti.Texture(ti.Format.r32f, (4, 4))
     output = ti.ndarray(ti.f32, shape=1)
@@ -226,6 +236,13 @@ def test_sample_grad_rejects_invalid_derivative_shape_and_type():
                    result: ti.types.ndarray(dtype=ti.f32, ndim=1)):
         result[0] = texture.sample_grad(ti.Vector([0.5, 0.5]), ti.Vector([1, 0]), ti.Vector([0, 1])).x
 
+    @ti.kernel
+    def wrong_dimension(texture: ti.types.texture(1), result: ti.types.ndarray(ti.f32, 1)):
+        uv = ti.Vector([0.5, 0.5])
+        result[0] = texture.sample_grad(uv, uv, uv).x
+
+    with pytest.raises(ti.TaichiCompilationError, match="2D texture"):
+        wrong_dimension(ti.Texture(ti.Format.r32f, (4,)), output)
     with pytest.raises(ti.TaichiCompilationError, match="three 2-component"):
         wrong_shape(image, output)
     with pytest.raises(ti.TaichiCompilationError, match="must be f32"):

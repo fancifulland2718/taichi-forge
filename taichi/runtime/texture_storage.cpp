@@ -134,10 +134,17 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
               "CUDA mip chains require a 2D sampled image");
   TI_ERROR_IF(!multi && sampler.has_extended_sampling(),
               "Single-level CUDA textures require basic sampler state");
-  TI_ERROR_IF(sampler.lod_bias != 0 || sampler.max_anisotropy != 1 ||
+  TI_ERROR_IF(sampler.lod_bias != 0 ||
                   sampler.reduction_mode != 0 || sampler.compare_op != -1,
-              "CUDA mip chains do not support LOD bias, anisotropy, "
+              "CUDA mip chains do not support LOD bias, "
               "reduction or comparison samplers");
+  const float ratio = sampler.max_anisotropy;
+  TI_ERROR_IF(!std::isfinite(ratio) || ratio < 1 || ratio > 16 ||
+                  std::trunc(ratio) != ratio,
+              "CUDA max_anisotropy must be an integer in [1, 16]");
+  TI_ERROR_IF(ratio > 1 && (sampler.min_filter != ImageFilter::linear ||
+                           sampler.mag_filter != ImageFilter::linear),
+              "CUDA anisotropy requires linear min and mag filters");
   TI_ERROR_IF(!std::isfinite(sampler.min_lod) ||
                   !std::isfinite(sampler.max_lod) || sampler.min_lod < 0 ||
                   (sampler.max_lod != -1 && sampler.max_lod < sampler.min_lod),
@@ -162,6 +169,8 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
   auto &driver = CUDADriver::get_instance();
   TI_ERROR_IF(driver.get_provider() != CUDADriverProvider::nvidia_cuda,
               "CUDA texture resources require the NVIDIA CUDA Driver provider");
+  TI_ERROR_IF(ratio > 1 && !driver.tex_object_get_texture_desc.available(),
+              "CUDA anisotropy requires cuTexObjectGetTextureDesc");
   TI_ERROR_IF(!driver.array_3d_create.available() ||
                   !driver.array_destroy.available() ||
                   !driver.tex_object_create.available() ||
@@ -201,7 +210,7 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
   texture_desc.addressMode[2] = cuda_address_mode(sampler.address_mode_w);
   texture_desc.filterMode = cuda_filter_mode(sampler.min_filter);
   texture_desc.flags = CU_TRSF_NORMALIZED_COORDINATES;
-  texture_desc.maxAnisotropy = 1;
+  texture_desc.maxAnisotropy = static_cast<unsigned int>(ratio);
   texture_desc.mipmapFilterMode = cuda_filter_mode(sampler.mip_filter);
   const float last = float(params.mip_levels - 1);
   texture_desc.minMipmapLevelClamp = std::min(last, sampler.min_lod);
@@ -232,9 +241,18 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
     }
     driver.tex_object_create(&sampled_object_, &resource_desc, &texture_desc,
                              nullptr);
+    if (ratio > 1) {
+      CUDA_TEXTURE_DESC actual{};
+      driver.tex_object_get_texture_desc(&actual, sampled_object_);
+      TI_ERROR_IF(actual.maxAnisotropy != texture_desc.maxAnisotropy ||
+                      actual.filterMode != texture_desc.filterMode ||
+                      actual.mipmapFilterMode != texture_desc.mipmapFilterMode,
+                  "CUDA driver did not retain the requested anisotropic sampler");
+    }
     if (multi || sampler.min_filter != ImageFilter::nearest) {
       // fetch must also bypass interpolation with adjacent nonfinite texels.
       texture_desc.filterMode = CU_TR_FILTER_MODE_POINT;
+      texture_desc.maxAnisotropy = 1;
       texture_desc.mipmapFilterMode = CU_TR_FILTER_MODE_POINT;
       texture_desc.minMipmapLevelClamp = 0;
       texture_desc.maxMipmapLevelClamp = last;

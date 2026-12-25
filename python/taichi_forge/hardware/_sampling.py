@@ -44,8 +44,10 @@ class SamplerConfig:
     Mip chains default to the nearest level. ``mip_filter="linear"`` interpolates
     between levels independently of the min/mag texel filters. CUDA requires
     matching min/mag filters and supports LOD clamps on mip chains.
-    LOD bias and anisotropy require Vulkan. ``max_lod=None`` leaves
-    the upper LOD unclamped; ``max_anisotropy=1`` disables anisotropy.
+    LOD bias requires Vulkan. ``max_lod=None`` leaves the upper LOD unclamped.
+    ``max_anisotropy=1`` disables anisotropy. CUDA accepts integer limits
+    from 2 to 16 for 2D mip chains with linear min/mag filters and driver
+    descriptor readback. Actual filtering depends on the device and footprint.
     ``Texture.fetch`` uses exact integer coordinates and ignores sampler state.
     ``compare_op`` enables reference-versus-depth comparison for a 2D Vulkan
     depth32f texture. Use ``sample_compare`` or a matching SPIR-V shadow sampler;

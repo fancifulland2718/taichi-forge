@@ -359,6 +359,8 @@ def test_capability_and_provider_queries_are_stable_and_fail_closed():
     assert cuda_texture.graph_integration == "inline"
     assert cuda_texture.shapes_or_tiles == ("1D", "2D", "3D")
     assert cuda_texture.layouts == ("cuda_array",)
+    assert "sample_grad:explicit_gradients_2d_vec4_f32" in cuda_texture.numeric_contracts
+    assert any("anisotropy" in note for note in cuda_texture.notes)
     assert "Driver API symbols" in cuda_texture.notes[0]
     assert "CUDA RW textures remain unsupported" in cuda_texture.notes[1]
     assert any("Cached CUDA Graph capture retains sampled texture generations" in note for note in cuda_texture.notes)

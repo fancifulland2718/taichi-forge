@@ -353,14 +353,17 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
   void visit(TextureOpStmt *stmt) override {
-    TI_ERROR_IF(stmt->op != TextureOpType::kSampleLod &&
+    const bool gradient = stmt->op == TextureOpType::kSampleGrad;
+    TI_ERROR_IF(!gradient && stmt->op != TextureOpType::kSampleLod &&
                     stmt->op != TextureOpType::kFetchTexel,
-                "CUDA texture lowering supports only sample_lod and fetch");
+                "CUDA texture lowering supports sample_lod, sample_grad and fetch");
     auto *texture_ptr = stmt->texture_ptr->cast<TexturePtrStmt>();
     TI_ASSERT(texture_ptr != nullptr && !texture_ptr->is_storage);
     const int dimensions = texture_ptr->dimensions;
     TI_ASSERT(dimensions >= 1 && dimensions <= 3);
-    TI_ASSERT(stmt->args.size() == static_cast<std::size_t>(dimensions + 1));
+    TI_ASSERT(!gradient || dimensions == 2);
+    TI_ASSERT(stmt->args.size() ==
+              static_cast<std::size_t>(gradient ? 6 : dimensions + 1));
     const auto texture_arg_id =
         texture_ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
     for (const auto &cached : texture_op_cache_) {
@@ -382,7 +385,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     }
 
     const bool exact = stmt->op == TextureOpType::kFetchTexel;
-    auto *lod = llvm_val[stmt->args.back()];
+    auto *lod = gradient ? nullptr : llvm_val[stmt->args.back()];
     llvm::Value *valid_level = nullptr;
     llvm::Value *level = nullptr;
     if (exact) {
@@ -402,15 +405,23 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       valid_level = builder->CreateICmpULT(lod, word(CudaTextureWord::levels));
       level = builder->CreateSelect(valid_level, lod, builder->getInt32(0));
       lod = builder->CreateUIToFP(level, f32_type);
-    } else if (lod->getType()->isIntegerTy(32)) {
-      lod = builder->CreateSIToFP(lod, f32_type);
-    } else {
+    } else if (!gradient) {
+      if (lod->getType()->isIntegerTy(32))
+        lod = builder->CreateSIToFP(lod, f32_type);
       TI_ERROR_IF(lod->getType() != f32_type,
                   "CUDA sample_lod requires f32 or i32 LOD");
     }
     std::vector<llvm::Type *> input_types{i64_type};
     std::vector<llvm::Value *> inputs{handle};
     std::string constraints{"=f,=f,=f,=f,l"};
+    auto operand = [&](llvm::Value *value) {
+      TI_ERROR_IF(value->getType() != f32_type,
+                  "CUDA texture sampling requires f32 operands");
+      input_types.push_back(f32_type);
+      inputs.push_back(value);
+      constraints += ",f";
+      return fmt::format("${}", 3 + inputs.size());
+    };
     std::string coordinates;
     for (int hardware_axis = 0; hardware_axis < dimensions;
          ++hardware_axis) {
@@ -431,31 +442,36 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
                                 llvm::ConstantFP::get(f32_type, 0.5)),
             builder->CreateSIToFP(dimension, f32_type));
       }
-      input_types.push_back(coordinate->getType());
-      inputs.push_back(coordinate);
-      constraints += ",f";
       if (!coordinates.empty()) {
         coordinates += ",";
       }
-      coordinates += fmt::format("${}", 5 + hardware_axis);
+      coordinates += operand(coordinate);
     }
     if (dimensions == 3) {
       auto *padding = llvm::ConstantFP::get(f32_type, 0.0);
-      input_types.push_back(padding->getType());
-      inputs.push_back(padding);
-      constraints += ",f";
-      coordinates += "," + fmt::format("${}", 5 + dimensions);
+      coordinates += "," + operand(padding);
     }
 
-    input_types.push_back(f32_type);
-    inputs.push_back(lod);
-    constraints += ",f";
+    std::string footprint;
+    if (gradient) {
+      // Physical x is logical v. Reverse the components of *each*
+      // derivative just like UV, preserving both output directions.
+      for (int start : {2, 4}) {
+        if (!footprint.empty())
+          footprint += ", ";
+        const auto v = operand(llvm_val[stmt->args[start + 1]]);
+        const auto u = operand(llvm_val[stmt->args[start]]);
+        footprint += "{" + v + "," + u + "}";
+      }
+    } else {
+      footprint = operand(lod);
+    }
     const char *geometry =
         dimensions == 1 ? "1d" : dimensions == 2 ? "2d" : "3d";
     std::string assembly =
-        "{\n\ttex.level." + std::string(geometry) + ".v4.f32.f32 " +
-        "{$0,$1,$2,$3}, [$4, {" + coordinates + "}], $" +
-        std::to_string(3 + inputs.size()) + ";\n}";
+        std::string("{\n\ttex.") + (gradient ? "grad." : "level.") +
+        geometry + ".v4.f32.f32 {$0,$1,$2,$3}, [$4, {" + coordinates +
+        "}], " + footprint + ";\n}";
     auto *result_type = llvm::StructType::get(
         *llvm_context, {f32_type, f32_type, f32_type, f32_type});
     auto *asm_type =

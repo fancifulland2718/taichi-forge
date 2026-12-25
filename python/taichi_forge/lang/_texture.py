@@ -58,12 +58,12 @@ class TextureSampler:
 
     @taichi_scope
     def sample_grad(self, uv, duvdx, duvdy):
-        """Sample a 2D Vulkan texture with caller-provided UV derivatives.
+        """Sample a 2D CUDA or Vulkan texture with caller-provided UV derivatives.
 
         Gradients are in normalized UV units per output pixel (or caller-defined
         sample footprint), in the same axis order as ``uv``. No screen-space
         derivatives are inferred in compute kernels. Sampler mip/LOD controls
-        and anisotropy apply; texture collections use this same operation.
+        and anisotropy apply. Vulkan texture collections use this same operation.
         """
         coordinates = (uv, duvdx, duvdy)
         for value in coordinates:
@@ -254,6 +254,10 @@ class Texture:
             raise TypeError(
                 "sampler must be a ti.hardware.sampling.SamplerConfig"
             )
+        # Check the request before conversion to the native f32 sampler.
+        # Even a fraction close to an integer must not be silently rounded.
+        if arch == _ti_core.Arch.cuda and not sampler.max_anisotropy.is_integer():
+            raise ValueError("CUDA max_anisotropy must be an integer in [1, 16]")
         self._definition = definition = TextureDefinition(fmt, arr_shape, mip_levels, sampler)
         sampler_config = definition.sampler._as_core_config()
         self.tex = self._runtime_prog.create_texture(

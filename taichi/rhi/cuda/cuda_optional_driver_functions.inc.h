@@ -17,6 +17,9 @@ PER_CUDA_OPTIONAL_FUNCTION(mipmapped_array_get_level, cuMipmappedArrayGetLevel,
                            CUarray *, CUmipmappedArray, unsigned int);
 PER_CUDA_OPTIONAL_FUNCTION(mipmapped_array_destroy, cuMipmappedArrayDestroy,
                            CUmipmappedArray);
+// Extended samplers must honor the requested filter before publication.
+PER_CUDA_OPTIONAL_FUNCTION(tex_object_get_texture_desc, cuTexObjectGetTextureDesc,
+                           CUDA_TEXTURE_DESC *, CUtexObject);
 // Needed only by relocatable PTX AOT, not by ordinary kernel launches.
 PER_CUDA_OPTIONAL_FUNCTION(module_get_global,
                            cuModuleGetGlobal_v2,

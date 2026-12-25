@@ -147,6 +147,7 @@ struct SampledImageDescription {
   ImageParams parameters;
   std::optional<NativeArrayBinding> pixels;
   bool application_initialization{false};
+  bool anisotropy_rounded{false};
 };
 // Both descriptions use the same image owner, upload operations and retirement.
 // A separate capability prevents CUDA from advertising Vulkan storage images.
@@ -807,8 +808,18 @@ void register_image_operations(NativeOperationRegistry &registry) {
       "image", "sampled", {},
       [](const liong::json::JsonValue &p) {
         const auto config = parameters(p);
-        return [config](const NativeOperationBindings &b) {
+        // CUDA accepts an integral ratio. Preserve a fractional request
+        // which would otherwise round to an integer in ImageSamplerConfig.
+        bool rounded = false;
+        if (p.obj.inner.count("sampler") &&
+            p["sampler"].obj.inner.count("max_anisotropy")) {
+          const auto &ratio = p["sampler"]["max_anisotropy"];
+          rounded = ratio.ty == liong::json::L_JSON_FLOAT &&
+                    ratio.num_float != config.sampler_config.max_anisotropy;
+        }
+        return [config, rounded](const NativeOperationBindings &b) {
           SampledImageDescription d{config};
+          d.anisotropy_rounded = rounded;
           if (b.count("pixels"))
             d.pixels = b.at("pixels").array();
           return d;
@@ -882,6 +893,9 @@ void register_image_operations(NativeOperationRegistry &registry) {
   registry.register_context_factory<SampledImageDescription>(
       Arch::cuda, NativeOperationMode::cuda_capture,
       [](NativePreparationContext &c, const SampledImageDescription &d) {
+        if (d.anisotropy_rounded)
+          throw std::invalid_argument(
+              "CUDA max_anisotropy must be an integer in [1, 16]");
         if (bool(d.parameters.usage & ImageAllocUsage::Storage))
           throw std::invalid_argument("Managed storage images require Vulkan");
         if (bool(d.parameters.usage & ImageAllocUsage::Attachment))

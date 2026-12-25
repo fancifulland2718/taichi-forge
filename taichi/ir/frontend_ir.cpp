@@ -1459,9 +1459,10 @@ void TextureOpExpression::type_check(const CompileConfig *config) {
       }
     }
   } else if (op == TextureOpType::kSampleGrad) {
-    if (config->arch != Arch::vulkan || ptr->num_dims != 2 || ptr->is_storage) {
+    if ((config->arch != Arch::vulkan && config->arch != Arch::cuda) ||
+        ptr->num_dims != 2 || ptr->is_storage) {
       ErrorEmitter(TaichiTypeError(), this,
-                   "sample_grad currently requires a 2D Vulkan sampled texture");
+                   "sample_grad requires a 2D Vulkan or CUDA sampled texture");
     }
     if (args.size() != 6) {
       ErrorEmitter(TaichiTypeError(), this,
