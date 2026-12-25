@@ -3940,6 +3940,11 @@ class TaskCodegen : public IRVisitor {
       std::vector<Value> values;
       for (auto *value : stmt->values)
         values.push_back(ir_->query_value(value->raw_name()));
+      if (tail_loop_ && tail_loop_->fold.op != spv::OpNop) {
+        TI_ASSERT(values.size() == 1 && values[0].stype.id == ir_->i32_type().id);
+        auto acc = ir_->load_variable(tail_loop_->accumulator, ir_->i32_type());
+        values[0] = ir_->make_value(tail_loop_->fold.op, ir_->i32_type(), acc, values[0]);
+      }
       size_t index = 0;
       auto result =
           compose_function_value(current_function_->ret_type, values, index);
@@ -6385,6 +6390,17 @@ class TaskCodegen : public IRVisitor {
       TI_ERROR_IF(bindings != function_descriptors_,
                   "Vulkan recursive real_func cannot switch ndarray bindings");
       TI_ASSERT(tail_loop_ && arguments.size() == tail_loop_->slots.size());
+      const auto &fold = tail_loop_->fold;
+      if (auto it = fold.operands.find(stmt); it != fold.operands.end()) {
+        auto type = ir_->i32_type();
+        auto *arg = it->second->cast<ArgLoadStmt>();
+        auto value = arg ? function_arguments_.at(arg->arg_id[0])
+                         : ir_->int_immediate_number(
+                               type, it->second->as<ConstStmt>()->val.val_int32());
+        auto slot = tail_loop_->accumulator;
+        ir_->store_variable(slot, ir_->make_value(
+                                      fold.op, type, ir_->load_variable(slot, type), value));
+      }
       // Evaluate all arguments first, including permutations such as f(b, a).
       for (size_t i = 0; i < arguments.size(); ++i)
         ir_->store_variable(tail_loop_->slots[i], arguments[i]);
@@ -6531,10 +6547,15 @@ class TaskCodegen : public IRVisitor {
     return bindings;
   }
 
-  // Vulkan shaders must have an acyclic call graph. A direct tail call
-  // needs no return stack. Prove that the suffix only forwards its results
-  // through new private temporaries, in order, with no pending operations.
-  static bool returns_call_result(FuncCallStmt *call) {
+  struct ReturnFold {
+    spv::Op op{spv::OpNop};
+    std::unordered_map<FuncCallStmt *, Stmt *> operands;
+  };
+
+  // A recursive edge may forward its results through private temporaries or
+  // combine one i32 result with an immutable scalar. All edges must use the
+  // same associative operation. Never reorder floating point or memory effects.
+  static bool returns_call_result(FuncCallStmt *call, ReturnFold &fold) {
     auto *block = call->parent;
     for (auto *parent = block->parent_stmt(); parent;
          parent = parent->parent->parent_stmt()) {
@@ -6542,48 +6563,96 @@ class TaskCodegen : public IRVisitor {
         return false;  // Cannot branch out of an enclosing SPIR-V loop.
     }
     std::unordered_map<Stmt *, int> result;
-    std::unordered_set<Stmt *> slots;
-    for (size_t i = block->locate(call) + 1; i < block->size(); ++i) {
-      auto *stmt = block->statements[i].get();
-      if (auto *slot = stmt->cast<AllocaStmt>(); slot && !slot->is_shared) {
-        slots.insert(slot);
-      } else if (auto *element = stmt->cast<GetElementStmt>()) {
-        if (element->src != call || element->index.size() != 1)
-          return false;
-        result[stmt] = element->index[0];
-      } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
-        if (!result.count(load->src))
-          return false;
-        result[stmt] = result.at(load->src);
-      } else if (auto *store = stmt->cast<LocalStoreStmt>()) {
-        if (!slots.count(store->dest) || !result.count(store->val) ||
-            store->dest->ret_type.ptr_removed() != store->val->ret_type)
-          return false;
-        result[store->dest] = result.at(store->val);
-      } else if (auto *ret = stmt->cast<ReturnStmt>()) {
-        if (ret->values.size() != call->func->rets.size())
-          return false;
-        for (size_t j = 0; j < ret->values.size(); ++j) {
-          auto value = result.find(ret->values[j]);
-          if (value == result.end() || value->second != static_cast<int>(j))
+    constexpr int combined = -1;
+    auto *start = static_cast<Stmt *>(call);
+    while (block) {
+      for (size_t i = block->locate(start) + 1; i < block->size(); ++i) {
+        auto *stmt = block->statements[i].get();
+        if (auto *slot = stmt->cast<AllocaStmt>(); slot && !slot->is_shared)
+          continue;
+        if (auto *element = stmt->cast<GetElementStmt>()) {
+          if (element->src != call || element->index.size() != 1)
             return false;
+          result[stmt] = element->index[0];
+        } else if (auto *load = stmt->cast<LocalLoadStmt>()) {
+          if (!result.count(load->src))
+            return false;
+          result[stmt] = result.at(load->src);
+        } else if (auto *store = stmt->cast<LocalStoreStmt>()) {
+          auto *slot = store->dest->cast<AllocaStmt>();
+          if (!slot || slot->is_shared || !result.count(store->val) ||
+              slot->ret_type.ptr_removed() != store->val->ret_type)
+            return false;
+          result[slot] = result.at(store->val);
+        } else if (auto *arg = stmt->cast<ArgLoadStmt>()) {
+          if (arg->is_ptr || !arg->create_load)
+            return false;
+        } else if (auto *binary = stmt->cast<BinaryOpStmt>()) {
+          if (call->func->rets.size() != 1 || binary->ret_type != PrimitiveType::i32 ||
+              binary->is_bit_vectorized || fold.operands.count(call))
+            return false;
+          auto *value = binary->lhs;
+          auto *other = binary->rhs;
+          if (!result.count(value))
+            std::swap(value, other);
+          if (!result.count(value) || result.at(value) != 0 ||
+              value->ret_type != PrimitiveType::i32 ||
+              other->ret_type != PrimitiveType::i32)
+            return false;
+          auto *arg = other->cast<ArgLoadStmt>();
+          if (!other->is<ConstStmt>() &&
+              (!arg || arg->is_ptr || !arg->create_load || arg->arg_id.size() != 1))
+            return false;
+          spv::Op op;
+          switch (binary->op_type) {
+            case BinaryOpType::add:
+              op = spv::OpIAdd;
+              break;
+            case BinaryOpType::mul:
+              op = spv::OpIMul;
+              break;
+            case BinaryOpType::bit_xor:
+              op = spv::OpBitwiseXor;
+              break;
+            default:
+              return false;
+          }
+          if (fold.op != spv::OpNop && fold.op != op)
+            return false;
+          fold.op = op;
+          fold.operands.emplace(call, other);
+          result[stmt] = combined;
+        } else if (auto *ret = stmt->cast<ReturnStmt>()) {
+          if (ret->values.size() != call->func->rets.size())
+            return false;
+          for (size_t j = 0; j < ret->values.size(); ++j) {
+            auto value = result.find(ret->values[j]);
+            const int expected = fold.operands.count(call) ? combined : int(j);
+            if (value == result.end() || value->second != expected)
+              return false;
+          }
+          return true;
+        } else if (!stmt->is<ConstStmt>()) {
+          return false;
         }
-        return true;
-      } else {
-        return false;
       }
+      // A branch can assign a private result returned by its parent block.
+      start = block->parent_stmt();
+      block = start ? start->parent : nullptr;
     }
     return false;
   }
 
   bool emit_function_units(IRNode *root,
                            const DescriptorPaths &caller = {},
-                           Function *owner = nullptr) {
+                           Function *owner = nullptr,
+                           ReturnFold *fold = nullptr) {
     bool tail = false;
     auto emit = [&](FuncCallStmt *call) {
       if (call->func == owner) {
-        TI_ERROR_IF(!returns_call_result(call),
-                    "Vulkan recursive real_func requires a direct tail return");
+        TI_ERROR_IF(!returns_call_result(call, *fold),
+                    "Vulkan recursive real_func requires a tail return or "
+                    "a supported integer reduction");
         tail = true;
       } else {
         emit_function_unit(call, caller);
@@ -6606,10 +6675,19 @@ class TaskCodegen : public IRVisitor {
   struct TailLoop {
     spirv::Label head, again, merge;
     std::vector<Value> slots;
+    ReturnFold fold;
+    Value accumulator;
   };
 
-  void begin_tail_loop(std::vector<Value> &arguments) {
+  void begin_tail_loop(std::vector<Value> &arguments, ReturnFold fold) {
     auto &loop = tail_loop_.emplace();
+    loop.fold = std::move(fold);
+    if (loop.fold.op != spv::OpNop) {
+      auto type = ir_->i32_type();
+      loop.accumulator = ir_->alloca_variable(type);
+      ir_->store_variable(loop.accumulator, ir_->int_immediate_number(
+                                                type, loop.fold.op == spv::OpIMul ? 1 : 0));
+    }
     loop.head = ir_->new_label();
     loop.again = ir_->new_label();
     loop.merge = ir_->new_label();
@@ -6750,7 +6828,9 @@ class TaskCodegen : public IRVisitor {
       return;
     TI_ERROR_IF(!active_functions_.insert(function).second,
                 "Vulkan recursive real_func cannot form a mutual call cycle");
-    const bool tail = emit_function_units(function->ir.get(), bindings, function);
+    ReturnFold fold;
+    const bool tail =
+        emit_function_units(function->ir.get(), bindings, function, &fold);
     active_functions_.erase(function);
     TI_COMPILE_PROFILER("cpp.compile.spirv.function_body_emit");
     const auto &parameters = layout.value_types;
@@ -6760,7 +6840,7 @@ class TaskCodegen : public IRVisitor {
     auto arguments = ir_->start_function(symbol, result, parameters,
                                          function->backend_inline());
     if (tail)
-      begin_tail_loop(arguments);
+      begin_tail_loop(arguments, std::move(fold));
     current_function_ = function;
     function_descriptors_ = std::move(bindings);
     size_t index = 0;

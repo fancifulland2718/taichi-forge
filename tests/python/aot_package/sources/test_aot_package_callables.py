@@ -506,7 +506,7 @@ class Model:
 
 
 @pytest.mark.parametrize("recursive", [False, True])
-@test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_real_functions_keep_nested_array_captures_and_explicit_recursion(tmp_path, monkeypatch, recursive):
     source = (
         REAL_SOURCE if recursive else REAL_SOURCE.replace("result = n + sum_to(n - 1)", "result = n * (n + 1) // 2")
@@ -604,7 +604,8 @@ def test_package_vulkan_real_function_tail_return_array_effects(tmp_path, monkey
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
-    package = _source_package(tmp_path, monkeypatch, REAL_SOURCE)
+    source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n - 1)")
+    package = _source_package(tmp_path, monkeypatch, source)
     with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert not (tmp_path / "sdk").exists()

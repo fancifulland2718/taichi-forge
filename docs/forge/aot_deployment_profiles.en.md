@@ -225,8 +225,10 @@ paths. Distinct paths can require separate SPIR-V functions for one helper.
 A direct self-call such as `return fold(a, n - 1, acc + a[n - 1])` can lower
 to a loop when the ndarray bindings stay fixed and the caller returns the
 results unchanged and in order. This uses no recursive shader calls. Calls
-inside loops, mutual recursion, and work after a recursive call such as
-`return n + sum_to(n - 1)` are outside this subset.
+such as `return n + sum_to(n - 1)` can also use a loop accumulator when each
+level combines one `i32` result with a scalar parameter or constant using the
+same addition, multiplication or bitwise XOR. Mutual recursion, calls inside
+loops, floating-point reductions and stores after a recursive call are excluded.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

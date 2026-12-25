@@ -216,7 +216,7 @@ def test_spirv_real_func_recursion_cannot_discard_store():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_recursion_cannot_discard_work():
+def test_spirv_real_func_recursive_integer_reductions():
     @ti.real_func
     def sum_to(n: ti.i32) -> ti.i32:
         if n <= 0:
@@ -226,6 +226,40 @@ def test_spirv_real_func_recursion_cannot_discard_work():
     @ti.kernel
     def run(n: ti.i32) -> ti.i32:
         return sum_to(n)
+
+    @ti.real_func
+    def product(n: ti.i32) -> ti.i32:
+        if n <= 1:
+            return 1
+        return product(n - 1) * n
+
+    @ti.real_func
+    def parity(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 7
+        return 1 ^ parity(n - 1)
+
+    @ti.kernel
+    def pair(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return product(n), parity(n)
+
+    for n in (0, 1, 17, 4096):
+        assert run(n) == n * (n + 1) // 2
+    assert tuple(pair(7)) == (5040, 6)
+    assert tuple(pair(10)) == (3628800, 7)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_reordered_float_reduction():
+    @ti.real_func
+    def total(n: ti.i32, x: ti.f32) -> ti.f32:
+        if n <= 0:
+            return 1.0
+        return x + total(n - 1, x)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.f32:
+        return total(n, 0.1)
 
     with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
         run(4)
