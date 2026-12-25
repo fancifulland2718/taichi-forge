@@ -112,10 +112,10 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
         if vulkan_spirv and names:
             from taichi_forge.aot._package import PackageExportError
 
-            if record["op"] != "pointer" or nodes:
+            if nodes and (len(chain) != 2 or record["op"] != "bitmasked"):
                 raise PackageExportError(
-                    "Vulkan SPIR-V requires fixed bitmasked block extents. "
-                    "Use finite scope.static choices or unified-bc-library for variable blocks."
+                    "Vulkan SPIR-V requires a variable bitmasked block directly under the root pointer "
+                    "with no further subdivisions. Use unified-bc-library for nested variable blocks."
                 )
             native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native

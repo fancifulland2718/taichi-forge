@@ -640,7 +640,7 @@ class AotModuleImpl : public aot::Module {
         const auto shape = shapes.find(name);
         if (shape != shapes.end())
           resized.emplace(used.front(), tree.bind_shape(shape->second));
-        else if (tree.runtime_axes)
+        else if (tree.runtime_axes || tree.block_axes)
           throw std::invalid_argument("Missing Vulkan sparse grid shape");
       } else {
         selected.emplace(name, found->second);

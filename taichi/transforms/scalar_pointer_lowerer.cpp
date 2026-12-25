@@ -45,6 +45,7 @@ void ScalarPointerLowerer::run() {
 
   auto *leaf_snode = snodes_[path_length_ - 1];
   Stmt *last = lowered_->push_back<GetRootStmt>(snodes_[0]);
+  std::array<Stmt *, taichi_max_num_indices> block_shape{};
   for (int i = 0; i < path_length_; i++) {
     auto *snode = snodes_[i];
     // TODO: Explain this condition
@@ -67,12 +68,26 @@ void ScalarPointerLowerer::run() {
       // coordinate on axis k and "prev" is the total shape of axis k.
       // Unless it is an invalid out-of-bound access, we can assume
       // "indices_[k_] < prev" so we don't need a mod here.
-      if (is_first_extraction[k]) {
-        extracted = indices_[k_];
+      // A variable terminal block splits a field coordinate into its
+      // pointer quotient and local remainder. Pointer-only operations
+      // already receive grid coordinates and skip this split.
+      auto *child = i + 1 < path_length_ ? snodes_[i + 1] : nullptr;
+      if (child && child->type == SNodeType::bitmasked &&
+          (child->vulkan_runtime_axes & (1u << k))) {
+        auto *axis = lowered_->push_back<ConstStmt>(TypedConstant(k));
+        block_shape[k] = lowered_->push_back<SNodeOpStmt>(
+            SNodeOpType::length, child, last, axis);
+        extracted = lowered_->push_back<BinaryOpStmt>(
+            BinaryOpType::div, indices_[k_], block_shape[k]);
+      } else if (block_shape[k]) {
+        extracted = lowered_->push_back<BinaryOpStmt>(
+            BinaryOpType::mod, indices_[k_], block_shape[k]);
       } else {
-        extracted = generate_mod(lowered_, indices_[k_], prev);
+        extracted = is_first_extraction[k]
+                        ? indices_[k_]
+                        : generate_mod(lowered_, indices_[k_], prev);
+        extracted = generate_div(lowered_, extracted, next);
       }
-      extracted = generate_div(lowered_, extracted, next);
       is_first_extraction[k] = false;
       lowered_indices.push_back(extracted);
       strides.push_back(snode->extractors[k].shape);
@@ -84,7 +99,9 @@ void ScalarPointerLowerer::run() {
       Stmt *flat = lowered_indices.front();
       for (int axis = 1; axis < (int)lowered_indices.size(); ++axis) {
         Stmt *extent;
-        if (snode->vulkan_runtime_axes & (1u << axis)) {
+        if (snode->type == SNodeType::bitmasked && block_shape[axis]) {
+          extent = block_shape[axis];
+        } else if (snode->vulkan_runtime_axes & (1u << axis)) {
           auto *index = lowered_->push_back<ConstStmt>(TypedConstant(axis));
           extent = lowered_->push_back<SNodeOpStmt>(SNodeOpType::length, snode,
                                                    last, index);

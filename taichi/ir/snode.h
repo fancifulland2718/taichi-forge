@@ -114,8 +114,14 @@ class SNode {
   std::size_t offset_bytes_in_parent_cell{0};
   DataType dt;
   bool has_ambient{false};
-  // AOT-only root pointer. Bit k selects an instance-bound grid axis.
+  // Vulkan AOT: bit k selects an instance-bound axis of the grid or block.
   uint8_t vulkan_runtime_axes{0};
+  const SNode *vulkan_runtime_block() const {
+    if (type == SNodeType::pointer && ch.size() == 1 &&
+        ch.front()->type == SNodeType::bitmasked && ch.front()->vulkan_runtime_axes)
+      return ch.front().get();
+    return nullptr;
+  }
   TypedConstant ambient_val;
   // Note: parent will not be set until structural nodes are compiled!
   SNode *parent{nullptr};

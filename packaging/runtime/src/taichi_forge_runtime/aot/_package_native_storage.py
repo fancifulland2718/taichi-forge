@@ -73,8 +73,10 @@ class NativeStorage:
                         continue
                     rank = len(self.groups[group]["nodes"][0]["axes"])
                     shape = [axes.get(f"n0_axis{i}") for i in range(rank)]
+                    if any(key.startswith("n1_axis") for key in axes):
+                        shape.extend(axes.get(f"n1_axis{i}") for i in range(rank))
                     if sum(size is not None for size in shape) != len(axes):
-                        raise ValueError("SPIR-V storage requires root pointer dimensions")
+                        raise ValueError("SPIR-V storage requires pointer and direct block dimensions")
                     bindings.append({"accessor": field["read"], "shape": shape})
             else:
                 bindings = dimensions

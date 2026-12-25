@@ -291,15 +291,23 @@ for the field. All grid sizes with the same static layout share code.
 Field `.shape` reads in kernels and real functions return the instance's
 actual shape.
 
+A root pointer can own a single variable bitmasked block with fields
+placed directly on that block. For example, use `(self.h, self.w)` for
+the block and `(self.rows * self.h, self.cols * self.w)` for the field.
+Declare variable axes with `scope.dim`. Grid and block axes can be fixed
+independently. Field types, member offsets and element sizes stay fixed
+at export. Use `unified-bc-library` for nested variable blocks.
+
 The constructor fixes the dimensions. Each instance sizes its slots,
 payload pool and traversal list accordingly. The shader derives the slot
-count from the root buffer length. Each variable axis after the first
-occupies four bytes at the end of the slot table, written once at binding.
+count from the root buffer length. Each variable axis except the leading
+grid axis occupies four bytes at the end of the slot table. Variable
+blocks add two four-byte words for the cell count and aligned block stride.
+Binding writes these values once. Each block has one mask word per group
+of up to 32 cells. Pointer deactivation clears the whole block.
 This layout requires an independent pool with deterministic slots and an
 ambient zero cell. Extents must be positive and fit shader addressing and
-device buffer limits. Bitmasked block sizes must be known at export.
-Use `unified-bc-library` for runtime block sizes. Dynamic list appends
-and hash nodes remain unsupported.
+device buffer limits. Dynamic list appends and hash nodes remain unsupported.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

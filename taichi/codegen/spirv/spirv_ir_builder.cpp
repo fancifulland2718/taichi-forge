@@ -1206,20 +1206,24 @@ Value IRBuilder::buffer_argument(const SType &value_type,
   return val;
 }
 
-Value IRBuilder::pointer_grid_extent(Value root, uint32_t from_end) {
+Value IRBuilder::grid_buffer_length(Value root) {
   TI_ASSERT(root.flag == ValueKind::kStructArrayPtr);
-  auto &words = grid_extents_[root.id];
-  TI_ASSERT(from_end > 0 && from_end < words.size());
   // Only the trailer is immutable. Emit its loads in the function entry
   // block so that they dominate every loop, continuation and branch.
-  auto &length = words[0];
+  auto &length = grid_extents_[{root.id, 0}];
   if (!length.id) {
     length = new_value(t_uint32_, ValueKind::kNormal);
     ib_.begin(spv::OpArrayLength)
         .add_seq(t_uint32_, length, root, 0u)
         .commit(&func_prologue_);
   }
-  auto &extent = words.at(from_end);
+  return length;
+}
+
+Value IRBuilder::grid_layout_word(Value root, uint32_t from_end) {
+  TI_ASSERT(from_end > 0);
+  auto length = grid_buffer_length(root);
+  auto &extent = grid_extents_[{root.id, from_end}];
   if (!extent.id) {
     auto distance = uint_immediate_number(t_uint32_, from_end);
     auto index = new_value(t_uint32_, ValueKind::kNormal);

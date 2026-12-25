@@ -275,7 +275,8 @@ class StructCompiler {
       c.watermark_offset = static_cast<uint32_t>(cursor);
       cursor += 4;
       // B-2.b: 原 #if TI_VULKAN_POINTER_FREELIST 布局下放为运行时 policy_.freelist。
-      const bool dynamic_grid = desc.snode->vulkan_runtime_axes != 0;
+      const bool dynamic_grid = desc.snode->vulkan_runtime_axes ||
+                                desc.snode->vulkan_runtime_block();
       TI_ERROR_IF(dynamic_grid && (!indep_pool || !policy_.deterministic_slot ||
                            !policy_.ambient_zone || capacity != worst_capacity ||
                            c.allocator_kind != SpirvAllocatorContract::AllocatorKind::Bump ||
@@ -460,6 +461,17 @@ class StructCompiler {
 
       if (sn->type == SNodeType::bitmasked) {
         container_alignment = std::max(cell_alignment, size_t(4));
+        if (sn->vulkan_runtime_axes) {
+          TI_ERROR_IF(!sn->parent || sn->parent->vulkan_runtime_block() != sn ||
+                          sn->parent->num_active_indices != sn->num_active_indices ||
+                          !std::all_of(sn->ch.begin(), sn->ch.end(),
+                                       [](const auto &cell) { return cell->is_place(); }),
+                      "A variable Vulkan block must be the sole child of its "
+                      "root pointer and contain only fields");
+          // Keep the mask word-aligned even for subword payloads.
+          cell_stride = align_up(cell_stride, size_t(4));
+          sn_desc.cell_stride = cell_stride;
+        }
         size_t num_cells = sn_desc.snode->num_cells_per_container;
         size_t bitmask_num_words =
             num_cells % 32 == 0 ? (num_cells / 32) : (num_cells / 32 + 1);
