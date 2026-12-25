@@ -229,8 +229,12 @@ inside loops, mutual recursion, and work after a recursive call such as
 `return n + sum_to(n - 1)` are outside this subset.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
-export can turn declared model resources into explicit arguments. Sparse
-topology mutation is outside this subset.
+export can turn declared model resources into explicit arguments. With Vulkan
+sparse support enabled, ordinary JIT and low-level `ti.aot.Module` real functions
+can read and write pointer and bitmasked fields, query activity, and activate
+or deactivate cells. Changes in nested calls invalidate affected cached lists.
+The kernel still owns sparse traversal. This support excludes definition
+package model declarations, dynamic list appends and hash nodes.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

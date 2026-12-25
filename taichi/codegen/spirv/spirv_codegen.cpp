@@ -348,11 +348,6 @@ std::string buffer_instance_name(BufferInfo b) {
   return {};
 }
 
-struct SparseTopologyMutationInfo {
-  bool may_mutate{false};
-  int snode_id{TaskAttributes::kSparseMutationNone};
-};
-
 class SparseTopologyMutationDetector : public BasicStmtVisitor {
  public:
   SparseTopologyMutationDetector() {
@@ -392,15 +387,6 @@ class SparseTopologyMutationDetector : public BasicStmtVisitor {
   bool may_mutate{false};
   int mutation_snode_id{TaskAttributes::kSparseMutationNone};
 };
-
-SparseTopologyMutationInfo detect_sparse_topology_mutation(
-    OffloadedStmt *stmt) {
-  SparseTopologyMutationDetector detector;
-  stmt->accept(&detector);
-  return {detector.may_mutate,
-          detector.may_mutate ? detector.mutation_snode_id
-                              : TaskAttributes::kSparseMutationNone};
-}
 
 // Classify the immutable lowered body before assigning shader-local IDs.
 // Descriptor variants of a function and separate offloads use the same plan.
@@ -621,14 +607,19 @@ class TaskCodegen : public IRVisitor {
       return;
     }
 
-    auto mutation = detect_sparse_topology_mutation(stmt);
+    SparseTopologyMutationDetector mutation;
+    stmt->accept(&mutation);
+    // The emitted layouts are this task's transitive call closure. A helper
+    // can invalidate a cached list even if the kernel never touches the tree.
+    for (const auto &[function, layout] : function_layouts_)
+      function->ir->accept(&mutation);
     TI_ASSERT_INFO(
         !mutation.may_mutate ||
-            mutation.snode_id != TaskAttributes::kSparseMutationNone,
+            mutation.mutation_snode_id != TaskAttributes::kSparseMutationNone,
         "Sparse topology mutation detector must report a concrete SNode id "
         "or kSparseMutationUnknown when may_mutate_sparse_topology=true");
     task_attribs_.may_mutate_sparse_topology = mutation.may_mutate;
-    task_attribs_.sparse_mutation_snode_id = mutation.snode_id;
+    task_attribs_.sparse_mutation_snode_id = mutation.mutation_snode_id;
 
     if (stmt->task_type == OffloadedTaskType::listgen &&
         stmt->snode != nullptr && stmt->snode->parent != nullptr) {
@@ -6638,8 +6629,8 @@ class TaskCodegen : public IRVisitor {
       arguments[i] = ir_->load_variable(loop.slots[i], arguments[i].stype);
   }
 
-  // Field paths use this task's root bindings. Sparse activation and list
-  // mutation need separate task-level tracking, so only admit dense paths.
+  // Field paths use this task's root bindings. Pointer recycling is inline
+  // on Vulkan. List generation and traversal still belong to the kernel.
   // A forwarded ndarray must still originate in an explicit parameter.
   static bool unsupported_function_op(Stmt *s, const Function &function) {
     auto array = [&](const std::vector<int> &path) {
@@ -6647,9 +6638,11 @@ class TaskCodegen : public IRVisitor {
              size_t(path[0]) < function.parameter_list.size() &&
              function.parameter_list[path[0]].ptype == ParameterType::kNdarray;
     };
-    auto dense = [](const SNode *node) {
+    auto field_node = [](const SNode *node) {
       return node && (node->type == SNodeType::root ||
                       node->type == SNodeType::dense ||
+                      node->type == SNodeType::pointer ||
+                      node->type == SNodeType::bitmasked ||
                       node->type == SNodeType::place);
     };
     auto addressable = [&](Stmt *ptr) {
@@ -6658,7 +6651,7 @@ class TaskCodegen : public IRVisitor {
       while (auto *component = ptr->cast<MatrixPtrStmt>())
         ptr = component->origin;
       if (auto *field = ptr->cast<GetChStmt>())
-        return dense(field->output_snode);
+        return field_node(field->output_snode);
       if (auto *slot = ptr->cast<AllocaStmt>())
         return slot->is_shared;
       if (auto *address = ptr->cast<ExternalPtrStmt>()) {
@@ -6677,11 +6670,17 @@ class TaskCodegen : public IRVisitor {
       return !next->scope || !(next->scope->is<RangeForStmt>() ||
                                next->scope->is<WhileStmt>());
     if (auto *root = s->cast<GetRootStmt>())
-      return !dense(root->root());
+      return !field_node(root->root());
     if (auto *lookup = s->cast<SNodeLookupStmt>())
-      return !dense(lookup->snode);
+      return !field_node(lookup->snode);
     if (auto *child = s->cast<GetChStmt>())
-      return !dense(child->input_snode) || !dense(child->output_snode);
+      return !field_node(child->input_snode) || !field_node(child->output_snode);
+    if (auto *op = s->cast<SNodeOpStmt>())
+      return (op->snode->type != SNodeType::pointer &&
+              op->snode->type != SNodeType::bitmasked) ||
+             (op->op_type != SNodeOpType::activate &&
+              op->op_type != SNodeOpType::deactivate &&
+              op->op_type != SNodeOpType::is_active);
     if (auto *op = s->cast<InternalFuncStmt>()) {
       const auto &name = op->func_name;
       return op->with_runtime_context ||

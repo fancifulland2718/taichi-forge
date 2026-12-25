@@ -183,7 +183,10 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 `return n + sum_to(n - 1)`。
 
 普通 Vulkan JIT 可以在真实函数中访问稠密 Field。导出时可以把已声明的模型资源
-转成显式参数。函数内暂不支持修改稀疏拓扑。
+转成显式参数。启用 Vulkan 稀疏支持时，普通 JIT 和低层 `ti.aot.Module` 的
+真实函数可以读写 pointer 和 bitmasked Field，查询、激活或停用单元。
+嵌套调用的拓扑变更会使相关的缓存列表失效。稀疏遍历仍由 kernel 发起。
+定义包的模型声明、动态列表追加和哈希节点不在此范围内。
 
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用

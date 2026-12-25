@@ -15,6 +15,78 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@pytest.mark.parametrize("kind", ["bitmasked", "pointer"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
+def test_aot_vulkan_real_func_sparse_list_invalidation(tmp_path, kind):
+    import numpy as np
+    from taichi_forge_runtime.aot import Runtime, Scalar
+
+    values = ti.field(ti.i32)
+    blocks = getattr(ti.root, kind)(ti.i, 8)
+    blocks.place(values)
+
+    @ti.real_func
+    def set_cell(i: ti.i32, x: ti.i32):
+        if x == 0:
+            ti.deactivate(blocks, i)
+        else:
+            ti.activate(blocks, i)
+            values[i] = x
+
+    @ti.real_func
+    def update(i: ti.i32, x: ti.i32):
+        set_cell(i, x)
+
+    @ti.real_func
+    def read_cell(i: ti.i32) -> ti.i32:
+        if ti.is_active(blocks, i):
+            return values[i]
+        return -1
+
+    @ti.kernel
+    def change(i: ti.i32, x: ti.i32):
+        update(i, x)
+
+    @ti.kernel
+    def gather(out: ti.types.ndarray(ti.i32, 1)):
+        for i in values:
+            out[0] += 1
+            out[1] += read_cell(i)
+        out[2] = read_cell(3)
+
+    def check(call, read):
+        for i, x, result in ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (1, 9, -1)), (3, 2, (2, 11, 2))):
+            call(i, x)
+            assert read() == result
+            assert read() == result
+
+    def jit_read():
+        out = np.zeros(3, np.int32)
+        gather(out)
+        return tuple(out)
+
+    check(change, jit_read)
+    module = ti.aot.Module(ti.vulkan)
+    module.add_kernel(change)
+    module.add_kernel(gather)
+    artifact = tmp_path / "sparse_functions.tcm"
+    module.archive(str(artifact))
+    with zipfile.ZipFile(artifact) as archive:
+        kernels = json.loads(archive.read("metadata.json"))["kernels"]
+        mutations = [t for k in kernels for t in k["tasks_attribs"] if t["may_mutate_sparse_topology"]]
+        assert len(mutations) == 1
+        assert mutations[0]["sparse_mutation_snode_id"] >= 0
+    with Runtime("vulkan") as runtime, runtime.load_module(str(artifact)) as loaded:
+        out = runtime.ndarray("i32", 3)
+
+        def read():
+            out.write(bytes(12))
+            loaded.kernel("gather")(out)
+            return struct.unpack("3i", out.read())
+
+        check(lambda i, x: loaded.kernel("change")(Scalar("i32", i), Scalar("i32", x)), read)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
 def test_aot_sparse_list_close_reload(tmp_path):
     _sparse_module(tmp_path, "bc")
