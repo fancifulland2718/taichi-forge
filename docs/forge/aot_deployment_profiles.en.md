@@ -285,15 +285,22 @@ a field reader and binds numerical entries on demand. Instances share the
 specialized code.
 
 Each root pointer axis can use a constant, a finite static choice or a
-`scope.dim` extent. Use ordered axes from `ti.i` through `ti.ijkl`. For
+`scope.dim` extent. Use an ordered subset of `i`, `j`, `k` and `l`, such as `ti.ik`. For
 example, declare `scope.dim("rows")` and `scope.dim("cols")`, use
 `(self.rows, self.cols)` for the pointer and `(self.rows * 2, self.cols * 2)`
 for the field. All grid sizes with the same static layout share code.
 Field `.shape` reads in kernels and real functions return the instance's
 actual shape.
 
-A root pointer can own a chain of bitmasked blocks with matching ordered
-axes and fields on the innermost block. Each axis at each level can use
+A root pointer can own a chain of bitmasked blocks with fields on the
+innermost block. Each level can introduce axes or split existing ones.
+Field shape includes only the axes in use, in physical axis order.
+Multiply extents along the same axis. For example, with
+`self.blocks = ti.root.pointer(ti.k, self.cols)` and
+`self.blocks.bitmasked(ti.i, self.rows)`, use shape `(self.rows, self.cols)`.
+This layout also works in unified packages on x64 and CUDA.
+
+Each axis at each level can use
 a constant, a static choice or a `scope.dim` extent. For outer blocks of
 `(self.h, self.w)` and inner blocks of `(self.x, self.y)`, declare the field
 shape as `(self.rows * self.h * self.x, self.cols * self.w * self.y)`.
@@ -303,8 +310,8 @@ at each level. Re-export packages that used the older variable block format.
 
 The constructor fixes the dimensions. Each instance sizes its slots,
 payload pool and traversal list accordingly. The shader derives the slot
-count from the root buffer length. Each variable axis except the leading
-grid axis occupies four bytes at the end of the slot table. If any block
+count from the root buffer length. Each variable axis except physical
+axis `i` occupies four bytes at the end of the slot table. If any block
 varies, each level adds two four-byte words for its cell count and aligned stride.
 Binding writes these values once. Each block has one mask word per group
 of up to 32 cells. Pointer deactivation clears the whole block.
@@ -327,10 +334,10 @@ For one list per group, use a pointer, hash or bitmasked parent. For
 example, `self.bins = ti.root.pointer(ti.i, self.rows)` followed by
 `self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)` gives a field of
 shape `(self.rows, 8)`. Append and read lengths with the parent index.
-The list adds the next axis and has a fixed capacity per group. A root
+The list adds one independent axis and has a fixed capacity per group. A root
 pointer can use `scope.dim("rows")` to share one layout across group counts.
 
-Hash tables and dense blocks can add successive axes under a group.
+Hash tables and dense blocks can add axes or split existing ones.
 For example, use `self.cells = self.bins.hash(ti.j, 8, capacity=4)`
 and `self.lanes = self.cells.dense(ti.k, 2)` for a field of shape
 `(self.rows, 8, 2)`. Each group holds up to four keys with two values

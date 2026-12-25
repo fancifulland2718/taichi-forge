@@ -119,7 +119,12 @@ void ScalarPointerLowerer::run() {
     // instead of folding the construction witness into a constant stride.
     if ((snode->vulkan_runtime_axes >> 1) && !lowered_indices.empty()) {
       Stmt *flat = lowered_indices.front();
-      for (int axis = 1; axis < (int)lowered_indices.size(); ++axis) {
+      int pos = -1;
+      for (int axis = 0; axis < taichi_max_num_indices; ++axis) {
+        // The operands are compact, while extent slots and mask bits
+        // use actual extractor axes (e.g. i,k or j,l).
+        if (!snode->extractors[axis].active || ++pos == 0)
+          continue;
         Stmt *extent;
         if (!extents.empty() && extents[i][axis]) {
           extent = extents[i][axis];
@@ -128,11 +133,11 @@ void ScalarPointerLowerer::run() {
           extent = lowered_->push_back<SNodeOpStmt>(SNodeOpType::length, snode,
                                                    last, index);
         } else {
-          extent = lowered_->push_back<ConstStmt>(TypedConstant(strides[axis]));
+          extent = lowered_->push_back<ConstStmt>(TypedConstant(strides[pos]));
         }
         flat = lowered_->push_back<BinaryOpStmt>(BinaryOpType::mul, flat, extent);
         flat = lowered_->push_back<BinaryOpStmt>(BinaryOpType::add, flat,
-                                                lowered_indices[axis]);
+                                                lowered_indices[pos]);
       }
       lowered_indices = {flat};
       strides = {1};

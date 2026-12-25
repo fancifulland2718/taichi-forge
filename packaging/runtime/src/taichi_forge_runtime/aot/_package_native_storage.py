@@ -73,10 +73,10 @@ class NativeStorage:
                         bindings.append(field["read"])
                         continue
                     nodes = self.groups[group]["nodes"]
-                    rank = len(nodes[0]["axes"])
-                    # When any block varies, every intermediate level affects
-                    # its enclosing stride. Fixed axes have null bindings.
+                    # Match the shader's physical axis bits, including gaps.
+                    # Missing and fixed axes both have null bindings.
                     depth = len(nodes) if any(not key.startswith("n0_axis") for key in axes) else 1
+                    rank = 1 + max("ijkl".index(axis) for node in nodes[:depth] for axis in node["axes"])
                     shape = [axes.get(f"n{level}_axis{i}") for level in range(depth) for i in range(rank)]
                     if sum(size is not None for size in shape) != len(axes):
                         raise ValueError("Unknown SPIR-V storage axis")

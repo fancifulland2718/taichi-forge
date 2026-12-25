@@ -219,12 +219,16 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 `(6, 10)`。每个模型根据可选字段选择自己的布局，独立管理活跃单元和数值。
 运行时利用字段读取入口定位树，按需为数值入口绑定实例，多个实例共享已特化的代码。
 根 pointer 的各轴可分别使用常量、有限静态选择或 `scope.dim` 声明，支持
-`ti.i` 到 `ti.ijkl` 的有序轴。例如可以同时声明 `scope.dim("rows")`
+`i`、`j`、`k`、`l` 的有序子集（如 `ti.ik`）。例如可以同时声明 `scope.dim("rows")`
 和 `scope.dim("cols")`，把 pointer 形状写成 `(self.rows, self.cols)`，
 对应字段写成 `(self.rows * 2, self.cols * 2)`。同一静态布局下的所有网格
 尺寸共享代码。kernel 和真实函数中的字段 `.shape` 读取实例的实际形状。
 
-根 pointer 下可以逐层放置 bitmasked 块，各层使用相同的有序轴，字段放在最内层。
+根 pointer 下可以逐层放置 bitmasked 块，字段放在最内层。各层可以引入新轴，
+也可以拆分已有轴。字段按轴名顺序排列，只保留实际使用的轴，同轴长度相乘。
+例如，`self.blocks = ti.root.pointer(ti.k, self.cols)` 下放置
+`self.blocks.bitmasked(ti.i, self.rows)`，字段形状为 `(self.rows, self.cols)`。
+此布局也适用于 x64 和 CUDA 的统一包。
 每层的轴长可以独立选择常量、有限静态值或 `scope.dim`。例如外层块为
 `(self.h, self.w)`，内层为 `(self.x, self.y)`，对应字段形状写成
 `(self.rows * self.h * self.x, self.cols * self.w * self.y)`。
@@ -232,7 +236,7 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 计算对齐后的各层步长，包括每层独立的活跃掩码。旧版可变子块包需要重新导出。
 
 实例在构造时确定各轴长度，按需分配槽位、数据池和遍历列表。着色器从根缓冲区
-长度取得槽位总数。除网格第一轴外，每个可变轴在槽位表末尾占 4 字节。
+长度取得槽位总数。除物理轴 `i` 外，每个可变轴在槽位表末尾占 4 字节。
 子块尺寸可变时，每层另用两个 4 字节整数记录单元数和对齐后的块步长，绑定时一次写入。
 每块的活跃掩码按每 32 个单元一个字向上取整，停用 pointer 时清除整块内容。
 该路径要求独立的确定性槽位分配和零值单元。轴长必须为正，分配须满足着色器
@@ -248,11 +252,11 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 
 每个分组可以独立维护一个列表，父节点可以是 pointer、hash 或 bitmasked。
 例如，先声明 `self.bins = ti.root.pointer(ti.i, self.rows)`，再声明
-`self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)`。列表沿下一个轴展开，
+`self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)`。列表沿一个独立的新轴展开，
 字段形状为 `(self.rows, 8)`。追加和查询长度时传入分组索引。各组容量固定，
 根 pointer 可使用 `scope.dim("rows")`，不同组数共用一份布局。
 
-分组下还可以继续放置哈希表和 dense 数据块，按顺序增加轴。例如，在上述
+分组下还可以继续放置哈希表和 dense 数据块，可引入新轴或拆分已有轴。例如，在上述
 `self.bins` 下声明 `self.cells = self.bins.hash(ti.j, 8, capacity=4)`，
 再声明 `self.lanes = self.cells.dense(ti.k, 2)`。字段形状为
 `(self.rows, 8, 2)`，每组最多同时保存四个键，每个键有两个值。

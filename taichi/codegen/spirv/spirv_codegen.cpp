@@ -3243,7 +3243,7 @@ class TaskCodegen : public IRVisitor {
   }
 
   spirv::Value grid_extent(const SNode *node, int axis) {
-    TI_ASSERT(axis >= 0 && axis < node->num_active_indices);
+    TI_ASSERT(axis >= 0 && axis < taichi_max_num_indices);
     if (!(node->vulkan_runtime_axes & (1u << axis)))
       return ir_->uint_immediate_number(ir_->u32_type(), node->extractors[axis].shape);
     if (node->type == SNodeType::bitmasked) {
@@ -3300,7 +3300,7 @@ class TaskCodegen : public IRVisitor {
     };
     if (!varies(axis))
       return ir_->uint_immediate_number(u32, 0);
-    for (int k = node->num_active_indices - 1; k > axis; --k) {
+    for (int k = taichi_max_num_indices - 1; k > axis; --k) {
       if (varies(k))
         flat = ir_->make_value(spv::OpUDiv, u32, flat, grid_extent(node, k));
     }
@@ -3779,6 +3779,17 @@ class TaskCodegen : public IRVisitor {
         const auto runtime_axes = root->ch.size() == 1
                                       ? root->ch.front()->vulkan_runtime_axes
                                       : 0;
+        // The direct hash scan packs the key followed by the local dense
+        // indices, even when the children introduce earlier logical axes.
+        const SNode *ancestor = loop_sn;
+        while (ancestor->type == SNodeType::dense)
+          ancestor = ancestor->parent;
+        if (ancestor->type == SNodeType::hash && ancestor->parent == root &&
+            ancestor != loop_sn) {
+          auto coord = grid_coordinate(ancestor, loop_sn, axis, flat);
+          ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), coord));
+          return;
+        }
         if ((runtime_axes >> 1) ||
             (loop_sn->type == SNodeType::bitmasked && root->ch.size() == 1 &&
              root->ch.front()->vulkan_runtime_block())) {

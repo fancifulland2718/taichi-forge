@@ -200,10 +200,17 @@ AotSNodeTreeResources AotSNodeTreeResources::from_compiled(
   if (compiled.root->ch.size() == 1) {
     const auto &node = *compiled.root->ch.front();
     result.runtime_axes = node.vulkan_runtime_axes;
+    // Axis bits refer to the physical i/j/k/l positions. A layer that
+    // skips an axis contributes a factor of one on that axis.
+    auto rank = [](const SNode &layer) {
+      return layer.num_active_indices
+                 ? layer.physical_index_position[layer.num_active_indices - 1] + 1
+                 : 0;
+    };
     if (const auto *block = node.vulkan_runtime_block()) {
       for (;;) {
         Block level{block->vulkan_runtime_axes, {}};
-        for (int axis = 0; axis < block->num_active_indices; ++axis)
+        for (int axis = 0; axis < rank(*block); ++axis)
           level.shape.push_back(block->extractors[axis].shape);
         result.blocks.push_back(std::move(level));
         if (block->ch.size() != 1 || block->ch.front()->type != SNodeType::bitmasked)
@@ -217,7 +224,11 @@ AotSNodeTreeResources AotSNodeTreeResources::from_compiled(
           compiled.snode_descriptors.at(block->id).cell_stride);
     }
     if (result.runtime_axes || !result.blocks.empty()) {
-      for (int axis = 0; axis < node.num_active_indices; ++axis)
+      const size_t width =
+          result.blocks.empty() ? rank(node) : result.blocks.back().shape.size();
+      for (auto &level : result.blocks)
+        level.shape.resize(width, 1);
+      for (size_t axis = 0; axis < width; ++axis)
         result.pointer_shape.push_back(node.extractors[axis].shape);
     }
   }

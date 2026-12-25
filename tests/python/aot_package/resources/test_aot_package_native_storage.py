@@ -1064,7 +1064,7 @@ def test_package_vulkan_real_function_group_lists(tmp_path, monkeypatch, parent)
 @pytest.mark.parametrize(
     "replacement, message",
     [
-        ("ti.i, 8, chunk_size=2", "next single axis"),
+        ("ti.i, 8, chunk_size=2", "one independent axis"),
         ("ti.j, 8, chunk_size=self.rows", "positive numeric literal"),
         ("ti.j, self.rows, chunk_size=2", "constant or scope.static"),
     ],

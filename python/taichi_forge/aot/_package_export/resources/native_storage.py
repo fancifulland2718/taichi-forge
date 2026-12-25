@@ -41,30 +41,27 @@ def read_node(statement, nodes, dimension, qualified, fail):
             fail(value, f"Sparse SNode {key} requires a positive numeric literal")
         options[key] = value.value
     axes = qualified(call.args[0])
-    rank = len(nodes[parent]["shape"]) if parent is not None else 0
-    if operation == "dynamic" and (rank >= 4 or axes != "ijkl"[rank]):
-        fail(call.args[0], "A dynamic list must add the next single axis after its parent")
-    if operation == "bitmasked" and parent is not None:
-        if axes != "ijkl"[:rank]:
-            fail(call, "Bitmasked SNode axes must match the parent axes")
-    elif not axes or not "ijkl"[rank:].startswith(axes):
-        fail(call.args[0], "Sparse SNode axes must be canonical and ordered")
+    if not axes or axes != "".join(axis for axis in "ijkl" if axis in axes):
+        fail(call.args[0], "Sparse SNode axes must be a named subset of ti.ijkl")
+    outer = nodes[parent]["extents"].copy() if parent is not None else {}
+    if operation == "dynamic" and (len(axes) != 1 or axes in outer):
+        fail(call.args[0], "A dynamic list requires one independent axis")
     extent = dimension(call.args[1])
     parts = extent if isinstance(extent, tuple) else (extent,) * len(axes)
     if len(parts) != len(axes) or any(not hasattr(value, "expression") for value in parts):
         fail(call.args[1], "Sparse SNode size requires declared dimensions or integer constants")
     local = tuple(value.expression for value in parts)
     chain = nodes[parent]["chain"] if parent is not None else ()
-    outer = nodes[parent]["shape"] if parent is not None else ()
-    if operation == "bitmasked" and outer:
-        shape = tuple(("mul", a, b) for a, b in zip(outer, local))
-    else:
-        shape = (*outer, *local)
+    # SNode.shape is in physical axis order, regardless of which layer
+    # first activates an axis. A later split multiplies only that axis.
+    for axis, size in zip(axes, local):
+        outer[axis] = ("mul", outer[axis], size) if axis in outer else size
+    shape = tuple(outer[axis] for axis in sorted(outer))
     node = dict(attribute=name, op=operation, parent=parent, axes=axes,
                 shape_expressions=local, declaration=[statement.lineno, statement.col_offset])
     if options:
         node["options"] = options
-    nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, axes=axes, chain=(*chain, node))
+    nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, extents=outer, chain=(*chain, node))
     return name
 
 
@@ -122,7 +119,8 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
     for record in chain:
         sizes = []
         names = []
-        for axis, expr in enumerate(record["shape_expressions"]):
+        indices = ["ijkl".index(axis) for axis in record["axes"]]
+        for axis, expr in zip(indices, record["shape_expressions"]):
             size = evaluate_extent(expr, dimension)
             if not 0 < size <= 2**31 - 1:
                 raise ValueError("Sparse SNode axis must be a positive i32 extent")
@@ -142,8 +140,7 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
                 "A root pointer may also use scope.dim."
             )
         size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
-        indices = axes(*("ijkl".index(axis) for axis in record["axes"]))
-        native = getattr(native, record["op"])(indices, size, **record.get("options", {}))
+        native = getattr(native, record["op"])(axes(*indices), size, **record.get("options", {}))
         if vulkan_spirv and names:
             native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native

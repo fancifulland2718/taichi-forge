@@ -79,9 +79,11 @@ void bind_storage(py::module &m) {
       .def("_declare_vulkan_runtime_axes", [](SNode &node, uint32_t axes) {
         const bool grid = node.type == SNodeType::pointer && node.depth == 1;
         const bool block = node.type == SNodeType::bitmasked && node.depth >= 2;
-        TI_ERROR_IF(!(grid || block) || node.num_active_indices > 4 ||
-                        !axes || (axes >> node.num_active_indices),
-                    "Expected Vulkan grid or block axes in the declared rank");
+        TI_ERROR_IF(!(grid || block) || !axes || (axes >> 4),
+                    "Expected Vulkan grid or block axes from i through l");
+        for (int axis = 0; axis < 4; ++axis)
+          TI_ERROR_IF((axes & (1u << axis)) && !node.extractors[axis].active,
+                      "Vulkan runtime axis is absent from this SNode");
         node.vulkan_runtime_axes = static_cast<uint8_t>(axes);
       })
       .def("get_snode_tree_id", &SNode::get_snode_tree_id)
