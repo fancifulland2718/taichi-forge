@@ -5,6 +5,35 @@ import taichi_forge as ti
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_spirv_real_func_nested_singleton_axis():
+    values = ti.field(ti.i32)
+    grid = ti.root.pointer(ti.ij, (3, 7))
+    grid.bitmasked(ti.ij, (4, 8)).bitmasked(ti.ij, (2, 1)).place(values)
+
+    @ti.real_func
+    def put(i: ti.i32, j: ti.i32):
+        values[i, j] = i + j
+
+    @ti.kernel
+    def write():
+        put(7, 0)
+        put(23, 55)
+
+    @ti.kernel
+    def checksum() -> ti.i32:
+        result = 0
+        for i, j in values:
+            result += values[i, j] * (i * 101 + j)
+        return result
+
+    for _ in range(2):
+        write()
+        assert checksum() == 7 * 707 + 78 * (23 * 101 + 55)
+        grid.deactivate_all()
+        assert checksum() == 0
+
+
 @pytest.mark.parametrize("library", [False, True])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_explicit_real_func_values(library):

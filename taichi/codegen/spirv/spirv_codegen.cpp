@@ -8945,6 +8945,11 @@ class TaskCodegen : public IRVisitor {
           if (!path[k]->extractors[a].active) continue;
           int local_acc = path[k]->extractors[a].acc_shape;
           int local_shape = path[k]->extractors[a].shape;
+          // A singleton axis contributes zero even when another axis
+          // gives this level a nonzero flat index. The leading pointer
+          // dimension may be a size-one witness for a larger binding.
+          if (local_shape == 1 && !(runtime_axes && k == 0 && a == 0))
+            continue;
           spirv::Value local = coord_path[k];
           if (local_acc > 1) {
             local = ir_->make_value(
