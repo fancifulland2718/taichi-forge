@@ -882,6 +882,36 @@ def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch,
         assert model.run(6) == 8
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_unified_real_function_mutual_frames(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def left(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 2
+            return right(n - 1) - n
+
+        @ti.real_func
+        def right(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 5
+            return n - left(n - 1)
+
+        @ti.kernel
+        def run(n: ti.i32) -> ti.i32:
+            return left(n)
+    """, initializer="from .model import run\n")
+    arch = ti.cfg.arch
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, arch=[arch], artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        assert [run(n) for n in range(5)] == [2, 4, -3, -5, 2]
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace(

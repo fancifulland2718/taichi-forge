@@ -571,12 +571,14 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
                     UnifiedArgumentReads *summary = nullptr,
                     HelperCalls policy = HelperCalls::eager) {
   TI_COMPILE_PROFILER("cpp.unified.prepare.import_helpers");
-  std::unordered_set<llvm::Function *> shared, deferred;
+  std::unordered_set<llvm::Function *> shared, deferred, visited;
   ReadTable summaries;
   bool resolved = true;
   std::unordered_set<std::string> active;
   llvm::Linker linker(module);
   std::function<void(llvm::Function &)> visit = [&](llvm::Function &fn) {
+    if (!visited.insert(&fn).second)
+      return;
     bool folded = fold_device_query(fn, "forge.builtin.unified_target_matches.i1.i32", [&](unsigned mask) {
       TI_ERROR_IF(!mask || mask > 7, "Invalid portable target mask");
       return (mask & portable_target_bit(arch)) != 0;
@@ -597,18 +599,20 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
       for (auto &inst : block)
         if (auto *call = llvm::dyn_cast<llvm::CallInst>(&inst))
           if (auto *target = call->getCalledFunction();
-              target && target->getName().starts_with("forge.fn."))
+              target && (target->getName().starts_with("forge.fn.") ||
+                         target->hasFnAttribute("forge.recursive")))
             calls.push_back(call);
     for (auto *call : calls) {
       auto *target = call->getCalledFunction();
       auto name = target->getName().str();
-      if (target == &fn && fn.hasFnAttribute("forge.recursive")) {
+      if (!target->isDeclaration() && target->hasFnAttribute("forge.recursive")) {
         // Argument-use summaries require an acyclic closure. Fall back to
         // the full binding contract instead of guessing a recursive summary.
         if (summary) {
           resolved = false;
           return;
         }
+        visit(*target);
         continue;
       }
       TI_ERROR_IF(active.count(name), "Recursive unified LLVM helper {}", name);
@@ -645,9 +649,8 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
-        if (target->hasFnAttribute("forge.recursive"))
-          clean_body(target, /*inline_frames=*/false);
-        else if (policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
+        if (!target->hasFnAttribute("forge.recursive") &&
+            policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
           shared.insert(target);
       }
       if (summary || shared.count(target) || target->hasFnAttribute("forge.recursive"))
@@ -658,6 +661,8 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
       else
         inline_helper(call);
     }
+    if (fn.hasFnAttribute("forge.recursive"))
+      clean_body(&fn, /*inline_frames=*/false);
     if (summary && resolved) {
       if (&fn == &entry)
         expose_branch_predicates(fn);
@@ -844,6 +849,12 @@ class KernelReader {
 
   void read_entry(llvm::Function &function) {
     region(&function.getEntryBlock(), nullptr, nullptr, *kernel_.ir->as<Block>());
+    // Installing a body gathers transitive resource dependencies. Every peer
+    // of a recursive group must already own its IR before that traversal.
+    for (auto &[abi, target] : helpers_) {
+      target->set_function_body(std::move(target->ir));
+      irpass::type_check(target->ir.get(), kernel_.program->compile_config());
+    }
     for (auto *range : cpu_workgroups_) {
       if (!irpass::materialize_cpu_workgroup(*range, kernel_.program->compile_config(), needs_bound_device_ != nullptr))
         *needs_bound_device_ = true;
@@ -1111,8 +1122,8 @@ class KernelReader {
     if (!recursive)
       body->push_back<ReturnStmt>(
           body->push_back<LocalLoadStmt>(ret.fields[0].local));
-    target.set_function_body(std::move(body));
-    irpass::type_check(target.ir.get(), kernel_.program->compile_config());
+    body->set_parent_callable(&target);
+    target.ir = std::move(body);
   }
 
   // One body per concrete ABI in this kernel. Descriptor types distinguish
@@ -1209,7 +1220,7 @@ class KernelReader {
         operands.push_back(arg(i));
       return operands;
     };
-    if (name.starts_with("forge.fn."))
+    if (name.starts_with("forge.fn.") || fn->hasFnAttribute("forge.recursive"))
       return helper_call(block, call);
     if (name.starts_with("forge.arg.")) {
       std::vector<int> path;

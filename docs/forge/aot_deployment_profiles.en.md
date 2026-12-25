@@ -252,8 +252,8 @@ suspend 64 calls. Exceeding this limit reports an error at synchronization.
 Discard the failed dispatch's outputs. Earlier writes are not rolled back.
 Stack-free loops above have no such depth limit. A recursive call inside a
 serial loop, an escaped pointer or a live shared allocation cannot be
-suspended. A unified numerical unit can encode a self-call with a scalar
-or void return. Its consumer chooses the backend lowering.
+suspended. A unified numerical unit can encode recursive peers with scalar
+or void returns together. Its consumer chooses the backend lowering.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

@@ -21,6 +21,7 @@
 #include "taichi/analysis/graph_kernel_calls.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/analysis/offline_cache_util.h"
+#include "taichi/ir/frontend_ir.h"
 #include "taichi/ir/statements.h"
 #include "taichi/ir/transforms.h"
 #include "taichi/ir/type_utils.h"
@@ -303,6 +304,39 @@ bool call_proof(Function &fn, std::unique_ptr<IRNode> &body) {
 
 // Operate before offload scheduling, SNode lowering and target data layout.
 // Port operations carry logical indices. The consumer supplies their ABI.
+// A recursive component cannot be named by hashing each member's imports.
+// Find peers only for bodies without an acyclic identity. Preserve discovery
+// order for deterministic local names and leave every outgoing edge external.
+std::vector<Function *> recursive_peers(Function &root) {
+  std::vector<Function *> reachable{&root};
+  std::map<Function *, std::vector<Function *>> callers;
+  callers.emplace(&root, std::vector<Function *>{});
+  for (size_t i = 0; i < reachable.size(); ++i) {
+    auto *fn = reachable[i];
+    if (!fn->source_ir())
+      continue;
+    for (auto *stmt : irpass::analysis::gather_statements(
+             fn->source_ir(), [](Stmt *s) {
+               return s->is<FrontendFuncCallStmt>() || s->is<FuncCallStmt>();
+             })) {
+      auto *child = stmt->is<FrontendFuncCallStmt>()
+                        ? stmt->as<FrontendFuncCallStmt>()->func
+                        : stmt->as<FuncCallStmt>()->func;
+      auto [it, first] = callers.try_emplace(child);
+      if (first)
+        reachable.push_back(child);
+      it->second.push_back(fn);
+    }
+  }
+  std::vector<Function *> path{&root};
+  std::unordered_set<Function *> members{&root};
+  for (size_t i = 0; i < path.size(); ++i)
+    for (auto *caller : callers.at(path[i]))
+      if (members.insert(caller).second)
+        path.push_back(caller);
+  return {path.begin() + 1, path.end()};
+}
+
 class UnitWriter final : public IRVisitor {
  public:
   UnitWriter(llvm::Module &module,
@@ -315,7 +349,8 @@ class UnitWriter final : public IRVisitor {
              const std::function<bool(const std::string &)> &restore_unit,
              UnifiedCallIndex *calls,
              Function *callee = nullptr,
-             UnifiedFunctionOrder *order = nullptr)
+             UnifiedFunctionOrder *order = nullptr,
+             llvm::Function *definition = nullptr)
       : module_(module),
         ctx_(module.getContext()),
         b_(ctx_),
@@ -336,8 +371,8 @@ class UnitWriter final : public IRVisitor {
     ctx_.setDiscardValueNames(true);
     std::vector<llvm::Type *> arguments(callee ? 3 : 1, b_.getPtrTy());
     auto *signature = llvm::FunctionType::get(b_.getVoidTy(), arguments, false);
-    entry_ = llvm::Function::Create(signature, llvm::Function::ExternalLinkage,
-                                    "entry", module_);
+    entry_ = definition ? definition : llvm::Function::Create(
+        signature, llvm::Function::ExternalLinkage, "entry", module_);
     b_.SetInsertPoint(llvm::BasicBlock::Create(ctx_, "entry", entry_));
   }
 
@@ -360,6 +395,7 @@ class UnitWriter final : public IRVisitor {
   UnifiedCallIndex *calls_;
   Function *callee_;
   UnifiedFunctionOrder *order_;
+  const std::map<Function *, llvm::Function *> *group_{nullptr};
   std::unordered_set<Function *> direct_;
   bool simplify_;
   llvm::Function *entry_;
@@ -762,7 +798,31 @@ class UnitWriter final : public IRVisitor {
     auto ir = lower_body(fn, source, stage == Function::IRStage::AST);
     UnitWriter writer(unit, helpers_, identities_, tree_ids_, node_ordinals_,
                       functions_, simplify_, restore_unit_, calls_, &fn, order_);
+    using LocalGroup = std::map<Function *, llvm::Function *>;
+    LocalGroup local;
+    std::vector<Function *> peers;
+    if (!body && key.empty())
+      peers = recursive_peers(fn);
+    if (!peers.empty()) {
+      local[&fn] = writer.entry_;
+      for (auto *peer : peers)
+        local[peer] = llvm::Function::Create(
+            writer.entry_->getFunctionType(), llvm::Function::InternalLinkage,
+            "forge.peer", unit);
+      writer.group_ = &local;
+    }
     writer.write(*ir->as<Block>());
+    for (auto *peer : peers) {
+      auto stage = peer->source_ir_stage();
+      TI_ERROR_IF(!peer->source_ir() || stage > Function::IRStage::InitialIR,
+                  "Missing pre-device recursive peer {}", peer->get_name());
+      auto child = lower_body(*peer, peer->source_ir(), stage == Function::IRStage::AST);
+      UnitWriter member(unit, helpers_, identities_, tree_ids_, node_ordinals_,
+                        functions_, simplify_, restore_unit_, calls_, peer, order_,
+                        local.at(peer));
+      member.group_ = &local;
+      member.write(*child->as<Block>());
+    }
     auto bytes = serialize(unit, simplify_);
     digest = aot_artifact_sha256(bytes);
     record_call_offsets(calls_, digest, bytes, unit);
@@ -787,8 +847,10 @@ class UnitWriter final : public IRVisitor {
     auto &fn = *s->func;
     if (callee_ && order_)
       direct_.insert(&fn);
-    const bool self = &fn == callee_;
-    const auto digest = self ? std::string{} : helper_digest(fn);
+    auto *local = &fn == callee_ ? entry_ : nullptr;
+    if (group_ && group_->count(&fn))
+      local = group_->at(&fn);
+    const auto digest = local ? std::string{} : helper_digest(fn);
     auto *inputs = argument_frame(fn);
     auto *args = private_storage(inputs);
     auto *results = private_storage(type(fn.ret_type));
@@ -824,10 +886,10 @@ class UnitWriter final : public IRVisitor {
     auto *sig = llvm::FunctionType::get(
         b_.getVoidTy(), {b_.getPtrTy(), b_.getPtrTy(), b_.getPtrTy()}, false);
     // A local edge is part of the unit itself, never a digest of itself.
-    if (self)
+    if (local)
       entry_->addFnAttr("forge.recursive");
-    b_.CreateCall(self ? llvm::FunctionCallee(entry_)
-                       : module_.getOrInsertFunction("forge.fn." + digest, sig),
+    b_.CreateCall(local ? llvm::FunctionCallee(local)
+                        : module_.getOrInsertFunction("forge.fn." + digest, sig),
                   {entry_->getArg(0), args, results});
     values_[s] = results;
   }
