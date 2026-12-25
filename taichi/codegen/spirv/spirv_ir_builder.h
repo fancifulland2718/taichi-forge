@@ -620,6 +620,12 @@ class IRBuilder {
   Value load_variable(Value pointer, const SType &res_type);
   void store_variable(Value pointer, Value value);
 
+  // Distinct cases of a recursive dispatch loop can lower the same Taichi
+  // body with different bindings. Its statement names are local to each case.
+  void clear_statement_values() {
+    value_name_tbl_.clear();
+  }
+
   // Register name to corresponding Value/VariablePointer
   void register_value(std::string name, Value value);
   // Query Value/VariablePointer by name

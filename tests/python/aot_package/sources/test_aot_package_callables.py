@@ -603,6 +603,62 @@ def test_package_vulkan_real_function_tail_return_array_effects(tmp_path, monkey
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_recursive_dispatch(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def even(n: ti.i32, x: ti.i32, y: ti.i32) -> ti.i32:
+            if n <= 0:
+                return x
+            return odd(n - 1, y, x + 1)
+
+        @ti.real_func
+        def odd(n: ti.i32, x: ti.i32, y: ti.i32) -> ti.i32:
+            if n <= 0:
+                return -x
+            return even(n - 1, y, x + 1)
+
+        @ti.real_func
+        def walk(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return a[0] + a.shape[0]
+            a[0] += n
+            return walk(b, a, n - 1)
+
+        @ti.real_func
+        def total(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 3
+            return total(n - 1) + n
+
+        @ti.kernel
+        def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            return walk(a, b, n) + even(n, 2, 5) + odd(n, 11, 17) + total(n)
+    """, initializer="from .model import run\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernel, = json.loads(archive.read("metadata.json"))["kernels"]
+        effects = kernel["ctx_attribs"]["arr_access"]
+        assert sorted((item["key"], item["value"]) for item in effects) == [([0], 3), ([1], 3), ([2], 0)]
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        for n in (0, 1, 7, 4096):
+            a, b = runtime.ndarray("i32", 3), runtime.ndarray("i32", 5)
+            a.write(np.full(3, 4, np.int32).tobytes())
+            b.write(np.full(5, 9, np.int32).tobytes())
+            x = 4 + sum(range(n, 0, -2))
+            y = 9 + sum(range(n - 1, 0, -2))
+            selected = y + 5 if n % 2 else x + 3
+            parity = 17 - 5 if n % 2 else 2 - 11
+            assert run(a, b, n) == selected + parity + 3 + n * (n + 1) // 2
+            np.testing.assert_array_equal(np.frombuffer(a.read(), np.int32), [x, 4, 4])
+            np.testing.assert_array_equal(np.frombuffer(b.read(), np.int32), [y, 9, 9, 9, 9])
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n - 1)")
     package = _source_package(tmp_path, monkeypatch, source)

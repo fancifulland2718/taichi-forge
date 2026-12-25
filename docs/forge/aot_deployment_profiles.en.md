@@ -222,13 +222,19 @@ serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
 stores and supported atomics. Nested calls preserve the caller's descriptor
 paths. Distinct paths can require separate SPIR-V functions for one helper.
 
-A direct self-call such as `return fold(a, n - 1, acc + a[n - 1])` can lower
-to a loop when the ndarray bindings stay fixed and the caller returns the
-results unchanged and in order. This uses no recursive shader calls. Calls
-such as `return n + sum_to(n - 1)` can also use a loop accumulator when each
-level combines one `i32` result with a scalar parameter or constant using the
-same addition, multiplication or bitwise XOR. Mutual recursion, calls inside
-loops, floating-point reductions and stores after a recursive call are excluded.
+Produce can lower a tail call such as `return fold(a, n - 1, acc + a[n - 1])`
+to a loop when the caller forwards the results unchanged and in order.
+Mutually recursive functions with matching flattened value parameters and
+return layouts share a loop with one state per body. Direct self-calls may
+also exchange pairs of whole ndarrays, as in `return walk(b, a, n - 1)`.
+Each state preserves its array bindings, shapes and access effects. The
+shader contains no recursive calls.
+
+Calls such as `return n + sum_to(n - 1)` can also use a loop accumulator
+when each level combines one `i32` result with a scalar parameter or constant
+using the same addition, multiplication or bitwise XOR. Arbitrary array
+permutations, recursion inside loops, floating-point reductions and stores
+after a recursive call are excluded.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

@@ -175,7 +175,7 @@ task 局部依赖仍按原路径生成。最终 kernel 保持自包含，后端�
 实参仍会产生特化。Graph replay 减少重复提交 kernel 的成本，与 kernel 内的函数边界互补。
 
 CPU 和 CUDA 使用 LLVM。Vulkan 支持显式 `@ti.real_func` 的值参数、完整 ndarray、
-嵌套调用和可转换为循环的直接尾递归。模型尺寸决定的工作组数组和相关限制见
+嵌套调用、布局相容的尾递归与互递归，以及部分整数归约。模型尺寸决定的工作组数组和相关限制见
 [Vulkan 专用包](aot_deployment_profiles.zh.md#vulkan-专用包)。梯度 kernel 会拒绝 real function。
 函数体在每个调用线程内部串行执行，设备调用、参数缓冲和递归栈可能增加运行成本。
 纯标量或简单递归通过，不代表 Field、ndarray 参数路径已经验证。

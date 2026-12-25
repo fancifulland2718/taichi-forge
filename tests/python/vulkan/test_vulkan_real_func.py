@@ -174,7 +174,7 @@ def test_spirv_real_func_tail_return_preserves_result_order():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_mutual_recursion():
+def test_spirv_real_func_mutual_tail_recursion():
     @ti.real_func
     def even(n: ti.i32) -> ti.i32:
         if n <= 0:
@@ -188,10 +188,32 @@ def test_spirv_real_func_rejects_mutual_recursion():
         return even(n - 1)
 
     @ti.kernel
-    def run(n: ti.i32) -> ti.i32:
-        return even(n)
+    def run(n: ti.i32) -> tuple[ti.i32, ti.i32]:
+        return even(n), odd(n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*mutual"):
+    for n in (0, 1, 7, 4096):
+        assert tuple(run(n)) == (1 - n % 2, n % 2)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_mutual_recursion_rejects_incompatible_slots():
+    @ti.real_func
+    def first(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 0
+        return second(n - 1, 1)
+
+    @ti.real_func
+    def second(n: ti.i32, x: ti.i32) -> ti.i32:
+        if n <= 0:
+            return x
+        return first(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return first(n)
+
+    with pytest.raises(RuntimeError, match="matching value and return layouts"):
         run(4)
 
 
@@ -266,7 +288,7 @@ def test_spirv_real_func_rejects_reordered_float_reduction():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_tail_return_cannot_switch_resources():
+def test_spirv_real_func_tail_return_exchanges_resources():
     arr = ti.types.ndarray(ti.i32, ndim=1)
 
     @ti.real_func
@@ -279,8 +301,28 @@ def test_spirv_real_func_tail_return_cannot_switch_resources():
     def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
         return choose(a, b, n)
 
+    a = np.array([1], dtype=np.int32)
+    b = np.array([2], dtype=np.int32)
+    for n in (0, 1, 7, 4096):
+        assert run(a, b, n) == 1 + n % 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_rejects_open_descriptor_permutations():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def rotate(a: arr, b: arr, c: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return a[0]
+        return rotate(b, c, a, n - 1)
+
+    @ti.kernel
+    def run(a: arr, b: arr, c: arr) -> ti.i32:
+        return rotate(a, b, c, 4)
+
     with pytest.raises(RuntimeError, match="recursive real_func.*bindings"):
-        run(np.array([1], dtype=np.int32), np.array([2], dtype=np.int32), 3)
+        run(*(np.array([i], dtype=np.int32) for i in range(3)))
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

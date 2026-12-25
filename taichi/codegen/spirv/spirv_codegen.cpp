@@ -6386,10 +6386,11 @@ class TaskCodegen : public IRVisitor {
         arguments.push_back(ir_->query_value(stmt->args[i]->raw_name()));
     }
     const auto bindings = call_descriptors(stmt, layout, function_descriptors_);
-    if (stmt->func == current_function_) {
-      TI_ERROR_IF(bindings != function_descriptors_,
-                  "Vulkan recursive real_func cannot switch ndarray bindings");
-      TI_ASSERT(tail_loop_ && arguments.size() == tail_loop_->slots.size());
+    const auto &target = function_units_.at({stmt->func, bindings});
+    if (target.entry >= 0)
+      arguments.push_back(ir_->int_immediate_number(ir_->i32_type(), target.entry));
+    if (tail_loop_ && tail_loop_->symbol_id == target.symbol.id) {
+      TI_ASSERT(arguments.size() == tail_loop_->slots.size());
       const auto &fold = tail_loop_->fold;
       if (auto it = fold.operands.find(stmt); it != fold.operands.end()) {
         auto type = ir_->i32_type();
@@ -6412,7 +6413,7 @@ class TaskCodegen : public IRVisitor {
       bind_function_shared_arrays(stmt, layout);
     auto value = ir_->make_value(spv::OpFunctionCall,
                                  function_result_type(stmt->func),
-                                 function_units_.at({stmt->func, bindings}), arguments);
+                                 target.symbol, arguments);
     ir_->register_value(stmt->raw_name(), value);
   }
 
@@ -6459,6 +6460,7 @@ class TaskCodegen : public IRVisitor {
     std::vector<SType> value_types;
     std::map<size_t, int> descriptor_operands;
     std::vector<DynamicSharedArray> shared_arrays;
+    const DescriptorPaths *open_bindings{nullptr};
   };
 
   // A helper's argument offsets are local to its own ABI. Follow only direct
@@ -6643,19 +6645,28 @@ class TaskCodegen : public IRVisitor {
     return false;
   }
 
-  bool emit_function_units(IRNode *root,
-                           const DescriptorPaths &caller = {},
-                           Function *owner = nullptr,
-                           ReturnFold *fold = nullptr) {
-    bool tail = false;
+  // Discover strongly connected components over actual descriptor variants.
+  // Finished callees have a symbol. Only edges to still-open variants must
+  // satisfy the recursive return proof.
+  struct FunctionUnit {
+    Value symbol;
+    size_t position{0};
+    int entry{-1};
+    std::vector<FuncCallStmt *> recursive_edges;
+  };
+  using FunctionUnits =
+      std::map<std::pair<Function *, DescriptorPaths>, FunctionUnit>;
+  using PendingFunction = FunctionUnits::value_type;
+  static constexpr size_t kFinished = std::numeric_limits<size_t>::max();
+
+  size_t emit_function_units(IRNode *root, PendingFunction *owner = nullptr) {
+    size_t low = kFinished;
     auto emit = [&](FuncCallStmt *call) {
-      if (call->func == owner) {
-        TI_ERROR_IF(!returns_call_result(call, *fold),
-                    "Vulkan recursive real_func requires a tail return or "
-                    "a supported integer reduction");
-        tail = true;
-      } else {
-        emit_function_unit(call, caller);
+      const auto link = emit_function_unit(call, owner);
+      if (link != kFinished) {
+        TI_ASSERT(owner);
+        owner->second.recursive_edges.push_back(call);
+        low = std::min(low, link);
       }
     };
     if (compact_aot_) {
@@ -6669,10 +6680,11 @@ class TaskCodegen : public IRVisitor {
                root, [](Stmt *s) { return s->is<FuncCallStmt>(); }))
         emit(stmt->as<FuncCallStmt>());
     }
-    return tail;
+    return low;
   }
 
   struct TailLoop {
+    uint32_t symbol_id{0};
     spirv::Label head, again, merge;
     std::vector<Value> slots;
     ReturnFold fold;
@@ -6786,8 +6798,7 @@ class TaskCodegen : public IRVisitor {
              s->is<IfStmt>() || s->is<ReturnStmt>());
   }
 
-  void emit_function_unit(FuncCallStmt *invocation,
-                          const DescriptorPaths &caller) {
+  size_t emit_function_unit(FuncCallStmt *invocation, PendingFunction *caller) {
     auto *function = invocation->func;
     auto [iter, inserted] = function_layouts_.try_emplace(function);
     auto &layout = iter->second;
@@ -6822,27 +6833,129 @@ class TaskCodegen : public IRVisitor {
         }
       }
     }
-    auto bindings = call_descriptors(invocation, layout, caller);
-    auto key = std::make_pair(function, bindings);
-    if (function_units_.count(key))
-      return;
-    TI_ERROR_IF(!active_functions_.insert(function).second,
-                "Vulkan recursive real_func cannot form a mutual call cycle");
-    ReturnFold fold;
-    const bool tail =
-        emit_function_units(function->ir.get(), bindings, function, &fold);
-    active_functions_.erase(function);
+    const DescriptorPaths empty;
+    const auto &parent = caller ? caller->first.second : empty;
+    auto bindings = call_descriptors(invocation, layout, parent);
+    auto [it, fresh] =
+        function_units_.try_emplace(std::make_pair(function, std::move(bindings)));
+    auto &unit = it->second;
+    if (!fresh)
+      return unit.symbol.id ? kFinished : unit.position;
+
+    // A direct exchange is closed after two calls. Do not enumerate arbitrary
+    // descriptor permutations or manufacture device pointers for them.
+    if (layout.open_bindings) {
+      TI_ERROR_IF(!caller || caller->first.first != function ||
+                      parent != *layout.open_bindings ||
+                      call_descriptors(invocation, layout, it->first.second) != parent,
+                  "Vulkan recursive real_func requires fixed bindings or "
+                  "a reversible pair exchange");
+    } else {
+      layout.open_bindings = &it->first.second;
+    }
+    unit.position = pending_functions_.size();
+    pending_functions_.push_back(&*it);
+    const auto low = emit_function_units(function->ir.get(), &*it);
+    if (low < unit.position)
+      return low;
+    emit_function_component(unit.position);
+    pending_functions_.resize(unit.position);
+    return kFinished;
+  }
+
+  void emit_function_component(size_t first) {
     TI_COMPILE_PROFILER("cpp.compile.spirv.function_body_emit");
-    const auto &parameters = layout.value_types;
-    auto result = function_result_type(function);
-    auto symbol = ir_->new_function(result, parameters);
-    function_units_[std::move(key)] = symbol;
-    auto arguments = ir_->start_function(symbol, result, parameters,
+    auto *function = pending_functions_[first]->first.first;
+    const auto &parameters = function_layouts_.at(function).value_types;
+    const auto result = function_result_type(function);
+    const size_t count = pending_functions_.size() - first;
+    const bool recursive = !pending_functions_[first]->second.recursive_edges.empty();
+    ReturnFold fold;
+    for (size_t i = first; i < pending_functions_.size(); ++i) {
+      auto &member = *pending_functions_[i];
+      auto *callee = member.first.first;
+      auto &layout = function_layouts_.at(callee);
+      layout.open_bindings = nullptr;
+      if (i != first) {
+        TI_ERROR_IF(function_result_type(callee).id != result.id ||
+                        !std::equal(parameters.begin(), parameters.end(),
+                                    layout.value_types.begin(), layout.value_types.end(),
+                                    [](const auto &a, const auto &b) { return a.id == b.id; }),
+                    "Vulkan mutually recursive real_func requires matching "
+                    "value and return layouts");
+      }
+      for (auto *call : member.second.recursive_edges) {
+        // Descriptor variants share one immutable body and return proof.
+        if (!fold.operands.count(call))
+          TI_ERROR_IF(!returns_call_result(call, fold),
+                      "Vulkan recursive real_func requires a tail return or "
+                      "a supported integer reduction");
+      }
+    }
+
+    // A single body keeps its original ABI. A cycle adds one private selector
+    // and shares one set of parallel-assignment slots across all its entries.
+    std::vector<SType> dispatch;
+    if (count > 1) {
+      dispatch = parameters;
+      dispatch.push_back(ir_->i32_type());
+    }
+    const auto &types = count > 1 ? dispatch : parameters;
+    auto symbol = ir_->new_function(result, types);
+    auto arguments = ir_->start_function(symbol, result, types,
                                          function->backend_inline());
-    if (tail)
+    if (recursive) {
       begin_tail_loop(arguments, std::move(fold));
+      tail_loop_->symbol_id = symbol.id;
+    }
+    std::vector<spirv::Label> cases;
+    spirv::Label merge;
+    for (size_t i = 0; i < count; ++i) {
+      auto &unit = pending_functions_[first + i]->second;
+      unit.symbol = symbol;
+      if (count > 1) {
+        unit.entry = static_cast<int>(i);
+        cases.push_back(ir_->new_label());
+      }
+    }
+    if (count > 1) {
+      merge = ir_->new_label();
+      std::vector<uint32_t> targets;
+      for (uint32_t i = 0; i < cases.size(); ++i) {
+        targets.push_back(i);
+        targets.push_back(cases[i].id);
+      }
+      ir_->make_inst(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+      ir_->make_inst(spv::OpSwitch, arguments.back(), merge, targets);
+      arguments.pop_back();
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (count > 1) {
+        ir_->start_label(cases[i]);
+        ir_->clear_statement_values();
+      }
+      const auto &[callee, paths] = pending_functions_[first + i]->first;
+      emit_function_body(callee, paths, arguments);
+    }
+    if (count > 1) {
+      ir_->start_label(merge);
+      ir_->make_inst(spv::OpUnreachable);
+    }
+    if (recursive) {
+      ir_->start_label(tail_loop_->again);
+      ir_->make_inst(spv::OpBranch, tail_loop_->head);
+      ir_->start_label(tail_loop_->merge);
+      ir_->make_inst(spv::OpUnreachable);
+      tail_loop_.reset();
+    }
+    ir_->make_inst(spv::OpFunctionEnd);
+  }
+
+  void emit_function_body(Function *function,
+                          const DescriptorPaths &bindings,
+                          const std::vector<Value> &arguments) {
     current_function_ = function;
-    function_descriptors_ = std::move(bindings);
+    function_descriptors_ = bindings;
     size_t index = 0;
     function_arguments_.resize(function->parameter_list.size());
     for (size_t i = 0; i < function_arguments_.size(); ++i) {
@@ -6857,17 +6970,8 @@ class TaskCodegen : public IRVisitor {
       gen_label_ = true;
     }
     TI_ASSERT_INFO(gen_label_, "SPIR-V value helper must end with a return");
-    if (tail) {
-      TI_ERROR_IF(!layout.shared_arrays.empty(),
-                  "Recursive real_func cannot rebind model-sized SharedArray");
-      ir_->start_label(tail_loop_->again);
-      ir_->make_inst(spv::OpBranch, tail_loop_->head);
-      // All exits return directly. A structured loop still needs a merge.
-      ir_->start_label(tail_loop_->merge);
-      ir_->make_inst(spv::OpUnreachable);
-      tail_loop_.reset();
-    }
-    ir_->make_inst(spv::OpFunctionEnd);
+    TI_ERROR_IF(tail_loop_ && !function_layouts_.at(function).shared_arrays.empty(),
+                "Recursive real_func cannot rebind model-sized SharedArray");
     current_function_ = nullptr;
     function_descriptors_.clear();
     function_arguments_.clear();
@@ -9312,12 +9416,12 @@ class TaskCodegen : public IRVisitor {
   std::optional<TailLoop> tail_loop_;
   DescriptorPaths function_descriptors_;
   std::unordered_map<Function *, FunctionLayout> function_layouts_;
-  std::map<std::pair<Function *, DescriptorPaths>, Value> function_units_;
+  FunctionUnits function_units_;
+  std::vector<PendingFunction *> pending_functions_;
   std::map<std::pair<std::vector<int>, bool>, BufferInfo> function_array_buffers_;
   uint32_t stride_block_{0};
   std::map<std::tuple<std::vector<int>, int, int, uint32_t>, std::vector<Value>>
       block_strides_;
-  std::unordered_set<Function *> active_functions_;
   std::vector<Value> function_arguments_;
   std::unordered_map<Stmt *, Value> local_values_;
   spirv::Label kernel_return_label_;

@@ -233,8 +233,8 @@ Graph replay reduces repeated kernel submission work and complements this
 within-kernel function boundary.
 
 CPU and CUDA use LLVM. Vulkan supports explicit `@ti.real_func` calls with
-values and whole ndarrays, nested calls and direct tail recursion that can
-lower to a loop. See [Vulkan device packages](aot_deployment_profiles.en.md#vulkan-device-packages)
+values and whole ndarrays, nested calls, compatible tail and mutual
+recursion, and selected integer reductions. See [Vulkan device packages](aot_deployment_profiles.en.md#vulkan-device-packages)
 for model-sized workgroup arrays and their restrictions. Gradient kernels
 reject real functions. Function bodies execute serially within
 each calling thread, and device calls, argument buffers and recursion stacks
