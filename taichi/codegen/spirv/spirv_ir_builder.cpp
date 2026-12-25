@@ -1060,6 +1060,20 @@ SType IRBuilder::get_struct_array_type(const SType &value_type,
   return struct_type;
 }
 
+Value IRBuilder::zero_record(const std::vector<SType> &members) {
+  TI_ASSERT(!members.empty());
+  SType type;
+  type.id = id_counter_++;
+  type.flag = TypeKind::kStruct;
+  auto &record = ib_.begin(spv::OpTypeStruct).add_seq(type);
+  for (const auto &member : members)
+    record.add_seq(member);
+  record.commit(&global_);
+  auto value = new_value(type, ValueKind::kConstant);
+  ib_.begin(spv::OpConstantNull).add_seq(type, value).commit(&global_);
+  return value;
+}
+
 SType IRBuilder::create_struct_type(
     std::vector<std::tuple<SType, std::string, size_t>> &components) {
   SType struct_type;

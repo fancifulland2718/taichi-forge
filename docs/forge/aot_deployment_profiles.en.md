@@ -224,8 +224,10 @@ paths. Distinct paths can require separate SPIR-V functions for one helper.
 
 Produce can lower a tail call such as `return fold(a, n - 1, acc + a[n - 1])`
 to a loop when the caller forwards the results unchanged and in order.
-Mutually recursive functions with matching flattened value parameters and
-return layouts share a loop with one state per body. Recursive calls may
+Mutually recursive functions share a loop. When parameter lists differ,
+the compiler assigns slots by scalar type and preserves each caller's
+argument order. Different return layouts use the private stack described
+below. Each caller extracts its callee's result type. Recursive calls may
 reorder or alias whole ndarrays, as in `return walk(b, b, n - 1)`. Only
 reachable binding states are generated. Each retains its shapes and access
 effects. To bound shader growth, one recursive expansion admits at most
@@ -255,7 +257,8 @@ The stack-free loops above have no such depth limit. Calls inside serial
 `range` and `while` loops can suspend. The caller resumes at the statement
 after the call in the same iteration. Keep pointers and shared allocations
 out of suspended state. A unified numerical unit can encode recursive peers
-with scalar or void returns together. Its consumer chooses the backend lowering.
+with void, scalar and ordered numeric tuple returns together. Its consumer
+chooses the backend lowering.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

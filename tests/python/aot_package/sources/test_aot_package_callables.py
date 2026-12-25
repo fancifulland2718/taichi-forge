@@ -1013,6 +1013,37 @@ def test_package_vulkan_real_function_recursive_serial_loops(tmp_path, monkeypat
         assert np.frombuffer(a.read(), np.int32)[0] == 16
 
 
+@pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_mixed_recursive_results(tmp_path, monkeypatch, artifact):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def left(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 2
+            a, b = right(n - 1, 3.5, n)
+            return a + ti.cast(b, ti.i32)
+
+        @ti.real_func
+        def right(n: ti.i32, x: ti.f32, y: ti.i32) -> tuple[ti.i32, ti.f32]:
+            if n <= 0:
+                return y, x
+            return left(n - 1) + y, x + 2.0
+
+        @ti.kernel
+        def run(n: ti.i32) -> ti.i32:
+            return left(n)
+    """, initializer="from .model import run\n")
+    sdk = tmp_path / "sdk"
+    ti.aot.export_package(package.model, sdk, arch=ti.vulkan, artifact_format=artifact)
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as library:
+        run = library.module("definition_fixture.model").run
+        assert [run(n) for n in range(5)] == [2, 4, 9, 12, 18]
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace("if n > 0:\n        result = n + sum_to(n - 1)", "result = sum_to(n)")

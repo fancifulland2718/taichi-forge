@@ -1068,6 +1068,13 @@ class KernelReader {
     }
   }
 
+  static void return_frame(Block &block, Slot &result) {
+    std::vector<Stmt *> values;
+    for (auto &field : result.fields)
+      values.push_back(block.push_back<LocalLoadStmt>(field.local));
+    block.push_back<ReturnStmt>(values);
+  }
+
   void read_helper(llvm::Function &fn,
                    Callable &caller,
                    Function &target,
@@ -1076,11 +1083,8 @@ class KernelReader {
     auto body = std::make_unique<Block>();
     auto &args = frames_[fn.getArg(1)];
     const bool recursive = fn.hasFnAttribute("forge.recursive");
-    if (recursive) {
-      TI_ERROR_IF(result.type->getStructNumElements() > 1,
-                  "Recursive unified helpers require a scalar or void result");
+    if (recursive)
       recursive_result_ = &frames_[fn.getArg(2)];
-    }
     auto &ret = frames_[fn.getArg(2)];
     allocate_slot(*body, args, inputs.type);
     allocate_slot(*body, ret, result.type);
@@ -1109,8 +1113,10 @@ class KernelReader {
         body->push_back<LocalStoreStmt>(dst[i]->local, arg);
       }
     }
-    if (!ret.fields.empty())
-      target.insert_ret(scalar_type(ret.fields[0].type));
+    for (const auto &field : ret.fields) {
+      TI_ERROR_IF(!field.local, "Unified helper result requires numeric values");
+      target.insert_ret(scalar_type(field.type));
+    }
     // The standalone Vulkan compiler has no live JIT device. Use the
     // layout selected for this kernel from the consuming runtime caps.
     if (kernel_.arch == Arch::vulkan)
@@ -1120,8 +1126,7 @@ class KernelReader {
     target.finalize_rets();
     region(&fn.getEntryBlock(), nullptr, nullptr, *body);
     if (!recursive)
-      body->push_back<ReturnStmt>(
-          body->push_back<LocalLoadStmt>(ret.fields[0].local));
+      return_frame(*body, ret);
     body->set_parent_callable(&target);
     target.ir = std::move(body);
   }
@@ -1129,7 +1134,8 @@ class KernelReader {
   // One body per concrete ABI in this kernel. Descriptor types distinguish
   // opaque LLVM pointers. Resources and scalar values travel with each call.
   using HelperABI =
-      std::tuple<llvm::Function *, llvm::Type *, std::vector<const Type *>>;
+      std::tuple<llvm::Function *, llvm::Type *, llvm::Type *,
+                 std::vector<const Type *>>;
   using HelperTable = std::map<HelperABI, Function *>;
   HelperTable helpers_;
   HelperTable *helper_table_{&helpers_};
@@ -1183,7 +1189,7 @@ class KernelReader {
         args.push_back(address);
       }
     }
-    auto &target = (*helper_table_)[{fn, inputs.type, descriptors}];
+    auto &target = (*helper_table_)[{fn, inputs.type, result.type, descriptors}];
     if (!target) {
       TI_COMPILE_PROFILER("cpp.unified.prepare.shared_cpu_function");
       target = kernel_.create_inline_function(fn->getName().str());
@@ -1201,11 +1207,13 @@ class KernelReader {
       reader.read_helper(*fn, *callable_, *target, inputs, result);
     }
     auto *invoke = block.push_back<FuncCallStmt>(target, args);
-    if (result.fields.empty())
-      return invoke;
-    auto *returned =
-        block.push_back<GetElementStmt>(invoke, std::vector<int>{0});
-    return block.push_back<LocalStoreStmt>(result.fields[0].local, returned);
+    Stmt *last = invoke;
+    for (size_t i = 0; i < result.fields.size(); ++i) {
+      auto *returned = block.push_back<GetElementStmt>(
+          invoke, std::vector<int>{static_cast<int>(i)});
+      last = block.push_back<LocalStoreStmt>(result.fields[i].local, returned);
+    }
+    return last;
   }
 
   Stmt *port(Block &block, const llvm::CallInst &call) {
@@ -2026,10 +2034,7 @@ class KernelReader {
       }
       if (llvm::isa<llvm::ReturnInst>(term)) {
         if (recursive_result_) {
-          std::vector<Stmt *> values;
-          for (auto &field : recursive_result_->fields)
-            values.push_back(block.push_back<LocalLoadStmt>(field.local));
-          block.push_back<ReturnStmt>(values);
+          return_frame(block, *recursive_result_);
         } else if (!results_.empty()) {
           block.push_back<ReturnStmt>(std::exchange(results_, {}));
         }

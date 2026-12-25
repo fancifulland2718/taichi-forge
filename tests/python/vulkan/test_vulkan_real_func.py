@@ -196,7 +196,7 @@ def test_spirv_real_func_mutual_tail_recursion():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_mutual_recursion_rejects_incompatible_slots():
+def test_spirv_real_func_mutual_recursion_with_different_parameters():
     @ti.real_func
     def first(n: ti.i32) -> ti.i32:
         if n <= 0:
@@ -213,8 +213,32 @@ def test_spirv_real_func_mutual_recursion_rejects_incompatible_slots():
     def run(n: ti.i32) -> ti.i32:
         return first(n)
 
-    with pytest.raises(RuntimeError, match="matching value and return layouts"):
-        run(4)
+    for n in (0, 1, 4, 7, 4097):
+        assert run(n) == n % 2
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_mutual_void_and_value():
+    @ti.real_func
+    def store(a: ti.types.ndarray(ti.i32, 1), n: ti.i32):
+        if n <= 0:
+            a[0] = 2
+            return
+        a[0] = value(a, n - 1, 3) + 1
+
+    @ti.real_func
+    def value(a: ti.types.ndarray(ti.i32, 1), n: ti.i32, inc: ti.i32) -> ti.i32:
+        store(a, n)
+        return a[0] + inc
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1), n: ti.i32) -> ti.i32:
+        store(a, n)
+        return a[0]
+
+    a = np.zeros(1, np.int32)
+    for n in (0, 3, 8, 2):
+        assert run(a, n) == 2 + 4 * n
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

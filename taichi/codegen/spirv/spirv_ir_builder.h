@@ -385,6 +385,9 @@ class IRBuilder {
                        bool has_buffer_layout = false);
   // Get a struct{ value_type[num_elems] } type
   SType get_struct_array_type(const SType &value_type, uint32_t num_elems);
+  // Undecorated function-local record, initialized to zero.
+  Value zero_record(const std::vector<SType> &members);
+
   // Construct a struct type
   SType create_struct_type(
       std::vector<std::tuple<SType, std::string, size_t>> &components);

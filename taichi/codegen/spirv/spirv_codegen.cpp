@@ -6477,6 +6477,16 @@ class TaskCodegen : public IRVisitor {
     }
     const auto bindings = call_descriptors(stmt, layout, function_descriptors_);
     const auto &target = function_units_.at({stmt->func, bindings});
+    if (target.cycle) {
+      auto source = std::move(arguments);
+      arguments.clear();
+      for (const auto &t : target.cycle->types)
+        arguments.push_back(ir_->get_zero(t));
+      const auto &lanes = target.cycle->lanes.at(stmt->func);
+      TI_ASSERT(source.size() == lanes.size());
+      for (size_t i = 0; i < lanes.size(); ++i)
+        arguments[lanes[i]] = source[i];
+    }
     if (target.entry >= 0)
       arguments.push_back(ir_->int_immediate_number(ir_->i32_type(), target.entry));
     if (tail_loop_ && tail_loop_->symbol_id == target.symbol.id) {
@@ -6506,10 +6516,12 @@ class TaskCodegen : public IRVisitor {
     }
     if (!layout.shared_arrays.empty())
       bind_function_shared_arrays(stmt, layout);
-    auto value = ir_->make_value(spv::OpFunctionCall,
-                                 function_result_type(stmt->func),
-                                 target.symbol, arguments);
-    ir_->register_value(stmt->raw_name(), value);
+    auto result = target.cycle && target.cycle->empty_result.id
+                      ? target.cycle->empty_result.stype
+                      : function_result_type(stmt->func);
+    auto value = ir_->make_value(spv::OpFunctionCall, result, target.symbol, arguments);
+    ir_->register_value(stmt->raw_name(),
+                        unpack_result(target.cycle.get(), stmt->func, value));
   }
 
  private:
@@ -6823,8 +6835,71 @@ class TaskCodegen : public IRVisitor {
   // Discover strongly connected components over actual descriptor variants.
   // Finished callees have a symbol. Only edges to still-open variants must
   // satisfy the recursive return proof.
+  // A cycle has a single SPIR-V signature. Allocate one slot per occurrence
+  // of each scalar type up to the maximum used by any member. Descriptors
+  // remain paths into the original task and never occupy value slots.
+  struct CycleLayout {
+    std::vector<SType> types;
+    std::map<Function *, std::vector<size_t>> lanes;
+    std::map<uint32_t, uint32_t> results;
+    Value empty_result;
+  };
+
+  std::shared_ptr<CycleLayout> cycle_layout(size_t first) {
+    auto *root = pending_functions_[first]->first.first;
+    const auto &parameters = function_layouts_.at(root).value_types;
+    const auto result = function_result_type(root);
+    bool inputs_differ = false, results_differ = false;
+    for (size_t i = first + 1; i < pending_functions_.size(); ++i) {
+      auto *fn = pending_functions_[i]->first.first;
+      const auto &args = function_layouts_.at(fn).value_types;
+      inputs_differ |= !std::equal(parameters.begin(), parameters.end(),
+                                   args.begin(), args.end(),
+                                   [](auto &a, auto &b) { return a.id == b.id; });
+      results_differ |= function_result_type(fn).id != result.id;
+    }
+    if (!inputs_differ && !results_differ)
+      return nullptr;
+    auto layout = std::make_shared<CycleLayout>();
+    std::map<std::pair<uint32_t, size_t>, size_t> slots;
+    std::vector<SType> results;
+    for (size_t i = first; i < pending_functions_.size(); ++i) {
+      auto *fn = pending_functions_[i]->first.first;
+      auto [it, fresh] = layout->lanes.try_emplace(fn);
+      if (!fresh)
+        continue;
+      std::map<uint32_t, size_t> used;
+      for (auto &type : function_layouts_.at(fn).value_types) {
+        auto key = std::make_pair(type.id, used[type.id]++);
+        auto [slot, added] = slots.try_emplace(key, layout->types.size());
+        if (added)
+          layout->types.push_back(type);
+        it->second.push_back(slot->second);
+      }
+      if (results_differ && !fn->rets.empty()) {
+        auto type = function_result_type(fn);
+        if (layout->results.emplace(type.id, results.size()).second)
+          results.push_back(type);
+      }
+    }
+    // Only mixed result layouts need an envelope. The continuation already
+    // identifies the callee, so there is no additional runtime tag.
+    if (results_differ)
+      layout->empty_result = ir_->zero_record(results);
+    return layout;
+  }
+
+  Value unpack_result(const CycleLayout *layout, Function *callee, Value value) {
+    if (!layout || !layout->empty_result.id || callee->rets.empty())
+      return value;
+    auto type = function_result_type(callee);
+    return ir_->make_value(spv::OpCompositeExtract, type, value,
+                           layout->results.at(type.id));
+  }
+
   struct FunctionUnit {
     Value symbol;
+    std::shared_ptr<CycleLayout> cycle;
     size_t position{0};
     int entry{-1};
     std::vector<FuncCallStmt *> recursive_edges;
@@ -6876,6 +6951,7 @@ class TaskCodegen : public IRVisitor {
   };
   struct CallStack {
     static constexpr int capacity = 64;
+    const CycleLayout *cycle{nullptr};
     Value depth, entry_depth, result;
     std::vector<FrameColumn> arguments;
     std::map<Stmt *, FrameColumn> saved;
@@ -6977,7 +7053,9 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(full);
     record_capacity_overflow(0, nullptr, SparseOverflowKind::CallStack,
                              CallStack::capacity);
-    if (current_function_->rets.empty()) {
+    if (stack.cycle && stack.cycle->empty_result.id) {
+      ir_->make_inst(spv::OpReturnValue, stack.cycle->empty_result);
+    } else if (current_function_->rets.empty()) {
       ir_->make_inst(spv::OpReturn);
     } else {
       std::vector<SType> types;
@@ -7031,6 +7109,12 @@ class TaskCodegen : public IRVisitor {
     auto &loop = *tail_loop_;
     auto &stack = *loop.stack;
     auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    if (stack.cycle && stack.cycle->empty_result.id) {
+      auto empty = stack.cycle->empty_result;
+      value = value.id ? ir_->make_value(spv::OpCompositeInsert, empty.stype, value,
+                                         empty, stack.cycle->results.at(value.stype.id))
+                       : empty;
+    }
     auto done = ir_->new_label(), pop = ir_->new_label();
     auto empty = ir_->eq(depth, ir_->const_i32_zero_);
     ir_->make_inst(spv::OpSelectionMerge, pop, spv::SelectionControlMaskNone);
@@ -7075,9 +7159,14 @@ class TaskCodegen : public IRVisitor {
         ir_->register_value(s->raw_name(), value);
       }
     }
-    if (!current_function_->rets.empty())
-      ir_->register_value(site.call->raw_name(), ir_->load_variable(
-          stack.result, function_result_type(current_function_)));
+    auto *callee = site.call->func;
+    if (!callee->rets.empty()) {
+      auto type = stack.cycle && stack.cycle->empty_result.id
+                      ? stack.cycle->empty_result.stype
+                      : function_result_type(callee);
+      auto result = ir_->load_variable(stack.result, type);
+      ir_->register_value(site.call->raw_name(), unpack_result(stack.cycle, callee, result));
+    }
     resume_suffix(site, site.loops.size());
   }
 
@@ -7115,7 +7204,9 @@ class TaskCodegen : public IRVisitor {
     if (stack) {
       stack->depth = ir_->alloca_variable(ir_->i32_type());
       ir_->store_variable(stack->depth, ir_->const_i32_zero_);
-      if (!function->rets.empty())
+      if (stack->cycle && stack->cycle->empty_result.id)
+        stack->result = ir_->alloca_variable(stack->cycle->empty_result.stype);
+      else if (!function->rets.empty())
         stack->result = ir_->alloca_variable(function_result_type(function));
       for (auto argument : arguments)
         stack->arguments.push_back(frame_column(argument.stype));
@@ -7301,24 +7392,20 @@ class TaskCodegen : public IRVisitor {
     TI_COMPILE_PROFILER("cpp.compile.spirv.function_body_emit");
     auto *function = pending_functions_[first]->first.first;
     const auto &parameters = function_layouts_.at(function).value_types;
-    const auto result = function_result_type(function);
     const size_t count = pending_functions_.size() - first;
+    auto cycle = count > 1 ? cycle_layout(first) : nullptr;
+    const bool mixed_result = cycle && cycle->empty_result.id;
+    const auto result = mixed_result ? cycle->empty_result.stype
+                                     : function_result_type(function);
     const bool recursive = !pending_functions_[first]->second.recursive_edges.empty();
     ReturnFold fold;
-    bool suspend = false;
+    bool suspend = mixed_result;
     for (size_t i = first; i < pending_functions_.size(); ++i) {
       auto &member = *pending_functions_[i];
       auto *callee = member.first.first;
       auto &layout = function_layouts_.at(callee);
       --layout.open_variants;
-      if (i != first) {
-        TI_ERROR_IF(function_result_type(callee).id != result.id ||
-                        !std::equal(parameters.begin(), parameters.end(),
-                                    layout.value_types.begin(), layout.value_types.end(),
-                                    [](const auto &a, const auto &b) { return a.id == b.id; }),
-                    "Vulkan mutually recursive real_func requires matching "
-                    "value and return layouts");
-      }
+      member.second.cycle = cycle;
       for (auto *call : member.second.recursive_edges) {
         // An unconditional self-call needs an earlier exit, even in a void
         // function where falling through the end normally implies a return.
@@ -7351,7 +7438,7 @@ class TaskCodegen : public IRVisitor {
     // and shares one set of parallel-assignment slots across all its entries.
     std::vector<SType> dispatch;
     if (count > 1) {
-      dispatch = parameters;
+      dispatch = cycle ? cycle->types : parameters;
       dispatch.push_back(ir_->i32_type());
     }
     const auto &types = count > 1 ? dispatch : parameters;
@@ -7364,6 +7451,7 @@ class TaskCodegen : public IRVisitor {
         fold = {};
         stack = std::make_unique<CallStack>();
         stack->entries = count;
+        stack->cycle = cycle.get();
         for (size_t i = 0; i < count; ++i)
           for (auto *call : pending_functions_[first + i]->second.recursive_edges)
             stack->sites.push_back(plan_continuation(i, call));
@@ -7413,7 +7501,14 @@ class TaskCodegen : public IRVisitor {
       if (stack)
         stack->owner = owner;
       const auto &[callee, paths] = pending_functions_[first + owner]->first;
-      begin_function_body(callee, paths, arguments);
+      if (cycle) {
+        std::vector<Value> inputs;
+        for (auto index : cycle->lanes.at(callee))
+          inputs.push_back(arguments[index]);
+        begin_function_body(callee, paths, inputs);
+      } else {
+        begin_function_body(callee, paths, arguments);
+      }
       if (site)
         resume_call(*site);
       else
