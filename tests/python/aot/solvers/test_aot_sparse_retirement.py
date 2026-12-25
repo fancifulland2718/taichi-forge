@@ -15,19 +15,29 @@ import taichi_forge as ti
 from tests import test_utils
 
 
-@pytest.mark.parametrize("kind", ["bitmasked", "pointer"])
+@pytest.mark.parametrize("kind", ["bitmasked", "pointer", "hash", "dynamic"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
 def test_aot_vulkan_real_func_sparse_list_invalidation(tmp_path, kind):
     import numpy as np
     from taichi_forge_runtime.aot import Runtime, Scalar
 
     values = ti.field(ti.i32)
-    blocks = getattr(ti.root, kind)(ti.i, 8)
+    if kind == "hash":
+        blocks = ti.root.hash(ti.i, 8, capacity=4)
+    elif kind == "dynamic":
+        blocks = ti.root.dynamic(ti.i, 8, chunk_size=4)
+    else:
+        blocks = getattr(ti.root, kind)(ti.i, 8)
     blocks.place(values)
 
     @ti.real_func
     def set_cell(i: ti.i32, x: ti.i32):
-        if x == 0:
+        if ti.static(kind == "dynamic"):
+            if x == 0:
+                ti.deactivate(blocks, [])
+            else:
+                ti.append(blocks, [], x)
+        elif x == 0:
             ti.deactivate(blocks, i)
         else:
             ti.activate(blocks, i)
@@ -39,7 +49,10 @@ def test_aot_vulkan_real_func_sparse_list_invalidation(tmp_path, kind):
 
     @ti.real_func
     def read_cell(i: ti.i32) -> ti.i32:
-        if ti.is_active(blocks, i):
+        if ti.static(kind == "dynamic"):
+            if i < ti.length(blocks, []):
+                return values[i]
+        elif ti.is_active(blocks, i):
             return values[i]
         return -1
 
@@ -52,10 +65,14 @@ def test_aot_vulkan_real_func_sparse_list_invalidation(tmp_path, kind):
         for i in values:
             out[0] += 1
             out[1] += read_cell(i)
-        out[2] = read_cell(3)
+        out[2] = read_cell(0 if ti.static(kind == "dynamic") else 3)
 
     def check(call, read):
-        for i, x, result in ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (1, 9, -1)), (3, 2, (2, 11, 2))):
+        if kind == "dynamic":
+            cases = ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (0, 0, -1)), (3, 2, (1, 2, 2)))
+        else:
+            cases = ((3, 5, (1, 5, 5)), (6, 9, (2, 14, 5)), (3, 0, (1, 9, -1)), (3, 2, (2, 11, 2)))
+        for i, x, result in cases:
             call(i, x)
             assert read() == result
             assert read() == result

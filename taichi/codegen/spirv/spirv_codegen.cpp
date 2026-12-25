@@ -7461,6 +7461,10 @@ class TaskCodegen : public IRVisitor {
                       node->type == SNodeType::dense ||
                       node->type == SNodeType::pointer ||
                       node->type == SNodeType::bitmasked ||
+                      node->type == SNodeType::hash ||
+#if defined(TI_VULKAN_DYNAMIC)
+                      node->type == SNodeType::dynamic ||
+#endif
                       node->type == SNodeType::place);
     };
     auto addressable = [&](Stmt *ptr) {
@@ -7496,7 +7500,17 @@ class TaskCodegen : public IRVisitor {
     if (auto *op = s->cast<SNodeOpStmt>()) {
       if (op->op_type == SNodeOpType::length && op->snode->vulkan_runtime_axes)
         return false;
+#if defined(TI_VULKAN_DYNAMIC)
+      if (op->snode->type == SNodeType::dynamic) {
+        return op->op_type != SNodeOpType::allocate &&
+               op->op_type != SNodeOpType::length &&
+               op->op_type != SNodeOpType::activate &&
+               op->op_type != SNodeOpType::deactivate &&
+               op->op_type != SNodeOpType::is_active;
+      }
+#endif
       return (op->snode->type != SNodeType::pointer &&
+              op->snode->type != SNodeType::hash &&
               op->snode->type != SNodeType::bitmasked) ||
              (op->op_type != SNodeOpType::activate &&
               op->op_type != SNodeOpType::deactivate &&
