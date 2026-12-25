@@ -5,6 +5,7 @@
 #include <taichi/program/launch_context_builder.h>
 #include "taichi/program/program.h"
 #include "taichi/runtime/texture_storage.h"
+#include "taichi/runtime/texture_collection.h"
 #define TI_RUNTIME_HOST
 #include <taichi/program/context.h>
 #undef TI_RUNTIME_HOST
@@ -810,19 +811,59 @@ void LaunchContextBuilder::set_arg_texture_collection(
     const std::vector<int> &arg_id,
     const TextureCollection &collection) {
   const int offset = args_type->get_element_offset(arg_id);
-  std::vector<DeviceAllocation> allocations;
-  allocations.reserve(collection.members().size());
-  for (const auto &member : collection.members()) {
-    allocations.push_back(member.allocation);
+  if (const auto &table = collection.cuda_table()) {
+    // Graph compilation and AOT export may use uninitialized placeholders.
+    // Require complete uploads only for an actual JIT binding.
+    for (const auto &member : collection.members()) {
+      const auto lease = collection.owning_program()->acquire_texture_external_lease(
+          member.texture);
+      TI_ERROR_IF(lease.handle() != member.handle,
+                  "CUDA TextureCollection member has been replaced");
+      TI_ERROR_IF(!lease->has_complete_cuda_uploads(),
+                  "CUDA TextureCollection requires all mip levels to be "
+                  "initialized before sampling");
+    }
+    set_arg_cuda_texture_collection(arg_id, collection.members().size(),
+                                    collection.snapshot_id(), table->address());
+  } else {
+    std::vector<DeviceAllocation> allocations;
+    allocations.reserve(collection.members().size());
+    for (const auto &member : collection.members())
+      allocations.push_back(member.allocation);
+    set_arg_texture_collection_impl(arg_id, collection.num_dimensions(),
+                                    std::move(allocations),
+                                    collection.snapshot_id());
   }
-  set_arg_texture_collection_impl(arg_id, collection.num_dimensions(),
-                                  std::move(allocations),
-                                  collection.snapshot_id());
   // Program resolves these copied registry handles under its submission guard.
   for (const auto &member : collection.members()) {
     texture_ptrs.push_back(
         {offset, collection.owning_program(), member.texture, member.handle});
   }
+}
+
+void LaunchContextBuilder::set_arg_cuda_texture_collection(
+    const std::vector<int> &arg_id,
+    std::size_t capacity,
+    std::uint64_t snapshot_id,
+    std::uint64_t address) {
+  const auto &param = kernel_->nested_parameters.at(arg_id);
+  TI_ERROR_IF(param.ptype != ParameterType::kTextureCollection ||
+                  param.total_dim != 2 || param.element_shape.size() != 1 ||
+                  param.element_shape[0] <= 0 ||
+                  size_t(param.element_shape[0]) != capacity || !snapshot_id ||
+                  !address,
+              "Invalid CUDA TextureCollection dimension/capacity or snapshot");
+  const int offset = args_type->get_element_offset(arg_id);
+  texture_ptrs.erase(std::remove_if(texture_ptrs.begin(), texture_ptrs.end(),
+                                    [offset](const auto &ref) {
+                                      return ref.arg_offset == offset;
+                                    }),
+                     texture_ptrs.end());
+  texture_collection_snapshot_ids[arg_id] = snapshot_id;
+  set_array_device_allocation_type(arg_id, DevAllocType::kTextureCollection);
+  set_struct_arg<std::uint64_t>(
+      concatenate_vector<int>(arg_id, {TypeFactory::DATA_PTR_POS_IN_NDARRAY}),
+      address);
 }
 
 void LaunchContextBuilder::set_arg_texture_collection_impl(

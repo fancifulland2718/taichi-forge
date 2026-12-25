@@ -1,33 +1,57 @@
 #include "taichi/runtime/native_texture_collection.h"
 
 #include "taichi/common/operation_json.h"
+#include "taichi/ir/type_factory.h"
 #include "taichi/program/launch_context_builder.h"
 #include "taichi/runtime/native_operation_registry.h"
-#include "taichi/runtime/texture_collection.h"
+#ifdef TI_WITH_CUDA
+#include "taichi/program/runtime_fault.h"
+#include "taichi/rhi/cuda/cuda_device.h"
+#endif
 
 namespace taichi::lang {
 NativeTextureCollection::NativeTextureCollection(
     Device &device,
     int dimensions,
-    const std::vector<std::shared_ptr<NativeSampledImage>> &members)
+    const std::vector<std::shared_ptr<NativeSampledImage>> &members,
+    Arch arch,
+    const std::shared_ptr<RuntimeFaultDomain> &fault)
     : device_(device),
+      arch_(arch),
       dimensions_(dimensions),
+      capacity_(members.size()),
       snapshot_id_(allocate_texture_collection_snapshot_id()) {
-  validate_texture_collection_capacity(Arch::vulkan, device.get_caps(),
-                                       members.size());
-  allocations_.reserve(members.size());
+  validate_texture_collection_capacity(arch_, device.get_caps(), capacity_);
+  std::vector<CudaTextureEntry> entries;
+  if (arch_ == Arch::cuda) {
+#ifdef TI_WITH_CUDA
+    if (dimensions != 2 || !fault || !dynamic_cast<cuda::CudaDevice *>(&device))
+      throw std::invalid_argument(
+          "CUDA TextureCollection requires a 2D table and a live CUDA owner");
+    entries.reserve(capacity_);
+#else
+    throw std::invalid_argument("CUDA TextureCollection requires CUDA support");
+#endif
+  } else {
+    allocations_.reserve(capacity_);
+  }
   std::unordered_set<const NativeSampledImage *> unique;
   for (const auto &image : members) {
-    if (!image || image->arch() != Arch::vulkan || &image->device() != &device)
+    if (!image || image->arch() != arch_ || &image->device() != &device)
       throw std::invalid_argument(
-          "TextureCollection requires same-device Vulkan image owners");
+          "TextureCollection requires same-device image owners");
+    const auto &p = image->parameters();
     if (unique.insert(image.get()).second) {
-      const auto &p = image->parameters();
       validate_texture_collection_member(dimensions, p.dimension, p.format);
       if (!bool(p.usage & ImageAllocUsage::Sampled))
         throw std::invalid_argument(
             "TextureCollection requires sampled-image usage");
       owners_.push_back(image);
+    }
+    if (arch_ == Arch::cuda) {
+      entries.push_back({image->cuda_sampled_object(), image->cuda_fetch_object(),
+                         p.x, p.y, p.mip_levels, 0});
+      continue;
     }
     const auto allocation = image->gfx_sampled_allocation();
     if (allocation.device != &device)
@@ -35,21 +59,45 @@ NativeTextureCollection::NativeTextureCollection(
           "TextureCollection image allocation belongs to another device");
     allocations_.push_back(allocation);
   }
+#ifdef TI_WITH_CUDA
+  if (arch_ == Arch::cuda) {
+    auto lock = CUDAContext::get_instance().get_submission_lock_guard();
+    try {
+      // The table must retire before the last image owner. After a lost
+      // context its device storage cannot safely be returned to the driver.
+      const auto retire = [fault](CudaTextureTable *table) {
+        if (!fault->backend_calls_safe() ||
+            fault->state() == RuntimeLifecycleState::kFinalized) {
+          table->abandon();
+          delete table;
+          return;
+        }
+        auto guard = CUDAContext::get_instance().get_submission_lock_guard();
+        delete table;
+      };
+      cuda_table_.reset(new CudaTextureTable(entries), retire);
+    } catch (const BackendRuntimeError &error) {
+      fault->report_backend_error(error, 0);
+      throw;
+    }
+  }
+#endif
 }
 
 void NativeTextureCollection::validate_sampling(
     const NativeRecordingState &state) const {
   for (const auto &image : owners_)
-    image->validate_sampling(state);
+    image->validate_collection_sampling(state);
 }
 
 void NativeTextureCollectionKernelBinding::validate_parameter(
     Arch arch,
     Device &device,
     const CallableBase &kernel) const {
-  if (!collection_ || arch != Arch::vulkan || &collection_->device() != &device)
+  if (!collection_ || arch != collection_->arch() ||
+      &collection_->device() != &device)
     throw std::invalid_argument(
-        "Kernel TextureCollection requires a same-device Vulkan owner");
+        "Kernel TextureCollection requires a same-device owner");
   const auto found = kernel.nested_parameters.find(argument_);
   if (found == kernel.nested_parameters.end())
     throw std::invalid_argument("TextureCollection kernel argument is missing");
@@ -57,7 +105,7 @@ void NativeTextureCollectionKernelBinding::validate_parameter(
   if (p.ptype != ParameterType::kTextureCollection || p.needs_grad ||
       p.total_dim != collection_->dimensions() || p.element_shape.size() != 1 ||
       p.element_shape[0] <= 0 ||
-      size_t(p.element_shape[0]) != collection_->allocations().size())
+      size_t(p.element_shape[0]) != collection_->capacity())
     throw std::invalid_argument(
         "TextureCollection does not match the kernel dimension/capacity");
 }
@@ -74,6 +122,12 @@ NativeTextureCollectionKernelBinding::NativeTextureCollectionKernelBinding(
       kernel_(&kernel),
       context_(&context) {
   validate_parameter(arch, device, kernel);
+  if (arch == Arch::cuda) {
+    context.set_arg_cuda_texture_collection(
+        argument_, collection_->capacity(), collection_->snapshot_id(),
+        collection_->cuda_address());
+    return;
+  }
   context.set_arg_texture_collection_impl(argument_, collection_->dimensions(),
                                           collection_->allocations(),
                                           collection_->snapshot_id());
@@ -90,14 +144,24 @@ void NativeTextureCollectionKernelBinding::validate(
   const auto snapshot = context.texture_collection_snapshot_ids.find(argument_);
   const auto kind = context.device_allocation_type.find(argument_);
   if (kernel_ != &kernel || context_ != &context ||
-      table == context.texture_collections.end() ||
-      table->second != collection_->allocations() ||
       snapshot == context.texture_collection_snapshot_ids.end() ||
       snapshot->second != collection_->snapshot_id() ||
       kind == context.device_allocation_type.end() ||
       kind->second != LaunchContextBuilder::DevAllocType::kTextureCollection)
     throw std::invalid_argument(
         "Kernel TextureCollection binding changed after qualification");
+  if (arch == Arch::cuda) {
+    auto address = argument_;
+    address.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
+    if (!collection_->cuda_address() ||
+        context_->get_struct_arg<uint64_t>(address) != collection_->cuda_address())
+      throw std::invalid_argument(
+          "Kernel CUDA TextureCollection table changed after qualification");
+  } else if (table == context.texture_collections.end() ||
+             table->second != collection_->allocations()) {
+    throw std::invalid_argument(
+        "Kernel TextureCollection binding changed after qualification");
+  }
   collection_->validate_sampling(state);
 }
 
@@ -134,6 +198,20 @@ void register_texture_collection_operations(NativeOperationRegistry &registry) {
         };
       },
       {}, {}, {{"image_count", {"image"}}});
+#ifdef TI_WITH_CUDA
+  registry.register_context_factory<CollectionDescription>(
+      Arch::cuda, NativeOperationMode::cuda_capture,
+      [](NativePreparationContext &c, const CollectionDescription &d) {
+        return std::make_shared<NativeTextureCollection>(
+            c.device, d.dimensions, d.members, c.arch, c.fault_domain);
+      },
+      [](NativeProviderSession &) {
+        return NativeOperationAvailability{
+            CUDADriver::get_instance().get_provider() ==
+                CUDADriverProvider::nvidia_cuda,
+            0};
+      });
+#endif
 #ifdef TI_WITH_VULKAN
   registry.register_factory<CollectionDescription>(
       Arch::vulkan, NativeOperationMode::vulkan_inline,

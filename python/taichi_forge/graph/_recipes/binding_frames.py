@@ -30,7 +30,10 @@ def _cuda_frame_rejections(spec, backend):
         supports_textures = getattr(native, "supports_sampled_texture_bindings", None)
         if supports_textures is None or not supports_textures():
             reasons.append("sampled_texture_bindings_unavailable")
-        if any(arg.tag != core.ArgKind.TEXTURE for arg in spec._texture_binding_requirements):
+        if any(
+            arg.tag not in (core.ArgKind.TEXTURE, core.ArgKind.TEXTURE_COLLECTION)
+            for arg in spec._texture_binding_requirements
+        ):
             reasons.append("storage_texture_bindings_not_supported")
     config = impl.current_cfg()
     if config.debug or config.kernel_profiler:

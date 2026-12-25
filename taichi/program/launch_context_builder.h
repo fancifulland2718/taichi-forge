@@ -62,6 +62,10 @@ class LaunchContextBuilder {
 
   void set_arg_texture_collection(const std::vector<int> &arg_id,
                                    const TextureCollection &collection);
+  void set_arg_cuda_texture_collection(const std::vector<int> &arg_id,
+                                       std::size_t capacity,
+                                       std::uint64_t snapshot_id,
+                                       std::uint64_t address);
   // Cold table binding shared with managed native resource owners. The caller
   // qualifies and retains every member; this only writes the existing packet.
   void set_arg_texture_collection_impl(

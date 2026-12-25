@@ -15,6 +15,7 @@ class Program;
 class Ndarray;
 class SNode;
 class CudaTextureStorage;
+class CudaTextureTable;
 
 std::pair<DataType, uint32_t> buffer_format2type_channels(BufferFormat format);
 // Combined samplers expose normalized/floating formats as f32. This includes
@@ -139,11 +140,15 @@ class TI_DLL_EXPORT TextureCollection {
   int capacity() const noexcept { return static_cast<int>(members_.size()); }
   std::uint64_t snapshot_id() const noexcept { return snapshot_id_; }
   const std::vector<Member> &members() const noexcept { return members_; }
+  const std::shared_ptr<CudaTextureTable> &cuda_table() const noexcept {
+    return cuda_table_;
+  }
 
  private:
   Program *owner_{nullptr};
   int num_dimensions_{0};
   std::vector<Member> members_;
+  std::shared_ptr<CudaTextureTable> cuda_table_;
   // Process-monotonic immutable identity. Graph caches use this instead of the
   // C++/Python object address, which may be reused after collection retirement.
   std::uint64_t snapshot_id_{0};

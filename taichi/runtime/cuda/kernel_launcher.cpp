@@ -22,6 +22,20 @@ namespace cuda {
 
 namespace {
 
+// Managed collection owners write the actual device address into the packet
+// before launch. It must never enter host array staging or scalar handle fixup.
+void validate_texture_table(LaunchContextBuilder &ctx,
+                            const std::vector<int> &key) {
+  const auto snapshot = ctx.texture_collection_snapshot_ids.find(key);
+  auto address = key;
+  address.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
+  TI_ERROR_IF(ctx.device_allocation_type[key] !=
+                      LaunchContextBuilder::DevAllocType::kTextureCollection ||
+                  snapshot == ctx.texture_collection_snapshot_ids.end() ||
+                  !snapshot->second || !ctx.get_struct_arg<std::uint64_t>(address),
+              "CUDA TextureCollection requires an immutable device table");
+}
+
 struct RetainedLaunchBufferTelemetry {
   std::atomic<std::uint64_t> current_bytes{0};
   std::atomic<std::uint64_t> peak_bytes{0};
@@ -893,6 +907,10 @@ bool KernelLauncher::prepare_cuda_graph_context(
     const auto &key = kv.first;
     const auto &parameter = kv.second;
     if (parameter.is_array) {
+      if (parameter.ptype == ParameterType::kTextureCollection) {
+        validate_texture_table(ctx, key);
+        continue;
+      }
       const auto kind = ctx.device_allocation_type[key];
       if (kind == LaunchContextBuilder::DevAllocType::kTexture) {
         // Program resolved the generation-qualified texture before capture;
@@ -1754,6 +1772,10 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
     const auto &key = kv.first;
     const auto &parameter = kv.second;
     if (parameter.is_array) {
+      if (parameter.ptype == ParameterType::kTextureCollection) {
+        validate_texture_table(ctx, key);
+        continue;
+      }
       if (ctx.device_allocation_type[key] ==
           LaunchContextBuilder::DevAllocType::kTexture) {
         const auto found = ctx.array_ptrs.find(key);

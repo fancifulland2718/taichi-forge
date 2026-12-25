@@ -2,6 +2,7 @@
 #include "taichi/ir/type.h"
 #include "taichi/ir/frontend_ir.h"
 #include "taichi/program/program.h"
+#include "taichi/runtime/texture_collection.h"
 
 namespace taichi::lang {
 
@@ -112,18 +113,12 @@ std::vector<int> Callable::insert_rw_texture_param(int total_dim,
 
 std::vector<int> Callable::insert_texture_collection_param(
     int total_dim, int capacity, const std::string &name) {
-  TI_ERROR_IF(
-      arch != Arch::vulkan || total_dim < 1 || total_dim > 3 || capacity < 1,
-      "TextureCollection requires Vulkan, ndim in [1, 3], and positive "
-      "capacity");
-  const auto caps = program->get_device_caps();
-  TI_ERROR_IF(
-      !caps.get(DeviceCapability::
-                    spirv_has_sampled_image_array_non_uniform_indexing) ||
-          capacity > caps.get(
-                         DeviceCapability::max_sampled_texture_collection_size),
-      "TextureCollection exceeds the supported sampled-image descriptor "
-      "capacity");
+  TI_ERROR_IF(total_dim < 1 || total_dim > 3 || capacity < 1,
+              "TextureCollection requires ndim in [1, 3] and positive capacity");
+  TI_ERROR_IF(arch == Arch::cuda && total_dim != 2,
+              "CUDA TextureCollection requires 2D sampled images");
+  validate_texture_collection_capacity(arch, program->get_device_caps(),
+                                       capacity);
   auto *type = TypeFactory::get_instance().get_rwtexture_struct_type();
   // Reuse the existing serialized Parameter layout. Collection capacity is
   // immutable compile-time metadata, represented by element_shape[0], rather

@@ -15,6 +15,7 @@
 #include "taichi/rhi/cuda/cuda_driver.h"
 #include "taichi/rhi/cuda/cuda_capability.h"
 #include "taichi/runtime/texture_storage.h"
+#include "taichi/runtime/texture_collection.h"
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
@@ -368,7 +369,9 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         texture_ptr->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
     for (const auto &cached : texture_op_cache_) {
       if (cached.block == builder->GetInsertBlock() &&
-          cached.texture_arg_id == texture_arg_id && cached.op == stmt->op &&
+          cached.texture_arg_id == texture_arg_id &&
+          cached.collection_index == texture_ptr->collection_index &&
+          cached.op == stmt->op &&
           cached.args == stmt->args) {
         llvm_val[stmt] = cached.result;
         return;
@@ -385,6 +388,40 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     }
 
     const bool exact = stmt->op == TextureOpType::kFetchTexel;
+    // A collection uses the same argument slot as a single sampled object.
+    // Its pointer addresses immutable records, never a host descriptor array.
+    auto *index = texture_ptr->collection_index;
+    llvm::Value *entry = nullptr;
+    llvm::BasicBlock *before = nullptr;
+    llvm::BasicBlock *merge = nullptr;
+    auto member = [&](std::size_t offset, llvm::Type *type) {
+      auto *field = builder->CreateGEP(builder->getInt8Ty(), entry,
+                                       builder->getInt64(offset));
+      return builder->CreateLoad(type, field);
+    };
+    if (index) {
+      TI_ASSERT(dimensions == 2 && texture_ptr->collection_capacity > 0);
+      auto *slot = llvm_val[index];
+      TI_ASSERT(slot->getType()->isIntegerTy(32));
+      before = builder->GetInsertBlock();
+      auto *selected = llvm::BasicBlock::Create(*llvm_context, "texture.member",
+                                                before->getParent());
+      merge = llvm::BasicBlock::Create(*llvm_context, "texture.result",
+                                       before->getParent());
+      // Unsigned comparison rejects negative i32 values as well. Invalid
+      // lanes skip both the descriptor read and the texture instruction.
+      builder->CreateCondBr(builder->CreateICmpULT(
+                                slot, builder->getInt32(texture_ptr->collection_capacity)),
+                            selected, merge);
+      builder->SetInsertPoint(selected);
+      auto *offset = builder->CreateMul(builder->CreateZExt(slot, i64_type),
+                                        builder->getInt64(sizeof(CudaTextureEntry)));
+      entry = builder->CreateIntToPtr(builder->CreateAdd(handle, offset),
+                                      builder->getPtrTy());
+      handle = member(exact ? offsetof(CudaTextureEntry, fetch)
+                            : offsetof(CudaTextureEntry, sampled),
+                      i64_type);
+    }
     auto *lod = gradient ? nullptr : llvm_val[stmt->args.back()];
     llvm::Value *valid_level = nullptr;
     llvm::Value *level = nullptr;
@@ -397,12 +434,17 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         key.push_back(TypeFactory::stride_pos_in_ndarray(3, int(field)));
         return get_struct_arg(key, /*create_load=*/true);
       };
-      auto *lo = builder->CreateZExt(word(CudaTextureWord::fetch_lo), i64_type);
-      auto *hi = builder->CreateZExt(word(CudaTextureWord::fetch_hi), i64_type);
-      handle = builder->CreateOr(lo, builder->CreateShl(hi, 32));
+      if (!entry) {
+        auto *lo = builder->CreateZExt(word(CudaTextureWord::fetch_lo), i64_type);
+        auto *hi = builder->CreateZExt(word(CudaTextureWord::fetch_hi), i64_type);
+        handle = builder->CreateOr(lo, builder->CreateShl(hi, 32));
+      }
       // Guard the dynamic shift before computing the texel centre. Invalid
       // levels (including negative values) produce zero, never a base texel.
-      valid_level = builder->CreateICmpULT(lod, word(CudaTextureWord::levels));
+      auto *levels = entry ? member(offsetof(CudaTextureEntry, levels),
+                                    builder->getInt32Ty())
+                           : word(CudaTextureWord::levels);
+      valid_level = builder->CreateICmpULT(lod, levels);
       level = builder->CreateSelect(valid_level, lod, builder->getInt32(0));
       lod = builder->CreateUIToFP(level, f32_type);
     } else if (!gradient) {
@@ -431,8 +473,11 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         auto dimension_arg_id = texture_arg_id;
         dimension_arg_id.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
         dimension_arg_id.push_back(logical_axis);
-        auto *dimension =
-            get_struct_arg(dimension_arg_id, /*create_load=*/true);
+        auto *dimension = entry ? member(logical_axis == 0
+                                             ? offsetof(CudaTextureEntry, width)
+                                             : offsetof(CudaTextureEntry, height),
+                                         builder->getInt32Ty())
+                                : get_struct_arg(dimension_arg_id, true);
         dimension = builder->CreateLShr(dimension, level);
         dimension = builder->CreateSelect(
             builder->CreateICmpEQ(dimension, builder->getInt32(0)),
@@ -478,16 +523,25 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         llvm::FunctionType::get(result_type, input_types, false);
     auto *texture_fetch = llvm::InlineAsm::get(
         asm_type, assembly, constraints, /*hasSideEffects=*/false);
-    auto *result = builder->CreateCall(texture_fetch, inputs);
+    llvm::Value *result = builder->CreateCall(texture_fetch, inputs);
+    if (exact) {
+      result = builder->CreateSelect(valid_level, result,
+                                     llvm::Constant::getNullValue(result_type));
+    }
+    if (entry) {
+      auto *selected = builder->GetInsertBlock();
+      builder->CreateBr(merge);
+      builder->SetInsertPoint(merge);
+      auto *value = builder->CreatePHI(result_type, 2);
+      value->addIncoming(llvm::Constant::getNullValue(result_type), before);
+      value->addIncoming(result, selected);
+      result = value;
+    }
 
     auto *storage_type = llvm::ArrayType::get(f32_type, 4);
     auto *storage = create_entry_block_alloca(storage_type);
     for (int i = 0; i < 4; ++i) {
       auto *component = builder->CreateExtractValue(result, i);
-      if (exact) {
-        component = builder->CreateSelect(
-            valid_level, component, llvm::ConstantFP::get(f32_type, 0.0));
-      }
       auto *destination = builder->CreateGEP(
           storage_type, storage,
           {tlctx->get_constant(0), tlctx->get_constant(i)});
@@ -495,8 +549,9 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     }
     llvm_val[stmt] = builder->CreateBitCast(
         storage, llvm::PointerType::get(f32_type, 0));
-    texture_op_cache_.push_back({builder->GetInsertBlock(), texture_arg_id,
-                                 stmt->op, stmt->args, llvm_val[stmt]});
+    texture_op_cache_.push_back(
+        {builder->GetInsertBlock(), texture_arg_id, index, stmt->op,
+         stmt->args, llvm_val[stmt]});
   }
 
   void visit(InternalFuncStmt *stmt) override {
@@ -1364,6 +1419,7 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   struct CachedTextureOp {
     llvm::BasicBlock *block;
     std::vector<int> texture_arg_id;
+    Stmt *collection_index;
     TextureOpType op;
     std::vector<Stmt *> args;
     llvm::Value *result;

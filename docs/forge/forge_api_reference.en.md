@@ -421,7 +421,7 @@ nonzero level and replay a bound Graph.
 Inside a CUDA or Vulkan kernel, `grid.sample_grad(uv, duvdx, duvdy)` supplies an explicit
 2D footprint. All three arguments are f32 vectors of length two. Gradients are
 in normalized UV units per output sample, with the same axis order as `uv`.
-The application supplies both derivatives. On Vulkan this method also works
+The application supplies both derivatives. On both backends this method also works
 on a 2D `TextureCollection` member.
 Use explicit gradients for anisotropic footprints, or `sample_lod(uv, lod)`
 when the application already has an LOD. Populate all potentially accessed
@@ -538,8 +538,8 @@ lower host preparation cost, not guaranteed device acceleration.
 
 ### `ti.TextureCollection`: device-indexed sampled textures
 
-On Vulkan devices with sampled-image nonuniform indexing, a collection binds a
-fixed, nonempty tuple of managed textures to one kernel descriptor array:
+A collection binds a fixed, nonempty tuple of managed sampled textures.
+CUDA supports 2D members. Vulkan requires sampled-image nonuniform indexing.
 
 ```python
 table = ti.TextureCollection((albedo_a, albedo_b, albedo_c))
@@ -554,12 +554,20 @@ def lookup(textures: ti.types.texture_collection(ndim=2, capacity=3),
 lookup(table, indices, result)
 ```
 
-Every index must satisfy `0 <= index < capacity`; Forge does not scan device
-indices or clamp invalid values. Members must be live textures from the same
-runtime, with equal dimensionality and floating/normalized sampled formats.
-Sizes and samplers may differ. Capacity is part of kernel specialization and
-is bounded by the device's combined sampler/image descriptor limits, including
-other bindings. Integer formats and collection stores are not supported.
+Use i32 or u32 indices in `0 <= index < capacity`. Threads may choose
+different members in the same dispatch. CUDA returns a zero vector for
+an invalid slot without reading a descriptor. Vulkan requires valid indices.
+Members must be live textures from the same runtime, with equal dimensionality
+and floating or normalized sampled formats. Each member keeps its own size,
+mip count and sampler for `fetch`, `sample_lod` and 2D `sample_grad`.
+The table is read-only. Upload all CUDA levels before sampling.
+
+Capacity is a positive signed 32-bit specialization parameter. Vulkan also
+applies its combined sampler/image descriptor limits across bindings. CUDA
+allocates 32 bytes of device memory per slot, subject to available memory.
+Run `python -m taichi_forge.examples.graph.texture_collection` on CUDA or
+add `--vulkan`. A device kernel produces alternating IDs. The next kernel
+mixes two samples at one UV after a single-texel update to one member.
 
 Graph dispatch uses `ti.graph.Arg(ti.graph.ArgKind.TEXTURE_COLLECTION,
 "textures", ndim=2, capacity=3)`. Uploading new contents preserves a collection;
@@ -570,9 +578,9 @@ collection after runtime reset. Vulkan JIT and explicit AOT kernel bindings thro
 managed `image/collection` resources are supported; AOT requires target capabilities
 and GFX metadata v5, as described in the [AOT SDK](aot_sdk.en.md). Ordinary and
 selected Vulkan whole-graph binding recipes reconstruct tables using explicit
-member pixel inputs or public resources. CUDA collections remain unsupported. This is not an
-automatically faster replacement for buffer lookup. Measure the complete
-consumer, especially when many tiny textures make submission cost significant.
+member pixel inputs or public resources. CUDA supports bound JIT replay and
+reconstructs the device table from the ordered `image/collection` bindings in
+an exported execution plan. Archives contain no live texture handles.
 
 For repeated complete graphs, the Vulkan immutable binding-frame recipe also
 accepts collections. Selecting that recipe through complete-Graph search and

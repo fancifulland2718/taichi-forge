@@ -29,6 +29,10 @@ class NativeSampledImage : public NativeResource {
       throw std::invalid_argument(
           "Sampled image requires initial pixels or an unconditional upload");
   }
+  virtual void validate_collection_sampling(
+      const NativeRecordingState &state) const {
+    validate_sampling(state);
+  }
   virtual std::uint64_t cuda_sampled_object() const {
     throw std::invalid_argument("Sampled image has no CUDA texture object");
   }

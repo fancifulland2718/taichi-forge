@@ -9,7 +9,7 @@ from tests import test_utils
 def test_aot_texture_collection_resource_capability_and_ownership():
     with ti.aot.borrow_runtime() as runtime:
         available = runtime.native_resource_capabilities("sampled_image_collection")
-        if ti.cfg.arch != ti.vulkan:
+        if ti.cfg.arch not in (ti.cuda, ti.vulkan):
             assert not available
             return
         assert available

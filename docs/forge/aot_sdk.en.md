@@ -390,6 +390,13 @@ resource. A borrowed runtime can also bind an existing JIT texture through
 binding. Keep the resources alive and order uploads before sampling on
 the owning executor.
 
+On CUDA, `Module.add_execution_plan()` accepts a fixed 2D `TextureCollection` in
+`source_bindings`. Supply each distinct member's seed inputs in `resource_bindings`.
+For mip chains use `pixels_0`, `pixels_1` and so on. The Runtime initializes
+all levels and reconstructs the device table from ordered image references.
+Repeated slots can share one image. Borrowed CUDA members also need every
+level initialized before the collection is prepared.
+
 On Vulkan, export a four-member 2D `TextureCollection` with
 `caps=["spirv_has_sampled_image_array_non_uniform_indexing", "max_sampled_texture_collection_size=4"]`.
 The graph records the rank and capacity. Port names `image_0` through

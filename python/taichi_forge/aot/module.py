@@ -520,6 +520,7 @@ class Module:
         kernel_name = name or default_name
         if self._arch != _ti_core.Arch.vulkan:
             reject_acceleration_structure_arguments(kernel, "AOT Module.add_kernel() on this backend")
+        if self._arch not in (_ti_core.Arch.vulkan, _ti_core.Arch.cuda):
             reject_texture_collection_arguments(kernel, "AOT Module.add_kernel() on this backend")
         if template_args is not None:
             if set(template_args) & set(bound_args):

@@ -87,6 +87,17 @@ class BorrowedSampledImage final : public NativeSampledImage {
   std::uint64_t cuda_fetch_object() const override {
     return lease_->get_cuda_fetch_object();
   }
+  void validate_collection_sampling(
+      const NativeRecordingState &state) const override {
+    // A dynamically selected CUDA slot may read any level. The ordinary
+    // borrowed-image contract alone cannot prove all of them initialized.
+    if (arch_ == Arch::cuda && !state.initialized.count(this) &&
+        !lease_->has_complete_cuda_uploads())
+      throw std::invalid_argument(
+          "CUDA TextureCollection requires all mip levels to be initialized "
+          "before sampling");
+    validate_sampling(state);
+  }
   void upload_cuda(std::uint64_t source, void *stream, uint32_t level) override {
 #ifdef TI_WITH_CUDA
     if (!cuda_storage_)

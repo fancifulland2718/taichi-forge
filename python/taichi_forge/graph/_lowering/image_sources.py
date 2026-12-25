@@ -91,7 +91,8 @@ class SourceImageBindings:
         self._validate_owner(owner)
         if arg.tag == core.ArgKind.TEXTURE_COLLECTION:
             if (
-                arch != core.Arch.vulkan
+                arch not in (core.Arch.cuda, core.Arch.vulkan)
+                or (arch == core.Arch.cuda and arg.field_dim != 2)
                 or type(owner) is not TextureCollection
                 or owner._definition.dimensions != arg.field_dim
                 or tuple(arg.element_shape) != (owner._definition.image_count,)
@@ -135,8 +136,10 @@ class SourceImageBindings:
         return result
 
     def _collection_resource(self, context, owner):
-        if context.arch != core.Arch.vulkan:
-            raise TaichiRuntimeError("AOT TextureCollection reconstruction requires Vulkan")
+        if context.arch != core.Arch.vulkan and not (
+            context.arch == core.Arch.cuda and owner._definition.dimensions == 2
+        ):
+            raise TaichiRuntimeError("AOT TextureCollection requires Vulkan or 2D CUDA textures")
         unique = {id(member): member for member in owner.members}
         for member in unique.values():
             self._validate_owner(member)

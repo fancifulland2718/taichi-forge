@@ -196,9 +196,10 @@ void TexturePtrExpression::type_check(const CompileConfig *config) {
   if (collection_capacity <= 0) {
     return;
   }
-  if (config->arch != Arch::vulkan) {
+  if (config->arch != Arch::vulkan &&
+      (config->arch != Arch::cuda || num_dims != 2)) {
     ErrorEmitter(TaichiTypeError(), this,
-                 "TextureCollection kernel arguments require Vulkan");
+                 "TextureCollection arguments require Vulkan or 2D CUDA");
   }
   TI_ASSERT_TYPE_CHECKED(collection_index);
   const auto index_type = collection_index.get_rvalue_type();

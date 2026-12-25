@@ -310,6 +310,11 @@ field 的伴随节点关系，涉及 field 的反向核请使用支持该场景�
 `runtime.import_texture(texture)` 可直接绑定已有 JIT 纹理。更新同一张纹理的像素后，
 下一次调用可以复用原预绑定。保持源资源存活，按照所属执行器的顺序提交上传和采样。
 
+CUDA 上，`Module.add_execution_plan()` 的 `source_bindings` 可传入固定容量的二维
+`TextureCollection`。在 `resource_bindings` 中为每张不同的图像提供初始化输入，多级图像
+使用 `pixels_0`、`pixels_1` 等端口。Runtime 初始化全部层级，按有序图像引用重建设备表。
+重复槽位可以共享同一图像。借入 CUDA 图像也需要在准备集合消费前完成全部层级的初始化。
+
 Vulkan 上，四成员、二维的 `TextureCollection` 需要在导出时声明
 `caps=["spirv_has_sampled_image_array_non_uniform_indexing", "max_sampled_texture_collection_size=4"]`。
 图记录维数与容量。绑定时按 `image_0` 到 `image_3` 指定同一运行库中的采样图像，

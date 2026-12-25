@@ -53,13 +53,17 @@ TextureCollection::TextureCollection(const std::vector<Texture *> &textures) {
   TI_ERROR_IF(textures.empty() || textures.front() == nullptr,
               "TextureCollection requires live Texture members");
   owner_ = textures.front()->owning_program();
-  TI_ERROR_IF(
-      owner_ == nullptr || owner_->compile_config().arch != Arch::vulkan,
-      "TextureCollection requires managed Vulkan textures");
+  TI_ERROR_IF(!owner_, "TextureCollection requires managed textures");
   validate_texture_collection_capacity(owner_->compile_config().arch,
                                        owner_->get_device_caps(),
                                        textures.size());
   num_dimensions_ = static_cast<int>(textures.front()->get_dimension()) + 1;
+  const bool cuda = owner_->compile_config().arch == Arch::cuda;
+  TI_ERROR_IF(cuda && num_dimensions_ != 2,
+              "CUDA TextureCollection requires 2D sampled images");
+  std::vector<CudaTextureEntry> entries;
+  if (cuda)
+    entries.reserve(textures.size());
   members_.reserve(textures.size());
   for (const auto *texture : textures) {
     TI_ERROR_IF(
@@ -69,9 +73,18 @@ TextureCollection::TextureCollection(const std::vector<Texture *> &textures) {
     validate_texture_collection_member(num_dimensions_,
                                        texture->get_dimension(),
                                        texture->get_buffer_format());
+    if (cuda) {
+      const auto shape = texture->get_size();
+      entries.push_back({texture->get_cuda_texture_object(),
+                         texture->get_cuda_fetch_object(), uint32_t(shape[0]),
+                         uint32_t(shape[1]), uint32_t(texture->get_mip_levels()),
+                         0});
+    }
     members_.push_back({texture, texture->runtime_resource_handle(),
                         texture->get_device_allocation()});
   }
+  if (cuda)
+    cuda_table_ = std::make_shared<CudaTextureTable>(entries);
   snapshot_id_ = allocate_texture_collection_snapshot_id();
 }
 

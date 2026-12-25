@@ -346,7 +346,7 @@ for level in range(height.mip_levels):
 
 CUDA 和 Vulkan 内核可调用 `grid.sample_grad(uv, duvdx, duvdy)` 指定二维采样足迹。
 三个参数均为长度为二的 f32 向量。梯度表示每移动一个输出采样点时归一化 UV 的变化，
-轴顺序与 `uv` 一致。应用负责提供两个方向的梯度。Vulkan 的二维 `TextureCollection`
+轴顺序与 `uv` 一致。应用负责提供两个方向的梯度。两个后端的二维 `TextureCollection`
 成员同样支持该方法。各向异性足迹使用显式梯度。已有 LOD 时可用 `sample_lod(uv, lod)`。
 采样前须填充所有可能访问的 mip。Vulkan 按其
 [LOD operation](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-level-of-detail-operation)
@@ -431,8 +431,8 @@ device barrier 换取较低 host 准备成本，不保证 device 加速。
 
 ### `ti.TextureCollection`：设备索引的采样纹理集合
 
-在支持 sampled-image nonuniform indexing 的 Vulkan 设备上，固定、非空的受管纹理 tuple
-可通过一个 descriptor array 进入 kernel：
+集合绑定一组固定、非空的受管采样纹理。CUDA 支持二维成员，Vulkan 需要设备支持
+sampled-image nonuniform indexing。
 
 ```python
 table = ti.TextureCollection((albedo_a, albedo_b, albedo_c))
@@ -447,18 +447,25 @@ def lookup(textures: ti.types.texture_collection(ndim=2, capacity=3),
 lookup(table, indices, result)
 ```
 
-调用者保证 `0 <= index < capacity`，Forge 不扫描设备索引，也不把非法索引静默 clamp。
-成员须来自同一 runtime、仍存活、维数一致，并使用浮点或归一化采样格式；尺寸和 sampler 可不同。
-capacity 是 kernel 专门化的一部分，受设备 combined sampler/image descriptor 限值和其他绑定总量约束。
-暂不支持整数格式或通过集合进行 store。
+使用满足 `0 <= index < capacity` 的 i32 或 u32 编号。同一次调度中不同线程可选不同成员。
+CUDA 对越界编号直接返回零向量，不读取表项。Vulkan 要求调用方保证编号有效。
+集合只读，成员须来自同一运行时、仍存活、维数一致，并使用浮点或归一化采样格式。
+`fetch`、`sample_lod` 和二维 `sample_grad` 均使用所选成员的尺寸、层数和采样器。
+CUDA 首次采样前须上传所有成员的全部层级。
+
+容量是内核专门化参数，取正的 32 位有符号整数。Vulkan 还受设备采样器及图像描述符总数约束。
+CUDA 每个槽位需要 32 字节设备内存，实际容量受可用内存限制。
+运行 `python -m taichi_forge.examples.graph.texture_collection` 体验 CUDA 示例，
+加 `--vulkan` 可在 Vulkan 上运行。上游内核产生交替编号，同图更新一张纹理的单个纹素后，
+下游内核在相同 UV 处读取并混合两张图。
 
 Graph 参数使用 `ti.graph.Arg(ti.graph.ArgKind.TEXTURE_COLLECTION, "textures", ndim=2, capacity=3)`。
 原位上传保留集合；成员替换需创建新集合并显式 `bindings.update(textures=new_table)`。
 `snapshot_id` 是进程内资源实例身份，不是可移植 recipe 或执行方案身份。runtime reset 后不得复用。
 此能力支持 Vulkan JIT，以及通过受管 `image/collection` 资源显式绑定的 AOT kernel；
 后者需要目标能力声明及 GFX metadata v5，见 [AOT SDK](aot_sdk.zh.md)。普通及已选 Vulkan
-整图固定绑定 recipe 可自动重建集合，显式指定成员像素输入或公共资源；CUDA 集合仍未开放。
-它不保证比 buffer 查表更快；大量小纹理应测完整消费者的提交成本。
+整图固定绑定 recipe 可自动重建集合，显式指定成员像素输入或公共资源。CUDA 支持绑定 JIT
+重放，独立 Runtime 根据执行计划的 `image/collection` 绑定顺序重建设备表，归档不保存进程句柄。
 
 重复完整图还可使用支持集合的 Vulkan immutable binding-frame recipe。经完整 Graph 搜索选择并物化后，
 `graph.bind(...)` 保留 descriptor table 和成员租约，未改变的 frame 复用 secondary commands。

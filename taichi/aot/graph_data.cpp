@@ -1113,6 +1113,9 @@ struct CudaGraphArgSignatureEntry {
   uint64_t byte_size{0};
   uint64_t runtime_signature{0};
   RuntimeResourceHandle texture_handle;
+  // Retain the exact descriptor allocation for as long as the captured
+  // packets can run, independently of the Python collection's lifetime.
+  std::shared_ptr<CudaTextureTable> texture_table;
   PrimitiveTypeID dtype_id{PrimitiveTypeID::unknown};
   ExternalArrayLayout layout{ExternalArrayLayout::kNull};
   std::vector<int> shape;
@@ -1131,6 +1134,7 @@ struct CudaGraphArgSignatureEntry {
     return name == other.name && tag == other.tag && device == other.device &&
            byte_size == other.byte_size && dtype_id == other.dtype_id &&
            layout == other.layout && shape == other.shape &&
+           texture_table == other.texture_table &&
            element_shape == other.element_shape &&
            (tag != ArgKind::kTexture || texture_handle == other.texture_handle);
   }
@@ -1855,6 +1859,19 @@ make_cuda_graph_signature(const CompiledGraph &graph,
       if (!already_listed) {
         signature.allocations.push_back(allocation);
       }
+    } else if (kv.second.tag == ArgKind::kTextureCollection) {
+      const auto *table =
+          reinterpret_cast<const TextureCollection *>(kv.second.val);
+      if (!table || table->owning_program() != &program || !table->cuda_table())
+        return std::nullopt;
+      entry.value = table->snapshot_id();
+      entry.texture_table = table->cuda_table();
+      for (const auto &member : table->members()) {
+        auto lease = program.acquire_texture_external_lease(member.texture);
+        TI_ERROR_IF(lease.handle() != member.handle,
+                    "CUDA TextureCollection member has been replaced");
+        signature.texture_leases.push_back(std::move(lease));
+      }
     } else if (kv.second.tag == ArgKind::kTexture) {
       auto *texture = reinterpret_cast<Texture *>(kv.second.val);
       if (texture == nullptr || texture->owning_program() != &program ||
@@ -1971,6 +1988,12 @@ bool cuda_graph_arguments_match_cached_signature(
           dtype_id != entry.dtype_id || layout != entry.layout) {
         return false;
       }
+    } else if (entry.tag == ArgKind::kTextureCollection) {
+      const auto *table =
+          reinterpret_cast<const TextureCollection *>(value.val);
+      if (!table || table->snapshot_id() != entry.value ||
+          table->cuda_table() != entry.texture_table)
+        return false;
     } else if (entry.tag == ArgKind::kTexture) {
       auto *texture = reinterpret_cast<Texture *>(value.val);
       if (texture == nullptr || value.val != entry.value ||

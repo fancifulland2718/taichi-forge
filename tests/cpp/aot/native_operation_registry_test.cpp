@@ -391,7 +391,11 @@ TEST(NativeOperationRegistry, TextureCollectionUsesPhysicalAndAbiCapacities) {
   EXPECT_ANY_THROW(
       validate_texture_collection_capacity(Arch::vulkan, caps, 258));
   EXPECT_ANY_THROW(validate_texture_collection_capacity(Arch::vulkan, caps, 0));
-  EXPECT_ANY_THROW(validate_texture_collection_capacity(Arch::cuda, caps, 1));
+  // CUDA indexes its own table and is independent of Vulkan sampler limits.
+  EXPECT_NO_THROW(validate_texture_collection_capacity(Arch::cuda, caps, 258));
+  EXPECT_ANY_THROW(validate_texture_collection_capacity(Arch::cuda, caps, 0));
+  EXPECT_ANY_THROW(validate_texture_collection_capacity(
+      Arch::cuda, caps, size_t((std::numeric_limits<int>::max)()) + 1));
   EXPECT_ANY_THROW(validate_texture_collection_capacity(Arch::x64, caps, 1));
   caps.set(DeviceCapability::max_sampled_texture_collection_size, UINT32_MAX);
   EXPECT_ANY_THROW(validate_texture_collection_capacity(
@@ -417,10 +421,15 @@ TEST(NativeOperationRegistry, TextureCollectionSchemasRequireFiniteMemberBinding
   d.bindings = {{"image_0", "a"}, {"image_1", "b"}, {"image_2", "a"}};
   EXPECT_EQ(registry.decode(d, NativeObjectKind::resource).kind(),
             "sampled_image_collection");
-  for (auto arch : {Arch::x64, Arch::cuda})
-    EXPECT_EQ(registry.find("sampled_image_collection", 1, arch,
-                            NativeObjectKind::resource),
-              nullptr);
+  EXPECT_EQ(registry.find("sampled_image_collection", 1, Arch::x64,
+                          NativeObjectKind::resource), nullptr);
+  const auto *cuda_table = registry.find("sampled_image_collection", 1,
+                                         Arch::cuda, NativeObjectKind::resource);
+#ifdef TI_WITH_CUDA
+  EXPECT_NE(cuda_table, nullptr);
+#else
+  EXPECT_EQ(cuda_table, nullptr);
+#endif
   for (const auto *p : {R"({"dimensions":0,"image_count":3})",
                         R"({"dimensions":4,"image_count":3})",
                         R"({"dimensions":2,"image_count":0})",

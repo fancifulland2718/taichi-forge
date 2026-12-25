@@ -35,6 +35,7 @@ struct GraphBindingFrame::State {
   // Sampled CUDA objects are registry resources, not CudaDevice allocations.
   // Published frames retain them just as they retain immutable buffer bindings.
   std::vector<Program::TextureResourceLease> textures;
+  std::vector<std::shared_ptr<CudaTextureTable>> texture_tables;
   std::vector<std::shared_ptr<aot::CudaGraphCaptureResources>>
       provider_capture_resources;
   std::size_t bytes{0};
@@ -66,6 +67,7 @@ struct GraphBindingFrame::State {
     host_argument_image.clear();
     contexts.clear();
     allocations.clear();
+    texture_tables.clear();
     textures.clear();
     for (const auto &resource : provider_capture_resources) {
       resource->release(backend_safe);
@@ -308,6 +310,21 @@ std::shared_ptr<GraphBindingFrame> GraphBindingExecutor::prepare(
         TI_ERROR_IF(!lease, "CUDA binding-frame allocation is retired: {}",
                     name);
         data.allocations.push_back(std::move(lease));
+      }
+    } else if (value.tag == aot::ArgKind::kTextureCollection) {
+      const auto *table = reinterpret_cast<const TextureCollection *>(value.val);
+      TI_ERROR_IF(!table || table->owning_program() != state.program ||
+                      !table->cuda_table(),
+                  "CUDA binding frame requires a local TextureCollection: {}",
+                  name);
+      data.texture_tables.push_back(table->cuda_table());
+      for (const auto &member : table->members()) {
+        if (textures.insert(member.texture).second) {
+          auto lease = state.program->acquire_texture_external_lease(member.texture);
+          TI_ERROR_IF(lease.handle() != member.handle,
+                      "CUDA TextureCollection member has been replaced");
+          data.textures.push_back(std::move(lease));
+        }
       }
     } else if (value.tag == aot::ArgKind::kTexture) {
       const auto *texture = reinterpret_cast<const Texture *>(value.val);

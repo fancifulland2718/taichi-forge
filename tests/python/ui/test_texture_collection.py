@@ -182,8 +182,14 @@ def test_texture_collection_above_legacy_pool_capacity():
     np.testing.assert_array_equal(output.to_numpy(), [1001, 1129, 1257])
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False)
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_texture_collection_public_binding_frame_recipe_rebind_and_retirement():
+    cuda = ti.cfg.arch == ti.cuda
+    replay = (
+        "cuda_immutable_argument_frames_exec_reuse"
+        if cuda else "vulkan_secondary_immutable_argument_frames_published"
+    )
+    path = "cuda_prepared_binding_plan" if cuda else "vulkan_prepared_binding_plan"
     definition, _ = _collection_definition()
     providers = (
         GraphRuntimeAssemblyProvider(),
@@ -206,10 +212,7 @@ def test_texture_collection_public_binding_frame_recipe_rebind_and_retirement():
     ) as context:
         with context.materialize(recipes[0]) as materialized:
             graph = materialized.executor
-            assert (
-                materialized.manifest.submissions[0].replay_mode
-                == "vulkan_secondary_immutable_argument_frames_published"
-            )
+            assert materialized.manifest.submissions[0].replay_mode == replay
             bindings = graph.bind(
                 {
                     "textures": collection,
@@ -219,7 +222,8 @@ def test_texture_collection_public_binding_frame_recipe_rebind_and_retirement():
             )
             first_frame = bindings._version.execution_frame
             assert first_frame is not None
-            assert first_frame.uses_secondary_commands()
+            if not cuda:
+                assert first_frame.uses_secondary_commands()
 
             # Published frames own the immutable descriptor table and leases.
             # Retiring the source Texture views must not revalidate or scan the
@@ -229,9 +233,7 @@ def test_texture_collection_public_binding_frame_recipe_rebind_and_retirement():
             gc.collect()
             graph.run(bindings)
             np.testing.assert_array_equal(output.to_numpy(), [18, 14, 6])
-            assert graph._graph_stats[0]["last_path"] == (
-                "vulkan_prepared_binding_plan"
-            )
+            assert graph._graph_stats[0]["last_path"] == path
 
             # Replacement is a new immutable collection/frame publication.
             bindings.update(textures=replacement)
@@ -241,9 +243,7 @@ def test_texture_collection_public_binding_frame_recipe_rebind_and_retirement():
             gc.collect()
             graph.run(bindings)
             np.testing.assert_array_equal(output.to_numpy(), [38, 34, 26])
-            assert graph._graph_stats[0]["last_path"] == (
-                "vulkan_prepared_binding_plan"
-            )
+            assert graph._graph_stats[0]["last_path"] == path
 
     ti.sync()
     stats = dict(program._debug_texture_resource_stats())

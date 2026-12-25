@@ -63,7 +63,7 @@ class TextureSampler:
         Gradients are in normalized UV units per output pixel (or caller-defined
         sample footprint), in the same axis order as ``uv``. No screen-space
         derivatives are inferred in compute kernels. Sampler mip/LOD controls
-        and anisotropy apply. Vulkan texture collections use this same operation.
+        and anisotropy apply. Texture collections use this same operation.
         """
         coordinates = (uv, duvdx, duvdy)
         for value in coordinates:
@@ -383,7 +383,12 @@ class Texture:
 
 
 class TextureCollection:
-    """Immutable fixed-capacity collection of managed Vulkan textures.
+    """Immutable collection of managed Vulkan or 2D CUDA sampled textures.
+
+    All slots use the same rank and may have different sizes, mip counts
+    and samplers. Supply i32 or u32 indices in [0, capacity). On CUDA,
+    out-of-range indices return a zero vector without accessing a member.
+    Upload every CUDA mip before the first use.
 
     Replacing a member is expressed by constructing a new collection and, for
     Graph execution, explicitly publishing that collection through ``bind`` or
