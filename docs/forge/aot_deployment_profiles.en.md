@@ -238,9 +238,9 @@ when each level combines one `i32` result with a scalar parameter or constant
 using the same addition, multiplication or bitwise XOR.
 
 A single top-level self-call can also be followed by floating-point math
-or resource writes. One `i32` counter must advance by a nonzero constant
-step. Keep all other scalar arguments and array bindings fixed. A second
-loop restores the counter at each level and runs the straight-line code
+or resource writes. One or more `i32` counters may each advance by their own
+nonzero constant step. Keep all other scalars and array bindings fixed. A
+second loop restores the counters at each level and runs the straight-line code
 in return order without a call stack. For example, after
 `v = fold(src, dst, n - 1) + src[n - 1]`, store `v` in `dst[n - 1]` and
 return it. Void functions can exit early using `return`. Strict mode

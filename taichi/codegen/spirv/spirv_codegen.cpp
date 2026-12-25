@@ -6698,6 +6698,13 @@ class TaskCodegen : public IRVisitor {
         ir_->store_variable(slot, ir_->make_value(
                                       fold.op, type, ir_->load_variable(slot, type), value));
       }
+      if (fold.replay) {
+        // Count calls, since an individual counter may wrap before the
+        // other arguments reach their initial values.
+        auto depth = ir_->load_variable(fold.replay->depth, ir_->i32_type());
+        ir_->store_variable(fold.replay->depth,
+                            ir_->add(depth, ir_->const_i32_one_));
+      }
       // Evaluate all arguments first, including permutations such as f(b, a).
       for (size_t i = 0; i < arguments.size(); ++i)
         ir_->store_variable(tail_loop_->slots[i], arguments[i]);
@@ -6848,16 +6855,18 @@ class TaskCodegen : public IRVisitor {
     return bindings;
   }
 
-  // A single self-call can unwind without a device call stack if its only
-  // changing argument is an invertible i32 counter. Preserve the original
+  // Restore each independent i32 step before executing the original
   // suffix, including the order of float operations, loads and writes.
   struct ReturnReplay {
+    struct Step {
+      size_t slot;
+      spv::Op inverse;
+      int32_t amount;
+    };
     FuncCallStmt *call;
-    size_t counter;
-    spv::Op inverse;
-    int32_t amount;
+    std::vector<Step> steps;
     std::vector<Stmt *> suffix;
-    Value initial, result;
+    Value depth, result;
   };
 
   static bool plan_return_replay(FuncCallStmt *call,
@@ -6868,27 +6877,25 @@ class TaskCodegen : public IRVisitor {
         call->args.size() != call->func->parameter_list.size())
       return false;
     size_t slot = 0;
-    bool changed = false;
     for (size_t i = 0; i < call->args.size(); ++i) {
       if (layout.descriptor_operands.count(i))
         continue;  // The single-state component already proved fixed bindings.
       Stmt *source = call->args[i];
       if (auto *op = source->cast<BinaryOpStmt>()) {
         auto *step = op->rhs->cast<ConstStmt>();
-        if (changed || !step || op->is_bit_vectorized ||
+        if (!step || op->is_bit_vectorized ||
             op->ret_type != PrimitiveType::i32 ||
             step->ret_type != PrimitiveType::i32 ||
             (op->op_type != BinaryOpType::sub &&
              op->op_type != BinaryOpType::add))
           return false;
-        plan.counter = slot;
-        plan.amount = step->val.val_int32();
-        if (!plan.amount)
+        const auto amount = step->val.val_int32();
+        if (!amount)
           return false;
-        plan.inverse = op->op_type == BinaryOpType::sub ? spv::OpIAdd
-                                                        : spv::OpISub;
+        const auto inverse =
+            op->op_type == BinaryOpType::sub ? spv::OpIAdd : spv::OpISub;
+        plan.steps.push_back({slot, inverse, amount});
         source = op->lhs;
-        changed = true;
       }
       auto *arg = source->cast<ArgLoadStmt>();
       if (!arg || arg->is_ptr || !arg->create_load ||
@@ -6896,7 +6903,7 @@ class TaskCodegen : public IRVisitor {
         return false;
       ++slot;
     }
-    if (!changed)
+    if (plan.steps.empty())
       return false;
 
     // No local value or resource read from the descent may leak into a
@@ -7429,7 +7436,8 @@ class TaskCodegen : public IRVisitor {
     }
     loop.fold = std::move(fold);
     if (auto *plan = loop.fold.replay.get()) {
-      plan->initial = arguments.at(plan->counter);
+      plan->depth = ir_->alloca_variable(ir_->i32_type());
+      ir_->store_variable(plan->depth, ir_->const_i32_zero_);
       if (!plan->call->func->rets.empty())
         plan->result = ir_->alloca_variable(function_result_type(plan->call->func));
     }
@@ -7791,14 +7799,18 @@ class TaskCodegen : public IRVisitor {
     ir_->make_inst(spv::OpBranch, head);
     ir_->start_label(head);
     auto type = ir_->i32_type();
-    auto counter = ir_->load_variable(loop.slots[plan.counter], type);
-    auto more = ir_->ne(counter, plan.initial);
+    auto depth = ir_->load_variable(plan.depth, type);
+    auto more = ir_->ne(depth, ir_->const_i32_zero_);
     ir_->make_inst(spv::OpLoopMerge, done, loop.merge, spv::LoopControlMaskNone);
     ir_->make_inst(spv::OpBranchConditional, more, body, done);
     ir_->start_label(body);
-    auto restored = ir_->make_value(plan.inverse, type, counter,
-                                    ir_->int_immediate_number(type, plan.amount));
-    ir_->store_variable(loop.slots[plan.counter], restored);
+    ir_->store_variable(plan.depth, ir_->sub(depth, ir_->const_i32_one_));
+    for (const auto &step : plan.steps) {
+      auto slot = loop.slots[step.slot];
+      auto current = ir_->load_variable(slot, type);
+      auto amount = ir_->int_immediate_number(type, step.amount);
+      ir_->store_variable(slot, ir_->make_value(step.inverse, type, current, amount));
+    }
     std::vector<Value> frame;
     for (size_t i = 0; i < arguments.size(); ++i)
       frame.push_back(ir_->load_variable(loop.slots[i], arguments[i].stype));

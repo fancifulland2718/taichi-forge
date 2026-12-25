@@ -705,17 +705,17 @@ def test_package_vulkan_real_function_ordered_return(tmp_path, monkeypatch):
         arr = ti.types.ndarray(ti.f32, ndim=1)
 
         @ti.real_func
-        def fold(src: arr, dst: arr, n: ti.i32) -> ti.f32:
+        def fold(src: arr, dst: arr, n: ti.i32, pos: ti.i32) -> ti.f32:
             if n <= 0:
                 return 1.0
-            previous = fold(src, dst, n - 1)
-            value = previous + src[n - 1]
+            previous = fold(src, dst, n - 1, pos + 1)
+            value = previous + src[pos]
             dst[n - 1] = value
             return value
 
         @ti.kernel
         def run(src: arr, dst: arr, n: ti.i32) -> ti.f32:
-            return fold(src, dst, n)
+            return fold(src, dst, n, 0)
     """, initializer="from .model import run\n")
     dest = tmp_path / "sdk"
     ti.aot.export_package(package.model, dest, artifact_format="vulkan-spirv")
@@ -728,12 +728,12 @@ def test_package_vulkan_real_function_ordered_return(tmp_path, monkeypatch):
     with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
         run = library.module("definition_fixture.model").run
         data = np.tile(np.array([1e8, 0.1, -1e8, 0.2], np.float32), 1024)
-        sums = np.cumsum(np.concatenate(([np.float32(1)], data)), dtype=np.float32)
         src, dst = [runtime.ndarray("f32", len(data)) for _ in range(2)]
         src.write(data.tobytes())
         for n in (0, 1, 7, len(data)):
             expected = np.full_like(data, -1)
             dst.write(expected.tobytes())
+            sums = np.cumsum(np.concatenate(([np.float32(1)], data[:n][::-1])), dtype=np.float32)
             assert run(src, dst, n) == sums[n]
             expected[:n] = sums[1:n + 1]
             np.testing.assert_array_equal(np.frombuffer(dst.read(), np.float32), expected)

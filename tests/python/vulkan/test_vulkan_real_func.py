@@ -288,6 +288,33 @@ def test_spirv_real_func_mutual_void_and_value():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_replays_independent_steps():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def visit(x: ti.i32, a: arr, n: ti.i32, y: ti.i32) -> ti.i32:
+        if n <= 0:
+            return y
+        value = visit(x + 3, a, n - 1, y - 2)
+        a[n - 1] = x - value
+        return y + value
+
+    @ti.kernel
+    def run(a: arr, n: ti.i32) -> ti.i32:
+        return visit(5, a, n, 7)
+
+    for n in (0, 1, 17, 4097):
+        a = np.full(n + 1, -1, np.int32)
+        expected = a.copy()
+        result = 7 - 2 * n
+        for i in range(n):
+            expected[i] = 5 + 3 * (n - i - 1) - result
+            result += 7 - 2 * (n - i - 1)
+        assert run(a, n) == result
+        np.testing.assert_array_equal(a, expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_real_func_replays_stores_in_return_order():
     counter = ti.field(ti.i32, shape=())
 
