@@ -218,6 +218,23 @@ def test_spirv_real_func_mutual_recursion_with_different_parameters():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_mixed_tail_calls():
+    @ti.real_func
+    def walk(n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 5
+        if n % 1024 == 0:
+            return n - walk(n - 1)
+        return walk(n - 1)
+
+    @ti.kernel
+    def run(n: ti.i32) -> ti.i32:
+        return walk(n)
+
+    assert [run(n) for n in (0, 1023, 1024, 4097)] == [5, 5, 1019, 2053]
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_real_func_mutual_void_and_value():
     @ti.real_func
     def store(a: ti.types.ndarray(ti.i32, 1), n: ti.i32):

@@ -253,7 +253,9 @@ fixed-size local tensors. A vector index can vary at runtime. The caller
 resumes with its own buffer bindings. Each invocation can
 suspend 64 calls. Exceeding this limit reports an error at synchronization.
 Discard the failed dispatch's outputs. Earlier writes are not rolled back.
-The stack-free loops above have no such depth limit. Calls inside serial
+The stack-free loops above have no such depth limit. Even when another
+branch needs a frame, a proven tail call forwarding the same result type
+can reuse the current return location without another frame. Calls inside serial
 `range` and `while` loops can suspend. The caller resumes at the statement
 after the call in the same iteration. Keep pointers and shared allocations
 out of suspended state. A unified numerical unit can encode recursive peers

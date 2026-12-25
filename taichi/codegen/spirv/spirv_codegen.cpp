@@ -6493,7 +6493,8 @@ class TaskCodegen : public IRVisitor {
       if (tail_loop_->stack) {
         if (target.entry < 0)
           arguments.push_back(ir_->const_i32_zero_);
-        suspend_call(stmt);
+        if (!tail_loop_->stack->tail_calls.count(stmt))
+          suspend_call(stmt);
       }
       TI_ASSERT(arguments.size() == tail_loop_->slots.size());
       const auto &fold = tail_loop_->fold;
@@ -6957,6 +6958,7 @@ class TaskCodegen : public IRVisitor {
     std::map<Stmt *, FrameColumn> saved;
     std::map<Stmt *, SType> array_types;
     std::vector<Continuation> sites;
+    std::unordered_set<FuncCallStmt *> tail_calls;
     size_t owner{0};
     size_t entries{0};
   };
@@ -7452,9 +7454,22 @@ class TaskCodegen : public IRVisitor {
         stack = std::make_unique<CallStack>();
         stack->entries = count;
         stack->cycle = cycle.get();
-        for (size_t i = 0; i < count; ++i)
-          for (auto *call : pending_functions_[first + i]->second.recursive_edges)
-            stack->sites.push_back(plan_continuation(i, call));
+        for (size_t i = 0; i < count; ++i) {
+          auto &member = *pending_functions_[first + i];
+          auto caller_type = function_result_type(member.first.first);
+          for (auto *call : member.second.recursive_edges) {
+            // A sibling may need a frame, but forwarding the same result
+            // directly can reuse the current caller's continuation. A fold
+            // still has arithmetic to do and must resume in this mode.
+            ReturnFold proof;
+            if (function_result_type(call->func).id == caller_type.id &&
+                returns_call_result(call, proof) && proof.operands.empty()) {
+              stack->tail_calls.insert(call);
+            } else {
+              stack->sites.push_back(plan_continuation(i, call));
+            }
+          }
+        }
         if (count == 1)
           arguments.push_back(ir_->const_i32_zero_);
       }

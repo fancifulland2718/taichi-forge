@@ -1015,6 +1015,33 @@ def test_package_vulkan_real_function_recursive_serial_loops(tmp_path, monkeypat
 
 @pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_mixed_tail_calls(tmp_path, monkeypatch, artifact):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def walk(n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 5
+            if n % 1024 == 0:
+                return n - walk(n - 1)
+            return walk(n - 1)
+
+        @ti.kernel
+        def run(n: ti.i32) -> ti.i32:
+            return walk(n)
+    """, initializer="from .model import run\n")
+    sdk = tmp_path / "sdk"
+    ti.aot.export_package(package.model, sdk, arch=ti.vulkan, artifact_format=artifact)
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as library:
+        run = library.module("definition_fixture.model").run
+        # 4097 calls, only four have work left on the way back.
+        assert [run(n) for n in (0, 1023, 1024, 4097)] == [5, 5, 1019, 2053]
+
+
+@pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_mixed_recursive_results(tmp_path, monkeypatch, artifact):
     package = _source_package(tmp_path, monkeypatch, """
         import taichi_forge as ti
