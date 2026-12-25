@@ -26,7 +26,7 @@ def test_aot_hash_module_isolation_and_gradients(tmp_path, nested):
     unused[0] = 17
     values = ti.field(ti.f32, needs_grad=True)
     builder = ti.FieldsBuilder()
-    outer = builder.hash(ti.i, 64, expected_active=4) if nested else builder.hash(ti.i, 64, capacity=8)
+    outer = builder.hash(ti.i, 64, expected_active=4, hash_load_factor=0.5) if nested else builder.hash(ti.i, 64, capacity=8)
     if nested:
         outer.hash(ti.j, 8, capacity=4).dense(ti.k, 2).place(values, values.grad)
     else:
@@ -116,6 +116,8 @@ def test_aot_hash_module_isolation_and_gradients(tmp_path, nested):
         if arch == "vulkan":
             check_sparse_shaders(archive, metadata)
     if arch == "vulkan":
-        assert any(tree["storage_kind"] == 2 for tree in metadata["snode_tree_resources"])
+        sparse, = (tree for tree in metadata["snode_tree_resources"] if tree["storage_kind"] == 2)
+        # Eight outer hash slots, each with four inner slots and two dense lanes.
+        assert sparse["listgen_capacity_entries"] == (8 * 4 * 2 if nested else 8)
     else:
         assert metadata["resource_binding"] == ("sparse_v2" if arch == "cuda" else "sparse_v1")

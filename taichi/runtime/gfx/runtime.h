@@ -178,6 +178,7 @@ class CompiledTaichiKernel {
     DeviceAllocation *hash_overflow_buffer{nullptr};
     std::shared_ptr<const SparseDiagnosticTreeMap> diagnostic_trees;
     DeviceAllocation *listgen_buffer{nullptr};
+    size_t bound_listgen_entries{0};
     std::vector<SparseTaskResources> sparse_task_resources;
     std::vector<SparseTreeAdmission::PinnedUse> sparse_tree_uses;
     std::shared_ptr<SparseTreeAdmission::Permit> sparse_tree_permit;
@@ -951,6 +952,7 @@ class TI_DLL_EXPORT GfxRuntime {
   std::shared_ptr<SparseTreeRegistration::Registry> sparse_identities_{
       std::make_shared<SparseTreeRegistration::Registry>(1)};
   struct SparseTreeStorage {
+    size_t listgen_entries{0};
     std::shared_ptr<SparseTreeRegistration> registration;
     std::shared_ptr<DeviceAllocationGuard> root;
 #if defined(TI_WITH_VULKAN_POINTER)

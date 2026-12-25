@@ -1110,6 +1110,7 @@ size_t align_up_to(size_t value, size_t alignment) {
 CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
     : ti_kernel_attribs_(*ti_params.ti_kernel_attribs),
       device_(ti_params.device),
+      required_listgen_capacity_entries_(ti_params.bound_listgen_entries),
       sparse_task_resources_(ti_params.sparse_task_resources),
       sparse_tree_uses_(ti_params.sparse_tree_uses),
       sparse_tree_permit_(ti_params.sparse_tree_permit),
@@ -2053,9 +2054,18 @@ GfxRuntime::KernelHandle GfxRuntime::register_taichi_kernel_impl(
       const int local = bind.buffer.root_id[0];
       TI_ERROR_IF(local < 0 || static_cast<std::size_t>(local) >= reg_params.num_snode_trees,
                   "GFX task references invalid root {}", local);
-      if (!bound_roots.insert(local).second) continue;
       const int physical = reg_params.root_buffer_bindings.empty()
                                ? local : reg_params.root_buffer_bindings[local];
+      // A grid-stride list writer can emit more entries than its dispatch
+      // width. Size private replay lists from the actual bound tree, even
+      // when list reuse is off and the task has no sparse list ID.
+      if (shared_code && task.task_type == OffloadedTaskType::listgen) {
+        const auto tree = sparse_tree_storage_.find(physical);
+        if (tree != sparse_tree_storage_.end())
+          params.bound_listgen_entries = std::max(
+              params.bound_listgen_entries, tree->second->listgen_entries);
+      }
+      if (!bound_roots.insert(local).second) continue;
       TI_ERROR_IF(!recover_dependencies &&
                       std::find(reg_params.snode_tree_ids.begin(),
                                 reg_params.snode_tree_ids.end(),
@@ -8480,6 +8490,7 @@ void GfxRuntime::materialize_snode_tree_resources(
   add_root_buffer(root_id, resources.root_size);
   try {
     auto storage = std::make_shared<SparseTreeStorage>();
+    storage->listgen_entries = resources.listgen_capacity_entries;
     storage->root = root_buffers_[root_id];
     TI_ASSERT(snode_resource_trees_.emplace(root_id, resources.snode_ids).second);
     for (const auto &watch : resources.hash_watches) {
