@@ -602,6 +602,15 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
     for (auto *call : calls) {
       auto *target = call->getCalledFunction();
       auto name = target->getName().str();
+      if (target == &fn && fn.hasFnAttribute("forge.recursive")) {
+        // Argument-use summaries require an acyclic closure. Fall back to
+        // the full binding contract instead of guessing a recursive summary.
+        if (summary) {
+          resolved = false;
+          return;
+        }
+        continue;
+      }
       TI_ERROR_IF(active.count(name), "Recursive unified LLVM helper {}", name);
       if (target->isDeclaration()) {
         auto digest = name.substr(sizeof("forge.fn.") - 1);
@@ -636,10 +645,12 @@ bool import_helpers(llvm::Module &module, llvm::Function &entry,
         active.erase(name);
         if (!resolved)
           return;
-        if (policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
+        if (target->hasFnAttribute("forge.recursive"))
+          clean_body(target, /*inline_frames=*/false);
+        else if (policy == HelperCalls::share_cpu && shareable_cpu_body(*target))
           shared.insert(target);
       }
-      if (summary || shared.count(target))
+      if (summary || shared.count(target) || target->hasFnAttribute("forge.recursive"))
         continue;
       if (policy != HelperCalls::eager && &fn != &entry &&
           target->getInstructionCount() >= min_body_instructions)
@@ -1047,11 +1058,18 @@ class KernelReader {
   }
 
   void read_helper(llvm::Function &fn,
+                   Callable &caller,
                    Function &target,
                    Slot &inputs,
                    Slot &result) {
     auto body = std::make_unique<Block>();
     auto &args = frames_[fn.getArg(1)];
+    const bool recursive = fn.hasFnAttribute("forge.recursive");
+    if (recursive) {
+      TI_ERROR_IF(result.type->getStructNumElements() > 1,
+                  "Recursive unified helpers require a scalar or void result");
+      recursive_result_ = &frames_[fn.getArg(2)];
+    }
     auto &ret = frames_[fn.getArg(2)];
     allocate_slot(*body, args, inputs.type);
     allocate_slot(*body, ret, result.type);
@@ -1063,7 +1081,7 @@ class KernelReader {
     for (size_t i = 0; i < src.size(); ++i) {
       if (auto *descriptor = src[i]->descriptor) {
         auto *base = descriptor->as<ArgLoadStmt>();
-        const auto &p = kernel_.nested_parameters.at(base->arg_id);
+        const auto &p = caller.nested_parameters.at(base->arg_id);
         auto type =
             descriptor->ret_type.ptr_removed()
                 ->as<StructType>()
@@ -1080,12 +1098,19 @@ class KernelReader {
         body->push_back<LocalStoreStmt>(dst[i]->local, arg);
       }
     }
-    target.insert_ret(scalar_type(ret.fields[0].type));
-    target.finalize_params();
+    if (!ret.fields.empty())
+      target.insert_ret(scalar_type(ret.fields[0].type));
+    // The standalone Vulkan compiler has no live JIT device. Use the
+    // layout selected for this kernel from the consuming runtime caps.
+    if (kernel_.arch == Arch::vulkan)
+      target.finalize_params_with_layout(kernel_.args_type->get_layout());
+    else
+      target.finalize_params();
     target.finalize_rets();
     region(&fn.getEntryBlock(), nullptr, nullptr, *body);
-    body->push_back<ReturnStmt>(
-        body->push_back<LocalLoadStmt>(ret.fields[0].local));
+    if (!recursive)
+      body->push_back<ReturnStmt>(
+          body->push_back<LocalLoadStmt>(ret.fields[0].local));
     target.set_function_body(std::move(body));
     irpass::type_check(target.ir.get(), kernel_.program->compile_config());
   }
@@ -1094,7 +1119,11 @@ class KernelReader {
   // opaque LLVM pointers. Resources and scalar values travel with each call.
   using HelperABI =
       std::tuple<llvm::Function *, llvm::Type *, std::vector<const Type *>>;
-  std::map<HelperABI, Function *> helpers_;
+  using HelperTable = std::map<HelperABI, Function *>;
+  HelperTable helpers_;
+  HelperTable *helper_table_{&helpers_};
+  Callable *callable_{&kernel_};
+  Slot *recursive_result_{nullptr};
 
   Stmt *helper_call(Block &block, const llvm::CallInst &call) {
     auto *fn = call.getCalledFunction();
@@ -1112,13 +1141,17 @@ class KernelReader {
       TI_ERROR_IF(!field->descriptor || !field->descriptor->is<ArgLoadStmt>(),
                   "Missing unified helper array descriptor");
       auto *base = field->descriptor->as<ArgLoadStmt>();
-      const auto &p = kernel_.nested_parameters.at(base->arg_id);
+      const auto &p = callable_->nested_parameters.at(base->arg_id);
       TI_ERROR_IF(p.ptype != ParameterType::kNdarray || !base->is_ptr ||
                       base->create_load,
                   "Invalid unified helper array descriptor");
       // Reconstruct the normal LLVM real-function ABI in the same leaf
       // order checked by forwarded_ndarray, including rank-zero padding.
       descriptors.push_back(base->ret_type);
+      if (kernel_.arch == Arch::vulkan) {
+        args.push_back(base);
+        continue;
+      }
       const int rank = p.total_dim - int(p.element_shape.size());
       if (rank == 0)
         args.push_back(block.push_back<ConstStmt>(TypedConstant(0)));
@@ -1139,7 +1172,7 @@ class KernelReader {
         args.push_back(address);
       }
     }
-    auto &target = helpers_[{fn, inputs.type, descriptors}];
+    auto &target = (*helper_table_)[{fn, inputs.type, descriptors}];
     if (!target) {
       TI_COMPILE_PROFILER("cpp.unified.prepare.shared_cpu_function");
       target = kernel_.create_inline_function(fn->getName().str());
@@ -1150,10 +1183,15 @@ class KernelReader {
                           product_mode_);
       // Lower one body per ABI. Let LLVM inline after the initial scalar
       // optimizations, when the caller's constants and layout are available.
-      target->set_backend_inline(true);
-      reader.read_helper(*fn, *target, inputs, result);
+      const bool recursive = fn->hasFnAttribute("forge.recursive");
+      target->set_backend_inline(!recursive);
+      reader.helper_table_ = helper_table_;
+      reader.callable_ = target;
+      reader.read_helper(*fn, *callable_, *target, inputs, result);
     }
     auto *invoke = block.push_back<FuncCallStmt>(target, args);
+    if (result.fields.empty())
+      return invoke;
     auto *returned =
         block.push_back<GetElementStmt>(invoke, std::vector<int>{0});
     return block.push_back<LocalStoreStmt>(result.fields[0].local, returned);
@@ -1976,8 +2014,14 @@ class KernelReader {
           values_[&inst] = instruction(block, inst);
       }
       if (llvm::isa<llvm::ReturnInst>(term)) {
-        if (!results_.empty())
+        if (recursive_result_) {
+          std::vector<Stmt *> values;
+          for (auto &field : recursive_result_->fields)
+            values.push_back(block.push_back<LocalLoadStmt>(field.local));
+          block.push_back<ReturnStmt>(values);
+        } else if (!results_.empty()) {
           block.push_back<ReturnStmt>(std::exchange(results_, {}));
+        }
         return;
       }
       TI_ERROR_IF(!branch, "Invalid terminator in unified LLVM kernel");
@@ -2013,6 +2057,10 @@ class KernelReader {
           }
         }
         auto *join = branch_join(current, left, right);
+        if (recursive_result_ && !join && !end &&
+            llvm::isa<llvm::ReturnInst>(left->getTerminator()) &&
+            right->getSinglePredecessor() == current)
+          join = right;  // Keep the fallthrough after an early base-case return.
         // A nested branch with an early continue can postdominate beyond the
         // enclosing arm. Its fallthrough ends at the enclosing merge.
         if (end && (!join || !dominators_.properlyDominates(current, join) ||

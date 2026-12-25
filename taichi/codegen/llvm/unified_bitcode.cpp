@@ -787,7 +787,8 @@ class UnitWriter final : public IRVisitor {
     auto &fn = *s->func;
     if (callee_ && order_)
       direct_.insert(&fn);
-    const auto digest = helper_digest(fn);
+    const bool self = &fn == callee_;
+    const auto digest = self ? std::string{} : helper_digest(fn);
     auto *inputs = argument_frame(fn);
     auto *args = private_storage(inputs);
     auto *results = private_storage(type(fn.ret_type));
@@ -822,7 +823,11 @@ class UnitWriter final : public IRVisitor {
     TI_ERROR_IF(next != s->args.size(), "Unified LLVM helper argument count mismatch");
     auto *sig = llvm::FunctionType::get(
         b_.getVoidTy(), {b_.getPtrTy(), b_.getPtrTy(), b_.getPtrTy()}, false);
-    b_.CreateCall(module_.getOrInsertFunction("forge.fn." + digest, sig),
+    // A local edge is part of the unit itself, never a digest of itself.
+    if (self)
+      entry_->addFnAttr("forge.recursive");
+    b_.CreateCall(self ? llvm::FunctionCallee(entry_)
+                       : module_.getOrInsertFunction("forge.fn." + digest, sig),
                   {entry_->getArg(0), args, results});
     values_[s] = results;
   }

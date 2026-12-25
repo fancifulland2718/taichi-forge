@@ -809,6 +809,34 @@ def test_package_vulkan_real_function_converging_bindings(tmp_path, monkeypatch)
                 np.testing.assert_array_equal(np.frombuffer(actual.read(), np.int32), expected)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_package_unified_real_function_recursive_descriptor_binding(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def collapse(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return a[0] + a.shape[0]
+            return collapse(b, b, n - 1)
+
+        @ti.kernel
+        def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+            return collapse(a, b, n)
+    """, initializer="from .model import run\n")
+    arch = ti.cfg.arch
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, arch=[arch], artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime(arch.name) as runtime, load_package(runtime, dest) as library:
+        run = library.module("definition_fixture.model").run
+        a, b = runtime.ndarray("i32", 1), runtime.ndarray("i32", 3)
+        a.write(np.array([1], np.int32).tobytes())
+        b.write(np.array([10, 0, 0], np.int32).tobytes())
+        assert [run(a, b, i) for i in (0, 1, 2, 0)] == [2, 13, 13, 2]
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
     source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n // 2)")
