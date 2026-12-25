@@ -718,6 +718,124 @@ def test_package_vulkan_real_function_workgroup_and_control_flow(tmp_path, monke
             np.testing.assert_array_equal(np.frombuffer(dst.read(), np.int32), expected)
 
 
+MODEL_WORKGROUP_SOURCE = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, n: int, width: int, scratch: int):
+        self.n, self.width, self.scratch = n, width, scratch
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim('width')
+        scope.dim('scratch')
+        scope.bias = scope.field(ti.i32, shape=scope.dim('n'))
+        scope.result = scope.field(ti.i32, shape=scope.dim('n'))
+
+    @ti.real_func
+    def exchange(self, index: ti.types.vector(2, ti.i32), gain: ti.i32) -> ti.i32:
+        # Put a resource descriptor and flattened vector before the dimensions.
+        bias = self.bias[index[0]]
+        values = ti.simt.block.SharedArray((2, self.scratch + 1), ti.i32)
+        sums = ti.simt.block.SharedArray((self.scratch + self.width,), ti.i32)
+        lane = index[1]
+        values[1, lane] = index[0] * gain + lane + bias
+        if lane == 0:
+            sums[self.scratch] = 0
+        ti.simt.block.sync()
+        ti.atomic_add(sums[self.scratch], 1)
+        ti.simt.block.sync()
+        value = values[1, self.width - 1] + sums[self.scratch]
+        ti.simt.block.sync()
+        return value
+
+    @ti.real_func
+    def nested(self, gain: ti.i32, group: ti.i32, lane: ti.i32) -> ti.i32:
+        return self.exchange(ti.Vector([group, lane]), gain)
+
+    @ti.kernel
+    def step(self, gain: ti.i32):
+        width = ti.static(self.width)
+        ti.loop_config(block_dim=width)
+        for i in range(self.n * width):
+            lane, group = i % width, i // width
+            a = self.nested(gain, group, lane)
+            b = self.exchange(ti.Vector([group, lane]), gain + 1)
+            if lane == 0:
+                self.result[group] = a + b
+
+    @ti.kernel
+    def mixed(self, offset: ti.i32, gain: ti.i32):
+        width = ti.static(self.width)
+        ti.loop_config(block_dim=width)
+        for i in range(self.n * width):
+            lane, group = i % width, i // width
+            pad = ti.simt.block.SharedArray((self.width,), ti.i32)
+            pad[lane] = offset + lane
+            ti.simt.block.sync()
+            value = self.nested(gain, group, lane)
+            if lane == 0:
+                self.result[group] = value + pad[width - 1]
+
+    def graph(self):
+        builder = ti.graph.GraphBuilder()
+        builder.dispatch(self.step, ti.graph.Arg(ti.graph.ArgKind.SCALAR, 'gain', ti.i32))
+        return builder.compile()
+"""
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_model_workgroup(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, MODEL_WORKGROUP_SOURCE)
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package, dest, artifact_format="vulkan-spirv")
+    with zipfile.ZipFile(dest / "code.tcm") as archive:
+        kernels = json.loads(archive.read("metadata.json"))["kernels"]
+        # Both calls in step use the same two allocations. In mixed the
+        # enclosing kernel owns slot zero before lowering the same helper.
+        arrays = [
+            t["model_shared_arrays"] for k in kernels for t in k["tasks_attribs"] if t.get("model_shared_arrays")
+        ]
+        assert sorted([a["allocation_id"] for a in group] for group in arrays) == [[0, 1], [0, 1, 2]]
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as code:
+        models = [code.host.Model(7, width, scratch) for width, scratch in ((8, 8), (64, 64), (8, 13))]
+        for model in reversed(models):
+            model.bias.from_numpy(np.arange(7, dtype=np.int32))
+            model.step(3)
+            np.testing.assert_array_equal(model.result.to_numpy(), 9 * np.arange(7) + 4 * model.width - 2)
+        oversized = code.host.Model(1, 8, 1048576)
+        for submit in (lambda: oversized.step(1), lambda: oversized.graph().bind({"gain": 1})):
+            with pytest.raises((RuntimeError, ValueError), match="shared"):
+                submit()
+        for model in models:
+            model.mixed(9, 4)
+            np.testing.assert_array_equal(model.result.to_numpy(), 5 * np.arange(7) + 3 * model.width + 7)
+            with model.graph().bind({"gain": 5}) as call:
+                call.run()
+            np.testing.assert_array_equal(model.result.to_numpy(), 13 * np.arange(7) + 4 * model.width - 2)
+
+
+@pytest.mark.parametrize("failure", ["serial", "serialized_loop", "device"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_rejects_unproven_workgroup(tmp_path, monkeypatch, failure):
+    if failure == "serial":
+        # The parallel call already lowered both bodies before this call.
+        source = MODEL_WORKGROUP_SOURCE.replace(
+            "    @ti.kernel\n    def mixed",
+            "        self.result[0] = self.nested(gain, 0, 0)\n\n    @ti.kernel\n    def mixed",
+        )
+        message = "parallel kernel range"
+    elif failure == "serialized_loop":
+        source = MODEL_WORKGROUP_SOURCE.replace("ti.loop_config(block_dim=width)", "ti.loop_config(serialize=True)", 1)
+        message = "parallel kernel range"
+    else:
+        source = MODEL_WORKGROUP_SOURCE.replace("self.scratch + 1", "index[1] + 1")
+        message = "immutable declared dimensions"
+    package = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match=message):
+        ti.aot.export_package(package, tmp_path / "sdk", artifact_format="vulkan-spirv")
+    assert not (tmp_path / "sdk").exists()
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_values(tmp_path, monkeypatch):
     source = REAL_SOURCE.split("    @ti.real_func")[0].replace("n + sum_to(n - 1)", "n * 2") + """

@@ -205,6 +205,8 @@ class PackageCompilation(FunctionLibrary):
             (identity[0], state["key"].instance_id)
             for identity, state in available.items()
             if identity[0] in owned and not state["recursive"] and state["local_index"] is None
+            # Shared allocation IDs belong to one entry's capture.
+            and not state.get("model_shared")
             and "dependencies" in state and state["dependencies"].reusable()
             and (identity[0] not in touched or (identity[0], state["key"].instance_id) in current)
         }

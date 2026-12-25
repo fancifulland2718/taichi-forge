@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 
+#include "taichi/analysis/host_range_bounds.h"
 #include "taichi/analysis/ndarray_descriptor_origin.h"
 #include "taichi/codegen/codegen_utils.h"
 #include "taichi/analysis/range_for_bounds.h"
@@ -884,7 +885,23 @@ class TaskCodegen : public IRVisitor {
       array = ir_->alloca_workgroup_array(
           ir_->workgroup_array_type(element, length));
       shared_array_binds_.push_back(array);
-      task_attribs_.model_shared_arrays.push_back(stmt->layout);
+      if (current_function_) {
+        TI_ERROR_IF(task_ir_->task_type != OffloadedTaskType::range_for,
+                    "Model-sized SharedArray requires a parallel kernel range");
+        DynamicSharedArray layout;
+        layout.allocation_id = stmt->allocation_id;
+        layout.element_bytes = data_type_size(dt);
+        for (auto *size : stmt->shape) {
+          auto bound = describe_host_range_bound(size, current_function_->args_type);
+          TI_ERROR_IF(!bound,
+                      "SharedArray dimensions must use immutable arguments");
+          layout.extents.push_back(std::move(*bound));
+        }
+        function_layouts_.at(current_function_).shared_arrays.push_back(
+            std::move(layout));
+      } else {
+        task_attribs_.model_shared_arrays.push_back(stmt->layout);
+      }
     }
     auto pointer = ir_->get_pointer_type(element, spv::StorageClassWorkgroup);
     ir_->register_value(
@@ -6384,6 +6401,8 @@ class TaskCodegen : public IRVisitor {
       gen_label_ = true;
       return;
     }
+    if (!layout.shared_arrays.empty())
+      bind_function_shared_arrays(stmt, layout);
     auto value = ir_->make_value(spv::OpFunctionCall,
                                  function_result_type(stmt->func),
                                  function_units_.at({stmt->func, bindings}), arguments);
@@ -6432,7 +6451,66 @@ class TaskCodegen : public IRVisitor {
   struct FunctionLayout {
     std::vector<SType> value_types;
     std::map<size_t, int> descriptor_operands;
+    std::vector<DynamicSharedArray> shared_arrays;
   };
+
+  // A helper's argument offsets are local to its own ABI. Follow only direct
+  // scalar captures through each call, retaining the existing checked extent
+  // expression until it is relative to the immutable kernel argument image.
+  void bind_function_shared_arrays(FuncCallStmt *call,
+                                   const FunctionLayout &layout) {
+    const auto *source = call->func->args_type;
+    const auto *target = current_function_ ? current_function_->args_type
+                                           : ctx_attribs_->args_type();
+    std::map<uint64_t, uint64_t> offsets;
+    size_t operand = 0;
+    for (int i = 0; i < int(source->elements().size()); ++i) {
+      const auto *type = source->elements()[i].type;
+      if (layout.descriptor_operands.count(operand)) {
+        ++operand;
+      } else if (auto *structure = type->cast<lang::StructType>()) {
+        operand += structure->get_flattened_num_elements();
+      } else if (auto *tensor = type->cast<TensorType>()) {
+        operand += tensor->get_num_elements();
+      } else {
+        auto *arg = call->args.at(operand++)->cast<ArgLoadStmt>();
+        if (type == PrimitiveType::i32 && arg && !arg->is_ptr &&
+            arg->create_load && arg->arg_depth == 0 && arg->arg_id.size() == 1 &&
+            arg->ret_type == PrimitiveType::i32)
+          offsets.emplace(source->get_element_offset({i}),
+                          target->get_element_offset(arg->arg_id));
+      }
+    }
+    auto rebind = [&](uint64_t &offset) {
+      auto it = offsets.find(offset);
+      TI_ERROR_IF(it == offsets.end(),
+                  "Vulkan real_func SharedArray requires immutable scalar captures");
+      offset = it->second;
+    };
+    auto &arrays = current_function_
+                       ? function_layouts_.at(current_function_).shared_arrays
+                       : task_attribs_.model_shared_arrays;
+    for (auto array : layout.shared_arrays) {
+      for (auto &extent : array.extents) {
+        for (auto &offset : extent.offsets)
+          rebind(offset);
+        for (auto &node : extent.program)
+          if (node.is_input())
+            rebind(node.offset);
+      }
+      // One Workgroup variable per declaration in this shader. Every call
+      // must agree on its size, including calls via different parents.
+      auto existing = std::find_if(arrays.begin(), arrays.end(), [&](const auto &a) {
+        return a.allocation_id == array.allocation_id;
+      });
+      if (existing == arrays.end())
+        arrays.push_back(std::move(array));
+      else
+        TI_ERROR_IF(!(*existing == array),
+                    "Conflicting real_func SharedArray bindings");
+    }
+  }
+
   SType function_result_type(const Function *function) {
     return function->rets.empty() ? ir_->void_type() : ir_->value_type(function->ret_type);
   }
@@ -6575,6 +6653,8 @@ class TaskCodegen : public IRVisitor {
                       node->type == SNodeType::place);
     };
     auto addressable = [&](Stmt *ptr) {
+      if (ptr->is<DynamicSharedPtrStmt>())
+        return true;
       while (auto *component = ptr->cast<MatrixPtrStmt>())
         ptr = component->origin;
       if (auto *field = ptr->cast<GetChStmt>())
@@ -6611,7 +6691,7 @@ class TaskCodegen : public IRVisitor {
     }
     if (auto *shape = s->cast<ExternalTensorShapeAlongAxisStmt>())
       return !array(shape->arg_id);
-    if (s->is<ExternalPtrStmt>())
+    if (s->is<ExternalPtrStmt>() || s->is<DynamicSharedPtrStmt>())
       return !addressable(s);
     if (auto *load = s->cast<GlobalLoadStmt>())
       return !addressable(load->src);
@@ -6699,6 +6779,8 @@ class TaskCodegen : public IRVisitor {
     }
     TI_ASSERT_INFO(gen_label_, "SPIR-V value helper must end with a return");
     if (tail) {
+      TI_ERROR_IF(!layout.shared_arrays.empty(),
+                  "Recursive real_func cannot rebind model-sized SharedArray");
       ir_->start_label(tail_loop_->again);
       ir_->make_inst(spv::OpBranch, tail_loop_->head);
       // All exits return directly. A structured loop still needs a merge.

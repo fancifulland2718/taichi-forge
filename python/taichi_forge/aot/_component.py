@@ -2436,15 +2436,26 @@ class _Capture:
                 self.attribute(ctx, path[-1], prefix=path[:-1])
             self.model_static_ranges.add(expression)
 
+    def _require_model_workgroup(self):
+        # A helper's internal loops are serial. Carry the requirement through
+        # nested calls and check each invocation at the actual kernel boundary.
+        if self._current_real_function is not None:
+            self._current_real_function["model_shared"] = True
+        elif self.local_tensor_scope is None:
+            raise TaichiCompilationError("Model-sized SharedArray requires a parallel kernel range")
+
     def shared_array(self, dtype, shape):
         from taichi_forge._lib import core
         from taichi_forge.lang._local_tensor import extent
 
         compilation = getattr(self.kernel, "_package_compilation", None)
-        if impl.current_cfg().arch not in (core.cuda, core.vulkan) and not getattr(compilation, "portable", False):
+        arch = impl.current_cfg().arch
+        portable = getattr(compilation, "portable", False)
+        if arch not in (core.cuda, core.vulkan) and not portable:
             raise TaichiCompilationError("Model-sized SharedArray requires a CUDA or Vulkan workgroup")
-        if self._current_real_function is not None or self.local_tensor_scope is None:
+        if self._current_real_function is not None and (arch != core.vulkan or portable):
             raise TaichiCompilationError("Model-sized SharedArray requires an inlined parallel kernel range")
+        self._require_model_workgroup()
         dimensions = tuple(extent(size) for size in shape)
         if not dimensions or any(item is None for item in dimensions):
             raise TaichiCompilationError("Model-sized SharedArray extents require immutable declared dimensions")
@@ -2550,6 +2561,8 @@ class _Capture:
 
     def call_real_function(self, function, args):
         state, args = self.materialize_function(function, args)
+        if state.get("model_shared"):
+            self._require_model_workgroup()
         values, arguments = [], []
         for name in state["captures"]:
             if name is _LOCAL_TENSOR_INDEX:
