@@ -141,7 +141,61 @@ def discover(source, cache, manifest, root):
     return report
 
 
-def _symbols(manifest, owns):
+def _empty_family_targets(manifest, owns, package):
+    """Recover edge-free dispatch ownership from the registrations that use it."""
+    families = manifest.get("entry_families", {})
+    empty = {s for s, row in families.items() if row.get("variants") == []}
+    if not empty:
+        return set()
+    # An input dispatch can group several concrete receivers. Its registration
+    # and every receiver of an empty case must agree about the cut.
+    parents = {s: row["owner_inputs"] for s, row in families.items()
+               if empty.intersection(row.get("owner_inputs", {}).values())}
+    claims = {s: set() for s in empty.union(parents)}
+    for key, row in manifest.get("function_entries", {}).items():
+        for owner, cases in row["owners"].items():
+            for case in cases:
+                if case["symbol"] in claims:
+                    claims[case["symbol"]].update((owns(key), owns(owner)))
+    for key, cases in manifest.get("closure_entries", {}).items():
+        for case in cases:
+            if case["symbol"] in claims:
+                claims[case["symbol"]].update((owns(key), owns(case["owner_type"])))
+
+    if package is not None:
+        # Ordinary (non-template) methods are registered only in the Host
+        # projection. Read the generated bindings without importing user code.
+        from ._host_arguments import kernel_bindings
+
+        tokens = {s.encode() for s in claims}
+        for module, row in manifest["dependencies"]["missing_modules"].items():
+            path = package / "host" / row["path"]
+            if not path.resolve().is_relative_to(package.resolve()):
+                raise ValueError("Out-of-tree Host registration")
+            if path.suffix != ".py" or not path.is_file():
+                continue
+            data = path.read_bytes()
+            if not tokens.intersection(re.findall(rb"(?:family|inputs)_[0-9a-f]+", data)):
+                continue
+            tree = ast.parse(data)
+            scopes = [(module, tree.body)]
+            scopes.extend((module + "." + n.name, n.body) for n in tree.body if isinstance(n, ast.ClassDef))
+            for prefix, body in scopes:
+                for name, symbol in kernel_bindings(body).items():
+                    if symbol in claims:
+                        claims[symbol].add(owns(prefix + "." + name))
+
+    for parent, receivers in parents.items():
+        for owner, symbol in receivers.items():
+            if symbol in empty:
+                claims[symbol].update(claims[parent])
+                claims[symbol].add(owns(owner))
+    if any(len(flags) != 1 for flags in claims.values()):
+        raise ValueError("Ambiguous or shared empty dispatch family")
+    return {s for s in empty if True in claims[s]}
+
+
+def _symbols(manifest, owns, package=None):
     owned = set()
     for symbol, record in entry_headers(manifest).items():
         flags = {owns(name) for name in record["definitions"]}
@@ -149,7 +203,9 @@ def _symbols(manifest, owns):
             raise ValueError("Shared entry spans the public root")
         if True in flags:
             owned.add(symbol)
-    targets = set(owned)
+    # An empty family has no compiled code. Replace its registration and
+    # incoming dispatch edges, never add it to the native import inventory.
+    targets = owned | _empty_family_targets(manifest, owns, package)
     links = {s: {r["code"]} for s, r in entry_headers(manifest, "entry_bindings").items()}
     for s, row in manifest.get("entry_families", {}).items():
         links[s] = {r["symbol"] for r in row.get("variants", ())} | set(row.get("owner_inputs", {}).values())
@@ -211,6 +267,9 @@ def _check_shared_tables(manifest, root, definitions=None):
     # These objects are collected by shared context and native storage builders.
     # Their ownership need not coincide with the defining Python module.
     for table in ("device_resources", "native_storage_groups", "host_contexts"):
+        if table == "native_storage_groups" and definitions is None:
+            # Checked against the complete replacement before linking.
+            continue
         if table == "device_resources" and definitions is not None:
             # Checked by owner in link, including drops on a whole target.
             continue
@@ -265,7 +324,7 @@ def plan(old, root, deps, definitions=None):
     def owns(name):
         return name in definitions if definitions is not None else belongs(name, root)
 
-    removed, targets = _symbols(old.manifest, owns)
+    removed, targets = _symbols(old.manifest, owns, old.path)
     missing = removed.difference(deps["imports"])
     if missing:
         symbol = min(missing)
@@ -283,11 +342,53 @@ def plan(old, root, deps, definitions=None):
     tokens = {s.encode() for s in targets}
     entry_indexes = {"__content__", "unified_abi.json", "value_parameters.json", "unified_absent_inputs.json"}
     for n in old.index["members"].keys() - entry_indexes:
+        if n == "unified_storage.json" and definitions is None:
+            continue  # The projected storage ABI must match at link time.
         if n.startswith(("component_entries/", "component_entry_blocks/", "component_contracts/", "signatures/")):
             continue
         if tokens.intersection(re.findall(rb"[A-Za-z_][A-Za-z_0-9]*", old.read(n))):
             raise ValueError("Native shared metadata references a replaced entry: " + n)
     return removed, targets
+
+
+def _root_storage(old, part, owns, removed, added):
+    """Replace per-entry tree bindings only when the shared storage ABI agrees."""
+    before = old.manifest.get("native_storage_groups", {})
+    after = part.manifest.get("native_storage_groups", {}) if part is not None else {}
+    selected = {k: row for k, row in before.items() if owns(k.partition(":")[0])}
+    if any(after.get(k) != row for k, row in selected.items()):
+        raise ValueError("Changed or missing storage group in public root")
+    name = "unified_storage.json"
+    if name not in old.index["members"]:
+        if selected or (part is not None and name in part.index["members"]):
+            raise ValueError("Changed native storage inventory")
+        return None
+
+    def table(view):
+        data = json.loads(view.read(name))
+        if (data.keys() != {"entries", "schemas", "trees"} or not isinstance(data["entries"], dict)
+                or not isinstance(data["trees"], list)):
+            raise ValueError("Unsupported native storage table")
+        return data
+
+    prior = table(old)
+    bindings = prior["entries"]
+    if part is None or name not in part.index["members"]:
+        if selected or removed.intersection(bindings):
+            raise ValueError("Missing native storage for replaced entries")
+        return None
+    current = table(part)
+    # Tree IDs are package-local. A changed order, schema or accessor would
+    # invalidate retained entries even if all affected names look local.
+    if prior["trees"] != current["trees"] or prior["schemas"] != current["schemas"]:
+        raise ValueError("Changed shared native storage layout")
+    for symbol, trees in current["entries"].items():
+        if symbol not in added and bindings.get(symbol) != trees:
+            raise ValueError("Changed retained storage binding")
+        if not isinstance(trees, list) or any(type(i) is not int or not 0 <= i < len(prior["trees"]) for i in trees):
+            raise ValueError("Invalid native storage tree index")
+    prior["entries"] = _replace(bindings, current["entries"], removed, added)
+    return json.dumps(prior, sort_keys=True, separators=(",", ":")).encode()
 
 
 def _source_versions(manifest):
@@ -358,6 +459,7 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     prior = old.manifest
     # A cut has no incoming declarations. Reuse the baseline archive as
     # the read source for the surviving shared layouts and native tables.
+    incoming_part = part
     if part is None:
         new = dict(entries={}, files={})
         incoming = {}
@@ -370,9 +472,13 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
         return name in definitions if definitions is not None else belongs(name, root)
 
     removed, old_targets = ownership
-    added, new_targets = _symbols(new, owns)
+    added, new_targets = _symbols(new, owns, part.path)
+    if any(row.get("variants") == [] and s not in new_targets
+           for s, row in new.get("entry_families", {}).items()):
+        raise ValueError("Unowned empty family in partial package")
     if new["entries"].keys() != added or not added.issubset(current_deps["imports"]):
         raise ValueError("Incomplete numerical root records")
+    storage = _root_storage(old, incoming_part, owns, removed, added) if definitions is None else None
     extending = not old_targets and prior["sources"].keys() < report["missing_modules"].keys()
     m = dict(dependencies=report)
     requirements = _source_versions(prior)
@@ -541,6 +647,8 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
     for name, key in part.index["members"].items():
         if name in entry_tables or name in ("unified_abi.json", "__content__") or name.startswith(entry_records):
             continue
+        if name == "unified_storage.json" and storage is not None:
+            continue
         if key != old.index["members"].get(name):
             if definitions is not None and name == "array_layouts.json" and name in old.index["members"]:
                 _check_method_layouts(old.read(name), part.read(name))
@@ -548,6 +656,8 @@ def link(old, part, root, report, ownership, deps, current_deps, out, definition
             raise ValueError("Changed shared native table " + name)
 
     def metadata(name):
+        if name == "unified_storage.json":
+            return storage
         if name == "__content__":
             return "\n".join(lines).encode()
         if name in entry_tables:
