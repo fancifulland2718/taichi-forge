@@ -56,16 +56,40 @@ void AotModuleBuilderImpl::dump(const std::string &output_dir,
   TI_WARN_IF(!filename.empty(),
              "Filename prefix is ignored on Unified Device API backends.");
 
-  dump_impl(output_dir, false);
+  dump_impl(output_dir, nullptr);
 }
 
-void AotModuleBuilderImpl::dump_vulkan_package(const std::string &output_dir) const {
+void AotModuleBuilderImpl::dump_vulkan_package(
+    const std::string &output_dir,
+    const std::map<std::string, std::string> &labels) const {
   TI_ERROR_IF(config_.arch != Arch::vulkan, "Kernel row storage requires Vulkan");
-  dump_impl(output_dir, true);
+  dump_impl(output_dir, &labels);
 }
 
-void AotModuleBuilderImpl::dump_impl(const std::string &output_dir,
-                                     bool share_kernel_rows) const {
+void AotModuleBuilderImpl::dump_impl(
+    const std::string &output_dir,
+    const std::map<std::string, std::string> *labels) const {
+  const bool share_kernel_rows = labels != nullptr;
+  // Label the private metadata copy only after kernel identity and aliases
+  // have been established. Neither process counters nor a previous owner
+  // of the same shader should determine filenames in a component package.
+  TaichiAotData artifact;
+  artifact.kernels = ti_aot_data_.kernels;
+  if (labels) {
+    for (size_t i = 0; i < artifact.kernels.size(); ++i) {
+      auto &kernel = artifact.kernels[i];
+      auto label = labels->find(kernel.name);
+      if (label == labels->end())
+        continue;
+      const auto &stem = label->second;
+      TI_ERROR_IF(stem.find_first_not_of(
+                      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
+                      std::string::npos,
+                  "Invalid Vulkan task label");
+      for (size_t j = 0; j < kernel.tasks_attribs.size(); ++j)
+        kernel.tasks_attribs[j].name = fmt::format("{}_k{}_t{}", stem, i, j);
+    }
+  }
   const auto &spirv_codes = ti_aot_data_.spirv_codes;
   // The words stay owned by the builder for the duration of dump(). Compare
   // complete byte strings, leaving launch, binding and specialization metadata
@@ -75,7 +99,7 @@ void AotModuleBuilderImpl::dump_impl(const std::string &output_dir,
   std::map<std::string, std::string> shader_aliases;
   decltype(ti_aot_data_.task_shader_sources) task_shader_sources;
   for (int i = 0; i < spirv_codes.size(); ++i) {
-    auto &k = ti_aot_data_.kernels[i];
+    const auto &k = artifact.kernels[i];
     for (int j = 0; j < spirv_codes[i].size(); ++j) {
       if (!spirv_codes[i][j].empty()) {
         const auto &words = spirv_codes[i][j];
@@ -102,11 +126,8 @@ void AotModuleBuilderImpl::dump_impl(const std::string &output_dir,
   }
 
   {
-    // Copy metadata only, never the potentially large SPIR-V payload vectors.
-    TaichiAotData artifact;
     artifact.metadata_version = ti_aot_data_.metadata_version;
     artifact.device_range_dispatch = ti_aot_data_.device_range_dispatch;
-    artifact.kernels = ti_aot_data_.kernels;
     artifact.kernel_metadata = ti_aot_data_.kernel_metadata;
     artifact.kernel_aliases = ti_aot_data_.kernel_aliases;
     artifact.shader_aliases = std::move(shader_aliases);

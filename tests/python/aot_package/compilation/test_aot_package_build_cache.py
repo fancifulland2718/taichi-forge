@@ -1125,3 +1125,6 @@ def separate(x: ti.i32) -> ti.i32:
 
     linked = shaders("both")
     assert linked and linked == shaders("fresh")
+    assert (tmp_path / "fresh/code.tcm").read_bytes() == result
+    with zipfile.ZipFile(tmp_path / "both/code.tcm") as archive:
+        assert any(name.startswith("separate_") for name in archive.namelist())
