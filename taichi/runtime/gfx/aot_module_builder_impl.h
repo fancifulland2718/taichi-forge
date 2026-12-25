@@ -25,7 +25,10 @@ class AotModuleBuilderImpl : public AotModuleBuilder {
       const DeviceCapabilityConfig &caps);
 
   std::string build_object_key(const std::string &name, Kernel *kernel) const;
-  bool restore_build_object(const std::string &name, const std::string &key);
+  bool restore_build_object(const std::string &name,
+                            const std::string &key,
+                            Kernel *value_function = nullptr,
+                            std::string *value_key = nullptr);
 
   void dump(const std::string &output_dir,
             const std::string &filename) const override;

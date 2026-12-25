@@ -18,4 +18,7 @@ uint32_t write_aot_shaders(const std::string &directory,
                            bool share_declarations,
                            ShaderFunctionRefs &result);
 
+bool relink_aot_value_function(std::vector<uint32_t> &shader,
+                               const std::vector<uint32_t> &source);
+
 }  // namespace taichi::lang::gfx

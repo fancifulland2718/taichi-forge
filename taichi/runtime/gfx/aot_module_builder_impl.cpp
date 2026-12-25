@@ -286,7 +286,9 @@ std::string AotModuleBuilderImpl::build_object_key(const std::string &name,
 }
 
 bool AotModuleBuilderImpl::restore_build_object(const std::string &name,
-                                                const std::string &record) {
+                                               const std::string &record,
+                                               Kernel *value_function,
+                                               std::string *value_key) {
   if (config_.arch != Arch::vulkan || !config_.offline_cache ||
       kernel_names_.count(name))
     return false;
@@ -295,6 +297,39 @@ bool AotModuleBuilderImpl::restore_build_object(const std::string &name,
   const auto *spirv = dynamic_cast<const spirv::CompiledKernelData *>(object.get());
   if (!spirv || spirv->has_snode_tree_dependencies())
     return false;
+  std::optional<spirv::CompiledKernelData> edited;
+  if (value_key) {
+    // A subsequent host-only edit can load the published value object
+    // without entering the frontend. Keep the original caller immutable.
+    std::unique_ptr<lang::CompiledKernelData> cached;
+    const lang::CompiledKernelData *unit = nullptr;
+    if (value_function) {
+      const auto request = resolve_kernel_compile_request(
+          config_, caps_, value_function->get_compile_tier_override(),
+          CompilePurpose::aot, compile_options_);
+      unit = &compilation_manager_.load_or_compile(request, *value_function);
+      *value_key = value_function->get_or_create_kernel_key_for_cache(
+          request.config(), request.device_caps());
+    } else {
+      cached = compilation_manager_.load_build_object(*value_key, config_.arch);
+      unit = cached.get();
+    }
+    const auto *leaf = dynamic_cast<const spirv::CompiledKernelData *>(unit);
+    if (!leaf || leaf->has_snode_tree_dependencies() || value_key->empty())
+      return false;
+    const auto &source = leaf->get_internal_data().src.spirv_src;
+    auto data = spirv->get_internal_data();
+    auto &tasks = data.src.spirv_src;
+    if (source.size() != 1 || tasks.empty())
+      return false;
+    // Each offload has its own ID space. If any task lost the call
+    // boundary, rebuild this entry without publishing partial changes.
+    for (auto &task : tasks)
+      if (!relink_aot_value_function(task, source.front()))
+        return false;
+    edited.emplace(config_.arch, std::move(data));
+    spirv = &*edited;
+  }
   const auto &ctx = spirv->get_internal_data().metadata.kernel_attribs.ctx_attribs;
   if (!aot::restore_build_object_values(record, name, ctx.args_type(), value_parameters_))
     return false;

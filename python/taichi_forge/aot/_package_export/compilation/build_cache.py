@@ -477,6 +477,7 @@ class PackageBuildCache:
         self.objects_enabled = impl.current_cfg().offline_cache and (
             arch in (core.x64, core.arm64, core.vulkan) or artifact_format == "unified-bc-library"
         )
+        self.vulkan_values = {} if arch == core.vulkan and artifact_format != "unified-bc-library" else None
         self.build_settings = dict(
             config=core._build_cache_config_key(impl.current_cfg(), impl.get_runtime().prog.get_device_caps(), True),
             option_sources=core._get_compile_option_sources(impl.current_cfg()),
@@ -647,6 +648,14 @@ class PackageBuildCache:
         native = module._aot_builder._build_object_key(symbol, code.kernel.compiled_kernels[code.key])
         if not native:
             return
+        if self.vulkan_values is not None and "\n" not in native and code.functions:
+            from taichi_forge.lang.exception import TaichiCompilationError
+            from . import vulkan_relink
+
+            try:
+                vulkan_relink.observe(code, facts, self.capture_syntax)
+            except (KeyError, AttributeError, OSError, TypeError, ValueError, SyntaxError, TaichiCompilationError):
+                pass  # A regular object can still be reused without relinking.
         if self.relinker is not None:
             obj = json.loads(native)
             leaves = self.relinker.observe(code, *observations, facts, native=obj)
@@ -952,6 +961,10 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
+                if self.vulkan_values is not None and "vulkan_value" in facts:
+                    from . import vulkan_relink
+
+                    changes = vulkan_relink.changes(code, facts, self.capture_syntax)
                 prior = None
                 if compilation.portable and not changes and facts.get("inactive_thresholds"):
                     prior = restore_inactive(code, facts, self.capture_syntax)
@@ -1002,18 +1015,27 @@ class PackageBuildCache:
                     symbol = entry["entry"] = definition_symbol(code)
                     if symbol in module._exported_kernels:
                         continue
-                    if changes:
+                    if changes and self.relinker:
                         obj = json.loads(native)
                         if not self.relinker.relocate(obj, changes[1], self.previous, old_symbol, symbol, facts):
                             continue
                         native = json.dumps(obj, separators=(",", ":"))
                         if not allocation_updates:
                             code._package_relinked_capture_digest = record["digest"]
-                    record = self._capture_record(scope.key, symbol, native, entry, facts)
+                    if "vulkan_object" not in facts:
+                        record = self._capture_record(scope.key, symbol, native, entry, facts)
+                relinked = "vulkan_object" in facts
+                if relinked:
+                    if self.vulkan_values is None or "vulkan_value" not in facts:
+                        continue
+                    if not vulkan_relink.restore(module._aot_builder, symbol, native, code, facts, self.vulkan_values):
+                        continue
             except (KeyError, IndexError, AttributeError, EOFError, OSError, ValueError, TypeError,
                     zipfile.BadZipFile, zlib.error, TaichiCompilationError):
                 continue
-            if not self._restore_native(module._aot_builder, symbol, native, tree_ids):
+            if relinked:
+                record = self._capture_record(scope.key, symbol, native, entry, facts)
+            elif not self._restore_native(module._aot_builder, symbol, native, tree_ids):
                 continue
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
                 self.relinker.retain(json.loads(native), self.previous, self.call_offsets,

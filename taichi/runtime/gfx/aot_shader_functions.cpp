@@ -4,6 +4,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
+
+#include "spirv-tools/libspirv.hpp"
 
 #include "external/PicoSHA2/picosha2.h"
 #include "spirv/unified1/spirv.hpp"
@@ -360,4 +363,191 @@ uint32_t write_aot_shaders(const std::string &directory,
   }
   return version;
 }
+
+// A capture may prove that its only outlined dependency is a pure value
+// function with the same ABI. Work on a copy of the cached shader. Neither
+// OpConstant nor result IDs are private to a function in SPIR-V.
+namespace {
+using Words = std::vector<uint32_t>;
+
+struct ValueFunction {
+  uint32_t entry{}, symbol{}, result{}, signature{};
+  size_t offset{5}, begin{}, end{};
+  bool inside{}, called{};
+  std::map<Words, uint32_t> scalars;
+  std::map<uint32_t, Words> constants;
+  std::set<uint32_t> definitions, decorated, other_uses;
+  std::vector<size_t> literal_offsets;
+  std::vector<size_t> operands;
+
+  static spv_result_t visit(void *data, const spv_parsed_instruction_t *op) {
+    auto &f = *static_cast<ValueFunction *>(data);
+    const auto *w = op->words;
+    const auto id = op->result_id;
+    switch (op->opcode) {
+      case spv::OpEntryPoint:
+        if (f.entry)
+          return SPV_REQUESTED_TERMINATION;
+        f.entry = w[2];
+        break;
+      case spv::OpTypeInt:
+      case spv::OpTypeFloat:
+      case spv::OpTypeBool: {
+        Words key(w, w + op->num_words);
+        key[1] = 0;
+        f.scalars.emplace(std::move(key), id);
+        break;
+      }
+      case spv::OpConstant:
+      case spv::OpConstantTrue:
+      case spv::OpConstantFalse:
+        f.constants.emplace(id, Words(w, w + op->num_words));
+        f.literal_offsets.push_back(f.offset);
+        break;
+      case spv::OpDecorate:
+        f.decorated.insert(w[1]);
+        break;
+      case spv::OpGroupDecorate:
+      case spv::OpGroupMemberDecorate:
+        return SPV_REQUESTED_TERMINATION;
+      case spv::OpFunction:
+        if (id != f.entry) {
+          if (f.symbol)
+            return SPV_REQUESTED_TERMINATION;
+          f.begin = f.offset;
+          f.inside = true;
+          f.symbol = id;
+          f.result = op->type_id;
+          f.signature = w[4];
+        }
+        break;
+      case spv::OpFunctionCall:
+        if (f.inside)
+          return SPV_REQUESTED_TERMINATION;
+        f.called = true;
+        break;
+      case spv::OpFunctionEnd:
+        if (f.inside)
+          f.end = f.offset + op->num_words;
+        f.inside = false;
+        break;
+    }
+    if (f.inside && id)
+      f.definitions.insert(id);
+    // Only relocate operands identified as IDs by the SPIR-V grammar.
+    for (uint16_t i = 0; i < op->num_operands; ++i) {
+      const auto &operand = op->operands[i];
+      if (operand.type < SPV_OPERAND_TYPE_ID ||
+          operand.type > SPV_OPERAND_TYPE_SCOPE_ID)
+        continue;
+      if (operand.num_words != 1)
+        return SPV_ERROR_INVALID_BINARY;
+      if (f.inside)
+        f.operands.push_back(f.offset + operand.offset);
+      else if (operand.type != SPV_OPERAND_TYPE_RESULT_ID)
+        f.other_uses.insert(w[operand.offset]);
+    }
+    f.offset += op->num_words;
+    return SPV_SUCCESS;
+  }
+
+  bool read(const Words &words, spv_context context) {
+    if (spvBinaryParse(context, this, words.data(), words.size(), nullptr,
+                       visit, nullptr) != SPV_SUCCESS ||
+        !entry || !called || !end)
+      return false;
+    for (auto id : definitions)
+      if (decorated.count(id))
+        return false;
+    return true;
+  }
+};
+}  // namespace
+
+bool relink_aot_value_function(std::vector<uint32_t> &shader,
+                               const std::vector<uint32_t> &source) {
+  if (shader.size() < 5 || source.size() < 5 || shader[1] != source[1])
+    return false;
+  const auto env = shader[1] >= 0x10600 ? SPV_ENV_VULKAN_1_3
+                   : shader[1] >= 0x10500 ? SPV_ENV_VULKAN_1_2
+                   : shader[1] >= 0x10400 ? SPV_ENV_VULKAN_1_1_SPIRV_1_4
+                   : shader[1] >= 0x10300 ? SPV_ENV_VULKAN_1_1
+                                          : SPV_ENV_VULKAN_1_0;
+  spvtools::Context context(env);
+  ValueFunction old, leaf;
+  if (!old.read(shader, context.CContext()) ||
+      !leaf.read(source, context.CContext()))
+    return false;
+  std::map<uint32_t, uint32_t> ids{{leaf.symbol, old.symbol},
+                                   {leaf.result, old.result},
+                                   {leaf.signature, old.signature}};
+  for (const auto &[key, id] : leaf.scalars)
+    if (auto found = old.scalars.find(key); found != old.scalars.end())
+      ids.emplace(id, found->second);
+
+  auto next = shader[3];
+  // Reuse private IDs first. Different caller sizes would otherwise
+  // move identical helpers out of the package's shared function pool.
+  old.definitions.erase(old.symbol);
+  auto available = old.definitions.begin();
+  for (auto id : leaf.definitions)
+    if (id != leaf.symbol)
+      ids.emplace(id, available == old.definitions.end() ? next++ : *available++);
+  std::map<Words, uint32_t> literals;
+  for (const auto &[id, words] : old.constants) {
+    if (old.decorated.count(id))
+      continue;
+    auto key = words;
+    key[2] = 0;
+    literals.emplace(std::move(key), id);
+  }
+  Words added;
+  Words body(source.begin() + leaf.begin, source.begin() + leaf.end);
+  for (auto offset : leaf.operands) {
+    const auto id = source[offset];
+    if (!ids.count(id)) {
+      const auto found = leaf.constants.find(id);
+      if (found == leaf.constants.end() || leaf.decorated.count(id))
+        return false;  // An import, resource or unproven global.
+      auto constant = found->second;
+      if (!ids.count(constant[1]))
+        return false;
+      constant[1] = ids.at(constant[1]);
+      constant[2] = 0;
+      const auto [literal, fresh] = literals.try_emplace(constant, next);
+      ids[id] = literal->second;
+      if (fresh) {
+        constant[2] = next++;
+        added.insert(added.end(), constant.begin(), constant.end());
+      } else {
+        old.other_uses.insert(literal->second);
+      }
+    }
+    body[offset - leaf.begin] = ids.at(id);
+  }
+  // Drop literals used only by the replaced body. Keep every reference
+  // from the entry, annotations and composite initializers intact.
+  Words output;
+  output.reserve(shader.size() + added.size());
+  size_t start = 0;
+  for (auto offset : old.literal_offsets) {
+    if (offset >= old.begin)
+      return false;
+    const auto id = shader[offset + 2];
+    if (!old.other_uses.count(id)) {
+      output.insert(output.end(), shader.begin() + start, shader.begin() + offset);
+      start = offset + old.constants.at(id).size();
+    }
+  }
+  output.insert(output.end(), shader.begin() + start, shader.begin() + old.begin);
+  output.insert(output.end(), added.begin(), added.end());
+  output.insert(output.end(), body.begin(), body.end());
+  output.insert(output.end(), shader.begin() + old.end, shader.end());
+  output[3] = next;
+  if (!spvtools::SpirvTools(env).Validate(output))
+    return false;
+  shader.swap(output);
+  return true;
+}
+
 }  // namespace taichi::lang::gfx

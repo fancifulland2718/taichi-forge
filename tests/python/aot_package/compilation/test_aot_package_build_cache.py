@@ -945,3 +945,85 @@ def test_declared_recipe_hit_precedes_import_but_direct_exports_check_the_reques
     assert recipe().restore_unified_export(fresh, roots, ["x64"], {}, {}) == {"targets": ["x64"]}
     kernel.write_text("value = 2")
     assert not recipe().reuse(output)
+
+
+@pytest.mark.parametrize("dtype", ("i32", "f32"))
+@test_utils.test(arch=ti.vulkan, offline_cache=True)
+def test_vulkan_relink_shared_value_function(tmp_path, monkeypatch, dtype):
+    from taichi_forge.lang.kernel_impl import Kernel
+
+    ti.cfg.offline_cache_file_path = str(tmp_path / "native")
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(x: ti.i32, y: ti.i32) -> ti.i32:
+    return x * 3 + y
+@ti.kernel
+def left(x: ti.i32) -> ti.i32:
+    return leaf(x, 2) + 2
+@ti.kernel
+def right(x: ti.i32) -> ti.i32:
+    return leaf(x, 1) - 3
+@ti.kernel
+def other(x: ti.i32) -> ti.i32:
+    return x + 19
+"""
+    if dtype == "f32":
+        source = source.replace("ti.i32", "ti.f32").replace("3 + y", "3.0 + y")
+    path = tmp_path / "src" / "linked_values.py"
+    path.parent.mkdir()
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, "linked_values", raising=False)
+    module = importlib.import_module("linked_values")
+    generated = []
+    original = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        generated.append(kernel.func.__name__)
+        return original(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+
+    def export(label, text, expected, values):
+        path.write_text(text, encoding="utf8")
+        exec(compile(text, str(path), "exec"), vars(module))
+        generated.clear()
+        output = tmp_path / label
+        ti.aot.export_package(module, output, artifact_format="vulkan-spirv", build_cache=tmp_path / "cache")
+        assert sorted(generated) == expected
+        with Runtime("vulkan") as runtime, load_package(runtime, output) as lib:
+            arg = 7.0 if dtype == "f32" else 7
+            assert (lib.host.left(arg), lib.host.right(arg), lib.host.other(arg)) == values
+        return (output / "code.tcm").read_bytes()
+
+    export("cold", source, ["left", "other", "right"], (25, 19, 26))
+    # Both callers refer to constants used by the old function as well.
+    # Changing its literal and operation must leave the caller operands intact.
+    formula = "x * 5 - y" if dtype == "i32" else "x * 5.0 - y"
+    edited = source.replace("x * 3 + y" if dtype == "i32" else "x * 3.0 + y", formula)
+    updated = export("changed", edited, ["invoke"], (35, 31, 26))
+    assert export("comment", edited + "\n# documentation\n", [], (35, 31, 26)) == updated
+    # Damage only one capture. Its sibling still uses the published value
+    # object and the unaffected entry requires no frontend work.
+    index = tmp_path / "cache" / "latest.json"
+    cache = json.loads(index.read_bytes())
+    manifest = json.loads((tmp_path / "comment/package.json").read_bytes())
+    left = next(k for k, v in manifest["entries"].items() if v["definition"].endswith(".left"))
+    next(group[left] for group in cache["captures"].values() if left in group)["object"] = "damaged"
+    index.write_text(json.dumps(cache), encoding="utf8")
+    export("recovered", edited + "\n# reload\n", ["left"], (35, 31, 26))
+    again = edited.replace(formula, "x + y * x")
+    export("again", again, ["invoke"], (23, 11, 26))
+    # A concurrent caller edit still requires that caller to be lowered.
+    combined = source.replace("leaf(x, 2) + 2", "leaf(x, 2) + 4")
+    export("combined", combined, ["invoke", "left"], (27, 19, 26))
+    # Changing the signature invalidates both uses, even with compatible implicit casts.
+    changed_abi = combined.replace("y: ti." + dtype, "y: ti." + ("f32" if dtype == "i32" else "i32"))
+    export("abi", changed_abi, ["left", "right"], (27, 19, 26))
+    # A new dependency disqualifies the local formula. Recompute callers
+    # against the actual global and keep the unrelated object.
+    dependent = changed_abi.replace("@ti.real_func", "offset = 4\n@ti.real_func").replace("+ y\n", "+ y + offset\n")
+    with pytest.raises(ti.aot.PackageExportError, match="undeclared global/closure capture"):
+        export("undeclared", dependent, [], ())
+    declared = dependent.replace("offset = 4", "from typing import Final\noffset: Final[int] = 4")
+    export("dependency", declared, ["left", "right"], (31, 23, 26))
