@@ -23,11 +23,21 @@ material_vjp = demo["material_vjp"]
 TRI = np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0]], dtype=float)
 
 
-def reference(p, tri):
-    # Independent integer projection compares rational segment distances.
+def reference_projection(p, tri):
+    # Keep the projection and gap in integer units until the final division.
+    # Rounded barycentric weights can leave a spurious gap on a shared edge.
     data = np.vstack((p, tri))
-    _, _, den, w, _ = _triangle(*_ints(data, _units(data)))
-    return np.array([n / den for n in w])
+    scale = _units(data)
+    point, *vertices = _ints(data, scale)
+    _, _, den, w, _ = _triangle(point, *vertices)
+    projected = [sum(n * x for n, x in zip(w, axis)) for axis in zip(*vertices)]
+    q = np.array([x / (scale * den) for x in projected])
+    gap = np.array([(den * x - y) / (scale * den) for x, y in zip(point, projected)])
+    return np.array([n / den for n in w]), q, gap
+
+
+def reference(p, tri):
+    return reference_projection(p, tri)[0]
 
 
 @test_utils.test(arch=ti.cpu)
@@ -141,9 +151,7 @@ def test_witness_and_material_interpolation():
     assert same[boundary:].all()
     for i, (row, out, d2) in enumerate(zip(rows, result.to_numpy(), dist.to_numpy())):
         p, tri = row[0], row[1:]
-        w = reference(p, tri)
-        q = w @ tri
-        gap = p - q
+        w, q, gap = reference_projection(p, tri)
         np.testing.assert_array_equal(out[1] > 0, w > 0)
         if i < boundary:
             np.testing.assert_array_equal(out[1], w.astype("f"))
