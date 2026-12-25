@@ -262,7 +262,7 @@ def test_spirv_real_func_void_return_side_effects():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_stale_read_across_call():
+def test_spirv_real_func_saves_read_across_call():
     field = ti.field(ti.i32, shape=())
 
     @ti.real_func
@@ -278,8 +278,9 @@ def test_spirv_real_func_rejects_stale_read_across_call():
     def run(n: ti.i32) -> ti.i32:
         return visit(n)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
-        run(4)
+    assert run(4) == -8
+    assert field[None] == 1
+    assert run(2) == -2
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
@@ -350,7 +351,7 @@ def test_spirv_real_func_ordered_float_reduction():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
-def test_spirv_real_func_rejects_unrecoverable_float_argument():
+def test_spirv_real_func_saves_changing_float_argument():
     @ti.real_func
     def total(n: ti.i32, x: ti.f32) -> ti.f32:
         if n <= 0:
@@ -361,8 +362,58 @@ def test_spirv_real_func_rejects_unrecoverable_float_argument():
     def run(n: ti.i32) -> ti.f32:
         return total(n, 0.1)
 
-    with pytest.raises(RuntimeError, match="recursive real_func.*tail return"):
-        run(4)
+    for n in (1, 4, 64):
+        terms = np.arange(n, dtype=np.float32) + np.float32(0.1)
+        expected = np.float32(1)
+        for term in reversed(terms):
+            expected += term
+        assert run(n) == pytest.approx(expected)
+    with pytest.raises(RuntimeError, match="real_func stack overflow.*64"):
+        run(65)
+        ti.sync()
+    assert run(2) == pytest.approx(2.2)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_resume_with_caller_bindings():
+    arr = ti.types.ndarray(ti.i32, ndim=1)
+
+    @ti.real_func
+    def visit(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        if n <= 0:
+            return 2
+        saved = a[0]
+        value = visit(b, a, n - 1)
+        a[0] = saved + value + a.shape[0]
+        return a[0] - n
+
+    @ti.kernel
+    def run(a: arr, b: arr, n: ti.i32) -> ti.i32:
+        return visit(a, b, n)
+
+    a, b = np.array([2], np.int32), np.array([5, 9, 9], np.int32)
+    result = run(a, b, 3)
+    # Innermost a receives 2 + 2 + 1. The outer call must use its saved 2.
+    assert (result, a[0], b[0]) == (10, 13, 12)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_branching_private_frames():
+    @ti.real_func
+    def fib(n: ti.i32) -> ti.i32:
+        result = n
+        if n > 1:
+            result = fib(n - 1) + fib(n - 2)
+        return result
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = fib(i % 11)
+
+    data = np.zeros(128, np.int32)
+    run(data)
+    np.testing.assert_array_equal(data, np.resize([0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55], data.shape))
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

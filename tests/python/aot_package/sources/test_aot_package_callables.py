@@ -11,7 +11,7 @@ import pytest
 
 import taichi_forge as ti
 from tests import test_utils
-from taichi_forge_runtime.aot import Runtime, load_package
+from taichi_forge_runtime.aot import AotError, Runtime, load_package
 
 from tests.python.aot_package.support.fixtures import SOURCE, _package_runtime_env, _source_package
 
@@ -837,9 +837,56 @@ def test_package_unified_real_function_recursive_descriptor_binding(tmp_path, mo
         assert [run(a, b, i) for i in (0, 1, 2, 0)] == [2, 13, 13, 2]
 
 
+@pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_resumes_live_frames(tmp_path, monkeypatch, artifact):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+
+        @ti.real_func
+        def fib(n: ti.i32) -> ti.i32:
+            if n <= 1:
+                return n
+            return fib(n - 1) + fib(n - 2)
+
+        @ti.real_func
+        def visit(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
+            if n <= 0:
+                return 1
+            saved = a[0]
+            a[0] = n
+            previous = visit(a, n - 1)
+            return previous - saved
+
+        @ti.kernel
+        def run(n: ti.i32) -> ti.i32:
+            return fib(n)
+
+        @ti.kernel
+        def apply(a: ti.types.ndarray(ti.i32, ndim=1), n: ti.i32) -> ti.i32:
+            return visit(a, n)
+    """, initializer="from .model import run, apply\n")
+    dest = tmp_path / "sdk"
+    ti.aot.export_package(package.model, dest, arch=ti.vulkan, artifact_format=artifact)
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, dest) as library:
+        model = library.module("definition_fixture.model")
+        assert [model.run(n) for n in (0, 1, 10, 7)] == [0, 1, 55, 13]
+        a = runtime.ndarray("i32", 1)
+        a.write(np.array([7], np.int32).tobytes())
+        assert model.apply(a, 2) == -8
+        assert np.frombuffer(a.read(), np.int32)[0] == 1
+        with pytest.raises(AotError, match="real_func stack overflow.*64"):
+            model.apply(a, 65)
+            runtime.wait()
+        assert model.run(6) == 8
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
-    source = REAL_SOURCE.replace("n + sum_to(n - 1)", "n - sum_to(n // 2)")
+    source = REAL_SOURCE.replace(
+        "result = n + sum_to(n - 1)", "for i in range(n):\n            result += sum_to(i)"
+    )
     package = _source_package(tmp_path, monkeypatch, source)
     with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
         ti.aot.export_package(package, tmp_path / "sdk")

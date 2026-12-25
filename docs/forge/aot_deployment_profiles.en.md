@@ -242,9 +242,18 @@ loop restores the counter at each level and runs the straight-line code
 in return order without a call stack. For example, after
 `v = fold(src, dst, n - 1) + src[n - 1]`, store `v` in `dst[n - 1]` and
 return it. Void functions can exit early using `return`. Strict mode
-preserves rounding at each addition or subtraction. Avoid carrying an
-earlier read across the call. Calls inside
-loops and recursion requiring per-frame local state remain unsupported.
+preserves rounding at each addition or subtraction.
+
+For branching recursion and earlier reads that must survive a call, Vulkan
+JIT and Prepare can also use a private stack, as can SPIR-V Produce. The
+compiler saves arguments and live values, including private scalar locals,
+and resumes the caller with its own buffer bindings. Each invocation can
+suspend 64 calls. Exceeding this limit reports an error at synchronization.
+Discard the failed dispatch's outputs. Earlier writes are not rolled back.
+Stack-free loops above have no such depth limit. A recursive call inside a
+serial loop, an escaped pointer or a live shared allocation cannot be
+suspended. A unified numerical unit can encode a self-call with a scalar
+or void return. Its consumer chooses the backend lowering.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

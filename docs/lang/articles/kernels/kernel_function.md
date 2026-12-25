@@ -404,7 +404,9 @@ On CPU and CUDA, a real function can call itself recursively. Its recursion dept
 
 On Vulkan, the compiler can turn a direct tail return such as `return fold(a, n - 1, acc + a[n - 1])` into a loop. Forward results unchanged and in order, outside other loops. Mutually recursive tail calls require matching flattened value parameters and return layouts. Recursive calls may reorder and alias whole ndarrays. To bound shader size, the compiler permits up to 1 + N² reachable binding states per function with N array parameters in one recursive expansion. Vulkan can also accumulate an `i32` reduction such as `return n + sum_to(n - 1)` if every recursive step combines the result with a scalar parameter or constant using the same addition, multiplication or bitwise XOR.
 
-A single top-level self-call can also perform floating-point arithmetic or write resources on return. Change only one `i32` counter by a fixed nonzero step, keep array bindings and other scalar arguments unchanged, and use straight-line code after the call. The compiler restores each counter in reverse order. Values loaded from mutable resources before the call cannot be carried across it. Void functions may use a bare `return` to stop the recursion.
+A single top-level self-call can also perform floating-point arithmetic or write resources on return. Change only one `i32` counter by a fixed nonzero step, keep array bindings and other scalar arguments unchanged, and use straight-line code after the call. The compiler restores each counter in reverse order. Void functions may use a bare `return` to stop the recursion.
+
+Vulkan also supports branching recursion such as `fib(n - 1) + fib(n - 2)` and can preserve a load from a mutable array across a recursive call. Each invocation has room for 64 suspended calls on this path. Overflow is reported at synchronization. The loop optimizations above do not use this stack. Keep recursive calls outside serial loops and avoid carrying pointers or shared allocations across a suspended call.
 
 #### Type hint
 

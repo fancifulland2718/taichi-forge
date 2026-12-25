@@ -1700,10 +1700,10 @@ class TaskCodegen : public IRVisitor {
     return ir_->struct_array_access(u32_t, buffer, len_word_idx);
   }
 
-  void record_sparse_allocator_overflow(int root_id,
-                                        const SNode *sn,
-                                        SparseOverflowKind kind,
-                                        uint32_t capacity) {
+  void record_capacity_overflow(int root_id,
+                                const SNode *sn,
+                                SparseOverflowKind kind,
+                                uint32_t capacity) {
     auto u32_t = ir_->u32_type();
     mark_buffer_access(BufferType::HashOverflow,
                        BufferBind::kAccessReadWrite);
@@ -1733,7 +1733,7 @@ class TaskCodegen : public IRVisitor {
       ir_->store_variable(ptr, ir_->uint_immediate_number(u32_t, value));
     };
     store_diag(1, static_cast<uint32_t>(root_id));
-    store_diag(2, static_cast<uint32_t>(sn->id));
+    store_diag(2, sn ? static_cast<uint32_t>(sn->id) : 0);
     store_diag(3, capacity);
     store_diag(4, 0);
     store_diag(5, static_cast<uint32_t>(kind));
@@ -1858,8 +1858,7 @@ class TaskCodegen : public IRVisitor {
     ir_->make_inst(spv::OpBranch, after_activate);
 
     ir_->start_label(overflow_label);
-    record_sparse_allocator_overflow(root_id, sn,
-                                     SparseOverflowKind::Dynamic, capacity);
+    record_capacity_overflow(root_id, sn, SparseOverflowKind::Dynamic, capacity);
     ir_->make_inst(spv::OpBranch, after_activate);
     ir_->start_label(after_activate);
   }
@@ -2661,7 +2660,7 @@ class TaskCodegen : public IRVisitor {
         ir_->make_inst(spv::OpBranch, after_publish);
 
         ir_->start_label(overflow_label);
-        record_sparse_allocator_overflow(
+        record_capacity_overflow(
             root_id, sn, SparseOverflowKind::Pointer,
             contract.pool_capacity);
         // Release waiters without publishing an out-of-range pool slot.
@@ -2894,7 +2893,7 @@ class TaskCodegen : public IRVisitor {
       ir_->make_inst(spv::OpBranchConditional, overflow, overflow_label,
                      after_overflow_label);
       ir_->start_label(overflow_label);
-      record_sparse_allocator_overflow(
+      record_capacity_overflow(
           root_id, sn, SparseOverflowKind::Pointer, contract.pool_capacity);
       ir_->make_inst(spv::OpBranch, after_overflow_label);
       ir_->start_label(after_overflow_label);
@@ -3359,7 +3358,7 @@ class TaskCodegen : public IRVisitor {
         (void)ir_->make_value(spv::OpAtomicUMin, u32_t, len_ptr,
                               /*scope=*/ir_->const_i32_one_,
                               /*semantics=*/ir_->const_i32_zero_, cap);
-        record_sparse_allocator_overflow(
+        record_capacity_overflow(
             root_id, stmt->snode, SparseOverflowKind::Dynamic, capacity);
         ir_->make_inst(spv::OpBranch, after_append);
         ir_->start_label(after_append);
@@ -3898,7 +3897,9 @@ class TaskCodegen : public IRVisitor {
       auto result =
           compose_function_value(current_function_->ret_type, values, index);
       TI_ASSERT(index == values.size());
-      if (tail_loop_ && tail_loop_->fold.replay) {
+      if (tail_loop_ && tail_loop_->stack) {
+        return_to_caller(result);
+      } else if (tail_loop_ && tail_loop_->fold.replay) {
         ir_->store_variable(tail_loop_->fold.replay->result, result);
         ir_->make_inst(spv::OpBranch, tail_loop_->merge);
       } else {
@@ -6375,6 +6376,11 @@ class TaskCodegen : public IRVisitor {
     if (target.entry >= 0)
       arguments.push_back(ir_->int_immediate_number(ir_->i32_type(), target.entry));
     if (tail_loop_ && tail_loop_->symbol_id == target.symbol.id) {
+      if (tail_loop_->stack) {
+        if (target.entry < 0)
+          arguments.push_back(ir_->const_i32_zero_);
+        suspend_call(stmt);
+      }
       TI_ASSERT(arguments.size() == tail_loop_->slots.size());
       const auto &fold = tail_loop_->fold;
       if (auto it = fold.operands.find(stmt); it != fold.operands.end()) {
@@ -6748,7 +6754,201 @@ class TaskCodegen : public IRVisitor {
     return low;
   }
 
+  // Vulkan shaders cannot contain a cyclic call graph. If a call cannot be
+  // folded or replayed, suspend just the live part of its caller. A state is
+  // either a function entry or the suffix starting after a particular call
+  // with the caller's descriptor bindings. Private arrays belong to one lane.
+  struct FrameColumn {
+    SType type;
+    Value storage;
+  };
+  struct Continuation {
+    size_t owner;
+    FuncCallStmt *call;
+    std::vector<Stmt *> suffix;
+    std::vector<Stmt *> live;
+    bool emitted{false};
+  };
+  struct CallStack {
+    static constexpr int capacity = 64;
+    Value depth, result;
+    std::vector<FrameColumn> arguments;
+    std::map<Stmt *, FrameColumn> saved;
+    std::vector<Continuation> sites;
+    size_t owner{0};
+    size_t entries{0};
+  };
+
+  static Continuation plan_continuation(size_t owner, FuncCallStmt *call) {
+    Continuation site{owner, call};
+    std::unordered_set<Stmt *> available, used;
+    // On resumption finish the branch we were in, then its enclosing
+    // blocks. In particular, never evaluate a side-effecting guard twice.
+    for (Stmt *at = call; at; at = at->parent->parent_stmt()) {
+      TI_ERROR_IF(at != call && !at->is<IfStmt>(),
+                  "Vulkan recursive real_func cannot suspend a serial loop");
+      bool past = false;
+      for (auto &stmt : at->parent->statements) {
+        if (stmt.get() == at)
+          past = true;
+        else if (past)
+          site.suffix.push_back(stmt.get());
+        else
+          available.insert(stmt.get());
+      }
+    }
+    for (auto *stmt : site.suffix) {
+      irpass::analysis::any_statement(stmt, [&](Stmt *user) {
+        for (auto *input : user->get_operands())
+          if (available.count(input) && used.insert(input).second)
+            site.live.push_back(input);
+        return false;
+      });
+    }
+    return site;
+  }
+
+  FrameColumn frame_column(SType type) {
+    return {type, ir_->alloca_variable(
+                      ir_->get_array_type(type, CallStack::capacity))};
+  }
+
+  Value frame_address(const FrameColumn &column, Value index) {
+    auto ptr = ir_->get_pointer_type(column.type, spv::StorageClassFunction);
+    return ir_->make_value(spv::OpAccessChain, ptr, column.storage, index);
+  }
+
+  static bool rematerialize(Stmt *s) {
+    return s->is<ConstStmt>() || s->is<ArgLoadStmt>() || s->is<GetRootStmt>();
+  }
+
+  void suspend_call(FuncCallStmt *call) {
+    auto &loop = *tail_loop_;
+    auto &stack = *loop.stack;
+    auto site = std::find_if(stack.sites.begin(), stack.sites.end(),
+                             [&](const auto &s) {
+                               return s.owner == stack.owner && s.call == call;
+                             });
+    TI_ASSERT(site != stack.sites.end());
+    site->emitted = true;
+    const auto pc = stack.entries + (site - stack.sites.begin());
+    auto type = ir_->i32_type();
+    auto depth = ir_->load_variable(stack.depth, type);
+    auto full = ir_->new_label(), push = ir_->new_label();
+    auto limit = ir_->int_immediate_number(type, CallStack::capacity);
+    auto room = ir_->lt(depth, limit);
+    ir_->make_inst(spv::OpSelectionMerge, push, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, room, push, full);
+    ir_->start_label(full);
+    record_capacity_overflow(0, nullptr, SparseOverflowKind::CallStack,
+                             CallStack::capacity);
+    if (current_function_->rets.empty()) {
+      ir_->make_inst(spv::OpReturn);
+    } else {
+      std::vector<SType> types;
+      flatten_function_types(current_function_->ret_type, types);
+      std::vector<Value> zeros;
+      for (auto t : types)
+        zeros.push_back(ir_->get_zero(t));
+      size_t index = 0;
+      ir_->make_inst(spv::OpReturnValue,
+                     compose_function_value(current_function_->ret_type, zeros, index));
+    }
+    ir_->start_label(push);
+    // The dispatch slot holds the caller's continuation on the stack.
+    for (size_t i = 0; i < stack.arguments.size(); ++i) {
+      const auto &column = stack.arguments[i];
+      auto value = i + 1 == stack.arguments.size()
+                       ? ir_->int_immediate_number(type, int(pc))
+                       : ir_->load_variable(loop.slots[i], column.type);
+      ir_->store_variable(frame_address(column, depth), value);
+    }
+    for (auto *s : site->live) {
+      if (rematerialize(s))
+        continue;
+      Value value;
+      if (auto *slot = s->cast<AllocaStmt>()) {
+        auto dt = slot->ret_type.ptr_removed();
+        TI_ERROR_IF(slot->is_shared || !dt->is<PrimitiveType>(),
+                    "Vulkan recursive real_func requires a private scalar local across a call");
+        auto it = local_values_.find(slot);
+        value = it == local_values_.end()
+                    ? ir_->load_variable(ir_->query_value(slot->raw_name()),
+                                         ir_->get_primitive_type(dt))
+                    : it->second;
+      } else {
+        value = ir_->query_value(s->raw_name());
+        TI_ERROR_IF(value.stype.flag == TypeKind::kPtr,
+                    "Vulkan recursive real_func cannot suspend a pointer");
+      }
+      auto [it, added] = stack.saved.try_emplace(s);
+      if (added)
+        it->second = frame_column(value.stype);
+      ir_->store_variable(frame_address(it->second, depth), value);
+    }
+    ir_->store_variable(stack.depth, ir_->add(depth, ir_->const_i32_one_));
+  }
+
+  void return_to_caller(Value value) {
+    auto &loop = *tail_loop_;
+    auto &stack = *loop.stack;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    auto done = ir_->new_label(), pop = ir_->new_label();
+    auto empty = ir_->eq(depth, ir_->const_i32_zero_);
+    ir_->make_inst(spv::OpSelectionMerge, pop, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, empty, done, pop);
+    ir_->start_label(done);
+    if (value.id)
+      ir_->make_inst(spv::OpReturnValue, value);
+    else
+      ir_->make_inst(spv::OpReturn);
+    ir_->start_label(pop);
+    if (value.id)
+      ir_->store_variable(stack.result, value);
+    auto index = ir_->sub(depth, ir_->const_i32_one_);
+    ir_->store_variable(stack.depth, index);
+    for (size_t i = 0; i < stack.arguments.size(); ++i) {
+      const auto &column = stack.arguments[i];
+      auto value = ir_->load_variable(frame_address(column, index), column.type);
+      ir_->store_variable(loop.slots[i], value);
+    }
+    ir_->make_inst(spv::OpBranch, loop.again);
+  }
+
+  void resume_call(const Continuation &site) {
+    auto &stack = *tail_loop_->stack;
+    auto depth = ir_->load_variable(stack.depth, ir_->i32_type());
+    for (auto *s : site.live) {
+      if (rematerialize(s)) {
+        s->accept(this);
+        continue;
+      }
+      const auto &column = stack.saved.at(s);
+      auto value = ir_->load_variable(frame_address(column, depth), column.type);
+      if (s->is<AllocaStmt>()) {
+        if (auto it = local_values_.find(s); it != local_values_.end()) {
+          it->second = value;
+        } else {
+          auto ptr = ir_->alloca_variable(column.type);
+          ir_->register_value(s->raw_name(), ptr);
+          ir_->store_variable(ptr, value);
+        }
+      } else {
+        ir_->register_value(s->raw_name(), value);
+      }
+    }
+    if (!current_function_->rets.empty())
+      ir_->register_value(site.call->raw_name(), ir_->load_variable(
+          stack.result, function_result_type(current_function_)));
+    for (auto *stmt : site.suffix) {
+      if (gen_label_)
+        break;
+      stmt->accept(this);
+    }
+  }
+
   struct TailLoop {
+    std::unique_ptr<CallStack> stack;
     uint32_t symbol_id{0};
     spirv::Label head, again, merge;
     std::vector<Value> slots;
@@ -6756,8 +6956,20 @@ class TaskCodegen : public IRVisitor {
     Value accumulator;
   };
 
-  void begin_tail_loop(std::vector<Value> &arguments, ReturnFold fold) {
+  void begin_tail_loop(std::vector<Value> &arguments,
+                       ReturnFold fold,
+                       std::unique_ptr<CallStack> stack,
+                       Function *function) {
     auto &loop = tail_loop_.emplace();
+    if (stack) {
+      stack->depth = ir_->alloca_variable(ir_->i32_type());
+      ir_->store_variable(stack->depth, ir_->const_i32_zero_);
+      if (!function->rets.empty())
+        stack->result = ir_->alloca_variable(function_result_type(function));
+      for (auto argument : arguments)
+        stack->arguments.push_back(frame_column(argument.stype));
+      loop.stack = std::move(stack);
+    }
     loop.fold = std::move(fold);
     if (auto *plan = loop.fold.replay.get()) {
       plan->initial = arguments.at(plan->counter);
@@ -6942,6 +7154,7 @@ class TaskCodegen : public IRVisitor {
     const size_t count = pending_functions_.size() - first;
     const bool recursive = !pending_functions_[first]->second.recursive_edges.empty();
     ReturnFold fold;
+    bool suspend = false;
     for (size_t i = first; i < pending_functions_.size(); ++i) {
       auto &member = *pending_functions_[i];
       auto *callee = member.first.first;
@@ -6974,15 +7187,12 @@ class TaskCodegen : public IRVisitor {
                              "its unconditional self-call");
         }
         // Descriptor variants share one immutable body and return proof.
-        if (fold.operands.count(call) || returns_call_result(call, fold))
+        if (suspend || fold.operands.count(call) || returns_call_result(call, fold))
           continue;
         fold = {};
         fold.replay = std::make_unique<ReturnReplay>();
-        TI_ERROR_IF(count != 1 || member.second.recursive_edges.size() != 1 ||
-                        !plan_return_replay(call, layout, *fold.replay),
-                    "Vulkan recursive real_func requires a tail return, "
-                    "integer reduction or reversible counter with a "
-                    "self-contained return path");
+        suspend = count != 1 || member.second.recursive_edges.size() != 1 ||
+                  !plan_return_replay(call, layout, *fold.replay);
       }
     }
 
@@ -6998,7 +7208,18 @@ class TaskCodegen : public IRVisitor {
     auto arguments = ir_->start_function(symbol, result, types,
                                          function->backend_inline());
     if (recursive) {
-      begin_tail_loop(arguments, std::move(fold));
+      std::unique_ptr<CallStack> stack;
+      if (suspend) {
+        fold = {};
+        stack = std::make_unique<CallStack>();
+        stack->entries = count;
+        for (size_t i = 0; i < count; ++i)
+          for (auto *call : pending_functions_[first + i]->second.recursive_edges)
+            stack->sites.push_back(plan_continuation(i, call));
+        if (count == 1)
+          arguments.push_back(ir_->const_i32_zero_);
+      }
+      begin_tail_loop(arguments, std::move(fold), std::move(stack), function);
       tail_loop_->symbol_id = symbol.id;
     }
     std::vector<spirv::Label> cases;
@@ -7006,12 +7227,14 @@ class TaskCodegen : public IRVisitor {
     for (size_t i = 0; i < count; ++i) {
       auto &unit = pending_functions_[first + i]->second;
       unit.symbol = symbol;
-      if (count > 1) {
+      if (count > 1)
         unit.entry = static_cast<int>(i);
-        cases.push_back(ir_->new_label());
-      }
     }
-    if (count > 1) {
+    auto *stack = suspend ? tail_loop_->stack.get() : nullptr;
+    const size_t states = count + (stack ? stack->sites.size() : 0);
+    if (states > 1) {
+      for (size_t i = 0; i < states; ++i)
+        cases.push_back(ir_->new_label());
       merge = ir_->new_label();
       std::vector<uint32_t> targets;
       for (uint32_t i = 0; i < cases.size(); ++i) {
@@ -7022,17 +7245,29 @@ class TaskCodegen : public IRVisitor {
       ir_->make_inst(spv::OpSwitch, arguments.back(), merge, targets);
       arguments.pop_back();
     }
-    for (size_t i = 0; i < count; ++i) {
-      if (count > 1) {
+    for (size_t i = 0; i < states; ++i) {
+      if (states > 1) {
         ir_->start_label(cases[i]);
         ir_->clear_statement_values();
       }
-      const auto &[callee, paths] = pending_functions_[first + i]->first;
+      const auto *site = i < count ? nullptr : &stack->sites[i - count];
+      // Fast compilation can retain dead statements after a return.
+      if (site && !site->emitted) {
+        ir_->make_inst(spv::OpUnreachable);
+        continue;
+      }
+      const size_t owner = site ? site->owner : i;
+      if (stack)
+        stack->owner = owner;
+      const auto &[callee, paths] = pending_functions_[first + owner]->first;
       begin_function_body(callee, paths, arguments);
-      callee->ir->accept(this);
+      if (site)
+        resume_call(*site);
+      else
+        callee->ir->accept(this);
       end_function_body(callee);
     }
-    if (count > 1) {
+    if (states > 1) {
       ir_->start_label(merge);
       ir_->make_inst(spv::OpUnreachable);
     }
@@ -7109,7 +7344,9 @@ class TaskCodegen : public IRVisitor {
   }
 
   void finish_void_function() {
-    if (tail_loop_ && tail_loop_->fold.replay)
+    if (tail_loop_ && tail_loop_->stack)
+      return_to_caller({});
+    else if (tail_loop_ && tail_loop_->fold.replay)
       ir_->make_inst(spv::OpBranch, tail_loop_->merge);
     else
       ir_->make_inst(spv::OpReturn);

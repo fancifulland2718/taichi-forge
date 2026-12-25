@@ -27,11 +27,12 @@ inline const char *kernel_argument_data_layout(const DeviceCapabilityConfig &cap
 
 // Shared six-u32 diagnostic record kind. BufferType::HashOverflow keeps its
 // historical enum value/name for offline-cache stability, but the buffer now
-// reports all fixed-capacity sparse allocator failures.
+// reports both sparse allocator and private call-stack failures.
 enum class SparseOverflowKind : uint32_t {
   Hash = 0,
   Pointer = 1,
   Dynamic = 2,
+  CallStack = 3,
 };
 
 // Exact deployment requirements for the current subgroup f16/f16/f32/f32

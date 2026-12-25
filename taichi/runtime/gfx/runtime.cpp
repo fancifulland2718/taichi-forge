@@ -1842,6 +1842,10 @@ namespace {
 void report_sparse_diagnostic(
     std::array<uint32_t, 6> aggregate,
     const std::shared_ptr<const SparseDiagnosticTreeMap> &trees) {
+  // A private stack belongs to an invocation, not to any resource tree.
+  if (aggregate[5] == uint32_t(spirv::SparseOverflowKind::CallStack))
+    TI_ERROR("Vulkan real_func stack overflow (capacity {} suspended calls)",
+             aggregate[3]);
   if (trees) {
     TI_ERROR_IF(aggregate[1] > uint32_t(std::numeric_limits<int>::max()),
                 "Sparse diagnostic contains an invalid source tree ID");
