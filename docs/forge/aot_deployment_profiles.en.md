@@ -250,10 +250,11 @@ compiler saves arguments and live values, including private scalar locals,
 and resumes the caller with its own buffer bindings. Each invocation can
 suspend 64 calls. Exceeding this limit reports an error at synchronization.
 Discard the failed dispatch's outputs. Earlier writes are not rolled back.
-Stack-free loops above have no such depth limit. A recursive call inside a
-serial loop, an escaped pointer or a live shared allocation cannot be
-suspended. A unified numerical unit can encode recursive peers with scalar
-or void returns together. Its consumer chooses the backend lowering.
+The stack-free loops above have no such depth limit. Calls inside serial
+`range` and `while` loops can suspend. The caller resumes at the statement
+after the call in the same iteration. Keep pointers and shared allocations
+out of suspended state. A unified numerical unit can encode recursive peers
+with scalar or void returns together. Its consumer chooses the backend lowering.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan

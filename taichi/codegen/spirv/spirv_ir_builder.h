@@ -626,6 +626,10 @@ class IRBuilder {
     value_name_tbl_.clear();
   }
 
+  void forget_statement_value(const std::string &name) {
+    value_name_tbl_.erase(name);
+  }
+
   // Register name to corresponding Value/VariablePointer
   void register_value(std::string name, Value value);
   // Query Value/VariablePointer by name

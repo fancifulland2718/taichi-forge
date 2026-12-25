@@ -6241,7 +6241,88 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(merge_label);
   }
 
+  // Unlike a leaf search, continuation liveness includes operands of
+  // container statements, notably guards and range bounds.
+  static void walk_scope(IRNode *root, const std::function<void(Stmt *)> &apply) {
+    struct Walker : BasicStmtVisitor {
+      const std::function<void(Stmt *)> &apply;
+      explicit Walker(const std::function<void(Stmt *)> &f) : apply(f) {
+        invoke_default_visitor = true;
+      }
+      using BasicStmtVisitor::visit;
+      void preprocess_container_stmt(Stmt *s) override {
+        apply(s);
+      }
+      void visit(Stmt *s) override {
+        apply(s);
+      }
+    } walker(apply);
+    root->accept(&walker);
+  }
+
+  // A branch out of a nested SPIR-V loop must first reach its own merge.
+  // After a push or pop, propagate the transfer outwards one loop at a time.
+  void transfer_frame() {
+    ir_->make_inst(spv::OpBranch, merge_label_stack_.empty()
+                                      ? tail_loop_->again
+                                      : current_merge_label());
+  }
+
+  void finish_serial_loop() {
+    if (!tail_loop_ || !tail_loop_->stack)
+      return;
+    const auto &stack = *tail_loop_->stack;
+    auto changed = ir_->ne(ir_->load_variable(stack.depth, ir_->i32_type()),
+                           stack.entry_depth);
+    auto transfer = ir_->new_label(), next = ir_->new_label();
+    ir_->make_inst(spv::OpSelectionMerge, next, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, changed, transfer, next);
+    ir_->start_label(transfer);
+    transfer_frame();
+    ir_->start_label(next);
+  }
+
+  Value first_iteration(spirv::Label initial, spirv::Label again) {
+    auto first = ir_->make_phi(ir_->i32_type(), 2);
+    first.set_incoming(0, ir_->const_i32_one_, initial);
+    first.set_incoming(1, ir_->const_i32_zero_, again);
+    return first;
+  }
+
+  // The first iteration resumes after the call. Later iterations start
+  // at the normal loop header, including any break/continue or side effects.
+  void emit_loop_body(Block *body,
+                      Value first,
+                      const std::function<void()> &resume) {
+    if (!resume) {
+      body->accept(this);
+      return;
+    }
+    auto partial = ir_->new_label(), full = ir_->new_label();
+    auto merge = ir_->new_label();
+    auto condition = ir_->ne(first, ir_->const_i32_zero_);
+    ir_->make_inst(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+    ir_->make_inst(spv::OpBranchConditional, condition, partial, full);
+    ir_->start_label(partial);
+    resume();
+    finish_block(merge);
+    // Both arms lower the same IR names. Clear only the nested scope,
+    // retaining the loop index and all dominating values of the caller.
+    walk_scope(body, [&](Stmt *s) {
+      ir_->forget_statement_value(s->raw_name());
+    });
+    ir_->start_label(full);
+    body->accept(this);
+    finish_block(merge);
+    ir_->start_label(merge);
+  }
+
   void visit(RangeForStmt *for_stmt) override {
+    emit_range_loop(for_stmt, {});
+  }
+
+  void emit_range_loop(RangeForStmt *for_stmt,
+                       const std::function<void()> &resume) {
     auto loop_var_name = for_stmt->raw_name();
     // Must get init label after making value(to make sure they are correct)
     spirv::Label init_label = ir_->current_label();
@@ -6262,10 +6343,15 @@ class TaskCodegen : public IRVisitor {
       init_value = ir_->sub(end_, ir_->const_i32_one_);
       extent_value = begin_;
     }
+    if (resume) {
+      init_value = ir_->query_value(loop_var_name);
+      ir_->forget_statement_value(loop_var_name);
+    }
     ir_->make_inst(spv::OpBranch, head_label);
 
     // Loop head
     ir_->start_label(head_label);
+    auto first = resume ? first_iteration(init_label, continue_label) : Value{};
     spirv::PhiValue loop_var = ir_->make_phi(init_value.stype, 2);
     loop_var.set_incoming(0, init_value, init_label);
     spirv::Value loop_cond;
@@ -6283,7 +6369,7 @@ class TaskCodegen : public IRVisitor {
     ir_->start_label(body_label);
     push_loop_control_labels(continue_label, merge_label);
     ir_->register_value(loop_var_name, spirv::Value(loop_var));
-    for_stmt->body->accept(this);
+    emit_loop_body(for_stmt->body.get(), first, resume);
     pop_loop_control_labels();
     finish_block(continue_label);
 
@@ -6299,9 +6385,15 @@ class TaskCodegen : public IRVisitor {
     ir_->make_inst(spv::OpBranch, head_label);
     // loop merge
     ir_->start_label(merge_label);
+    finish_serial_loop();
   }
 
   void visit(WhileStmt *stmt) override {
+    emit_while_loop(stmt, {});
+  }
+
+  void emit_while_loop(WhileStmt *stmt, const std::function<void()> &resume) {
+    auto initial = ir_->current_label();
     spirv::Label head_label = ir_->new_label();
     spirv::Label body_label = ir_->new_label();
     spirv::Label continue_label = ir_->new_label();
@@ -6310,6 +6402,7 @@ class TaskCodegen : public IRVisitor {
 
     // Loop head
     ir_->start_label(head_label);
+    auto first = resume ? first_iteration(initial, continue_label) : Value{};
     ir_->make_inst(spv::OpLoopMerge, merge_label, continue_label,
                    spv::LoopControlMaskNone);
     ir_->make_inst(spv::OpBranch, body_label);
@@ -6317,7 +6410,7 @@ class TaskCodegen : public IRVisitor {
     // loop body
     ir_->start_label(body_label);
     push_loop_control_labels(continue_label, merge_label);
-    stmt->body->accept(this);
+    emit_loop_body(stmt->body.get(), first, resume);
     pop_loop_control_labels();
     finish_block(continue_label);
 
@@ -6327,6 +6420,7 @@ class TaskCodegen : public IRVisitor {
 
     // loop merge
     ir_->start_label(merge_label);
+    finish_serial_loop();
   }
 
   void visit(WhileControlStmt *stmt) override {
@@ -6396,7 +6490,7 @@ class TaskCodegen : public IRVisitor {
       // Evaluate all arguments first, including permutations such as f(b, a).
       for (size_t i = 0; i < arguments.size(); ++i)
         ir_->store_variable(tail_loop_->slots[i], arguments[i]);
-      ir_->make_inst(spv::OpBranch, tail_loop_->again);
+      transfer_frame();
       gen_label_ = true;
       return;
     }
@@ -6767,11 +6861,12 @@ class TaskCodegen : public IRVisitor {
     FuncCallStmt *call;
     std::vector<Stmt *> suffix;
     std::vector<Stmt *> live;
+    std::vector<size_t> loops;
     bool emitted{false};
   };
   struct CallStack {
     static constexpr int capacity = 64;
-    Value depth, result;
+    Value depth, entry_depth, result;
     std::vector<FrameColumn> arguments;
     std::map<Stmt *, FrameColumn> saved;
     std::vector<Continuation> sites;
@@ -6785,8 +6880,15 @@ class TaskCodegen : public IRVisitor {
     // On resumption finish the branch we were in, then its enclosing
     // blocks. In particular, never evaluate a side-effecting guard twice.
     for (Stmt *at = call; at; at = at->parent->parent_stmt()) {
-      TI_ERROR_IF(at != call && !at->is<IfStmt>(),
-                  "Vulkan recursive real_func cannot suspend a serial loop");
+      if (at->is<RangeForStmt>() || at->is<WhileStmt>()) {
+        site.loops.push_back(site.suffix.size());
+        site.suffix.push_back(at);
+        if (at->is<RangeForStmt>() && used.insert(at).second)
+          site.live.push_back(at);
+      } else {
+        TI_ERROR_IF(at != call && !at->is<IfStmt>(),
+                    "Vulkan recursive real_func cannot suspend this scope");
+      }
       bool past = false;
       for (auto &stmt : at->parent->statements) {
         if (stmt.get() == at)
@@ -6797,12 +6899,19 @@ class TaskCodegen : public IRVisitor {
           available.insert(stmt.get());
       }
     }
-    for (auto *stmt : site.suffix) {
-      irpass::analysis::any_statement(stmt, [&](Stmt *user) {
+    size_t next_loop = 0;
+    for (size_t index = 0; index < site.suffix.size(); ++index) {
+      auto *stmt = site.suffix[index];
+      // The next iteration defines its own locals, even when a statement
+      // with the same IR identity executed before this call.
+      if (next_loop < site.loops.size() && index == site.loops[next_loop]) {
+        ++next_loop;
+        walk_scope(stmt, [&](Stmt *s) { available.erase(s); });
+      }
+      walk_scope(stmt, [&](Stmt *user) {
         for (auto *input : user->get_operands())
           if (available.count(input) && used.insert(input).second)
             site.live.push_back(input);
-        return false;
       });
     }
     return site;
@@ -6912,7 +7021,7 @@ class TaskCodegen : public IRVisitor {
       auto value = ir_->load_variable(frame_address(column, index), column.type);
       ir_->store_variable(loop.slots[i], value);
     }
-    ir_->make_inst(spv::OpBranch, loop.again);
+    transfer_frame();
   }
 
   void resume_call(const Continuation &site) {
@@ -6940,11 +7049,24 @@ class TaskCodegen : public IRVisitor {
     if (!current_function_->rets.empty())
       ir_->register_value(site.call->raw_name(), ir_->load_variable(
           stack.result, function_result_type(current_function_)));
-    for (auto *stmt : site.suffix) {
-      if (gen_label_)
-        break;
-      stmt->accept(this);
+    resume_suffix(site, site.loops.size());
+  }
+
+  void resume_suffix(const Continuation &site, size_t level) {
+    size_t begin = 0;
+    if (level) {
+      auto index = site.loops.at(level - 1);
+      auto *loop = site.suffix.at(index);
+      auto resume = [&] { resume_suffix(site, level - 1); };
+      if (auto *range = loop->cast<RangeForStmt>())
+        emit_range_loop(range, resume);
+      else
+        emit_while_loop(loop->as<WhileStmt>(), resume);
+      begin = index + 1;
     }
+    auto end = level < site.loops.size() ? site.loops[level] : site.suffix.size();
+    for (size_t i = begin; i < end && !gen_label_; ++i)
+      site.suffix[i]->accept(this);
   }
 
   struct TailLoop {
@@ -7231,6 +7353,8 @@ class TaskCodegen : public IRVisitor {
         unit.entry = static_cast<int>(i);
     }
     auto *stack = suspend ? tail_loop_->stack.get() : nullptr;
+    if (stack)
+      stack->entry_depth = ir_->load_variable(stack->depth, ir_->i32_type());
     const size_t states = count + (stack ? stack->sites.size() : 0);
     if (states > 1) {
       for (size_t i = 0; i < states; ++i)

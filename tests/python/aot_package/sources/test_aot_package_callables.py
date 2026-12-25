@@ -947,12 +947,62 @@ def test_package_unified_real_function_void_base_case(tmp_path, monkeypatch):
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_package_vulkan_real_function_recursive_serial_loops(tmp_path, monkeypatch):
+    package = _source_package(tmp_path, monkeypatch, """
+        import taichi_forge as ti
+        arr = ti.types.ndarray(ti.i32, ndim=1)
+
+        @ti.real_func
+        def visit(a: arr, n: ti.i32) -> ti.i32:
+            s = 1
+            for i in range(n):
+                a[0] += 1
+                s += visit(a, i)
+                a[0] += 2
+                s += i
+            return s
+
+        @ti.real_func
+        def nest(n: ti.i32) -> ti.i32:
+            s = 1
+            for i in range(n):
+                for j in range(2):
+                    s += nest(i)
+                    s += j
+            return s
+
+        @ti.real_func
+        def loop(n: ti.i32) -> ti.i32:
+            i = n
+            s = 1
+            while i > 0:
+                i -= 1
+                s += loop(i)
+                if i > 0:
+                    continue
+                s += 10
+            return s
+
+        @ti.kernel
+        def run(a: arr, n: ti.i32) -> ti.i32:
+            return visit(a, n) + nest(n) + loop(n)
+    """, initializer="from .model import run\n")
+    sdk = tmp_path / "sdk"
+    ti.aot.export_package(package.model, sdk, artifact_format="vulkan-spirv")
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as library:
+        run = library.module("definition_fixture.model").run
+        a = runtime.ndarray("i32", 1)
+        a.write(np.array([7], np.int32).tobytes())
+        assert run(a, 0) == 3
+        assert run(a, 2) == 5 + 13 + 24
+        assert np.frombuffer(a.read(), np.int32)[0] == 16
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_package_vulkan_real_function_limits_before_publication(tmp_path, monkeypatch):
-    source = REAL_SOURCE.replace(
-        "result = n + sum_to(n - 1)", "for i in range(n):\n            result += sum_to(i)"
-    )
+    source = REAL_SOURCE.replace("if n > 0:\n        result = n + sum_to(n - 1)", "result = sum_to(n)")
     package = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="recursive real_func"):
+    with pytest.raises(ti.aot.PackageExportError, match="recursive real_func has no exit"):
         ti.aot.export_package(package, tmp_path / "sdk")
     assert not (tmp_path / "sdk").exists()
 

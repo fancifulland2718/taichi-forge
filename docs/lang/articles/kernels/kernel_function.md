@@ -406,7 +406,7 @@ On Vulkan, the compiler can turn a direct tail return such as `return fold(a, n 
 
 A single top-level self-call can also perform floating-point arithmetic or write resources on return. Change only one `i32` counter by a fixed nonzero step, keep array bindings and other scalar arguments unchanged, and use straight-line code after the call. The compiler restores each counter in reverse order. Void functions may use a bare `return` to stop the recursion.
 
-Vulkan also supports branching recursion such as `fib(n - 1) + fib(n - 2)` and can preserve a load from a mutable array across a recursive call. Each invocation has room for 64 suspended calls on this path. Overflow is reported at synchronization. The loop optimizations above do not use this stack. Keep recursive calls outside serial loops and avoid carrying pointers or shared allocations across a suspended call.
+Vulkan also supports branching recursion such as `fib(n - 1) + fib(n - 2)` and can preserve a load from a mutable array across a recursive call. Each invocation has room for 64 suspended calls on this path. Overflow is reported at synchronization. The loop optimizations above do not use this stack. Calls in serial `range` and `while` loops resume in the same iteration. Avoid carrying pointers or shared allocations across a suspended call.
 
 #### Type hint
 

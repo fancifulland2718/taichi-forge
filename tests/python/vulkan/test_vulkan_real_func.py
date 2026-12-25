@@ -398,6 +398,31 @@ def test_spirv_real_func_resume_with_caller_bindings():
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_spirv_real_func_restores_loop_position_and_guard():
+    @ti.real_func
+    def count(n: ti.i32) -> ti.i32:
+        s = 1
+        for i in range(n):
+            skip = i % 2 == 0
+            sub = count(i)
+            if skip:
+                continue
+            s += sub
+            if s > 5:
+                break
+        return s
+
+    @ti.kernel
+    def run(a: ti.types.ndarray(ti.i32, 1)):
+        for i in a:
+            a[i] = count(i % 9)
+
+    data = np.zeros(32, np.int32)
+    run(data)
+    np.testing.assert_array_equal(data, np.resize([1, 1, 2, 2, 4, 4, 8, 8, 8], data.shape))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_spirv_real_func_branching_private_frames():
     @ti.real_func
     def fib(n: ti.i32) -> ti.i32:
