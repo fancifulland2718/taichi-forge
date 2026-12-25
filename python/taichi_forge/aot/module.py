@@ -896,7 +896,13 @@ class Module:
         output_dir.mkdir(parents=True, exist_ok=True)
         filepath = output_dir.as_posix()
         if share_kernel_rows:
-            self._aot_builder._dump_vulkan_package(filepath)
+            # A cached shader may have been compiled for a different callable
+            # with the same body. Use the active contract for package labels.
+            labels = {}
+            for symbol, entry in self._component_entries.items():
+                name = entry["contract"]["entry"][1].rsplit(".", 1)[-1]
+                labels[symbol] = name if name.isascii() and name.isidentifier() else "kernel"
+            self._aot_builder._dump_vulkan_package(filepath, labels)
         else:
             self._aot_builder.dump(filepath, "")
         if self._arch == taichi_forge.vulkan and self._artifact_format != "unified-bc-library":

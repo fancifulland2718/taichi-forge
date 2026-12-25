@@ -10676,6 +10676,176 @@ KernelCodegen::KernelCodegen(Params &&params)
   spirv_opt_options_.set_preserve_spec_constants(true);
 }
 
+// Independently emitted tasks can assign different IDs to an identical helper
+// because their globals and the set of callees differ. Give the largest
+// helpers first choice of IDs so that a small optional callee doesn't shift
+// an entire expensive body out of the exact-byte pool. Declarations and
+// literal operands remain local to each task.
+void finalize_aot_function_layout(std::vector<uint32_t> &words,
+                                  spv_target_env env) {
+  struct Helper {
+    size_t begin;
+    size_t end;
+    size_t word_count;
+  };
+  struct Numbering {
+    std::vector<uint32_t> ids;
+    std::vector<size_t> offsets;
+    std::vector<Helper> helpers;
+    std::vector<uint32_t> entry_ids;
+    struct Use {
+      uint32_t count{};
+      bool global{};
+    };
+    std::vector<Use> uses;
+    size_t first_operand{0};
+    std::vector<size_t> literals;
+    size_t first_function{0};
+    size_t instruction_offset{5};
+    size_t helper_start{0};
+    uint32_t next{1};
+    uint32_t entry{0};
+    bool in_helper{false};
+    bool in_entry{false};
+
+    uint32_t assign(uint32_t id) {
+      if (!ids[id])
+        ids[id] = next++;
+      return ids[id];
+    }
+
+    void place_literals(std::vector<uint32_t> &words) {
+      // Move only ordinary scalar constants whose uses are all in functions.
+      // Lengths, initializers and decorated IDs stay at their original sites.
+      size_t start = 0;
+      std::vector<uint32_t> prefix;
+      std::vector<size_t> movable;
+      for (auto pos : literals) {
+        auto &id = words[pos + 2];
+        if (uses[id].global) {
+          id = assign(id);
+          continue;
+        }
+        if (movable.empty()) {
+          start = pos;
+          prefix.reserve(first_function - start);
+        }
+        prefix.insert(prefix.end(), words.begin() + start, words.begin() + pos);
+        start = pos + (words[pos] >> 16);
+        movable.push_back(pos);
+      }
+      if (movable.empty())
+        return;
+      prefix.insert(prefix.end(), words.begin() + start, words.begin() + first_function);
+      // Preserve helper numbering first. Prioritize frequently referenced
+      // constants next so that a new literal changes fewer entry operands.
+      // Break ties by type and exact bits, never by the original object ID.
+      std::sort(movable.begin(), movable.end(), [&](size_t a, size_t b) {
+        auto x = words[a + 2], y = words[b + 2];
+        if (ids[x] || ids[y])
+          return ids[x] && (!ids[y] || ids[x] < ids[y]);
+        if (uses[x].count != uses[y].count)
+          return uses[x].count > uses[y].count;
+        if (words[a + 1] != words[b + 1])
+          return words[a + 1] < words[b + 1];
+        if (words[a] != words[b])
+          return words[a] < words[b];
+        return std::lexicographical_compare(
+            words.begin() + a + 3, words.begin() + a + (words[a] >> 16),
+            words.begin() + b + 3, words.begin() + b + (words[b] >> 16));
+      });
+      for (auto pos : movable) {
+        words[pos + 2] = assign(words[pos + 2]);
+        const auto end = pos + (words[pos] >> 16);
+        prefix.insert(prefix.end(), words.begin() + pos, words.begin() + end);
+      }
+      std::copy(prefix.begin(), prefix.end(), words.begin() + first_function - prefix.size());
+    }
+  } state;
+  state.ids.resize(words.at(3));
+  state.uses.resize(state.ids.size());
+
+  auto collect = [](void *data, const spv_parsed_instruction_t *inst) {
+    auto &s = *static_cast<Numbering *>(data);
+    if (inst->opcode == spv::OpEntryPoint) {
+      if (s.entry)  // This numbering applies to single-entry task modules.
+        return SPV_REQUESTED_TERMINATION;
+      s.entry = inst->words[2];
+    } else if (inst->opcode == spv::OpFunction) {
+      if (!s.first_function) {
+        s.first_function = s.instruction_offset;
+        s.first_operand = s.offsets.size();
+      }
+      s.in_entry = inst->result_id == s.entry;
+      s.in_helper = !s.in_entry;
+      if (s.in_helper) {
+        s.helper_start = s.instruction_offset;
+        s.helpers.push_back({s.offsets.size(), 0, 0});
+      }
+    }
+    for (uint16_t n = 0; n < inst->num_operands; ++n) {
+      const auto &operand = inst->operands[n];
+      // These are the five concrete ID kinds in the SPIRV-Tools grammar.
+      if (operand.type < SPV_OPERAND_TYPE_ID || operand.type > SPV_OPERAND_TYPE_SCOPE_ID)
+        continue;
+      const uint32_t id = inst->words[operand.offset];
+      if (!id || id >= s.ids.size() || operand.num_words != 1)
+        return SPV_ERROR_INVALID_BINARY;
+      if (!s.first_function) {
+        if (operand.type != SPV_OPERAND_TYPE_RESULT_ID) {
+          s.uses[id].global = true;
+        } else if (inst->opcode == spv::OpConstant ||
+                   inst->opcode == spv::OpConstantTrue ||
+                   inst->opcode == spv::OpConstantFalse) {
+          s.literals.push_back(s.instruction_offset);
+          continue;  // Assign the result when placing its declaration.
+        }
+      } else {
+        ++s.uses[id].count;
+      }
+      if (s.in_entry && operand.type == SPV_OPERAND_TYPE_RESULT_ID)
+        s.entry_ids.push_back(id);
+      s.offsets.push_back(s.instruction_offset + operand.offset);
+    }
+    s.instruction_offset += inst->num_words;
+    if (inst->opcode == spv::OpFunctionEnd)
+      s.in_entry = false;
+    if (inst->opcode == spv::OpFunctionEnd && s.in_helper) {
+      auto &helper = s.helpers.back();
+      helper.end = s.offsets.size();
+      helper.word_count = s.instruction_offset - s.helper_start;
+      s.in_helper = false;
+    }
+    return SPV_SUCCESS;
+  };
+  spvtools::Context context(env);
+  if (spvBinaryParse(context.CContext(), &state, words.data(), words.size(),
+                     nullptr, collect, nullptr) != SPV_SUCCESS || state.helpers.empty())
+    return;
+  std::stable_sort(state.helpers.begin(), state.helpers.end(),
+                   [](const Helper &a, const Helper &b) {
+                     return a.word_count > b.word_count;
+                   });
+  for (const auto &helper : state.helpers) {
+    for (size_t i = helper.begin; i < helper.end; ++i)
+      state.assign(words[state.offsets[i]]);
+  }
+  // A changed literal can add or remove a global declaration. Keep that
+  // change out of every SSA definition and use in the entry body.
+  for (auto id : state.entry_ids)
+    state.assign(id);
+  auto rename = [&](size_t i) {
+    auto &id = words[state.offsets[i]];
+    id = state.assign(id);
+  };
+  for (size_t i = 0; i < state.first_operand; ++i)
+    rename(i);
+  state.place_literals(words);
+  for (size_t i = state.first_operand; i < state.offsets.size(); ++i)
+    rename(i);
+  words[3] = state.next;
+}
+
 namespace {
 
 std::string skipped_passes_summary(int spv_opt_level,
@@ -10749,94 +10919,6 @@ bool should_use_adaptive_quick_opt(const OffloadedStmt *stmt,
   }
   return threshold_words > 0 &&
          spirv_words <= static_cast<std::size_t>(threshold_words);
-}
-
-// Independently emitted tasks can assign different IDs to an identical helper
-// because their globals and the set of callees differ. Give the largest
-// helpers first choice of IDs so that a small optional callee doesn't shift
-// an entire expensive body out of the exact-byte pool. Declarations and
-// literal operands remain local to each task.
-void number_aot_function_ids(std::vector<uint32_t> &words, spv_target_env env) {
-  struct Helper {
-    size_t begin;
-    size_t end;
-    size_t word_count;
-  };
-  struct Numbering {
-    std::vector<uint32_t> ids;
-    std::vector<size_t> offsets;
-    std::vector<Helper> helpers;
-    std::vector<uint32_t> entry_ids;
-    size_t instruction_offset{5};
-    size_t helper_start{0};
-    uint32_t next{1};
-    uint32_t entry{0};
-    bool in_helper{false};
-    bool in_entry{false};
-
-    uint32_t assign(uint32_t id) {
-      if (!ids[id])
-        ids[id] = next++;
-      return ids[id];
-    }
-  } state{std::vector<uint32_t>(words.at(3))};
-
-  auto collect = [](void *data, const spv_parsed_instruction_t *inst) {
-    auto &s = *static_cast<Numbering *>(data);
-    if (inst->opcode == spv::OpEntryPoint) {
-      if (s.entry)  // This numbering applies to single-entry task modules.
-        return SPV_REQUESTED_TERMINATION;
-      s.entry = inst->words[2];
-    } else if (inst->opcode == spv::OpFunction) {
-      s.in_entry = inst->result_id == s.entry;
-      s.in_helper = !s.in_entry;
-      if (s.in_helper) {
-        s.helper_start = s.instruction_offset;
-        s.helpers.push_back({s.offsets.size(), 0, 0});
-      }
-    }
-    for (uint16_t n = 0; n < inst->num_operands; ++n) {
-      const auto &operand = inst->operands[n];
-      // These are the five concrete ID kinds in the SPIRV-Tools grammar.
-      if (operand.type < SPV_OPERAND_TYPE_ID || operand.type > SPV_OPERAND_TYPE_SCOPE_ID)
-        continue;
-      const uint32_t id = inst->words[operand.offset];
-      if (!id || id >= s.ids.size() || operand.num_words != 1)
-        return SPV_ERROR_INVALID_BINARY;
-      if (s.in_entry && operand.type == SPV_OPERAND_TYPE_RESULT_ID)
-        s.entry_ids.push_back(id);
-      s.offsets.push_back(s.instruction_offset + operand.offset);
-    }
-    s.instruction_offset += inst->num_words;
-    if (inst->opcode == spv::OpFunctionEnd)
-      s.in_entry = false;
-    if (inst->opcode == spv::OpFunctionEnd && s.in_helper) {
-      auto &helper = s.helpers.back();
-      helper.end = s.offsets.size();
-      helper.word_count = s.instruction_offset - s.helper_start;
-      s.in_helper = false;
-    }
-    return SPV_SUCCESS;
-  };
-  spvtools::Context context(env);
-  if (spvBinaryParse(context.CContext(), &state, words.data(), words.size(),
-                     nullptr, collect, nullptr) != SPV_SUCCESS || state.helpers.empty())
-    return;
-  std::stable_sort(state.helpers.begin(), state.helpers.end(),
-                   [](const Helper &a, const Helper &b) {
-                     return a.word_count > b.word_count;
-                   });
-  for (const auto &helper : state.helpers) {
-    for (size_t i = helper.begin; i < helper.end; ++i)
-      state.assign(words[state.offsets[i]]);
-  }
-  // A changed literal can add or remove a global declaration. Keep that
-  // change out of every SSA definition and use in the entry body.
-  for (auto id : state.entry_ids)
-    state.assign(id);
-  for (const size_t offset : state.offsets)
-    words[offset] = state.assign(words[offset]);
-  words[3] = state.next;
 }
 
 std::unique_ptr<spvtools::Optimizer> make_optimizer(
@@ -11028,7 +11110,7 @@ void KernelCodegen::run(TaichiKernelAttributes &kernel_attribs,
     }
 
     if (params_.omit_value_names && task_res.has_function_units && opt_ok)
-      number_aot_function_ids(optimized_spv, target_env_);
+      finalize_aot_function_layout(optimized_spv, target_env_);
 
     TI_TRACE("SPIRV-Tools-opt: binary size, before={}, after={}",
              before_words, optimized_spv.size());

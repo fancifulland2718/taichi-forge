@@ -1111,3 +1111,20 @@ def separate(x: ti.i32) -> ti.i32:
     both = second.replace("5 - 7", "2 + 1").replace("7 - 4", "4 - 9")
     result = export("both", both, ["invoke", "invoke"], 15, 19, 4)
     assert export("comment", both + "\n# keep both edits\n", [], 15, 19, 4) == result
+
+    # Start an independent capture of the final source. Compare actual task
+    # code, since names in the archive include per-export kernel counters.
+    generated.clear()
+    ti.aot.export_package(module, tmp_path / "fresh", artifact_format="vulkan-spirv", build_cache=tmp_path / "fresh_cache")
+    assert sorted(generated) == ["left", "right", "separate", "split"]
+
+    def shaders(label):
+        with zipfile.ZipFile(tmp_path / label / "code.tcm") as archive:
+            return sorted(_shader_bytes(archive, name) for name in archive.namelist()
+                          if name.endswith((".spv", ".spv.b4")))
+
+    linked = shaders("both")
+    assert linked and linked == shaders("fresh")
+    assert (tmp_path / "fresh/code.tcm").read_bytes() == result
+    with zipfile.ZipFile(tmp_path / "both/code.tcm") as archive:
+        assert any(name.startswith("separate_") for name in archive.namelist())

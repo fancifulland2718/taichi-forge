@@ -207,9 +207,12 @@ void bind_aot(py::module &m) {
              builder->add_initial_root_data(data);
            })
 #ifdef TI_WITH_VULKAN
-      .def("_dump_vulkan_package", [](const AotModuleBuilder &builder, const std::string &path) {
-        dynamic_cast<const gfx::AotModuleBuilderImpl &>(builder).dump_vulkan_package(path);
-      })
+      .def("_dump_vulkan_package",
+           [](const AotModuleBuilder &builder, const std::string &path,
+              const std::map<std::string, std::string> &labels) {
+             dynamic_cast<const gfx::AotModuleBuilderImpl &>(builder)
+                 .dump_vulkan_package(path, labels);
+           })
 #endif
       .def("dump", &AotModuleBuilder::dump);
 }

@@ -539,6 +539,19 @@ def test_package_host_texture_constructs_without_frontend(tmp_path, monkeypatch)
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
+def test_vulkan_compute_runtime_after_frontend_shutdown(capfd):
+    # The frontend may have released its last GLFW context. A standalone
+    # compute runtime must not query a window system owned by the frontend.
+    ti.reset()
+    capfd.readouterr()
+    for _ in range(2):
+        with Runtime("vulkan") as runtime:
+            runtime.wait()
+    out, err = capfd.readouterr()
+    assert "GLFW Error 65537" not in out + err
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_vulkan_entry_local_ids_survive_different_literal_pools(tmp_path, monkeypatch):
     # The first entry reuses small constants, the second introduces new ones.
     # A shifted ID on every arithmetic result would dominate the stored delta.
