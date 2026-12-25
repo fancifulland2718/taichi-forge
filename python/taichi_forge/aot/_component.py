@@ -782,12 +782,20 @@ class FixedSNodeField:
     dtype: object
     shape: tuple
     group: str
+    model_shape: tuple = ()
 
     @property
-    def schema(self):
+    def storage_schema(self):
         if not self.group or not isinstance(self.shape, tuple) or any(type(x) is not int or x <= 0 for x in self.shape):
             raise ValueError("Fixed SNode fields require a group and positive static extents")
         return ("fixed_snode_field", RuntimeValue(self.dtype).schema, self.shape, self.group)
+
+    @property
+    def schema(self):
+        # Track declared axes for reuse. Only an explicit .shape read adds
+        # dimension bindings to the numerical contract.
+        storage = self.storage_schema
+        return (*storage, self.model_shape) if self.model_shape else storage
 
     def validate(self, field):
         from taichi_forge.lang.field import Field
@@ -2536,6 +2544,24 @@ class _Capture:
         prefix = self._receiver_path(owner)
         return prefix is not None and type(self.declarations.get(_capture_id((*prefix, *path)))) is StaticValue
 
+    def snode_field_shape(self, ctx, value):
+        # Physical Field objects are layout witnesses. Only explicit shape
+        # reads need the declared extents in the numerical parameter list.
+        for name in self.fixed_members:
+            if self.expressions.get(name) is value:
+                shape = self.declarations[name].model_shape
+                if not shape:
+                    break
+
+                def resolve(axis):
+                    if not isinstance(axis, str):
+                        return axis
+                    path = self.component._paths[axis]
+                    return self.attribute(ctx, path[-1], prefix=path[:-1])
+
+                return tuple(resolve(axis) for axis in shape)
+        return value.shape
+
     def descriptor_shape_bound(self, ctx, subscript):
         """A constant axis of an ordinary argument descriptor needs no device read."""
         shape, axis = subscript.value, subscript.slice
@@ -3298,6 +3324,13 @@ class _Capture:
         if owner is self.owner:
             return self.attribute(ctx, name)
         if isinstance(owner, _RecordReference):
+            if name == "shape" and _capture_id((*owner.path, name)) not in self.declarations:
+                from taichi_forge.lang.struct import StructField
+
+                if isinstance(self.component.read(self.owner, _capture_id(owner.path)), StructField):
+                    member = self.record_field_members(owner)[0]
+                    if isinstance(self.declarations[_capture_id((*owner.path, member))], FixedSNodeField):
+                        return self.snode_field_shape(ctx, self.attribute(ctx, member, prefix=owner.path))
             if name == "keys":
                 from taichi_forge.lang.struct import StructField
 
@@ -3529,8 +3562,11 @@ class _Capture:
                 (path[0] if len(path) == 1 else path, binding)
                 for path, binding in sorted(self.resource_templates.items())]
         if self.fixed_groups:
-            self.contract.update(fixed_groups=self.fixed_groups, fixed_members=self.fixed_members,
-                                 fixed_captures=[(name, self.used[name]) for name in self.fixed_members])
+            self.contract.update(
+                fixed_groups=self.fixed_groups,
+                fixed_members=self.fixed_members,
+                fixed_captures=[(name, self.declarations[name].storage_schema) for name in self.fixed_members],
+            )
 
     def matches(self, component, owner, *, layouts=None):
         return self.dependency_mismatch(component, owner, layouts=layouts) is None

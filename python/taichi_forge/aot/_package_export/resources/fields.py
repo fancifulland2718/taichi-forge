@@ -569,9 +569,22 @@ def construct_fields(
                 values[group][name] = value
             setattr(owner, name, value)
 
+            if item.get("storage_nodes"):
+                from taichi_forge_runtime._dimensions import extent_dependencies
+
+                # Keep finite layout choices static. Only instance-dependent
+                # dimensions need a runtime capture when code reads .shape.
+                symbolic = {
+                    axis for axis, expression in item["dimension_expressions"].items()
+                    if extent_dependencies(expression).difference(item["storage_guards"])
+                }
+                model_shape = tuple(
+                    axis if axis in symbolic else size for axis, size in zip(item["shape"], concrete)
+                ) if symbolic else ()
+
             def field_declaration(element, spec):
                 if item.get("storage_nodes"):
-                    return FixedSNodeField(element, tuple(concrete), group)
+                    return FixedSNodeField(element, tuple(concrete), group, model_shape=model_shape)
                 guards = {**item.get("conditions", {}), **item.get("shape_guards", {}), **item.get("dtype_guards", {})}
                 if spec.get("model_tensor"):
                     if guards:

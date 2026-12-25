@@ -1212,7 +1212,8 @@ def _compose(environment, schema, children):
                     relation,
                 )
             elif isinstance(value, FixedSNodeField):
-                value = replace(value, group=attribute + "." + value.group)
+                axes = tuple(names[n] if isinstance(n, str) else n for n in value.model_shape)
+                value = replace(value, group=attribute + "." + value.group, model_shape=axes)
             elif isinstance(value, DenseField):
                 shape = tuple(names[n] if isinstance(n, str) else n for n in value.shape)
                 group = attribute + "." + value.group

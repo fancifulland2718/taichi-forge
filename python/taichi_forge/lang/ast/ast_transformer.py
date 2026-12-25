@@ -1221,6 +1221,10 @@ class ASTTransformer(Builder):
         if ctx.deployment is not None:
             from taichi_forge.aot._component import _FieldReference, _OptionalArrayReference, _RecordReference
 
+            if node.attr == "shape" and isinstance(node.value.ptr, Field):
+                node.ptr = ctx.deployment.snode_field_shape(ctx, node.value.ptr)
+                return node.ptr
+
             if node.attr == "shape" and ctx.is_in_static_scope():
                 field = node.value.ptr
                 if isinstance(field, (_FieldReference, _OptionalArrayReference)):

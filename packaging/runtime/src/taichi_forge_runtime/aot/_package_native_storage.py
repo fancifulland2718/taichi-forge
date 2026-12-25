@@ -143,6 +143,15 @@ def field(state, group, name):
     shape = tuple(evaluate_extent(expr, lambda key: dimension_value(state.owner, key))
                   for expr in spec["shape_expressions"])
 
+    # As with dense groups, a numerical shape capture reads the immutable
+    # extent fixed at field construction, including derived axes.
+    declaration = state.package._manifest["owners"][owner_type(state.owner)][name]
+    for axis, size in zip(declaration["shape"], shape):
+        if isinstance(axis, str) and axis.startswith("_forge_package_extent_"):
+            if getattr(state.owner, axis, size) != size:
+                raise ValueError("Shared dimension changed between resource groups")
+            setattr(state.owner, axis, size)
+
     def member(path, element):
         if element["kind"] == "struct":
             return StructField({key: member((*path, key), child) for key, child in element["members"].items()})

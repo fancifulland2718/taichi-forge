@@ -248,13 +248,16 @@ def test_package_vulkan_real_function_finite_sparse_extents(tmp_path, monkeypatc
             changed.total()
 
 
-@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
-def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch):
-    source = _SPARSE_HELPER.replace("self, diagnostics", "self, rows, diagnostics").replace(
+def _symbolic_sparse_source():
+    return _SPARSE_HELPER.replace("self, diagnostics", "self, rows, diagnostics").replace(
         "self.pointer = ti.root.pointer(ti.ij, (3, 5))",
         'self.rows = rows\n        scope.dim("rows")\n        self.pointer = ti.root.pointer(ti.ij, (self.rows, 5))',
     ).replace("shape=(6, 10)", "shape=(self.rows * 2, 10)")
-    definitions = _source_package(tmp_path, monkeypatch, source)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch):
+    definitions = _source_package(tmp_path, monkeypatch, _symbolic_sparse_source())
     sdk = tmp_path / "symbolic"
     with pytest.raises(ti.aot.PackageExportError, match="constant sparse SNode extents"):
         ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
@@ -266,6 +269,27 @@ def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkey
         left.write(5, 9, 4.0)
         right.write(9, 9, 7.0)
         assert (left.total(), right.total()) == (4, 9)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_symbolic_sparse_shape(tmp_path, monkeypatch):
+    source = _symbolic_sparse_source() + """
+    @ti.real_func
+    def extent(self) -> ti.i32:
+        return self.grid.mass.shape[0] * self.grid.vel.shape[1]
+
+    @ti.kernel
+    def count(self) -> ti.i32:
+        return self.extent() + self.grid.shape[0]
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "shape"
+    ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        small, large = code.host.Model(1, True), code.host.Model(9001, False)
+        expected = 9001 * 2 * (10 + 1)
+        assert (large.count(), small.count(), large.count()) == (expected, 22, expected)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
