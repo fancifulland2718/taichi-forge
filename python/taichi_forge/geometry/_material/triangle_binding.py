@@ -9,7 +9,7 @@ import numpy as np
 from .._core.homogeneous import _cross, _dot
 from .._core.integer import _ints, _sub, _triangle, _units
 from .._core.host import _budget, _freeze
-from .._core.topology import SurfaceTopology
+from .._core.topology import SurfaceTopology, _area_vectors
 from .._core.numbering import ids as _ids, permutation
 
 
@@ -69,7 +69,7 @@ def _signature(ids, w, den):
 
 @dataclass(frozen=True, eq=False)
 class TriangleBinding:
-    """Frozen support from bind_triangles. rows index storage, indices are physical IDs."""
+    """Frozen triangle support. rows index storage, indices are physical IDs."""
 
     rest: np.ndarray
     triangles: np.ndarray
@@ -293,4 +293,74 @@ def bind_triangles(
                 aliases,
             ),
         )
+    )
+
+
+def sample_surface(data, uniforms, *, positions=None):
+    """Sample SurfaceData by area on the host, returning a fixed TriangleBinding.
+
+    Pass one f32/f64 uniform triple in [0, 1) per sample. The first
+    coordinate selects a source face in input order, the other two select
+    a point on it. Reuse the triples to replay a draw. Zero-area faces
+    have no interval. An empty measure or lost positive interval raises.
+
+    Use the stored positions or supply a configuration in logical vertex
+    order. This becomes the frozen reference, even if the surface moves.
+    To follow it, gather new positions through the binding. To redistribute
+    samples by the new areas, call again with positions set to the new pose.
+    Corner attributes use data.uv_indices[binding.face] (or the corresponding
+    attribute table) in the same winding as binding.weights.
+    """
+    u = np.asarray(uniforms)
+    if (
+        u.ndim != 2
+        or u.shape[1] != 3
+        or u.dtype not in (np.float32, np.float64)
+        or not np.isfinite(u).all()
+        or (u < 0).any()
+        or (u >= 1).any()
+    ):
+        raise ValueError("expected finite f32/f64 uniform triples in [0, 1)")
+    topology = data.topology
+    rest = _xyz(data.positions if positions is None else positions, topology.vertex_count)
+    triangles = topology.triangles
+    # Twice the area suffices. Use the same degeneracy check as measure()
+    # without computing connected components or enclosed volumes.
+    a, b, c = rest.astype(float, copy=False)[triangles].transpose(1, 0, 2)
+    with np.errstate(over="ignore", invalid="ignore"):
+        areas = np.hypot.reduce(_area_vectors(a, b, c), axis=1)
+    active = np.flatnonzero(areas > 0)
+    if not np.isfinite(areas).all() or not len(active):
+        raise ValueError("expected a finite surface with positive total area")
+    with np.errstate(over="ignore"):
+        cdf = np.cumsum(areas[active])
+    if not np.isfinite(cdf[-1]):
+        raise ValueError("rescale geometry for f64 area sampling")
+    cdf /= cdf[-1]
+    if cdf[0] == 0 or (np.diff(cdf) <= 0).any():
+        raise ValueError("positive face interval lost in f64 area distribution")
+
+    selector, radial, split = u.astype(float, copy=False).T
+    face = active[np.searchsorted(cdf, selector, side="right")].astype(np.int32)
+    radius = np.sqrt(radial)
+    weights = np.column_stack((1 - radius, radius * (1 - split), radius * split))
+    rows = _freeze(triangles[face])
+    points = np.einsum("ij,ijk->ik", weights, rest[rows])
+
+    # A draw already identifies the source, including at shared edges.
+    # Logical and physical vertex IDs coincide. No proximity tests ran.
+    return TriangleBinding(
+        rest=_freeze(rest),
+        triangles=_freeze(triangles),
+        vertex_index=_freeze(np.arange(len(rest), dtype=np.int32)),
+        points=_freeze(points),
+        source=_freeze(np.arange(len(triangles), dtype=np.int32)),
+        status=_freeze(np.full(len(u), "attached", dtype="U10")),
+        face=_freeze(face),
+        rows=rows,
+        indices=rows,
+        weights=_freeze(weights),
+        residual=_freeze(np.zeros_like(points)),
+        candidates=_freeze(np.zeros(len(u), np.int32)),
+        aliases=_freeze(np.empty((0, 2), np.int32)),
     )

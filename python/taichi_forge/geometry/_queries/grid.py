@@ -1,13 +1,19 @@
-"""Optional trilinear queries over caller-owned, zero-based scalar f32 grids."""
+"""Local interpolation queries over caller-owned, zero-based scalar f32 grids."""
 
 import taichi_forge as ti
 
+from .._core.capabilities import has_f64 as _has_f64
 from .._core.scalar import finite_f32 as _finite
 
 
 @ti.func
 def grid_stencil(p, first, spacing, shape, side: ti.template() = None):
     """Locate a clamped XYZ stencil. first is the position of sample [0,0,0].
+
+    For a grid with lower cell corner o and steps h, set first to
+    o + 0.5 * h for cell centers. For faces normal to axis a, keep
+    first[a] = o[a] and add one to the sample count along a. Use the
+    stored f32 first and spacing for both sample generation and lookup.
 
     Pass vec3f positions and positive steps and an ivec3 shape. Each axis
     needs at least two distinct, representable samples. covered refers to
@@ -168,3 +174,94 @@ def sample_grid(
         return ti.Struct(value=value, valid=good, gradient=grad, gradient_valid=usable)
     else:
         return ti.Struct(value=value, valid=good)
+
+
+@ti.func
+def _lattice_delta(x, lo, offset):
+    # Subtract the lattice offset from the larger term first. At a half
+    # step near zero, forming x - lo first can lose x (or a tiny lo).
+    small_x = ti.abs(x) < ti.abs(lo)
+    large = ti.select(small_x, -lo, x)
+    small = ti.select(small_x, x, -lo)
+    # Preserve the remaining term on exact cancellation even on shaders
+    # that reassociate additions.
+    return ti.select(large == offset, small, (large - offset) + small)
+
+
+@ti.func
+def quadratic_stencil(p, first, spacing, shape):
+    """Locate the 3x3x3 quadratic B-spline on an unclamped XYZ lattice.
+
+    Use the same f32 coordinates and ivec3 sample counts as grid_stencil.
+    The lattice extends beyond storage, with base = floor(u - 0.5) for
+    u = (p - first) / spacing. Use native f64 for this localization to
+    distinguish nearby f32 points across a half step. The separable weights
+    and physical derivatives are f32. Supply distinct, representable
+    samples with positive spacing and finite, positive reciprocals.
+
+    Check valid before use. Counts must be in [1, 2**24] and |u| < 2**24.
+    Outside points are allowed. complete means all 27 candidates are in
+    storage, including zero-weight endpoints. No grid reads or boundary
+    policy.
+    """
+    ti.static_assert(_has_f64(), "quadratic stencil localization requires native f64")
+    base = ti.math.ivec3(0)
+    weights = ti.Matrix.zero(ti.f32, 3, 3)
+    derivatives = ti.Matrix.zero(ti.f32, 3, 3)
+    valid = True
+    for a in ti.static(range(3)):
+        x, lo, h, n = p[a], first[a], spacing[a], shape[a]
+        ok = 1 <= n <= 16777216 and _finite(x) and _finite(lo) and _finite(h) and h > 0.0
+        if ok:
+            hi = lo + ti.max(0.0, ti.cast(n - 1, ti.f32) * h)
+            inv = 1.0 / h
+            pos, origin, step = ti.f64(x), ti.f64(lo), ti.f64(h)
+            u = (pos - origin) / step
+            ok = _finite(hi) and _finite(inv) and inv > 0.0 and ti.abs(u) < 16777216
+            if n > 1:
+                ok = ok and lo + h > lo and hi - h < hi and hi > lo
+            if ok:
+                # Half-integer offsets times an f32 step fit exactly in f64.
+                # Decide ownership before rounding either outer distance.
+                cell = ti.floor(u)
+                gap = _lattice_delta(pos, origin, (cell + 0.5) * step) / step
+                upper = gap >= 0.0
+                center = cell + ti.f64(upper)
+                base[a] = ti.i32(center) - 1
+                left = ti.f32(ti.select(upper, 1.0 - gap, -gap))
+                right = ti.f32(ti.select(upper, gap, 1.0 + gap))
+                d = ti.f32(_lattice_delta(pos, origin, center * step) / step)
+                weights[a, 0] = 0.5 * left * left
+                weights[a, 1] = 0.75 - d * d
+                weights[a, 2] = 0.5 * right * right
+                derivatives[a, 0] = -left * inv
+                derivatives[a, 1] = -2.0 * d * inv
+                derivatives[a, 2] = right * inv
+        valid = valid and ok
+    return ti.Struct(
+        base=base,
+        shape=shape,
+        weights=weights,
+        derivatives=derivatives,
+        valid=valid,
+        complete=valid and base.min() >= 0 and (base + 2 < shape).all(),
+    )
+
+
+@ti.func
+def quadratic_node(stencil, offset):
+    """Return one candidate for an ivec3 offset in {0, 1, 2} cubed.
+
+    Check stencil.valid first. Read storage only if in_bounds, applying
+    any additional caller mask there. For ghost samples use the signed
+    index and original coefficients even when in_bounds is false.
+    gradient is d(weight)/d(p) in inverse world units.
+    """
+    index = stencil.base + offset
+    inside = stencil.valid and index.min() >= 0 and (index < stencil.shape).all()
+    w = ti.math.vec3(0)
+    dw = ti.math.vec3(0)
+    for a in ti.static(range(3)):
+        w[a] = stencil.weights[a, offset[a]]
+        dw[a] = stencil.derivatives[a, offset[a]]
+    return ti.Struct(index=index, in_bounds=inside, weight=w.x * w.y * w.z, gradient=dw * w.yzx * w.zxy)
