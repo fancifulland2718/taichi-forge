@@ -236,14 +236,22 @@ follow the actual kernel bindings. Match the dimensions, format and mip level
 of storage images. A single binding cannot combine comparison sampling and
 ordinary filtered sampling. The device must support the graphics features used.
 
-With `build_cache` and offline caching enabled, an entry with one identifiable
-pure scalar `@ti.real_func` can reuse its caller after a body edit. Produce
-compiles the changed function once per compilation policy, checks the ABI,
-retains caller constants and validates each linked shader. Comment-only edits
-can reuse the published function object. Changed signatures or resource
-contracts, inlined calls, ambiguous dependencies and unavailable cache objects
-can require a rebuild of the affected entries. Deployment remains independent
-of the producer cache.
+With `build_cache` and offline caching enabled, an entry can call several pure
+scalar `@ti.real_func` helpers directly or through unchanged intermediate
+functions. Produce distinguishes helpers by module and qualified name, so two
+initially identical bodies can change independently. For local arithmetic edits,
+Produce compiles each changed helper once per compilation policy and applies
+all required replacements to each cached caller. Later edits retain previous
+replacements. Comment-only changes reuse existing objects. A missing helper
+object can be rebuilt on its own. If the target shader already imports
+`GLSL.std.450`, the linker can reuse it for supported scalar operations
+such as `ti.sqrt`, `ti.abs`, `ti.sin` and `ti.cos`.
+
+The linker checks signatures, dependencies and resource contracts, preserves
+caller constants and validates each modified SPIR-V module. Changed signatures,
+inlined calls, ambiguous dependencies or missing caller objects can require
+rebuilding the affected entries. Link symbols stay in the producer cache.
+Deployment does not require that cache.
 
 Helpers can use conditionals,
 serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
