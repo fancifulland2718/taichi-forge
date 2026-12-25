@@ -810,6 +810,186 @@ def test_package_vulkan_real_function_nested_dynamic_blocks(tmp_path, monkeypatc
             assert model.total() == 7
 
 
+_NESTED_HASH = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        self.rows = ti.root.hash(ti.i, 64, expected_active=4, hash_load_factor=0.5)
+        self.cells = self.rows.hash(ti.j, 8, capacity=4)
+        self.lanes = self.cells.dense(ti.k, 2)
+        scope.values = scope.field(ti.i32, shape=(64, 8, 2), placement=self.lanes)
+
+    @ti.real_func
+    def change(self, i: ti.i32, j: ti.i32, k: ti.i32, value: ti.i32):
+        if value == 0:
+            ti.deactivate(self.cells, [i, j])
+        else:
+            self.values[i, j, k] += value
+
+    @ti.kernel
+    def put(self, i: ti.i32, j: ti.i32, k: ti.i32, value: ti.i32):
+        self.change(i, j, k, value)
+
+    @ti.kernel
+    def total(self) -> ti.i32:
+        s = 0
+        for i, j, k in self.values:
+            s += self.values[i, j, k] * (i * 16 + j * 2 + k + 1)
+        return s
+
+    def clear(self):
+        self.rows.deactivate_all()
+"""
+
+
+@pytest.mark.parametrize("parent", ["hash", "pointer", "bitmasked"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
+def test_package_vulkan_real_function_nested_hash(tmp_path, monkeypatch, parent):
+    source = _NESTED_HASH
+    if parent != "hash":
+        source = source.replace("hash(ti.i, 64, expected_active=4, hash_load_factor=0.5)", f"{parent}(ti.i, 64)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "nested_hash"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        first, second = code.host.Model(), code.host.Model()
+        first.put(3, 1, 1, 5)
+        first.put(3, 7, 0, 2)
+        first.put(61, 1, 0, 4)
+        second.put(3, 1, 1, 7)
+        assert (first.total(), second.total()) == (4302, 364)
+        first.put(3, 1, 0, 0)
+        assert first.total() == 4042
+        first.put(3, 1, 0, 3)
+        expected = np.zeros((64, 8, 2), np.int32)
+        expected[3, 1, 0], expected[3, 7, 0], expected[61, 1, 0] = 3, 2, 4
+        np.testing.assert_array_equal(first.values.to_numpy(), expected)
+        first.clear()
+        assert (first.total(), second.total()) == (0, 364)
+        first.put(61, 1, 0, 1)
+        assert first.total() == 979
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_grid_hash_capacity(tmp_path, monkeypatch):
+    import zipfile
+
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, rows):
+        self.rows = rows
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim("rows")
+        self.blocks = ti.root.pointer(ti.i, self.rows)
+        self.cells = self.blocks.hash(ti.j, 8, capacity=4)
+        self.lanes = self.cells.dense(ti.k, 2)
+        scope.values = scope.field(ti.i32, shape=(self.rows, 8, 2), placement=self.lanes)
+
+    @ti.real_func
+    def put(self, i: ti.i32, j: ti.i32):
+        self.values[i, j, 1] = i + j + 1
+
+    @ti.kernel
+    def fill(self):
+        for i in range(self.values.shape[0]):
+            for j in range(3):
+                self.put(i, j)
+
+    @ti.kernel
+    def total(self) -> ti.i32:
+        s = 0
+        for i, j, k in self.values:
+            s += self.values[i, j, k]
+        return s
+
+    def clear(self):
+        self.blocks.deactivate_all()
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "grid_hash"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    group = manifest["native_storage_groups"]["definition_fixture.model.Model:blocks"]
+    assert len(group["slots"]) == 1
+    with zipfile.ZipFile(sdk / "code.tcm") as archive:
+        tree, = json.loads(archive.read("metadata.json"))["snode_tree_resources"]
+        assert tree["listgen_capacity_entries"] == tree["pointer_shape"][0] * 4 * 2
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        # More than the fixed dispatch width of 4096 active lanes.
+        for rows in (1, 1031):
+            model = code.host.Model(rows)
+            model.fill()
+            expected = np.zeros((rows, 8, 2), np.int32)
+            expected[:, :3, 1] = np.arange(rows)[:, None] + np.arange(3) + 1
+            assert model.total() == expected.sum()
+            np.testing.assert_array_equal(model.values.to_numpy(), expected)
+            model.clear()
+            assert model.total() == 0
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
+def test_package_vulkan_real_function_grid_hash_keys(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, rows, cols):
+        self.rows = rows
+        self.cols = cols
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim("rows")
+        scope.dim("cols")
+        self.blocks = ti.root.pointer(ti.ij, (self.rows, self.cols))
+        self.cells = self.blocks.hash(ti.k, 29, capacity=4)
+        self.lanes = self.cells.dense(ti.l, 2)
+        scope.values = scope.field(ti.i32, shape=(self.rows, self.cols, 29, 2), placement=self.lanes)
+
+    @ti.real_func
+    def put(self, i: ti.i32, j: ti.i32, k: ti.i32, x: ti.i32):
+        self.values[i, j, k, 1] = x
+
+    @ti.kernel
+    def write(self, i: ti.i32, j: ti.i32, k: ti.i32, x: ti.i32):
+        self.put(i, j, k, x)
+
+    @ti.kernel
+    def total(self) -> ti.i32:
+        s = 0
+        for i, j, k, l in self.values:
+            s += self.values[i, j, k, l] * (i * 1000 + j * 100 + k * 2 + l)
+        return s
+
+    def clear(self):
+        self.blocks.deactivate_all()
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "grid_keys"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        for rows, cols in ((1, 1), (3, 7), (7, 3)):
+            model = code.host.Model(rows, cols)
+            expected = np.zeros((rows, cols, 29, 2), np.int32)
+            for i, j, k, x in ((0, 0, 27, 3), (rows - 1, cols - 1, 18, 9), (0, cols - 1, 7, 2)):
+                model.write(i, j, k, x)
+                expected[i, j, k, 1] = x
+            i, j, k, lane = np.indices(expected.shape)
+            assert model.total() == (expected * (i * 1000 + j * 100 + k * 2 + lane)).sum()
+            np.testing.assert_array_equal(model.values.to_numpy(), expected)
+            model.clear()
+            assert model.total() == 0
+        with pytest.raises(ValueError, match="hash.*32-bit"):
+            code.host.Model(100_000, 1000)
+
+
 _GROUP_LISTS = """
 import taichi_forge as ti
 

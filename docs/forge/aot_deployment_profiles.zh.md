@@ -252,6 +252,13 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 字段形状为 `(self.rows, 8)`。追加和查询长度时传入分组索引。各组容量固定，
 根 pointer 可使用 `scope.dim("rows")`，不同组数共用一份布局。
 
+分组下还可以继续放置哈希表和 dense 数据块，按顺序增加轴。例如，在上述
+`self.bins` 下声明 `self.cells = self.bins.hash(ti.j, 8, capacity=4)`，
+再声明 `self.lanes = self.cells.dense(ti.k, 2)`。字段形状为
+`(self.rows, 8, 2)`，每组最多同时保存四个键，每个键有两个值。
+遍历时按物理槽数预留列表空间，返回的是逻辑键。逻辑坐标展平后必须能用
+一个 32 位无符号整数表示。用旧版导出的嵌套哈希包应重新导出。
+
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用
 已声明的不可变模型维度，例如 `(2, self.scratch + 1)`。Produce 沿调用链将尺寸

@@ -8971,8 +8971,21 @@ class TaskCodegen : public IRVisitor {
     // byte-equivalent to the pre-§16.12 emission (modulo cache-key
     // changes which already invalidate old artifacts).
     auto compute_flat_global = [&]() -> spirv::Value {
-      if ((layout.pointer_axes >> 1) || variable_block)
-        return gid;
+      if ((layout.pointer_axes >> 1) || variable_block) {
+        // grid_coordinate() decodes local *logical* indices. Most layouts
+        // already scan that order, but hash buckets must become their keys.
+        if (std::none_of(path.begin(), path.end(), [](const SNode *sn) {
+              return sn->type == SNodeType::hash;
+            }))
+          return gid;
+        auto flat = coord_path.front();
+        for (int k = 1; k < n; ++k) {
+          const auto extent = ir_->uint_immediate_number(
+              u32_t, path[k]->num_cells_per_container);
+          flat = ir_->add(ir_->mul(flat, extent), coord_path[k]);
+        }
+        return flat;
+      }
       bool path_active[taichi_max_num_indices] = {};
       for (int kk = 0; kk < n; ++kk) {
         for (int a = 0; a < taichi_max_num_indices; ++a) {

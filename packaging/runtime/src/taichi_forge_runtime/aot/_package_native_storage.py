@@ -1,6 +1,7 @@
 """Instance-owned SNode storage for projected Host objects."""
 
 from contextlib import closing
+from math import prod
 
 from .._dimensions import evaluate_extent
 from ._package_values import StructField, dimension_value, owner_type, path_value
@@ -160,6 +161,10 @@ def field(state, group, name):
     spec = state.group(group)["members"][name]
     shape = tuple(evaluate_extent(expr, lambda key: dimension_value(state.owner, key))
                   for expr in spec["shape_expressions"])
+    # The traversal list stores a logical coordinate in one u32. A hash
+    # domain can exceed this limit even when its physical pool is small.
+    if any(node["op"] == "hash" for node in state.group(group)["nodes"]) and prod(shape) > 2**32:
+        raise ValueError("Sparse hash coordinates exceed 32-bit list addressing")
 
     # As with dense groups, a numerical shape capture reads the immutable
     # extent fixed at field construction, including derived axes.

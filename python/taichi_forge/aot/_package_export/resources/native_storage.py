@@ -19,7 +19,7 @@ def read_node(statement, nodes, dimension, qualified, fail):
     root = qualified(call.func)
     if root in ("root.pointer", "root.dynamic", "root.hash", "root.bitmasked"):
         operation, parent = root.split(".")[1], None
-    elif (isinstance(call.func, ast.Attribute) and call.func.attr in ("bitmasked", "dynamic")
+    elif (isinstance(call.func, ast.Attribute) and call.func.attr in ("bitmasked", "dynamic", "hash", "dense")
           and owner_member(call.func.value) in nodes):
         operation, parent = call.func.attr, owner_member(call.func.value)
         if nodes[parent]["chain"][-1]["op"] == "dynamic":
@@ -41,28 +41,25 @@ def read_node(statement, nodes, dimension, qualified, fail):
             fail(value, f"Sparse SNode {key} requires a positive numeric literal")
         options[key] = value.value
     axes = qualified(call.args[0])
-    if operation == "dynamic":
-        rank = len(nodes[parent]["shape"]) if parent is not None else 0
-        if rank >= 4 or axes != "ijkl"[rank]:
-            fail(call.args[0], "A dynamic list must add the next single axis after its parent")
-    elif axes not in ("i", "ij", "ijk", "ijkl"):
+    rank = len(nodes[parent]["shape"]) if parent is not None else 0
+    if operation == "dynamic" and (rank >= 4 or axes != "ijkl"[rank]):
+        fail(call.args[0], "A dynamic list must add the next single axis after its parent")
+    if operation == "bitmasked" and parent is not None:
+        if axes != "ijkl"[:rank]:
+            fail(call, "Bitmasked SNode axes must match the parent axes")
+    elif not axes or not "ijkl"[rank:].startswith(axes):
         fail(call.args[0], "Sparse SNode axes must be canonical and ordered")
     extent = dimension(call.args[1])
     parts = extent if isinstance(extent, tuple) else (extent,) * len(axes)
     if len(parts) != len(axes) or any(not hasattr(value, "expression") for value in parts):
         fail(call.args[1], "Sparse SNode size requires declared dimensions or integer constants")
     local = tuple(value.expression for value in parts)
-    if parent is None:
-        shape = local
-        chain = ()
-    elif operation == "dynamic":
-        shape = (*nodes[parent]["shape"], *local)
-        chain = nodes[parent]["chain"]
+    chain = nodes[parent]["chain"] if parent is not None else ()
+    outer = nodes[parent]["shape"] if parent is not None else ()
+    if operation == "bitmasked" and outer:
+        shape = tuple(("mul", a, b) for a, b in zip(outer, local))
     else:
-        if axes != nodes[parent]["axes"]:
-            fail(call, "Bitmasked SNode axes must match the parent axes")
-        shape = tuple(("mul", a, b) for a, b in zip(nodes[parent]["shape"], local))
-        chain = nodes[parent]["chain"]
+        shape = (*outer, *local)
     node = dict(attribute=name, op=operation, parent=parent, axes=axes,
                 shape_expressions=local, declaration=[statement.lineno, statement.col_offset])
     if options:
@@ -120,6 +117,8 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
     params = []
     expressions = {}
     native = builder
+    pointer_grid = chain[0]["op"] == "pointer"
+    grid_blocks = pointer_grid and all(node["op"] == "bitmasked" for node in chain[1:])
     for record in chain:
         sizes = []
         names = []
@@ -132,16 +131,16 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
-        if chain[0]["op"] != "pointer" or chain[-1]["op"] == "dynamic":
-            # A variable pointer can index a fixed-size list per slot.
-            # List capacity and hash allocation still belong to Produce.
-            if not vulkan_spirv or (names and record["op"] != "pointer"):
-                from taichi_forge.aot._package import PackageExportError
+        # The pointer slot count is read from the bound buffer. A plain
+        # bitmasked chain also carries one runtime stride per block level.
+        variable = grid_blocks or (pointer_grid and record is chain[0])
+        if (not grid_blocks and not vulkan_spirv) or (names and not variable):
+            from taichi_forge.aot._package import PackageExportError
 
-                raise PackageExportError(
-                    "Hash, dynamic and root bitmasked placement requires vulkan-spirv. "
-                    "Use constant or scope.static extents except on the root pointer."
-                )
+            raise PackageExportError(
+                "This sparse layout requires vulkan-spirv and constant or scope.static extents. "
+                "A root pointer may also use scope.dim."
+            )
         size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
         indices = axes(*("ijkl".index(axis) for axis in record["axes"]))
         native = getattr(native, record["op"])(indices, size, **record.get("options", {}))

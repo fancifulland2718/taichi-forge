@@ -330,6 +330,14 @@ shape `(self.rows, 8)`. Append and read lengths with the parent index.
 The list adds the next axis and has a fixed capacity per group. A root
 pointer can use `scope.dim("rows")` to share one layout across group counts.
 
+Hash tables and dense blocks can add successive axes under a group.
+For example, use `self.cells = self.bins.hash(ti.j, 8, capacity=4)`
+and `self.lanes = self.cells.dense(ti.k, 2)` for a field of shape
+`(self.rows, 8, 2)`. Each group holds up to four keys with two values
+per key. Traversal reserves space for the physical slots and returns
+logical keys. The flattened logical coordinate must fit in one unsigned
+32-bit word. Re-export older packages with nested hash tables.
+
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or
 through another helper. The shape can be fixed or use immutable model
