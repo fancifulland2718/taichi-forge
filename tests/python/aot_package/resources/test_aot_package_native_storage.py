@@ -214,6 +214,41 @@ def test_package_vulkan_real_function_rejects_mismatched_sparse_axes(tmp_path, m
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_finite_sparse_extents(tmp_path, monkeypatch):
+    source = _SPARSE_HELPER.replace("self, diagnostics", "self, rows, diagnostics").replace(
+        "self.pointer = ti.root.pointer(ti.ij, (3, 5))",
+        'self.rows = rows\n        scope.static("rows", choices=(3, 257))\n'
+        '        self.pointer = ti.root.pointer(ti.ij, (self.rows, 5))',
+    ).replace("shape=(6, 10)", "shape=(self.rows * 2, 10)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "finite"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    group = manifest["native_storage_groups"]["definition_fixture.model.Model:pointer"]
+    assert not group["dimensions"]
+    assert {(item["conditions"]["rows"], item["conditions"]["diagnostics"]) for item in group["slots"]} == {
+        (3, False), (3, True), (257, False), (257, True),
+    }
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        a = code.host.Model(3, False)
+        b = code.host.Model(int("257"), True)
+        c = code.host.Model(3, False)
+        for model, row, value in ((a, 5, 4), (b, 513, 7), (c, 5, 11)):
+            model.write(row, 9, float(value))
+            assert model.grid.mass.shape == (row + 1, 10)
+            assert model.grid.mass.to_numpy()[row, 9] == value
+        assert (a.total(), b.total(), c.total()) == (4, 9, 11)
+        b.clear()
+        assert (a.total(), b.total(), c.total()) == (4, 0, 11)
+        with pytest.raises(ValueError):
+            code.host.Model(5, False).total()
+        changed = code.host.Model(3, False)
+        changed.rows = 257
+        with pytest.raises(ValueError, match="Native storage layout"):
+            changed.total()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
 def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch):
     source = _SPARSE_HELPER.replace("self, diagnostics", "self, rows, diagnostics").replace(
         "self.pointer = ti.root.pointer(ti.ij, (3, 5))",

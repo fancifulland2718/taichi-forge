@@ -3562,7 +3562,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                 for key in child_bindings
                                 for flag, value in compilation_schema[key].get("choice_guards", {}).items()
                             },
-                            **{key: ("bool", value) for key, value in storage_selection(compilation_schema, environment, code).items()},
+                            **{
+                                key: static_key(value)
+                                for key, value in storage_selection(compilation_schema, environment, code).items()
+                            },
                             **implied,
                             **{key: value for key, value in code.static.items() if key not in constants},
                             **{

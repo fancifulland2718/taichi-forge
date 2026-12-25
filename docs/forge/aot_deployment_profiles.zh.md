@@ -205,12 +205,15 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 嵌套调用的拓扑变更会使相关的缓存列表失效。稀疏遍历仍由 kernel 发起。
 
 定义包可以通过 `ResourceScope` 把模型字段放在 pointer 或其 bitmasked 子节点上。
-`vulkan-spirv` 要求稀疏树各轴尺寸在导出时已确定。字段形状按轴校验，
+`vulkan-spirv` 允许常量轴长和有限的正整数候选集。可以声明
+`scope.static("rows", choices=(3, 257))`，把 pointer 的形状写成
+`(self.rows, 5)`，对应字段写成 `(self.rows * 2, 10)`。Produce 为所需布局生成
+对应入口，模型构造时选择布局。增加候选项可能增大包体。字段形状按轴校验，
 例如 `(3, 5)` 的 pointer 下接每轴长度为 2 的 bitmasked 节点，字段形状应为
 `(6, 10)`。每个模型根据可选字段选择自己的布局，独立管理活跃单元和数值。
 运行时利用字段读取入口定位树，按需为数值入口绑定实例，多个实例共享已特化的代码。
-若树的轴长取决于模型维度，使用 `unified-bc-library` 在 Vulkan 上按实例构造布局。
-专用包会在导出时拒绝这类声明。动态列表追加和哈希节点仍不支持。
+若轴长通过 `scope.dim` 指定且没有有限候选集，使用 `unified-bc-library`
+在 Vulkan 上按实例构造布局。专用包会在导出时拒绝这类声明。动态列表追加和哈希节点仍不支持。
 
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用

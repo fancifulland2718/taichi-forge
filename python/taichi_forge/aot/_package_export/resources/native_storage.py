@@ -87,7 +87,7 @@ def projected_assignment(statement, schema, runtime_name):
             return statement
     return None
 
-def create_nodes(builder, chain, dimension):
+def create_nodes(builder, chain, dimension, fixed=()):
     from taichi_forge.lang.impl import index_nd
     from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
 
@@ -103,7 +103,7 @@ def create_nodes(builder, chain, dimension):
             if not 0 < size <= 2**31 - 1:
                 raise ValueError("Sparse SNode axis must be a positive i32 extent")
             sizes.append(size)
-            if extent_dependencies(expr):
+            if extent_dependencies(expr).difference(fixed):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
@@ -136,7 +136,8 @@ def register_tree(module, builder, chain, construction, witness_scope, group, gu
         if module._arch != vulkan or parameters:
             raise PackageExportError(
                 "Use unified-bc-library for symbolic sparse placement. "
-                "Vulkan SPIR-V packages require constant sparse SNode extents."
+                "Vulkan SPIR-V packages require constant sparse SNode extents "
+                "or finite positive integer scope.static choices."
             )
         # SPIR-V already carries the tree recipes and physical layout.
         # Slots group accessors and numerical entries, independent of tree IDs.

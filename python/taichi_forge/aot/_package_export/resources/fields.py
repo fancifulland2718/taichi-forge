@@ -383,6 +383,12 @@ def construct_fields(
                 witness(name)
         if dimensions_only or not fields:
             return declarations
+        # Static layout choices are available before ordinary owner members
+        # are constructed. Use the same selection for fields and their tree.
+        for item in fields.values():
+            for key, value in item.get("storage_guards", {}).items():
+                if type(value) is int:
+                    write_member(owner, key, value, schema)
         typed = []
         for name, item in fields.items():
 
@@ -484,6 +490,7 @@ def construct_fields(
             recipes.setdefault(group, []).append((
                 name, element, tuple(concrete), item.get("layout"), item.get("order"),
                 tuple(item["allocation"]), tuple(item.get("placement", {}).get("declaration", ())),
+                tuple(sorted(item.get("storage_guards", {}).items())),
             ))
             # Several literal member declarations can originate at one source call.
             # Preserve their declaration order instead of replacing earlier members.
@@ -538,7 +545,8 @@ def construct_fields(
                     from .native_storage import create_nodes
 
                     storage[group] = create_nodes(builder, item["storage_nodes"],
-                                                  lambda key: read_member(owner, key, schema))
+                                                  lambda key: read_member(owner, key, schema),
+                                                  item["storage_guards"].keys())
                 parent = (
                     storage[group][0][item["storage_nodes"][-1]["attribute"]]
                     if item.get("storage_nodes") else

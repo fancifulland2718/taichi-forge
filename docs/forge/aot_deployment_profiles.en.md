@@ -263,15 +263,20 @@ or deactivate cells. Changes in nested calls invalidate affected cached lists.
 The kernel still owns sparse traversal.
 
 Definition packages can place model fields on a pointer node or its
-bitmasked child through `ResourceScope`. For `vulkan-spirv`, fix all sparse
-tree extents at export. Field shapes are checked axis by axis. For example,
+bitmasked child through `ResourceScope`. A `vulkan-spirv` package can use
+constant extents or finite positive integer choices. For example, declare
+`scope.static("rows", choices=(3, 257))`, then use `(self.rows, 5)` on the
+pointer and `(self.rows * 2, 10)` on its field. Produce specializes the
+required tree layouts and entries. Each instance selects one of these
+layouts. More choices can increase package size.
+Field shapes are checked axis by axis. For example,
 a `(3, 5)` pointer grid with a bitmasked child of width 2 on each axis has
 shape `(6, 10)`. Each model selects the layout for its optional fields and
 owns its active cells and values. The runtime identifies each tree through
 a field reader and binds numerical entries on demand. Instances share the
-specialized code. For model-dependent tree extents, use `unified-bc-library`
+specialized code. For open-ended `scope.dim` extents, use `unified-bc-library`
 to construct the layout per instance on Vulkan. Dedicated SPIR-V export
-rejects those extents. Dynamic list appends and hash nodes remain unsupported.
+rejects open-ended extents. Dynamic list appends and hash nodes remain unsupported.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

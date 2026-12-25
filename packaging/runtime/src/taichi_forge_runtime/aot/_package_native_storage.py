@@ -22,12 +22,20 @@ class NativeStorage:
             self.groups[name] = spec
         return self.groups[name]
 
+    def freeze_layouts(self):
+        self.layouts = {name: self.layout(name) for name in self.groups}
+
     def layout(self, name):
-        if self.module is not None:
+        if name in self.layouts:
             return self.layouts[name]
         variants = self.group(name)["slots"]
+
+        def selected(key, expected):
+            value = dimension_value(self.owner, key)
+            return type(value) is type(expected) and value == expected
+
         matches = [item for item in variants if all(
-            dimension_value(self.owner, key) is value for key, value in item["conditions"].items())]
+            selected(key, value) for key, value in item["conditions"].items())]
         if len(matches) != 1:
             raise ValueError(f"Native storage group {name!r} has an ambiguous or missing layout")
         return matches[0]
