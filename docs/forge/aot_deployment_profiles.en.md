@@ -323,6 +323,13 @@ The list length and hash occupancy are instance state. Calling
 the owning field group even without indexing a field. Synchronization
 reports overflow. `deactivate_all()` also works in recorded graphs.
 
+For one list per group, use a pointer, hash or bitmasked parent. For
+example, `self.bins = ti.root.pointer(ti.i, self.rows)` followed by
+`self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)` gives a field of
+shape `(self.rows, 8)`. Append and read lengths with the parent index.
+The list adds the next axis and has a fixed capacity per group. A root
+pointer can use `scope.dim("rows")` to share one layout across group counts.
+
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or
 through another helper. The shape can be fixed or use immutable model

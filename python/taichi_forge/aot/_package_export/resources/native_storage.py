@@ -19,9 +19,11 @@ def read_node(statement, nodes, dimension, qualified, fail):
     root = qualified(call.func)
     if root in ("root.pointer", "root.dynamic", "root.hash", "root.bitmasked"):
         operation, parent = root.split(".")[1], None
-    elif (isinstance(call.func, ast.Attribute) and call.func.attr == "bitmasked"
+    elif (isinstance(call.func, ast.Attribute) and call.func.attr in ("bitmasked", "dynamic")
           and owner_member(call.func.value) in nodes):
-        operation, parent = "bitmasked", owner_member(call.func.value)
+        operation, parent = call.func.attr, owner_member(call.func.value)
+        if nodes[parent]["chain"][-1]["op"] == "dynamic":
+            fail(call, "Place list elements directly on the dynamic node")
     else:
         return None
     if name in nodes or not (len(call.args) == 2 or (operation == "dynamic" and len(call.args) == 3)):
@@ -39,10 +41,12 @@ def read_node(statement, nodes, dimension, qualified, fail):
             fail(value, f"Sparse SNode {key} requires a positive numeric literal")
         options[key] = value.value
     axes = qualified(call.args[0])
-    if axes not in ("i", "ij", "ijk", "ijkl"):
+    if operation == "dynamic":
+        rank = len(nodes[parent]["shape"]) if parent is not None else 0
+        if rank >= 4 or axes != "ijkl"[rank]:
+            fail(call.args[0], "A dynamic list must add the next single axis after its parent")
+    elif axes not in ("i", "ij", "ijk", "ijkl"):
         fail(call.args[0], "Sparse SNode axes must be canonical and ordered")
-    if operation == "dynamic" and axes != "i":
-        fail(call, "A root dynamic list requires the single axis ti.i")
     extent = dimension(call.args[1])
     parts = extent if isinstance(extent, tuple) else (extent,) * len(axes)
     if len(parts) != len(axes) or any(not hasattr(value, "expression") for value in parts):
@@ -51,6 +55,9 @@ def read_node(statement, nodes, dimension, qualified, fail):
     if parent is None:
         shape = local
         chain = ()
+    elif operation == "dynamic":
+        shape = (*nodes[parent]["shape"], *local)
+        chain = nodes[parent]["chain"]
     else:
         if axes != nodes[parent]["axes"]:
             fail(call, "Bitmasked SNode axes must match the parent axes")
@@ -106,7 +113,7 @@ def projected_assignment(statement, schema, runtime_name):
 
 
 def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
-    from taichi_forge.lang.impl import index_nd
+    from taichi_forge.lang.impl import axes
     from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
 
     nodes = {}
@@ -125,14 +132,19 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
-        if chain[0]["op"] != "pointer" and (not vulkan_spirv or names):
-            from taichi_forge.aot._package import PackageExportError
+        if chain[0]["op"] != "pointer" or chain[-1]["op"] == "dynamic":
+            # A variable pointer can index a fixed-size list per slot.
+            # List capacity and hash allocation still belong to Produce.
+            if not vulkan_spirv or (names and record["op"] != "pointer"):
+                from taichi_forge.aot._package import PackageExportError
 
-            raise PackageExportError(
-                "Hash, dynamic and root bitmasked placement requires vulkan-spirv with constant or scope.static extents"
-            )
+                raise PackageExportError(
+                    "Hash, dynamic and root bitmasked placement requires vulkan-spirv. "
+                    "Use constant or scope.static extents except on the root pointer."
+                )
         size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
-        native = getattr(native, record["op"])(index_nd(len(sizes)), size, **record.get("options", {}))
+        indices = axes(*("ijkl".index(axis) for axis in record["axes"]))
+        native = getattr(native, record["op"])(indices, size, **record.get("options", {}))
         if vulkan_spirv and names:
             native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native

@@ -810,6 +810,96 @@ def test_package_vulkan_real_function_nested_dynamic_blocks(tmp_path, monkeypatc
             assert model.total() == 7
 
 
+_GROUP_LISTS = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, rows):
+        self.rows = rows
+        scope = ti.experimental.ResourceScope(self)
+        scope.dim("rows")
+        self.bins = ti.root.pointer(ti.i, self.rows)
+        self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)
+        scope.items = scope.field(ti.i32, shape=(self.rows, 8), placement=self.queue)
+
+    @ti.real_func
+    def push(self, k: ti.i32, x: ti.i32):
+        ti.append(self.queue, k, x)
+
+    @ti.kernel
+    def add(self, k: ti.i32, x: ti.i32):
+        self.push(k, x)
+
+    @ti.kernel
+    def size(self, k: ti.i32) -> ti.i32:
+        return ti.length(self.queue, k)
+
+    @ti.kernel
+    def total(self) -> ti.i32:
+        s = 0
+        for i, j in self.items:
+            s += self.items[i, j] * (i * 101 + j + 1)
+        return s
+
+    def clear(self):
+        self.bins.deactivate_all()
+"""
+
+
+@pytest.mark.parametrize("parent", ["pointer", "hash", "bitmasked"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True, vulkan_listgen_reuse=True)
+def test_package_vulkan_real_function_group_lists(tmp_path, monkeypatch, parent):
+    source = _GROUP_LISTS
+    if parent != "pointer":
+        source = source.replace('scope.dim("rows")', 'scope.static("rows", choices=(6, 13))')
+        node = "hash(ti.i, self.rows, capacity=4)" if parent == "hash" else "bitmasked(ti.i, self.rows)"
+        source = source.replace("pointer(ti.i, self.rows)", node)
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "group_lists"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    if parent == "pointer":
+        group = manifest["native_storage_groups"]["definition_fixture.model.Model:bins"]
+        assert len(group["slots"]) == 1
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        first, second = code.host.Model(6), code.host.Model(13)
+        first.add(1, 3)
+        first.add(4, 2)
+        second.add(12, 7)
+        assert first.total() == 1116
+        first.add(1, 5)
+        assert [first.size(k) for k in range(6)] == [0, 2, 0, 0, 1, 0]
+        assert (first.total(), second.total()) == (1631, 8491)
+        expected = np.zeros((6, 8), np.int32)
+        expected[1, :2], expected[4, 0] = [3, 5], 2
+        np.testing.assert_array_equal(first.items.to_numpy(), expected)
+        first.clear()
+        assert (first.total(), first.size(1), first.size(4)) == (0, 0, 0)
+        assert second.size(12) == 1
+        first.add(4, 2)
+        assert (first.total(), second.total()) == (810, 8491)
+
+
+@pytest.mark.parametrize(
+    "replacement, message",
+    [
+        ("ti.i, 8, chunk_size=2", "next single axis"),
+        ("ti.j, 8, chunk_size=self.rows", "positive numeric literal"),
+        ("ti.j, self.rows, chunk_size=2", "constant or scope.static"),
+    ],
+)
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_group_lists_reject_invalid(tmp_path, monkeypatch, replacement, message):
+    source = _GROUP_LISTS.replace("ti.j, 8, chunk_size=2", replacement)
+    if "ti.j, self.rows" in replacement:
+        source = source.replace("shape=(self.rows, 8)", "shape=(self.rows, self.rows)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match=message):
+        ti.aot.export_package(definitions, tmp_path / "invalid", artifact_format="vulkan-spirv")
+    assert not (tmp_path / "invalid").exists()
+
+
 _LIST_AND_HASH = """
 import taichi_forge as ti
 

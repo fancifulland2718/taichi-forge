@@ -246,6 +246,12 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 `ti.append(self.queue, [], value)` 和 `ti.length(self.queue, [])` 也会绑定所属字段组。
 超出容量时同步会报告错误。`deactivate_all()` 可在录制的 Graph 中重放。
 
+每个分组可以独立维护一个列表，父节点可以是 pointer、hash 或 bitmasked。
+例如，先声明 `self.bins = ti.root.pointer(ti.i, self.rows)`，再声明
+`self.queue = self.bins.dynamic(ti.j, 8, chunk_size=2)`。列表沿下一个轴展开，
+字段形状为 `(self.rows, 8)`。追加和查询长度时传入分组索引。各组容量固定，
+根 pointer 可使用 `scope.dim("rows")`，不同组数共用一份布局。
+
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用
 已声明的不可变模型维度，例如 `(2, self.scratch + 1)`。Produce 沿调用链将尺寸
