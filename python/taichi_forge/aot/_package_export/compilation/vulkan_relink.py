@@ -2,7 +2,7 @@
 
 from taichi_forge.aot._component import _definition
 from taichi_forge.lang._build_cache import value_digest
-from .capture_cache import _callable, _syntax
+from .capture_cache import PriorValueSyntax, _callable, _syntax
 from .helper_relink import _local_formula
 
 
@@ -28,7 +28,7 @@ def observe(code, facts, syntax):
     for ref in sorted(set(code.functions.values())):
         function = _callable(*ref[:2]).func
         if _eligible(function):
-            values[value_symbol(*ref[:2])] = _syntax(function._definition, syntax)[0]
+            values[value_symbol(*ref[:2])] = _syntax(function._definition, syntax)
     if values:
         facts["vulkan_values"] = values
 
@@ -47,7 +47,10 @@ def changes(code, facts, syntax):
         symbol = value_symbol(*name)
         if symbol not in values or not _eligible(wrapper.func):
             return None
-        previous[name] = values[symbol]
+        witness = values[symbol]
+        if not isinstance(witness, list) or len(witness) != 2:
+            return None
+        previous[name] = PriorValueSyntax(witness[0], tuple(witness[1]))
         edits[old] = current
     if not edits:
         return None
@@ -58,7 +61,7 @@ def changes(code, facts, syntax):
     for old in edits:
         symbol = value_symbol(*old[:2])
         function = _callable(*old[:2]).func
-        values[symbol] = _syntax(function._definition, syntax)[0]
+        values[symbol] = _syntax(function._definition, syntax)
         objects[symbol] = ""
     for key, ref in code.functions.items():
         if ref in edits:

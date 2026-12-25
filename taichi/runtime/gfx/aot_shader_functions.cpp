@@ -388,7 +388,7 @@ struct ValueBody {
 };
 
 struct ValueShader {
-  uint32_t entry{};
+  uint32_t entry{}, glsl{};
   size_t offset{5}, first_function{};
   const ValueShaders *requested{};
   ValueBody *inside{};
@@ -412,6 +412,15 @@ struct ValueShader {
             f.selected.emplace(w[1], name);
         }
         break;
+      case spv::OpExtInstImport: {
+        // The import ID is module-local. Reuse only the same standard
+        // instruction set already admitted by the destination shader.
+        constexpr char name[] = "GLSL.std.450";
+        if (op->num_words == 2 + (sizeof(name) + 3) / 4 &&
+            std::memcmp(w + 2, name, sizeof(name)) == 0)
+          f.glsl = id;
+        break;
+      }
       case spv::OpEntryPoint:
         if (f.entry)
           return SPV_REQUESTED_TERMINATION;
@@ -509,6 +518,8 @@ struct ValueLink {
     std::map<uint32_t, uint32_t> ids{{leaf.symbol, old.symbol},
                                      {leaf.result, old.result},
                                      {leaf.signature, old.signature}};
+    if (source_module.glsl && original.glsl)
+      ids.emplace(source_module.glsl, original.glsl);
     for (const auto &[key, id] : source_module.scalars)
       if (auto found = original.scalars.find(key); found != original.scalars.end())
         ids.emplace(id, found->second);

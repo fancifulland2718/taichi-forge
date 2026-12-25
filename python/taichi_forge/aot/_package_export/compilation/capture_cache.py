@@ -271,6 +271,25 @@ def _syntax(definition, memo, portable=False):
     return (digest, decisions), sorted(names.difference(locals_))
 
 
+class PriorValueSyntax(NamedTuple):
+    syntax: object
+    names: tuple
+
+    def previous_bindings(self, module, bindings):
+        # A proven scalar edit may introduce or remove a frontend namespace
+        # (e.g. x * x -> ti.sqrt(x)). Recheck the actual module object. New
+        # application globals, resources and user call edges remain ineligible.
+        prior = dict(bindings)
+        for name in set(self.names).symmetric_difference(prior):
+            if name in prior:
+                binding = prior.pop(name)
+            else:
+                binding = prior[name] = _binding(vars(sys.modules[module])[name])
+            if binding[0] != "module":
+                raise Unavailable("changed binding outside the frontend")
+        return sorted(prior.items())
+
+
 class PriorFormulaSyntax(NamedTuple):
     syntax: object
     added: set
@@ -360,7 +379,7 @@ def _source_facts(kernel, code, memo, component, owner, *, portable=False, prior
     previous = []
     for m, q, syntax, bindings, *rest in result:
         prior = prior_syntax.get((m, q), syntax)
-        if isinstance(prior, PriorFormulaSyntax):
+        if isinstance(prior, (PriorFormulaSyntax, PriorValueSyntax)):
             bindings = prior.previous_bindings(m, bindings)
             prior = prior.syntax
         previous.append((m, q, prior, bindings, *rest))

@@ -1014,6 +1014,14 @@ def other(x: ti.i32) -> ti.i32:
     export("recovered", edited + "\n# reload\n", ["left"], (35, 31, 26))
     again = edited.replace(formula, "x + y * x")
     export("again", again, ["invoke"], (23, 11, 26))
+    if dtype == "f32":
+        # Introduce a frontend module dependency, change its instruction,
+        # then remove the dependency. Import IDs differ between shaders.
+        root = again.replace("x + y * x", "ti.sqrt(x + y)")
+        export("root", root, ["invoke"], pytest.approx((5.0, 8 ** 0.5 - 3, 26.0), abs=1e-6))
+        absolute = root.replace("ti.sqrt(x + y)", "ti.abs(x - y)")
+        export("absolute", absolute, ["invoke"], (7, 3, 26))
+        export("plain", again, ["invoke"], (23, 11, 26))
     # A concurrent caller edit still requires that caller to be lowered.
     combined = source.replace("leaf(x, 2) + 2", "leaf(x, 2) + 4")
     export("combined", combined, ["invoke", "left"], (27, 19, 26))
