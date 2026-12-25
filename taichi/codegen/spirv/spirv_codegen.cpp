@@ -7844,6 +7844,9 @@ class TaskCodegen : public IRVisitor {
     }
     const auto &types = count > 1 ? dispatch : parameters;
     auto symbol = ir_->new_function(result, types);
+    if (compact_aot_ && !recursive && !function->backend_inline() &&
+        function->func_key.func_name.rfind("$ti.value.", 0) == 0)
+      ir_->debug_name(spv::OpName, symbol, function->func_key.func_name);
     auto arguments = ir_->start_function(symbol, result, types,
                                          function->backend_inline());
     if (recursive) {

@@ -2670,7 +2670,14 @@ class _Capture:
         if state is None:
             variant = function._next_real_function_variant_id
             function._next_real_function_variant_id += 1
-            key = core.FunctionKey(function.func.__name__, function.func_id, variant)
+            name = function.func.__name__
+            if (compilation is not None and compilation.capture_cache is not None
+                    and compilation.capture_cache.vulkan_values is not None
+                    and function.is_real_function and not function.classfunc and not function.template_slot_locations):
+                from ._package_export.compilation.vulkan_relink import value_symbol
+
+                name = value_symbol(function.func.__module__, function.func.__qualname__)
+            key = core.FunctionKey(name, function.func_id, variant)
             state = dict(key=key, compiling=True, recursive=False, captures=(), local_index=None,
                          definitions={(function, key.instance_id)})
             self._real_functions[identity] = state

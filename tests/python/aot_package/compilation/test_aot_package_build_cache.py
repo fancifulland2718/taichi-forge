@@ -1027,3 +1027,71 @@ def other(x: ti.i32) -> ti.i32:
         export("undeclared", dependent, [], ())
     declared = dependent.replace("offset = 4", "from typing import Final\noffset: Final[int] = 4")
     export("dependency", declared, ["left", "right"], (31, 23, 26))
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=True)
+def test_vulkan_relink_distinct_slots_with_identical_bodies(tmp_path, monkeypatch):
+    from taichi_forge.lang.kernel_impl import Kernel
+    from tests.python.aot_package.support.resources import _shader_bytes
+
+    ti.cfg.offline_cache_file_path = str(tmp_path / "native")
+    source = """import taichi_forge as ti
+@ti.real_func
+def leaf(x: ti.i32) -> ti.i32:
+    return x * 3 + 2
+@ti.real_func
+def other(x: ti.i32) -> ti.i32:
+    return x * 3 + 2
+@ti.real_func
+def chain(x: ti.i32) -> ti.i32:
+    return other(x) + leaf(x) * 2
+@ti.kernel
+def left(x: ti.i32) -> ti.i32:
+    return leaf(x) + other(x) * 3 + 2
+@ti.kernel
+def right(x: ti.i32) -> ti.i32:
+    return chain(x) - 3
+@ti.kernel
+def separate(x: ti.i32) -> ti.i32:
+    return x + 19
+"""
+    path = tmp_path / "src" / "distinct_slots.py"
+    path.parent.mkdir()
+    path.write_text(source, encoding="utf8")
+    monkeypatch.syspath_prepend(str(path.parent))
+    monkeypatch.delitem(sys.modules, "distinct_slots", raising=False)
+    module = importlib.import_module("distinct_slots")
+    generated = []
+    original = Kernel.materialize
+
+    def track(kernel, *args, **kwargs):
+        generated.append(kernel.func.__name__)
+        return original(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(Kernel, "materialize", track)
+
+    def export(label, text, expected, a, b):
+        path.write_text(text, encoding="utf8")
+        exec(compile(text, str(path), "exec"), vars(module))
+        generated.clear()
+        output = tmp_path / label
+        ti.aot.export_package(module, output, artifact_format="vulkan-spirv", build_cache=tmp_path / "cache")
+        assert sorted(generated) == expected
+        with Runtime("vulkan") as runtime, load_package(runtime, output) as lib:
+            assert lib.host.left(7) == a + 3 * b + 2
+            assert lib.host.right(7) == b + 2 * a - 3
+            assert lib.host.separate(7) == 26
+        with zipfile.ZipFile(output / "code.tcm") as archive:
+            for name in archive.namelist():
+                if name.endswith((".spv", ".spv.b4")):
+                    assert b"$ti.value." not in _shader_bytes(archive, name)
+        return (output / "code.tcm").read_bytes()
+
+    export("cold", source, ["left", "right", "separate"], 23, 23)
+    first = source.replace("3 + 2", "5 - 7", 1)
+    export("first", first, ["invoke"], 28, 23)
+    second = first.replace("x * 3 + 2", "x * 7 - 4")
+    export("second", second, ["invoke"], 28, 45)
+    both = second.replace("5 - 7", "2 + 1").replace("7 - 4", "4 - 9")
+    result = export("both", both, ["invoke", "invoke"], 15, 19)
+    assert export("comment", both + "\n# keep both edits\n", [], 15, 19) == result

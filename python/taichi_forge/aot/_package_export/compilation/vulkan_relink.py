@@ -1,54 +1,72 @@
-"""Relink a saved Vulkan caller when its sole typed value dependency changes."""
+"""Relink independent numeric functions without materializing their Vulkan callers."""
 
 from taichi_forge.aot._component import _definition
+from taichi_forge.lang._build_cache import value_digest
 from .capture_cache import _callable, _syntax
 from .helper_relink import _local_formula
 
 
-def _value_function(code):
+def value_symbol(module, qualified):
+    # The identity survives body edits, but two equal implementations in
+    # different lexical slots must remain independently replaceable.
+    return "$ti.value." + value_digest((module, qualified))
+
+
+def _eligible(function):
     from taichi_forge._lib import core
 
-    # The final SPIR-V contains no source names. Only a unique outlined
-    # dependency is unambiguous without shipping an additional symbol table.
-    refs = set(code.functions.values())
-    if len(refs) != 1 or code.methods:
-        return None
-    ref, = refs
-    wrapper = _callable(*ref[:2])
-    function = wrapper.func
-    if (not function.is_real_function or not function.arguments or function.template_slot_locations
-            or not function.return_type or len(function.return_type) != 1
-            or not isinstance(function.return_type[0], core.DataType)
-            or not all(isinstance(arg.annotation, core.DataType) for arg in function.arguments)
-            or not _local_formula(function)):
-        return None
-    return wrapper
+    return (function.is_real_function and not function.classfunc
+            and function.arguments and not function.template_slot_locations
+            and function.return_type and len(function.return_type) == 1
+            and isinstance(function.return_type[0], core.DataType)
+            and all(isinstance(arg.annotation, core.DataType) for arg in function.arguments)
+            and _local_formula(function))
 
 
 def observe(code, facts, syntax):
-    wrapper = _value_function(code)
-    if wrapper is not None:
-        facts["vulkan_value"] = _syntax(wrapper.func._definition, syntax)[0]
+    values = {}
+    for ref in sorted(set(code.functions.values())):
+        function = _callable(*ref[:2]).func
+        if _eligible(function):
+            values[value_symbol(*ref[:2])] = _syntax(function._definition, syntax)[0]
+    if values:
+        facts["vulkan_values"] = values
 
 
 def changes(code, facts, syntax):
-    previous = facts["vulkan_value"]
-    old, = set(code.functions.values())
-    wrapper = _callable(*old[:2])
-    current = _definition(wrapper)
-    if old == current:
+    # Collect the complete edit before rebinding any references. Unchanged
+    # functions can be callers or siblings with arbitrary resource contracts.
+    values = facts["vulkan_values"]
+    edits, previous = {}, {}
+    for old in set(code.functions.values()):
+        name = old[:2]
+        wrapper = _callable(*name)
+        current = _definition(wrapper)
+        if old == current:
+            continue
+        symbol = value_symbol(*name)
+        if symbol not in values or not _eligible(wrapper.func):
+            return None
+        previous[name] = values[symbol]
+        edits[old] = current
+    if not edits:
         return None
-    if _value_function(code) is None:
-        return None
-    # matches() will still check the signature, effective options, globals,
-    # caller syntax, resource declarations and lexical owner before compilation.
-    for key in code.functions:
-        code.functions[key] = current
+    # matches() checks the signature, effective options, globals, caller
+    # syntax and resources. The original native object remains the base for
+    # every edit, so retain earlier replacements in the same receipt.
+    objects = facts.setdefault("vulkan_objects", {})
+    for old in edits:
+        symbol = value_symbol(*old[:2])
+        function = _callable(*old[:2]).func
+        values[symbol] = _syntax(function._definition, syntax)[0]
+        objects[symbol] = ""
+    for key, ref in code.functions.items():
+        if ref in edits:
+            code.functions[key] = edits[ref]
     for row in facts["maps"]["functions"]:
-        row[-1] = list(current)
-    facts["vulkan_value"] = _syntax(wrapper.func._definition, syntax)[0]
-    facts["vulkan_object"] = ""
-    return {old[:2]: previous}, None
+        if tuple(row[-1]) in edits:
+            row[-1] = list(edits[tuple(row[-1])])
+    return previous, None
 
 
 def compile_value_function(helper, opt_level):
@@ -71,22 +89,25 @@ def compile_value_function(helper, opt_level):
 
 
 def restore(builder, symbol, native, code, facts, compiled):
-    key = facts["vulkan_object"]
-    link = builder._relink_vulkan_value_function
-    if key and link(symbol, native, None, key):
-        return True
-    wrapper = _value_function(code)
-    if wrapper is None:
+    keys = facts["vulkan_objects"]
+    refs = {value_symbol(*ref[:2]): ref for ref in code.functions.values()}
+    if not keys or not keys.keys() <= refs.keys() or not keys.keys() <= facts["vulkan_values"].keys():
         return False
-    variant = wrapper, code.kernel.opt_level
-    if variant not in compiled:
-        try:
-            compiled[variant] = compile_value_function(*variant)
-        except (RuntimeError, SyntaxError, TypeError, ValueError):
-            # The transient argument struct may be unavailable for this ABI.
-            # The ordinary caller is still the authority on compilability.
-            compiled[variant] = None
-    if compiled[variant] is None:
+
+    def resolve(name):
+        wrapper = _callable(*refs[name][:2])
+        variant = wrapper, code.kernel.opt_level
+        if variant not in compiled:
+            try:
+                compiled[variant] = compile_value_function(*variant)
+            except (RuntimeError, SyntaxError, TypeError, ValueError):
+                # A transient argument struct may be unavailable for this
+                # ABI. Ordinary entry compilation remains authoritative.
+                compiled[variant] = None
+        return compiled[variant]
+
+    linked = builder._relink_vulkan_value_functions(symbol, native, resolve, keys)
+    if not linked:
         return False
-    facts["vulkan_object"] = link(symbol, native, compiled[variant], "")
-    return bool(facts["vulkan_object"])
+    facts["vulkan_objects"] = linked
+    return True

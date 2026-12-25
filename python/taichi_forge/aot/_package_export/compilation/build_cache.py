@@ -477,7 +477,9 @@ class PackageBuildCache:
         self.objects_enabled = impl.current_cfg().offline_cache and (
             arch in (core.x64, core.arm64, core.vulkan) or artifact_format == "unified-bc-library"
         )
-        self.vulkan_values = {} if arch == core.vulkan and artifact_format != "unified-bc-library" else None
+        self.vulkan_values = (
+            {} if self.objects_enabled and arch == core.vulkan and artifact_format != "unified-bc-library" else None
+        )
         self.build_settings = dict(
             config=core._build_cache_config_key(impl.current_cfg(), impl.get_runtime().prog.get_device_caps(), True),
             option_sources=core._get_compile_option_sources(impl.current_cfg()),
@@ -948,6 +950,8 @@ class PackageBuildCache:
                 if record["digest"] != _capture_digest(scope.key, symbol, compressed):
                     continue
                 native, entry, facts = json.loads(zlib.decompress(compressed))
+                if "vulkan_object" in facts:
+                    continue  # An older receipt names a replacement without a lexical symbol.
                 entry = _map_entry_layouts(entry, self._load_layout)
                 facts = _map_layout_facts(facts, self._load_layout)
                 key = kernel.func, "component_" + str(len(kernel._component_candidates)), kernel.autodiff_mode
@@ -961,7 +965,7 @@ class PackageBuildCache:
                 fixed_bindings = {} if code.fixed_groups else None
                 changes = (self.relinker.changes(facts, code, (component, owner, signature, layouts))
                            if self.relinker else None)
-                if self.vulkan_values is not None and "vulkan_value" in facts:
+                if self.vulkan_values is not None and "vulkan_values" in facts:
                     from . import vulkan_relink
 
                     changes = vulkan_relink.changes(code, facts, self.capture_syntax)
@@ -1022,11 +1026,11 @@ class PackageBuildCache:
                         native = json.dumps(obj, separators=(",", ":"))
                         if not allocation_updates:
                             code._package_relinked_capture_digest = record["digest"]
-                    if "vulkan_object" not in facts:
+                    if "vulkan_objects" not in facts:
                         record = self._capture_record(scope.key, symbol, native, entry, facts)
-                relinked = "vulkan_object" in facts
+                relinked = "vulkan_objects" in facts
                 if relinked:
-                    if self.vulkan_values is None or "vulkan_value" not in facts:
+                    if self.vulkan_values is None or "vulkan_values" not in facts:
                         continue
                     if not vulkan_relink.restore(module._aot_builder, symbol, native, code, facts, self.vulkan_values):
                         continue

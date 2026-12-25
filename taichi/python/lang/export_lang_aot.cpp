@@ -118,13 +118,15 @@ void bind_aot(py::module &m) {
         return std::string{};
       })
 #ifdef TI_WITH_VULKAN
-      .def("_relink_vulkan_value_function",
+      .def("_relink_vulkan_value_functions",
            [](AotModuleBuilder &builder, const std::string &name,
-              const std::string &key, Kernel *source, std::string value_key) {
+              const std::string &key, const gfx::AotModuleBuilderImpl::ResolveValue &resolve,
+              std::map<std::string, std::string> keys) {
              auto *gfx = dynamic_cast<gfx::AotModuleBuilderImpl *>(&builder);
-             if (gfx && gfx->restore_build_object(name, key, source, &value_key))
-               return value_key;
-             return std::string{};
+             if (gfx && !keys.empty() &&
+                 gfx->restore_build_object(name, key, resolve, &keys))
+               return keys;
+             return decltype(keys){};
            })
 #endif
       .def("_restore_build_object", [](AotModuleBuilder &builder, const std::string &name, const std::string &key) {

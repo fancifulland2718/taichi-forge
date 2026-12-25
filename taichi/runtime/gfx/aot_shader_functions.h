@@ -1,7 +1,9 @@
 #pragma once
 
+#include <map>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "taichi/runtime/gfx/aot_utils.h"
 
@@ -18,7 +20,10 @@ uint32_t write_aot_shaders(const std::string &directory,
                            bool share_declarations,
                            ShaderFunctionRefs &result);
 
-bool relink_aot_value_function(std::vector<uint32_t> &shader,
-                               const std::vector<uint32_t> &source);
+void strip_value_symbols(std::vector<uint32_t> &shader);
+
+using ValueShaders = std::map<std::string, const std::vector<uint32_t> *>;
+bool relink_aot_value_functions(std::vector<std::vector<uint32_t>> &tasks,
+                                const ValueShaders &sources);
 
 }  // namespace taichi::lang::gfx
