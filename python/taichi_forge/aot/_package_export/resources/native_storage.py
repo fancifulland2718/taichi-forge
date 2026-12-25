@@ -47,6 +47,22 @@ def read_node(statement, nodes, dimension, qualified, fail):
     return name
 
 
+def placement_matches(shape, placement):
+    """Compare symbolic axes structurally and constant axes by their exact extent."""
+    from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
+
+    if len(shape) != len(placement):
+        return False
+    for extent, expected in zip(shape, placement):
+        actual = extent.expression
+        if actual == expected:
+            continue
+        if (extent_dependencies(actual) or extent_dependencies(expected)
+                or evaluate_extent(actual, None) != evaluate_extent(expected, None)):
+            return False
+    return True
+
+
 def projected_assignment(statement, schema, runtime_name):
     if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
         return None
@@ -73,7 +89,7 @@ def projected_assignment(statement, schema, runtime_name):
 
 def create_nodes(builder, chain, dimension):
     from taichi_forge.lang.impl import index_nd
-    from taichi_forge_runtime._dimensions import evaluate_extent
+    from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
 
     nodes = {}
     params = []
@@ -87,7 +103,7 @@ def create_nodes(builder, chain, dimension):
             if not 0 < size <= 2**31 - 1:
                 raise ValueError("Sparse SNode axis must be a positive i32 extent")
             sizes.append(size)
-            if expr[0] != "const":
+            if extent_dependencies(expr):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
@@ -111,7 +127,20 @@ def register_tree(module, builder, chain, construction, witness_scope, group, gu
     package, owner_name, path = witness_scope
     owner_type = package + "." + owner_name
     key = json.dumps([owner_type, list(path), group, sorted(guards.items())], separators=(",", ":"))
-    slot = module._aot_builder._declare_unified_storage(root, parameters, key)
+    if module._artifact_format == "unified-bc-library":
+        slot = module._aot_builder._declare_unified_storage(root, parameters, key)
+    else:
+        from taichi_forge import vulkan
+        from taichi_forge.aot._package import PackageExportError
+
+        if module._arch != vulkan or parameters:
+            raise PackageExportError(
+                "Use unified-bc-library for symbolic sparse placement. "
+                "Vulkan SPIR-V packages require constant sparse SNode extents."
+            )
+        # SPIR-V already carries the tree recipes and physical layout.
+        # Slots group accessors and numerical entries, independent of tree IDs.
+        slot = len(registry)
     paths = {}
 
     def visit(node, path):

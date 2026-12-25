@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge_runtime.aot import Runtime, load_package
+from taichi_forge_runtime.aot import AotError, Runtime, load_package
 
 from tests import test_utils
 from tests.python.aot_package.support.fixtures import _source_package
@@ -121,6 +121,116 @@ def test_pointer_bitmasked_groups_preserve_optional_placement_and_field_io(tmp_p
         assert models[1].sum_active() == 29.
         models[1].clear()
         assert models[1].sum_active() == 0.
+
+
+_SPARSE_HELPER = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, diagnostics):
+        self.diagnostics = diagnostics
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("diagnostics", choices=(False, True))
+        self.pointer = ti.root.pointer(ti.ij, (3, 5))
+        self.cells = self.pointer.bitmasked(ti.ij, 2)
+        scope.grid = scope.struct_field(dict(mass=ti.f32, vel=ti.types.vector(2, ti.f32)),
+                                        shape=(6, 10), placement=self.cells)
+        if self.diagnostics:
+            scope.extra = scope.field(ti.f32, shape=(6, 10), placement=self.cells)
+
+    @ti.real_func
+    def store(self, i: ti.i32, j: ti.i32, value: ti.f32):
+        self.grid[i, j].mass += value
+        self.grid[i, j].vel = ti.Vector([value, -value])
+        if ti.static(self.diagnostics):
+            self.extra[i, j] = 2.0
+
+    @ti.kernel
+    def write(self, i: ti.i32, j: ti.i32, value: ti.f32):
+        self.store(i, j, value)
+
+    @ti.kernel
+    def total(self) -> ti.f32:
+        result = 0.0
+        for i, j in self.grid.mass:
+            result += self.grid[i, j].mass
+            if ti.static(self.diagnostics):
+                result += self.extra[i, j]
+        return result
+
+    def clear(self):
+        self.pointer.deactivate_all()
+
+    def append_clear(self, builder):
+        self.pointer.deactivate_all(builder=builder)
+"""
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_fixed_sparse_instances(tmp_path, monkeypatch):
+    definitions = _source_package(tmp_path, monkeypatch, _SPARSE_HELPER)
+    sdk = tmp_path / "fixed"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    group = manifest["native_storage_groups"]["definition_fixture.model.Model:pointer"]
+    assert not group["dimensions"]
+    assert len(group["slots"]) == 2
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        with code._module.snode_instance() as state:
+            assert {entry["code_tree"] for entry in state.info} == {0, 1}
+            assert len({entry["state_tree"] for entry in state.info}) == 2
+        first, second = [slot["members"]["grid.mass"]["read"] for slot in group["slots"]]
+        with pytest.raises(AotError, match="Unknown SNode instance entry"):
+            code._module._bind_native_storage(["missing_accessor"])
+        with pytest.raises(AotError, match="distinct tree"):
+            code._module._bind_native_storage([first, first])
+        with closing(code._module._bind_native_storage([first])) as view:
+            with pytest.raises(AotError, match="unbound SNode tree"):
+                view.kernel(second)
+        left, right, extra = [code.host.Model(flag) for flag in (False, False, True)]
+        for model, value in ((left, 4), (right, 7), (extra, 11)):
+            model.write(5, 9, float(value))
+            np.testing.assert_array_equal(model.grid.vel.to_numpy()[5, 9], [value, -value])
+        assert (left.total(), right.total(), extra.total()) == (4, 7, 13)
+        right.grid.mass.from_numpy(np.full((6, 10), 19.0, np.float32))
+        assert right.total() == 19
+        builder = code.graph_builder()
+        left.append_clear(builder)
+        with closing(builder.compile()) as graph:
+            graph.run({})
+        assert (left.total(), right.total(), extra.total()) == (0, 19, 13)
+        extra.clear()
+        left.write(1, 1, 3.0)
+        assert (left.total(), right.total(), extra.total()) == (3, 19, 0)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_rejects_mismatched_sparse_axes(tmp_path, monkeypatch):
+    source = _SPARSE_HELPER.replace("shape=(6, 10)", "shape=(5, 12)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="Sparse Field shape"):
+        ti.aot.export_package(definitions, tmp_path / "invalid", artifact_format="vulkan-spirv")
+    assert not (tmp_path / "invalid").exists()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch):
+    source = _SPARSE_HELPER.replace("self, diagnostics", "self, rows, diagnostics").replace(
+        "self.pointer = ti.root.pointer(ti.ij, (3, 5))",
+        'self.rows = rows\n        scope.dim("rows")\n        self.pointer = ti.root.pointer(ti.ij, (self.rows, 5))',
+    ).replace("shape=(6, 10)", "shape=(self.rows * 2, 10)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "symbolic"
+    with pytest.raises(ti.aot.PackageExportError, match="constant sparse SNode extents"):
+        ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    assert not sdk.exists()
+    ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format="unified-bc-library")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        left, right = code.host.Model(3, False), code.host.Model(5, True)
+        left.write(5, 9, 4.0)
+        right.write(9, 9, 7.0)
+        assert (left.total(), right.total()) == (4, 9)
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

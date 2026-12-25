@@ -1796,9 +1796,22 @@ TiAotModule ti_bind_unified_snode_module_ext(TiRuntime runtime, TiAotModule modu
   if (!rt.owns_module(owner))
     throw MemoryBindingError("Storage instance requires a live module in this runtime");
   auto *unified = dynamic_cast<capi::UnifiedModule *>(&owner->get());
-  if (!unified)
-    throw MemoryBindingError("Storage specialization requires a unified module");
   auto specification = liong::json::parse_complete(std::string(description, description_size));
+  if (!unified) {
+#ifdef TI_WITH_VULKAN
+    if (rt.arch == taichi::Arch::vulkan && specification.is_arr()) {
+      std::vector<std::string> accessors;
+      for (const auto &item : specification.elems()) {
+        if (!item.is_str())
+          throw MemoryBindingError("Expected a sparse field accessor name");
+        accessors.push_back(static_cast<const std::string &>(item));
+      }
+      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors);
+      return reinterpret_cast<TiAotModule>(new AotModule(rt, std::move(view)));
+    }
+#endif
+    throw MemoryBindingError("Storage specialization requires a unified module");
+  }
   capi::TreeDimensions dimensions;
   for (const auto &[key, axes] : specification.fields()) {
     size_t end;

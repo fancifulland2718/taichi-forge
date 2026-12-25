@@ -2184,7 +2184,7 @@ def scope_declarations(
         # preparation passes must still validate every allocation and use.
         return finish({name: item for name, item in declarations.items() if item["kind"] == "static"})
 
-    from .native_storage import owner_member, read_node
+    from .native_storage import owner_member, placement_matches, read_node
 
     storage_nodes = {}
     conditional_fields = set()
@@ -2934,7 +2934,7 @@ def scope_declarations(
             sparse = storage_nodes.get(owner_member(placement_node))
             if sparse is not None:
                 if (order is not None or order_policy is not None or layout == "SOA"
-                        or shape_policy or tuple(extent.expression for extent in shape) != sparse["shape"]):
+                        or shape_policy or not placement_matches(shape, sparse["shape"])):
                     fail(module, call, "Sparse Field shape must retain its native placement dimension relations")
                 group = sparse["group"]
             elif placement_node is not None:

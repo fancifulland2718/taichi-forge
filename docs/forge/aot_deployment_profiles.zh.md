@@ -199,7 +199,14 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 转成显式参数。启用 Vulkan 稀疏支持时，普通 JIT 和低层 `ti.aot.Module` 的
 真实函数可以读写 pointer 和 bitmasked Field，查询、激活或停用单元。
 嵌套调用的拓扑变更会使相关的缓存列表失效。稀疏遍历仍由 kernel 发起。
-定义包的模型声明、动态列表追加和哈希节点不在此范围内。
+
+定义包可以通过 `ResourceScope` 把模型字段放在 pointer 或其 bitmasked 子节点上。
+`vulkan-spirv` 要求稀疏树各轴尺寸在导出时已确定。字段形状按轴校验，
+例如 `(3, 5)` 的 pointer 下接每轴长度为 2 的 bitmasked 节点，字段形状应为
+`(6, 10)`。每个模型根据可选字段选择自己的布局，独立管理活跃单元和数值。
+运行时利用字段读取入口定位树，按需为数值入口绑定实例，多个实例共享已特化的代码。
+若树的轴长取决于模型维度，使用 `unified-bc-library` 在 Vulkan 上按实例构造布局。
+专用包会在导出时拒绝这类声明。动态列表追加和哈希节点仍不支持。
 
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用

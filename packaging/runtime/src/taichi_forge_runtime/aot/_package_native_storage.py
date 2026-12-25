@@ -43,7 +43,21 @@ class NativeStorage:
                     symbol: evaluate_extent(fact["expression"], lambda key: path_value(self.owner, fact["paths"][key]))
                     for symbol, fact in spec["dimensions"].items()
                 }
-            view = self.package._module._bind_native_storage(dimensions)
+            unified = self.package._manifest.get("artifact_format") == "unified-bc-library"
+            if self.package.runtime.arch == "vulkan" and not unified:
+                # A read accessor identifies exactly one tree in SPIR-V kernel
+                # metadata. The native module resolves the actual tree IDs.
+                if any(dimensions.values()):
+                    raise ValueError("SPIR-V storage cannot rebind sparse SNode extents")
+                bindings = []
+                for layout in layouts.values():
+                    field = next(iter(layout["members"].values()), None)
+                    if not field or not field.get("read"):
+                        raise ValueError("Missing SPIR-V storage field accessor")
+                    bindings.append(field["read"])
+            else:
+                bindings = dimensions
+            view = self.package._module._bind_native_storage(bindings)
             self.package._native_views.add(view)
             self.layouts = layouts
             self.module = view
