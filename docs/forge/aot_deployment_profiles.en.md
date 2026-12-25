@@ -229,11 +229,21 @@ inside loops, mutual recursion, and work after a recursive call such as
 `return n + sum_to(n - 1)` are outside this subset.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
-export can turn declared model resources into explicit arguments. Static
-`SharedArray` storage belongs to the calling workgroup and counts against
-the task budget. Every lane must reach workgroup barriers in the same order.
-Keep parallel dispatch in the kernel and model-sized shared allocations
-in its parallel range. Sparse topology mutation is outside this subset.
+export can turn declared model resources into explicit arguments. Sparse
+topology mutation is outside this subset.
+
+In a `vulkan-spirv` package, a parallel kernel range can call a
+`@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or
+through another helper. The shape can be fixed or use immutable model
+dimensions such as `(2, self.scratch + 1)`. Produce traces the extent through
+each call to the entry's scalar arguments. Prepare evaluates it per instance
+and checks the device's shared memory limit. Repeated calls to the same
+specialization in one shader share one allocation per declaration. Each
+entry assigns its own allocation IDs.
+
+All lanes must reach workgroup barriers in the same order. Keep parallel
+dispatch in the kernel. Model-sized allocations exclude serial callers,
+lane-dependent extents and recursive calls through the allocating helper.
 
 Produce shares equal ABI and dispatch records, instruction-aligned declarations
 and ordered lists of shader fragments within that package. Each task retains
