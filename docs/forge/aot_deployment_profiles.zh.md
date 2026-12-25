@@ -206,7 +206,8 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 
 普通 Vulkan JIT 可以在真实函数中访问稠密 Field。导出时可以把已声明的模型资源
 转成显式参数。启用 Vulkan 稀疏支持时，普通 JIT 和低层 `ti.aot.Module` 的
-真实函数可以读写 pointer 和 bitmasked Field，查询、激活或停用单元。
+真实函数可以读写 pointer、bitmasked、hash 和 dynamic 字段，查询或变更哈希项的
+活跃状态，向动态列表追加元素、查询长度或清空列表。
 嵌套调用的拓扑变更会使相关的缓存列表失效。稀疏遍历仍由 kernel 发起。
 
 定义包可以通过 `ResourceScope` 把模型字段放在 pointer 或其 bitmasked 子节点上。
@@ -235,7 +236,15 @@ Produce 可以编译接收值和完整 ndarray 参数的 `@ti.real_func`。函�
 子块尺寸可变时，每层另用两个 4 字节整数记录单元数和对齐后的块步长，绑定时一次写入。
 每块的活跃掩码按每 32 个单元一个字向上取整，停用 pointer 时清除整块内容。
 该路径要求独立的确定性槽位分配和零值单元。轴长必须为正，分配须满足着色器
-寻址及设备缓冲区限制。动态列表追加和哈希节点仍不支持。
+寻址及设备缓冲区限制。
+
+`vulkan-spirv` 也允许直接在根 bitmasked 节点、固定容量哈希表或动态列表上放置字段。
+例如，`self.table = ti.root.hash(ti.i, 64, capacity=8)` 对应形状为 `(64,)` 的字段，
+`self.queue = ti.root.dynamic(ti.i, 16, chunk_size=4)` 对应形状为 `(16,)` 的字段。
+这些节点的轴长可以使用常量或 `scope.static` 的正整数选项，容量参数使用数值字面量。
+各实例独立维护列表长度和哈希表占用情况。即使没有直接索引字段，
+`ti.append(self.queue, [], value)` 和 `ti.length(self.queue, [])` 也会绑定所属字段组。
+超出容量时同步会报告错误。`deactivate_all()` 可在录制的 Graph 中重放。
 
 在 `vulkan-spirv` 包中，kernel 的并行循环可以直接或间接调用声明
 `ti.simt.block.SharedArray` 的 `@ti.real_func`。除了固定尺寸，函数还可以用

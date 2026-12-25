@@ -265,9 +265,10 @@ chooses the backend lowering.
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan
 sparse support enabled, ordinary JIT and low-level `ti.aot.Module` real functions
-can read and write pointer and bitmasked fields, query activity, and activate
-or deactivate cells. Changes in nested calls invalidate affected cached lists.
-The kernel still owns sparse traversal.
+can access pointer, bitmasked, hash and dynamic fields. They can query and
+change activity on hash entries, append to a dynamic list, read its length
+and clear it. Changes in nested calls invalidate affected cached lists. The
+kernel still owns sparse traversal.
 
 Definition packages can place model fields on a pointer node or its
 bitmasked child through `ResourceScope`. A `vulkan-spirv` package can use
@@ -309,7 +310,18 @@ Binding writes these values once. Each block has one mask word per group
 of up to 32 cells. Pointer deactivation clears the whole block.
 This layout requires an independent pool with deterministic slots and an
 ambient zero cell. Extents must be positive and fit shader addressing and
-device buffer limits. Dynamic list appends and hash nodes remain unsupported.
+device buffer limits.
+
+A `vulkan-spirv` package can also place fields directly on a root bitmasked
+node, a fixed-capacity hash table or a dynamic list. For example, use
+`self.table = ti.root.hash(ti.i, 64, capacity=8)` with a field of shape
+`(64,)`, or `self.queue = ti.root.dynamic(ti.i, 16, chunk_size=4)` with a
+field of shape `(16,)`. Use constants or positive integer `scope.static`
+choices for these extents and numeric literals for capacity options.
+The list length and hash occupancy are instance state. Calling
+`ti.append(self.queue, [], value)` or `ti.length(self.queue, [])` captures
+the owning field group even without indexing a field. Synchronization
+reports overflow. `deactivate_all()` also works in recorded graphs.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

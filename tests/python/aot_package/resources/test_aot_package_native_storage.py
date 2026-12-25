@@ -810,6 +810,161 @@ def test_package_vulkan_real_function_nested_dynamic_blocks(tmp_path, monkeypatc
             assert model.total() == 7
 
 
+_LIST_AND_HASH = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self):
+        scope = ti.experimental.ResourceScope(self)
+        self.table = ti.root.hash(ti.i, 64, capacity=8)
+        scope.items = scope.field(ti.i32, shape=(64,), placement=self.table)
+        self.queue = ti.root.dynamic(ti.i, 16, chunk_size=4)
+        scope.values = scope.field(ti.i32, shape=(16,), placement=self.queue)
+
+    @ti.real_func
+    def put(self, key: ti.i32, value: ti.i32):
+        self.items[key] += value
+        ti.append(self.queue, [], value)
+
+    @ti.kernel
+    def push(self, key: ti.i32, value: ti.i32):
+        self.put(key, value)
+
+    @ti.real_func
+    def length(self) -> ti.i32:
+        return ti.length(self.queue, [])
+
+    @ti.kernel
+    def total(self) -> ti.i32:
+        s = 0
+        for i in self.items:
+            s += self.items[i] * (i + 1)
+        for j in self.values:
+            s += self.values[j] * (j + 1)
+        return s + 1000 * self.length()
+
+    @ti.real_func
+    def drop(self, key: ti.i32):
+        if ti.is_active(self.table, key):
+            ti.deactivate(self.table, key)
+
+    @ti.kernel
+    def erase(self, key: ti.i32):
+        self.drop(key)
+
+    def append_clear(self, builder):
+        self.table.deactivate_all(builder=builder)
+        self.queue.deactivate_all(builder=builder)
+
+    def clear(self):
+        self.table.deactivate_all()
+        self.queue.deactivate_all()
+"""
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_list_and_hash(tmp_path, monkeypatch):
+    definitions = _source_package(tmp_path, monkeypatch, _LIST_AND_HASH)
+    sdk = tmp_path / "list_hash"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        first, second = code.host.Model(), code.host.Model()
+        first.push(3, 2)
+        second.push(31, 6)
+        first.push(13, 4)
+        first.push(3, 7)
+        assert (first.total(), second.total()) == (3123, 1198)
+        np.testing.assert_array_equal(first.values.to_numpy(), [2, 4, 7] + [0] * 13)
+        table = np.zeros(64, np.int32)
+        table[3], table[13] = 9, 4
+        np.testing.assert_array_equal(first.items.to_numpy(), table)
+        first.erase(13)
+        assert first.total() == 3067
+        first.clear()
+        assert (first.total(), second.total()) == (0, 1198)
+        builder = code.graph_builder()
+        second.append_clear(builder)
+        with closing(builder.compile()) as graph:
+            for _ in range(2):
+                graph.run({})
+                assert second.total() == 0
+                second.push(31, 6)
+                assert second.total() == 1198
+                assert first.total() == 0
+
+
+@pytest.mark.parametrize("kind", ["hash", "dynamic"])
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_list_and_hash_overflow(tmp_path, monkeypatch, kind):
+    definitions = _source_package(tmp_path, monkeypatch, _LIST_AND_HASH)
+    sdk = tmp_path / "bounded"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        model = code.host.Model()
+        capacity = 8 if kind == "hash" else 16
+        for i in range(capacity):
+            model.push(i if kind == "hash" else 0, 1)
+        runtime.wait()
+        reason = "Hash SNode table overflow" if kind == "hash" else "Dynamic SNode capacity overflow"
+        with pytest.raises(AotError, match=reason):
+            model.push(10, 1)
+            runtime.wait()
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_list_and_bitmasked_choices(tmp_path, monkeypatch):
+    source = """
+import taichi_forge as ti
+
+@ti.data_oriented
+class Model:
+    def __init__(self, size):
+        self.size = size
+        scope = ti.experimental.ResourceScope(self)
+        scope.static("size", choices=(4, 33))
+        self.mask = ti.root.bitmasked(ti.i, self.size)
+        scope.seen = scope.field(ti.i32, shape=(self.size,), placement=self.mask)
+        self.queue = ti.root.dynamic(ti.i, self.size, 2)
+        scope.values = scope.field(ti.i32, shape=(self.size,), placement=self.queue)
+
+    @ti.real_func
+    def enqueue(self, value: ti.i32):
+        ti.append(self.queue, [], value)
+
+    @ti.kernel
+    def push(self, value: ti.i32):
+        self.seen[value] += 1
+        self.enqueue(value)
+
+    @ti.kernel
+    def count(self) -> ti.i32:
+        return ti.length(self.queue, [])
+
+    def clear(self):
+        self.mask.deactivate_all()
+        self.queue.deactivate_all()
+"""
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    sdk = tmp_path / "bounded_choices"
+    ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        small, large = code.host.Model(4), code.host.Model(33)
+        small.push(3)
+        large.push(32)
+        large.push(0)
+        assert (small.count(), large.count()) == (1, 2)
+        np.testing.assert_array_equal(large.values.to_numpy(), [32] + [0] * 32)
+        np.testing.assert_array_equal(large.seen.to_numpy(), [1] + [0] * 31 + [1])
+        large.clear()
+        assert (small.count(), large.count()) == (1, 0)
+        assert not large.seen.to_numpy().any()
+        np.testing.assert_array_equal(small.seen.to_numpy(), [0, 0, 0, 1])
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_incremental_sparse_storage_reuses_only_matching_layouts(tmp_path, monkeypatch):
     path = tmp_path / "sparse_edits.py"

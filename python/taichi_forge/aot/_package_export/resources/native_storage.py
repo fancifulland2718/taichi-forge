@@ -1,4 +1,4 @@
-"""Project declared pointer/bitmasked placement through normal SNode construction."""
+"""Project sparse field placement through normal SNode construction."""
 
 import ast
 
@@ -16,18 +16,33 @@ def read_node(statement, nodes, dimension, qualified, fail):
     if name is None:
         return None
     call = statement.value
-    if qualified(call.func) == "root.pointer":
-        operation, parent = "pointer", None
+    root = qualified(call.func)
+    if root in ("root.pointer", "root.dynamic", "root.hash", "root.bitmasked"):
+        operation, parent = root.split(".")[1], None
     elif (isinstance(call.func, ast.Attribute) and call.func.attr == "bitmasked"
           and owner_member(call.func.value) in nodes):
         operation, parent = "bitmasked", owner_member(call.func.value)
     else:
         return None
-    if name in nodes or len(call.args) != 2 or call.keywords:
+    if name in nodes or not (len(call.args) == 2 or (operation == "dynamic" and len(call.args) == 3)):
         fail(call, "Sparse SNode construction requires a unique named owner member and explicit axes and extents")
+    allowed = {"dynamic": {"chunk_size"}, "hash": {"capacity", "max_active", "expected_active", "hash_load_factor"}}
+    options = {}
+    arguments = [(option.arg, option.value) for option in call.keywords]
+    if len(call.args) == 3:
+        arguments.append(("chunk_size", call.args[2]))
+    for key, value in arguments:
+        if key not in allowed.get(operation, ()) or key in options:
+            fail(value, "Unexpected sparse SNode option")
+        types = (int, float) if key == "hash_load_factor" else (int,)
+        if not isinstance(value, ast.Constant) or type(value.value) not in types or value.value <= 0:
+            fail(value, f"Sparse SNode {key} requires a positive numeric literal")
+        options[key] = value.value
     axes = qualified(call.args[0])
     if axes not in ("i", "ij", "ijk", "ijkl"):
         fail(call.args[0], "Sparse SNode axes must be canonical and ordered")
+    if operation == "dynamic" and axes != "i":
+        fail(call, "A root dynamic list requires the single axis ti.i")
     extent = dimension(call.args[1])
     parts = extent if isinstance(extent, tuple) else (extent,) * len(axes)
     if len(parts) != len(axes) or any(not hasattr(value, "expression") for value in parts):
@@ -38,11 +53,13 @@ def read_node(statement, nodes, dimension, qualified, fail):
         chain = ()
     else:
         if axes != nodes[parent]["axes"]:
-            fail(call, "Bitmasked SNode axes must match the parent pointer axes")
+            fail(call, "Bitmasked SNode axes must match the parent axes")
         shape = tuple(("mul", a, b) for a, b in zip(nodes[parent]["shape"], local))
         chain = nodes[parent]["chain"]
     node = dict(attribute=name, op=operation, parent=parent, axes=axes,
                 shape_expressions=local, declaration=[statement.lineno, statement.col_offset])
+    if options:
+        node["options"] = options
     nodes[name] = dict(shape=shape, group=chain[0]["attribute"] if chain else name, axes=axes, chain=(*chain, node))
     return name
 
@@ -108,7 +125,14 @@ def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
                 name = f"n{len(nodes)}_axis{axis}"
                 names.append((axis, name))
                 expressions[name] = expr
-        native = getattr(native, record["op"])(index_nd(len(sizes)), tuple(sizes))
+        if chain[0]["op"] != "pointer" and (not vulkan_spirv or names):
+            from taichi_forge.aot._package import PackageExportError
+
+            raise PackageExportError(
+                "Hash, dynamic and root bitmasked placement requires vulkan-spirv with constant or scope.static extents"
+            )
+        size = sizes[0] if record["op"] == "dynamic" else tuple(sizes)
+        native = getattr(native, record["op"])(index_nd(len(sizes)), size, **record.get("options", {}))
         if vulkan_spirv and names:
             native.ptr._declare_vulkan_runtime_axes(sum(1 << axis for axis, _ in names))
         nodes[record["attribute"]] = native

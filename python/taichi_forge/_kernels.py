@@ -719,8 +719,13 @@ def snode_deactivate_pair(parent: template(), child: template()):
 
 @kernel
 def snode_deactivate_dynamic(b: template()):
-    for I in grouped(b.parent()):
-        deactivate(b, I)
+    # A root list has one container. Iterating its Python root proxy
+    # would capture the default tree even for an independent FieldsBuilder.
+    if static(len(b.parent().shape) == 0):
+        deactivate(b, [])
+    else:
+        for I in grouped(b.parent()):
+            deactivate(b, I)
 
 
 @kernel

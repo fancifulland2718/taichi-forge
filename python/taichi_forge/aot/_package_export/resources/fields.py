@@ -190,6 +190,7 @@ def construct_fields(
         _ConditionalModelTensorField,
         _ConditionalRecord,
         _ModelTensorField,
+        _PlacementNode,
     )
     from taichi_forge_runtime._dimensions import evaluate_extent
     from ..owners.records import read_member, write_member
@@ -573,6 +574,17 @@ def construct_fields(
 
             if item.get("storage_nodes"):
                 from taichi_forge_runtime._dimensions import extent_dependencies
+
+                # Keep a path, never a live SNode or a witness tree ID.
+                field_path = (name,)
+                if item.get("struct_field"):
+                    field_path += (next(iter(value.field_dict)),)
+                for depth, level in enumerate(reversed(item["storage_nodes"]), 1):
+                    attribute = level["attribute"]
+                    if attribute in schema:
+                        raise ValueError(f"Storage node {attribute!r} conflicts with an owner declaration")
+                    if attribute not in vars(owner):
+                        setattr(owner, attribute, _PlacementNode(field_path, depth))
 
                 # Keep finite layout choices static. Only instance-dependent
                 # dimensions need a runtime capture when code reads .shape.

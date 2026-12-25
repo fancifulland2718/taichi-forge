@@ -947,6 +947,14 @@ class _ResourceTemplate:
 
 
 @dataclass(frozen=True)
+class _PlacementNode:
+    """An owner-local path to a declared field and its named ancestor."""
+
+    field_path: tuple
+    depth: int
+
+
+@dataclass(frozen=True)
 class _StaticTemplate:
     slot: tuple
     value: object
@@ -1329,9 +1337,13 @@ def _fixed_snode_group(component, owner, group):
         members[name] = nodes
     paths = {}
 
+    supported = {core.SNodeType.root, core.SNodeType.dense, core.SNodeType.pointer,
+                 core.SNodeType.bitmasked, core.SNodeType.place}
+    if impl.current_cfg().arch == core.vulkan:
+        supported.update((core.SNodeType.hash, core.SNodeType.dynamic))
+
     def visit(node, path):
-        if node.type not in (core.SNodeType.root, core.SNodeType.dense, core.SNodeType.pointer,
-                             core.SNodeType.bitmasked, core.SNodeType.place):
+        if node.type not in supported:
             raise TaichiCompilationError(f"Fixed component SNode type {node.type} is not qualified at {path}")
         paths[node.id] = path
         for index in range(node.get_num_ch()):
@@ -2770,16 +2782,18 @@ class _Capture:
         if not isinstance(value, _ResourceTemplate):
             return value
         self.resource_templates[value.slot] = value.name if value.snode_depth is None else (value.name, value.snode_depth)
-        path = self.component._paths[value.name]
+        return self._capture_resource(ctx, self.component._paths[value.name], value.snode_depth)
+
+    def _capture_resource(self, ctx, path, snode_depth):
         # Record namespace presence just as the normal owner.record.field path
         # does, including optional records and borrowed source namespaces.
         for depth in range(1, len(path)):
             self.attribute(ctx, path[depth - 1], prefix=path[: depth - 1])
         field = self.attribute(ctx, path[-1], prefix=path[:-1])
-        if value.snode_depth is None:
+        if snode_depth is None:
             return field
         node = field.snode
-        for _ in range(value.snode_depth):
+        for _ in range(snode_depth):
             node = node.parent()
         return node
 
@@ -2809,6 +2823,10 @@ class _Capture:
         if declaration is None:
             namespace = self.component.read(self.owner, _capture_id(prefix)) if prefix else self.owner
             value = inspect.getattr_static(namespace, path[-1], None)
+            if isinstance(value, _PlacementNode):
+                # A node-only operation still captures its field's owner,
+                # guards and storage group, including in a real function.
+                return self._capture_resource(ctx, (*prefix, *value.field_path), value.depth)
             if getattr(value, "_is_taichi_function", False):
                 # Choosing a method depends on its implementation owner. Merely
                 # traversing that owner to read compatible data does not. The
