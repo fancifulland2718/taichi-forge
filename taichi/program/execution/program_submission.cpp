@@ -623,6 +623,7 @@ StreamSemaphore Program::flush_if_pending() {
 
 bool Program::try_submit_pending() {
   ensure_runtime_submission_allowed("early queue submission");
+#ifdef TI_WITH_VULKAN
   if (compile_config().arch != Arch::vulkan ||
       runtime_completion_detail::active_runtime_submission_program() == this ||
       active_runtime_resource_graph_program == this) {
@@ -637,6 +638,9 @@ bool Program::try_submit_pending() {
   }
   auto *runtime = get_gfx_runtime_for_borrowing();
   return runtime && runtime->try_submit_pending();
+#else
+  return false;
+#endif
 }
 
 bool Program::has_pending_gfx_command_list() const {

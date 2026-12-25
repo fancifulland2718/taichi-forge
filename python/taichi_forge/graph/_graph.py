@@ -1277,7 +1277,7 @@ class _GraphSpec:
             return ()
         return tuple(observations)
 
-    def _binding_value_volatile_reason(self, name, value, *, allow_dlpack=False):
+    def _binding_value_volatile_reason(self, name, value, *, ordinary_replay=False):
         from taichi_forge.lang.device_extent import DeviceExtent
 
         if isinstance(value, ArgPack):
@@ -1325,6 +1325,22 @@ class _GraphSpec:
             )
             descriptor = description.descriptor
             props = description.properties
+            # A CUDA column slice of a Program ndarray keeps its allocation,
+            # offset and pitch for the entire binding version. Ordinary replay
+            # flattens the checked storage argument below, retaining the source.
+            # Do not extend this to external owners, batches or native actions.
+            if (
+                ordinary_replay
+                and type(value) is DenseNdarrayView
+                and type(value._source) is ScalarNdarray
+                and descriptor is not None
+                and descriptor.owner_kind == "kProgramNdarray"
+                and len(descriptor.index_shape) == 2
+                and impl.current_cfg().arch == _ti_core.Arch.cuda
+                and self.dispatch_count == 1
+                and not (self.native_count or self.structured_control_count or self.observation_count)
+            ):
+                return None
             if (
                 descriptor is not None
                 and props["compact_contiguous"]
@@ -1332,7 +1348,7 @@ class _GraphSpec:
             ):
                 if descriptor.owner_kind in ("kProgramNdarray", "kSNodePayload"):
                     return None
-                if allow_dlpack and descriptor.owner_kind == "kExternalManaged":
+                if ordinary_replay and descriptor.owner_kind == "kExternalManaged":
                     from taichi_forge.interop._dlpack import ExternalDenseView
 
                     # The import pins a generation and layout, not live access.
@@ -1487,13 +1503,13 @@ class _GraphSpec:
                     blockers.append(reason)
         # Only ordinary single invocations consume the checked replay
         # argument. Retained capture executors require a stronger contract.
-        allow_dlpack = (
+        ordinary_replay = (
             entrypoint in ("Graph.bind", "GraphBindingSet.update")
             and getattr(self, "_binding_executor_factory", None) is None
         )
         for name, value in zip(self.binding_plan.public_names, slot_values):
             reason = self._binding_value_volatile_reason(
-                name, value, allow_dlpack=allow_dlpack
+                name, value, ordinary_replay=ordinary_replay
             )
             if reason is not None:
                 blockers.append(reason)

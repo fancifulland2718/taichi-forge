@@ -456,3 +456,40 @@ def test_graph_collective_reader_rejects_write_in_another_dispatch_or_slot():
             torch.testing.assert_close(other, torch.zeros_like(data))
             graph.close()
         torch.testing.assert_close(torch.autograd.grad(loss, x)[0], data)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_strided_cuda_binding_rechecks_live_saves_and_replaces_pitch():
+    torch = _torch()
+
+    @ti.kernel
+    def adjust(dst: ti.types.ndarray(ti.f32, 2)):
+        for i, j in dst:
+            dst[i, j] += 10 + i + j
+
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(adjust, ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "dst", ti.f32, ndim=2))
+    graph = builder.compile()
+    first, other = (ti.ndarray(ti.f32, (4, width)) for width in (5, 9))
+    a, b = _view(first), _view(other)
+    a.fill_(1)
+    b.fill_(3)
+    x = torch.ones_like(a, requires_grad=True)
+    binding = graph.bind({"dst": ti.experimental.ndarray_view(first, slices=(slice(None), slice(1, 3)))})
+    assert binding.fast_path_qualified, binding.statistics()
+    with ti.interop.torch_cuda_saved_values():
+        loss = (x * a).sum()
+    with pytest.raises(RuntimeError, match="saved for backward"):
+        graph.run(binding)
+    binding.update(dst=ti.experimental.ndarray_view(other, slices=(slice(None), slice(2, 7, 2))))
+    assert binding.fast_path_qualified, binding.statistics()
+    graph.run(binding)
+    graph.submit(binding).wait()
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.ones_like(x))
+    torch.testing.assert_close(a, torch.ones_like(a))
+    expected = torch.full_like(b, 3)
+    for i in range(4):
+        for j in range(3):
+            expected[i, 2 + j * 2] += 2 * (10 + i + j)
+    torch.testing.assert_close(b, expected)
+    graph.close()

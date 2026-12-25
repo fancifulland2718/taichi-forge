@@ -17,10 +17,11 @@ A storage description does not promise that every consumer can execute every lay
 | Entry point | Purpose | Copy policy |
 | --- | --- | --- |
 | `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | View qualified Forge Ndarray or root-dense Field storage through the ndarray kernel ABI. | Strict zero-copy; raises on unsupported layout. |
-| `ti.interop.from_external(source, provider="dlpack", ...)` | Adapt an external tensor through the common managed-storage protocol. | Strict zero-copy; DLPack is the current tensor provider. |
+| `ti.interop.from_external(source, ...)` | Adapt a DLPack tensor on CPU or CUDA, or a Torch alias from an open shared session on Vulkan. | Strict zero-copy. |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | Compatibility spelling for managed DLPack import. | Same strict contract as `from_external()`; `copy=True` and cross-device materialization are rejected. |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | Import Vulkan-exported memory and binary semaphores into a CUDA runtime. | Strict zero-copy; no staging fallback. |
 | `ti.interop.import_vulkan_cuda_allocation(...)` | Provider-specific compatibility spelling for the preceding entry point. | Same strict contract. |
+| `ti.interop.import_external_allocation("vulkan", descriptor, ready_gate=gate)` | Import a Win32 Vulkan producer buffer for a fixed independent Vulkan execution domain. | Requires a native gate and two binary semaphores. No staging fallback. |
 | `ti.interop.capabilities()` | Query both the legacy DLPack capability shape and provider-scoped capabilities. | Read-only capability query. |
 | Historical NumPy, PyTorch, and Paddle kernel arguments | Preserve existing application source compatibility. | Uses a qualified direct path where available and preserves established copy fallback behavior otherwise. |
 | `canvas.set_image(image)` | Submit ordinary image inputs. | Automatically uses CUDA-Vulkan shared storage for qualified CUDA images; otherwise uses the established device or host staging path. |
@@ -31,6 +32,432 @@ The storage-view APIs return metadata objects, not new allocations. They do not 
 Display borrowing instead uses Canvas-owned reusable allocations. See
 [Display frame submission](display_frame.en.md) for completion and cached
 redisplay; source-consumption completion and display-reader completion differ.
+
+## CUDA control at accepted step boundaries
+
+Run `python -m taichi_forge.examples.graph.torch_control` for a complete example.
+The application owns the physical update, constraints and reset. The policy fills
+all command members on its current stream and raises on incomplete writes.
+
+```python
+with ti.interop.TorchCudaExchange(
+    observations={"qpos": (qpos, nq), "qvel": (qvel, nv)},
+    commands={"force": (applied, nv)},
+    worlds=(4, 1), period=4, delay=2,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, torch.cuda.Stream(), step)
+    while exchange.tick < 128:
+        cycle()
+```
+
+Each pair declares a dense, zero-based 2D scalar f32 Field and its valid column
+count. Members may come from SoA or AoS structs with one dense level.
+Rows preserve the given order. The default three observation slots and two
+command slots store just these prefixes. A device gather takes place before the
+source changes. The policy borrows strided Torch views of that storage. A device
+scatter applies the group. `strict_zero_copy=True` rejects the Field transfers.
+For explicit tensor copies use `submit(frame, **values)` on the producing stream.
+
+Tick zero samples the initial state. A command from tick k applies before step
+k + delay. A missing command blocks advancement with `BlockingIOError`. A queued
+command waits on the device. Between targets the previous input holds.
+`step()` returns None or True to accept. Return False after restoring rejected
+physics state. The next call retries without repeating the write. On local reset
+call `invalidate(worlds)` to mask stale rows of queued commands. Finish retries
+before reset. A partial reset temporarily masks stale rows of the existing
+device index array, then restores it from the gather indices on the same
+stream. Each run of equally spaced stale rows takes one fill. Restoration
+copies four bytes per selected row on-device. This metadata traffic is
+separate from the payload counters. A fully stale command skips the scatter.
+
+For scheduled resets, pass both `reset_at=schedule.get` and
+`reset=solver.reset` at construction. Map accepted tick numbers to unique
+world IDs, including any unselected worlds that need a physical reset.
+A missing entry or an empty sequence does nothing. Before sampling or
+applying a due command, the exchange validates the group and calls the
+application with a tuple of IDs on the Forge stream. Only selected rows
+advance generation. A successful reset is never repeated on a policy,
+reader or physics retry. If reset raises or returns False the application
+must restore physical state before retrying. Do not also call `invalidate`
+for the same reset.
+
+For additional readers use `sample()` when `due` and keep its frame open.
+Use `frame.read()` on each consuming Torch stream, or `frame.read_forge()` for a
+packed ndarray in declaration order on the default stream. Use `write(frame)`
+for a direct command or `cancel(frame)` to explicitly hold. Call `advance(step)`
+once per attempt. Return every frame with `close()`. Exhaustion raises
+`BufferError` without dropping observations. Never retain, resize or rebind views,
+mutate observations, record gradients, or launch work on undeclared streams.
+
+Use one host thread and one matching CUDA device. Close before runtime reset.
+The default is a bound JIT Graph per transfer. `graph=False` uses ordinary
+kernels. Both can drive [independent CUDA physics](#independent-cuda-physics),
+including a prepared AOT plan on the same Program. Vulkan and external CUDA
+Graph capture remain unsupported.
+
+### Choosing a Vulkan handoff
+
+`TorchCudaExchangeSpec` can be declared before initialization. Binding it
+requires a CUDA Program and compatible Fields. A Vulkan Program rejects the
+binding even on the same GPU. Use `enable_fallback=False` when selecting a
+backend and inspect `ti.interop.capabilities()["providers"]` after initialization.
+
+| Provider | Scope of the handoff | What the application still owns |
+| --- | --- | --- |
+| `torch_vulkan` | A Vulkan Program shares dedicated buffers with one eager Torch CUDA stream. A binary semaphore pair orders the group. Borrow prepared aliases for ordinary kernels or Graph replay on the Program queue inside `session.vulkan_access()`. | Check `candidate`, then open the buffers to qualify handles, device UUID and context. Join side streams before returning ownership. Independent Graph domains reject these aliases. |
+| `vulkan_cuda` | A CUDA Program imports an external Vulkan producer's dedicated memory. Synchronized access uses one semaphore pair per imported allocation, shared by its typed views. | Supply matching producer handles and order each reuse. The CUDA adapter can be available even when Forge's own Vulkan backend is disabled. |
+| `vulkan` | [Fixed independent Vulkan execution](vulkan_external_buffers.en.md) uses a Win32 descriptor, binary semaphore pair and a native readiness gate. | Enqueue the producer signal for each handshake ordinal and wait for the return signal before reuse. Ordinary launches and default-queue replay reject these views. |
+
+These protocols order access to storage. The application still has to select
+worlds, preserve observations through the last read and decide when commands
+take effect and physics steps are accepted. A semaphore signal alone cannot
+make those decisions. For a host snapshot on Vulkan, request `readback_batch`
+explicitly. Canvas staging applies only to display.
+
+### Measuring a control period
+
+Run the same workload and delay for every path. This example compares Host,
+resident serial, manual events and automatic exchange with three readers
+and one summary per period. Repeat with `--reverse` to change path order.
+
+```sh
+python benchmarks/torch_cuda_exchange.py --aos --resets --periods 96 --windows 11 --map-size 768 --extra-reader --forge-reader --summary-every 1 --domain-capacity 32 --diagnose
+```
+
+Omit `--domain-capacity` for ordinary physics. A positive capacity requires
+a matching split runtime. It applies to **all** compared paths. Queue
+refusals retry the unfinished submission before the period is counted.
+A retry count depends on polling speed and does not measure time spent waiting.
+
+- `single` measures wall time from cycle entry through physics, readers,
+  any due summary and a drain on every period. Use these samples for
+  single-period P95 and P99. `single-drain` is the portion spent in the
+  final drain. Submission and application calls can also block.
+- `window-mean` divides each uninterrupted window, including its last
+  drain, by its period count. Its quantiles describe window means.
+  `window-final-drain` is the full terminal drain per window.
+  Throughput divides total periods by total window time.
+- `--diagnose` adds a separate pass before timing. For each period it
+  records CUDA events on the owner and participating reader streams.
+  The latest marker defines completion. Differences between consecutive
+  completions show output spacing under load. Markers add work and are
+  disabled during wall timing.
+
+For applications that freeze Field storage, allocate a separate scalar
+f32 statistics Field of shape `(len(worlds), 4)` **before** freezing and
+keep it alive. Pass it to the benchmark with
+`measure(..., forge_reader=True, stats_field=total)`. The benchmark clears
+this output between runs. The standalone example creates its Field before preparing physics.
+A successful numerical comparison cannot validate a changed storage layout.
+
+Start with resident serial for a short policy. If independent readers already
+exist, compare `exchange_local` against `events_local` and `serial`. Use the
+early summary only when it depends on the observation and reader results
+alone. For a result that includes the new physics state, keep the post-step
+boundary. A shorter final drain can coincide with longer submission time.
+Check both whole-period latency and sustained throughput at the required delay.
+
+### Reuse one declaration after a rebuild
+
+Run `python -m taichi_forge.examples.graph.torch_rebind` to compare an ordinary
+SoA run with a larger AoS run after a runtime reset. The same declaration
+describes the column counts, row order, timing and slot counts. It contains
+no Fields, callbacks, bindings, streams or device buffers.
+
+```python
+spec = ti.interop.TorchCudaExchangeSpec(
+    observations={"q": 2, "v": 2}, commands={"force": 2},
+    worlds=(5, 1, 3), period=4, delay=2,
+)
+with spec.bind(
+    observations={"v": state.velocity, "q": state.position},
+    commands={"force": force}, graph=True,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+Supply the exact member names. Views follow declaration order regardless of
+mapping order at binding. Each binding checks current Field types, extents,
+layout, aliases, lifetimes and world range. A different capacity works if all
+declared worlds still fit. For an actuator that owns the transaction, supply
+`apply=apply_controls` in place of the command Fields.
+
+| Change | Action |
+| --- | --- |
+| Application selects a different physics path over the same live storage | Keep the exchange and its pending commands. The application must preserve owner-stream order and physics acceptance. |
+| Only a subset of worlds ends | Report a local reset. Other commands and the accepted tick stay live. |
+| A Field tree retires | Stop advancing that binding. Return outstanding leases and close it. A retired reader output requires a new reader before the next sample. |
+| New Program, layout or storage | Finish required work, close before teardown and bind fresh Fields. Recreate streams, policy or reader closures and physics callbacks that depend on old resources. |
+
+Every binding starts at tick zero with zero generations and an empty queue.
+It cannot continue an in-flight episode. `drain()` waits for submitted work
+without applying queued commands. Closing discards pending commands. Active
+bindings have independent queues but still require application ordering if
+they access the same solver.
+
+`graph=False` selects ordinary transfer kernels. `graph=True` selects
+prebound JIT Graphs. `prepare_cycle` prepares the Python control loop.
+Neither option creates an independent `Graph.prepare` execution domain or
+loads an AOT module. Other mode values and non-CUDA runtimes are rejected.
+
+When a Forge reader is rejected, the error includes its name and the
+compiler's access analysis blocker when available. In the three-row example,
+iterating over the output Field produces opaque effects. The example uses an
+explicit range over the three live rows and two static columns. The same
+read-only check runs before sampling on both paths.
+
+### Independent CUDA physics
+
+Run `python -m taichi_forge.examples.graph.torch_domain` with a matching
+split build that includes the runtime C API. It runs the same control
+declaration with a prepared JIT Graph and a saved AOT plan after a Program
+reset. Both use live Fields. The AOT consumer imports dense views through
+`ti.aot.borrow_runtime()`. A separate Runtime or an artifact with its own
+private state cannot replace those loans.
+
+Use this path **only if one admitted submission accepts one physics step**.
+Keep an application callback for trial steps, rollback or post-step decisions.
+Given the same `spec`, bindings, worker and policy as above, prepare a fixed
+Graph over the same live storage.
+
+```python
+with ti.graph.execution_domain(capacity=16) as domain:
+    with graph.prepare(arguments, execution_domain=domain) as execution:
+        with spec.bind(observations=observations, commands=commands) as exchange:
+            step = exchange.prepare_step(execution)
+            cycle = exchange.prepare_cycle(policy, worker, step)
+            completed = cycle()
+```
+
+For AOT pass the result of `module.prepare_execution(..., execution_domain=domain)`
+from the borrowed runtime. The application is responsible for binding the
+actual solver storage, including any additional Fields the plan needs.
+`prepare_step` initializes the execution on the cold path. It rejects mutable
+submission parameters and return values. Keep the execution, domain and
+all storage live until the exchange closes. Serialize submission and teardown
+on the exchange thread. Keep the domain stream outside capture and reserve it
+for this execution during the loop.
+
+Pass the bound step to `advance` for one step or `prepare_cycle` for a period.
+Do not pass or wrap raw `submit` or `run` as an ordinary callback. The exchange
+orders both directions between the Forge stream and the independent stream.
+It shares events across consecutive steps up to the next sample or command.
+Scheduled reset callbacks retain a boundary at every step. The exchange closes
+each ticket after admission and joins the submitted prefix at `drain()`.
+
+If admission is full, the call returns `False`. Retry the same call when
+ready. Earlier steps stay accepted and applied commands stay applied.
+Do not resample, reset or run a second physics path for the unfinished tick.
+A submission error can leave uncertain device work. Retire the failed
+exchange and recover from known application state instead of replaying it.
+Recreate the domain and step after a rebuild.
+
+### Application resets and actuator writes
+
+Run `python -m taichi_forge.examples.graph.torch_episodes` for a timeout between
+sampling and application. When the host already knows which worlds ended, call
+`exchange.reset_worlds(done, solver.reset)` once at that accepted boundary.
+Pass unique world IDs or a one-dimensional NumPy boolean mask covering **all**
+physical worlds in index order. Device tensors are rejected. The same inputs
+work for a scheduled reset. An empty group returns `()` without calling the
+solver. Otherwise the solver receives the validated IDs on the Forge stream.
+Only success updates selected generations and returns those IDs. Retry a failed
+reset after restoring application state. Do not also schedule or invalidate
+the same reset. Resolve pending retries and finish any command writer first.
+
+For actuators that require a transaction, replace the command Field declarations
+with positive widths and supply a single callback for the whole group.
+
+```python
+def apply(worlds, command):
+    actuators.set_speeds(worlds, command.speed)
+
+with ti.interop.TorchCudaExchange(
+    observations={"q": (position, 1)}, commands={"speed": 1},
+    worlds=(4, 1, 3), delay=2, apply=apply,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+At the target tick, before physics, `apply` borrows contiguous CUDA f32 tensors
+on the Forge stream. Each member has shape `(len(worlds), width)`. Only live
+rows arrive, in declaration order. An entirely stale command skips the callback.
+A contiguous range uses views. Disjoint ranges use one reusable device buffer
+per member, with the bytes copied on each attempt included in `copy_bytes`.
+There is no Field scatter in this mode. Any actuator-side transfers, validation,
+limits and physical side effects belong to the application.
+
+Read only on this stream and never retain or mutate the command. Return None
+or True to commit. False raises `RuntimeError`. A failure leaves the command
+queued. Restore any partial actuator changes and retry the cycle or `advance`.
+Once committed, a rejected physics step repeats only the step. No additional
+host observation or synchronization is required by the callback interface.
+
+### A second consumer on another CUDA stream
+
+Pass `readers=((monitor, observe),)` to `prepare_cycle` or `controller`. Each
+reader gets the same borrowed observation, its accepted tick and a tuple of
+reset generations in selected row order. For example, accumulate squared
+velocities without copying the observation or choosing a storage slot.
+
+```python
+monitor = torch.cuda.Stream()
+energy = torch.zeros((len(exchange.worlds), nv), device="cuda")
+
+def observe(state, tick, generation):
+    energy.addcmul_(state.qvel, state.qvel)
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe),))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+Use one callback per reader stream and keep its outputs alive through completion.
+The command becomes ready before the readers are submitted. An independent
+reader only delays reuse of its slot or explicit completion. A reader's Python
+exception leaves the submitted command in place. Remaining readers are still
+called. Resume by calling the cycle again. A rejected step also resumes without
+repeating the policy or readers. A policy exception aborts submission before
+any reader is called. `drain()` requires returned leases and finishes queued
+work without advancing physics or consuming pending commands. Closing also drains.
+
+Run `python benchmarks/torch_cuda_exchange.py --map-size 768` to compare a
+velocity map on a separate stream with full serialization and manual events.
+The `_owner` cases run the policy on the Forge stream and keep the map independent.
+Use `--reverse` to reverse the initial path order.
+
+### Read accumulated results on another stream
+
+To sample a running total while updates continue, use the following loop
+in place of the previous loop. The context makes the summary stream current,
+waits on the device for the outstanding readers, and orders the next cycle
+after the summary read, even when its Python body raises.
+
+```python
+summary = torch.cuda.Stream()
+history = torch.empty((4, *energy.shape), device=energy.device)
+for i in range(4):
+    for _ in range(8):
+        cycle()  # assumes each step accepts
+    with exchange.read_results(summary):
+        history[i].copy_(energy)
+exchange.drain()
+```
+
+First return all frame and command leases. Read only application-owned
+results on the supplied stream. Keep the buffers alive until completion.
+Do not reenter the exchange. Writes outside subsequent cycles need their
+own ordering. For a one-way handoff to a consumer that owns the remaining
+lifetime, `exchange.wait_on(stream)` inserts only the incoming waits.
+It does not prevent subsequent writes or include the consumer in `drain()`.
+
+Try `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
+for a synthetic reset schedule, two Torch readers and a Forge kernel.
+Add `--summary-every 8` to reduce both totals every eight periods.
+Compare the `window-mean` numbers for `exchange_owner` (ordered on-device) and
+`exchange_drain` (host wait at each summary) against `events_owner` and
+`serial`. The `single` measurement drains every period on all paths.
+Compare with resident serial on the actual workload. A host wait at every
+sample can erase the benefit of asynchronous submission.
+
+### Run a dependent reader while physics advances
+
+For a result derived entirely from the accepted input sample, declare a
+final reader with `after_readers=(stream, callback)`. It may borrow the
+same observation and use the outputs of the other declared readers. The
+exchange orders its work after those readers and the policy, and before the
+next publication. An independent stream can overlap the physical steps.
+Use `read_results` after the cycle for results that require those steps to
+finish.
+
+```python
+def summarize(state, tick, generation):
+    history[tick // 32].copy_(energy)
+
+cycle = exchange.prepare_cycle(
+    policy, worker, step, readers=((monitor, observe),),
+    after_readers=(monitor, summarize), summary_every=8,
+)
+for _ in range(32):
+    cycle()  # assumes each step accepts
+exchange.drain()
+```
+
+With a four-step control period and cadence eight, the first two summaries
+use samples at ticks 28 and 60. The cadence starts at tick zero, independent
+of retries. The default is every sample. A failed reader suppresses that
+sample's summary. If the summary itself raises, the submitted command and
+its return dependencies survive. Resuming the cycle finishes physics without
+repeating the callbacks. The application must recover any partial output.
+
+The policy can use the previous summary for feedback. See
+`python -m taichi_forge.examples.graph.torch_feedback` for a velocity
+filter with row-wise generation checks. An empty `readers` list is valid.
+The callback still follows the policy. Keep the result alive, use only the
+declared streams, and never retain borrowed views. Do not touch mutable
+solver state from the callback. Writes by independent producers, including
+reset or step code, require their own ordering.
+
+Run `python -m taichi_forge.examples.graph.torch_alternating_feedback` for
+two workers taking turns. Each writes a separate velocity sample. Every second
+sample, the summary stream averages both and replaces the feedback for the next
+pair. A summary waits for the latest outstanding use on each participating
+controller stream, including earlier policies still reading the old feedback.
+It uses the recorded events even if a different controller runs this period.
+Only the current observation is borrowed. Keep older results in application
+storage and order any writes to the same location across workers. Manual
+`frame.read()` leases keep their own reuse fences. After a rejected step,
+retry the same cycle before changing workers.
+
+For `--summary-every`, compare `exchange_sample` (separate summary stream)
+and `exchange_local` (map stream) to their `events_` counterparts. Both
+summarize exactly the same reader outputs as `exchange_owner`, which waits
+for physics first. Include `serial` when deciding whether work warrants
+another stream.
+
+### Read the same frame in a Forge kernel
+
+Add a kernel directly to `readers` on a CUDA exchange. The exchange matches
+each parameter name to one observation member and prepares an ndarray view of
+its valid columns for every slot. A kernel can select a subset in any order.
+The same kernel works when the source changes from SoA to interleaved AoS.
+For example, keep the Torch velocity monitor above and also sum positions
+on the Forge default stream.
+
+```python
+position_sum = ti.field(ti.f32, (len(exchange.worlds), nq))
+position_sum.fill(0)
+
+@ti.kernel
+def accumulate(qpos: ti.types.ndarray(ti.f32, 2)):
+    for i, j in qpos:
+        position_sum[i, j] += qpos[i, j]
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe), accumulate))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+Use a standalone `@ti.kernel` with 2D scalar f32 ndarray arguments, no return
+value and no printing. Write results to separate Fields that stay live through
+completion. Preparation rejects unknown names, possible writes to borrowed
+arguments, direct access to exchange Fields and opaque effects. Torch callbacks
+receive tick and generation metadata. Forge kernels see the selected rows in
+`exchange.worlds` order. The application owns reset of its statistics.
+
+The exchange reuses the views and JIT Graph bindings across cycles. With
+`graph=False` it calls the kernel directly. The Forge reader follows command
+publication and precedes the physics step on the same stream. Its work counts
+towards the period. It adds no cross-stream fence or extra frame copy.
+
+Run `python benchmarks/torch_cuda_exchange.py --aos --forge-reader` to compare
+against a hand-bound Graph with fixed column offsets. Add `--map-size 768` for
+a concurrent Torch monitor. Compare sustained periods and individually drained
+periods separately. A short policy can be fastest with all work on one stream.
 
 ## DLPack import
 
@@ -4046,11 +4473,10 @@ exceptions, reset, retirement and Graph rejection in `test_torch_vulkan_buffer.p
 
 ## Support boundary
 
-The current contract does not provide raw Vulkan DLPack import, Vulkan-on-Vulkan
-raw allocation import, CPU-GPU zero-copy across discrete memory, automatic
-synchronization with arbitrary external streams, general affine external
-views, DLPack export from every Forge storage object, or public construction
-of custom synchronization providers. The exposed synchronization domain is
-the built-in Vulkan-CUDA binary-semaphore protocol.
+Vulkan accepts the scoped Torch aliases and fixed-domain imports described
+above. A raw DLPack pointer cannot establish Vulkan ownership. Other exclusions
+include CPU-GPU zero-copy across discrete memory, automatic synchronization
+with arbitrary external streams, general affine external views, universal
+DLPack export and user-defined synchronization providers.
 
 See also [Dense storage views](storage_views.en.md), [Display frame submission](display_frame.en.md), and the [Forge API reference](forge_api_reference.en.md).

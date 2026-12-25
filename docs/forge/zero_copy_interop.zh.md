@@ -17,10 +17,11 @@ Storage description 不承诺每个 consumer 都能执行所有 layout。每个 
 | 入口 | 用途 | Copy 策略 |
 | --- | --- | --- |
 | `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | 通过 ndarray kernel ABI 查看合格的 Forge Ndarray 或 root-dense Field storage。 | 严格 zero-copy；layout 不支持时失败。 |
-| `ti.interop.from_external(source, provider="dlpack", ...)` | 通过通用 managed-storage 协议适配 external tensor。 | 严格 zero-copy；当前 tensor provider 为 DLPack。 |
+| `ti.interop.from_external(source, ...)` | CPU 和 CUDA 适配 DLPack 张量，Vulkan 适配已打开共享会话中的 Torch 别名。 | 严格零复制。 |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | 受管 DLPack import 的兼容名称。 | 与 `from_external()` 相同的严格合同；拒绝 `copy=True` 和跨设备 materialization。 |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | 把 Vulkan 导出的 memory 与 binary semaphore 导入 CUDA runtime。 | 严格 zero-copy；没有 staging fallback。 |
 | `ti.interop.import_vulkan_cuda_allocation(...)` | 上述入口的 provider-specific 兼容名称。 | 合同相同。 |
+| `ti.interop.import_external_allocation("vulkan", descriptor, ready_gate=gate)` | 导入 Win32 Vulkan 生产者的缓冲区，供固定的独立 Vulkan 执行域使用。 | 需要原生就绪检查和两个二进制信号量，不回退到暂存。 |
 | `ti.interop.capabilities()` | 同时查询旧 DLPack capability shape 与 provider-scoped capability。 | 只读 capability query。 |
 | 既有 NumPy、PyTorch、Paddle kernel 参数 | 保持已有应用源码兼容。 | 可资格验证时使用 direct path，否则保留既有 copy fallback 行为。 |
 | `canvas.set_image(image)` | 提交普通图像输入。 | 合格的 CUDA 图像自动使用 CUDA-Vulkan shared storage，否则使用既有 device/host staging。 |
@@ -30,6 +31,332 @@ Storage description 不承诺每个 consumer 都能执行所有 layout。每个 
 storage-view API 返回 metadata object，不创建新的 payload allocation，也不会改变 source 原有 indexing API。
 显示借用则使用 Canvas 管理的可复用 allocation。完成通知与缓存重显见[显示帧提交](display_frame.zh.md)；
 source 消费完成与 display reader 完成是不同的边界。
+
+## 按物理接受步交换 CUDA 数据
+
+运行 `python -m taichi_forge.examples.graph.torch_control` 可复现双向闭环。
+应用负责物理更新、限幅和复位。策略在当前流上填满所有命令成员，写入未完成时抛出异常。
+
+```python
+with ti.interop.TorchCudaExchange(
+    observations={"qpos": (qpos, nq), "qvel": (qvel, nv)},
+    commands={"force": (applied, nv)},
+    worlds=(4, 1), period=4, delay=2,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, torch.cuda.Stream(), step)
+    while exchange.tick < 128:
+        cycle()
+```
+
+每项声明一个零起点、单层 dense 的二维 f32 标量 Field 及有效列数，支持 SoA 和 AoS 成员。
+按给定世界顺序保存各列前缀，默认观测三槽、命令双槽。原地数据覆盖前在设备上提取，
+Torch 借用有步幅的槽视图，再由设备成组写回。`strict_zero_copy=True` 会拒绝所需的提取和写回。
+已有张量可在生产流上调用 `submit(frame, **values)` 显式复制。
+
+第零步先采初值，第 k 步命令在第 k + delay 步物理计算前生效。目标步缺少提交时抛出
+`BlockingIOError` 并保留当前步，已提交则由设备等待，其余步保持原值。`step()` 返回 None 或
+True 表示接受。应用恢复拒绝的物理状态后返回 False，下次调用重试该步且不重复写回。
+重试结束后可局部复位，再用 `invalidate(worlds)` 屏蔽队列中旧代的相应行。
+
+局部复位时在原有设备行号数组中暂时屏蔽旧代行，写回后在同一流上用提取行号恢复。
+每一段等间距旧代行需要一次填充。恢复时每个选中世界在设备内复制 4 字节，行号流量与载荷计数分开。
+整组命令已过期时跳过写回。
+
+按步安排复位时，在构造函数中同时传入 `reset_at=schedule.get` 和 `reset=solver.reset`。
+用接受步号索引不重复的世界编号，也可包含需要物理复位的未选世界。缺项或空序列表示无需复位。
+交换在采样或消费到期命令前校验整组编号，然后在 Forge 流上将编号元组交给应用。
+成功后只增加选中行的代次，策略、读者或物理步重试均不会重复已成功的复位。
+复位回调抛出异常或返回 False 时，应用须在重试前恢复物理状态。同一复位无需再调 `invalidate`。
+
+有额外读者时，在 `due` 为真时用 `sample()` 获取帧并持有。在每条 Torch 消费流上进入
+`frame.read()`，或在 Forge 默认流上用 `frame.read_forge()` 读取按声明顺序拼接的 ndarray。
+用 `write(frame)` 直接填写命令，或用 `cancel(frame)` 明确保持原值。每次尝试调用一次
+`advance(step)`。所有读者提交完毕后用 `close()` 归还帧。满槽抛出 `BufferError` 并保留观测。
+禁止保存、变形、重新绑定借用视图，禁止修改观测、记录梯度或在未声明的流上使用它们。
+
+使用同一主机线程与同一 CUDA 设备，运行时重置前关闭交换。传输默认使用预绑定的 JIT Graph，
+`graph=False` 使用普通 Kernel。两者都可配合[独立 CUDA 物理执行域](#在独立-cuda-执行域中推进物理)，
+包括同一 Program 上准备好的 AOT 计划。仍不支持 Vulkan 和外部 CUDA Graph 捕获。
+
+### 如何选择 Vulkan 交接方式
+
+可以在初始化前声明 `TorchCudaExchangeSpec`。绑定需要 CUDA Program 和相容的 Field。
+即使选中同一块 GPU，Vulkan Program 也会拒绝此绑定。指定后端时可用
+`enable_fallback=False`，初始化后查询 `ti.interop.capabilities()["providers"]`。
+
+| 接口 | 交接范围 | 应用责任与限制 |
+| --- | --- | --- |
+| `torch_vulkan` | Vulkan Program 向一条非捕获的 Torch CUDA 流共享专用缓冲区，一对二进制信号量为整组排序。在 `session.vulkan_access()` 内可把预备别名用于 Program 队列上的普通内核或 Graph 回放。 | 先查 `candidate`，打开缓冲区时再验证句柄、设备 UUID 和上下文。归还前须汇合其他使用流。独立 Graph 执行域拒绝这些别名。 |
+| `vulkan_cuda` | CUDA Program 导入外部 Vulkan 生产者的专用内存。同步模式下，每块导入分配的类型视图共用一对信号量。 | 提供匹配的生产者句柄，逐次安排复用。即使 Forge 自身关闭 Vulkan 后端，CUDA 导入接口也可能可用。 |
+| `vulkan` | [固定的独立 Vulkan 执行域](vulkan_external_buffers.zh.md) 使用 Win32 描述符、二进制信号量对和原生就绪检查。 | 按每次握手的序号提交生产者信号，复用前等归还信号。普通调用和默认队列回放拒绝这些视图。 |
+
+这些协议只负责存储访问顺序。应用仍需选择世界、保护观测直至末读、安排命令生效并判断物理步
+是否接受。信号量本身不能作出这些决定。需要 Vulkan 主机快照时可显式使用 `readback_batch`。
+Canvas 的暂存回退仅适用于显示。
+
+### 如何测量控制周期
+
+在相同工作量和相同延迟下对照同步 Host、设备串行、手写事件和自动交换。
+下例使用三个读者，每周期汇总一次。加 `--reverse` 可反转路径次序复测。
+
+```sh
+python benchmarks/torch_cuda_exchange.py --aos --resets --periods 96 --windows 11 --map-size 768 --extra-reader --forge-reader --summary-every 1 --domain-capacity 32 --diagnose
+```
+
+省略 `--domain-capacity` 即使用普通物理。正容量要求配套的分离运行时，对所有对照路径生效。
+队列拒收时先重试尚未提交的物理步，完成后才计入周期。重试次数受轮询速度影响，不能换算成等待时长。
+
+- `single` 从周期入口计到物理、读者和到期汇总都完成，每周期排空一次。单周期 P95、P99
+  应从这组墙钟样本计算。`single-drain` 是其中末次排空的用时。提交和应用调用中也可能有等待。
+- `window-mean` 将每个连续窗口的墙钟时间连同最后排空除以周期数，分位数描述各窗口的均值。
+  `window-final-drain` 单列每窗最后一次排空的完整用时。吞吐按总周期数除以窗口总用时计算。
+- `--diagnose` 在正式计时前独立运行，在所属流和参与的读者流记录 CUDA 事件。
+  每周期取最晚的完成标记，相邻标记之差表示持续运行时的产出间隔。
+  事件会增加开销，墙钟计时期间关闭这些标记。
+
+若应用冻结 Field 布局，请在冻结前为统计读者单独分配形状为 `(len(worlds), 4)` 的
+标量 f32 Field 并保持其存活。调用基准时传入 `measure(..., forge_reader=True, stats_field=total)`。
+每次运行前基准会清零此输出。独立示例在准备物理前创建 Field。即使数值相同，也应核对存储布局没有增长。
+
+短策略优先测设备串行。应用已有独立读者时，将 `exchange_local` 与 `events_local`、`serial`
+对照。汇总仅依赖当前观测和读者结果时可以提前。需要新物理状态时，请保留步后边界。
+末次排空较短时，提交阶段仍可能耗时更长。应在业务要求的延迟下同时核对整周期延迟和持续吞吐。
+
+### 重建后复用交换声明
+
+运行 `python -m taichi_forge.examples.graph.torch_rebind`，对比普通内核的 SoA 实例和重建运行时后
+容量更大的 AoS 实例。声明只保存成员列宽、世界顺序、控制时序和槽数，不持有 Field、回调、绑定、流或设备缓冲。
+
+```python
+spec = ti.interop.TorchCudaExchangeSpec(
+    observations={"q": 2, "v": 2}, commands={"force": 2},
+    worlds=(5, 1, 3), period=4, delay=2,
+)
+with spec.bind(
+    observations={"v": state.velocity, "q": state.position},
+    commands={"force": force}, graph=True,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+传入的成员名必须与声明完全一致。绑定时即使调换字典顺序，视图仍按声明顺序排列。
+每次绑定都重新校验当前 Field 的类型、尺寸、布局、别名、寿命和世界范围。
+容量可以改变，所有已声明的世界编号仍须有效。执行器自行提交整组命令时，用 `apply=apply_controls` 替换命令 Field 映射。
+
+| 变化 | 处理方式 |
+| --- | --- |
+| 同一份有效存储上切换物理执行方式 | 保留交换和待生效命令，应用负责维持所属流顺序与物理接受规则。 |
+| 仅部分世界结束 | 报告局部复位，其他命令和接受步号仍有效。 |
+| 交换 Field 所在的树退役 | 该绑定停止推进，归还借用并关闭。若退役的是读者输出，请在下次采样前换用新读者。 |
+| 重建运行时、布局或存储 | 完成需要保留的工作，在拆除前关闭交换，重新绑定新 Field。依赖原资源的流、策略、读者和物理回调也要重新创建。 |
+
+每次绑定都从第零步、全零代次和空队列开始，不能续接在途回合。`drain()` 等待已提交的工作，
+不会让排队命令生效。关闭会丢弃待生效命令。不同绑定有各自的队列，若访问同一求解器，仍由应用安排顺序。
+
+`graph=False` 选择普通传输内核，`graph=True` 选择预绑定 JIT Graph。
+`prepare_cycle` 预先绑定 Python 控制循环。两者都不创建 `Graph.prepare` 独立执行域，也不加载 AOT 模块。
+其他模式值和非 CUDA 运行时会被拒绝。
+
+读者未通过校验时，报错会标出内核名及编译器提供的访问分析阻碍原因。
+在示例的三行输出上，直接遍历输出 Field 会得到不透明的访问摘要。
+示例改用明确的三行范围与静态两列。两种执行方式都在采样前完成相同的只读校验。
+
+### 在独立 CUDA 执行域中推进物理
+
+使用包含运行时 C API 的同源分离构建，运行
+`python -m taichi_forge.examples.graph.torch_domain`。示例先运行准备好的 JIT Graph，
+再重建 Program，按同一声明运行保存的 AOT 计划。两者都访问当前 Field。
+AOT 通过 `ti.aot.borrow_runtime()` 导入稠密视图。单独创建 Runtime 或使用产物内部的
+私有状态，均无法替代这些存储借用。
+
+**仅在提交获准即代表接受一个物理步时使用此入口。** 需要试算、回滚或在计算后决定
+是否接受时，继续用应用回调。沿用上面的声明、成员映射、策略和工作流，将物理 Graph
+绑定到交换所用的同一份存储。
+
+```python
+with ti.graph.execution_domain(capacity=16) as domain:
+    with graph.prepare(arguments, execution_domain=domain) as execution:
+        with spec.bind(observations=observations, commands=commands) as exchange:
+            step = exchange.prepare_step(execution)
+            cycle = exchange.prepare_cycle(policy, worker, step)
+            completed = cycle()
+```
+
+AOT 可传入借用运行时上 `module.prepare_execution(..., execution_domain=domain)`
+的返回值。应用负责绑定实际求解器存储，包括计划所需的其他字段。
+`prepare_step` 在准备阶段完成初始化，拒绝逐次可变参数和返回值。
+先关闭交换，再释放执行实例、执行域与存储。提交和退役由交换线程串行安排，
+循环期间执行域的流仅供这份物理计划使用，不能参与外部捕获。
+
+把绑定结果交给 `advance` 推进一步，或交给 `prepare_cycle` 推进一个周期。
+不要直接或包装后把原始 `submit`、`run` 用作普通回调。
+交换器在 Forge 流与独立流之间建立双向依赖。连续物理步可共用一对事件，遇到采样或命令生效
+时分开。有逐步复位回调时保留每步边界。交换器在提交获准后释放每张回执，
+在 `drain()` 时等待已提交的工作。
+
+队列满时调用返回 `False`，稍后重试同一次调用。先前接受的步和已经生效的命令都保留。
+此时不要重新采样、复位或另起物理路径推进未完成的步。提交异常时设备可能已经开始执行，
+应退役该交换并从已知的应用状态恢复，避免重复推进。重建后重新创建执行域并绑定物理步。
+
+### 应用报告复位与接收命令
+
+运行 `python -m taichi_forge.examples.graph.torch_episodes` 可复现采样后、命令生效前的局部超时。
+主机已知哪些世界结束时，在对应的接受步边界调用一次 `exchange.reset_worlds(done, solver.reset)`。
+传入不重复的世界编号，或按物理编号排列、覆盖**全部**世界的一维 NumPy 布尔掩码。
+设备张量会被拒绝，按步安排的复位也支持上述两种主机输入。空集合直接返回 `()`。
+非空时，应用在 Forge 流上接收已校验的编号元组。成功后只增加选中行的代次，并返回该元组。
+失败时由应用恢复物理状态后重试。同一事件只报告一次，无需再安排复位或调用 `invalidate`。
+报告前先结束命令写入并完成重试。
+
+执行器需要自行提交整组命令时，可将所有命令成员改为声明正整数列宽，并提供一个回调。
+
+```python
+def apply(worlds, command):
+    actuators.set_speeds(worlds, command.speed)
+
+with ti.interop.TorchCudaExchange(
+    observations={"q": (position, 1)}, commands={"speed": 1},
+    worlds=(4, 1, 3), delay=2, apply=apply,
+) as exchange:
+    cycle = exchange.prepare_cycle(policy, worker, step)
+    cycle()
+```
+
+目标步物理计算前，`apply` 在 Forge 流上借用连续的 CUDA f32 张量。
+每个成员形状为 `(len(worlds), width)`，只保留有效行，顺序与声明一致。
+全部过期时跳过回调。连续行直接借用视图，分散行使用每个成员各自的可复用设备缓冲，
+每次尝试的整理字节计入 `copy_bytes`。该模式不写回 Field。执行器端的搬运、校验、限幅和物理副作用由应用负责。
+
+只能在当前流上读取，禁止修改或保留命令。返回 None 或 True 表示成功，返回 False 会抛出
+`RuntimeError`。回调失败会保留排队的命令，应用恢复部分写入后可重试周期或 `advance`。
+提交成功后若物理步被拒绝，只重试物理步。回调接口无需增加主机观测或同步。
+
+### 另一条 CUDA 流上的独立读者
+
+向 `prepare_cycle` 或 `controller` 传入 `readers=((monitor, observe),)`。每个回调获得同一帧的
+借用视图、接受步号和按所选世界顺序排列的复位代次。下面的读者累计速度平方，不需要复制观测或选择槽号。
+
+```python
+monitor = torch.cuda.Stream()
+energy = torch.zeros((len(exchange.worlds), nv), device="cuda")
+
+def observe(state, tick, generation):
+    energy.addcmul_(state.qvel, state.qvel)
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe),))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+每条读者流注册一个回调，输出需保持到完成。策略先提交命令，再调度读者。
+独立读者只在复用相应槽或显式排空时引入等待。读者抛出普通 Python 异常时保留已提交的命令，
+其余读者仍会执行。再调用周期函数即可继续。物理拒绝重试也不会重复策略或读者。
+策略抛出异常时中止本次提交，不调用读者。`drain()` 要求手动租约均已归还，只完成已提交的设备工作，
+不推进物理或消费待生效的命令。关闭时也会排空。
+
+运行 `python benchmarks/torch_cuda_exchange.py --map-size 768` 比较独立流速度分布图、完全串行和手写事件。
+带 `_owner` 的路径把策略留在 Forge 流，分布图仍在独立流。加 `--reverse` 可反转起始顺序。
+
+### 在另一条流上读取累计结果
+
+用下面的循环替换上一例的循环，即可边更新边取样。进入作用域时切到汇总流，在设备上等待未完成的读者。
+退出时让下一周期等待读取结束，作用域内抛出 Python 异常时也保留这条依赖。
+
+```python
+summary = torch.cuda.Stream()
+history = torch.empty((4, *energy.shape), device=energy.device)
+for i in range(4):
+    for _ in range(8):
+        cycle()  # 假设各步均接受
+    with exchange.read_results(summary):
+        history[i].copy_(energy)
+exchange.drain()
+```
+
+先归还全部观测和命令租约。只在传入的流上读取应用自有结果，缓冲区须保持到完成。
+作用域内禁止重入交换，周期外的写入需另行排序。如果后续生命周期完全由消费者管理，
+可用 `exchange.wait_on(stream)` 单向交接。它不阻止之后的覆盖，也不让 `drain()` 等待下游消费。
+
+运行 `python benchmarks/torch_cuda_exchange.py --aos --resets --map-size 768 --extra-reader --forge-reader`
+可测试合成复位序列、两个 Torch 读者和一个 Forge 内核。加上 `--summary-every 8`，每八个周期对两项累计结果一起归约。
+用 `window-mean` 对照设备排序的 `exchange_owner`、每次汇总主机等待的 `exchange_drain`、
+手写事件 `events_owner` 和设备串行 `serial`。`single` 列对所有路径逐周期排空。
+请用实际负载对照设备串行路径，
+每次采样都让主机等待可能抵消异步提交的收益。
+
+### 在物理推进期间汇总本次采样
+
+如果结果完全来自本次已接受状态的采样，可用 `after_readers=(stream, callback)`
+声明最后一位读者。它可以借用同一帧和读取其他已声明读者的输出。交换让它在策略和这些读者
+之后、下次发布之前运行。在独立流上可与物理计算重叠。需要物理步结束后才能读取的结果，
+仍在周期结束后用 `read_results`。
+
+```python
+def summarize(state, tick, generation):
+    history[tick // 32].copy_(energy)
+
+cycle = exchange.prepare_cycle(
+    policy, worker, step, readers=((monitor, observe),),
+    after_readers=(monitor, summarize), summary_every=8,
+)
+for _ in range(32):
+    cycle()  # 假设各步均接受
+exchange.drain()
+```
+
+每四步采样、每八次采样汇总时，前两次汇总对应步号 28 和 60。从步号 0 起计数，重试不改变相位。
+默认每次采样都汇总。任一读者失败时跳过该次汇总。若汇总本身抛错，保留已提交命令和返回依赖。
+恢复调用会继续物理步，不重放回调。应用负责处理部分写入的结果。
+
+策略也可读取上次汇总。运行 `python -m taichi_forge.examples.graph.torch_feedback`，
+可查看按行检查复位代次的速度滤波示例。`readers` 为空时仍等待策略完成。
+应用须保持结果有效，只在声明流上操作，不得保留借用视图，汇总时不得访问可变的求解器状态。
+独立写者（含复位和物理步代码）若会改写结果，须另行排序。
+
+运行 `python -m taichi_forge.examples.graph.torch_alternating_feedback` 可查看两条 CUDA 流轮换的例子。
+两条流分别保存一次速度采样，每两次采样在汇总流上求平均，并替换下一组策略使用的反馈。
+即使本周期换了控制器，汇总也会按记录的事件等待各控制器流尚未完成的最后一次使用，包括先前
+策略对旧反馈的读取。汇总只借用当前观测。应用须自行保存较早的结果，多条流若写入同一位置，
+还需另行排序。手工 `frame.read()` 租约保留自身的复用依赖。物理拒绝时先重试同一周期，再切换策略流。
+
+使用 `--summary-every` 时，`exchange_sample` 用独立汇总流，`exchange_local` 复用速度图流，
+对应的手写路径以 `events_` 开头。它们和物理步结束后再汇总的 `exchange_owner` 读取相同的读者输出。
+判断是否值得引入多流时也要对照 `serial`。
+
+### 在 Forge 内核中读取同一帧
+
+把内核直接放进 CUDA 交换的 `readers`。交换器按形参名称匹配观测成员，为每个槽准备只含有效列的
+ndarray 视图。可只读部分成员，形参顺序可以不同于声明顺序。源从 SoA 换成交错 AoS 时沿用相同内核。
+下面保留上面的 Torch 速度监测，同时在 Forge 默认流上累计位置。
+
+```python
+position_sum = ti.field(ti.f32, (len(exchange.worlds), nq))
+position_sum.fill(0)
+
+@ti.kernel
+def accumulate(qpos: ti.types.ndarray(ti.f32, 2)):
+    for i, j in qpos:
+        position_sum[i, j] += qpos[i, j]
+
+cycle = exchange.prepare_cycle(policy, worker, step, readers=((monitor, observe), accumulate))
+for _ in range(32):
+    cycle()
+exchange.drain()
+```
+
+使用独立的 `@ti.kernel`，只接收二维标量 f32 ndarray 参数，无返回值和打印。结果写入单独的 Field，
+并保持到执行完成。准备阶段会拒绝未知成员名、可能写入借用参数的内核、直接访问交换字段的内核及
+无法确认读写范围的内核。Torch 回调可获得步号和代次，Forge 内核按 `exchange.worlds` 的顺序读取各行。
+统计量的复位由应用负责。
+
+不同周期复用视图和 JIT Graph 绑定，`graph=False` 时直接调用内核。Forge 读者在命令提交后、
+物理步前排入默认流。计算耗时计入完整周期，无需额外跨流等待或复制帧。
+
+运行 `python benchmarks/torch_cuda_exchange.py --aos --forge-reader` 可与固定列偏移的手写 Graph 绑定对照。
+加 `--map-size 768` 可同时启用独立流 Torch 监测。分别比较持续周期和逐周期排空的用时，短策略可能在
+同一流上串行执行最快。
 
 ## DLPack 导入
 
@@ -2453,10 +2780,8 @@ Torch 别名全部退休，并通过原有流顺序或完成事件保护最后�
 
 ## 支持边界
 
-当前合同不提供 raw Vulkan DLPack import、Vulkan-on-Vulkan raw allocation import、
-离散显存上的 CPU-GPU zero-copy、与任意 external stream 的自动同步、一般 external
-affine view、所有 Forge storage 的 DLPack export，也不公开允许用户自行构造 custom
-synchronization provider。当前公开的 synchronization domain 是内置 Vulkan-CUDA
-binary-semaphore 协议。
+Vulkan 可使用上文的作用域内 Torch 别名和固定执行域导入。仅凭 DLPack 裸指针无法建立
+Vulkan 所有权。其他未支持项包括离散显存上的 CPU-GPU 零复制、与任意外部流自动同步、
+一般外部仿射视图、从所有 Forge 存储导出 DLPack，以及用户自定义同步协议。
 
 另见 [Dense storage view](storage_views.zh.md)、[显示帧提交](display_frame.zh.md)和 [Forge API 参考](forge_api_reference.zh.md)。
