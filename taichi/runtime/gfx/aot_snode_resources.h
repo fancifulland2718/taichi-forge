@@ -23,6 +23,9 @@ struct AotSNodeTreeResources {
   int producer_tree_id{-1};
   StorageKind storage_kind{StorageKind::PlainDense};
   SNodeTreeResources resources;
+  // Zero denotes fixed storage. Otherwise only the outer row count varies.
+  uint32_t slots_per_row{0};
+  SNodeTreeResources bind_rows(uint32_t rows) const;
 
   static StorageKind classify_storage(const SNode *root);
   static AotSNodeTreeResources from_compiled(

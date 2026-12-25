@@ -281,9 +281,19 @@ a `(3, 5)` pointer grid with a bitmasked child of width 2 on each axis has
 shape `(6, 10)`. Each model selects the layout for its optional fields and
 owns its active cells and values. The runtime identifies each tree through
 a field reader and binds numerical entries on demand. Instances share the
-specialized code. For open-ended `scope.dim` extents, use `unified-bc-library`
-to construct the layout per instance on Vulkan. Dedicated SPIR-V export
-rejects open-ended extents. Dynamic list appends and hash nodes remain unsupported.
+specialized code.
+
+If only the leading axis of the root pointer varies, use `scope.dim("rows")`
+in the example above. The constructor fixes the row count. Each instance
+sizes its slots, payload pool and list capacity accordingly. All row counts
+share the same shader, which reads the slot count from the bound root buffer
+length. Reading a field's `.shape` inside a kernel or real function returns
+the instance's actual shape, including derived extents such as `self.rows * 2`.
+This layout requires an independent pool with deterministic slots and an
+ambient zero cell. Rows must be positive and the resulting buffers must fit
+shader addressing and device limits. For runtime sizes on other axes or
+bitmasked blocks, use `unified-bc-library`. Dynamic list appends and hash
+nodes remain unsupported.
 
 In a `vulkan-spirv` package, a parallel kernel range can call a
 `@ti.real_func` that declares a `ti.simt.block.SharedArray`, directly or

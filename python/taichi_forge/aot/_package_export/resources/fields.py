@@ -544,9 +544,11 @@ def construct_fields(
                 if item.get("storage_nodes") and group not in storage:
                     from .native_storage import create_nodes
 
-                    storage[group] = create_nodes(builder, item["storage_nodes"],
-                                                  lambda key: read_member(owner, key, schema),
-                                                  item["storage_guards"].keys())
+                    storage[group] = create_nodes(
+                        builder, item["storage_nodes"], lambda key: read_member(owner, key, schema),
+                        item["storage_guards"].keys(),
+                        vulkan_spirv=module._arch == ti.vulkan and module._artifact_format != "unified-bc-library",
+                    )
                 parent = (
                     storage[group][0][item["storage_nodes"][-1]["attribute"]]
                     if item.get("storage_nodes") else

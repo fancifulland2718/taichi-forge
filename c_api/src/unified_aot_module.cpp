@@ -1801,12 +1801,21 @@ TiAotModule ti_bind_unified_snode_module_ext(TiRuntime runtime, TiAotModule modu
 #ifdef TI_WITH_VULKAN
     if (rt.arch == taichi::Arch::vulkan && specification.is_arr()) {
       std::vector<std::string> accessors;
+      std::map<std::string, uint32_t> rows;
       for (const auto &item : specification.elems()) {
-        if (!item.is_str())
-          throw MemoryBindingError("Expected a sparse field accessor name");
-        accessors.push_back(static_cast<const std::string &>(item));
+        if (item.is_str()) {
+          accessors.push_back(static_cast<const std::string &>(item));
+          continue;
+        }
+        if (!item.is_obj() || item.obj.inner.size() != 2 ||
+            !item.obj.inner.count("accessor") || !item.obj.inner.count("rows") ||
+            !item["accessor"].is_str() || item["rows"].ty != liong::json::L_JSON_INT ||
+            item["rows"].num_int <= 0 || item["rows"].num_int > INT32_MAX)
+          throw MemoryBindingError("Expected a sparse field accessor and positive Vulkan row count");
+        accessors.push_back(static_cast<const std::string &>(item["accessor"]));
+        rows.emplace(accessors.back(), static_cast<uint32_t>(item["rows"].num_int));
       }
-      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors);
+      auto view = taichi::lang::gfx::bind_aot_snode_module(owner->retain_code(), accessors, rows);
       return reinterpret_cast<TiAotModule>(new AotModule(rt, std::move(view)));
     }
 #endif

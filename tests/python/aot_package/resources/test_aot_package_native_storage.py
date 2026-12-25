@@ -255,24 +255,65 @@ def _symbolic_sparse_source():
     ).replace("shape=(6, 10)", "shape=(self.rows * 2, 10)")
 
 
+@pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
-def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch):
+def test_package_vulkan_real_function_symbolic_sparse_placement(tmp_path, monkeypatch, artifact):
     definitions = _source_package(tmp_path, monkeypatch, _symbolic_sparse_source())
     sdk = tmp_path / "symbolic"
-    with pytest.raises(ti.aot.PackageExportError, match="constant sparse SNode extents"):
-        ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
-    assert not sdk.exists()
-    ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format="unified-bc-library")
+    manifest = ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format=artifact)
+    if artifact == "vulkan-spirv":
+        import zipfile
+
+        group = manifest["native_storage_groups"]["definition_fixture.model.Model:pointer"]
+        assert list(group["dimensions"]) == ["n0_axis0"]
+        assert len(group["slots"]) == 2  # Only optional placement changes code.
+        with zipfile.ZipFile(sdk / "code.tcm") as archive:
+            trees = json.loads(archive.read("metadata.json"))["snode_tree_resources"]
+            assert [tree["slots_per_row"] for tree in trees] == [5, 5]
+            assert not any(name.endswith(".bc") for name in archive.namelist())
     ti.reset()
     with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
         left, right = code.host.Model(3, False), code.host.Model(5, True)
         left.write(5, 9, 4.0)
         right.write(9, 9, 7.0)
         assert (left.total(), right.total()) == (4, 9)
+        if artifact == "vulkan-spirv":
+            read = group["slots"][0]["members"]["grid.mass"]["read"]
+            with pytest.raises(AotError, match="Missing Vulkan sparse row count"):
+                code._module._bind_native_storage([read])
+            for bad in (0, -1, True, 2**31, 2**30):
+                with pytest.raises(AotError, match="row"):
+                    code._module._bind_native_storage([{"accessor": read, "rows": bad}])
+            changed = code.host.Model(3, False)
+            changed.rows = 8
+            with pytest.raises(ValueError, match="dimensions changed"):
+                changed.grid.mass.to_numpy()
+
+            # Exercise more than one grid stride, including the last pointer.
+            large = code.host.Model(1025, True)
+            single = code.host.Model(1, False)
+            large.write(2049, 9, 11.0)
+            large.write(0, 0, 13.0)
+            single.write(1, 9, 19.0)
+            assert (large.total(), single.total()) == (28, 19)
+            np.testing.assert_array_equal(large.grid.vel.to_numpy()[2049, 9], [11, -11])
+            mass = np.zeros((2050, 10), np.float32)
+            mass[2049, 9] = 17
+            large.grid.mass.from_numpy(mass)
+            np.testing.assert_array_equal(large.grid.mass.to_numpy(), mass)
+            assert large.total() == 21
+            builder = code.graph_builder()
+            large.append_clear(builder)
+            with closing(builder.compile()) as graph:
+                graph.run({})
+            assert (large.total(), single.total(), left.total(), right.total()) == (0, 19, 4, 9)
+            large.write(2049, 9, 5.0)
+            assert large.total() == 7
 
 
+@pytest.mark.parametrize("artifact", ["vulkan-spirv", "unified-bc-library"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
-def test_package_vulkan_real_function_symbolic_sparse_shape(tmp_path, monkeypatch):
+def test_package_vulkan_real_function_symbolic_sparse_shape(tmp_path, monkeypatch, artifact):
     source = _symbolic_sparse_source() + """
     @ti.real_func
     def extent(self) -> ti.i32:
@@ -284,12 +325,24 @@ def test_package_vulkan_real_function_symbolic_sparse_shape(tmp_path, monkeypatc
 """
     definitions = _source_package(tmp_path, monkeypatch, source)
     sdk = tmp_path / "shape"
-    ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format="unified-bc-library")
+    ti.aot.export_package(definitions, sdk, arch=ti.vulkan, artifact_format=artifact)
     ti.reset()
     with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
         small, large = code.host.Model(1, True), code.host.Model(9001, False)
         expected = 9001 * 2 * (10 + 1)
         assert (large.count(), small.count(), large.count()) == (expected, 22, expected)
+
+
+@test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
+def test_package_vulkan_real_function_rejects_symbolic_inner_axis(tmp_path, monkeypatch):
+    source = _SPARSE_HELPER.replace("self, diagnostics", "self, cols, diagnostics").replace(
+        "self.pointer = ti.root.pointer(ti.ij, (3, 5))",
+        'self.cols = cols\n        scope.dim("cols")\n        self.pointer = ti.root.pointer(ti.ij, (3, self.cols))',
+    ).replace("shape=(6, 10)", "shape=(6, self.cols * 2)")
+    definitions = _source_package(tmp_path, monkeypatch, source)
+    with pytest.raises(ti.aot.PackageExportError, match="leading pointer axis"):
+        ti.aot.export_package(definitions, tmp_path / "invalid", artifact_format="vulkan-spirv")
+    assert not (tmp_path / "invalid").exists()
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

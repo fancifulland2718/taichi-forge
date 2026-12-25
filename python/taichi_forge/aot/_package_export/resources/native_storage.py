@@ -87,7 +87,8 @@ def projected_assignment(statement, schema, runtime_name):
             return statement
     return None
 
-def create_nodes(builder, chain, dimension, fixed=()):
+
+def create_nodes(builder, chain, dimension, fixed=(), *, vulkan_spirv=False):
     from taichi_forge.lang.impl import index_nd
     from taichi_forge_runtime._dimensions import evaluate_extent, extent_dependencies
 
@@ -108,6 +109,15 @@ def create_nodes(builder, chain, dimension, fixed=()):
                 names.append((axis, name))
                 expressions[name] = expr
         native = getattr(native, record["op"])(index_nd(len(sizes)), tuple(sizes))
+        if vulkan_spirv and names:
+            from taichi_forge.aot._package import PackageExportError
+
+            if names != [(0, "n0_axis0")] or record["op"] != "pointer":
+                raise PackageExportError(
+                    "Vulkan SPIR-V supports a symbolic leading pointer axis only. "
+                    "Use finite scope.static choices or unified-bc-library for inner sparse extents."
+                )
+            native.ptr._declare_vulkan_runtime_rows()
         nodes[record["attribute"]] = native
         params.extend((native.ptr, axis, name) for axis, name in names)
     return nodes, params, expressions
@@ -133,12 +143,8 @@ def register_tree(module, builder, chain, construction, witness_scope, group, gu
         from taichi_forge import vulkan
         from taichi_forge.aot._package import PackageExportError
 
-        if module._arch != vulkan or parameters:
-            raise PackageExportError(
-                "Use unified-bc-library for symbolic sparse placement. "
-                "Vulkan SPIR-V packages require constant sparse SNode extents "
-                "or finite positive integer scope.static choices."
-            )
+        if module._arch != vulkan:
+            raise PackageExportError("Use unified-bc-library for symbolic sparse placement.")
         # SPIR-V already carries the tree recipes and physical layout.
         # Slots group accessors and numerical entries, independent of tree IDs.
         slot = len(registry)

@@ -618,12 +618,14 @@ class AotModuleImpl : public aot::Module {
   std::unique_ptr<SNodeInstanceImpl> instantiate(
       std::shared_ptr<aot::Module> code,
       const std::vector<std::string> &entries,
-      bool accessors_only = false) {
+      bool accessors_only = false,
+      const std::map<std::string, uint32_t> &rows = {}) {
     TI_ERROR_IF(is_corrupted() || !owns_runtime_resources_,
                 "SNode instances require an allocated valid GFX AOT module");
     if (entries.empty())
       throw std::invalid_argument("SNode instances require an entry closure");
     std::set<int> trees;
+    std::map<int, SNodeTreeResources> resized;
     std::map<std::string, std::size_t> selected;
     for (const auto &name : entries) {
       const auto found = kernel_indices_.find(name);
@@ -634,11 +636,19 @@ class AotModuleImpl : public aot::Module {
       if (accessors_only) {
         if (used.size() != 1 || !trees.insert(used.front()).second)
           throw std::invalid_argument("Expected one distinct tree per sparse field accessor");
+        const auto &tree = ti_aot_data_.snode_tree_resources.at(used.front());
+        auto count = rows.find(name);
+        if (count != rows.end())
+          resized.emplace(used.front(), tree.bind_rows(count->second));
+        else if (tree.slots_per_row)
+          throw std::invalid_argument("Missing Vulkan sparse row count");
       } else {
         selected.emplace(name, found->second);
         trees.insert(used.begin(), used.end());
       }
     }
+    if (resized.size() != rows.size())
+      throw std::invalid_argument("Unexpected Vulkan sparse row binding");
     if (!trees.empty() && ti_aot_data_.snode_tree_resources.empty())
       throw std::invalid_argument(
           "SNode instances require authoritative GFX tree resource recipes");
@@ -655,7 +665,10 @@ class AotModuleImpl : public aot::Module {
     std::vector<SNodeTreeResourceSource> sources;
     for (int id : trees) {
       const auto &tree = ti_aot_data_.snode_tree_resources.at(id);
-      sources.push_back({tree.producer_tree_id, &tree.resources});
+      auto layout = resized.find(id);
+      sources.push_back({tree.producer_tree_id, layout == resized.end()
+                                                   ? &tree.resources
+                                                   : &layout->second});
     }
     result->allocated_roots_ = runtime_->allocate_aot_snode_trees(sources);
     std::size_t position = 0;
@@ -1245,12 +1258,13 @@ class BoundSNodeModule final : public aot::Module {
 
 std::unique_ptr<aot::Module> bind_aot_snode_module(
     std::shared_ptr<aot::Module> code,
-    const std::vector<std::string> &accessors) {
+    const std::vector<std::string> &accessors,
+    const std::map<std::string, uint32_t> &rows) {
   auto *owner = dynamic_cast<AotModuleImpl *>(code.get());
   if (!owner || owner->arch() != Arch::vulkan)
     throw std::invalid_argument("Fixed storage requires a Vulkan AOT code owner");
   return std::make_unique<BoundSNodeModule>(
-      *owner, owner->instantiate(std::move(code), accessors, /*accessors_only=*/true));
+      *owner, owner->instantiate(std::move(code), accessors, /*accessors_only=*/true, rows));
 }
 
 std::unique_ptr<aot::Module> make_aot_module(std::any mod_params,

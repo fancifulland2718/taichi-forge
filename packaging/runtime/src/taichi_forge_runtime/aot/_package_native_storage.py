@@ -13,6 +13,7 @@ class NativeStorage:
         self.module = None
         self.kernels = {}
         self.layouts = {}
+        self.extents = {}
         self.owner = owner
 
     def group(self, name):
@@ -22,8 +23,15 @@ class NativeStorage:
             self.groups[name] = spec
         return self.groups[name]
 
+    def _extents(self, spec):
+        return {
+            symbol: evaluate_extent(fact["expression"], lambda key: path_value(self.owner, fact["paths"][key]))
+            for symbol, fact in spec["dimensions"].items()
+        }
+
     def freeze_layouts(self):
         self.layouts = {name: self.layout(name) for name in self.groups}
+        self.extents = {name: self._extents(spec) for name, spec in self.groups.items()}
 
     def layout(self, name):
         if name in self.layouts:
@@ -47,22 +55,25 @@ class NativeStorage:
             for group, spec in self.groups.items():
                 layouts[group] = self.layout(group)
                 slot = layouts[group]["slot"]
-                dimensions[slot] = {
-                    symbol: evaluate_extent(fact["expression"], lambda key: path_value(self.owner, fact["paths"][key]))
-                    for symbol, fact in spec["dimensions"].items()
-                }
+                dimensions[slot] = self._extents(spec)
+                if dimensions[slot] != self.extents[group]:
+                    raise ValueError("Native storage dimensions changed after field construction")
             unified = self.package._manifest.get("artifact_format") == "unified-bc-library"
             if self.package.runtime.arch == "vulkan" and not unified:
                 # A read accessor identifies exactly one tree in SPIR-V kernel
                 # metadata. The native module resolves the actual tree IDs.
-                if any(dimensions.values()):
-                    raise ValueError("SPIR-V storage cannot rebind sparse SNode extents")
                 bindings = []
                 for layout in layouts.values():
                     field = next(iter(layout["members"].values()), None)
                     if not field or not field.get("read"):
                         raise ValueError("Missing SPIR-V storage field accessor")
-                    bindings.append(field["read"])
+                    axes = dimensions[layout["slot"]]
+                    if not axes:
+                        bindings.append(field["read"])
+                    elif axes.keys() == {"n0_axis0"}:
+                        bindings.append({"accessor": field["read"], "rows": axes["n0_axis0"]})
+                    else:
+                        raise ValueError("SPIR-V storage requires a single leading pointer axis")
             else:
                 bindings = dimensions
             view = self.package._module._bind_native_storage(bindings)
@@ -78,6 +89,7 @@ class NativeStorage:
             self.module = None
         self.kernels.clear()
         self.layouts.clear()
+        self.extents.clear()
 
     def kernel(self, name):
         if name not in self.kernels:

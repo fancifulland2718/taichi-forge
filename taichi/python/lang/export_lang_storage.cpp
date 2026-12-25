@@ -76,6 +76,12 @@ void bind_storage(py::module &m) {
       .def_readonly("type", &SNode::type)
       .def_readonly("id", &SNode::id)
       .def_readonly("runtime_local_id", &SNode::runtime_local_id)
+      .def("_declare_vulkan_runtime_rows", [](SNode &node) {
+        TI_ERROR_IF(node.type != SNodeType::pointer || node.depth != 1 ||
+                        !node.extractors[0].active,
+                    "Vulkan runtime rows require a leading pointer axis");
+        node.vulkan_runtime_rows = true;
+      })
       .def("get_snode_tree_id", &SNode::get_snode_tree_id)
       .def_readonly("offset", &SNode::index_offsets)
       .def("dense",
