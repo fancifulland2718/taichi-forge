@@ -15,6 +15,10 @@ class Kernel;
 
 namespace spirv {
 
+// Finalize a private task after optimization or incremental linking.
+void finalize_aot_function_layout(std::vector<uint32_t> &words,
+                                  spv_target_env env);
+
 class KernelCodegen {
  public:
   struct Params {

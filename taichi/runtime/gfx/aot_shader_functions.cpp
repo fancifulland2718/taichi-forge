@@ -11,6 +11,7 @@
 
 #include "external/PicoSHA2/picosha2.h"
 #include "spirv/unified1/spirv.hpp"
+#include "taichi/codegen/spirv/spirv_codegen.h"
 #include "taichi/common/miniz.h"
 
 namespace taichi::lang::gfx {
@@ -623,6 +624,7 @@ bool link_task(Words &shader, const ValueShaders &sources,
   }
   output.insert(output.end(), shader.begin() + start, shader.end());
   output[3] = link.next;
+  spirv::finalize_aot_function_layout(output, env);
   if (!spvtools::SpirvTools(env).Validate(output))
     return false;
   shader.swap(output);
