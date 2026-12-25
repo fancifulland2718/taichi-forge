@@ -170,12 +170,12 @@ class SourceImageBindings:
         if not sampled and (context.arch != core.Arch.vulkan or not (attachment or id(owner) in self._storage_owners)):
             raise TaichiRuntimeError("AOT integer image requires a Vulkan storage-image or attachment use")
         if context.arch not in (core.Arch.cuda, core.Arch.vulkan) or (
-            mip_levels != 1 and (context.arch != core.Arch.vulkan or len(shape) != 2)
+            mip_levels != 1 and len(shape) != 2
         ):
             raise TaichiRuntimeError(
-                "AOT sampled-image reconstruction requires CUDA/Vulkan; mip chains require 2D Vulkan"
+                "AOT sampled-image reconstruction requires CUDA/Vulkan; mip chains require 2D Vulkan or CUDA"
             )
-        if context.arch == core.Arch.cuda and sampler != definition.basic_sampler:
+        if context.arch == core.Arch.cuda and mip_levels == 1 and sampler != definition.basic_sampler:
             raise TaichiRuntimeError(
                 "AOT sampled-image reconstruction requires a basic sampler with matching min/mag filters"
             )

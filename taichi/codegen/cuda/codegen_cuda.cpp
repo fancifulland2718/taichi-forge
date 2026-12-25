@@ -14,6 +14,7 @@
 #include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/rhi/cuda/cuda_driver.h"
 #include "taichi/rhi/cuda/cuda_capability.h"
+#include "taichi/runtime/texture_storage.h"
 #include "taichi/runtime/program_impls/llvm/llvm_program.h"
 #include "taichi/analysis/offline_cache_util.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
@@ -381,6 +382,32 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     }
 
     const bool exact = stmt->op == TextureOpType::kFetchTexel;
+    auto *lod = llvm_val[stmt->args.back()];
+    llvm::Value *valid_level = nullptr;
+    llvm::Value *level = nullptr;
+    if (exact) {
+      TI_ERROR_IF(!lod->getType()->isIntegerTy(32),
+                  "CUDA texture fetch requires an i32 mip level");
+      auto word = [&](CudaTextureWord field) {
+        auto key = texture_arg_id;
+        key.push_back(TypeFactory::SHAPE_POS_IN_NDARRAY);
+        key.push_back(TypeFactory::stride_pos_in_ndarray(3, int(field)));
+        return get_struct_arg(key, /*create_load=*/true);
+      };
+      auto *lo = builder->CreateZExt(word(CudaTextureWord::fetch_lo), i64_type);
+      auto *hi = builder->CreateZExt(word(CudaTextureWord::fetch_hi), i64_type);
+      handle = builder->CreateOr(lo, builder->CreateShl(hi, 32));
+      // Guard the dynamic shift before computing the texel centre. Invalid
+      // levels (including negative values) produce zero, never a base texel.
+      valid_level = builder->CreateICmpULT(lod, word(CudaTextureWord::levels));
+      level = builder->CreateSelect(valid_level, lod, builder->getInt32(0));
+      lod = builder->CreateUIToFP(level, f32_type);
+    } else if (lod->getType()->isIntegerTy(32)) {
+      lod = builder->CreateSIToFP(lod, f32_type);
+    } else {
+      TI_ERROR_IF(lod->getType() != f32_type,
+                  "CUDA sample_lod requires f32 or i32 LOD");
+    }
     std::vector<llvm::Type *> input_types{i64_type};
     std::vector<llvm::Value *> inputs{handle};
     std::string constraints{"=f,=f,=f,=f,l"};
@@ -395,6 +422,10 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
         dimension_arg_id.push_back(logical_axis);
         auto *dimension =
             get_struct_arg(dimension_arg_id, /*create_load=*/true);
+        dimension = builder->CreateLShr(dimension, level);
+        dimension = builder->CreateSelect(
+            builder->CreateICmpEQ(dimension, builder->getInt32(0)),
+            builder->getInt32(1), dimension);
         coordinate = builder->CreateFDiv(
             builder->CreateFAdd(builder->CreateSIToFP(coordinate, f32_type),
                                 llvm::ConstantFP::get(f32_type, 0.5)),
@@ -416,11 +447,15 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       coordinates += "," + fmt::format("${}", 5 + dimensions);
     }
 
+    input_types.push_back(f32_type);
+    inputs.push_back(lod);
+    constraints += ",f";
     const char *geometry =
         dimensions == 1 ? "1d" : dimensions == 2 ? "2d" : "3d";
     std::string assembly =
-        "{\n\ttex." + std::string(geometry) + ".v4.f32." +
-        "f32 {$0,$1,$2,$3}, [$4, {" + coordinates + "}];\n}";
+        "{\n\ttex.level." + std::string(geometry) + ".v4.f32.f32 " +
+        "{$0,$1,$2,$3}, [$4, {" + coordinates + "}], $" +
+        std::to_string(3 + inputs.size()) + ";\n}";
     auto *result_type = llvm::StructType::get(
         *llvm_context, {f32_type, f32_type, f32_type, f32_type});
     auto *asm_type =
@@ -433,6 +468,10 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     auto *storage = create_entry_block_alloca(storage_type);
     for (int i = 0; i < 4; ++i) {
       auto *component = builder->CreateExtractValue(result, i);
+      if (exact) {
+        component = builder->CreateSelect(
+            valid_level, component, llvm::ConstantFP::get(f32_type, 0.0));
+      }
       auto *destination = builder->CreateGEP(
           storage_type, storage,
           {tlctx->get_constant(0), tlctx->get_constant(i)});

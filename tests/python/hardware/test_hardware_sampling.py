@@ -132,10 +132,34 @@ def test_vulkan_sampler_mip_filter_clamps_and_retained_cache():
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_mip_filter_and_lod_clamps_leave_fetch_exact():
+    @ti.kernel
+    def sample(texture: ti.types.texture(2), result: ti.types.ndarray(ti.f32, 1)):
+        uv = ti.Vector([0.5, 0.5])
+        result[0] = texture.sample_lod(uv, 0.25).x
+        result[1] = texture.sample_lod(uv, 1.75).x
+        result[2] = texture.fetch(ti.Vector([0, 0]), 0).x
+        result[3] = texture.fetch(ti.Vector([0, 0]), 2).x
+
+    output = ti.ndarray(ti.f32, 4)
+    for config, expected in (
+        (_config(), [2, 14, 2, 14]),
+        (_config(mip_filter="linear", min_lod=1, max_lod=1.5), [6, 10, 2, 14]),
+    ):
+        image = ti.Texture(ti.Format.r32f, (8, 4), mip_levels=3, sampler=config)
+        for level, value in enumerate((2, 6, 14)):
+            pixels = ti.ndarray(ti.f32, image.mip_shape(level))
+            pixels.fill(value)
+            image.from_ndarray(pixels, mip_level=level)
+        sample(image, output)
+        np.testing.assert_allclose(output.to_numpy(), expected, atol=1e-5)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_rejects_extended_sampler_state_instead_of_ignoring_it():
-    with pytest.raises(RuntimeError, match="requires the Vulkan backend"):
+    with pytest.raises(RuntimeError, match="basic sampler"):
         ti.Texture(ti.Format.r32f, (4, 4), sampler=_config(mip_filter="linear"))
-    with pytest.raises(RuntimeError, match="requires the Vulkan backend"):
+    with pytest.raises(RuntimeError, match="basic sampler"):
         ti.Texture(ti.Format.depth32f, (4, 4), sampler=_config(compare_op="less"))
     image = ti.Texture(ti.Format.r32f, (4, 4))
     assert image.shape == (4, 4)

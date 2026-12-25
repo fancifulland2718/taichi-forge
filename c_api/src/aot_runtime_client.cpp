@@ -84,11 +84,14 @@ class BorrowedSampledImage final : public NativeSampledImage {
   std::uint64_t cuda_sampled_object() const override {
     return lease_->get_cuda_texture_object();
   }
-  void upload_cuda(std::uint64_t source, void *stream) override {
+  std::uint64_t cuda_fetch_object() const override {
+    return lease_->get_cuda_fetch_object();
+  }
+  void upload_cuda(std::uint64_t source, void *stream, uint32_t level) override {
 #ifdef TI_WITH_CUDA
     if (!cuda_storage_)
       throw std::invalid_argument("Borrowed image has no CUDA storage");
-    cuda_storage_->upload_device_async(source, stream);
+    cuda_storage_->upload_device_async(source, stream, level);
 #else
     throw std::invalid_argument("CUDA image upload is unavailable");
 #endif
@@ -381,9 +384,8 @@ std::uintptr_t AotRuntimeClient::import_texture(const Texture *texture) {
     // Validate the owner's live view before dereferencing the foreign pointer.
     state.program->validate_textures_for_external_submission(&texture, 1);
     auto lease = state.program->acquire_texture_external_lease(texture);
-    if ((state.arch == Arch::cuda &&
-         (lease->get_mip_levels() != 1 || lease->sampler_config_.has_extended_sampling())) ||
-        !is_float_sampled_texture_format(lease->get_buffer_format()))
+    // A CUDA owner already qualified its sampler and the entire mip chain.
+    if (!is_float_sampled_texture_format(lease->get_buffer_format()))
       throw std::invalid_argument(
           "AOT texture import requires the qualified sampled format/sampler");
     ImageParams params{};

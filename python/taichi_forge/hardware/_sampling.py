@@ -40,10 +40,11 @@ class SamplerConfig:
     and image format must support sampler min/max filtering.
 
     Sampling uses normalized coordinates. Textures default to one mip level;
-    managed 2D Vulkan textures may allocate multiple levels explicitly. Vulkan
-    defaults to the nearest mip level. ``mip_filter="linear"`` interpolates
-    between levels, independently of the min/mag texel filters. LOD bias,
-    clamps and anisotropy are currently Vulkan-only. ``max_lod=None`` leaves
+    managed 2D Vulkan and CUDA textures may allocate multiple levels explicitly.
+    Mip chains default to the nearest level. ``mip_filter="linear"`` interpolates
+    between levels independently of the min/mag texel filters. CUDA requires
+    matching min/mag filters and supports LOD clamps on mip chains.
+    LOD bias and anisotropy require Vulkan. ``max_lod=None`` leaves
     the upper LOD unclamped; ``max_anisotropy=1`` disables anisotropy.
     ``Texture.fetch`` uses exact integer coordinates and ignores sampler state.
     ``compare_op`` enables reference-versus-depth comparison for a 2D Vulkan

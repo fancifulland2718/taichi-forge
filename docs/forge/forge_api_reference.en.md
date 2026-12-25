@@ -294,7 +294,7 @@ clipping and scaling.
 ### Dense storage and Vulkan image transfers
 
 On Vulkan, `Texture.from_ndarray` and `Texture.from_field` require matching spatial
-shapes and copy raw bytes into mip zero. For tightly packed scalar data shaped
+shapes and copy raw bytes into mip zero by default. For tightly packed scalar data shaped
 `(W, H, D)`, texel `(x, y, z)` reads element `x + W * (y + H * z)` of the flat buffer.
 An ordinary contiguous array varies fastest along its last axis, so even a
 square image can swap coordinates. CUDA has a separate logical-axis contract.
@@ -392,8 +392,31 @@ bitwise determinism.
 Vulkan also accepts `lod_bias=0.0`, `min_lod=0.0`, `max_lod=None` (unbounded),
 and `max_anisotropy=1.0` (disabled). Requesting a value above the device limit,
 or anisotropy without the required feature, fails at texture creation; Forge
-does not silently reduce the requested quality. These extended settings and
-managed mip chains are not currently supported by the CUDA texture path.
+does not silently reduce the requested quality.
+
+CUDA supports 2D mip chains on NVIDIA drivers with mipmapped array support.
+The following example uses a non-square height map. Each level preserves
+logical ndarray indices and can be replaced independently.
+
+```python
+sampler = ti.hardware.sampling.SamplerConfig(mip_filter="linear")
+height = ti.Texture(ti.Format.r32f, (9, 5), mip_levels=4, sampler=sampler)
+for level in range(height.mip_levels):
+    pixels = ti.ndarray(ti.f32, height.mip_shape(level))
+    pixels.fill(float(level))
+    height.from_ndarray(pixels, mip_level=level)
+```
+
+Within a kernel, `height.fetch(ti.Vector([3, 1]), 1).x` reads 1 exactly.
+`height.sample_lod(ti.Vector([0.5, 0.5]), 1.25).x` reads 1.25. The sampler
+clamps the requested LOD to its configured interval and the available levels.
+The default mip filter picks the nearest level. Integer fetch ignores the
+sampler and returns zero for an unallocated CUDA level. Use in-range indices.
+CUDA supports one, two or four f16/f32 or normalized u8/u16 channels and
+requires matching min/mag filters. Single levels retain the basic sampler.
+LOD bias, comparison, anisotropy and min/max reduction require Vulkan.
+Run `python -m taichi_forge.examples.graph.cuda_texture_mips` to update a
+nonzero level and replay a bound Graph.
 
 Inside a Vulkan kernel, `grid.sample_grad(uv, duvdx, duvdy)` supplies an explicit
 2D footprint. All three arguments are f32 vectors of length two; gradients are
@@ -411,8 +434,8 @@ parameters an optimizer may lower without caller consent.
 `ti.hardware.image.VulkanImageRegion(mip_level=N)` selects a level for explicit
 buffer/image copies or blits. Omitted extent means the remainder of that level,
 not the base image. Copies without a region and convenience `from_ndarray()` /
-`from_field()` uploads still target level zero and preserve initialized higher
-levels. Vulkan buffer-image transfers are raw, x-fastest texels; a NumPy
+`from_field()` uploads target level zero by default. Pass `mip_level=N` to
+`from_ndarray` to replace only level N. Vulkan buffer-image transfers are raw, x-fastest texels; a NumPy
 `(height, width, channels)` buffer is not a logical `(x, y)` array transpose.
 Mipped convenience uploads require matching tightly packed texels; field uploads
 currently accept matching root-dense storage. Repacking unsupported layouts is
@@ -437,7 +460,10 @@ its argument image only during preparation; switching prepared frames reuses one
 Graph executable. In-place content updates remain visible. Published frames own
 their resource leases until frame/executor retirement, even if the source wrapper
 is retired; preparing a new frame still requires a live source. CUDA RW textures
-and texture AOT serialization remain unsupported. No wheel variant is added.
+remain unsupported. AOT Graph export records the sampled image description.
+Supply `pixels_0` through `pixels_N` for all allocated levels to the
+`image/upload_mips` operation, or import a live initialized Texture into the
+same Program's borrowed Runtime. The archive contains no CUDA handles.
 
 On capable Vulkan runtimes, the default complete-recipe provider set also offers
 immutable secondary-command frames for flat buffer/image Graphs. Sampled and

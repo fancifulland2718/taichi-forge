@@ -78,7 +78,7 @@ def kernel_intrinsic_operations(_operation):
             shapes_or_tiles=("1D", "2D", "3D"),
             layouts=("cuda_array",),
             numeric_contracts=(
-                "sample_lod:single_mip_normalized_coords_vec4_f32",
+                "sample_lod:normalized_coords_explicit_lod_vec4_f32",
                 "fetch:integer_texel_coords_vec4_f32",
             ),
             deterministic=False,
@@ -91,11 +91,11 @@ def kernel_intrinsic_operations(_operation):
             public_api="ti.Texture(..., sampler=ti.hardware.sampling.SamplerConfig(...))",
             notes=(
                 "Driver API symbols are loaded from the installed NVIDIA driver; the wheel has no CUDART or Toolkit dependency.",
-                "The current one-mip contract exposes sampled fetch and sample_lod only; CUDA RW textures remain unsupported.",
+                "2D mip chains support nearest/linear mip filtering and LOD clamps with NVIDIA mipmapped arrays. CUDA RW textures remain unsupported.",
                 "fetch is lowered to a hardware texture instruction at the normalized texel center so integer coordinates remain exact.",
                 "Formats that cannot satisfy the existing vec4-f32 sampled contract fail before CUDA array allocation.",
                 "Cached CUDA Graph capture retains sampled texture generations; content uploads preserve the object and replacement uses a bounded executable slot. Capable runtimes also expose immutable binding-frame recipes with preparation-only parameter uploads and retained sampled resources.",
-                "This is an explicit resource API: Forge does not silently replace ndarray loads. AOT sampled images use explicit reconstruction or borrow the existing owner; CUDA retains its single-mip basic-sampler contract, and downstream kernel gradients do not differentiate texture sampling.",
+                "Forge does not silently replace ndarray loads. AOT sampled images use explicit reconstruction or borrow the existing owner. Downstream kernel gradients do not differentiate texture sampling.",
             ),
         ),
         _operation(

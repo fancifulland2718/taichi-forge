@@ -32,7 +32,10 @@ class NativeSampledImage : public NativeResource {
   virtual std::uint64_t cuda_sampled_object() const {
     throw std::invalid_argument("Sampled image has no CUDA texture object");
   }
-  virtual void upload_cuda(std::uint64_t, void *) {
+  virtual std::uint64_t cuda_fetch_object() const {
+    throw std::invalid_argument("Sampled image has no CUDA fetch view");
+  }
+  virtual void upload_cuda(std::uint64_t, void *, uint32_t) {
     throw std::invalid_argument("Sampled image has no CUDA upload");
   }
   virtual DeviceAllocation gfx_sampled_allocation() const {

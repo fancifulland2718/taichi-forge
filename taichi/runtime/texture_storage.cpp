@@ -1,6 +1,7 @@
 #include "taichi/runtime/texture_storage.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include "taichi/program/texture.h"
 
@@ -127,8 +128,20 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
                   (params.dimension == ImageDimension::d1D && params.y != 1) ||
                   (params.dimension != ImageDimension::d3D && params.z != 1),
               "CUDA texture extents must be positive with unit inactive axes");
-  TI_ERROR_IF(params.mip_levels != 1 || sampler.has_extended_sampling(),
-              "CUDA sampled textures require one mip and basic sampler state");
+  validate_mip_chain(params);
+  const bool multi = params.mip_levels > 1;
+  TI_ERROR_IF(multi && params.dimension != ImageDimension::d2D,
+              "CUDA mip chains require a 2D sampled image");
+  TI_ERROR_IF(!multi && sampler.has_extended_sampling(),
+              "Single-level CUDA textures require basic sampler state");
+  TI_ERROR_IF(sampler.lod_bias != 0 || sampler.max_anisotropy != 1 ||
+                  sampler.reduction_mode != 0 || sampler.compare_op != -1,
+              "CUDA mip chains do not support LOD bias, anisotropy, "
+              "reduction or comparison samplers");
+  TI_ERROR_IF(!std::isfinite(sampler.min_lod) ||
+                  !std::isfinite(sampler.max_lod) || sampler.min_lod < 0 ||
+                  (sampler.max_lod != -1 && sampler.max_lod < sampler.min_lod),
+              "CUDA LOD clamps require finite 0 <= min_lod <= max_lod");
   TI_ERROR_IF(params.export_sharing,
               "CUDA sampled texture storage does not export shared images");
   TI_ERROR_IF(!cuda_sampled_format_supported(params.format),
@@ -139,13 +152,7 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
               "CUDA sampled textures require matching min and mag filters");
   const auto [type, channels] = buffer_format2type_channels(params.format);
   texel_bytes_ = std::size_t(data_type_size(type)) * channels;
-  logical_bytes_ = texel_bytes_;
-  for (auto extent : {params.x, params.y, params.z}) {
-    TI_ERROR_IF(
-        extent > std::numeric_limits<std::size_t>::max() / logical_bytes_,
-        "CUDA texture logical storage size overflows");
-    logical_bytes_ *= extent;
-  }
+  logical_bytes_ = image_logical_bytes(params);
   physical_extent_ =
       params.dimension == ImageDimension::d1D
           ? std::array<std::size_t, 3>{params.x, 1, 1}
@@ -162,6 +169,24 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
                   !driver.memcpy_3d.available(),
               "CUDA texture resources require array, texture-object, and "
               "3D-copy Driver API symbols");
+  TI_ERROR_IF(multi && (!driver.mipmapped_array_create.available() ||
+                        !driver.mipmapped_array_get_level.available() ||
+                        !driver.mipmapped_array_destroy.available()),
+              "CUDA mip chains require mipmapped array Driver API symbols");
+  if (multi) {
+    // CU_DEVICE_ATTRIBUTE_MAXIMUM_TEXTURE2D_MIPMAPPED_{WIDTH,HEIGHT}.
+    // Query the physical axes before allocation, also on driver-only builds.
+    constexpr uint32_t kMipWidth = 73, kMipHeight = 74;
+    const auto device = CUDAContext::get_instance().get_device();
+    int width = 0, height = 0;
+    driver.device_get_attribute(&width, kMipWidth, device);
+    driver.device_get_attribute(&height, kMipHeight, device);
+    TI_ERROR_IF(width <= 0 || height <= 0 ||
+                    physical_extent_[0] > std::size_t(width) ||
+                    physical_extent_[1] > std::size_t(height),
+                "CUDA mip chain exceeds the device limit for logical "
+                "dimensions ({}, {})", height, width);
+  }
   CUDA_ARRAY3D_DESCRIPTOR array_desc{};
   array_desc.Width = physical_extent_[0];
   array_desc.Height =
@@ -177,52 +202,88 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
   texture_desc.filterMode = cuda_filter_mode(sampler.min_filter);
   texture_desc.flags = CU_TRSF_NORMALIZED_COORDINATES;
   texture_desc.maxAnisotropy = 1;
-  texture_desc.mipmapFilterMode = CU_TR_FILTER_MODE_POINT;
+  texture_desc.mipmapFilterMode = cuda_filter_mode(sampler.mip_filter);
+  const float last = float(params.mip_levels - 1);
+  texture_desc.minMipmapLevelClamp = std::min(last, sampler.min_lod);
+  texture_desc.maxMipmapLevelClamp =
+      sampler.max_lod < 0 ? last : std::min(last, sampler.max_lod);
+  levels_.resize(params.mip_levels);
   auto guard = CUDAContext::get_instance().get_guard();
-  CUarray array = nullptr;
-  driver.array_3d_create(&array, &array_desc);
   try {
     CUDA_RESOURCE_DESC resource_desc{};
-    resource_desc.resType = CU_RESOURCE_TYPE_ARRAY;
-    resource_desc.res.array.hArray = array;
+    if (multi) {
+      CUmipmappedArray chain = nullptr;
+      driver.mipmapped_array_create(&chain, &array_desc, params.mip_levels);
+      mipmapped_array_ = chain;
+      resource_desc.resType = CU_RESOURCE_TYPE_MIPMAPPED_ARRAY;
+      resource_desc.res.mipmap.hMipmappedArray = chain;
+      // Resolve views before any stream capture. Only the parent owns them.
+      for (uint32_t i = 0; i < params.mip_levels; ++i) {
+        CUarray level = nullptr;
+        driver.mipmapped_array_get_level(&level, chain, i);
+        levels_[i] = level;
+      }
+    } else {
+      CUarray array = nullptr;
+      driver.array_3d_create(&array, &array_desc);
+      levels_[0] = array_ = array;
+      resource_desc.resType = CU_RESOURCE_TYPE_ARRAY;
+      resource_desc.res.array.hArray = array;
+    }
     driver.tex_object_create(&sampled_object_, &resource_desc, &texture_desc,
                              nullptr);
+    if (multi || sampler.min_filter != ImageFilter::nearest) {
+      // fetch must also bypass interpolation with adjacent nonfinite texels.
+      texture_desc.filterMode = CU_TR_FILTER_MODE_POINT;
+      texture_desc.mipmapFilterMode = CU_TR_FILTER_MODE_POINT;
+      texture_desc.minMipmapLevelClamp = 0;
+      texture_desc.maxMipmapLevelClamp = last;
+      driver.tex_object_create(&fetch_object_, &resource_desc, &texture_desc,
+                               nullptr);
+    }
   } catch (...) {
-    driver.array_destroy.call_with_warning(array);
+    release();
     throw;
   }
-  array_ = array;
 #else
   TI_ERROR("CUDA texture storage requires a CUDA-enabled runtime");
 #endif
 }
 
-void CudaTextureStorage::upload_device(std::uint64_t source) {
-  upload(source, nullptr, false);
+void CudaTextureStorage::upload_device(std::uint64_t source, uint32_t level) {
+  upload(source, nullptr, false, level);
 }
 
 void CudaTextureStorage::upload_device_async(std::uint64_t source,
-                                             void *stream) {
-  upload(source, stream, true);
+                                             void *stream,
+                                             uint32_t level) {
+  upload(source, stream, true, level);
 }
 
 void CudaTextureStorage::upload(std::uint64_t source,
                                 void *stream,
-                                bool asynchronous) {
+                                bool asynchronous,
+                                uint32_t level) {
 #ifdef TI_WITH_CUDA
   TI_ERROR_IF(!source, "CUDA texture upload source is null");
+  TI_ERROR_IF(level >= levels_.size(), "CUDA mip level outside allocated chain");
+  auto extent = [&](int axis) {
+    return std::max<std::size_t>(1, physical_extent_[axis] >> level);
+  };
   CUDA_MEMCPY3D copy{};
   copy.srcMemoryType = ::CU_MEMORYTYPE_DEVICE;
   copy.srcDevice = reinterpret_cast<CUdeviceptr>(source);
-  copy.srcPitch = physical_extent_[0] * texel_bytes_;
-  copy.srcHeight = physical_extent_[1];
+  copy.srcPitch = extent(0) * texel_bytes_;
+  copy.srcHeight = extent(1);
   copy.dstMemoryType = ::CU_MEMORYTYPE_ARRAY;
-  copy.dstArray = static_cast<CUarray>(array_);
+  copy.dstArray = static_cast<CUarray>(levels_[level]);
   copy.WidthInBytes = copy.srcPitch;
-  copy.Height = physical_extent_[1];
-  copy.Depth = physical_extent_[2];
+  copy.Height = extent(1);
+  copy.Depth = extent(2);
   auto guard = CUDAContext::get_instance().get_guard();
   auto &driver = CUDADriver::get_instance();
+  TI_ERROR_IF(asynchronous && !driver.memcpy_3d_async.available(),
+              "CUDA asynchronous texture upload requires cuMemcpy3DAsync");
   if (asynchronous)
     driver.memcpy_3d_async(&copy, stream);
   else
@@ -235,9 +296,20 @@ void CudaTextureStorage::upload(std::uint64_t source,
 CudaTextureStorage::~CudaTextureStorage() {
 #ifdef TI_WITH_CUDA
   auto guard = CUDAContext::get_instance().get_guard();
+  release();
+#endif
+}
+
+void CudaTextureStorage::release() noexcept {
+#ifdef TI_WITH_CUDA
   auto &driver = CUDADriver::get_instance();
+  if (fetch_object_)
+    driver.tex_object_destroy.call_with_warning(fetch_object_);
   if (sampled_object_ && driver.tex_object_destroy.available())
     driver.tex_object_destroy.call_with_warning(sampled_object_);
+  if (mipmapped_array_)
+    driver.mipmapped_array_destroy.call_with_warning(
+        static_cast<CUmipmappedArray>(mipmapped_array_));
   if (array_ && driver.array_destroy.available())
     driver.array_destroy.call_with_warning(static_cast<CUarray>(array_));
 #endif

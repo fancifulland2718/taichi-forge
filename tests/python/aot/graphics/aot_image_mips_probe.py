@@ -31,27 +31,31 @@ def native(operation, bindings, **parameters):
 
 def check(frame, flip=False):
     values = expected(flip)
-    for name in ("result", "dresult"):
+    for name in ("result", "dresult") if "dresult" in frame else ("result",):
         assert all(abs(a - b) < 1e-6 for a, b in zip(read(frame[name]), values)), (name, read(frame[name]), values)
-    assert abs(read(frame["loss"])[0] - sum(v * v * 0.5 for v in values)) < 1e-6
+    if "loss" in frame:
+        assert abs(read(frame["loss"])[0] - sum(v * v * 0.5 for v in values)) < 1e-6
 
 
-def main(mode, artifact, output):
+def main(mode, artifact, output, arch="vulkan"):
     if mode == "borrowed":
         import taichi_forge as ti
 
-        ti.init(arch=ti.vulkan, offline_cache=False)
+        ti.init(arch=getattr(ti, arch), offline_cache=False, enable_fallback=False)
         runtime = ti.aot.borrow_runtime()
     else:
-        runtime = Runtime("vulkan", device_index=int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")))
+        device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")) if arch == "vulkan" else 0
+        runtime = Runtime(arch, device_index=device)
     costs = {}
+    kinds = ("private", "public", "depth") if arch == "vulkan" else ("private", "public")
     with runtime:
         module = runtime.load_module(artifact)
         for recipe in ("ordinary", "selected"):
-            for kind in ("private", "public", "depth"):
+            outputs = ("result",) if arch == "cuda" and recipe == "selected" else ("result", "dresult", "loss")
+            for kind in kinds:
                 frame = {
                     name: runtime.ndarray("f32", (1,) if name == "loss" else (7,))
-                    for name in ("result", "dresult", "loss")
+                    for name in outputs
                 }
                 seeds = {f"seed{i}": runtime.ndarray("f32", shape) for i, shape in enumerate(SHAPES)}
                 for source, values in zip(seeds.values(), VALUES):
@@ -62,18 +66,22 @@ def main(mode, artifact, output):
                     if recipe == "ordinary":
                         # A conditional upload cannot initialize a later unconditional sampler.
                         document = json.loads(plan.to_json())
-                        document["version"] = max(12, document["version"])
+                        document["version"] = max(11 if arch == "cuda" else 12, document["version"])
                         document["initialization"] = [
                             dict(
                                 kind="branch",
                                 selector="selector",
                                 selection="nonzero",
                                 has_default=False,
-                                lowering=dict(kind="vulkan_host", version=1),
+                                lowering=dict(kind="cuda_conditional" if arch == "cuda" else "vulkan_host", version=1),
                                 condition=[dict(kind="fill32", destination="selector", value=0)],
                                 bodies=[document["initialization"]],
                             )
                         ]
+                        if arch == "cuda":
+                            # Validate the conditional producer and the consumer
+                            # together before any separate CUDA graph is built.
+                            document["operations"][:0] = document.pop("initialization")
                         selector = runtime.ndarray("i32", (1,))
                         raises(
                             lambda: ExecutionPlan.from_json(json.dumps(document)).prepare(
@@ -150,16 +158,22 @@ def main(mode, artifact, output):
                         for source, values in zip(seeds.values(), VALUES):
                             write(source, [1 - v for v in values] if flip else values)
                         update()
-                        call()
+                        if flip:
+                            call()
+                        else:
+                            # Retire the image before waiting for its last submitted reader.
+                            with call.submit() as ticket:
+                                image.close()
+                                ticket.wait()
                         check(frame, flip)
-                    image.close()
                     raises(call)
                     raises(update)
+                    update.close()
                 call.close()
         for changed, message in (
             (dict(mip_levels=4), "complete chain"),
             (dict(mip_levels=0), "positive uint32"),
-            (dict(shape=[4]), "2D Vulkan"),
+            (dict(shape=[4]), "2D"),
         ):
             raises(lambda: runtime.native_resource("image", "sampled", parameters=dict(params, **changed)), message)
         raises(

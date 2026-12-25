@@ -56,8 +56,10 @@ class TI_DLL_EXPORT Texture {
   bool is_cuda_texture() const noexcept;
 
   std::uint64_t get_cuda_texture_object() const;
+  std::uint64_t get_cuda_fetch_object() const;
 
   void from_ndarray(Ndarray *ndarray);
+  void from_ndarray_level(Ndarray *ndarray, int level);
 
   void from_snode(SNode *snode);
 

@@ -322,7 +322,27 @@ filter 可选 `nearest`/`linear`，各轴 address 可选 `repeat`、`mirrored_re
 
 Vulkan 还接受 `lod_bias=0.0`、`min_lod=0.0`、`max_lod=None`（不限定上限）、
 `max_anisotropy=1.0`（关闭）。请求超出设备限值或设备不支持的各向异性过滤，会在创建 Texture
-时明确失败，不静默降低画质。这些扩展状态与受管 mip 链目前不适用于 CUDA texture 路径。
+时明确失败，不静默降低画质。
+
+支持 mipmapped array 的 NVIDIA 驱动可以在 CUDA 上创建二维多级采样纹理。
+下面这张非方形高度图的每一级都保留 ndarray 逻辑轴序，能独立更新。
+
+```python
+sampler = ti.hardware.sampling.SamplerConfig(mip_filter="linear")
+height = ti.Texture(ti.Format.r32f, (9, 5), mip_levels=4, sampler=sampler)
+for level in range(height.mip_levels):
+    pixels = ti.ndarray(ti.f32, height.mip_shape(level))
+    pixels.fill(float(level))
+    height.from_ndarray(pixels, mip_level=level)
+```
+
+在内核中，`height.fetch(ti.Vector([3, 1]), 1).x` 精确读出 1，
+`height.sample_lod(ti.Vector([0.5, 0.5]), 1.25).x` 读出 1.25。
+采样器先将 LOD 限制在设定区间及可用层级内，默认选择最近一级。
+整数 fetch 忽略采样器，CUDA 对未分配的层号返回零。坐标应在所选层范围内。
+支持 1、2、4 通道的 f16/f32 或归一化 u8/u16，要求 min/mag 过滤方式相同。
+单级纹理沿用基础采样器。LOD 偏置、比较、各向异性和最小值或最大值归约仍要求 Vulkan。
+运行 `python -m taichi_forge.examples.graph.cuda_texture_mips` 可观察非零级更新后的原图重放。
 
 Vulkan kernel 内可调用 `grid.sample_grad(uv, duvdx, duvdy)` 指定二维采样 footprint。
 三个参数均为长度二的 f32 vector；梯度单位是每个输出采样点对应的 normalized UV 变化，
@@ -334,7 +354,8 @@ Vulkan kernel 内可调用 `grid.sample_grad(uv, duvdx, duvdy)` 指定二维采�
 
 `ti.hardware.image.VulkanImageRegion(mip_level=N)` 为显式 buffer/image copy 或 blit 选择层级；
 省略 extent 时使用该级剩余范围，不是基础层尺寸。不带 region 的 copy 和 `from_ndarray()` /
-`from_field()` 便利上传仍写第零级，保留已初始化的高层。Vulkan buffer-image copy 是 x 最快的
+`from_field()` 默认写第零级。调用 `from_ndarray(..., mip_level=N)` 只更新第 N 级。
+Vulkan buffer-image copy 是 x 最快的
 原始 texel 搬运，并不把 NumPy `(height, width, channels)` 自动转置为逻辑 `(x, y)` 数组。
 mip 便利上传要求匹配的紧密 texel；field 目前限定匹配的 root-dense 存储，其他布局需显式转换。
 `ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` 将已分配的单级绑定为 storage view；
@@ -349,8 +370,10 @@ Texture 类型和维度；原位上传保持 capture，替换 Texture 使用另�
 支持此能力的 runtime 上，immutable-binding-frame 完整 recipe 也接受 sampled texture 和
 dispatch label。每个已发布 frame 保留 sampler 资源，只在准备时上传参数；切换已准备 frame
 复用同一 Graph executable，原位内容更新仍可见。frame/executor 退役前，即使原 wrapper
-退役，已发布 frame 仍持有其资源；准备新 frame 则要求源资源有效。CUDA RW texture 和
-texture AOT 序列化仍不支持，不新增 wheel 变体。
+退役，已发布 frame 仍持有其资源；准备新 frame 则要求源资源有效。CUDA 仍不支持 RW texture。
+AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixels_0` 至
+`pixels_N` 提供全部层级，或在同一 Program 的借用 Runtime 中导入已初始化的纹理。
+归档不包含 CUDA 句柄。
 
 支持此能力的 Vulkan runtime 中，默认完整 recipe provider 还提供 flat buffer/image Graph 的
 immutable secondary-command frame。sampled/storage image 复用 Program owner；`Graph.bind()`

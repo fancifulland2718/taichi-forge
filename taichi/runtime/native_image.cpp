@@ -42,8 +42,7 @@ void NativeImageKernelBinding::validate_parameter(
                           : p.dimension == ImageDimension::d3D ? 3u
                                                                : 0u;
   if (!dimensions || found->second.total_dim != dimensions ||
-      (p.mip_levels != 1 &&
-       (arch != Arch::vulkan || p.dimension != ImageDimension::d2D)))
+      (p.mip_levels != 1 && p.dimension != ImageDimension::d2D))
     throw std::invalid_argument(
         "Managed image does not match the kernel dimension contract");
   if (storage) {
@@ -83,6 +82,8 @@ NativeImageKernelBinding::NativeImageKernelBinding(
       throw std::invalid_argument("Managed CUDA sampled object is null");
     context.set_arg_texture_impl(argument_,
                                  reinterpret_cast<intptr_t>(&cuda_object_));
+    bind_cuda_texture_metadata(context, argument_, image_->cuda_fetch_object(),
+                               image_->parameters().mip_levels);
   } else {
     gfx_image_ = image_->gfx_sampled_allocation();
     if (gfx_image_.device != &device)
@@ -226,7 +227,7 @@ ImageParams parameters(const liong::json::JsonValue &p,
     throw std::invalid_argument("Image mip count must fit positive uint32");
   result.mip_levels = uint32_t(mip_levels);
   if (mip_levels != 1 && result.dimension != ImageDimension::d2D)
-    throw std::invalid_argument("Managed mip chains require 2D Vulkan images");
+    throw std::invalid_argument("Managed mip chains require 2D Vulkan or CUDA images");
   image_mip_parameters(result, 0);  // Check the full chain before allocation.
   if (storage_only)
     return result;
@@ -419,8 +420,11 @@ class CudaSampledImage final : public NativeSampledImage {
       return std::nullopt;
     return NativePreparationDependencies{};
   }
-  void upload_cuda(uint64_t source, void *stream) override {
-    storage_->upload_device_async(source, stream);
+  uint64_t cuda_fetch_object() const override {
+    return storage_->fetch_object();
+  }
+  void upload_cuda(uint64_t source, void *stream, uint32_t level) override {
+    storage_->upload_device_async(source, stream, level);
   }
 
  private:
@@ -433,11 +437,14 @@ class CudaSampledImage final : public NativeSampledImage {
 class CudaImageUpload final : public NativeOperation {
  public:
   explicit CudaImageUpload(const ImageUploadOperation &op)
-      : image_(op.image),
-        source_(resolve_native_storage_range(Arch::cuda,
-                                             op.pixels.pointer,
-                                             op.pixels.bytes)
-                    .memory_offset) {
+      : CudaImageUpload(ImageMipUploadOperation{op.image, {op.pixels}}) {
+  }
+  explicit CudaImageUpload(const ImageMipUploadOperation &op)
+      : image_(op.image) {
+    for (const auto &pixels : op.pixels) {
+      sources_.push_back(resolve_native_storage_range(
+          Arch::cuda, pixels.pointer, pixels.bytes).memory_offset);
+    }
   }
   Arch arch() const override {
     return Arch::cuda;
@@ -451,7 +458,9 @@ class CudaImageUpload final : public NativeOperation {
   std::vector<std::uint64_t> cuda_binding_frame_invariants() const override {
     // CUDA array/multidimensional copies cannot change operands in an
     // instantiated graph. In-place source contents remain fully dynamic.
-    return {image_->cuda_sampled_object(), source_};
+    std::vector<uint64_t> keys{image_->cuda_sampled_object()};
+    keys.insert(keys.end(), sources_.begin(), sources_.end());
+    return keys;
   }
   std::optional<NativePreparationDependencies> preparation_dependencies()
       const override {
@@ -461,12 +470,13 @@ class CudaImageUpload final : public NativeOperation {
     state.initialized.insert(image_.get());
   }
   void record_cuda(void *stream) override {
-    image_->upload_cuda(source_, stream);
+    for (uint32_t level = 0; level < sources_.size(); ++level)
+      image_->upload_cuda(sources_[level], stream, level);
   }
 
  private:
   std::shared_ptr<NativeSampledImage> image_;
-  uint64_t source_;
+  std::vector<uint64_t> sources_;
 };
 
 NativeOperationAvailability available() {
@@ -804,6 +814,19 @@ void register_image_operations(NativeOperationRegistry &registry) {
         return std::make_shared<CudaImageUpload>(op);
       },
       available);
+  registry.register_factory<ImageMipUploadOperation>(
+      Arch::cuda, NativeOperationMode::cuda_capture,
+      [](Arch, Device &, const ImageMipUploadOperation &op) {
+        return std::make_shared<CudaImageUpload>(op);
+      },
+      [] {
+        auto &d = CUDADriver::get_instance();
+        if (!d.mipmapped_array_create.available() ||
+            !d.mipmapped_array_get_level.available() ||
+            !d.mipmapped_array_destroy.available())
+          return NativeOperationAvailability{false, 0};
+        return available();
+      });
 #endif
 #ifdef TI_WITH_VULKAN
   const auto create_vulkan_image = [](NativePreparationContext &c,

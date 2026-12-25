@@ -28,6 +28,7 @@ class TextureSampler:
 
     @taichi_scope
     def sample_lod(self, uv, lod):
+        """Sample normalized coordinates at an explicit floating-point LOD."""
         ast_builder = impl.get_runtime().compiling_callable.ast_builder()
         dbg_info = _ti_core.DebugInfo(impl.get_runtime().get_current_src_info())
         args_group = make_expr_group(*_get_entries(uv), lod)
@@ -87,6 +88,7 @@ class TextureSampler:
 
     @taichi_scope
     def fetch(self, index, lod):
+        """Read one texel at an integer mip level, ignoring sampler clamps."""
         ast_builder = impl.get_runtime().compiling_callable.ast_builder()
         dbg_info = _ti_core.DebugInfo(impl.get_runtime().get_current_src_info())
         args_group = make_expr_group(*_get_entries(index), lod)
@@ -189,7 +191,7 @@ class Texture:
         fmt (ti.Format): Color format of the texture.
         shape (Tuple[int]): Shape of the Texture.
         mip_levels (int): Allocated levels, including the base level. More than
-            one level currently requires 2D Vulkan. Contents are not generated
+            one level requires 2D Vulkan or CUDA. Contents are not generated
             automatically; uploads without an explicit region target level zero.
     """
 
@@ -227,8 +229,8 @@ class Texture:
             raise TypeError("Texture mip_levels must be an integer") from exc
         if not 1 <= mip_levels <= max(arr_shape).bit_length():
             raise ValueError("Texture mip_levels is outside the complete mip chain")
-        if mip_levels > 1 and (arch != _ti_core.Arch.vulkan or len(arr_shape) != 2):
-            raise ValueError("Managed mip chains currently require a 2D Vulkan Texture")
+        if mip_levels > 1 and (arch not in (_ti_core.Arch.vulkan, _ti_core.Arch.cuda) or len(arr_shape) != 2):
+            raise ValueError("Managed mip chains require a 2D Vulkan or CUDA Texture")
         graphics_texture_arches = (
             _ti_core.Arch.cuda,
             _ti_core.Arch.vulkan,
@@ -270,13 +272,17 @@ class Texture:
     def mip_levels(self):
         return self._definition.mip_levels
 
-    def mip_shape(self, level):
-        """Return the allocated mip extent; odd dimensions round down."""
+    def _mip_index(self, level):
         if isinstance(level, bool):
             raise TypeError("Texture mip level must be an integer")
         level = operator.index(level)
         if not 0 <= level < self.mip_levels:
             raise ValueError("Texture mip level is outside the allocated chain")
+        return level
+
+    def mip_shape(self, level):
+        """Return the allocated mip extent; odd dimensions round down."""
+        level = self._mip_index(level)
         return tuple(max(1, extent >> level) for extent in self.shape)
 
     def _invalidate_runtime(self):
@@ -297,18 +303,19 @@ class Texture:
             except Exception:
                 pass
 
-    def from_ndarray(self, ndarray):
-        """Loads an ndarray to texture.
+    def from_ndarray(self, ndarray, *, mip_level=0):
+        """Upload one complete level without changing other levels.
 
-        Vulkan copies matching extents and texel sizes to mip zero in raw
+        CUDA preserves logical ndarray axes. Vulkan copies matching extents and texel sizes in raw
         memory order. The texture varies fastest in x, a dense ndarray in
         its last axis. To preserve logical indices, use a kernel with
         `rw_texture.store` or supply x-fastest data in the original shape.
 
         Args:
             ndarray (ti.Ndarray): Source ndarray to load from.
+            mip_level (int): Destination level, with shape returned by `mip_shape`.
         """
-        self.tex.from_ndarray(ndarray.arr)
+        self.tex.from_ndarray_level(ndarray.arr, self._mip_index(mip_level))
 
     def from_field(self, field):
         """Loads a field to texture.

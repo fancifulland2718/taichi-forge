@@ -140,23 +140,24 @@ def main(arch, artifact, result):
     raises(other)
     other.close()
 
-    if arch == "vulkan":
-        mip = ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2)
-        with second.import_texture(mip) as borrowed, closing(second.ndarray("f32", (2,))) as values:
-            with other_module.kernel("fetch_mips").prepare(borrowed, values) as fetch:
-                # Upload after import so a copied or base-only view cannot pass.
-                for level, value in enumerate((3.0, 7.0)):
-                    texels = ti.ndarray(ti.f32, mip.mip_shape(level))
-                    texels.fill(value)
+    clamped = ti.hardware.sampling.SamplerConfig(mip_filter="linear", min_lod=0.25, max_lod=0.75)
+    mip = ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2, sampler=clamped)
+    with second.import_texture(mip) as borrowed, closing(second.ndarray("f32", (4,))) as values:
+        with other_module.kernel("fetch_mips").prepare(borrowed, values) as fetch:
+            # Upload after import so a copied or base-only view cannot pass.
+            for level, value in enumerate((3.0, 7.0)):
+                texels = ti.ndarray(ti.f32, mip.mip_shape(level))
+                texels.fill(value)
+                if arch == "cuda":
+                    mip.from_ndarray(texels, mip_level=level)
+                else:
                     ti.hardware.image.VulkanBufferToImageRecording(
                         image_region=ti.hardware.image.VulkanImageRegion(mip_level=level)
                     ).execute(dict(source=texels, destination=mip))
-                fetch()
-                np.testing.assert_array_equal(read(values), [3.0, 7.0])
-        del mip
-    elif arch == "cuda":
-        # CUDA rejects managed mip chains before a texture can be borrowed.
-        raises(lambda: ti.Texture(ti.Format.r32f, (4, 4), mip_levels=2), "2D Vulkan")
+            fetch()
+            # Fetch ignores the LOD clamps, while filtered samples interpolate at 0.25 and 0.75.
+            np.testing.assert_array_equal(read(values), [3.0, 7.0, 4.0, 6.0])
+    del mip
 
     # Owner reset retires calls and leases before destroying backend storage.
     texture = ti.Texture(ti.Format.r32f, (3, 5), sampler=sampler)

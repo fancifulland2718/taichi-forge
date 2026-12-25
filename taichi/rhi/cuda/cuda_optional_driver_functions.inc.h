@@ -8,6 +8,15 @@ PER_CUDA_OPTIONAL_FUNCTION(context_destroy, cuCtxDestroy_v2, void *);
 PER_CUDA_OPTIONAL_FUNCTION(context_pop_current, cuCtxPopCurrent_v2, void **);
 
 PER_CUDA_OPTIONAL_FUNCTION(stream_query, cuStreamQuery, void *);
+
+// Only managed mip chains require these symbols.
+PER_CUDA_OPTIONAL_FUNCTION(mipmapped_array_create, cuMipmappedArrayCreate,
+                           CUmipmappedArray *, const CUDA_ARRAY3D_DESCRIPTOR *,
+                           unsigned int);
+PER_CUDA_OPTIONAL_FUNCTION(mipmapped_array_get_level, cuMipmappedArrayGetLevel,
+                           CUarray *, CUmipmappedArray, unsigned int);
+PER_CUDA_OPTIONAL_FUNCTION(mipmapped_array_destroy, cuMipmappedArrayDestroy,
+                           CUmipmappedArray);
 // Needed only by relocatable PTX AOT, not by ordinary kernel launches.
 PER_CUDA_OPTIONAL_FUNCTION(module_get_global,
                            cuModuleGetGlobal_v2,

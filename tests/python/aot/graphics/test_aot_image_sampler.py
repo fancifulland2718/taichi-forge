@@ -32,8 +32,18 @@ def test_aot_cuda_rejects_unqualified_sampler_options():
                 )
         with runtime.native_resource("image", "sampled", parameters=dict(shape=[2, 2], format="r32f")):
             pass
-        with pytest.raises(RuntimeError, match="one mip"):
-            runtime.native_resource("image", "sampled", parameters=dict(shape=[2, 2], format="r32f", mip_levels=2))
+        params = dict(shape=[2, 2], format="r32f", mip_levels=2)
+        sampler = dict(mip_filter="linear", min_lod=0.25, max_lod=1.0)
+        with runtime.native_resource("image", "sampled", parameters=dict(params, sampler=sampler)):
+            pass
+        for invalid, message in (
+            (dict(min_filter="nearest", mag_filter="linear"), "matching min and mag"),
+            (dict(max_lod=-1.0), "max_lod"),
+            (dict(min_lod=0.75, max_lod=0.5), "min_lod"),
+            (dict(lod_bias=0.25), "LOD bias"),
+        ):
+            with pytest.raises(RuntimeError, match=message):
+                runtime.native_resource("image", "sampled", parameters=dict(params, sampler=dict(sampler, **invalid)))
 
 
 @test_utils.test(arch=ti.vulkan, offline_cache=False)

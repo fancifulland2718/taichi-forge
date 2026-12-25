@@ -3,10 +3,22 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "taichi/rhi/device.h"
 
 namespace taichi::lang {
+
+class LaunchContextBuilder;
+
+// CUDA texture parameters use the existing three-dimensional image shape.
+// Unlike ndarrays, they have no byte strides. Use these three reserved words
+// for an unfiltered, unclamped fetch view (lo, hi) and the allocated count.
+enum class CudaTextureWord : int { fetch_lo, fetch_hi, levels };
+void bind_cuda_texture_metadata(LaunchContextBuilder &context,
+                                const std::vector<int> &argument,
+                                std::uint64_t fetch_object,
+                                uint32_t levels);
 
 // Checked logical mip layout, shared by owned and borrowed image resources.
 // These sizes describe packed texels, not driver allocation/residency.
@@ -30,6 +42,9 @@ class CudaTextureStorage {
   const std::uint64_t *sampled_object_address() const {
     return &sampled_object_;
   }
+  std::uint64_t fetch_object() const {
+    return fetch_object_ ? fetch_object_ : sampled_object_;
+  }
   // Logical texel bytes, not driver allocation/residency accounting.
   std::size_t texel_bytes() const {
     return texel_bytes_;
@@ -40,15 +55,20 @@ class CudaTextureStorage {
 
   // Complete packed upload, preserving Forge's logical ndarray axis order.
   // Caller validates source ownership/shape/size and orders prior producers.
-  void upload_device(std::uint64_t source);
+  void upload_device(std::uint64_t source, uint32_t level = 0);
   // Enqueue the same packed transfer on the enclosing execution's stream.
   // Source and image remain leased through its completion.
-  void upload_device_async(std::uint64_t source, void *stream);
+  void upload_device_async(std::uint64_t source, void *stream, uint32_t level);
 
  private:
-  void upload(std::uint64_t source, void *stream, bool asynchronous);
+  void upload(std::uint64_t source, void *stream, bool asynchronous,
+              uint32_t level);
+  void release() noexcept;
   void *array_{nullptr};
+  void *mipmapped_array_{nullptr};
+  std::vector<void *> levels_;
   std::uint64_t sampled_object_{0};
+  std::uint64_t fetch_object_{0};
   std::array<std::size_t, 3> physical_extent_{};
   std::size_t texel_bytes_{0};
   std::size_t logical_bytes_{0};

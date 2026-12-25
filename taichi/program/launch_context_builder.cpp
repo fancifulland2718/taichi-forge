@@ -4,6 +4,7 @@
 
 #include <taichi/program/launch_context_builder.h>
 #include "taichi/program/program.h"
+#include "taichi/runtime/texture_storage.h"
 #define TI_RUNTIME_HOST
 #include <taichi/program/context.h>
 #undef TI_RUNTIME_HOST
@@ -746,6 +747,21 @@ void LaunchContextBuilder::debug_set_ndarray_resource_handle(
   found->data_handle = handle;
 }
 
+void bind_cuda_texture_metadata(LaunchContextBuilder &context,
+                                const std::vector<int> &argument,
+                                std::uint64_t fetch_object,
+                                uint32_t levels) {
+  auto write = [&](CudaTextureWord word, uint32_t value) {
+    const auto slot = TypeFactory::stride_pos_in_ndarray(3, int(word));
+    context.set_struct_arg(concatenate_vector<int>(
+                               argument, {TypeFactory::SHAPE_POS_IN_NDARRAY, slot}),
+                           value);
+  };
+  write(CudaTextureWord::fetch_lo, uint32_t(fetch_object));
+  write(CudaTextureWord::fetch_hi, uint32_t(fetch_object >> 32));
+  write(CudaTextureWord::levels, levels);
+}
+
 void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
                                            const Texture &tex) {
   if (Program *owner = tex.owning_program()) {
@@ -760,6 +776,10 @@ void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
   }
   intptr_t ptr = tex.get_device_allocation_ptr_as_int();
   set_arg_texture_impl(arg_id, ptr);
+  if (tex.is_cuda_texture()) {
+    bind_cuda_texture_metadata(*this, arg_id, tex.get_cuda_fetch_object(),
+                               tex.get_mip_levels());
+  }
   const auto shape = tex.get_size();
   for (int i = 0; i < static_cast<int>(shape.size()); ++i) {
     set_struct_arg(concatenate_vector<int>(

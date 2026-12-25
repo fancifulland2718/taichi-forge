@@ -286,14 +286,16 @@ Texture::Texture(Program *prog,
                   (format != BufferFormat::depth32f || dimension != ImageDimension::d2D),
               "Comparison sampling requires a 2D depth32f Texture");
   TI_ERROR_IF(sampler_config.has_extended_sampling() &&
+                  prog->compile_config().arch != Arch::cuda &&
                   prog->compile_config().arch != Arch::vulkan,
               "Extended mip/LOD/anisotropic/comparison sampler state currently requires "
               "the Vulkan backend");
   TI_ERROR_IF(mip_levels < 1, "Texture mip_levels must be positive");
   TI_ERROR_IF(mip_levels > 1 &&
-                  (prog->compile_config().arch != Arch::vulkan ||
+                  ((prog->compile_config().arch != Arch::vulkan &&
+                    prog->compile_config().arch != Arch::cuda) ||
                    dimension != ImageDimension::d2D),
-              "Managed mip chains currently require a 2D Vulkan Texture");
+              "Managed mip chains require a 2D Vulkan or CUDA Texture");
   int max_levels = 0;
   for (int extent = std::max({width, height, depth}); extent > 0; extent >>= 1) {
     ++max_levels;
@@ -390,7 +392,17 @@ std::uint64_t Texture::get_cuda_texture_object() const {
   return cuda_texture_->sampled_object();
 }
 
+std::uint64_t Texture::get_cuda_fetch_object() const {
+  TI_ERROR_IF(!cuda_texture_, "Texture has no CUDA fetch view");
+  return cuda_texture_->fetch_object();
+}
+
 void Texture::from_ndarray(Ndarray *ndarray) {
+  from_ndarray_level(ndarray, 0);
+}
+
+void Texture::from_ndarray_level(Ndarray *ndarray, int level) {
+  const auto extent = get_mip_size(level);
   TI_ERROR_IF(!ndarray, "Texture upload received a null Ndarray");
   TI_ERROR_IF(!prog_,
               "Texture upload from Ndarray requires a Program-owned Texture");
@@ -409,16 +421,16 @@ void Texture::from_ndarray(Ndarray *ndarray) {
                             : dimension_ == ImageDimension::d2D ? 2u
                                                                  : 3u;
     TI_ERROR_IF(ndarray->shape.size() != dimensions ||
-                    ndarray->shape[0] != width_ ||
-                    (dimensions > 1 && ndarray->shape[1] != height_) ||
-                    (dimensions > 2 && ndarray->shape[2] != depth_) ||
+                    ndarray->shape[0] != extent[0] ||
+                    (dimensions > 1 && ndarray->shape[1] != extent[1]) ||
+                    (dimensions > 2 && ndarray->shape[2] != extent[2]) ||
                     ndarray->get_element_size() !=
                         data_type_size(dtype_) * num_channels_,
                 "Texture upload requires matching shape and texel size");
     prog_->vulkan_copy_ndarray_to_texture(
         this, ndarray, 0, ndarray->shape[0],
         ndarray->shape.size() > 1 ? ndarray->shape[1] : 1,
-        {0, 0, 0}, {width_, height_, depth_}, 0, 0, 1);
+        {0, 0, 0}, {extent[0], extent[1], extent[2]}, level, 0, 1);
     // Preserve this convenience upload's completion contract.
     prog_->synchronize();
     return;
@@ -439,11 +451,11 @@ void Texture::from_ndarray(Ndarray *ndarray) {
                                                        : 3),
                 "CUDA texture upload dimensionality does not match the source "
                 "Ndarray");
-    TI_ERROR_IF(ndarray->shape[0] != width_ ||
+    TI_ERROR_IF(ndarray->shape[0] != extent[0] ||
                     (ndarray->shape.size() > 1 &&
-                     ndarray->shape[1] != height_) ||
+                     ndarray->shape[1] != extent[1]) ||
                     (ndarray->shape.size() > 2 &&
-                     ndarray->shape[2] != depth_),
+                     ndarray->shape[2] != extent[2]),
                 "CUDA texture upload shape does not match the Texture");
     const std::size_t texel_bytes =
         static_cast<std::size_t>(data_type_size(dtype_)) * num_channels_;
@@ -451,11 +463,21 @@ void Texture::from_ndarray(Ndarray *ndarray) {
                 "CUDA texture upload requires a source element size of {} "
                 "bytes, got {}",
                 texel_bytes, ndarray->get_element_size());
+    if (mip_levels_ > 1) {
+      TI_ERROR_IF(ndarray->get_element_data_type() != dtype_ ||
+                      (num_channels_ > 1 &&
+                       ndarray->layout == ExternalArrayLayout::kSOA),
+                  "CUDA mip texture upload requires matching packed channels");
+    }
 
     auto *device =
         static_cast<cuda::CudaDevice *>(prog_->get_compute_device());
-    auto source = device->get_alloc_info(ndarray->ndarray_alloc_).ptr;
-    cuda_texture_->upload_device(reinterpret_cast<std::uint64_t>(source));
+    const auto source = device->get_alloc_info(ndarray->ndarray_alloc_);
+    TI_ERROR_IF(std::size_t(extent[0]) * extent[1] * extent[2] >
+                    source.size / texel_bytes,
+                "CUDA texture upload exceeds the source allocation");
+    cuda_texture_->upload_device(reinterpret_cast<std::uint64_t>(source.ptr),
+                                 level);
     return;
   }
 #endif

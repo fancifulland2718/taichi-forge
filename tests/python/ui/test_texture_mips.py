@@ -8,6 +8,143 @@ from taichi_forge.graph._recipes.families import GraphRuntimeAssemblyProvider
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_mip_fetch_and_filtered_graph_replay():
+    sampler = ti.hardware.sampling.SamplerConfig(mip_filter="linear")
+    image = ti.Texture(ti.Format.r32f, (9, 5), mip_levels=4, sampler=sampler)
+    shapes = [(9, 5), (4, 2), (2, 1), (1, 1)]
+    assert [image.mip_shape(i) for i in range(image.mip_levels)] == shapes
+    sources = [ti.ndarray(ti.f32, shape) for shape in shapes]
+    offsets = np.arange(4, dtype=np.float32) * 100
+    output = ti.ndarray(ti.f32, 8)
+
+    def upload(level):
+        x, y = np.indices(shapes[level], dtype=np.float32)
+        sources[level].from_numpy(offsets[level] + 10 * x + y)
+        if level == 0:
+            image.from_ndarray(sources[level])
+        else:
+            image.from_ndarray(sources[level], mip_level=level)
+
+    @ti.kernel
+    def fetch(texture: ti.types.texture(2), result: ti.types.ndarray(ti.f32, 1)):
+        for level in range(4):
+            x = ti.max(1, 9 >> level) - 1
+            y = ti.max(1, 5 >> level) - 1
+            result[level] = texture.fetch(ti.Vector([x, y]), level).x
+
+    @ti.kernel
+    def sample(texture: ti.types.texture(2), result: ti.types.ndarray(ti.f32, 1)):
+        uv = ti.Vector([0.375, 0.25])
+        result[4] = texture.sample_lod(uv, 0.25).x
+        result[5] = texture.sample_lod(uv, 1.0).x
+        result[6] = texture.sample_lod(uv, 1.75).x
+        result[7] = texture.sample_lod(uv, 2.5).x
+
+    def check():
+        # CUDA preserves ndarray axes. In texels, uv maps to uv * extent - 0.5.
+        corners = offsets + [84, 31, 10, 0]
+        samples = offsets + [29.5, 10, 2.5, 0]
+        mixed = np.interp([0.25, 1, 1.75, 2.5], np.arange(4), samples)
+        np.testing.assert_allclose(output.to_numpy(), np.concatenate((corners, mixed)), rtol=0, atol=1e-5)
+
+    for level in range(4):
+        upload(level)
+    fetch(image, output)
+    sample(image, output)
+    check()
+
+    builder = ti.graph.GraphBuilder()
+    texture_arg = ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "image", ndim=2)
+    output_arg = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.f32, ndim=1)
+    builder.dispatch(fetch, texture_arg, output_arg)
+    builder.dispatch(sample, texture_arg, output_arg)
+    graph = builder.compile()
+    bound = graph.bind(dict(image=image, result=output))
+    graph.run(bound)
+    check()
+    for level in (1, 0):
+        offsets[level] += 64
+        upload(level)
+        graph.run(bound)
+        check()
+        assert graph.execution_stats().segments[0].last_path == "cuda_exact_replay"
+    graph.close()
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_mip_rgba8_upload_preserves_channels_and_rejects_invalid_levels():
+    image = ti.Texture(ti.Format.rgba8, (7, 5), mip_levels=2)
+    host = np.arange(24, dtype=np.uint8).reshape(3, 2, 4) * 11
+    pixels = ti.Vector.ndarray(4, dtype=ti.u8, shape=(3, 2))
+    pixels.from_numpy(host)
+    image.from_ndarray(pixels, mip_level=1)
+    with pytest.raises((ValueError, RuntimeError), match="mip level"):
+        image.from_ndarray(pixels, mip_level=2)
+    with pytest.raises(TypeError, match="mip level"):
+        image.from_ndarray(pixels, mip_level=True)
+    with pytest.raises(RuntimeError, match="packed channels"):
+        image.from_ndarray(ti.ndarray(ti.f32, (3, 2)), mip_level=1)
+    with pytest.raises(RuntimeError, match="[Tt]exture upload"):
+        image.from_ndarray(ti.Vector.ndarray(4, dtype=ti.u8, shape=(2, 3)), mip_level=1)
+    with pytest.raises(RuntimeError, match="[Tt]exture upload"):
+        image.from_ndarray(ti.ndarray(ti.u8, (3, 2)), mip_level=1)
+    with pytest.raises(ValueError, match="2D Vulkan or CUDA"):
+        ti.Texture(ti.Format.r32f, (4, 4, 4), mip_levels=2)
+    with pytest.raises(RuntimeError, match="vec4-f32 sampling contract"):
+        ti.Texture(ti.Format.r32u, (7, 5), mip_levels=2)
+
+    @ti.kernel
+    def read(texture: ti.types.texture(2), result: ti.types.ndarray(ti.f32, 3)):
+        for x, y in ti.ndrange(3, 2):
+            color = texture.fetch(ti.Vector([x, y]), 1)
+            for channel in ti.static(range(4)):
+                result[x, y, channel] = color[channel]
+
+    output = ti.ndarray(ti.f32, host.shape)
+    read(image, output)
+    np.testing.assert_allclose(output.to_numpy(), host.astype(np.float32) / 255, atol=1e-6)
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_mip_bounds_and_ordered_replay():
+    with pytest.raises(RuntimeError, match="device limit"):
+        ti.Texture(ti.Format.r32f, (1, 1 << 29), mip_levels=2)
+    image = ti.Texture(ti.Format.r32f, (7, 5), mip_levels=2)
+    base = ti.ndarray(ti.f32, image.shape)
+    level = ti.ndarray(ti.f32, image.mip_shape(1))
+    base.fill(5)
+    image.from_ndarray(base)
+    output = ti.ndarray(ti.f32, 5)
+    output.fill(0)
+
+    @ti.kernel
+    def sample(tex: ti.types.texture(2), result: ti.types.ndarray(ti.f32, 1)):
+        for i in range(4):
+            result[i] += tex.fetch(ti.Vector([0, 0]), i - 1).x
+        result[4] += tex.sample_lod(ti.Vector([0.5, 0.5]), 20.0).x
+
+    @ti.kernel
+    def invalid(tex: ti.types.texture(2)) -> ti.f32:
+        return tex.fetch(ti.Vector([0, 0]), 0.5).x
+
+    with pytest.raises(ti.TaichiTypeError, match="i32 mip level"):
+        invalid(image)
+    builder = ti.graph.GraphBuilder()
+    builder.dispatch(sample, ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "tex", ndim=2),
+                     ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "result", ti.f32, ndim=1))
+    graph = builder.compile()
+    bound = graph.bind(dict(tex=image, result=output))
+    # No host read between updates. Each pending reader must see its own level.
+    for value in (3, 7, 13):
+        level.fill(value)
+        image.from_ndarray(level, mip_level=1)
+        graph.run(bound)
+    image._delete_runtime_texture()
+    graph.close()
+    np.testing.assert_array_equal(output.to_numpy(), [0, 15, 23, 0, 23])
+
+
 @test_utils.test(arch=ti.vulkan, offline_cache=False)
 def test_managed_mip_extents_transfers_and_base_upload_isolation():
     image = ti.Texture(ti.Format.r32f, (7, 5), mip_levels=3)
@@ -48,7 +185,12 @@ def test_managed_mip_extents_transfers_and_base_upload_isolation():
     ti.hardware.image.VulkanImageToBufferRecording().execute({"source": small, "destination": results[1]})
     np.testing.assert_array_equal(results[1].to_numpy(), values[1])
 
-    # Convenience uploads replace only mip zero; initialized higher levels survive.
+    # Round-trip a nonzero convenience upload with raw Vulkan ordering.
+    middle = ti.ndarray(ti.f32, image.mip_shape(1))
+    values[1] += 31
+    middle.from_numpy(values[1].reshape(image.mip_shape(1)))
+    image.from_ndarray(middle, mip_level=1)
+    # Default uploads replace only mip zero. Initialized higher levels survive.
     base = ti.ndarray(ti.f32, shape=(7, 5))
     field = ti.field(ti.f32, shape=(7, 5))
     base.fill(17)

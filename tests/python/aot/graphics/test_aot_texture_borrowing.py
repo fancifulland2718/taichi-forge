@@ -33,17 +33,17 @@ def test_aot_borrowed_texture_lifetime_and_updates(tmp_path):
         for i in output:
             loss[0] += 0.5 * output[i] * output[i]
 
+    @ti.kernel
+    def fetch_mips(image: ti.types.texture(num_dimensions=2), values: ti.types.ndarray(ti.f32, 1)):
+        values[0] = image.fetch(ti.Vector([0, 0]), 0).x
+        values[1] = image.fetch(ti.Vector([0, 0]), 1).x
+        values[2] = image.sample_lod(ti.Vector([0.5, 0.5]), 0.0).x
+        values[3] = image.sample_lod(ti.Vector([0.5, 0.5]), 1.0).x
+
     start = time.perf_counter()
     module = ti.aot.Module()
     module.add_kernel(sample)
-    if ti.cfg.arch == ti.vulkan:
-
-        @ti.kernel
-        def fetch_mips(image: ti.types.texture(num_dimensions=2), values: ti.types.ndarray(ti.f32, 1)):
-            values[0] = image.fetch(ti.Vector([0, 0]), 0).x
-            values[1] = image.fetch(ti.Vector([0, 0]), 1).x
-
-        module.add_kernel(fetch_mips)
+    module.add_kernel(fetch_mips)
     module.add_kernel(energy)
     module.add_kernel(energy.grad, name="backward")
     module.add_execution_plan(

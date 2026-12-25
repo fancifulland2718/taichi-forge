@@ -286,6 +286,7 @@ void bind_storage(py::module &m) {
   py::class_<Texture>(m, "Texture")
       .def("device_allocation_ptr", &Texture::get_device_allocation_ptr_as_int)
       .def("from_ndarray", &Texture::from_ndarray)
+      .def("from_ndarray_level", &Texture::from_ndarray_level)
       .def("from_snode", &Texture::from_snode);
 
   py::class_<TextureCollection>(m, "TextureCollection")

@@ -1425,6 +1425,12 @@ void TextureOpExpression::type_check(const CompileConfig *config) {
                                "op with a {}-dimension texture",
                                ptr->num_dims));
     }
+    if (config->arch == Arch::cuda) {
+      const auto lod_type = args[ptr->num_dims].get_rvalue_type();
+      if (lod_type != PrimitiveType::f32 && lod_type != PrimitiveType::i32)
+        ErrorEmitter(TaichiTypeError(), this,
+                     "CUDA sample_lod requires f32 or i32 LOD");
+    }
     for (int i = 0; i < ptr->num_dims; i++) {
       TI_ASSERT_TYPE_CHECKED(args[i]);
       auto arg_type = args[i].get_rvalue_type();
@@ -1474,6 +1480,10 @@ void TextureOpExpression::type_check(const CompileConfig *config) {
                    "Invalid number of args for fetch_texel Texture op with a "
                    "{}-dimension texture",
                    ptr->num_dims);
+    if (config->arch == Arch::cuda &&
+        args[ptr->num_dims].get_rvalue_type() != PrimitiveType::i32)
+      ErrorEmitter(TaichiTypeError(), this,
+                   "CUDA texture fetch requires an i32 mip level");
     for (int i = 0; i < ptr->num_dims; i++) {
       TI_ASSERT_TYPE_CHECKED(args[i]);
       auto arg_type = args[i].get_rvalue_type();
