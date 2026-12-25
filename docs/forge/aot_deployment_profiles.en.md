@@ -216,7 +216,21 @@ or bind model resources.
 ## Vulkan device packages
 
 A standalone `vulkan-spirv` package owns its entries, resource contracts and
-shader code within one `code.tcm`. Produce lowers `@ti.real_func`
+shader code within one `code.tcm`. Deploy the complete package directory.
+Produce generates SPIR-V. Prepare can still fold arguments from instance
+bindings, reuse specialized code and create pipelines through the driver.
+
+The following boundaries apply to `ti.aot.export_package`.
+
+| Path | Supported use | Conditions |
+| --- | --- | --- |
+| Public kernels | Scalars, vectors, matrices, structs and ndarrays | Specify array element types and ranks. Component capture excludes autodiff and gradient-bearing array arguments |
+| Graphics resources | Sampled textures, storage images and acceleration structures | Declare target capabilities. Ray queries require device support |
+| Helpers | Explicit `@ti.real_func` and eligible typed helpers | Direct real function parameters accept values and whole ndarrays. Some kernel resources cannot be passed directly to a helper |
+| Graphs and instances | Record and replay exported entries, update live arguments and create multiple models from a package | Respect instance bindings and lifetimes. Bound static choices at export |
+| Incremental exports | Whole package reuse and eligible entry object reuse with offline caching | Sources, resource contracts, targets and compiler configuration affect reuse. Shader fragment sharing alone does not guarantee that all callers survive a helper body edit |
+
+Produce lowers `@ti.real_func`
 calls with values and whole ndarray arguments. Helpers can use conditionals,
 serial `range` and `while` loops, `break`, `continue`, shape queries, loads,
 stores and supported atomics. Nested calls preserve the caller's descriptor
@@ -252,7 +266,7 @@ compiler saves arguments and live values, including private scalars and
 fixed-size local tensors. A vector index can vary at runtime. The caller
 resumes with its own buffer bindings. A single return location is implicit.
 If there is nothing else to save, only a depth counter is needed.
-Otherwise the compiler targets 4 KiB of private storage per invocation
+By default the compiler targets 4 KiB of private storage per invocation
 per recursive group, with room for at least 64 suspended calls. One saved
 32-bit value allows 1,024 calls. Two sites sharing two 32-bit columns
 need a third word for the return location, allowing 341 calls. Actual
@@ -267,6 +281,23 @@ after the call in the same iteration. Keep pointers and shared allocations
 out of suspended state. A unified numerical unit can encode recursive peers
 with void, scalar and ordered numeric tuple returns together. Its consumer
 chooses the backend lowering.
+
+Use `ti.init(arch=ti.vulkan, vulkan_stack_limit=8192)` to budget 8 KiB
+per invocation per recursive group. The unit is bytes. Zero selects the
+adaptive default. A positive budget allows as many complete frames as
+fit, even below 64. For example, one saved `f32` at a single return
+location allows 2,048 calls with 8 KiB. Compilation fails if one frame
+cannot fit. Stack-free paths do not consume this budget.
+
+- JIT and `vulkan-spirv` export use the active program's configuration.
+  An explicit keyword overrides `TI_VULKAN_STACK_LIMIT` set before
+  initialization. Re-export a device package to change its budget.
+  Its shaders already contain the array lengths.
+- A unified package generates its shaders during Vulkan Prepare. Set
+  `TI_VULKAN_STACK_LIMIT` before creating the standalone compiler, or
+  use the active program's configuration with a borrowed runtime.
+- Changing the budget changes the Vulkan compilation cache key and can
+  affect driver memory use and occupancy.
 
 Ordinary Vulkan JIT can access dense fields inside a real function. Package
 export can turn declared model resources into explicit arguments. With Vulkan
