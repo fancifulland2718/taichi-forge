@@ -1,16 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace taichi::lang::spirv {
 
-// Distances in u32 words from the end of the bound root buffer. Pointer
-// axis zero does not enter any stride. Block axis zero does, since it
-// separates the grid coordinate from the in-block coordinate.
+// Distances in u32 words from the end of the root buffer. The grid's
+// leading dimension is implicit in the slot count. Block dimensions all
+// participate in splitting field coordinates, including the first axis.
 struct SparseGridLayout {
-  uint32_t pointer_axes;
-  uint32_t block_axes;
-
   static uint32_t count(uint32_t mask) {
     uint32_t n = 0;
     for (; mask; mask &= mask - 1)
@@ -18,21 +16,33 @@ struct SparseGridLayout {
     return n;
   }
 
+  struct Block {
+    uint32_t axes;
+    uint32_t stride;
+
+    uint32_t cells() const {
+      return stride + 1;
+    }
+    uint32_t axis(int i) const {
+      return cells() + count(axes >> i);
+    }
+  };
+
+  explicit SparseGridLayout(uint32_t axes)
+      : pointer_axes(axes), words(count(axes >> 1)) {
+  }
+
   uint32_t pointer_axis(int axis) const {
     return count(pointer_axes >> axis);
   }
-  uint32_t block_stride() const {
-    return count(pointer_axes >> 1) + 1;
+  void append(uint32_t axes) {
+    blocks.push_back({axes, words + 1});
+    words = blocks.back().axis(0);
   }
-  uint32_t block_cells() const {
-    return block_stride() + 1;
-  }
-  uint32_t block_axis(int axis) const {
-    return block_cells() + count(block_axes >> axis);
-  }
-  uint32_t words() const {
-    return block_axes ? block_axis(0) : count(pointer_axes >> 1);
-  }
+
+  uint32_t pointer_axes;
+  uint32_t words;
+  std::vector<Block> blocks;
 };
 
 }  // namespace taichi::lang::spirv

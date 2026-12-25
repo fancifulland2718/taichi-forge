@@ -41,6 +41,37 @@ uint32_t block_stride(uint32_t cells, uint32_t element, uint32_t alignment) {
   return static_cast<uint32_t>(stride);
 }
 
+// Work from the fixed leaf payload outwards. A child container includes
+// its own aligned mask and becomes the element of the next outer block.
+struct BlockGeometry {
+  uint32_t stride;
+  uint32_t volume;
+};
+
+BlockGeometry block_geometry(const AotSNodeTreeResources &tree,
+                             const spirv::SparseGridLayout *grid = nullptr,
+                             std::vector<uint32_t> *words = nullptr) {
+  const auto alignment = tree.resources.pointer_pools.front().contract.ambient_offset;
+  BlockGeometry result{tree.block_element_bytes, 1};
+  for (size_t i = tree.blocks.size(); i-- > 0;) {
+    const auto &block = tree.blocks[i];
+    const auto cells = grid_cells(block.shape);
+    if (result.volume > (max_grid_bytes / 4) / cells)
+      throw std::invalid_argument("Vulkan sparse blocks exceed shader addressing");
+    result.volume *= cells;
+    result.stride = block_stride(cells, result.stride, alignment);
+    if (words) {
+      const auto &offset = grid->blocks[i];
+      (*words)[words->size() - offset.stride] = result.stride;
+      (*words)[words->size() - offset.cells()] = cells;
+      for (size_t k = 0; k < block.shape.size(); ++k)
+        if (block.axes & (1u << k))
+          (*words)[words->size() - offset.axis(k)] = block.shape[k];
+    }
+  }
+  return result;
+}
+
 bool is_dense_tree(const SNode *node, bool plain_storage = false) {
   if (node->need_activation() ||
       (plain_storage && node->type != SNodeType::root &&
@@ -170,13 +201,22 @@ AotSNodeTreeResources AotSNodeTreeResources::from_compiled(
     const auto &node = *compiled.root->ch.front();
     result.runtime_axes = node.vulkan_runtime_axes;
     if (const auto *block = node.vulkan_runtime_block()) {
-      result.block_axes = block->vulkan_runtime_axes;
+      for (;;) {
+        Block level{block->vulkan_runtime_axes, {}};
+        for (int axis = 0; axis < block->num_active_indices; ++axis)
+          level.shape.push_back(block->extractors[axis].shape);
+        result.blocks.push_back(std::move(level));
+        if (block->ch.size() != 1 || block->ch.front()->type != SNodeType::bitmasked)
+          break;
+        block = block->ch.front().get();
+      }
+      for (const auto &child : block->ch)
+        if (!child->is_place())
+          throw std::invalid_argument("Expected a single chain of Vulkan blocks");
       result.block_element_bytes = static_cast<uint32_t>(
           compiled.snode_descriptors.at(block->id).cell_stride);
-      for (int axis = 0; axis < block->num_active_indices; ++axis)
-        result.block_shape.push_back(block->extractors[axis].shape);
     }
-    if (result.runtime_axes || result.block_axes) {
+    if (result.runtime_axes || !result.blocks.empty()) {
       for (int axis = 0; axis < node.num_active_indices; ++axis)
         result.pointer_shape.push_back(node.extractors[axis].shape);
     }
@@ -218,27 +258,29 @@ void AotSNodeTreeResources::validate() const {
        !resources.pointer_pools.empty() || !resources.hash_watches.empty()))
     throw std::invalid_argument("Dense AOT storage contains sparse resources");
   validate_snode_tree_resources(resources);
-  if (runtime_axes || block_axes || !pointer_shape.empty() ||
-      !block_shape.empty() || block_element_bytes) {
-    if (!(runtime_axes || block_axes) || pointer_shape.empty() ||
+  if (runtime_axes || !pointer_shape.empty() || !blocks.empty() || block_element_bytes) {
+    if ((!runtime_axes && blocks.empty()) || pointer_shape.empty() ||
         pointer_shape.size() > 4 || (runtime_axes >> pointer_shape.size()))
       throw std::invalid_argument("Invalid Vulkan pointer axis mask");
-    if (block_axes ? (block_shape.size() != pointer_shape.size() ||
-                      (block_axes >> block_shape.size()))
-                   : (!block_shape.empty() || block_element_bytes))
-      throw std::invalid_argument("Invalid Vulkan block axis mask");
+    bool varies = false;
+    for (const auto &block : blocks) {
+      if (block.shape.size() != pointer_shape.size() || (block.axes >> block.shape.size()))
+        throw std::invalid_argument("Invalid Vulkan block axis mask");
+      varies |= block.axes != 0;
+    }
+    if (varies != !blocks.empty() || varies != (block_element_bytes != 0))
+      throw std::invalid_argument("Invalid Vulkan sparse block layout");
     if (storage_kind != StorageKind::Sparse || resources.pointer_pools.size() != 1 ||
         !resources.hash_watches.empty())
       throw std::invalid_argument("Expected a single Vulkan pointer grid pool");
     const auto &pool = resources.pointer_pools.front();
     const auto &c = pool.contract;
     const auto slots = grid_cells(pointer_shape);
-    if (block_axes) {
-      const auto cells = grid_cells(block_shape);
-      const auto stride = block_stride(cells, block_element_bytes, c.ambient_offset);
-      if (c.watermark_offset || c.cell_stride_bytes != stride ||
-          c.pool_data_offset != c.ambient_offset + stride ||
-          resources.listgen_capacity_entries != uint64_t(slots) * cells)
+    if (!blocks.empty()) {
+      const auto geometry = block_geometry(*this);
+      if (c.watermark_offset || c.cell_stride_bytes != geometry.stride ||
+          c.pool_data_offset != c.ambient_offset + geometry.stride ||
+          resources.listgen_capacity_entries != uint64_t(slots) * geometry.volume)
         throw std::invalid_argument("Incompatible Vulkan sparse block layout");
     }
     if (!c.deterministic_slot || c.has_freelist || !c.has_ambient_zone ||
@@ -253,28 +295,24 @@ void AotSNodeTreeResources::validate() const {
 
 SNodeTreeResourceSource AotSNodeTreeResources::source() const {
   SNodeTreeResourceSource result{producer_tree_id, &resources};
-  const spirv::SparseGridLayout grid{runtime_axes, block_axes};
+  spirv::SparseGridLayout grid(runtime_axes);
+  for (const auto &block : blocks)
+    grid.append(block.axes);
   auto &words = result.inner_extents;
-  words.resize(grid.words());
+  words.resize(grid.words);
   for (size_t i = 1; i < pointer_shape.size(); ++i)
     if (runtime_axes & (1u << i))
       words[words.size() - grid.pointer_axis(i)] = pointer_shape[i];
-  if (block_axes) {
-    const auto &c = resources.pointer_pools.front().contract;
-    words[words.size() - grid.block_stride()] = c.cell_stride_bytes;
-    words[words.size() - grid.block_cells()] = grid_cells(block_shape);
-    for (size_t i = 0; i < block_shape.size(); ++i)
-      if (block_axes & (1u << i))
-        words[words.size() - grid.block_axis(i)] = block_shape[i];
-  }
+  if (!blocks.empty())
+    block_geometry(*this, &grid, &words);
   return result;
 }
 
 AotSNodeTreeResources AotSNodeTreeResources::bind_shape(
     const std::vector<uint32_t> &axes) const {
   // Zero is the internal representation of a null (fixed) axis binding.
-  if (!(runtime_axes || block_axes) ||
-      axes.size() != pointer_shape.size() + block_shape.size())
+  if ((!runtime_axes && blocks.empty()) ||
+      axes.size() != pointer_shape.size() * (1 + blocks.size()))
     throw std::invalid_argument("Unexpected Vulkan sparse grid rank");
   auto result = *this;
   auto &layout = result.resources;
@@ -289,13 +327,16 @@ AotSNodeTreeResources AotSNodeTreeResources::bind_shape(
       if (size)
         shape[i] = size;
     }
-    return grid_cells(shape);
   };
-  const uint64_t capacity = bind(result.pointer_shape, runtime_axes);
+  bind(result.pointer_shape, runtime_axes);
+  const uint64_t capacity = grid_cells(result.pointer_shape);
   auto inner = layout.listgen_capacity_entries / c.pool_capacity;
-  if (block_axes) {
-    inner = bind(result.block_shape, block_axes);
-    c.cell_stride_bytes = block_stride(inner, block_element_bytes, c.ambient_offset);
+  if (!blocks.empty()) {
+    for (auto &block : result.blocks)
+      bind(block.shape, block.axes);
+    const auto geometry = block_geometry(result);
+    inner = geometry.volume;
+    c.cell_stride_bytes = geometry.stride;
     c.pool_data_offset = c.ambient_offset + c.cell_stride_bytes;
   }
   if (capacity > (max_grid_bytes - c.pool_data_offset) / c.cell_stride_bytes ||
@@ -314,20 +355,26 @@ JsonValue AotSNodeTreeResources::json_serialize_fields() const {
   Writer writer;
   writer("producer_tree_id", producer_tree_id);
   writer("storage_kind", storage_kind);
-  if (runtime_axes || block_axes) {
+  if (runtime_axes || !blocks.empty()) {
     writer("runtime_axes", runtime_axes);
     JsonArray axes;
     for (auto size : pointer_shape)
       axes.inner.emplace_back(JsonValue(size));
     writer.object.inner.emplace("pointer_shape", JsonValue(std::move(axes)));
   }
-  if (block_axes) {
-    writer("block_axes", block_axes);
+  if (!blocks.empty()) {
     writer("block_element_bytes", block_element_bytes);
-    JsonArray axes;
-    for (auto size : block_shape)
-      axes.inner.emplace_back(JsonValue(size));
-    writer.object.inner.emplace("block_shape", JsonValue(std::move(axes)));
+    JsonArray levels;
+    for (const auto &block : blocks) {
+      Writer level;
+      level("axes", block.axes);
+      JsonArray shape;
+      for (auto extent : block.shape)
+        shape.inner.emplace_back(JsonValue(extent));
+      level.object.inner.emplace("shape", JsonValue(std::move(shape)));
+      levels.inner.emplace_back(JsonValue(std::move(level.object)));
+    }
+    writer.object.inner.emplace("blocks", JsonValue(std::move(levels)));
   }
   writer("root_size", resources.root_size);
   writer("listgen_capacity_entries", resources.listgen_capacity_entries);
@@ -372,14 +419,18 @@ void AotSNodeTreeResources::json_deserialize_fields(const JsonObject &object,
     if (decoded.pointer_shape.empty())
       throw std::invalid_argument("Missing Vulkan pointer shape");
   }
-  if (object.inner.count("block_axes") || object.inner.count("block_shape") ||
-      object.inner.count("block_element_bytes")) {
-    reader("block_axes", decoded.block_axes);
+  if (object.inner.count("blocks") || object.inner.count("block_element_bytes")) {
     reader("block_element_bytes", decoded.block_element_bytes);
-    if (!decoded.block_axes)
-      throw std::invalid_argument("Missing Vulkan block axes");
-    for (const auto &value : array(object, "block_shape"))
-      decoded.block_shape.push_back(read_integer<uint32_t>(value));
+    for (const auto &value : array(object, "blocks")) {
+      const auto &level = static_cast<const JsonObject &>(value);
+      Block block{};
+      Reader{level}("axes", block.axes);
+      for (const auto &extent : array(level, "shape"))
+        block.shape.push_back(read_integer<uint32_t>(extent));
+      decoded.blocks.push_back(std::move(block));
+    }
+    if (decoded.blocks.empty())
+      throw std::invalid_argument("Missing Vulkan sparse blocks");
   }
   reader("root_size", decoded.resources.root_size);
   reader("listgen_capacity_entries",

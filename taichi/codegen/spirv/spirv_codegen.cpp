@@ -3087,7 +3087,7 @@ class TaskCodegen : public IRVisitor {
       ir_->start_label(clear_label);
       if (sn->vulkan_runtime_block()) {
         zero_block(pool_meta_buffer, block_address(sn, old_slot),
-                   layout_word(sn, grid_layout(sn).block_stride()));
+                   layout_word(sn, grid_layout(sn).blocks.front().stride));
         hash_device_memory_barrier();
       } else if (contract.cell_stride_bytes % 4 == 0) {
         auto cell_stride_v =
@@ -3218,8 +3218,21 @@ class TaskCodegen : public IRVisitor {
   }
 
   static SparseGridLayout grid_layout(const SNode *grid) {
-    const auto *block = grid->vulkan_runtime_block();
-    return {grid->vulkan_runtime_axes, block ? uint32_t(block->vulkan_runtime_axes) : 0u};
+    SparseGridLayout layout(grid->vulkan_runtime_axes);
+    auto *block = grid->vulkan_runtime_block();
+    while (block) {
+      layout.append(block->vulkan_runtime_axes);
+      block = block->ch.size() == 1 && block->ch.front()->type == SNodeType::bitmasked
+                  ? block->ch.front().get()
+                  : nullptr;
+    }
+    return layout;
+  }
+
+  static const SNode *block_grid(const SNode *block) {
+    while (block->type == SNodeType::bitmasked)
+      block = block->parent;
+    return block;
   }
 
   spirv::Value layout_word(const SNode *grid, uint32_t from_end) {
@@ -3233,26 +3246,48 @@ class TaskCodegen : public IRVisitor {
     TI_ASSERT(axis >= 0 && axis < node->num_active_indices);
     if (!(node->vulkan_runtime_axes & (1u << axis)))
       return ir_->uint_immediate_number(ir_->u32_type(), node->extractors[axis].shape);
-    if (node->type == SNodeType::bitmasked)
-      return layout_word(node->parent, grid_layout(node->parent).block_axis(axis));
+    if (node->type == SNodeType::bitmasked) {
+      const auto *grid = block_grid(node);
+      return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 2).axis(axis));
+    }
     TI_ASSERT(axis > 0);
     return layout_word(node, grid_layout(node).pointer_axis(axis));
   }
 
-  spirv::Value block_cells(const SNode *grid) {
-    return layout_word(grid, grid_layout(grid).block_cells());
+  spirv::Value block_cells(const SNode *node) {
+    if (!node->vulkan_runtime_axes)
+      return make_pointer(node->num_cells_per_container);
+    const auto *grid = block_grid(node);
+    return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 2).cells());
+  }
+
+  static bool has_block_stride(const SNode *node) {
+    return node->type == SNodeType::bitmasked && node->ch.size() == 1 &&
+           node->ch.front()->type == SNodeType::bitmasked &&
+           block_grid(node)->vulkan_runtime_block();
+  }
+
+  // At every non-leaf level a cell is exactly one child container.
+  spirv::Value cell_stride(const SNodeDescriptor &desc) {
+    const auto *node = desc.snode;
+    if (has_block_stride(node)) {
+      const auto *grid = block_grid(node);
+      return layout_word(grid, grid_layout(grid).blocks.at(node->depth - 1).stride);
+    }
+    return make_pointer(desc.cell_stride);
   }
 
   spirv::Value mask_offset(const SNodeDescriptor &desc) {
-    if (desc.snode->vulkan_runtime_axes)
-      return ir_->mul(make_pointer(desc.cell_stride), block_cells(desc.snode->parent));
-    return make_pointer(desc.cell_stride * desc.snode->num_cells_per_container);
+    const auto *node = desc.snode;
+    if (node->vulkan_runtime_axes || has_block_stride(node))
+      return ir_->mul(cell_stride(desc), block_cells(node));
+    return make_pointer(desc.cell_stride * node->num_cells_per_container);
   }
 
   // Slot zero names the ambient block. The first live slot immediately
   // follows it, so every slot uses the same address calculation.
   spirv::Value block_address(const SNode *grid, spirv::Value slot) {
-    auto stride = layout_word(grid, grid_layout(grid).block_stride());
+    auto stride = layout_word(grid, grid_layout(grid).blocks.front().stride);
     const auto &contract =
         compiled_structs_[snode_to_root_.at(grid->id)].pointer_contracts.at(grid->id);
     return ir_->add(make_pointer(contract.ambient_offset), ir_->mul(slot, stride));
@@ -3282,12 +3317,13 @@ class TaskCodegen : public IRVisitor {
                                spirv::Value flat) {
     const auto u32 = ir_->u32_type();
     auto imm = [&](uint32_t n) { return ir_->uint_immediate_number(u32, n); };
-    if (node != grid && node->vulkan_runtime_axes) {
-      auto count = block_cells(grid);
-      auto outer = ir_->make_value(spv::OpUDiv, u32, flat, count);
-      auto inner = ir_->make_value(spv::OpUMod, u32, flat, count);
-      auto base = ir_->mul(axis_coordinate(grid, axis, outer), grid_extent(node, axis));
-      return ir_->add(base, axis_coordinate(node, axis, inner));
+    if (node != grid && grid->vulkan_runtime_block()) {
+      const auto count = block_cells(node);
+      const auto outer = ir_->make_value(spv::OpUDiv, u32, flat, count);
+      const auto inner = ir_->make_value(spv::OpUMod, u32, flat, count);
+      const auto parent = grid_coordinate(grid, node->parent, axis, outer);
+      return ir_->add(ir_->mul(parent, grid_extent(node, axis)),
+                      axis_coordinate(node, axis, inner));
     }
     spirv::Value offset;
     uint32_t scale = 1;
@@ -3362,28 +3398,14 @@ class TaskCodegen : public IRVisitor {
           const auto &snode_descs =
               compiled_structs_[root_id].snode_descriptors;
           const auto &desc = snode_descs.at(stmt->snode->id);
-          const uint32_t cell_stride =
-              static_cast<uint32_t>(desc.cell_stride);
-          TI_ASSERT_INFO(
-              cell_stride % 4 == 0,
-              "bitmasked_clear_data_on_deactivate requires 4-byte aligned "
-              "cell_stride; got {} for snode id={}",
-              cell_stride, stmt->snode->id);
           auto buffer = container_buffer_value(stmt->snode, root_id);
-          auto cell_byte_off = ir_->mul(
-              idx_u32, ir_->uint_immediate_number(u32_t, cell_stride));
-          cell_byte_off = ir_->add(parent_val, cell_byte_off);
-          auto zero_v = ir_->uint_immediate_number(u32_t, 0);
-          const uint32_t num_words = cell_stride / 4u;
-          for (uint32_t w = 0; w < num_words; ++w) {
-            auto wbyte = ir_->add(
-                cell_byte_off,
-                ir_->uint_immediate_number(u32_t, w * 4u));
-            auto windex = ir_->make_value(
-                spv::OpShiftRightLogical, u32_t, wbyte,
-                ir_->uint_immediate_number(u32_t, 2));
-            auto wptr = ir_->struct_array_access(u32_t, buffer, windex);
-            ir_->store_variable(wptr, zero_v);
+          auto stride = cell_stride(desc);
+          auto offset = ir_->add(parent_val, ir_->mul(idx_u32, stride));
+          if (has_block_stride(stmt->snode)) {
+            zero_block(buffer, offset, stride);
+          } else {
+            zero_u32_region(buffer, offset, static_cast<uint32_t>(desc.cell_stride),
+                            "Vulkan bitmasked deactivate clear");
           }
           ir_->make_inst(spv::OpBranch, merge_lbl);
           ir_->start_label(merge_lbl);
@@ -3666,7 +3688,7 @@ class TaskCodegen : public IRVisitor {
 
       spirv::Value input_index_val = ir_->cast(
           parent_val.stype, ir_->query_value(stmt->input_index->raw_name()));
-      spirv::Value stride = make_pointer(desc.cell_stride);
+      spirv::Value stride = cell_stride(desc);
       spirv::Value offset = ir_->mul(input_index_val, stride);
       val = ir_->add(parent_val, offset);
       // C-2.5: forward chunk_idx from parent (dense lookup advances byte
@@ -3758,7 +3780,8 @@ class TaskCodegen : public IRVisitor {
                                       ? root->ch.front()->vulkan_runtime_axes
                                       : 0;
         if ((runtime_axes >> 1) ||
-            (loop_sn->type == SNodeType::bitmasked && loop_sn->vulkan_runtime_axes)) {
+            (loop_sn->type == SNodeType::bitmasked && root->ch.size() == 1 &&
+             root->ch.front()->vulkan_runtime_block())) {
           auto coord = grid_coordinate(root->ch.front().get(), loop_sn, axis, flat);
           ir_->register_value(stmt_name, ir_->cast(ir_->i32_type(), coord));
           return;
@@ -8641,7 +8664,7 @@ class TaskCodegen : public IRVisitor {
     // A fixed dispatch walks the actual slot table, ignoring its optional
     // dimension trailer. The number of slots need not match the witness.
     const auto layout = grid_layout(path.front());
-    const bool variable_block = n == 2 && layout.block_axes;
+    const bool variable_block = n > 1 && !layout.blocks.empty();
     const bool runtime_axes = layout.pointer_axes || variable_block;
     constexpr int grid_stride = 32 * 128;
     task_attribs_.advisory_total_num_threads =
@@ -8683,15 +8706,18 @@ class TaskCodegen : public IRVisitor {
     auto limit = ir_->uint_immediate_number(u32_t, total_cells);
     spirv::Label head, next;
     spirv::Value cursor;
-    spirv::Value cells;
     if (runtime_axes) {
       auto slots = ir_->grid_buffer_length(level_buffer(0));
-      if (auto words = layout.words())
+      if (auto words = layout.words)
         slots = ir_->sub(slots, ir_->uint_immediate_number(u32_t, words));
-      cells = variable_block
-                  ? block_cells(path.front())
-                  : ir_->uint_immediate_number(u32_t, total_cells / scan_extent(path.front()));
-      limit = ir_->mul(slots, cells);
+      if (variable_block) {
+        limit = slots;
+        for (int k = 1; k < n; ++k)
+          limit = ir_->mul(limit, block_cells(path[k]));
+      } else {
+        limit = ir_->mul(slots, ir_->uint_immediate_number(
+            u32_t, total_cells / scan_extent(path.front())));
+      }
       cursor = ir_->alloca_variable(u32_t);
       ir_->store_variable(cursor, gid);
       head = ir_->new_label();
@@ -8725,12 +8751,16 @@ class TaskCodegen : public IRVisitor {
     for (int k = n - 2; k >= 0; --k) acc[k] = acc[k + 1] * shape[k + 1];
 
     std::vector<spirv::Value> i_path(n);
-    for (int k = 0; k < n; ++k) {
-      if (variable_block) {
-        i_path[k] = ir_->make_value(k == 0 ? spv::OpUDiv : spv::OpUMod,
-                                    u32_t, gid, cells);
-        continue;
+    if (variable_block) {
+      auto flat = gid;
+      for (int k = n - 1; k > 0; --k) {
+        const auto count = block_cells(path[k]);
+        i_path[k] = ir_->make_value(spv::OpUMod, u32_t, flat, count);
+        flat = ir_->make_value(spv::OpUDiv, u32_t, flat, count);
       }
+      i_path[0] = flat;
+    }
+    for (int k = 0; !variable_block && k < n; ++k) {
       if (shape[k] == 1 && !(runtime_axes && k == 0)) {
         // Single-cell container -- index is always 0. Forcing the constant
         // here matters because the mod-by-1 elision would otherwise leak
@@ -8875,8 +8905,7 @@ class TaskCodegen : public IRVisitor {
 #endif
 
       if (k < n - 1) {
-        auto cell_stride_v =
-            ir_->uint_immediate_number(u32_t, (uint32_t)desc_k.cell_stride);
+        auto cell_stride_v = cell_stride(desc_k);
         if (path_k_is_pointer) {
           // Pool jump: addr = pool_offset + effective_slot * cell_stride.
           // The pointer SNode has a single child whose mem_offset is 0 in

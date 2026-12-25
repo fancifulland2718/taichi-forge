@@ -291,18 +291,20 @@ for the field. All grid sizes with the same static layout share code.
 Field `.shape` reads in kernels and real functions return the instance's
 actual shape.
 
-A root pointer can own a single variable bitmasked block with fields
-placed directly on that block. For example, use `(self.h, self.w)` for
-the block and `(self.rows * self.h, self.cols * self.w)` for the field.
-Declare variable axes with `scope.dim`. Grid and block axes can be fixed
-independently. Field types, member offsets and element sizes stay fixed
-at export. Use `unified-bc-library` for nested variable blocks.
+A root pointer can own a chain of bitmasked blocks with matching ordered
+axes and fields on the innermost block. Each axis at each level can use
+a constant, a static choice or a `scope.dim` extent. For outer blocks of
+`(self.h, self.w)` and inner blocks of `(self.x, self.y)`, declare the field
+shape as `(self.rows * self.h * self.x, self.cols * self.w * self.y)`.
+Produce fixes field types, member offsets and the leaf element size.
+Binding computes aligned strides from the inside out, including the mask
+at each level. Re-export packages that used the older variable block format.
 
 The constructor fixes the dimensions. Each instance sizes its slots,
 payload pool and traversal list accordingly. The shader derives the slot
 count from the root buffer length. Each variable axis except the leading
-grid axis occupies four bytes at the end of the slot table. Variable
-blocks add two four-byte words for the cell count and aligned block stride.
+grid axis occupies four bytes at the end of the slot table. If any block
+varies, each level adds two four-byte words for its cell count and aligned stride.
 Binding writes these values once. Each block has one mask word per group
 of up to 32 cells. Pointer deactivation clears the whole block.
 This layout requires an independent pool with deterministic slots and an

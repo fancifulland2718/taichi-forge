@@ -71,12 +71,14 @@ class NativeStorage:
                     if not axes:
                         bindings.append(field["read"])
                         continue
-                    rank = len(self.groups[group]["nodes"][0]["axes"])
-                    shape = [axes.get(f"n0_axis{i}") for i in range(rank)]
-                    if any(key.startswith("n1_axis") for key in axes):
-                        shape.extend(axes.get(f"n1_axis{i}") for i in range(rank))
+                    nodes = self.groups[group]["nodes"]
+                    rank = len(nodes[0]["axes"])
+                    # When any block varies, every intermediate level affects
+                    # its enclosing stride. Fixed axes have null bindings.
+                    depth = len(nodes) if any(not key.startswith("n0_axis") for key in axes) else 1
+                    shape = [axes.get(f"n{level}_axis{i}") for level in range(depth) for i in range(rank)]
                     if sum(size is not None for size in shape) != len(axes):
-                        raise ValueError("SPIR-V storage requires pointer and direct block dimensions")
+                        raise ValueError("Unknown SPIR-V storage axis")
                     bindings.append({"accessor": field["read"], "shape": shape})
             else:
                 bindings = dimensions

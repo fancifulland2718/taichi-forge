@@ -462,12 +462,16 @@ class StructCompiler {
       if (sn->type == SNodeType::bitmasked) {
         container_alignment = std::max(cell_alignment, size_t(4));
         if (sn->vulkan_runtime_axes) {
-          TI_ERROR_IF(!sn->parent || sn->parent->vulkan_runtime_block() != sn ||
-                          sn->parent->num_active_indices != sn->num_active_indices ||
-                          !std::all_of(sn->ch.begin(), sn->ch.end(),
-                                       [](const auto &cell) { return cell->is_place(); }),
-                      "A variable Vulkan block must be the sole child of its "
-                      "root pointer and contain only fields");
+          const auto *top = sn;
+          while (top->type == SNodeType::bitmasked) {
+            const auto *parent = top->parent;
+            TI_ERROR_IF(!parent || parent->ch.size() != 1 ||
+                            parent->num_active_indices != top->num_active_indices,
+                        "Vulkan runtime blocks require a single chain with matching axes");
+            top = parent;
+          }
+          TI_ERROR_IF(top->type != SNodeType::pointer || top->depth != 1,
+                      "Vulkan runtime blocks require a root pointer");
           // Keep the mask word-aligned even for subword payloads.
           cell_stride = align_up(cell_stride, size_t(4));
           sn_desc.cell_stride = cell_stride;

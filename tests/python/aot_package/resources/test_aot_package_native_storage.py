@@ -629,10 +629,11 @@ def test_package_vulkan_real_function_dynamic_block(tmp_path, monkeypatch):
         import zipfile
 
         with zipfile.ZipFile(sdk / "code.tcm") as archive:
-            for key, value in (("block_axes", 4), ("block_shape", [1, 2]), ("block_element_bytes", 8)):
+            for key, value in (("axes", 4), ("shape", [1, 2]), ("block_element_bytes", 8)):
                 metadata = json.loads(archive.read("metadata.json"))
                 (tree,) = metadata["snode_tree_resources"]
-                tree[key] = value
+                target = tree if key == "block_element_bytes" else tree["blocks"][0]
+                target[key] = value
                 invalid = tmp_path / f"bad_{key}.tcm"
                 with zipfile.ZipFile(invalid, "w") as writer:
                     for name in archive.namelist():
@@ -743,18 +744,70 @@ def test_package_vulkan_real_function_dynamic_block_graph(tmp_path, monkeypatch)
                 assert large.sum_active() == 5
 
 
+_NESTED_BLOCKS = _DYNAMIC_BLOCK.replace(
+    "self, rows, cols, h, w", "self, rows, cols, h, w, x, y"
+).replace(
+    "        self.blocks =",
+    '        self.x, self.y = x, y\n        scope.dim("x")\n        scope.dim("y")\n        self.blocks =',
+).replace(
+    "        scope.values =",
+    "        self.sub = self.cells.bitmasked(ti.ij, (self.x, self.y))\n        scope.values =",
+).replace(
+    "self.h, self.cols * self.w), placement=self.cells",
+    "self.h * self.x, self.cols * self.w * self.y), placement=self.sub",
+)
+
+
+@pytest.mark.parametrize("fixed", [None, "outer", "inner", "middle"])
 @test_utils.test(arch=ti.vulkan, offline_cache=False, vulkan_sparse_experimental=True)
-def test_package_vulkan_real_function_rejects_nested_dynamic_block(tmp_path, monkeypatch):
-    source = _DYNAMIC_BLOCK.replace(
-        "        scope.values =",
-        "        self.inner = self.cells.bitmasked(ti.ij, 2)\n        scope.values =",
-    ).replace("self.h, self.cols * self.w)", "self.h * 2, self.cols * self.w * 2)").replace(
-        "placement=self.cells", "placement=self.inner"
-    )
+def test_package_vulkan_real_function_nested_dynamic_blocks(tmp_path, monkeypatch, fixed):
+    source = _NESTED_BLOCKS
+    if fixed == "outer":
+        source = source.replace("(self.h, self.w)", "(2, 3)").replace("* self.h", "* 2").replace("* self.w", "* 3")
+    elif fixed == "inner":
+        source = source.replace("(self.x, self.y)", "(2, 1)").replace("* self.x", "* 2").replace("* self.y", "* 1")
+    elif fixed == "middle":
+        source = source.replace(
+            "        self.sub = self.cells.bitmasked",
+            "        self.mid = self.cells.bitmasked(ti.ij, (2, 1))\n        self.sub = self.mid.bitmasked",
+        ).replace("* self.x", "* 2 * self.x").replace("* self.y", "* 1 * self.y")
     definitions = _source_package(tmp_path, monkeypatch, source)
-    with pytest.raises(ti.aot.PackageExportError, match="directly under the root pointer"):
-        ti.aot.export_package(definitions, tmp_path / "invalid", artifact_format="vulkan-spirv")
-    assert not (tmp_path / "invalid").exists()
+    sdk = tmp_path / "nested"
+    manifest = ti.aot.export_package(definitions, sdk, artifact_format="vulkan-spirv")
+    group = manifest["native_storage_groups"]["definition_fixture.model.Model:blocks"]
+    assert len(group["slots"]) == 1
+    ti.reset()
+    with Runtime("vulkan") as runtime, load_package(runtime, sdk) as code:
+        read = group["slots"][0]["members"]["values"]["read"]
+        for bad in ([2, 3, 4, 5], [2, 3, 4, 5, None, 1], [2, 3, 4096, 4096, 4096, 4096]):
+            with pytest.raises(AotError, match="rank|axis|addressing"):
+                code._module._bind_native_storage([{"accessor": read, "shape": bad}])
+        instances = []
+        for r, c, h, w, x, y in ((2, 3, 1, 1, 1, 1), (3, 7, 4, 8, 2, 1), (3, 7, 2, 1, 4, 8),
+                                 (7, 3, 3, 11, 1, 2), (2, 5, 1, 2, 1, 65), (27, 13, 2, 3, 4, 3)):
+            if fixed == "outer":
+                h, w = 2, 3
+            if fixed == "inner":
+                x, y = 2, 1
+            model = code.host.Model(r, c, h, w, x, y)
+            height, width = h * x * (2 if fixed == "middle" else 1), w * y
+            data = np.zeros((r * height, c * width), np.int32)
+            for i, j in ((0, 0), (height, width), (x - 1, y - 1), (height - 1, 0),
+                         (0, width - 1), (data.shape[0] - 1, data.shape[1] - 1)):
+                model.write(i, j, 3)
+                data[i, j] += 3
+            instances.append((model, data))
+        for model, data in reversed(instances):
+            i, j = np.indices(data.shape)
+            checksum = (data * (i * 101 + j + 1)).sum()
+            assert model.total() == checksum
+            np.testing.assert_array_equal(model.values.to_numpy(), data)
+            model.values.from_numpy(data * 2)
+            assert model.total() == checksum * 2
+            model.clear()
+            assert model.total() == 0
+            model.write(0, 0, 7)
+            assert model.total() == 7
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

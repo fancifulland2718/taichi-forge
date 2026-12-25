@@ -24,12 +24,15 @@ struct AotSNodeTreeResources {
   StorageKind storage_kind{StorageKind::PlainDense};
   SNodeTreeResources resources;
   // The physical witness is also the default layout for an unbound module.
-  // Only marked axes can change. A variable block adds a second shape
-  // and the fixed size of one element, independent of the active mask.
+  // Each block contributes its own axes and witness shape. The innermost
+  // payload is fixed. All containing strides follow from these facts.
   uint32_t runtime_axes{0};
   std::vector<uint32_t> pointer_shape;
-  uint32_t block_axes{0};
-  std::vector<uint32_t> block_shape;
+  struct Block {
+    uint32_t axes;
+    std::vector<uint32_t> shape;
+  };
+  std::vector<Block> blocks;
   uint32_t block_element_bytes{0};
   AotSNodeTreeResources bind_shape(const std::vector<uint32_t> &axes) const;
   SNodeTreeResourceSource source() const;

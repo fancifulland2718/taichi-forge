@@ -78,7 +78,7 @@ void bind_storage(py::module &m) {
       .def_readonly("runtime_local_id", &SNode::runtime_local_id)
       .def("_declare_vulkan_runtime_axes", [](SNode &node, uint32_t axes) {
         const bool grid = node.type == SNodeType::pointer && node.depth == 1;
-        const bool block = node.type == SNodeType::bitmasked && node.depth == 2;
+        const bool block = node.type == SNodeType::bitmasked && node.depth >= 2;
         TI_ERROR_IF(!(grid || block) || node.num_active_indices > 4 ||
                         !axes || (axes >> node.num_active_indices),
                     "Expected Vulkan grid or block axes in the declared rank");

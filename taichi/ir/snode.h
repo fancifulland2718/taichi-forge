@@ -117,9 +117,15 @@ class SNode {
   // Vulkan AOT: bit k selects an instance-bound axis of the grid or block.
   uint8_t vulkan_runtime_axes{0};
   const SNode *vulkan_runtime_block() const {
-    if (type == SNodeType::pointer && ch.size() == 1 &&
-        ch.front()->type == SNodeType::bitmasked && ch.front()->vulkan_runtime_axes)
-      return ch.front().get();
+    if (type != SNodeType::pointer)
+      return nullptr;
+    // Even a fixed outer block changes stride when an inner block varies.
+    auto *node = this;
+    while (node->ch.size() == 1 && node->ch.front()->type == SNodeType::bitmasked) {
+      node = node->ch.front().get();
+      if (node->vulkan_runtime_axes)
+        return ch.front().get();
+    }
     return nullptr;
   }
   TypedConstant ambient_val;
