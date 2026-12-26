@@ -8,6 +8,58 @@ from taichi_forge.graph._recipes.families import GraphRuntimeAssemblyProvider
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_mip_sampling_and_level_upload():
+    config = ti.hardware.sampling.SamplerConfig
+
+    @ti.kernel
+    def read(t: ti.types.texture(2), level: ti.i32, lod: ti.f32, out: ti.types.ndarray(ti.f32, 1)):
+        out[0] = t.fetch(ti.Vector([1, 0]), level).x
+        out[1] = t.fetch(ti.Vector([1, 0]), level).w
+        out[2] = t.sample_lod(ti.Vector([0.75, 0.5]), lod).x
+        out[3] = t.sample_lod(ti.Vector([-0.125, 0.5]), 1.0).x
+
+    data = np.zeros((5, 3), np.float32)
+    data[4, :] = 9
+    pixels = ti.ndarray(ti.f32, data.shape)
+    pixels.from_numpy(data)
+    out = ti.ndarray(ti.f32, 4)
+    for sampler, boundary in (
+        (config(), 2.25),
+        (config(address_mode_u="clamp_to_edge"), 0),
+        (config(min_filter="nearest", mag_filter="nearest"), 3),
+        (config(mip_filter="linear"), 2.25),
+    ):
+        image = ti.Texture(ti.Format.r32f, data.shape, mip_levels=3, sampler=sampler)
+        image.generate_mips(pixels)
+        linear = sampler.mip_filter == "linear"
+        for lod, expected in ((1.25, 2.625 if linear else 3), (1.5, 2.25 if linear else 1.5), (100, 1.5)):
+            read(image, 1, lod, out)
+            result = out.to_numpy()
+            np.testing.assert_array_equal(result[:2], [3, 1])
+            np.testing.assert_allclose(result[2:], [expected, boundary], atol=1e-5, rtol=0)
+        read(image, -1, -5, out)
+        np.testing.assert_array_equal(out.to_numpy()[:2], [0, 0])
+        assert out.to_numpy()[2] == (0 if sampler.min_filter == "nearest" else 2.25)
+
+    short = ti.Texture(ti.Format.r32f, data.shape, mip_levels=2, sampler=config(mip_filter="linear"))
+    short.from_ndarray(pixels)
+    read(short, 1, 0.5, out)
+    np.testing.assert_array_equal(out.to_numpy(), [0, 0, 0, 0])
+    level = ti.ndarray(ti.f32, (2, 1))
+    level.from_numpy(np.array([[7], [-1]], np.float32))
+    short.from_ndarray(level, mip_level=1)
+    read(short, 1, 2, out)
+    np.testing.assert_array_equal(out.to_numpy()[:3], [-1, 1, -1])
+
+    with pytest.raises(OverflowError, match="overflow"):
+        ti.Texture(ti.Format.r32f, (0x7FFFFFFF, 0x7FFFFFFF), mip_levels=2)
+    with pytest.raises(ValueError, match="CPU mip chains"):
+        ti.Texture(ti.Format.r32f, (3, 4, 5), mip_levels=2)
+    with pytest.raises(ValueError, match="CPU textures"):
+        ti.Texture(ti.Format.r32f, (5, 3), mip_levels=2, sampler=config(max_lod=1.0))
+
+
 @test_utils.test(arch=ti.cuda, offline_cache=False)
 def test_cuda_mip_fetch_and_filtered_graph_replay():
     sampler = ti.hardware.sampling.SamplerConfig(mip_filter="linear")

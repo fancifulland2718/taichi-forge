@@ -14,6 +14,16 @@ from taichi_forge.examples.graph.texture_mip_generation import run, sample
 from tests import test_utils
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_filtered_mips_cpu_graph_and_standalone(tmp_path):
+    archive = tmp_path / "filtered.tcm"
+    for (row, _), sign in zip(run(archive, filtered=True), (1, -1, 1), strict=True):
+        np.testing.assert_array_equal(row[:3], [0, sign * 3, sign * 1.5])
+        np.testing.assert_allclose(row[3], sign * 2.625, atol=1e-5, rtol=0)
+    ti.reset()
+    _probe("cpu", archive)
+
+
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_generate_mips_graph_and_standalone(tmp_path):
     arch = ti.cfg.arch.name
@@ -58,9 +68,13 @@ def test_generate_mips_graph_and_standalone(tmp_path):
             graph.submit(bound).wait()
             np.testing.assert_array_equal(output.to_numpy(), [17, 17, value, value, value])
     ti.reset()
+    _probe(arch, archive, suffix)
+
+
+def _probe(arch, *archives):
     probe = Path(__file__).with_name("aot_mip_generation_probe.py")
     result = subprocess.run(
-        [sys.executable, "-S", str(probe), arch, str(archive), str(suffix)],
+        [sys.executable, "-S", str(probe), arch, *map(str, archives)],
         env=dict(os.environ, PYTHONPATH=str(Path(taichi_forge_runtime.__file__).resolve().parent.parent)),
         capture_output=True,
         text=True,

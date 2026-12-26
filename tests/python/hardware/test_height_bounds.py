@@ -41,7 +41,7 @@ def _chains(data):
     return lower, upper
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_height_bounds_coverage_and_refresh():
     data = np.arange(55, dtype=np.float32).reshape(11, 5) - 28
     lower, upper = _chains(data)
@@ -76,7 +76,7 @@ def test_height_bounds_coverage_and_refresh():
     )
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_height_bounds_bits_and_unknowns():
     data = np.full((11, 5), 2, np.float32)
     data[:2, :2] = 0.0
@@ -105,7 +105,7 @@ def test_height_bounds_bits_and_unknowns():
     np.testing.assert_array_equal(_results(upper, lower, [cases[2]]), [[-np.inf, np.inf, 0]])
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_height_bounds_binding_guards():
     image = ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4)
     with pytest.raises(ValueError, match="reduction"):
@@ -120,9 +120,20 @@ def test_height_bounds_binding_guards():
             ti.aot.Module().add_execution_plan("bounds", graph, source_bindings=dict(lower=image, upper=image))
         with pytest.raises((ValueError, RuntimeError), match="matching|mip"):
             graph.bind(dict(lower=image, upper=ti.Texture(ti.Format.r32f, image.shape, mip_levels=3), **inputs))
+        upper = ti.Texture(ti.Format.r32f, image.shape, mip_levels=4)
+        bound = graph.bind(dict(lower=image, upper=upper, **inputs))
+        inputs["corner"].fill(9)
+        inputs["output"].fill(-17)
+        revision = bound.revision
+        with pytest.raises((ValueError, RuntimeError), match="distinct|alias"):
+            bound.update(upper=image)
+        assert bound.revision == revision
+        np.testing.assert_array_equal(inputs["output"].to_numpy(), -17)
+        graph.submit(bound).wait()
+        np.testing.assert_array_equal(inputs["output"].to_numpy()[1], [2, 9, 0])
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=True)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=True)
 def test_mip_reduction_plan_identity():
     arg, kind = ti.graph.Arg, ti.graph.ArgKind
     image = arg(kind.TEXTURE, "image", ndim=2)
@@ -147,7 +158,7 @@ def test_mip_reduction_plan_identity():
     assert len(set(ids.values())) == 3
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], default_ip=ti.i64, require=ti.extension.data64, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_ip=ti.i64, require=ti.extension.data64, offline_cache=False)
 def test_height_keys_stay_32_bit():
     data = np.full((11, 5), 2, np.float32)
     data[10, 4] = -5
@@ -156,7 +167,13 @@ def test_height_keys_stay_32_bit():
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
-def test_height_bounds_reject_unsupported_backend():
-    image = ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "lower", ndim=2)
-    with pytest.raises(RuntimeError, match="CUDA or Vulkan"):
-        ti.graph.GraphBuilder().generate_mips(image, shape=(11, 5), mip_levels=4, reduction="min")
+def test_cpu_height_bounds_missing_level_is_unknown():
+    image = ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4)
+    lower, upper = _chains(np.zeros((11, 5), np.float32))
+    cases = [[9, 3, 11, 5, 2]]
+    for pair in ((lower, image), (image, upper)):
+        np.testing.assert_array_equal(_results(*pair, cases), [[-np.inf, np.inf, 0]])
+    level = ti.ndarray(ti.f32, image.mip_shape(2))
+    level.fill(0)
+    image.from_ndarray(level, mip_level=2)
+    np.testing.assert_array_equal(_results(lower, image, cases), [[0, 0, 1]])

@@ -367,7 +367,7 @@ def test_capability_and_provider_queries_are_stable_and_fail_closed():
     assert "does not silently replace ndarray loads" in cuda_texture.notes[5]
     assert len(cuda_texture.requirements) == 4
     for provider in (texture, cuda_texture):
-        assert any("ti.cpu uses software sampling" in note for note in provider.notes)
+        assert any("ti.cpu uses software sampling" in note and "2D r32f mip chains" in note for note in provider.notes)
 
     inline_ray = ti.hardware.capability("ray.query.inline.vulkan")
     assert inline_ray.implementation_status == "existing_public"

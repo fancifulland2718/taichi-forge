@@ -27,7 +27,8 @@ def _refresh(arch, path):
     images = {name: ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4) for name in ("lower", "upper")}
     lower, upper = (arg(kind.TEXTURE, name, ndim=2) for name in images)
     transfers = ti.hardware.image
-    for name in images:
+    # CPU uploads level one through from_ndarray between JIT submissions.
+    for name in (() if arch == "cpu" else images):
         if arch == "cuda":
             update = transfers.CudaBufferToImageRecording(source="middle", destination=name, mip_level=1)
         else:
@@ -54,18 +55,26 @@ def _refresh(arch, path):
         images["upper"].generate_mips(base, reduction="max")
         middle = ti.ndarray(ti.f32, (5, 2))
         output = ti.ndarray(ti.f32, 4)
-        bound = graph.bind(dict(middle=middle, output=output, **images))
+        inputs = dict(output=output, **images)
+        if arch != "cpu":
+            inputs["middle"] = middle
+        bound = graph.bind(inputs)
         for value in (9, -5):
             middle.from_numpy(np.array([2] * 9 + [value], np.float32).reshape(5, 2))
+            if arch == "cpu":
+                for image in images.values():
+                    image.from_ndarray(middle, mip_level=1)
             graph.submit(bound).wait()
             np.testing.assert_array_equal(output.to_numpy(), [17, 17, min(2, value), max(2, value)])
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_height_bounds_graph_and_standalone(tmp_path):
-    arch = ti.cfg.arch.name
+    arch = "cpu" if ti.cfg.arch == ti.cpu else ti.cfg.arch.name
     archive = tmp_path / "bounds.tcm"
-    first, second = run(archive)
+    first, second, unknown, again = run(archive, corners=(9.0, -5.0, float("nan"), 9.0))
+    np.testing.assert_array_equal(unknown[0][1], [-np.inf, np.inf, 0])
+    np.testing.assert_array_equal(again[0], first[0])
     np.testing.assert_array_equal(first[0], [[-3, 2, 1], [2, 9, 0], [-3, 9, 0], [-3, 9, 0], [2, 2, 1]])
     np.testing.assert_array_equal(second[0], [[-3, 2, 1], [-5, 2, 1], [-5, 2, 1], [-5, 2, 1], [2, 2, 1]])
     refresh = tmp_path / "refresh.tcm"

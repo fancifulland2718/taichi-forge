@@ -13,23 +13,28 @@ def main(arch, archive, suffix=None):
     with Runtime(arch, device_index=device) as runtime:
         module = runtime.load_module(archive)
         plan = module.execution_plan("heights")
-        frame = dict(right=runtime.ndarray("f32", 1), output=runtime.ndarray("f32", 5))
         doc = json.loads(plan.to_json())
         assert not doc.get("initialization")
         upload = doc["operations"].pop(-2)
-        assert upload["operation"] == "upload_mips" and upload["parameters"]["mip_levels"] == 4
+        filtered = upload["parameters"]["mip_levels"] == 3
+        frame = dict(right=runtime.ndarray("f32", 1), output=runtime.ndarray("f32", 4 if filtered else 5))
+        assert upload["operation"] == "upload_mips" and upload["parameters"]["mip_levels"] == (3 if filtered else 4)
         # Producing private arrays alone must not authorize reading the image.
         missing = ExecutionPlan.from_json(json.dumps(doc))
         raises(lambda: missing.prepare(module, frame), "unconditional upload")
         with plan.prepare(module, frame) as call:
-            assert call.info["execution_kind"] == ("cuda_graph" if arch == "cuda" else "vulkan_commands")
+            assert call.info["execution_kind"] == {"cpu": "cpu_batch", "cuda": "cuda_graph", "vulkan": "vulkan_commands"}[arch]
             print("EXECUTION", arch, call.info["execution_kind"])
-            for value in (5, 9, 5):
+            for value in ((9, -9, 9) if filtered else (5, 9, 5)):
                 write(frame["right"], [value])
                 with call.submit() as ticket:
                     ticket.wait()
                 result = read(frame["output"])
-                assert result == [1, value, 1, value, (value + 1) / 2], result
+                if filtered:
+                    assert result[:3] == [0, value / 3, value / 6], result
+                    assert abs(result[3] - 2.625 * (value / 9)) < 1e-5, result
+                else:
+                    assert result == [1, value, 1, value, (value + 1) / 2], result
                 print("READ", arch, result)
         if suffix is not None:
             replay_suffix(runtime, suffix)

@@ -574,8 +574,8 @@ the GPU providers separately.
   The default is linear with repeat. To clamp the first axis, pass
   `sampler=ti.hardware.sampling.SamplerConfig(address_mode_u="clamp_to_edge")`.
   For nearest, set both `min_filter` and `mag_filter` to `"nearest"`.
-  Each axis wraps or clamps independently. Other sampler states and mip
-  chains are rejected. Nonzero levels return zero for CPU fetch and sampling.
+  Each axis wraps or clamps independently. For a single-level CPU
+  texture, fetch and sampling at nonzero levels return zero.
 * For `100*x+10*y+z` on (3,4,5), sampling (-1/8,3/8,1/2) gives 187 with
   linear repeat, 12 with x clamped, and 212 with nearest repeat. Check
   interpolation with a tolerance for f32 rounding. Integer readback of a
@@ -587,10 +587,32 @@ With only the matching Runtime installed, run
 The CPU Graph submits kernels in order. The standalone plan uses `cpu_batch`
 and retains each instance's image contents until release.
 
-#### Generate a height texture on CUDA or Vulkan
+#### Generate a height texture on CPU, CUDA or Vulkan
+
+CPU mip chains use sampled 2D `r32f` textures. Allocate between two and
+`max(shape).bit_length()` levels, including level zero. Each extent at
+level L is `max(1, n >> L)`. Use `image.from_ndarray(p, mip_level=L)`
+with scalar f32 pixels in logical order and exactly `image.mip_shape(L)`.
+An upload replaces only that level. CPU `rw_texture` stays single-level.
+
+* `fetch(xy, L)` reads an i32 level and integer coordinates exactly.
+  Invalid indices, missing levels or out-of-range levels return four zeros.
+  A genuine zero height returns (0,0,0,1).
+* `sample_lod(uv, lod)` clamps finite LOD to [0, count − 1] for a chain.
+  The default picks the nearest level, rounding halves up. Set
+  `SamplerConfig(mip_filter="linear")` to blend the two neighboring levels
+  by the fractional part. Spatial filters and address modes apply at each
+  level's own size. A missing contributor or nonfinite LOD returns four
+  zeros. CPU sampling excludes LOD bias, custom LOD limits and anisotropy.
+
+Run `python -m taichi_forge.examples.graph.texture_mip_generation --arch cpu --filtered --archive edge.tcm`.
+A 5×3 image with only the last column set to 9 yields (0,3), then 1.5.
+At (0.75,0.5), LOD 1.25 blends 3 and 1.5 to give 2.625. Reusing the binding
+with −9 yields −2.625. In a Runtime-only environment, run
+`python tests/python/aot/graphics/aot_mip_generation_probe.py cpu edge.tcm`.
 
 For a managed 2D `r32f` texture, supply one complete scalar f32 ndarray in
-logical `pixels[x, y]` order on either backend. No other level needs a seed.
+logical `pixels[x, y]` order on all three backends. No other level needs a seed.
 
 ```python
 image = ti.Texture(ti.Format.r32f, (8, 4), mip_levels=4)
@@ -631,7 +653,7 @@ submission runs the kernels and `image/upload_mips` in the plan body. Reading
 an existing level instead requires an initialized image, e.g. supply all
 levels once through `resource_bindings`. The later updates only write the
 coarser levels. Run `python -m taichi_forge.examples.graph.texture_mip_generation
---arch cuda --archive heights.tcm` or select `--arch vulkan`. With left and
+--arch cuda --archive heights.tcm` or select `--arch cpu` or `--arch vulkan`. With left and
 right halves 1 and 5, the 2×1 result is (1, 5) and the 1×1 result is 3.
 Changing the right half to 9 gives (1, 9) and 5 on the same binding.
 
@@ -677,13 +699,18 @@ or infinity opens the affected coarse bound to −∞ for min or +∞ for max.
 The base stays unchanged. Missing or inverted bounds, empty or out-of-range
 rectangles and invalid levels return (−∞, +∞, 0). Only exclude with a valid
 interval. The caller supplies matching chain metadata and order. These
-contracts are for managed CUDA and Vulkan 2D r32f images.
+contracts apply to managed CPU, CUDA and Vulkan 2D r32f images.
+CPU plans use `image/refresh_mip` only after full initialization. CPU
+height queries treat a missing level as unknown, including a missing
+upper bound over a zero height.
 
-Run `python -m taichi_forge.examples.graph.height_bounds --arch cuda --archive bounds.tcm`
-or choose Vulkan. With 2 everywhere except −3 at (0,0) and 9 at (10,4),
+Run `python -m taichi_forge.examples.graph.height_bounds --arch cpu --archive bounds.tcm`
+and replay with `python tests/python/aot/graphics/aot_height_bounds_probe.py cpu bounds.tcm`.
+CUDA and Vulkan use separate target archives. With 2 everywhere except −3 at (0,0) and 9 at (10,4),
 the right query covers [4,11) × [0,5) at level 2. Its interval [2,9]
 becomes [−5,2] when the corner changes to −5. Only then can it exclude
-heights above 6. The crossing rectangle [3,5) × [1,2) touches both cells
+heights above 6. A NaN corner makes the interval unknown. Restoring 9
+restores [2,9] on the same binding. The crossing rectangle [3,5) × [1,2) touches both cells
 at level 2. At level 1 it covers [2,6) × [0,2), giving [2,2] on both runs.
 
 #### Update one mip between two kernels

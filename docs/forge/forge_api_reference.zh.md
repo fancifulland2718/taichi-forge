@@ -467,8 +467,8 @@ for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
   `floor(u*N)`。默认线性过滤、周期寻址。可传入
   `sampler=ti.hardware.sampling.SamplerConfig(address_mode_u="clamp_to_edge")`
   钳制第一轴。最近点要求 `min_filter` 与 `mag_filter` 同为 `"nearest"`。
-  各轴独立选择周期或边缘钳制。其他采样状态和多级纹理会被拒绝。
-  CPU 上 `fetch` 和 `sample_lod` 请求非零层返回零。
+  各轴独立选择周期或边缘钳制。对于单级 CPU 纹理，
+   `fetch` 和 `sample_lod` 请求非零层返回零。
 * 对 (3,4,5) 场 `100*x+10*y+z`，在 (-1/8,3/8,1/2) 处周期线性结果为
   187，钳制 x 后为 12，周期最近点为 212。过滤结果需考虑 f32 舍入误差，
   按整数索引读回已写入的 f32 值可精确比对。
@@ -478,9 +478,28 @@ for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
 `python tests/python/aot/graphics/rw_texture_update_probe.py cpu volume.tcm`。
 CPU Graph 按序提交内核，独立执行计划使用 `cpu_batch`，每个实例单独保留纹理内容直至释放。
 
-#### 在 CUDA 或 Vulkan 设备上生成高度图
+#### 在 CPU、CUDA 或 Vulkan 上生成高度图
 
-受管二维 `r32f` 纹理只需一份完整的第 0 层标量 f32 ndarray。两个后端都按
+CPU 的多级纹理支持二维 `r32f` 采样。含第 0 层在内，可分配 2 到
+`max(shape).bit_length()` 层。第 L 层各轴大小为 `max(1, n >> L)`。
+`image.from_ndarray(p, mip_level=L)` 只替换指定层。传入按逻辑坐标排列的
+标量 f32 ndarray，形状须为 `image.mip_shape(L)`。CPU 的 `rw_texture` 仍限单级。
+
+* `fetch(xy, L)` 按运行时 i32 层号和整数坐标精确取值。CPU 上层号或坐标越界、
+  指定层未上传时返回四个零。有效的零高度返回 (0,0,0,1)。
+* 对多级纹理，`sample_lod(uv, lod)` 把有限 LOD 钳制到 [0, 层数 − 1]。
+  默认就近选层，半整数向上取整。`SamplerConfig(mip_filter="linear")`
+  按小数部分在相邻层间插值。各层按自身尺寸做空间过滤和寻址。
+  非有限 LOD 或参与插值的层缺失时返回四个零。CPU 不支持 LOD 偏移、
+  自定义 LOD 范围或各向异性过滤。
+
+运行 `python -m taichi_forge.examples.graph.texture_mip_generation --arch cpu --filtered --archive edge.tcm`。
+5×3 底图仅最后一列为 9，逐层得到 (0,3) 和 1.5。在 (0.75,0.5) 处，LOD 1.25
+对 3 和 1.5 插值得到 2.625。同一绑定把最后一列改为 −9 后得到 −2.625。
+仅安装 Runtime 时可运行
+`python tests/python/aot/graphics/aot_mip_generation_probe.py cpu edge.tcm`。
+
+受管二维 `r32f` 纹理只需一份完整的第 0 层标量 f32 ndarray。三个后端都按
 `pixels[x, y]` 读取逻辑坐标，其他层无需占位数据。
 
 ```python
@@ -515,7 +534,7 @@ AOT 导出提供 `source_bindings={"image": image}`。传入底图时，生成�
 在每次提交的主体中执行。读取已有源层时要求图像已初始化，例如用 `resource_bindings` 一次性
 提供各层初值，之后只更新更粗层。运行
 `python -m taichi_forge.examples.graph.texture_mip_generation --arch cuda --archive heights.tcm`
-或选择 `--arch vulkan`。底图左右为 1 和 5 时，2×1 层为 (1, 5)，1×1 层为 3。
+或选择 `--arch cpu` 或 `--arch vulkan`。底图左右为 1 和 5 时，2×1 层为 (1, 5)，1×1 层为 3。
 同绑定把右半改为 9 后，结果变为 (1, 9) 和 5。
 
 #### 查询高度范围
@@ -552,12 +571,15 @@ i 映射到 `min(i >> L, m - 1)`。第 j 格从 `j << L` 起，止于 `(j + 1) <
 极值按位序选取有限 f32 原值，−0 排在 +0 之前。遇到 NaN 或无穷值，受影响的粗层下界
 记为 −∞，上界记为 +∞，原底图保持不变。缺测、上下界颠倒、空矩形、越界或层号无效时
 返回 (−∞, +∞, 0)。只有有效区间才能据以排除。调用方负责正确传入上下界顺序及几何参数。
-适用于 CUDA 和 Vulkan 受管二维 r32f 图像。
+适用于 CPU、CUDA 和 Vulkan 受管二维 r32f 图像。CPU 执行计划中的
+`image/refresh_mip` 要求事先完整初始化。CPU 查询发现缺层时按未知处理。
 
-运行 `python -m taichi_forge.examples.graph.height_bounds --arch cuda --archive bounds.tcm`
-或选 Vulkan。除 (0,0) 为 −3、(10,4) 为 9 外，底图全为 2。上例右侧查询在第 2 层实际
+运行 `python -m taichi_forge.examples.graph.height_bounds --arch cpu --archive bounds.tcm`，
+仅用 Runtime 重放可执行 `python tests/python/aot/graphics/aot_height_bounds_probe.py cpu bounds.tcm`。
+CUDA 和 Vulkan 需按目标分别导出。除 (0,0) 为 −3、(10,4) 为 9 外，底图全为 2。上例右侧查询在第 2 层实际
 覆盖 [4,11) × [0,5)，区间为 [2,9]。将角点改为 −5 后区间变为 [−5,2]，此时可排除
-高于 6 的情况。跨格矩形 [3,5) × [1,2) 在第 2 层会同时读两格，在第 1 层只覆盖
+高于 6 的情况。角点改为 NaN 后区间未知，恢复为 9 后同一绑定再次得到 [2,9]。
+跨格矩形 [3,5) × [1,2) 在第 2 层会同时读两格，在第 1 层只覆盖
 [2,6) × [0,2)，两次都得到 [2,2]。
 
 #### 在两个内核之间更新一个 mip

@@ -44,7 +44,7 @@ def build_graph():
     return builder.compile()
 
 
-def run(archive=None):
+def run(archive=None, *, corners=(9.0, -5.0)):
     corner = ti.ndarray(ti.f32, 1)
     output = ti.ndarray(ti.f32, (5, 3))
     images = {name: ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4) for name in ("lower", "upper")}
@@ -55,7 +55,7 @@ def run(archive=None):
             module.archive(str(archive))
         frames = []
         bound = graph.bind(dict(corner=corner, output=output, **images))
-        for value in (9.0, -5.0):
+        for value in corners:
             corner.fill(value)
             graph.submit(bound).wait()
             frames.append((output.to_numpy(), tuple(s.last_path for s in graph.execution_stats().segments)))
@@ -64,12 +64,12 @@ def run(archive=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="vulkan")
+    parser.add_argument("--arch", choices=("cpu", "cuda", "vulkan"), default="vulkan")
     parser.add_argument("--archive")
     args = parser.parse_args()
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False)
     print("Rows: left, right, whole, crossing L2, crossing L1. Columns: low, high, excludes > 6")
-    for result, paths in run(args.archive):
+    for result, paths in run(args.archive, corners=(9.0, -5.0, float("nan"), 9.0)):
         print(result, paths)
 
 

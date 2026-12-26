@@ -1,4 +1,4 @@
-"""Generate and replace the coarse levels of one managed CUDA or Vulkan texture."""
+"""Generate and replace the coarse levels of one managed CPU, CUDA or Vulkan texture."""
 
 from contextlib import closing
 
@@ -9,7 +9,7 @@ import taichi_forge as ti
 from tests import test_utils
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_generate_mips_odd_edges_and_regenerate_from_middle():
     # The last block spans x=8..10 and y=2..4. Its corner contributes 162/9.
     base = np.zeros((11, 5), np.float32)
@@ -23,7 +23,7 @@ def test_generate_mips_odd_edges_and_regenerate_from_middle():
     )
     tex = ti.Texture(ti.Format.r32f, base.shape, mip_levels=len(expected))
     pixels = ti.ndarray(ti.f32, base.shape)
-    pixels.from_numpy(base)  # generate_mips takes logical [x, y] on both backends.
+    pixels.from_numpy(base)  # generate_mips takes logical [x, y] on all three backends.
     tex.generate_mips(pixels)
 
     @ti.kernel
@@ -48,7 +48,7 @@ def test_generate_mips_odd_edges_and_regenerate_from_middle():
     check_levels()
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_generate_mips_rejects_invalid_sources():
     tex = ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4)
     with pytest.raises(ValueError):
@@ -104,7 +104,7 @@ def test_generate_mips_after_drawing_intermediate_level():
                 np.testing.assert_allclose(output.to_numpy(), [17, 17, value, 1, (value + 1) / 2], atol=1e-6)
 
 
-@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_generate_mips_external_base_rebind_and_capacity():
     arg, kind = ti.graph.Arg, ti.graph.ArgKind
     builder = ti.graph.GraphBuilder()

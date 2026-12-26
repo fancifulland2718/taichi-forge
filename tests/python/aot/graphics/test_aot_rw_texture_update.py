@@ -250,11 +250,10 @@ def test_rw_texture_rejects_unsafe_bindings_before_dispatch():
         with pytest.raises(RuntimeError, match="alias"):
             kernel(source, source)
     invalid_targets = [(source, "alias")]
-    if ti.cfg.arch == ti.cuda:
-        mipped = ti.Texture(ti.Format.r32f, (3, 5), mip_levels=2)
-        with pytest.raises(RuntimeError, match="single-level"):
-            copy_texel(source, mipped)
-        invalid_targets.append((mipped, "single-level"))
+    mipped = ti.Texture(ti.Format.r32f, (3, 5), mip_levels=2)
+    with pytest.raises(RuntimeError, match="single-level"):
+        copy_texel(source, mipped)
+    invalid_targets.append((mipped, "single-level"))
 
     arg, kind = ti.graph.Arg, ti.graph.ArgKind
     sampled = arg(kind.TEXTURE, "src", ndim=2)
