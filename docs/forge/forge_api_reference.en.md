@@ -2940,9 +2940,9 @@ points from each input row to its global zero-based output position.
   sums have independent capacity M. Both capacities are positive. Offsets
   for G ≥ 1 groups have length G+1, start at zero, never decrease and end
   at the active count. Empty groups repeat a boundary.
-* All arrays are i32 except that values and sums may both be f32. Integer
+* All arrays are i32 except that values and sums may both use f32 or f64. Integer
   sums wrap modulo 2³². Each float sum starts at zero and accumulates in
-  input order in f32. Allow rounding and device-specific subnormal handling.
+  input order in the chosen dtype. Allow for rounding and subnormal handling.
   Nonfinite active values or partial sums reject the frame. Input tails
   are ignored. Every signed i32 ID is valid, including −1.
 * Groups stay in order. Within each group the first occurrence selects
@@ -5384,16 +5384,16 @@ as offsets, columns, values and nnz. IDs must be valid column numbers.
 * Use disjoint one-dimensional scalar ndarrays including the extent state.
   The row vector length R, column vector length C and entry capacity N
   are fixed and positive. Forward reads C and writes R, transpose reads R
-  and writes C. The vectors and coefficients are f32. Both the coefficient
-  and i32 column arrays have length N. Only the active prefix participates.
+  and writes C. Vectors and coefficients share one dtype (f32 or f64).
+  Both the coefficient and i32 column arrays have length N. Only the active prefix participates.
 * Supply R+1 nondecreasing i32 offsets from zero through the device count.
   Equal offsets describe an empty row. Every active column must be in
   [0, C), including entries whose coefficient is zero. Columns may be
   unsorted. Each entry contributes separately, including repeated columns
   within and across rows. All output positions are overwritten.
-* One device writer accumulates in row and entry order in f32. Pre-summing
+* One device writer accumulates in row and entry order in that dtype. Pre-summing
   duplicates can change rounding. Allow for device arithmetic, contraction
-  and subnormal handling. The small numerical tests use absolute tolerance
+  and subnormal handling. The small f32 tests use absolute tolerance
   1e-6 and relative tolerance 1e-5. Choose tolerances for your input scale.
   The work is linear in dimensions and active entries. No dense matrix,
   stored transpose or extra workspace is needed. Prefer small systems.
@@ -5462,7 +5462,8 @@ the diagonal matrix of weights. Here g is zero.
   columns, sums and extent of `device_segmented_coalesce`. Every active index
   and coefficient is checked, including entries in zero-weight rows.
 * Provide disjoint rank-one scalar ndarrays. Offsets, columns, limit, status,
-  iterations and extent state are i32. Other arrays are f32. The target b
+  iterations and extent state are i32. Other arrays share a dtype (f32 or f64).
+  The target b
   and nonnegative weights have one entry per row. They and the active
   coefficients must be finite. The candidate x, recomputed gradient g and
   direction scratch p each need one entry per column. Scratch contents after
@@ -5471,7 +5472,7 @@ the diagonal matrix of weights. Here g is zero.
   The solver starts at zero and recomputes g from x at the start and after
   each update, including the last allowed one. The absolute test is
   `max(abs(g)) <= atol`. Fixed controls mu and atol (default 1e-5 for atol)
-  must round to positive finite f32. The one-element output iterations counts
+  must round to positive finite values in that dtype. The output iterations counts
   updates. Check the one-element status before accepting x.
 
 | Status | Meaning | x and g |
@@ -5491,7 +5492,7 @@ A single device writer runs unpreconditioned conjugate gradients on the
 normal equations. It evaluates the curvature as the weighted squared norm
 of Jp plus mu times the squared norm of p. Each step is linear in dimensions
 and active entries. No dense matrix, explicit normal matrix or transpose
-is stored. Prefer small, well-scaled problems. Ill-conditioning, f32 rounding
+is stored. Prefer small, well-scaled problems. Ill-conditioning, rounding
 or underflow can limit accuracy. Choose the absolute tolerance in gradient
 units. The solver does not adjust damping or weights. Zero damping and
 automatic differentiation are unsupported.
@@ -5543,8 +5544,9 @@ print(x.to_numpy(), g.to_numpy(), steps[0], error[0])
 ```
 
 * Follow the CSR, dtype and lifetime rules above. Use disjoint one-dimensional
-  f32 arrays of column length for finite bounds, optional finite `initial`, x,
-  gradient and `scale` scratch. Supply one more f32 element in `error`.
+  arrays of column length for finite bounds, optional finite `initial`, x,
+  gradient and `scale` scratch. Supply one more element in `error`.
+  All these arrays have the same dtype as the coefficients.
   Equal bounds lock that channel at the specified value, including nonzero
   values. Change data, bounds and budget in place between completed solves.
 * Each call projects the seed (zero by default) onto the current box. An empty
@@ -5565,12 +5567,31 @@ print(x.to_numpy(), g.to_numpy(), steps[0], error[0])
   the row's weight and sum of absolute entry values. This bounds the quadratic
   curvature even for repeated columns. Work per step is linear in rows, columns
   and active entries. No normal matrix is formed. Use small, moderately scaled
-  f32 systems. Poor conditioning can slow convergence, and rounding or
+  systems. Poor conditioning can slow convergence, and rounding or
   underflow can limit accuracy. Choose an absolute tolerance in gradient units.
 
 Run `python -m taichi_forge.examples.graph.device_csr_box_least_squares --arch cpu --archive channels.tcm`
 to replay tightening, locking, release and failure recovery. Use `cuda` or
 `vulkan` for another backend, or replace the archive option with `--eager`.
+
+### Double precision sparse assembly and constrained solves
+
+Use `ti.f64` for every floating input, output and scratch array from segmented
+coalescing through both CSR products and both solvers. Upload double precision
+data. Explicit precision is independent of `default_fp`. Each array must fit in
+the signed 32-bit byte range. Plans fix the dtype, dimensions, capacities and
+solver scalars. Vulkan requires shaderFloat64 and shaderInt64. Declare both
+at export. Double precision atomic addition is unnecessary.
+
+Run `python -m taichi_forge.examples.graph.device_csr_f64 --arch cpu --archive constraints.tcm`,
+or export separately for `cuda` and `vulkan`. The example uses `fast_math=False`,
+μ = 1 and atol = 1e−13. The first two rows (1, 1) and (1, −1) have unit weight.
+In the third row, 1, δ and −1 sum to δ = 2⁻³³ in order. This row participates
+in the products with zero weight in the solves. Switching the first target
+from 1 + 3δ to 1 − 3δ changes the second unconstrained component from +δ to −δ.
+The nonnegative solution lands on zero with gradient +3δ, then leaves the
+bound when the target switches back. The forward product checks solver
+status and only a successful fit updates the next seed on device.
 
 ## Sparse Layout APIs
 
