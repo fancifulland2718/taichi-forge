@@ -1,0 +1,104 @@
+{
+  "versions": {
+    "warp-lang": "1.20.0",
+    "drjit": "1.5.0",
+    "jax": "0.12.1",
+    "jaxlib": "0.12.1"
+  },
+  "warp": {
+    "ordinary": {
+      "dx": [
+        1.0,
+        0.0,
+        3.0
+      ],
+      "records": 1
+    },
+    "both": {
+      "dx": [
+        2.0,
+        0.0,
+        6.0
+      ],
+      "records": 2
+    },
+    "outer_only": {
+      "dx": [
+        1.0,
+        0.0,
+        3.0
+      ],
+      "records": 1
+    },
+    "overwritten": {
+      "dx": [
+        3.0,
+        1.0,
+        0.0
+      ],
+      "records": 1
+    },
+    "saved": {
+      "dx": [
+        1.0,
+        0.0,
+        3.0
+      ],
+      "records": 1
+    },
+    "replay_inside_tape": {
+      "dx": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "records": 0
+    },
+    "replay_with_adjoint": [
+      1.0,
+      0.0,
+      3.0
+    ]
+  },
+  "warp_pressure": {
+    "grid": 512,
+    "iterations": 3,
+    "kernel_records": 3,
+    "callback_records": 1,
+    "relative_linf_errors": {
+      "pressure": 0.0,
+      "initial_pressure_vjp": 1.3782903466014302e-07,
+      "divergence_vjp": 8.670676102905665e-08
+    }
+  },
+  "drjit": {
+    "two_calls_dx": [
+      4.0,
+      1.0,
+      3.0
+    ],
+    "two_calls_direction": 3.0
+  },
+  "jax": {
+    "gather_dx_after_rebinding": [
+      1.0,
+      0.0,
+      3.0
+    ],
+    "exact_rule": {
+      "loss": 0.0698529411764706,
+      "dk": -0.2698961937716263,
+      "fd": -0.26989619378303686
+    },
+    "one_step": {
+      "loss": 0.20531400966183577,
+      "dk": -0.09918551191393032,
+      "fd": -0.09918551191617773
+    },
+    "one_step_declared_exact": {
+      "loss": 0.20531400966183577,
+      "dk": -0.3140096618357488,
+      "fd": -0.09918551191617773
+    }
+  }
+}
