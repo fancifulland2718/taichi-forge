@@ -463,6 +463,7 @@ _INDEXED_COPY_METHODS = (
 
 _SCATTER_ADD_METHODS = (
     _auto(),
+    _method("ordered", implementation="kernel"),
     _method(
         "cuda_device",
         ("cuda",),
@@ -529,6 +530,7 @@ _BUCKET_BUILDER_METHODS = (
 
 _GROUPED_REDUCE_METHODS = (
     _auto(),
+    _method("ordered", implementation="kernel"),
     _method(
         "cuda_device",
         ("cuda",),
@@ -1182,7 +1184,7 @@ _CAPABILITIES = {
         ),
         methods=_SCATTER_ADD_METHODS,
         stability="not_applicable",
-        determinism="integer_exact_float_atomic_order_dependent",
+        determinism="integer_exact_float_method_dependent",
         atomic_order_dependent="floating_duplicate_targets",
         ad=_ad_reverse(
             (

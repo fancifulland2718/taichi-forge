@@ -1590,9 +1590,15 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
     """Apply ``dst[indices[i]] += src[i]`` for 1D arrays.
 
     Invalid indices are ignored. Duplicate target indices are accumulated using
-    backend atomics; floating-point accumulation order is backend-dependent.
+    backend atomics on direct GPU paths. For scalar f64 ndarrays with i32
+    indices, method="ordered" adds to the existing destination in input order
+    using a single device writer. It requires no atomic addition.
     """
 
+    if method == "ordered":
+        from ._ordered_sum import run_ordered_sum
+
+        return run_ordered_sum("scatter_add", (src, indices, dst), workspace)
     _warn_cuda_toolkit_reference_method(method)
     ad_active = is_tape_active()
     method = native_autodiff_method(
@@ -1923,7 +1929,9 @@ def experimental_grouped_reduce(
     i32 index per group. Indices refer to the current input. Empty or all-NaN
     groups get -1 and NaN (integer extrema use their reduction identity).
 
-    Empty sums produce zero. Native sum paths support the standard scalar dtype set on CPU and
+    Empty sums produce zero. For scalar f64 ndarrays with i32 keys,
+    method="ordered" clears the groups and sums in input order on device
+    without atomics. Native sum paths support the standard scalar dtype set on CPU and
     CUDA. Vulkan supports i32/u32 and f32 (native add or storage-buffer CAS),
     f64 with shader buffer float64 atomic add, and u64/i64 when the
     device exposes shader buffer int64 atomics; the explicit
@@ -1940,6 +1948,10 @@ def experimental_grouped_reduce(
         return run_keyed_extrema(keys, values, output, op, indices, extent, workspace)
     if indices is not None or extent is not None:
         raise ValueError("Keyed indices and extent require min or max")
+    if method == "ordered":
+        from ._ordered_sum import run_ordered_sum
+
+        return run_ordered_sum("grouped_reduce", (keys, values, output), workspace, op=op)
     _warn_cuda_toolkit_reference_method(method)
     ad_active = is_tape_active()
     method = native_autodiff_method(

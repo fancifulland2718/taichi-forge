@@ -492,6 +492,15 @@ class _PrimitiveSequenceCall:
         self.kwargs["workspace"] = workspace
         self.plan = None
         self.last_temp_bytes = 0
+        if self.ordered_sum:
+            # Reject a bad later stage before the sequence can write earlier outputs.
+            from ._operations._ordered_sum import ordered_sum_stages
+
+            ordered_sum_stages(kind, self.args, workspace, op=kwargs.get("op", "sum"))
+
+    @property
+    def ordered_sum(self):
+        return self.kind in ("scatter_add", "grouped_reduce") and self.kwargs["method"] == "ordered"
 
     def invoke_public(self):
         result = self.func(*self.args, **self.kwargs)
@@ -502,7 +511,8 @@ class _PrimitiveSequenceCall:
         return result
 
     def capture_plan(self):
-        self.plan = _workspace_active_execution_plan(self.workspace, self.kind)
+        # A reused workspace can still hold another call's native atomic plan.
+        self.plan = None if self.ordered_sum else _workspace_active_execution_plan(self.workspace, self.kind)
         return self.plan
 
     def invoke_direct(self, prog):
