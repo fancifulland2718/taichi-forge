@@ -1,0 +1,126 @@
+"""Solve a small square system assembled in a bounded device CSR prefix."""
+
+from dataclasses import dataclass
+import math
+from numbers import Real
+import struct
+
+import taichi_forge as ti
+from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays
+from taichi_forge.lang.device_extent import DeviceExtent
+from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.linalg._device_csr_krylov import solve_kernel
+
+
+@dataclass(frozen=True)
+class SolveOptions:
+    order: int
+    capacity: int
+    dtype: object
+    method: str
+    preconditioner: str | None
+    atol: float
+    rtol: float
+    warm: bool
+    chained: bool
+
+
+def _tolerance(value, name, dtype):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(f"{name} must be a real number")
+    try:
+        rounded = float(value)
+        if dtype == ti.f32:
+            rounded = struct.unpack("f", struct.pack("f", rounded))[0]
+    except OverflowError as exc:
+        raise ValueError(f"{name} exceeds the {dtype} range") from exc
+    minimum = 2.0**(-126 if dtype == ti.f32 else -1022)
+    if value == 0:
+        return 0.0
+    if not math.isfinite(rounded) or rounded < minimum:
+        raise ValueError(f"{name} must be zero or round to a positive normal {dtype}")
+    return rounded
+
+
+def prepare_solve(
+    row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+    *, extent, method, preconditioner, initial, upstream_status, atol, rtol,
+):
+    if is_tape_active() or is_fwd_mode_active():
+        raise TaichiRuntimeError("Device CSR solve does not support automatic differentiation")
+    if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
+        raise TaichiRuntimeError("Device CSR solve requires CPU, CUDA or Vulkan")
+    if not isinstance(extent, DeviceExtent):
+        raise TypeError("extent must be a DeviceExtent")
+    if not isinstance(method, str) or method not in ("cg", "bicgstab"):
+        raise ValueError("method must be 'cg' or 'bicgstab'")
+    if preconditioner is not None and (
+        not isinstance(preconditioner, str) or preconditioner != "jacobi" or method != "cg"
+    ):
+        raise ValueError("Only CG supports preconditioner='jacobi'")
+    arrays = dict(
+        row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
+        residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations,
+        state=extent.state,
+    )
+    ports = tuple(arrays)
+    if initial is not None:
+        arrays["initial"] = initial
+    if upstream_status is not None:
+        arrays["upstream_status"] = upstream_status
+    dtype = check_sparse_arrays(
+        arrays, ("row_offsets", "column_indices", "limit", "status", "iterations", "state", "upstream_status")
+    )
+    n, capacity = int(b.shape[0]), extent.capacity
+    if capacity <= 0 or values.shape != (capacity,) or column_indices.shape != (capacity,):
+        raise ValueError("column_indices and values must match the positive extent capacity")
+    if n <= 0 or row_offsets.shape != (n + 1,):
+        raise ValueError("row_offsets must have one more element than the positive order of the system")
+    for name in ("x", "residual", "initial"):
+        if name in arrays and arrays[name].shape != (n,):
+            raise ValueError(f"{name} must have the same length as b")
+    if workspace.shape != (4 * n,):
+        raise ValueError("workspace must have length 4 * len(b)")
+    for name in ("limit", "status", "iterations", "upstream_status"):
+        if name in arrays and arrays[name].shape != (1,):
+            raise ValueError(f"{name} must have length one")
+    options = SolveOptions(
+        n, capacity, dtype, method, preconditioner, _tolerance(atol, "atol", dtype), _tolerance(rtol, "rtol", dtype),
+        initial is not None, upstream_status is not None,
+    )
+    # Unused read-only arguments share an existing input port. No hidden buffers.
+    ports += ("initial" if options.warm else "b", "upstream_status" if options.chained else "state")
+    return solve_kernel(options), ports, arrays, options
+
+
+def device_csr_solve(
+    row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+    *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+):
+    """Solve A x = b on the current device using a mutable square CSR prefix.
+
+    Use CG only for a fully stored symmetric positive definite operator.
+    Optional 'jacobi' uses the sum of each row's diagonal contributions.
+    Use method='bicgstab' without preconditioning for nonsymmetric systems.
+    Both allow unsorted repeated columns. Start at zero or a separate initial.
+
+    Supply disjoint rank-one scalar ndarrays. CSR indices, limit, status,
+    iterations and optional upstream_status use i32. The latter four each
+    have one element. Use f32 or f64 throughout the floating arrays, with
+    n entries per vector and 4*n entries in workspace. Use zero or a finite
+    positive normal value of the chosen dtype for each tolerance.
+
+    Status 0 requires ||b - A x||_2 <= max(atol, rtol * ||b||_2) for the
+    stored x. Status 1 retains x and its true residual on budget exhaustion.
+    Codes 2 (bad input), 3 (numerical breakdown), 4 (invalid or overflowing
+    extent) and 5 (upstream failure) clear both outputs. iterations counts
+    finished updates, including a converged BiCGSTAB alpha step. Pass status
+    to device_csr_matvec as upstream_status to accept only converged results.
+    """
+    kernel, ports, arrays, _ = prepare_solve(
+        row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        extent=extent, method=method, preconditioner=preconditioner, initial=initial,
+        upstream_status=upstream_status, atol=atol, rtol=rtol,
+    )
+    kernel(*(arrays[name] for name in ports))
