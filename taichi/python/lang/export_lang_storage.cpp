@@ -288,6 +288,8 @@ void bind_storage(py::module &m) {
       .def("from_ndarray", &Texture::from_ndarray)
       .def("from_ndarray_level", &Texture::from_ndarray_level)
       .def("_has_complete_cuda_uploads", &Texture::has_complete_cuda_uploads)
+      .def("_has_uploaded_prefix", &Texture::has_uploaded_prefix)
+      .def("_upload_generated_mips", &Texture::upload_generated_mips)
       .def("from_snode", &Texture::from_snode);
 
   py::class_<TextureCollection>(m, "TextureCollection")

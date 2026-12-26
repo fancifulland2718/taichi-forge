@@ -12,10 +12,12 @@
 #include <algorithm>
 
 #ifdef TI_WITH_CUDA
+#include "taichi/rhi/cuda/cuda_context.h"
 #include "taichi/rhi/cuda/cuda_device.h"
 #endif
 #ifdef TI_WITH_VULKAN
 #include "taichi/rhi/vulkan/vulkan_common.h"
+#include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/runtime/gfx/runtime.h"
 #endif
 
@@ -412,6 +414,83 @@ std::uint64_t Texture::get_cuda_fetch_object() const {
 
 bool Texture::has_complete_cuda_uploads() const {
   return cuda_texture_ && cuda_texture_->has_complete_managed_uploads();
+}
+
+bool Texture::has_uploaded_prefix(int count) const {
+  if (!prog_ || count < 0 || count > mip_levels_ || count > 32)
+    return false;
+  auto gate = prog_->acquire_runtime_resource_submission_guard();
+  auto lease = prog_->acquire_texture_external_lease(this);
+  if (cuda_texture_)
+    return cuda_texture_->has_managed_prefix(count);
+#ifdef TI_WITH_VULKAN
+  if (prog_->compile_config().arch == Arch::vulkan) {
+    auto *device = static_cast<vulkan::VulkanDevice *>(texture_alloc_.device);
+    const auto image = std::get<0>(device->get_vk_image(texture_alloc_));
+    const auto mask = (uint64_t{1} << count) - 1;
+    return (image->uploaded_mips.load() & mask) == mask;
+  }
+#endif
+  return false;
+}
+
+void Texture::upload_generated_mips(const std::vector<Ndarray *> &levels,
+                                    int first_level) {
+  TI_ERROR_IF(!prog_ || dimension_ != ImageDimension::d2D ||
+                  format_ != BufferFormat::r32f || mip_levels_ < 2 ||
+                  first_level < 0 || first_level >= mip_levels_ ||
+                  levels.size() != size_t(mip_levels_ - first_level),
+              "Generated mip upload must cover an entire 2D r32f suffix");
+  auto gate = prog_->acquire_runtime_resource_submission_guard();
+  TI_ERROR_IF(!has_uploaded_prefix(first_level),
+              "Mip generation requires initialization through the source level");
+  const std::vector<const Ndarray *> sources(levels.begin(), levels.end());
+  prog_->validate_ndarrays_for_external_submission(sources);
+  for (size_t i = 0; i < levels.size(); ++i) {
+    const auto *src = levels[i];
+    const auto size = get_mip_size(first_level + int(i));
+    TI_ERROR_IF(!src || src->owning_program() != prog_ ||
+                    src->get_element_data_type() != PrimitiveType::f32 ||
+                    !src->get_element_shape().empty() ||
+                    src->shape != std::vector<int>({size[0], size[1]}),
+                "Generated mip requires matching scalar f32 pixels");
+  }
+#ifdef TI_WITH_CUDA
+  if (cuda_texture_) {
+    auto *device = static_cast<cuda::CudaDevice *>(prog_->get_compute_device());
+    std::vector<uint64_t> pointers;
+    for (const auto *src : sources) {
+      const auto alloc = src->get_device_allocation();
+      TI_ERROR_IF(alloc.device != device, "Mip source belongs to another device");
+      const auto info = device->get_alloc_info(alloc);
+      TI_ERROR_IF(!info.ptr || src->get_nelement() > info.size / sizeof(float),
+                  "Mip source exceeds its allocation");
+      pointers.push_back(reinterpret_cast<uint64_t>(info.ptr));
+    }
+    prog_->retain_ndarrays_for_external_submission(sources);
+    prog_->retain_textures_for_external_submission({this});
+    auto lock = CUDAContext::get_instance().get_submission_lock_guard();
+    prog_->mark_runtime_submission_pending();
+    for (size_t i = 0; i < pointers.size(); ++i)
+      cuda_texture_->upload_managed_async(pointers[i], first_level + int(i));
+    return;
+  }
+#endif
+#ifdef TI_WITH_VULKAN
+  if (prog_->compile_config().arch == Arch::vulkan) {
+    // Use the normal transfer path for leases, layout transitions and the
+    // full-level upload mask, without the convenience API's per-level wait.
+    for (size_t i = 0; i < levels.size(); ++i) {
+      const int level = first_level + int(i);
+      const auto size = get_mip_size(level);
+      prog_->vulkan_copy_ndarray_to_texture(
+          this, levels[i], 0, size[0], size[1], {0, 0, 0},
+          {size[0], size[1], 1}, level, 0, 1);
+    }
+    return;
+  }
+#endif
+  TI_ERROR("Generated mip upload requires CUDA or Vulkan");
 }
 
 void Texture::from_ndarray(Ndarray *ndarray) {

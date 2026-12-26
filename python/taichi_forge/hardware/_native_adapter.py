@@ -138,6 +138,12 @@ class HardwareRecordingExecutable(NativeGraphExecutable):
         validate_recording_bindings(self._recording, runtime_args)
 
     @property
+    def graph_binding_symbols(self):
+        # A command consuming Graph-owned arrays must retain the original
+        # symbols so the enclosing builder can check their declaration identity.
+        return getattr(self._recording, "_graph_binding_symbols", ())
+
+    @property
     def runtime_arg_schema(self):
         bindings = _resolve(self._runtime_bindings, self._recording)
         return tuple(RuntimeBinding(name, kind) for name, kind in bindings)

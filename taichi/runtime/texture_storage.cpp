@@ -274,8 +274,22 @@ void CudaTextureStorage::upload_device(std::uint64_t source, uint32_t level) {
 }
 
 bool CudaTextureStorage::has_complete_managed_uploads() const {
-  // A complete chain of uint32 extents has at most 32 levels.
-  return uploaded_levels_ == ((uint64_t{1} << levels_.size()) - 1);
+  return has_managed_prefix(uint32_t(levels_.size()));
+}
+
+bool CudaTextureStorage::has_managed_prefix(uint32_t count) const {
+  if (count > levels_.size() || count > 32)
+    return false;
+  const auto mask = (uint64_t{1} << count) - 1;
+  return (uploaded_levels_.load() & mask) == mask;
+}
+
+void CudaTextureStorage::upload_managed_async(std::uint64_t source,
+                                              uint32_t level) {
+  // Only live, ordered Program submissions publish managed uploads. Capturing
+  // a copy into a graph or preparing a native plan cannot initialize an image.
+  upload_device_async(source, nullptr, level);
+  uploaded_levels_ |= uint32_t{1} << level;
 }
 
 void CudaTextureStorage::upload_region_async(std::uint64_t source,

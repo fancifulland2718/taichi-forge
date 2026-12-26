@@ -460,8 +460,8 @@ The LOD is compile-time metadata, not a replay parameter. Sampled arguments reta
 the full-chain view. Distinct storage views may use the same allocation in one
 task, but callers remain responsible for race-free accesses. Bindings validate
 allocated levels before publication and retain the existing Texture owner, not
-one allocation per view. Array layers, automatic mip generation and restricted
-sampled-view ranges are not exposed.
+one allocation per view. Array layers and restricted sampled-view ranges are
+not exposed. Generating coarser levels is an explicit operation.
 Ordinary field or ndarray access is never converted to texture sampling. CUDA
 also supports explicit sampled textures over Driver-API arrays/texture objects,
 including cached Graph capture with generation-owned sampler lifetimes. Fixed
@@ -479,6 +479,54 @@ remain unsupported. AOT Graph export records the sampled image description.
 Supply `pixels_0` through `pixels_N` for all allocated levels to the
 `image/upload_mips` operation, or import a live initialized Texture into the
 same Program's borrowed Runtime. The archive contains no CUDA handles.
+
+#### Generate a height texture on CUDA or Vulkan
+
+For a managed 2D `r32f` texture, supply one complete scalar f32 ndarray in
+logical `pixels[x, y]` order on either backend. No other level needs a seed.
+
+```python
+image = ti.Texture(ti.Format.r32f, (8, 4), mip_levels=4)
+base = ti.ndarray(ti.f32, image.shape)
+base.fill(3.0)
+image.generate_mips(base)
+
+builder = ti.graph.GraphBuilder()
+target = ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "image", ndim=2)
+pixels = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "base", ti.f32, ndim=2)
+builder.generate_mips(target, pixels, shape=image.shape, mip_levels=image.mip_levels)
+# A later dispatch can fetch any level of target.
+```
+
+The two calls above are independent. The Graph can start with a fresh texture.
+Bind `image` and `base`, or produce the base in a Graph-private array. Device
+kernels reduce successive levels in f32 using private arrays. One ordered
+transfer sequence writes the original texture. Vulkan packs x-fast texels
+on device. The existing raw layout of `from_ndarray` stays unchanged.
+
+Each axis shrinks to `max(1, n // 2)`. Average adjacent pairs, combining the
+last **three** samples on an odd axis. For length five the groups are (0, 1)
+and (2, 3, 4). A singleton contributes once. Take the arithmetic mean over
+the Cartesian product of these groups. This rule applies at each step, so
+an odd-sized chain's final texel can differ from the overall base mean.
+Generation stops at the last allocated level and ignores sampler filtering.
+
+To preserve levels 0 through 1 and regenerate only levels 2 and up, call
+`image.generate_mips(source_level=1)` or
+`builder.generate_mips(target, shape=image.shape, mip_levels=4, source_level=1)`.
+Omit the pixel buffer when reading an existing level. First fully upload the
+source and all finer levels before the call or JIT binding. The source must
+have a coarser successor. A Vulkan pass can then draw into the initialized
+source before the reduction. A single upload or draw never triggers generation.
+
+For AOT, pass `source_bindings={"image": image}`. With base pixels, every
+submission runs the kernels and `image/upload_mips` in the plan body. Reading
+an existing level instead requires an initialized image, e.g. supply all
+levels once through `resource_bindings`. The later updates only write the
+coarser levels. Run `python -m taichi_forge.examples.graph.texture_mip_generation
+--arch cuda --archive heights.tcm` or select `--arch vulkan`. With left and
+right halves 1 and 5, the 2×1 result is (1, 5) and the 1×1 result is 3.
+Changing the right half to 9 gives (1, 9) and 5 on the same binding.
 
 #### Update one mip between two kernels
 

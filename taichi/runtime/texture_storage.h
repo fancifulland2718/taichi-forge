@@ -70,6 +70,8 @@ class CudaTextureStorage {
                            uint32_t width,
                            uint32_t height);
   bool has_complete_managed_uploads() const;
+  bool has_managed_prefix(uint32_t count) const;
+  void upload_managed_async(std::uint64_t source, uint32_t level);
 
  private:
   void upload(std::uint64_t source, void *stream, bool asynchronous,

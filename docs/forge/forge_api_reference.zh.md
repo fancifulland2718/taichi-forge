@@ -372,8 +372,8 @@ mip 便利上传要求匹配的紧密 texel；field 目前限定匹配的 root-d
 `ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` 将已分配的单级绑定为 storage view；
 `.shape` 和迭代范围均使用该级尺寸。LOD 是编译期元数据，不是 replay 参数；sampled 参数使用
 整条 mip 链视图。同一 task 可绑定同一 allocation 的不同 storage view，但调用方仍须避免数据竞争。
-发布绑定前验证所需层级，沿用 Texture owner，不为每个 view 分配图像。暂不开放 array layer、
-自动生成 mip 和限制 sampled-view 层级范围的接口。
+发布绑定前验证所需层级，沿用 Texture owner，不为每个 view 分配图像。暂不开放 array layer 和
+限制 sampled-view 层级范围的接口。生成粗层需要显式调用。
 CUDA 也支持基于 Driver API array/texture object 的显式 sampled texture，并支持保留确切
 sampler generation 生命周期的 cached Graph capture。固定 `Graph.bind()` 在发布前验证
 Texture 类型和维度；原位上传保持 capture，替换 Texture 使用另一有界 executable slot 或
@@ -385,6 +385,46 @@ dispatch label。每个已发布 frame 保留 sampler 资源，只在准备时�
 AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixels_0` 至
 `pixels_N` 提供全部层级，或在同一 Program 的借用 Runtime 中导入已初始化的纹理。
 归档不包含 CUDA 句柄。
+
+#### 在 CUDA 或 Vulkan 设备上生成高度图
+
+受管二维 `r32f` 纹理只需一份完整的第 0 层标量 f32 ndarray。两个后端都按
+`pixels[x, y]` 读取逻辑坐标，其他层无需占位数据。
+
+```python
+image = ti.Texture(ti.Format.r32f, (8, 4), mip_levels=4)
+base = ti.ndarray(ti.f32, image.shape)
+base.fill(3.0)
+image.generate_mips(base)
+
+builder = ti.graph.GraphBuilder()
+target = ti.graph.Arg(ti.graph.ArgKind.TEXTURE, "image", ndim=2)
+pixels = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "base", ti.f32, ndim=2)
+builder.generate_mips(target, pixels, shape=image.shape, mip_levels=image.mip_levels)
+# 后续 dispatch 可在 target 上读取任意已分配层。
+```
+
+上面两种调用相互独立。Graph 可直接绑定新建纹理和 `base`，也可在图内用私有数组生成底图。
+设备内核在私有数组中按 f32 逐级计算，再按序写入原纹理。Vulkan 在设备上转为 x 最快的
+纹素排列。原有 `from_ndarray` 仍按原始内存顺序搬运。
+
+每轴缩到 `max(1, n // 2)`。相邻两点一组，奇数轴的**最后三点**合为一组。
+例如长度 5 分为 (0, 1) 和 (2, 3, 4)，长度 1 只取自身。对横纵两组构成的矩形取算术平均。
+逐级应用此规则，因此奇数尺寸的末级值可能与整张底图的均值不同。生成到实际分配的最后一级为止，
+不受采样器过滤设置影响。
+
+如需保留第 0、1 层，只重建第 2 层及之后的内容，省略像素缓冲并调用
+`image.generate_mips(source_level=1)` 或
+`builder.generate_mips(target, shape=image.shape, mip_levels=4, source_level=1)`。
+普通调用或 JIT 绑定前需要完整上传源层及所有更细层，源层后须有已分配的粗层。
+Vulkan 也可以先绘制到已初始化的源层，再在同图中生成。单独上传或绘制不会触发生成。
+
+AOT 导出提供 `source_bindings={"image": image}`。传入底图时，生成内核和 `image/upload_mips`
+在每次提交的主体中执行。读取已有源层时要求图像已初始化，例如用 `resource_bindings` 一次性
+提供各层初值，之后只更新更粗层。运行
+`python -m taichi_forge.examples.graph.texture_mip_generation --arch cuda --archive heights.tcm`
+或选择 `--arch vulkan`。底图左右为 1 和 5 时，2×1 层为 (1, 5)，1×1 层为 3。
+同绑定把右半改为 9 后，结果变为 (1, 9) 和 5。
 
 #### 在两个内核之间更新一个 mip
 

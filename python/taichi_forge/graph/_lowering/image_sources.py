@@ -195,9 +195,11 @@ class SourceImageBindings:
             # This only permits allocation without a seed. The shared native
             # recorder proves initialization along the selected control flow;
             # a conditional clear/copy cannot authorize an unconditional read.
+            # A selected attachment clear affects one level. A generated
+            # upload_mips operation defines the entire chain, even for a target.
             inputs = (
                 context.resource_inputs.require(owner, ports)
-                if (attachment and mip_levels > 1)
+                if (attachment and mip_levels > 1 and not full_overwrite)
                 or not (first_clear or full_overwrite)
                 or context.resource_inputs.has_inputs(owner) else None
             )
