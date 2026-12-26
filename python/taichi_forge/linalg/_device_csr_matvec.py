@@ -53,8 +53,35 @@ def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, exte
     return kernel, arrays
 
 
+def _csr_index_check(rows, cols, capacity):
+    """Validate the full active prefix before any indirect vector access."""
+
+    @ti.func
+    def check(offsets: ti.template(), columns: ti.template(), state: ti.template(), upstream: ti.i32):
+        size = ti.device_extent_count(state)
+        error = 0
+        if upstream != 0:
+            error = 5
+        elif size < 0 or size > capacity or ti.device_extent_overflowed(state):
+            error = 1
+        elif offsets[0] != 0 or offsets[rows] != size:
+            error = 2
+        else:
+            for r in range(rows):
+                if offsets[r] < 0 or offsets[r] > offsets[r + 1] or offsets[r + 1] > size:
+                    error = 2
+            if error == 0:
+                for i in range(size):
+                    if columns[i] < 0 or columns[i] >= cols:
+                        error = 3
+        return error
+
+    return check
+
+
 @lru_cache(maxsize=128)
 def _product_kernel(rows, cols, capacity, transpose, chained):
+    index_error = _csr_index_check(rows, cols, capacity)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(ti.f32, 1)
     output_size = cols if transpose else rows
@@ -74,23 +101,7 @@ def _product_kernel(rows, cols, capacity, transpose, chained):
         state: ti.template(),
         upstream: ti.i32,
     ):
-        # Validate the entire index prefix before any indirect vector access.
-        size = ti.device_extent_count(state)
-        error = 0
-        if upstream != 0:
-            error = 5
-        elif size < 0 or size > capacity or ti.device_extent_overflowed(state):
-            error = 1
-        elif offsets[0] != 0 or offsets[rows] != size:
-            error = 2
-        else:
-            for r in range(rows):
-                if offsets[r] < 0 or offsets[r] > offsets[r + 1] or offsets[r + 1] > size:
-                    error = 2
-            if error == 0:
-                for i in range(size):
-                    if columns[i] < 0 or columns[i] >= cols:
-                        error = 3
+        error = index_error(offsets, columns, state, upstream)
 
         for j in range(output_size):
             out[j] = ti.f32(0.0)

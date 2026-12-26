@@ -551,6 +551,20 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_csr_least_squares(
+        self, row_offsets, column_indices, values, b, weights, x, gradient, direction, limit,
+        status, iterations, *, extent, mu, atol=1e-5
+    ):
+        """Record linalg.device_csr_least_squares and publish device status on every replay."""
+        from taichi_forge.graph._operators._device_csr_least_squares import DeviceCSRLeastSquaresNode
+
+        return self._append_native(
+            DeviceCSRLeastSquaresNode(
+                row_offsets, column_indices, values, b, weights, x, gradient, direction, limit,
+                status, iterations, extent, mu, atol,
+            )
+        )
+
     def device_csr_matvec(
         self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
     ):

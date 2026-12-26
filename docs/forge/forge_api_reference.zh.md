@@ -3965,6 +3965,81 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 动态稀疏行的加权阻尼最小二乘
+
+CPU、CUDA 和 Vulkan 上使用 `ti.linalg.device_csr_least_squares` 或
+`ti.graph.GraphBuilder` 的同名同参数方法，最小化
+`sum_i weights[i] * ((J x)[i] - b[i])**2 + mu * dot(x, x)`。
+`mu` 直接传正则项系数。每次执行读取设备上当前帧的数据。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+
+offsets = put([0, 2, 2, 5], ti.i32)
+columns = put([2, 0, 3, 1, 2], ti.i32)
+values = put([1, -1, 1, 1, -2], ti.f32)
+b = put([3, 5.25, 3], ti.f32)
+weights = put([2, 1, 1], ti.f32)
+nnz = ti.DeviceExtent(5).set(5)
+limit = put([16], ti.i32)
+x, g, p = (ti.ndarray(ti.f32, 4) for _ in range(3))
+status, steps = (ti.ndarray(ti.i32, 1) for _ in range(2))
+ti.linalg.device_csr_least_squares(
+    offsets, columns, values, b, weights, x, g, p, limit, status, steps,
+    extent=nnz, mu=1.0, atol=1e-5,
+)
+ti.sync()
+assert status[0] == 0
+print(x.to_numpy(), steps[0], g.to_numpy())
+```
+
+结果为 [−2, 1, 0, 1]。第二行为空，数据残差仍有 −5.25。
+以 W 表示权重对角阵，最优性残差为 `g = JᵀW(Jx − b) + mu x`，本例中 g 为零。
+
+* 沿用上述动态 CSR 约定，行数、列数、条目容量固定且为正。
+  有效前缀按存储顺序累加，包含重复列。也可直接传入
+  `device_segmented_coalesce` 的新边界、唯一列号、和及输出长度。
+  零权行仍检查所有有效列号和系数。
+* 所有数组均为互不重叠的一维标量 ndarray。行边界、列号、limit、status、
+  iterations 和长度状态为 i32，其余为 f32。每行各有一个目标值 b 和一个非负权重，
+  二者及有效系数均须有限。候选解 x、复算的梯度 g 和方向工作数组 p
+  按列各分配一个元素。调用结束后 p 的内容不作为结果使用。
+* 长度为 1 的设备数组 limit 给出非负迭代预算。从零开始，初始和每次更新后
+  都用当前解复算 g，含最后允许的一步。收敛条件为 `max(abs(g)) <= atol`。
+  固定参数 mu 和 atol 舍入到 f32 后须为有限正数，atol 默认 1e-5。
+  iterations 和 status 长度均为 1，分别记录更新次数和求解状态。
+
+| 状态 | 含义 | x 和 g |
+| --- | --- | --- |
+| 0 | 已收敛，含合法空矩阵和全零权重 | 可接收的候选解及梯度 |
+| 1 | 预算用尽，未收敛 | 保留最后候选解和梯度供检查 |
+| 2 | 边界、列号、系数、目标、权重或预算非法 | 清零 |
+| 3 | 数值失效，如算术非有限或曲率不再为正 | 清零 |
+| 4 | 有效长度非法或上游溢出 | 清零 |
+
+仅状态 0 时接收解。后接 CSR 乘法时将状态传给 `upstream_status`，后续写回检查成功。
+一次求解期间输入保持稳定，主机读取、复用或释放前须等待完成。AOT 导出时用
+`source_bindings` 命名所有缓冲区及长度状态。运行时重置后原绑定失效。
+
+单个设备写入者对正规方程执行无预条件共轭梯度迭代，以 Jp 的加权平方范数加上
+mu 乘 p 的平方范数计算曲率。每步工作量随维数和有效条目数线性增长，不存储稠密矩阵、
+正规矩阵或转置副本。适合尺度适中的小问题。病态、f32 舍入或下溢可能限制精度，
+应按梯度尺度设绝对容差。求解器不会自动改变阻尼或权重。不支持零阻尼或自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_least_squares --arch cpu --archive corrections.tcm`
+查看换结构、关闭一行、条件写回及恢复。可换 `cuda` 或 `vulkan`，
+把归档选项换为 `--eager` 可走普通调用。
+
 ## 稀疏布局 API
 
 按workload选择布局及功能状态见

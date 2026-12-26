@@ -4842,6 +4842,94 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Weighted damped least squares on mutable CSR rows
+
+Use `ti.linalg.device_csr_least_squares` or the same arguments on
+`ti.graph.GraphBuilder` to minimize
+`sum_i weights[i] * ((J x)[i] - b[i])**2 + mu * dot(x, x)`.
+Pass the regularization coefficient itself as `mu`. CPU, CUDA and Vulkan
+read the current device data on every invocation.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+
+offsets = put([0, 2, 2, 5], ti.i32)
+columns = put([2, 0, 3, 1, 2], ti.i32)
+values = put([1, -1, 1, 1, -2], ti.f32)
+b = put([3, 5.25, 3], ti.f32)
+weights = put([2, 1, 1], ti.f32)
+nnz = ti.DeviceExtent(5).set(5)
+limit = put([16], ti.i32)
+x, g, p = (ti.ndarray(ti.f32, 4) for _ in range(3))
+status, steps = (ti.ndarray(ti.i32, 1) for _ in range(2))
+ti.linalg.device_csr_least_squares(
+    offsets, columns, values, b, weights, x, g, p, limit, status, steps,
+    extent=nnz, mu=1.0, atol=1e-5,
+)
+ti.sync()
+assert status[0] == 0
+print(x.to_numpy(), steps[0], g.to_numpy())
+```
+
+The result is [−2, 1, 0, 1]. The second row is empty and its data residual
+is −5.25. Check optimality using `g = J^T W (J x - b) + mu x`, where W is
+the diagonal matrix of weights. Here g is zero.
+
+* Use the mutable CSR contract above. Rows, columns and entry capacity are
+  positive and fixed. Entries in the active prefix add in storage order,
+  including duplicates. You can instead pass the output offsets, unique
+  columns, sums and extent of `device_segmented_coalesce`. Every active index
+  and coefficient is checked, including entries in zero-weight rows.
+* Provide disjoint rank-one scalar ndarrays. Offsets, columns, limit, status,
+  iterations and extent state are i32. Other arrays are f32. The target b
+  and nonnegative weights have one entry per row. They and the active
+  coefficients must be finite. The candidate x, recomputed gradient g and
+  direction scratch p each need one entry per column. Scratch contents after
+  a call are unspecified.
+* The one-element device array limit holds a nonnegative iteration budget.
+  The solver starts at zero and recomputes g from x at the start and after
+  each update, including the last allowed one. The absolute test is
+  `max(abs(g)) <= atol`. Fixed controls mu and atol (default 1e-5 for atol)
+  must round to positive finite f32. The one-element output iterations counts
+  updates. Check the one-element status before accepting x.
+
+| Status | Meaning | x and g |
+| --- | --- | --- |
+| 0 | Converged, including a valid empty matrix or all rows disabled | Accepted candidate and gradient |
+| 1 | Iteration limit reached before convergence | Last candidate and gradient for inspection |
+| 2 | Invalid boundaries, columns, coefficients, target, weights or budget | Cleared |
+| 3 | Numerical failure, such as nonfinite arithmetic or loss of positive curvature | Cleared |
+| 4 | Invalid active count or upstream extent overflow | Cleared |
+
+Pass status as `upstream_status` to a subsequent CSR product and gate writes
+on success. Keep inputs stable throughout a solve. Wait before host access,
+reuse or release. For AOT, include all buffers and extent states in
+`source_bindings`. Reset invalidates the bindings.
+
+A single device writer runs unpreconditioned conjugate gradients on the
+normal equations. It evaluates the curvature as the weighted squared norm
+of Jp plus mu times the squared norm of p. Each step is linear in dimensions
+and active entries. No dense matrix, explicit normal matrix or transpose
+is stored. Prefer small, well-scaled problems. Ill-conditioning, f32 rounding
+or underflow can limit accuracy. Choose the absolute tolerance in gradient
+units. The solver does not adjust damping or weights. Zero damping and
+automatic differentiation are unsupported.
+
+Run `python -m taichi_forge.examples.graph.device_csr_least_squares --arch cpu --archive corrections.tcm`
+to exercise changes in row structure, disabled rows, guarded updates and
+recovery. Select `cuda` or `vulkan` for a GPU, or replace the archive option
+with `--eager` for ordinary calls.
+
 ## Sparse Layout APIs
 
 For workload-level layout selection and feature status, see
