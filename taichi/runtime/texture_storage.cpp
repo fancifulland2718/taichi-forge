@@ -68,16 +68,21 @@ namespace cpu {
 DeviceAllocation allocate_texture(Device &device, const ImageParams &p) {
   const bool volume = p.dimension == ImageDimension::d3D;
   if ((!volume && p.dimension != ImageDimension::d2D) ||
-      (!volume && p.z != 1) || p.mip_levels != 1 ||
+      (!volume && p.z != 1) ||
+      (p.mip_levels > 1 && (volume || p.format != BufferFormat::r32f ||
+                            bool(p.usage & ImageAllocUsage::Storage))) ||
       (p.format != BufferFormat::r32f && p.format != BufferFormat::rgba32f) ||
       p.export_sharing || bool(p.usage & ImageAllocUsage::Attachment))
     throw std::invalid_argument(
-        "CPU textures require single-level 2D/3D r32f or rgba32f images");
+        "CPU textures require single-level 2D/3D r32f or rgba32f, or 2D r32f mip chains");
   for (auto extent : {p.x, p.y, p.z})
     if (!extent || extent > std::numeric_limits<int32_t>::max())
       throw std::invalid_argument("CPU texture extent must fit positive i32");
   const auto &s = p.sampler_config;
-  if (s.has_extended_sampling() || s.min_filter != s.mag_filter ||
+  auto basic = s;
+  if (p.mip_levels > 1 && s.mip_filter == ImageFilter::linear)
+    basic.mip_filter = ImageFilter::nearest;
+  if (basic.has_extended_sampling() || s.min_filter != s.mag_filter ||
       (s.min_filter != ImageFilter::linear && s.min_filter != ImageFilter::nearest))
     throw std::invalid_argument("CPU textures require matching basic min/mag filters");
   int mask = 0;
@@ -91,38 +96,70 @@ DeviceAllocation allocate_texture(Device &device, const ImageParams &p) {
   }
 
   const auto bytes = image_logical_bytes(p);
-  if (bytes > std::numeric_limits<std::ptrdiff_t>::max() - sizeof(TextureLayout))
+  const TextureLayout layout{
+      int(p.x), int(p.y), int(volume ? p.z : p.mip_levels), volume ? 3 : 2,
+      p.format == BufferFormat::r32f ? 1 : 4, s.min_filter == ImageFilter::linear, mask};
+  const auto overhead = layout.offset(0);
+  if (bytes > std::numeric_limits<std::ptrdiff_t>::max() - overhead)
     throw std::overflow_error("CPU texture allocation size overflows");
   auto *cpu = dynamic_cast<CpuDevice *>(&device);
   DeviceAllocation result{};
-  if (!cpu || cpu->allocate_memory({bytes + sizeof(TextureLayout)}, &result) !=
+  if (!cpu || cpu->allocate_memory({bytes + overhead}, &result) !=
                   RhiResult::success)
     throw std::runtime_error("Cannot allocate CPU texture storage");
   void *base = nullptr;
-  if (cpu->map_range_for_cpu_native(result.get_ptr(), bytes + sizeof(TextureLayout),
+  if (cpu->map_range_for_cpu_native(result.get_ptr(), bytes + overhead,
                                     &base) != RhiResult::success) {
     cpu->dealloc_memory(result);
     throw std::runtime_error("Cannot map CPU texture storage");
   }
-  auto *header = new (base) TextureLayout{
-      {int(p.x), int(p.y), int(p.z)}, volume ? 3 : 2,
-      p.format == BufferFormat::r32f ? 1 : 4, s.min_filter == ImageFilter::linear, mask};
-  std::memset(header + 1, 0, bytes);
+  auto *header = new (base) TextureLayout(layout);
+  if (layout.levels() > 1)
+    new (header->mips()) MipState{0, s.mip_filter == ImageFilter::linear};
+  std::memset(static_cast<char *>(base) + overhead, 0, bytes);
   return result;
 }
 
-TextureUpload::TextureUpload(DeviceAllocation image, DevicePtr pixels, std::size_t bytes)
-    : bytes_(bytes) {
+static TextureLayout *texture_layout(DeviceAllocation image) {
   auto *cpu = dynamic_cast<CpuDevice *>(image.device);
-  if (!cpu || !bytes || pixels.device != cpu || image.alloc_id == pixels.alloc_id ||
-      cpu->map_range_for_cpu_native(image.get_ptr(sizeof(TextureLayout)), bytes,
+  void *base = nullptr;
+  if (!cpu || cpu->map_range_for_cpu_native(image.get_ptr(), sizeof(TextureLayout),
+                                           &base) != RhiResult::success)
+    throw std::invalid_argument("Invalid CPU texture allocation");
+  return static_cast<TextureLayout *>(base);
+}
+
+bool has_uploaded_prefix(DeviceAllocation image, int count) {
+  auto *layout = texture_layout(image);
+  if (count == 0)
+    return true;
+  if (count < 0 || count > layout->levels() || layout->levels() == 1)
+    return false;
+  const auto mask = (uint32_t{1} << count) - 1;
+  return (layout->mips()->uploaded & mask) == mask;
+}
+
+TextureUpload::TextureUpload(DeviceAllocation image,
+                             DevicePtr pixels,
+                             std::size_t bytes,
+                             uint32_t level)
+    : bytes_(bytes), level_(level) {
+  auto *layout = texture_layout(image);
+  auto *cpu = static_cast<CpuDevice *>(image.device);
+  if (level >= uint32_t(layout->levels()) || bytes != layout->bytes(level) ||
+      pixels.device != cpu || image.alloc_id == pixels.alloc_id ||
+      cpu->map_range_for_cpu_native(image.get_ptr(layout->offset(level)), bytes,
                                     &dst_) != RhiResult::success ||
       cpu->map_range_for_cpu_native(pixels, bytes, &src_) != RhiResult::success)
-    throw std::invalid_argument("CPU texture upload requires valid disjoint storage");
+    throw std::invalid_argument("CPU texture upload requires matching disjoint level storage");
+  if (layout->levels() > 1)
+    mips_ = layout->mips();
 }
 
 void TextureUpload::run() const {
   std::memcpy(dst_, src_, bytes_);
+  if (mips_)
+    mips_->uploaded |= uint32_t{1} << level_;
 }
 
 }  // namespace cpu

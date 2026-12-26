@@ -182,7 +182,7 @@ class SourceImageBindings:
             mip_levels != 1 and len(shape) != 2
         ):
             raise TaichiRuntimeError(
-                "AOT sampled-image reconstruction requires CPU/CUDA/Vulkan; mip chains require 2D Vulkan or CUDA"
+                "AOT sampled-image reconstruction requires CPU/CUDA/Vulkan. Mip chains must be 2D."
             )
         if context.arch in (core.host_arch(), core.Arch.cuda) and mip_levels == 1 and sampler != definition.basic_sampler:
             raise TaichiRuntimeError(

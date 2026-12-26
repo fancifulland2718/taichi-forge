@@ -37,14 +37,15 @@ class SamplerConfig:
 
     CPU kernels use software sampling of single-level 2D/3D r32f or rgba32f
     images. Choose matching nearest or linear filters, and repeat or
-    clamp_to_edge per axis. Leave other settings at their defaults.
+    clamp_to_edge per axis. CPU 2D r32f mip chains additionally accept
+    nearest or linear mip_filter. Leave other settings at their defaults.
 
     Vulkan reduction modes "min" and "max" take the component-wise extrema
     of the nonzero-weight texels in the filter footprint. The selected device
     and image format must support sampler min/max filtering.
 
     Sampling uses normalized coordinates. Textures default to one mip level;
-    managed 2D Vulkan and CUDA textures may allocate multiple levels explicitly.
+    managed 2D CPU (r32f), Vulkan and CUDA textures can allocate multiple levels.
     Mip chains default to the nearest level. ``mip_filter="linear"`` interpolates
     between levels independently of the min/mag texel filters. CUDA requires
     matching min/mag filters and supports LOD clamps on mip chains.

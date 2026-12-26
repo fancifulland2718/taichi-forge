@@ -1457,6 +1457,8 @@ class _GraphSpec:
                     raise TaichiRuntimeError(
                         f"Graph RWTexture {arg.name!r} has the wrong format"
                     )
+                if impl.current_cfg().arch == _ti_core.host_arch() and value.mip_levels != 1:
+                    raise TaichiRuntimeError("CPU RWTexture requires a single-level image")
                 if impl.current_cfg().arch == _ti_core.Arch.cuda:
                     value.tex._validate_cuda_rw_texture()
         if self._image_aliases:

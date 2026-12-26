@@ -29,16 +29,23 @@ bool cuda_rw_texture_supported(const ImageParams &params);
 
 #ifdef TI_WITH_LLVM
 namespace cpu {
+struct MipState;
+bool has_uploaded_prefix(DeviceAllocation image, int count);
 DeviceAllocation allocate_texture(Device &device, const ImageParams &params);
 
 // The enclosing launch or prepared plan retains both allocations.
 class TextureUpload {
  public:
-  TextureUpload(DeviceAllocation image, DevicePtr pixels, std::size_t bytes);
+  TextureUpload(DeviceAllocation image,
+                DevicePtr pixels,
+                std::size_t bytes,
+                uint32_t level = 0);
   void run() const;
 
  private:
   std::size_t bytes_;
+  MipState *mips_{nullptr};
+  uint32_t level_;
   void *dst_{nullptr};
   void *src_{nullptr};
 };

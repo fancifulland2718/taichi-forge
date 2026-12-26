@@ -53,6 +53,8 @@ void NativeImageKernelBinding::validate_parameter(
     throw std::invalid_argument(
         "Managed image does not match the kernel dimension contract");
   if (storage) {
+    if (arch_is_cpu(arch) && p.mip_levels != 1)
+      throw std::invalid_argument("CPU RWTexture requires a single-level image");
     if (!bool(p.usage & ImageAllocUsage::Storage) || parameter.format != p.format)
       throw std::invalid_argument(
           "RWTexture requires a storage image with matching format");
@@ -444,7 +446,8 @@ class CpuSampledImage final : public NativeSampledImage {
     return bytes_;
   }
   size_t device_payload_bytes() const override {
-    return bytes_ + sizeof(cpu::TextureLayout);
+    return bytes_ + sizeof(cpu::TextureLayout) +
+           (parameters().mip_levels > 1 ? sizeof(cpu::MipState) : 0);
   }
   std::optional<NativePreparationDependencies> preparation_dependencies()
       const override {
@@ -466,11 +469,31 @@ DeviceAllocation cpu_image_allocation(const NativeSampledImage &image) {
   return owner->allocation();
 }
 
+// Refreshing a coarse level consumes an already initialized image. It
+// cannot establish initialization, even if it happens to be the last level.
+struct CpuMipRefresh {
+  static constexpr const char *kind = "cpu_mip_refresh";
+  static constexpr uint32_t version = 1;
+  std::shared_ptr<NativeSampledImage> image;
+  NativeArrayBinding pixels;
+  uint32_t level;
+};
+
 class CpuImageUpload final : public NativeOperation {
  public:
   explicit CpuImageUpload(const ImageUploadOperation &op)
-      : image_(op.image),
-        upload_(cpu_image_allocation(*image_), op.pixels.pointer, op.pixels.bytes) {
+      : CpuImageUpload(ImageMipUploadOperation{op.image, {op.pixels}}) {
+  }
+  explicit CpuImageUpload(const ImageMipUploadOperation &op)
+      : image_(op.image) {
+    const auto allocation = cpu_image_allocation(*image_);
+    for (const auto &p : op.pixels)
+      uploads_.emplace_back(allocation, p.pointer, p.bytes, uploads_.size());
+  }
+  explicit CpuImageUpload(const CpuMipRefresh &op)
+      : image_(op.image), refresh_(true) {
+    uploads_.emplace_back(cpu_image_allocation(*image_), op.pixels.pointer,
+                          op.pixels.bytes, op.level);
   }
   Arch arch() const override {
     return host_arch();
@@ -486,15 +509,20 @@ class CpuImageUpload final : public NativeOperation {
     return NativePreparationDependencies{{}, {image_.get()}};
   }
   void validate_recording(NativeRecordingState &state) const override {
-    state.initialized.insert(image_.get());
+    if (refresh_)
+      image_->validate_sampling(state);
+    else
+      state.initialized.insert(image_.get());
   }
   void run_cpu() override {
-    upload_.run();
+    for (const auto &upload : uploads_)
+      upload.run();
   }
 
  private:
   std::shared_ptr<NativeSampledImage> image_;
-  cpu::TextureUpload upload_;
+  std::vector<cpu::TextureUpload> uploads_;
+  bool refresh_{false};
 };
 #endif
 
@@ -1056,6 +1084,35 @@ void register_image_operations(NativeOperationRegistry &registry) {
   registry.register_factory<ImageUploadOperation>(
       host_arch(), NativeOperationMode::cpu,
       [](Arch, Device &, const ImageUploadOperation &op) {
+        return std::make_shared<CpuImageUpload>(op);
+      });
+  registry.register_factory<ImageMipUploadOperation>(
+      host_arch(), NativeOperationMode::cpu,
+      [](Arch, Device &, const ImageMipUploadOperation &op) {
+        return std::make_shared<CpuImageUpload>(op);
+      });
+  registry.define<CpuMipRefresh>([](Device &device, const CpuMipRefresh &op) {
+    if (!op.image || &op.image->device() != &device ||
+        !op.level || op.level >= op.image->parameters().mip_levels)
+      throw std::invalid_argument("Refresh requires a local coarse mip level");
+    validate_pixels(device, image_mip_parameters(op.image->parameters(), op.level),
+                    op.pixels);
+  });
+  registry.register_schema<CpuMipRefresh>(
+      "image", "refresh_mip", {"image", "pixels"},
+      [](const liong::json::JsonValue &p) {
+        operation_json::fields(p, {"level"});
+        const auto level = operation_json::integer(p["level"]);
+        if (!level || level > 30)
+          throw std::invalid_argument("Invalid coarse mip level");
+        return [level](const NativeOperationBindings &b) {
+          return CpuMipRefresh{b.at("image").resource<NativeSampledImage>(),
+                               b.at("pixels").array(), uint32_t(level)};
+        };
+      });
+  registry.register_factory<CpuMipRefresh>(
+      host_arch(), NativeOperationMode::cpu,
+      [](Arch, Device &, const CpuMipRefresh &op) {
         return std::make_shared<CpuImageUpload>(op);
       });
 #endif

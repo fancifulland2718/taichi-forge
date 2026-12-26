@@ -50,7 +50,8 @@ def kernel_intrinsic_operations(_operation):
                 "SamplerConfig exposes mip filtering, LOD bias/clamps and capability-checked anisotropy. Comparison sampling requires a 2D depth32f texture with compare_op and sample_compare or a matching SPIR-V shadow sampler; it is not supported by TextureCollection.",
                 "fetch uses integer texel coordinates and ignores sampler configuration.",
                 "Capable runtimes offer complete-recipe immutable secondary frames for sampled/storage images; closed layout cycles preserve upload and graphics ordering without per-image scans on unchanged replay. Ordinary Graph execution is unchanged.",
-                "Explicit ti.cpu uses software sampling for single-level 2D/3D r32f and rgba32f. It never selects this GPU provider.",
+                "Explicit ti.cpu uses software sampling for single-level 2D/3D r32f and rgba32f, "
+                "and for 2D r32f mip chains with nearest or linear level filtering. It never selects this GPU provider.",
             ),
         ),
         _operation(
@@ -100,7 +101,8 @@ def kernel_intrinsic_operations(_operation):
                 "Forge does not silently replace ndarray loads. AOT sampled images use explicit reconstruction or borrow the existing owner. Downstream kernel gradients do not differentiate texture sampling.",
                 "sample_grad takes two normalized 2D UV derivatives. Optional anisotropy requires 2D mip chains, linear min/mag filters, an integer limit from 2 to 16 and CUDA texture descriptor readback.",
                 "2D TextureCollection supports per-lane i32/u32 indexing of fully initialized managed textures. Capacity is fixed and out-of-range indices return zero.",
-                "Explicit ti.cpu uses software sampling for single-level 2D/3D r32f and rgba32f. It never selects this GPU provider.",
+                "Explicit ti.cpu uses software sampling for single-level 2D/3D r32f and rgba32f, "
+                "and for 2D r32f mip chains with nearest or linear level filtering. It never selects this GPU provider.",
             ),
         ),
         _operation(

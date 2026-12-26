@@ -818,8 +818,9 @@ void LaunchContextBuilder::set_arg_rw_texture(const std::vector<int> &arg_id,
   const auto &parameter = kernel_->nested_parameters.at(arg_id);
   const auto shape = tex.get_mip_size(parameter.texture_lod);
   intptr_t ptr = tex.get_device_allocation_ptr_as_int();
-  TI_ERROR_IF(arch_is_cpu(kernel_->arch) && !tex.owning_program(),
-              "CPU RWTexture requires a managed image");
+  TI_ERROR_IF(arch_is_cpu(kernel_->arch) &&
+                  (!tex.owning_program() || tex.get_mip_levels() != 1),
+              "CPU RWTexture requires a managed single-level image");
   if (tex.is_cuda_texture() || arch_is_cpu(kernel_->arch)) {
     TI_ERROR_IF(parameter.ptype != ParameterType::kRWTexture ||
                     parameter.format != tex.get_buffer_format() ||

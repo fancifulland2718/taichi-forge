@@ -1,3 +1,4 @@
+from dataclasses import replace
 import operator
 
 import numpy as np
@@ -187,15 +188,15 @@ class RWTextureAccessor:
 class Texture:
     """Taichi Texture class.
 
-    On ti.cpu, use single-level 2D or 3D r32f and rgba32f textures with
-    software sampling at level zero. Initialize with kernel stores or a
-    packed f32 ndarray. See ti.hardware.sampling.SamplerConfig for options.
+    On ti.cpu, use single-level 2D or 3D r32f and rgba32f textures for
+    kernel reads and writes. A 2D r32f mip chain supports software sampling,
+    per-level ndarray uploads and generate_mips. See SamplerConfig for options.
 
     Args:
         fmt (ti.Format): Color format of the texture.
         shape (Tuple[int]): Shape of the Texture.
         mip_levels (int): Allocated levels, including the base level. More than
-            one level requires 2D Vulkan or CUDA. Contents are not generated
+            one level requires a 2D image on CPU (r32f), Vulkan or CUDA. Contents are not generated
             automatically; uploads without an explicit region target level zero.
     """
 
@@ -233,8 +234,12 @@ class Texture:
             raise TypeError("Texture mip_levels must be an integer") from exc
         if not 1 <= mip_levels <= max(arr_shape).bit_length():
             raise ValueError("Texture mip_levels is outside the complete mip chain")
-        if mip_levels > 1 and (arch not in (_ti_core.Arch.vulkan, _ti_core.Arch.cuda) or len(arr_shape) != 2):
-            raise ValueError("Managed mip chains require a 2D Vulkan or CUDA Texture")
+        if mip_levels > 1:
+            if arch == _ti_core.host_arch():
+                if len(arr_shape) != 2 or fmt != _ti_core.Format.r32f:
+                    raise ValueError("CPU mip chains require a 2D r32f Texture")
+            elif arch not in (_ti_core.Arch.vulkan, _ti_core.Arch.cuda) or len(arr_shape) != 2:
+                raise ValueError("Managed mip chains require a 2D Vulkan or CUDA Texture")
         texture_arches = (
             _ti_core.host_arch(),
             _ti_core.Arch.cuda,
@@ -268,7 +273,10 @@ class Texture:
             if len(arr_shape) not in (2, 3) or fmt not in (_ti_core.Format.r32f, _ti_core.Format.rgba32f):
                 raise ValueError("CPU textures require single-level 2D/3D r32f or rgba32f images")
             modes = (sampler.address_mode_u, sampler.address_mode_v, sampler.address_mode_w)
-            if sampler != definition.basic_sampler or any(mode not in ("repeat", "clamp_to_edge") for mode in modes):
+            allowed = definition.basic_sampler
+            if mip_levels > 1:
+                allowed = replace(allowed, mip_filter=sampler.mip_filter)
+            if sampler != allowed or any(mode not in ("repeat", "clamp_to_edge") for mode in modes):
                 raise ValueError(
                     "CPU textures require matching basic min/mag filters and repeat or clamp_to_edge"
                 )
@@ -335,7 +343,7 @@ class Texture:
         self.tex.from_ndarray_level(ndarray.arr, self._mip_index(mip_level))
 
     def generate_mips(self, pixels=None, *, source_level=0, reduction="mean"):
-        """Generate a 2D r32f mip chain on CUDA or Vulkan.
+        """Generate a 2D r32f mip chain on CPU, CUDA or Vulkan.
 
         Supply a complete f32 ndarray in logical [x, y] order to replace the
         base and generate all coarser levels. Omit it to read an initialized

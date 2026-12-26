@@ -59,8 +59,13 @@ def height_bounds(lower: template(), upper: template(), shape, mip_levels, begin
         for x in range(x0, x1 + ti.i32(1)):
             for y in range(y0, y1 + ti.i32(1)):
                 coord = ti.Vector([x, y])
-                a = _height_key(lower.fetch(coord, lod).x, True)
-                b = _height_key(upper.fetch(coord, lod).x, False)
+                left, right = lower.fetch(coord, lod), upper.fetch(coord, lod)
+                a = _height_key(left.x, True)
+                b = _height_key(right.x, False)
+                if ti.static(ti.cfg.arch == ti.cpu):
+                    # A valid scalar texel has alpha one, even at height zero.
+                    if left.w == 0 or right.w == 0:
+                        a, b = ti.i32(_NEG_INF), ti.i32(_POS_INF)
                 if a > b:
                     a, b = ti.i32(_NEG_INF), ti.i32(_POS_INF)
                 low = ti.min(low, a)

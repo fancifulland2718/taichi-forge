@@ -17,8 +17,7 @@ from taichi_forge.lang.exception import TaichiRuntimeError
 
 @ti.func
 def _packed(x, y, width, height):
-    # Both upload ABIs use (width,height) storage. Vulkan copies x-fast
-    # texels, whereas the CUDA array axes already match logical pixels[x,y].
+    # Vulkan copies x-fast texels. CPU and CUDA preserve logical pixels[x,y].
     if ti.static(ti.cfg.arch == ti.vulkan):
         index = y * width + x
         return ti.Vector([index // height, index % height])
@@ -98,8 +97,8 @@ def _index(value):
 
 
 def _shapes(shape, count, source_level, has_pixels):
-    if ti.cfg.arch not in (ti.cuda, ti.vulkan):
-        raise TaichiRuntimeError("Mip generation requires CUDA or Vulkan")
+    if ti.cfg.arch not in (ti.cpu, ti.cuda, ti.vulkan):
+        raise TaichiRuntimeError("Mip generation requires CPU, CUDA or Vulkan")
     shape = tuple(map(_index, shape))
     if len(shape) != 2 or min(shape) < 1 or math.prod(shape) > 0x7FFFFFFF:
         raise ValueError("Mip generation requires positive 2D extents with signed 32-bit pixel indices")
@@ -184,7 +183,9 @@ class _PublishMips(BackendCommandRecording):
         ports = names if base is None or base in names else (base, *names)
         images = (image,) if peer is None else (image, peer)
         super().__init__(
-            backend=ti.cfg.arch.name, binding_names=(*(i.name for i in images), *ports), command_count=len(names)
+            backend="cpu" if ti.cfg.arch == ti.cpu else ti.cfg.arch.name,
+            binding_names=(*(i.name for i in images), *ports),
+            command_count=len(names),
         )
         object.__setattr__(self, "reduction", reduction)
         object.__setattr__(self, "peer", None if peer is None else peer.name)
@@ -272,6 +273,15 @@ class _PublishMips(BackendCommandRecording):
                 parameters=dict(mip_levels=len(self.shapes)),
                 bindings=dict(image=target, **{f"pixels_{i}": name for i, name in enumerate(self.levels)}),
             )
+        elif context.arch == ti.cpu:
+            target = context.source_images.resource(context, self.image)
+            for level, name in enumerate(self.levels, self.first):
+                context.native(
+                    "image",
+                    "refresh_mip",
+                    parameters=dict(level=level),
+                    bindings=dict(image=target, pixels=name),
+                )
         else:
             # The preceding fetch requires an initialized image. A suffix
             # update is never allowed to confer whole-chain initialization.

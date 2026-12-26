@@ -302,16 +302,17 @@ Texture::Texture(Program *prog,
                   (format != BufferFormat::depth32f || dimension != ImageDimension::d2D),
               "Comparison sampling requires a 2D depth32f Texture");
   TI_ERROR_IF(sampler_config.has_extended_sampling() &&
+                  !arch_is_cpu(prog->compile_config().arch) &&
                   prog->compile_config().arch != Arch::cuda &&
                   prog->compile_config().arch != Arch::vulkan,
-              "Extended mip/LOD/anisotropic/comparison sampler state currently requires "
-              "the Vulkan backend");
+              "Extended sampler state requires a supported CPU, CUDA or Vulkan texture");
   TI_ERROR_IF(mip_levels < 1, "Texture mip_levels must be positive");
   TI_ERROR_IF(mip_levels > 1 &&
-                  ((prog->compile_config().arch != Arch::vulkan &&
+                  ((!arch_is_cpu(prog->compile_config().arch) &&
+                    prog->compile_config().arch != Arch::vulkan &&
                     prog->compile_config().arch != Arch::cuda) ||
                    dimension != ImageDimension::d2D),
-              "Managed mip chains require a 2D Vulkan or CUDA Texture");
+              "Managed mip chains require a 2D CPU, Vulkan or CUDA Texture");
   int max_levels = 0;
   for (int extent = std::max({width, height, depth}); extent > 0; extent >>= 1) {
     ++max_levels;
@@ -333,7 +334,9 @@ Texture::Texture(Program *prog,
     params.z = depth;
     params.mip_levels = mip_levels;
     params.sampler_config = sampler_config;
-    params.usage = ImageAllocUsage::Sampled | ImageAllocUsage::Storage;
+    params.usage = ImageAllocUsage::Sampled;
+    if (mip_levels == 1)
+      params.usage = params.usage | ImageAllocUsage::Storage;
     texture_alloc_ = cpu::allocate_texture(*prog_->get_compute_device(), params);
     return;
   }
@@ -447,6 +450,10 @@ bool Texture::has_uploaded_prefix(int count) const {
     return false;
   auto gate = prog_->acquire_runtime_resource_submission_guard();
   auto lease = prog_->acquire_texture_external_lease(this);
+#ifdef TI_WITH_LLVM
+  if (arch_is_cpu(prog_->compile_config().arch))
+    return cpu::has_uploaded_prefix(texture_alloc_, count);
+#endif
   if (cuda_texture_)
     return cuda_texture_->has_managed_prefix(count);
 #ifdef TI_WITH_VULKAN
@@ -481,6 +488,20 @@ void Texture::upload_generated_mips(const std::vector<Ndarray *> &levels,
                     src->shape != std::vector<int>({size[0], size[1]}),
                 "Generated mip requires matching scalar f32 pixels");
   }
+#ifdef TI_WITH_LLVM
+  if (arch_is_cpu(prog_->compile_config().arch)) {
+    // Resolve the whole suffix before changing even one level.
+    std::vector<cpu::TextureUpload> uploads;
+    for (const auto *src : sources)
+      uploads.emplace_back(texture_alloc_, src->get_device_allocation().get_ptr(),
+                           std::size_t(src->get_nelement()) * sizeof(float),
+                           first_level + uploads.size());
+    prog_->synchronize();
+    for (const auto &upload : uploads)
+      upload.run();
+    return;
+  }
+#endif
 #ifdef TI_WITH_CUDA
   if (cuda_texture_) {
     auto *device = static_cast<cuda::CudaDevice *>(prog_->get_compute_device());
@@ -516,7 +537,7 @@ void Texture::upload_generated_mips(const std::vector<Ndarray *> &levels,
     return;
   }
 #endif
-  TI_ERROR("Generated mip upload requires CUDA or Vulkan");
+  TI_ERROR("Generated mip upload requires CPU, CUDA or Vulkan");
 }
 
 void Texture::from_ndarray(Ndarray *ndarray) {
@@ -543,9 +564,9 @@ void Texture::from_ndarray_level(Ndarray *ndarray, int level) {
                     (num_channels_ > 1 && ndarray->layout == ExternalArrayLayout::kSOA),
                 "CPU texture upload requires matching shape and packed f32 channels");
     // The complete product was checked before allocating the destination.
-    const auto bytes = std::size_t(width_) * height_ * depth_ * num_channels_ * sizeof(float);
+    const auto bytes = std::size_t(extent[0]) * extent[1] * extent[2] * num_channels_ * sizeof(float);
     prog_->synchronize();
-    cpu::TextureUpload(texture_alloc_, ndarray->ndarray_alloc_.get_ptr(), bytes).run();
+    cpu::TextureUpload(texture_alloc_, ndarray->ndarray_alloc_.get_ptr(), bytes, level).run();
     return;
   }
 #endif
