@@ -10,6 +10,8 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
+from ._device_segments import check_partition
+
 
 def prepare_coalesce(
     ids,
@@ -92,16 +94,7 @@ def _coalesce_kernel(dtype, n, m, groups):
         output_state: vector,
     ):
         for writer in range(1):
-            size = ti.device_extent_count(input_state)
-            error = 0
-            if size < 0 or size > n or ti.device_extent_overflowed(input_state):
-                error = 1
-            elif offsets[0] != 0 or offsets[groups] != size:
-                error = 2
-            else:
-                for g in range(groups):
-                    if offsets[g] < 0 or offsets[g] > offsets[g + 1] or offsets[g + 1] > size:
-                        error = 2
+            size, error = check_partition(input_state, offsets, n, groups)
 
             # The growing output slice is also the lookup table for this group.
             # A duplicate remains legal even after the final slot was filled.

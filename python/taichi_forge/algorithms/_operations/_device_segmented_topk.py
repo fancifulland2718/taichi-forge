@@ -10,6 +10,8 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
+from ._device_segments import check_partition
+
 
 def prepare_topk(scores, offsets, indices, output_offsets, output_extent, status, extent, k, largest):
     if is_tape_active() or is_fwd_mode_active():
@@ -74,16 +76,7 @@ def _topk_kernel(dtype, n, m, groups, k, largest):
         input_state: vector,
     ):
         for writer in range(1):
-            size = ti.device_extent_count(input_state)
-            error = 0
-            if size < 0 or size > n or ti.device_extent_overflowed(input_state):
-                error = 1
-            elif offsets[0] != 0 or offsets[groups] != size:
-                error = 2
-            else:
-                for g in range(groups):
-                    if offsets[g] < 0 or offsets[g] > offsets[g + 1] or offsets[g + 1] > size:
-                        error = 2
+            _, error = check_partition(input_state, offsets, n, groups)
 
             # Count actual winners before writing any indices. Never form groups*k.
             total = 0

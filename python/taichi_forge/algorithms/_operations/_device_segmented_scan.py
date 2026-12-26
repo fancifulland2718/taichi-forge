@@ -10,6 +10,8 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
+from ._device_segments import check_partition
+
 
 def prepare_scan(values, offsets, output, totals, status, extent, inclusive, segment_capacity):
     if is_tape_active() or is_fwd_mode_active():
@@ -67,16 +69,7 @@ def _scan_kernel(dtype, capacity, groups, inclusive, segment_capacity):
     ):
         # Validate every range before using a single device offset as an address.
         for _ in range(1):
-            count = ti.device_extent_count(state)
-            error = 0
-            if count < 0 or count > capacity or ti.device_extent_overflowed(state):
-                error = 1
-            elif offsets[0] != 0 or offsets[groups] != count:
-                error = 2
-            else:
-                for g in range(groups):
-                    if offsets[g] < 0 or offsets[g] > offsets[g + 1] or offsets[g + 1] > count:
-                        error = 2
+            count, error = check_partition(state, offsets, capacity, groups)
             if error == 0:
                 for g in range(groups):
                     acc = scalar(0)

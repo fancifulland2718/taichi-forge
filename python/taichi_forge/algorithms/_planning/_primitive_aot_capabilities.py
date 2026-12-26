@@ -314,6 +314,12 @@ _ROUTES = MappingProxyType({
              "optional_first_i32_index", "disjoint_arrays", "no_automatic_ad"),
         ),
         PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_segmented_reduce",), _ALL,
+            ("fixed_scalar_ndarrays", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities",
+             "device_extent", "mutable_i32_offsets", "sum", "min_max", "optional_first_i32_index",
+             "device_status", "disjoint_bindings", "no_automatic_ad"),
+        ),
+        PrimitiveAOTRoute(
             "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_segmented_topk",), _ALL,
             ("fixed_scalar_ndarrays", "i32_u32_f32", "mutable_i32_offsets", "fixed_k", "smallest_or_largest",
              "skip_nan", "stable_input_indices", "independent_output_extent", "device_status",

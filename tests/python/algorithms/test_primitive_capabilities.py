@@ -175,7 +175,11 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert topk.entry_point == "aot.Module.add_execution_plan"
         assert topk.backends == ("cpu", "cuda", "vulkan")
         assert {"mutable_i32_offsets", "fixed_k", "skip_nan", "stable_input_indices"} <= set(topk.constraints)
-        assert len(segmented) == 4
+        dynamic = next(r for r in segmented if r.forms == ("graph.GraphBuilder.device_segmented_reduce",))
+        assert dynamic.backends == ("cpu", "cuda", "vulkan")
+        assert {"mutable_i32_offsets", "device_extent", "device_status", "sum", "min_max",
+                "optional_first_i32_index", "disjoint_bindings"} <= set(dynamic.constraints)
+        assert len(segmented) == 5
         for name, routes in (("reduce", reduction.aot_routes), ("segmented_reduce", segmented)):
             extrema = next(r for r in routes if "optional_first_i32_index" in r.constraints)
             assert extrema.forms == (f"graph.GraphBuilder.{name}",)

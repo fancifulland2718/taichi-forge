@@ -691,6 +691,18 @@ class _GraphAssembly:
 
         return self._append_native(ExpandCountsNode(counts, offsets, output_extent, status, extent, sources, ordinals))
 
+    def device_segmented_reduce(self, values, offsets, output, status, *, extent, op="sum", indices=None):
+        """Record algorithms.device_segmented_reduce with fixed buffers and mutable boundaries.
+
+        Each replay replaces all group results and status. For min/max, pass
+        i32 indices to gather from the current input after checking status.
+        """
+        from taichi_forge.graph._operators._device_segmented_reduce import DeviceSegmentedReduceNode
+
+        return self._append_native(
+            DeviceSegmentedReduceNode(values, offsets, output, status, extent, op, indices)
+        )
+
     def device_segmented_scan(
         self, values, offsets, output, totals, status, *, extent, inclusive=False, segment_capacity=None
     ):
