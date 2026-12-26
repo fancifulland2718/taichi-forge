@@ -58,8 +58,9 @@ class _CoalesceExecutable(RetainedKernelExecutable):
     @property
     def graph_physical_plan_id(self):
         s = self._source
+        ids = "" if str(s.ids.dtype) == "i32" else f"{s.ids.dtype}:"
         return (
-            f"device-segmented-coalesce:v1:{self._backend}:{s.values.dtype}:"
+            f"device-segmented-coalesce:v1:{self._backend}:{ids}{s.values.dtype}:"
             f"{s.extent.capacity}:{s.output_extent.capacity}:{s.offsets.shape[0]-1}"
         )
 
@@ -69,6 +70,7 @@ class _CoalesceExecutable(RetainedKernelExecutable):
         return dict(
             kind="device_segmented_coalesce",
             dtype=str(s.values.dtype),
+            id_dtype=str(s.ids.dtype),
             input_capacity=s.extent.capacity,
             output_capacity=s.output_extent.capacity,
             groups=s.offsets.shape[0] - 1,

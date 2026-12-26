@@ -8,32 +8,49 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 
-def check_sparse_arrays(arrays, index_names, *, allow_integer=False):
+def record_id_type(ids):
+    if not isinstance(ids, ScalarNdarray) or ids.dtype not in (ti.i32, ti.i64, ti.u64):
+        raise TypeError("IDs must have dtype i32, i64 or u64")
+    return ids.dtype
+
+
+def check_record_arrays(arrays, columns, *, payloads=()):
+    """Check typed columns and i32 metadata before retaining or launching a kernel."""
+    for name, array in arrays.items():
+        expected = columns.get(name, ti.i32)
+        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
+            raise TypeError(f"{name} must be a one-dimensional scalar {expected} ndarray")
+        if array.dtype != expected:
+            hint = " Use the same dtype as values." if name in payloads else ""
+            raise TypeError(f"{name} must be a one-dimensional ndarray of dtype {expected}, got {array.dtype}.{hint}")
+        array._check_runtime()
+        width = 8 if expected in (ti.f64, ti.i64, ti.u64) else 4
+        if int(array.shape[0]) * width > 0x7FFFFFFF:
+            raise ValueError(f"{name} exceeds the signed 32-bit byte range")
+    for left, right in combinations(arrays, 2):
+        if _same_ndarray_storage(arrays[left], arrays[right]):
+            raise ValueError(f"{left} and {right} must not alias")
+    if ti.cfg.arch == ti.vulkan and any(t in (ti.i64, ti.u64, ti.f64) for t in columns.values()):
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if ti.f64 in columns.values() and not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
+            raise TaichiRuntimeError("Vulkan f64 arrays require shaderFloat64 and shaderInt64")
+        if not caps.get("spirv_has_int64"):
+            raise TaichiRuntimeError("Vulkan 64-bit records require shaderInt64")
+
+
+def check_sparse_arrays(arrays, index_names, *, allow_integer=False, id_names=()):
     """Return the common payload type after checking all retained buffers."""
     values = arrays["values"]
     types = (ti.i32, ti.f32, ti.f64) if allow_integer else (ti.f32, ti.f64)
     if not isinstance(values, ScalarNdarray) or values.dtype not in types:
         choices = "i32, f32 or f64" if allow_integer else "f32 or f64"
         raise TypeError(f"values must be a one-dimensional scalar {choices} ndarray")
-    dtype = values.dtype
-    for name, array in arrays.items():
-        expected = ti.i32 if name in index_names else dtype
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
-            raise TypeError(f"{name} must be a one-dimensional scalar {expected} ndarray")
-        if array.dtype != expected:
-            hint = "" if name in index_names else " Use the same dtype as values."
-            raise TypeError(f"{name} must be a one-dimensional scalar {expected} ndarray, got {array.dtype}.{hint}")
-        array._check_runtime()
-        if int(array.shape[0]) * (8 if expected == ti.f64 else 4) > 0x7FFFFFFF:
-            raise ValueError(f"{name} exceeds the signed 32-bit byte range")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"{left} and {right} must not alias")
-    if dtype == ti.f64 and ti.cfg.arch == ti.vulkan:
-        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
-        if not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
-            raise TaichiRuntimeError("Vulkan f64 sparse arrays require shaderFloat64 and shaderInt64")
-    return dtype
+    payloads = arrays.keys() - set(index_names) - set(id_names)
+    columns = dict.fromkeys(payloads, values.dtype)
+    if id_names:
+        columns.update(dict.fromkeys(id_names, record_id_type(arrays[id_names[0]])))
+    check_record_arrays(arrays, columns, payloads=payloads)
+    return values.dtype
 
 
 def sparse_float_checks(dtype):

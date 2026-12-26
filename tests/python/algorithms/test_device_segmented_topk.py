@@ -134,8 +134,9 @@ def test_device_segmented_topk_contract():
             with pytest.raises(ValueError, match="capacity"):
                 select(**dict(args, **{name: ti.DeviceExtent(1)}))
         for name in ("scores", "indices", "offsets", "output_offsets", "status"):
+            invalid = ti.i16 if name == "scores" else ti.f64
             with pytest.raises(TypeError, match="dtype"):
-                select(**dict(args, **{name: ti.ndarray(ti.f64, 2)}))
+                select(**dict(args, **{name: ti.ndarray(invalid, 2)}))
             with pytest.raises(ValueError, match="capacity|length"):
                 select(**dict(args, **{name: ti.ndarray(ti.i32, 4)}))
         with pytest.raises(TypeError, match="one-dimensional"):

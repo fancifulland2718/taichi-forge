@@ -1,16 +1,15 @@
 """Stable selection from device-produced segment boundaries."""
 
 from functools import lru_cache
-from itertools import combinations
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 from ._device_segments import check_partition
+from ._device_sparse import check_record_arrays
 
 
 def prepare_topk(scores, offsets, indices, output_offsets, output_extent, status, extent, k, largest):
@@ -35,15 +34,9 @@ def prepare_topk(scores, offsets, indices, output_offsets, output_extent, status
         status=status,
         input_state=extent.state,
     )
-    for name, array in arrays.items():
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
-            raise TypeError(f"Device segmented top-k {name} must be a one-dimensional scalar ndarray")
-        array._check_runtime()
-        if name == "scores":
-            if array.dtype not in (ti.f32, ti.i32, ti.u32):
-                raise TypeError("scores must have dtype f32, i32 or u32")
-        elif array.dtype != ti.i32:
-            raise TypeError(f"Device segmented top-k {name} must have dtype i32")
+    if not isinstance(scores, ScalarNdarray) or scores.dtype not in (ti.f32, ti.i32, ti.u32, ti.f64, ti.i64, ti.u64):
+        raise TypeError("scores must have dtype f32, i32, u32, f64, i64 or u64")
+    check_record_arrays(arrays, dict(scores=scores.dtype))
     n, m = extent.capacity, output_extent.capacity
     groups = int(offsets.shape[0]) - 1
     if n <= 0 or m <= 0 or scores.shape != (n,) or indices.shape != (m,):
@@ -52,9 +45,6 @@ def prepare_topk(scores, offsets, indices, output_offsets, output_extent, status
         raise ValueError("Both offsets arrays must have the same length in [2, 2^31-1]")
     if status.shape != (1,):
         raise ValueError("Device segmented top-k status must have length one")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"Device segmented top-k {left} and {right} must not alias")
     return _topk_kernel(scores.dtype, n, m, groups, k, largest), arrays
 
 
@@ -84,7 +74,7 @@ def _topk_kernel(dtype, n, m, groups, k, largest):
             if error == 0:
                 for g in range(groups):
                     available = offsets[g + 1] - offsets[g]
-                    if ti.static(dtype == ti.f32):
+                    if ti.static(dtype in (ti.f32, ti.f64)):
                         available = 0
                         for i in range(offsets[g], offsets[g + 1]):
                             missing, valid, better, equal = order(scores[i], scores[i])
@@ -137,9 +127,9 @@ def _topk_kernel(dtype, n, m, groups, k, largest):
 def device_segmented_topk(scores, offsets, indices, output_offsets, output_extent, status, *, extent, k, largest=False):
     """Select up to k records per current device segment, smallest first by default.
 
-    Use disjoint scalar ndarrays. Scores are f32, i32 or u32. Offsets are
-    i32, from zero through the active input count. Set largest=True for
-    descending order. Skip NaNs, order -0 below +0 and break ties by the
+    Use disjoint scalar ndarrays. Scores are f32, i32, u32, f64, i64 or u64.
+    Offsets are i32, from zero through the active input count. Set largest=True
+    for descending order. Skip NaNs, order -0 below +0 and break ties by the
     smaller global input index. k is a fixed Python int in [0, 2^31-1].
 
     Publish packed i32 indices (-1 in the tail), new offsets including the

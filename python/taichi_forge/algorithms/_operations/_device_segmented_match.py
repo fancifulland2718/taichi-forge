@@ -1,12 +1,10 @@
 """Match unique record IDs between two device-resident segment lists."""
 
 from functools import lru_cache
-from itertools import combinations
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.algorithms._operations._device_sparse import check_record_arrays, record_id_type
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
@@ -39,10 +37,8 @@ def prepare_match(
         previous_state=previous_extent.state,
         current_state=current_extent.state,
     )
-    for name, array in arrays.items():
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1 or array.dtype != ti.i32:
-            raise TypeError(f"Device segmented match {name} must be a one-dimensional scalar i32 ndarray")
-        array._check_runtime()
+    dtype = record_id_type(previous_ids)
+    check_record_arrays(arrays, dict(previous_ids=dtype, current_ids=dtype))
     p, c = previous_extent.capacity, current_extent.capacity
     groups = int(previous_offsets.shape[0]) - 1
     if p <= 0 or previous_ids.shape != (p,) or previous_to_current.shape != (p,):
@@ -53,14 +49,11 @@ def prepare_match(
         raise ValueError("Both offsets arrays must have the same length in [2, 2^31-1]")
     if status.shape != (1,):
         raise ValueError("Device segmented match status must have length one")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"Device segmented match {left} and {right} must not alias")
-    return _match_kernel(p, c, groups), arrays
+    return _match_kernel(dtype, p, c, groups), arrays
 
 
 @lru_cache(maxsize=128)
-def _match_kernel(p, c, groups):
+def _match_kernel(dtype, p, c, groups):
     vector = ti.types.ndarray(ti.i32, 1)
 
     @ti.func
@@ -89,9 +82,9 @@ def _match_kernel(p, c, groups):
 
     @ti.kernel
     def match(
-        previous_ids: vector,
+        previous_ids: ti.types.ndarray(dtype, 1),
         previous_offsets: vector,
-        current_ids: vector,
+        current_ids: ti.types.ndarray(dtype, 1),
         current_offsets: vector,
         current_to_previous: vector,
         previous_to_current: vector,
@@ -111,7 +104,7 @@ def _match_kernel(p, c, groups):
             elif has_duplicate(current_ids, current_offsets):
                 error = 4
 
-            # Only map entries use a sentinel. Every i32 bit pattern is a legal ID.
+            # Only map entries use a sentinel. Every ID bit pattern is a legal ID.
             for i in range(c):
                 current_to_previous[i] = -1
             for j in range(p):
@@ -141,10 +134,11 @@ def device_segmented_match(
     previous_extent,
     current_extent,
 ):
-    """Match (group, stable i32 ID) in two unsorted lists with independent extents.
+    """Match (group, stable ID) in two unsorted lists with independent extents.
 
-    Supply disjoint one-dimensional i32 ndarrays. Each offsets array includes
-    its terminal count. Each map has the capacity of its source list and holds
+    Use disjoint rank-one arrays. Both ID columns share i32, i64 or u64.
+    Other arrays are i32. Each offsets array includes its terminal count.
+    Each map has the capacity of its source list and holds
     global zero-based indices into the other list. Misses and tails are -1.
 
     Check status[0] before using the maps. Zero means success, including

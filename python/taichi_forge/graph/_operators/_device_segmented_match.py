@@ -62,7 +62,7 @@ class _MatchExecutable(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         return (
-            f"device-segmented-match:v1:{self._backend}:i32:"
+            f"device-segmented-match:v1:{self._backend}:{s.previous_ids.dtype}:"
             f"{s.previous_extent.capacity}:{s.current_extent.capacity}:{s.previous_offsets.shape[0]-1}"
         )
 
@@ -71,7 +71,7 @@ class _MatchExecutable(RetainedKernelExecutable):
         s = self._source
         return dict(
             kind="device_segmented_match",
-            dtype="i32",
+            dtype=str(s.previous_ids.dtype),
             previous_capacity=s.previous_extent.capacity,
             current_capacity=s.current_extent.capacity,
             groups=s.previous_offsets.shape[0] - 1,

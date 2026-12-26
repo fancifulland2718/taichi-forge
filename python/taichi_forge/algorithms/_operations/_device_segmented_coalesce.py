@@ -43,7 +43,12 @@ def prepare_coalesce(
         input_state=extent.state,
         output_state=output_extent.state,
     )
-    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "sums"}, allow_integer=True)
+    dtype = check_sparse_arrays(
+        arrays,
+        arrays.keys() - {"ids", "unique_ids", "values", "sums"},
+        allow_integer=True,
+        id_names=("ids", "unique_ids"),
+    )
     n, m = extent.capacity, output_extent.capacity
     groups = int(offsets.shape[0]) - 1
     if n <= 0 or any(a.shape != (n,) for a in (ids, values, inverse)):
@@ -54,22 +59,23 @@ def prepare_coalesce(
         raise ValueError("Both offsets arrays must have the same length in [2, 2^31-1]")
     if status.shape != (1,):
         raise ValueError("status must have length one")
-    return _coalesce_kernel(dtype, n, m, groups), arrays
+    return _coalesce_kernel(ids.dtype, dtype, n, m, groups), arrays
 
 
 @lru_cache(maxsize=128)
-def _coalesce_kernel(dtype, n, m, groups):
+def _coalesce_kernel(id_type, dtype, n, m, groups):
     vector = ti.types.ndarray(ti.i32, 1)
+    identifier = ti.types.ndarray(id_type, 1)
     payload = ti.types.ndarray(dtype, 1)
 
     nonfinite, _ = sparse_float_checks(dtype)
 
     @ti.kernel
     def coalesce(
-        ids: vector,
+        ids: identifier,
         offsets: vector,
         values: payload,
-        unique_ids: vector,
+        unique_ids: identifier,
         output_offsets: vector,
         counts: vector,
         sums: payload,
@@ -153,12 +159,13 @@ def device_segmented_coalesce(
     extent,
     output_extent,
 ):
-    """Combine contributions by (group, i32 ID), in order of first occurrence.
+    """Combine contributions by (group, ID), in order of first occurrence.
 
     Use disjoint rank-one scalar ndarrays. Both offsets include the terminal
-    count. IDs, counts, offsets, inverse and status are i32. Values and sums
-    share a dtype. Integer sums wrap at 32 bits. Float sums accumulate in
-    input order in f32 or f64, rejecting nonfinite inputs and partial sums.
+    count. Both ID columns share i32, i64 or u64. Counts, offsets, inverse
+    and status remain i32. Values and sums share a dtype. Integer sums wrap
+    at 32 bits. Float sums accumulate in input order in f32 or f64,
+    rejecting nonfinite inputs and partial sums.
 
     Each active inverse entry indexes the global output prefix. Its tail
     is -1. Unique ID, count and sum tails are zero. Check status[0] for
