@@ -77,8 +77,8 @@ Forge 0.7.3 在生成 SPIR-V 时检查操作数类型。双精度要求设备支
 | Kernel functions / 内核函数 | f32 | f64 |
 | --- | --- | --- |
 | `ti.sqrt`, `ti.floor` | Supported / 支持 | Supported with device FP64 / 需要设备支持 |
-| `ti.sin`, `ti.cos`, `ti.tan`, `ti.asin`, `ti.acos`, `ti.atan2` | Supported / 支持 | Compile error / 编译时报错 |
-| `ti.exp`, `ti.log` | Supported / 支持 | Device f64 arithmetic / 设备端双精度算术 |
+| `ti.tan`, `ti.asin`, `ti.acos` | Supported / 支持 | Compile error / 编译时报错 |
+| `ti.exp`, `ti.log`, `ti.sin`, `ti.cos`, `ti.atan2` | Supported / 支持 | Device f64 arithmetic / 设备端双精度算术 |
 
 For explicit f64, `ti.exp` and `ti.log` use range reduction and polynomials
 in both math modes. Use `fast_math=False` for accuracy checks. The default
@@ -90,15 +90,24 @@ negative infinity, and negative inputs yield NaN. Both operations propagate
 NaNs without promising a particular payload. See the
 [precision and replay checks](vulkan_atomic_compatibility.zh.md#指数与自然对数).
 
-For example, `Vulkan GLSL.std.450 Atan2 does not support f64 operands`
+Explicit f64 `ti.atan2(y, x)` returns radians in [−π, π]. The sign of y
+selects the side of the negative real axis, including signed zero. For
+finite f64 angles, `ti.sin` and `ti.cos` use Payne–Hanek reduction. They
+return NaN for nonfinite angles. Use `fast_math=False` for comparisons.
+The [direction example](../../python/taichi_forge/examples/graph/direction.py)
+computes fourfold anisotropy and its angular derivative on the device.
+See [input ranges and replay](vulkan_atomic_compatibility.zh.md#方向角与正余弦)
+for signed zeros, infinities and subnormal handling.
+
+For example, `Vulkan GLSL.std.450 Tan does not support f64 operands`
 identifies a code generation limit. Forge keeps the requested precision.
-Use CPU or CUDA for double-precision trigonometric functions in the table.
+Use CPU or CUDA for double-precision tangent, arcsine and arccosine.
 An explicit cast to f32 is appropriate only after checking the input range
 and error budget. The 3×3 symmetric solver `ti.sym_eig` uses Jacobi rotations
 and no longer depends on these trigonometric functions.
 
-若看到 `Vulkan GLSL.std.450 Atan2 does not support f64 operands`，说明当前
-代码生成路径不支持该组合。Forge 不会自动降低精度。需要表中三角函数的
+若看到 `Vulkan GLSL.std.450 Tan does not support f64 operands`，说明当前
+代码生成路径不支持该组合。Forge 不会自动降低精度。需要正切、反正弦或反余弦的
 双精度结果时可选择 CPU 或 CUDA。显式转换到 f32 前应核对输入范围与误差预算。
 三阶实对称矩阵的 `ti.sym_eig` 使用 Jacobi 旋转，已消除对这些三角函数的依赖。
 

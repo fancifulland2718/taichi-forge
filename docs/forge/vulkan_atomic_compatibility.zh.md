@@ -47,13 +47,49 @@ f64 存储缓冲，原生共享浮点原子路线也需要 `spirv_has_float64` �
 | 调用 | CPU x64 | Vulkan |
 | --- | --- | --- |
 | `sqrt`、`floor` | 支持 | 需 shaderFloat64 |
-| `exp`、`log` | 支持 | 需 shaderFloat64，当前 f64 数组存储另需 shaderInt64 |
-| `atan2`、`sin`、`cos`、`tan`、`asin`、`acos` | 支持 | 当前 GLSL.std.450 路径最高支持 f32，显式 f64 在编译时报告不支持 |
+| `exp`、`log`、`atan2`、`sin`、`cos` | 支持 | 需 shaderFloat64，当前 f64 数组存储另需 shaderInt64 |
+| `tan`、`asin`、`acos` | 支持 | 当前 GLSL.std.450 路径最高支持 f32，显式 f64 在编译时报告不支持 |
 
 `default_fp` 和 `fast_math` 均不能开启缺失的双精度实现。需要双精度时可把有关
 计算放在 CPU 后端。仅当输入域与误差预算允许时才显式转换为 f32，并在目标驱动上
 核对结果。将结果转回 f64 无法恢复中间精度。尤其需单独验证 `asin`、`acos`，
 不同驱动的误差可能超过 1e−5。
+
+### 方向角与正余弦
+
+使用 `ti.atan2(gy, gx)`，第一个参数是纵分量，第二个是横分量，返回 [−π, π]
+的弧度。即使默认浮点为 f32，显式 f64 输入也按双精度计算。以
+`fast_math=False` 为精度基准。默认模式使用同一实现，周围表达式仍可被优化。
+`ti.sin(r)` 和 `ti.cos(r)` 独立接受弧度，无需先调用方向角函数。
+
+[示例](../../python/taichi_forge/examples/graph/direction.py)先计算方向角与独立
+输入的正余弦，再用 θ 算 φ = 4(θ − α)、系数 1 + cos(φ)/8 和角导数 −sin(φ)/2。
+当 (gy, gx) = (3, −4)、α = 0 时，后两项约为 0.8946 和 0.2688。Vulkan 数组
+计划同时声明 `spirv_has_float64` 和 `spirv_has_int64`。仅做 f64 标量计算并写
+i32 判断结果时无需后者。两者均无需双精度原子加法。
+
+```shell
+python -m taichi_forge.examples.graph.direction --arch vulkan --archive direction.tcm
+python tests/python/aot/graph/aot_direction_probe.py vulkan direction.tcm
+```
+
+第二步只需 Runtime 和标准库。可设置测试进程的 `TI_TEST_VULKAN_DEVICE_INDEX`
+重放同一 Vulkan 归档。四象限、负实轴两侧、分量共同缩放 2⁵⁰⁰ 或 2⁻⁵⁰⁰、
+π/2 ± 2⁻³³ 和 2⁴⁰ + 0.125 弧度等样例的绝对误差低于 1e−12。
+
+- 方向角取较小与较大分量的绝对值之比，再还原象限。保留符号位时，
+  atan2(±0, +0) 为 ±0，atan2(±0, −0) 为 ±π，负实轴两侧按纵分量的符号区分。
+  非零纵分量配零横分量得到 ±π/2。单个无穷分量按轴方向取极限，两个无穷
+  分量按各自符号取对角方向。任一输入为 NaN 则返回 NaN。
+- 正余弦对有限 binary64 输入按指数选取 2/π 的一段做 Payne–Hanek 规约，
+  只将有限的局部象限计数转为整数。已检查最大有限值等代表输入。sin(±0)
+  保留输入零的符号，cos(±0) 为 1。无穷或 NaN 输入返回 NaN。输入自身已
+  舍入的相位无法恢复。该验证不保证全域正确舍入或跨设备逐位一致。
+- 两个极小分量会先共同放大，原始位仍在时可处理次正规输入。上游已冲零
+  的分量无法恢复，次正规结果也可能受设备冲零影响。复查缩放时可用
+  atan2(2⁻⁵⁰⁰, 2⁵¹⁴)，结果约为 5.696189077778436e−306。曾观察到过度缩小
+  两个分量会使分子提前归零。复查规约时可用最接近 π 的 binary64 值，
+  先将负余角的低位取补再合成，可避免相消损失。
 
 ### 指数与自然对数
 
