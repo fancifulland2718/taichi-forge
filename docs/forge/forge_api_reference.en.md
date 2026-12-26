@@ -3462,7 +3462,7 @@ is unchanged.
 Dense Field-specific layouts, lifetime, concurrency, AD, and backend behavior
 are documented in [Dense Field Graph](dense_field_graph.en.md).
 
-### `GraphBuilder.reduce(values, output, *, count, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
+### `GraphBuilder.reduce(values, output, *, count, capacity=None, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
 
 Reduce the first `count` elements of `values` into `output[0]`. Each replay
 overwrites this element. A later dispatch can read it on the same device.
@@ -3475,9 +3475,43 @@ builder.reduce(values, peak, count=67, op="max")
 graph = builder.compile()
 ```
 
-- CPU, CUDA and Vulkan support `sum`, `min` and `max`. Use disjoint rank-one scalar arrays with matching `i32`, `u32`, `f32`, `i64`, `u64` or `f64` elements and a fixed count in `[1, 2**31 - 1]`. Vulkan needs the corresponding 64-bit shader capability. Floating-point 64-bit extrema also need shaderInt64 for bit comparisons.
+- CPU, CUDA and Vulkan support `sum`, `min` and `max`. Use disjoint rank-one scalar arrays with matching `i32`, `u32`, `f32`, `i64`, `u64` or `f64` elements. A fixed count must be in `[1, 2**31 - 1]`. Vulkan needs the corresponding 64-bit shader capability. Floating-point 64-bit extrema also need shaderInt64 for bit comparisons.
 - Integer sums wrap at the element width. Floating sums allow reassociation and require explicit finite, nonnegative absolute and relative tolerances, at least one positive. Other operations require zero or omitted tolerances.
-- Floating extrema ignore NaNs when any number is present, return NaN for all-NaN input and order negative zero below positive zero. CUDA retains its specialized i32 and f32 sum recipes. The portable path uses disjoint stripes and a Graph-owned intermediate for counts above 32.
+- Floating extrema ignore NaNs when any number is present, return NaN for all-NaN input and order negative zero below positive zero. For fixed counts CUDA retains its specialized i32 and f32 sum recipes. The portable path uses disjoint stripes and a Graph-owned intermediate for counts above 32.
+
+#### Reduce a variable prefix
+
+Reuse the two array symbols above and supply a public i32 scalar. A preceding
+dispatch is optional. Allocate at least `capacity` inputs and one element per
+output. The count and array names must be distinct.
+
+```python
+n = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "n", ti.i32)
+winner = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "winner", ti.i32, ndim=1)
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, peak, count=n, capacity=65, op="max", indices=winner)
+graph = builder.compile()
+```
+
+For a positive i32 capacity, every submission clamps the signed i32 count to
+`[0, capacity]` once. All reductions, `dispatch_bounded` and ordinary
+dispatches using that name see the same value. Conflicting capacities fail.
+Shorter prefixes never read the old tail. Ties select the smallest original
+index. Check the index before gathering. Empty sums write zero. Empty extrema
+write NaN for floats or the largest (min) or smallest (max) representable
+integer. Empty or all-NaN extrema write index −1.
+
+The CPU folds in order. CUDA and Vulkan use one 64-lane workgroup per
+reduction and combine only live stripes. The kernel runs even for zero
+elements, with no persistent scratch. Vulkan f64 arrays require both
+shaderFloat64 and shaderInt64. This path makes no throughput guarantee.
+
+Use `Module.add_execution_plan` for a flat graph with public buffers. Plan
+version 30 retains the existing `bounded_count` guard. Raw `add_graph`
+cannot preserve it. The [example](../../python/taichi_forge/examples/graph/prefix_reduction.py)
+transforms the prefix, computes the sum and both extrema, then reads the winning
+attribute on device. The [Runtime consumer](../../tests/python/aot/graph/aot_prefix_reduction_probe.py)
+prepares fixed bindings and a second instance with `mutable_parameters=("n", "gain")`.
 
 #### Locate extrema and gather properties
 

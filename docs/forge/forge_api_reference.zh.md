@@ -2857,7 +2857,7 @@ Windows CPU、CUDA、Vulkan 的独立原生部署测试覆盖 f32 标量/vector/
 Dense Field 专属 layout、生命周期、并发、AD 与后端行为见
 [Dense Field Graph](dense_field_graph.zh.md)。
 
-### `GraphBuilder.reduce(values, output, *, count, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
+### `GraphBuilder.reduce(values, output, *, count, capacity=None, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
 
 将 `values` 的前 `count` 项归约到 `output[0]`。每次重放都会覆盖这一项，后续 dispatch 可以直接在设备上读取结果。
 
@@ -2871,7 +2871,37 @@ graph = builder.compile()
 
 - CPU、CUDA 和 Vulkan 支持 `sum`、`min`、`max`。输入与输出须为存储不重叠的一维标量数组，使用相同的 `i32`、`u32`、`f32`、`i64`、`u64` 或 `f64` 类型。固定数量须在 `[1, 2**31 - 1]` 内。Vulkan 的 64 位运算需要对应的着色器能力，f64 极值还需要 shaderInt64 做位比较。
 - 整数求和按元素位宽回绕。浮点求和允许改变加法顺序，需要显式给出非负且有限的绝对和相对容差，至少一项为正。其他操作的容差须省略或为零。
-- 浮点极值优先选择数值，全部为 NaN 时返回 NaN，负零排在正零之前。CUDA 保留 i32 和 f32 求和专用方案。通用路径按步长分组，数量超过 32 时用 Graph 私有工作区保存各组结果。
+- 浮点极值优先选择数值，全部为 NaN 时返回 NaN，负零排在正零之前。固定数量下 CUDA 保留 i32 和 f32 求和专用方案。通用路径按步长分组，数量超过 32 时用 Graph 私有工作区保存各组结果。
+
+#### 归约变长前缀
+
+沿用上例的两个数组符号，加一个公开的 i32 标量就能直接归约，也可先在图内计算输入。
+输入数组长度至少为 `capacity`，每个输出至少有一个元素。计数和各个数组须使用不同的名称。
+
+```python
+n = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "n", ti.i32)
+winner = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "winner", ti.i32, ndim=1)
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, peak, count=n, capacity=65, op="max", indices=winner)
+graph = builder.compile()
+```
+
+容量须为 i32 范围内的正整数。每次提交将 i32 计数钳制到 `[0, capacity]`，
+同名的归约、`dispatch_bounded` 和普通派发共用这一个值。容量冲突会被拒绝。
+缩短后无需清理尾部。极值并列时选最小原下标，下游读取属性前应先检查下标。
+空批求和写 0，浮点极值写 NaN，整数最小值归约写类型上界，最大值归约写类型下界。
+空批或全部为 NaN 的极值下标为 −1。
+
+CPU 顺序折叠。CUDA 和 Vulkan 每次归约使用一个 64 线程工作组，按步长分组后只合并有效组。
+空批也执行内核，无需跨次保留临时数组。Vulkan 的 f64 数组同时需要 shaderFloat64 和
+shaderInt64。这里不承诺吞吐率。
+
+使用公开数组的平坦图可通过 `Module.add_execution_plan` 导出。执行计划沿用版本 30 的
+`bounded_count` 约束，`add_graph` 无法保留约束，会拒绝导出。
+[构图示例](../../python/taichi_forge/examples/graph/prefix_reduction.py)先变换前缀，
+再求和、定位两个极值并在设备上读取获选对象的属性。
+[独立 Runtime 示例](../../tests/python/aot/graph/aot_prefix_reduction_probe.py)
+同时演示固定准备和用 `mutable_parameters=("n", "gain")` 更新长度与系数。
 
 #### 定位极值并读取属性
 
