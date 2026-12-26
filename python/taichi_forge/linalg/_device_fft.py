@@ -43,18 +43,30 @@ def prepare_device_fft(src, dst, workspace, transform, direction, output_scale, 
         raise ValueError(f"{transform} requires direction={natural!r}")
     if isinstance(output_scale, bool) or not isinstance(output_scale, Real):
         raise TypeError("output_scale must be a real number")
-    try:
-        scale = struct.unpack("f", struct.pack("f", float(output_scale)))[0]
-    except OverflowError as exc:
-        raise ValueError("output_scale exceeds f32 range") from exc
-    if not math.isfinite(scale) or (output_scale != 0 and abs(scale) < 2**-126):
-        raise ValueError("output_scale must be zero or round to a finite normal f32")
 
     arrays = dict(src=src, dst=dst, workspace=workspace)
     for name, buf in arrays.items():
-        if not isinstance(buf, ScalarNdarray) or buf.dtype != ti.f32:
-            raise TypeError(f"{name} must be an f32 scalar ndarray")
+        if not isinstance(buf, ScalarNdarray) or buf.dtype not in (ti.f32, ti.f64):
+            raise TypeError(f"{name} must be an f32 or f64 scalar ndarray")
         buf._check_runtime()
+        if buf.dtype != src.dtype:
+            raise TypeError("src, dst and workspace must have the same dtype (f32 or f64)")
+    dtype = src.dtype
+    if dtype == ti.f64 and ti.cfg.arch == ti.vulkan:
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
+            raise TaichiRuntimeError("Vulkan f64 device_fft requires shaderFloat64 and shaderInt64")
+
+    try:
+        scale = float(output_scale)
+        if dtype == ti.f32:
+            scale = struct.unpack("f", struct.pack("f", scale))[0]
+    except OverflowError as exc:
+        raise ValueError(f"output_scale exceeds {dtype} range") from exc
+    minimum = 2**-126 if dtype == ti.f32 else 2**-1022
+    if not math.isfinite(scale) or (output_scale != 0 and abs(scale) < minimum):
+        raise ValueError(f"output_scale must be zero or round to a finite normal {dtype}")
+
     for a, b in combinations(arrays, 2):
         if _same_ndarray_storage(arrays[a], arrays[b]):
             raise ValueError(f"{a} and {b} must not alias")
@@ -69,18 +81,28 @@ def prepare_device_fft(src, dst, workspace, transform, direction, output_scale, 
     if batch < 1:
         raise ValueError("device_fft requires a positive batch")
     factors = tuple(_radices(size) for size in spatial)
-    if math.prod(shape) * 4 > 0x7FFFFFFF:
+    itemsize = 4 if dtype == ti.f32 else 8
+    if math.prod(shape) * itemsize > 0x7FFFFFFF:
         raise ValueError("workspace exceeds the portable signed 32-bit byte range")
     real = shape[:-1]
     spectrum = (*shape[:-2], shape[-2] // 2 + 1, 2)
     expected = {"c2c": (shape, shape), "r2c": (real, spectrum), "c2r": (spectrum, real)}[transform]
     if (src.shape, dst.shape) != expected:
         raise ValueError(f"{transform} expects source and destination shapes {expected}")
-    return _fft_kernel(shape, factors, transform, direction, scale), arrays, direction, scale
+    kernel = _fft_kernel(shape, factors, transform, direction, dtype, scale.hex())
+    return kernel, arrays, direction, scale
 
 
 @lru_cache(maxsize=128)
-def _fft_kernel(shape, factors, transform, direction, scale):
+def _fft_kernel(shape, factors, transform, direction, dtype, scale_hex):
+    scale = float.fromhex(scale_hex)
+    tolerance = 1e-5 if dtype == ti.f32 else 1e-12
+    # Exact IEEE masks distinguish signed zero from subnormal endpoint data.
+    if dtype == ti.f64:
+        bits, mask, infinity, nan = ti.i64, 0x7FFFFFFFFFFFFFFF, 0x7FF0000000000000, 0x7FF8000000000000
+    else:
+        bits, mask, infinity, nan = ti.i32, 0x7FFFFFFF, 0x7F800000, 0x7FC00000
+
     # Linear indices enumerate all signals. Each butterfly stays inside one
     # axis of one signal. The optional leading batch never has a stage.
     spatial_rank = len(factors)
@@ -100,9 +122,9 @@ def _fft_kernel(shape, factors, transform, direction, scale):
     stored = n // 2 + 1 if real_input else n
     sign = -1.0 if direction == "forward" else 1.0
     rank = len(shape)
-    src_type = ti.types.ndarray(ti.f32, rank - int(real_input))
-    dst_type = ti.types.ndarray(ti.f32, rank - int(real_output))
-    scratch_type = ti.types.ndarray(ti.f32, rank)
+    src_type = ti.types.ndarray(dtype, rank - int(real_input))
+    dst_type = ti.types.ndarray(dtype, rank - int(real_output))
+    scratch_type = ti.types.ndarray(dtype, rank)
 
     @ti.func
     def index(row, j):
@@ -136,7 +158,7 @@ def _fft_kernel(shape, factors, transform, direction, scale):
 
     @ti.func
     def mismatch(a, b):
-        bound = ti.f32(1e-5) * ti.max(ti.f32(1.0), ti.max(ti.abs(a), ti.abs(b)))
+        bound = dtype(tolerance) * ti.max(dtype(1.0), ti.max(ti.abs(a), ti.abs(b)))
         return ti.abs(a - b) > bound
 
     @ti.func
@@ -144,12 +166,12 @@ def _fft_kernel(shape, factors, transform, direction, scale):
         other = mirror(row)
         re, im = read_pair(src, row, j)
         peer_re, peer_im = read_pair(src, other, j)
-        bad = (ti.bit_cast(re, ti.i32) & 0x7FFFFFFF) >= 0x7F800000 or (
-            ti.bit_cast(im, ti.i32) & 0x7FFFFFFF
-        ) >= 0x7F800000
+        re_bits = ti.bit_cast(re, bits) & bits(mask)
+        im_bits = ti.bit_cast(im, bits) & bits(mask)
+        bad = re_bits >= bits(infinity) or im_bits >= bits(infinity)
         if row == other:
             # Both signs of zero are valid. Do not flush subnormals to zero.
-            bad = bad or (ti.bit_cast(im, ti.i32) & 0x7FFFFFFF) != 0
+            bad = bad or im_bits != bits(0)
         else:
             bad = bad or mismatch(re, peer_re) or mismatch(im, -peer_im)
         return bad
@@ -158,13 +180,13 @@ def _fft_kernel(shape, factors, transform, direction, scale):
     def odd_butterfly(work: ti.template(), left, k, delta: ti.template(), span: ti.template(), radix: ti.template()):
         # Bounded radix (3, 5 or 7). Read every lane before reusing its
         # storage. The stage twiddle depends on k, the small roots do not.
-        xr = ti.Vector.zero(ti.f32, radix)
-        xi = ti.Vector.zero(ti.f32, radix)
+        xr = ti.Vector.zero(dtype, radix)
+        xi = ti.Vector.zero(dtype, radix)
         for q in ti.static(range(radix)):
             point = left + q * delta
             re, im = read_pair(work, point // n, point % n)
             if ti.static(q > 0 and span > 1):
-                angle = ti.f32(sign * 2 * math.pi * q / (span * radix)) * ti.cast(k, ti.f32)
+                angle = dtype(ti.static(sign * 2 * math.pi * q / (span * radix))) * ti.cast(k, dtype)
                 c, s = ti.cos(angle), ti.sin(angle)
                 re, im = re * c - im * s, re * s + im * c
             xr[q], xi[q] = re, im
@@ -179,11 +201,11 @@ def _fft_kernel(shape, factors, transform, direction, scale):
         # and have opposite sine terms, even for complex-valued inputs.
         for p in ti.static(range(1, (radix + 1) // 2)):
             cr, ci = xr[0], xi[0]
-            sr, si = ti.f32(0.0), ti.f32(0.0)
+            sr, si = dtype(0.0), dtype(0.0)
             for q in ti.static(range(1, (radix + 1) // 2)):
                 angle = ti.static(sign * 2 * math.pi * ((p * q) % radix) / radix)
-                c = ti.f32(ti.static(math.cos(angle)))
-                s = ti.f32(ti.static(math.sin(angle)))
+                c = dtype(ti.static(math.cos(angle)))
+                s = dtype(ti.static(math.sin(angle)))
                 cr += c * (xr[q] + xr[radix - q])
                 ci += c * (xi[q] + xi[radix - q])
                 sr -= s * (xi[q] - xi[radix - q])
@@ -207,7 +229,7 @@ def _fft_kernel(shape, factors, transform, direction, scale):
                     rev = rev * base + remaining % base
                     remaining = remaining // base
                 target += (rev - k) * strides[d]
-            re, im = ti.f32(0.0), ti.f32(0.0)
+            re, im = dtype(0.0), dtype(0.0)
             if ti.static(real_input):
                 re = src[index(row, j)]
             elif ti.static(real_output):
@@ -233,10 +255,10 @@ def _fft_kernel(shape, factors, transform, direction, scale):
                     right = left + delta
                     ar, ai = read_pair(workspace, left // n, left % n)
                     br, bi = read_pair(workspace, right // n, right % n)
-                    angle = ti.f32(sign * math.pi / span) * ti.cast(k, ti.f32)
+                    angle = dtype(ti.static(sign * math.pi / span)) * ti.cast(k, dtype)
                     c, s = ti.cos(angle), ti.sin(angle)
                     if 2 * k == span:
-                        c, s = ti.f32(0.0), ti.f32(sign)
+                        c, s = dtype(0.0), dtype(sign)
                     tr, tj = br * c - bi * s, br * s + bi * c
                     write_pair(workspace, left // n, left % n, ar + tr, ai + tj)
                     write_pair(workspace, right // n, right % n, ar - tr, ai - tj)
@@ -247,7 +269,7 @@ def _fft_kernel(shape, factors, transform, direction, scale):
             row, j = flat // stored, flat % stored
             re, im = read_pair(workspace, row, j)
             if ti.static(real_output):
-                dst[index(row, j)] = re * ti.f32(scale)
+                dst[index(row, j)] = re * dtype(scale)
             else:
                 if ti.static(real_input):
                     if j == 0 or (ti.static(has_nyquist) and j == n // 2):
@@ -255,11 +277,11 @@ def _fft_kernel(shape, factors, transform, direction, scale):
                         # exact symmetry even when roundoff differs by bin.
                         other = mirror(row)
                         if row == other:
-                            im = ti.f32(0.0)
+                            im = dtype(0.0)
                         elif row > other:
                             re, im = read_pair(workspace, other, j)
                             im = -im
-                write_pair(dst, row, j, re * ti.f32(scale), im * ti.f32(scale))
+                write_pair(dst, row, j, re * dtype(scale), im * dtype(scale))
 
         if ti.static(real_output):
             # Validate the stored boundary planes once per signal, after
@@ -275,7 +297,7 @@ def _fft_kernel(shape, factors, transform, direction, scale):
                             bad = True
                 if bad:
                     for point in range(points):
-                        dst[index(b * rows + point // n, point % n)] = ti.bit_cast(ti.i32(0x7FC00000), ti.f32)
+                        dst[index(b * rows + point // n, point % n)] = ti.bit_cast(bits(nan), dtype)
 
     return fft
 
@@ -283,7 +305,9 @@ def _fft_kernel(shape, factors, transform, direction, scale):
 def device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1):
     """Run an out-of-place 1D, 2D or 3D mixed-radix FFT on CPU, CUDA or Vulkan.
 
-    Use disjoint f32 scalar ndarrays. Workspace and full complex signals
+    Use disjoint scalar ndarrays of one dtype (f32 or f64). On Vulkan,
+    f64 arrays require shaderFloat64 and shaderInt64. Use fast_math=False
+    for double precision checks. Workspace and full complex signals
     have spatial_rank spatial axes followed by a (real, imaginary) pair.
     Spatial extents must be >= 2 with prime factors drawn from 2, 3, 5, 7.
     An optional leading batch is independent. The default spatial_rank=1 preserves batched 1D calls.
@@ -296,7 +320,8 @@ def device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_s
     volume once for a round trip. Use finite inputs. C2R requires conjugate
     pairs at zero and, only for even N, N/2 on the last axis. The last
     stored bin for odd N may be complex. Self-conjugate bins must be
-    real. Other pairs allow 1e-5 times max(1, both magnitudes) per component.
+    real. Other pairs allow 1e-5 (f32) or 1e-12 (f64) times the larger
+    of one and the two component magnitudes, separately for real and imaginary.
     Invalid boundary data produces NaNs for that batch member.
 
     Keep all arrays live through completion. Reuse workspace only in order.

@@ -8,8 +8,8 @@ import taichi_forge as ti
 from tests import test_utils
 
 
-def _pair(x):
-    return np.stack((x.real, x.imag), axis=-1).astype(np.float32)
+def _pair(x, dtype=np.float32):
+    return np.stack((x.real, x.imag), axis=-1).astype(dtype)
 
 
 def _buf(*shape):
@@ -17,8 +17,11 @@ def _buf(*shape):
 
 
 def _run_cases(cases, workspace_shape, **options):
-    src, dst = _buf(*cases[0][0].shape), _buf(*cases[0][1].shape)
-    workspace = _buf(*workspace_shape)
+    double = cases[0][0].dtype == np.float64
+    dtype = ti.f64 if double else ti.f32
+    tol = 1e-12 if double else 2e-5
+    src, dst = (ti.ndarray(dtype, a.shape) for a in cases[0])
+    workspace = ti.ndarray(dtype, workspace_shape)
     builder = ti.graph.GraphBuilder()
     builder.device_fft(src, dst, workspace, **options)
     with closing(builder.compile()) as graph:
@@ -35,7 +38,7 @@ def _run_cases(cases, workspace_shape, **options):
                     graph.submit(bound).wait()
                 np.testing.assert_array_equal(src.to_numpy(), host)
                 result = dst.to_numpy()
-                np.testing.assert_allclose(result, expected, rtol=2e-5, atol=2e-5, equal_nan=True)
+                np.testing.assert_allclose(result, expected, rtol=tol, atol=tol, equal_nan=True)
                 if options.get("transform") == "r2c":
                     rank = options.get("spatial_rank", 1)
                     boundaries = (0, -1) if workspace_shape[-2] % 2 == 0 else (0,)
@@ -287,3 +290,111 @@ def test_device_fft_odd_boundary():
         transform="c2r",
         output_scale=1 / 35,
     )
+
+
+def _require_double():
+    if ti.cfg.arch == ti.vulkan:
+        caps = ti.lang.impl.get_runtime().prog.get_device_caps()
+        if not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
+            pytest.skip("Vulkan f64 arrays need shaderFloat64 and shaderInt64")
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_device_fft_f64():
+    _require_double()
+    rng = np.random.default_rng(95)
+    for shape, rank in (((8,), 1), ((2, 9), 1), ((5, 6), 2), ((2, 2, 3, 7), 3)):
+        axes = tuple(range(-rank, 0))
+        work = (*shape, 2)
+        x = rng.uniform(-0.5, 0.5, shape)
+        z = x + 1j * rng.uniform(-0.5, 0.5, shape)
+        scale = 1 / int(np.prod(shape[-rank:]))
+        _run_cases([(_pair(z, np.float64), _pair(np.fft.fftn(z, axes=axes), np.float64))], work, spatial_rank=rank)
+        _run_cases(
+            [(_pair(z, np.float64), _pair(np.fft.ifftn(z, axes=axes), np.float64))],
+            work, spatial_rank=rank, direction="inverse", output_scale=scale,
+        )
+        half = _pair(np.fft.rfftn(x, axes=axes), np.float64)
+        _run_cases([(x, half)], work, spatial_rank=rank, transform="r2c")
+        _run_cases([(half, x)], work, spatial_rank=rank, transform="c2r", output_scale=scale)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_device_fft_f64_boundaries():
+    _require_double()
+    # Identical compact layout. Nyquist exists only for the even length.
+    for n in (6, 7):
+        half = np.zeros((2, 3, 4, 2), dtype=np.float64)
+        half[:, 1, 0] = [1, -2]
+        half[:, 2, 0] = [1, 2]
+        half[0, 0, -1, 1] = -0.0 if n == 6 else 1.5
+        half[1] *= 3
+        valid = np.fft.irfftn(half[..., 0] + 1j * half[..., 1], s=(3, n), axes=(-2, -1))
+        rounded = half.copy()
+        rounded[0, 2, 0, 1] += 1.5e-12
+        cases = [(half, valid), (rounded, valid)]
+        for pos, value in (
+            ((1, 0, 0), 1 + 2e-12),
+            ((2, 0, 1), 2 + 3e-12),
+            ((0, 0, 1), float.fromhex("0x1p-1074")),
+            ((1, 0, 0), np.inf),
+            ((2, 0, 1), np.nan),
+            ((0, -1 if n == 6 else 0, 1), 2**-60),
+        ):
+            bad, expected = half.copy(), valid.copy()
+            bad[(0, *pos)] = value
+            expected[0] = np.nan
+            cases.append((bad, expected))
+        cases.append((half, valid))
+        _run_cases(cases, (2, 3, n, 2), spatial_rank=2, transform="c2r", output_scale=1 / (3 * n))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_device_fft_f64_plans():
+    _require_double()
+    plans = set()
+    for dtype, scale in ((ti.f32, 1), (ti.f64, 1), (ti.f64, 1 + 2**-33), (ti.f64, 2**-200), (ti.f64, 2**200)):
+        src, dst, work = (ti.ndarray(dtype, (4, 2)) for _ in range(3))
+        src.fill(0)
+        src[0, 0] = 1
+        dst.fill(42)
+        work.fill(23)
+        with closing(ti.graph.GraphBuilder().device_fft(src, dst, work, output_scale=scale).compile()) as graph:
+            bound = graph.bind({})
+            node = graph._spec.nodes[0].executable
+            assert node.debug_info["dtype"] == str(dtype)
+            plans.add(node.graph_physical_plan_id)
+            assert np.all(dst.to_numpy() == 42) and np.all(work.to_numpy() == 23)
+            graph.submit(bound).wait()
+            np.testing.assert_array_equal(dst.to_numpy()[:, 0], float(scale))
+    assert len(plans) == 5
+
+
+@test_utils.test(arch=ti.cpu, default_fp=ti.f32, fast_math=False, offline_cache=False)
+def test_device_fft_f64_contract():
+    src, dst, work = (ti.ndarray(ti.f64, (4, 2)) for _ in range(3))
+    other = _buf(4, 2)
+    for buf in (src, dst, work, other):
+        buf.fill(23)
+    for fft in (ti.linalg.device_fft, ti.graph.GraphBuilder().device_fft):
+        for args in ((src, dst, other), (src, other, work), (other, dst, work)):
+            with pytest.raises(TypeError, match="same dtype"):
+                fft(*args)
+        for args in ((src, dst, src), (src, dst, dst), (src, src, work)):
+            with pytest.raises(ValueError, match="alias"):
+                fft(*args)
+        for scale in (np.nan, np.inf, -np.inf, 2**1024, 2**-1023):
+            with pytest.raises(ValueError, match="output_scale"):
+                fft(src, dst, work, output_scale=scale)
+        with pytest.raises(ValueError, match="shapes"):
+            fft(src, dst, work, transform="r2c")
+        # Simulate the metadata at the byte limit without a 2 GiB allocation.
+        original = work.shape
+        try:
+            work.shape = (2**27, 2)
+            with pytest.raises(ValueError, match="byte range"):
+                fft(src, dst, work)
+        finally:
+            work.shape = original
+    for buf in (src, dst, work, other):
+        assert np.all(buf.to_numpy() == 23)
