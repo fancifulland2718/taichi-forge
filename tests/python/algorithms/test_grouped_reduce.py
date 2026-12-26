@@ -681,9 +681,9 @@ def test_experimental_grouped_reduce_vulkan_native_f64_invalid_and_special_keys(
 
 
 @test_utils.test(arch=[ti.cpu])
-def test_experimental_grouped_reduce_rejects_non_sum_op():
+def test_experimental_grouped_reduce_rejects_unknown_op():
     keys = ti.ndarray(ti.i32, shape=4)
     values = ti.ndarray(ti.i32, shape=4)
     output = ti.ndarray(ti.i32, shape=2)
     with pytest.raises(ValueError, match="grouped reduce op"):
-        ti.algorithms.experimental_grouped_reduce(keys, values, output, op="max")
+        ti.algorithms.experimental_grouped_reduce(keys, values, output, op="product")

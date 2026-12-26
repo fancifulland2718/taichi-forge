@@ -1914,12 +1914,16 @@ def _try_vulkan_grouped_reduce_staged(
 
 
 def experimental_grouped_reduce(
-    keys, values, output, *, op="sum", method="auto", workspace=None
+    keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None
 ):
     """Reduce values into fixed groups selected by ``keys``.
 
-    Invalid negative or out-of-range keys are ignored; empty groups produce
-    zero. Native ndarray paths support the standard scalar dtype set on CPU and
+    Ignore negative or out-of-range keys. With min/max and method="auto",
+    rank-one scalar ndarrays accept an optional DeviceExtent and an optional
+    i32 index per group. Indices refer to the current input. Empty or all-NaN
+    groups get -1 and NaN (integer extrema use their reduction identity).
+
+    Empty sums produce zero. Native sum paths support the standard scalar dtype set on CPU and
     CUDA. Vulkan supports i32/u32 and f32 (native add or storage-buffer CAS),
     f64 with shader buffer float64 atomic add, and u64/i64 when the
     device exposes shader buffer int64 atomics; the explicit
@@ -1928,6 +1932,14 @@ def experimental_grouped_reduce(
     fallback stays in Forge kernels.
     """
 
+    if op in ("min", "max"):
+        from taichi_forge.graph._operators._aggregation import run_keyed_extrema
+
+        if method != "auto":
+            raise NotImplementedError("Grouped min/max require method='auto'")
+        return run_keyed_extrema(keys, values, output, op, indices, extent, workspace)
+    if indices is not None or extent is not None:
+        raise ValueError("Keyed indices and extent require min or max")
     _warn_cuda_toolkit_reference_method(method)
     ad_active = is_tape_active()
     method = native_autodiff_method(

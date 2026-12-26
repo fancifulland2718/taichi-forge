@@ -31,6 +31,7 @@ from taichi_forge.graph._native import (
 from taichi_forge.hardware._memory import make_memory_report
 from taichi_forge.lang import impl, ops, simt
 from taichi_forge.lang._ndarray import Ndarray
+from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang.kernel_impl import kernel
 from taichi_forge.lang.misc import loop_config
@@ -51,6 +52,83 @@ _SCHEMA_VERSION = 2
 _BLOCK_SHARED_DIM = 256
 _BLOCK_SHARED_MAX_GROUPS = 256
 _GENERATED_BLOCK_SHARED_KERNELS = {}
+
+
+def _optional_ports(count, groups, indexed, bounded):
+    ports = {}
+    if indexed:
+        ports["indices"] = dict(dtype="i32", shape=[groups], fixed_resource=True, tie="first_input", absent=-1)
+    if bounded:
+        ports["extent"] = dict(dtype="i32", shape=[2], fixed_resource=True, capacity=count, access="read")
+    return ports
+
+
+def _disjoint_pairs(arrays):
+    # Keys and values may share a read-only input. All other pairs
+    # (including the two-word producer state) must be independent.
+    for i, name in enumerate(arrays):
+        if name not in ("keys", "values"):
+            for earlier in tuple(arrays)[:i]:
+                yield earlier, name
+
+
+def _keyed_arrays(keys, values, output, op, indices, extent):
+    if is_tape_active() or is_fwd_mode_active():
+        raise TaichiRuntimeError("Graph keyed reduction does not support automatic differentiation")
+    if op not in ("sum", "min", "max"):
+        raise ValueError("Graph keyed reduction supports sum, min and max")
+    if op == "sum" and (indices is not None or extent is not None):
+        raise ValueError("Keyed indices and extent require min or max")
+    arrays = dict(keys=keys, values=values, output=output)
+    if indices is not None:
+        arrays["indices"] = indices
+    if extent is not None:
+        if not isinstance(extent, DeviceExtent):
+            raise TypeError("Keyed extent must be a DeviceExtent")
+        arrays["state"] = extent.state
+    views = {}
+    for name, array in arrays.items():
+        if not isinstance(array, Ndarray):
+            raise TaichiRuntimeError("Graph keyed aggregation requires plain 1D ndarrays")
+        array._check_runtime()
+        view = _primitive_view(array)
+        if view is None or not view.is_plain_ndarray or view.element_shape or len(array.shape) != 1:
+            raise TaichiRuntimeError("Graph keyed aggregation requires plain scalar 1D ndarrays")
+        views[name] = _primitive_view_descriptor_key(view)
+    _check_grouped_reduce_storage(keys, values, output, "auto")
+    if not all(0 < a.shape[0] <= 0x7FFFFFFF for a in (keys, output)):
+        raise ValueError("Keyed capacity and group count must fit a positive i32")
+    if extent is not None and extent.capacity != keys.shape[0]:
+        raise ValueError("DeviceExtent capacity must match the keyed input length")
+    if indices is not None:
+        if indices.dtype != i32:
+            raise TypeError("Keyed indices must have dtype i32")
+        if indices.shape != output.shape:
+            raise ValueError("Keyed indices must match the group count")
+    for left, right in _disjoint_pairs(arrays):
+        if views[left] == views[right]:
+            raise ValueError(f"Graph keyed aggregation {right} must not alias {left}")
+    return arrays
+
+
+def run_keyed_extrema(keys, values, output, op, indices, extent, workspace):
+    arrays = _keyed_arrays(keys, values, output, op, indices, extent)
+    reduction_backend(values.dtype, op)
+    count, groups = keys.shape[0], output.shape[0]
+    if workspace is None:
+        workspace = GroupedReduceWorkspace(max_items=count, max_groups=groups)
+    elif not isinstance(workspace, GroupedReduceWorkspace):
+        raise TypeError("workspace must be a GroupedReduceWorkspace instance or None.")
+    workspace.check_shape(count, groups)
+    clear, aggregate = keyed_kernels(
+        values.dtype, op, count, groups, indexed=indices is not None, bounded=extent is not None
+    )
+    if indices is None:
+        clear(output)
+    else:
+        clear(output, indices)
+    aggregate(*arrays.values())
+    return workspace
 
 
 def _generated_block_shared_kernels(dtype, count, num_groups):
@@ -166,10 +244,13 @@ class _GraphKeyedAggregationRecipeManifest:
             or (op != "sum" and semantics.get("empty_group") != identity)
         ):
             raise ValueError("keyed aggregation numerical contract is invalid")
+        ports = _optional_ports(semantics["count"], semantics["num_groups"], "indices" in semantics, "extent" in semantics)
+        if ports and (op == "sum" or strategy != _ORDERED_STRATEGY or any(semantics[k] != v for k, v in ports.items())):
+            raise ValueError("keyed aggregation extremum bindings are invalid")
         if strategy in (_ATOMIC_STRATEGY, _BLOCK_SHARED_STRATEGY):
             if dtype != "i32" or op != "sum":
                 raise ValueError("specialized CUDA aggregation requires i32 sum")
-        elif (strategy == _SCATTER_STRATEGY) != (dtype in ("i32", "u32")):
+        elif (strategy == _SCATTER_STRATEGY) != (not ports and dtype in ("i32", "u32")):
             raise ValueError("keyed aggregation dtype disagrees with its scatter strategy")
         workspace = payload.get("workspace")
         if not isinstance(workspace, dict):
@@ -272,33 +353,18 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
             if strategy == _BLOCK_SHARED_STRATEGY:
                 clear, aggregate = _generated_block_shared_kernels(source.values.dtype, source.count, source.num_groups)
             else:
-                clear, aggregate = keyed_kernels(source.values.dtype, source.operation, source.count, source.num_groups)
+                clear, aggregate = keyed_kernels(
+                    source.values.dtype, source.operation, source.count, source.num_groups,
+                    indexed="indices" in source.arrays, bounded=source.extent is not None,
+                )
             from taichi_forge.graph._graph import Arg, ArgKind, GraphBuilder
 
-            keys = Arg(ArgKind.NDARRAY, "keys", i32, ndim=1)
-            values = Arg(
-                ArgKind.NDARRAY,
-                "values",
-                source.values.dtype,
-                ndim=1,
-            )
-            output = Arg(
-                ArgKind.NDARRAY,
-                "output",
-                source.output.dtype,
-                ndim=1,
-            )
+            symbols = {name: Arg(ArgKind.NDARRAY, name, a.dtype, ndim=1) for name, a in source.arrays.items()}
             builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
-            builder.dispatch(clear, output)
-            builder.dispatch(aggregate, keys, values, output)
+            builder.dispatch(clear, *(symbols[name] for name in ("output", "indices") if name in symbols))
+            builder.dispatch(aggregate, *symbols.values())
             self._nested_graph = builder.compile()
-            self._nested_bindings = self._nested_graph.bind(
-                {
-                    "keys": source.keys,
-                    "values": source.values,
-                    "output": source.output,
-                }
-            )
+            self._nested_bindings = self._nested_graph.bind(source.arrays)
         self._plan = None
         self._program = None
         self._preparations = 0
@@ -310,6 +376,8 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
 
     @property
     def graph_physical_plan_id(self):
+        if "indices" in self._source.arrays or self._source.extent is not None:
+            return self._source.manifests()[0].recipe_id
         return f"graph-keyed-aggregation:{self._strategy}"
 
     def run(self):
@@ -339,10 +407,9 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
 
     def _export_aot(self, context):
         source = self._source
-        arrays = source.keys, source.values, source.output
-        keys, values, output = (context.retained_arrays.require(a) for a in arrays)
-        for name in dict.fromkeys((keys, values)):
-            context.binding_constraints.append(dict(kind="disjoint", left=name, right=output))
+        names = {key: context.retained_arrays.require(a) for key, a in source.arrays.items()}
+        for left, right in dict.fromkeys((names[a], names[b]) for a, b in _disjoint_pairs(names)):
+            context.binding_constraints.append(dict(kind="disjoint", left=left, right=right))
         if self._nested_graph is not None:
             context.bound_graph(self._nested_graph, self._nested_bindings)
             return
@@ -352,6 +419,7 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         from taichi_forge.algorithms._planning._primitive_definitions import GroupedReduceDefinition
         from taichi_forge.algorithms._planning._plans import _native_plan_request_matches
 
+        arrays = source.keys, source.values, source.output
         definition = GroupedReduceDefinition(source.count, source.num_groups, i32)
         semantic = definition.value_type, definition.op_id, source.count, source.num_groups
         if self._strategy != _ATOMIC_STRATEGY or (self._plan is not None and (
@@ -382,17 +450,7 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
 
     @property
     def graph_ir_node(self):
-        return NativeCallNode(
-            name="graph_keyed_aggregation",
-            effects=(
-                ResourceEffect("fixed_aggregation_keys", GraphAccess.READ),
-                ResourceEffect("fixed_aggregation_values", GraphAccess.READ),
-                ResourceEffect("fixed_aggregation_output", GraphAccess.WRITE),
-            ),
-            bindings=(),
-            temporaries=(),
-            opaque=True,
-        )
+        return self._source.semantic_root.children[0]
 
     @property
     def debug_info(self):
@@ -428,31 +486,19 @@ class _GraphKeyedAggregationNode(NativeGraphNode, FrozenNativeRecipeSource):
         return self.compile()
 
     def compile(self):
-        self._source.keys._check_runtime()
-        self._source.values._check_runtime()
-        self._source.output._check_runtime()
+        for array in self._source.arrays.values():
+            array._check_runtime()
+        if self._source.extent is not None:
+            self._source.extent._validate_current()
         return _GraphKeyedAggregationExecutable(self._source, self._strategy)
 
 
 class _GraphKeyedAggregationRecipeSource:
     """Frozen semantics and generated complete aggregation strategies."""
 
-    def __init__(self, keys, values, output, *, operation):
-        if is_tape_active() or is_fwd_mode_active():
-            raise TaichiRuntimeError("Graph keyed reduction does not support automatic differentiation")
-        if operation not in ("sum", "min", "max"):
-            raise ValueError("Graph keyed reduction supports sum, min and max")
-        _check_grouped_reduce_storage(keys, values, output, "auto")
-        arrays = keys, values, output
-        if not all(isinstance(item, Ndarray) for item in arrays):
-            raise TaichiRuntimeError("Graph keyed aggregation requires plain 1D ndarrays")
-        for item in arrays:
-            item._check_runtime()
-        views = tuple(_primitive_view(item) for item in arrays)
-        if not all(v is not None and v.is_plain_ndarray and not v.element_shape for v in views):
-            raise TaichiRuntimeError("Graph keyed aggregation requires plain scalar ndarrays")
-        if _primitive_view_descriptor_key(views[2]) in tuple(_primitive_view_descriptor_key(v) for v in views[:2]):
-            raise ValueError("Graph keyed aggregation output must not alias keys or values")
+    def __init__(self, keys, values, output, *, operation, indices=None, extent=None):
+        self.arrays = _keyed_arrays(keys, values, output, operation, indices, extent)
+        self.extent = extent
         self.backend = reduction_backend(values.dtype, operation)
         self.keys = keys
         self.values = values
@@ -477,6 +523,7 @@ class _GraphKeyedAggregationRecipeSource:
             "associativity": associativity,
             "determinism": determinism,
             **({"empty_group": identity} if self.operation != "sum" else {}),
+            **_optional_ports(self.count, self.num_groups, "indices" in self.arrays, self.extent is not None),
             "keys": {"dtype": "i32", "shape": [self.count], "fixed_resource": True},
             "values": {
                 "dtype": str(self.values.dtype),
@@ -496,10 +543,12 @@ class _GraphKeyedAggregationRecipeSource:
             (
                 NativeCallNode(
                     name="graph_keyed_aggregation",
-                    effects=(
-                        ResourceEffect("fixed_aggregation_keys", GraphAccess.READ),
-                        ResourceEffect("fixed_aggregation_values", GraphAccess.READ),
-                        ResourceEffect("fixed_aggregation_output", GraphAccess.WRITE),
+                    effects=tuple(
+                        ResourceEffect(
+                            "fixed_aggregation_" + name,
+                            GraphAccess.WRITE if name in ("output", "indices") else GraphAccess.READ,
+                        )
+                        for name in self.arrays
                     ),
                     bindings=(),
                     temporaries=(),
@@ -522,7 +571,8 @@ class _GraphKeyedAggregationRecipeSource:
             if self.num_groups <= _BLOCK_SHARED_MAX_GROUPS and self.count <= 2**31 - _BLOCK_SHARED_DIM:
                 strategies.append(_BLOCK_SHARED_STRATEGY)
         if not strategies:
-            strategies.append(_SCATTER_STRATEGY if str(self.values.dtype) in ("i32", "u32") else _ORDERED_STRATEGY)
+            scatter = str(self.values.dtype) in ("i32", "u32") and "indices" not in self.arrays and self.extent is None
+            strategies.append(_SCATTER_STRATEGY if scatter else _ORDERED_STRATEGY)
         for strategy in strategies:
             owned = self.action_owned_bytes(strategy)
             result.append(
@@ -608,6 +658,8 @@ def append_graph_keyed_aggregation(
     output,
     *,
     op="sum",
+    indices=None,
+    extent=None,
     requested_recipe_id=None,
 ):
     source = _GraphKeyedAggregationRecipeSource(
@@ -615,6 +667,8 @@ def append_graph_keyed_aggregation(
         values,
         output,
         operation=op,
+        indices=indices,
+        extent=extent,
     )
     source.materialize(builder, requested_recipe_id)
     return source

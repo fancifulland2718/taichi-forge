@@ -285,6 +285,10 @@ _ROUTES = MappingProxyType({
                            "i32_u32_f32_i64_u64_f64", "mutable_i32_keys", "overwrite_groups",
                            "invalid_ids_ignored", "disjoint_output", "prepared_cpu_partial",
                            "gpu_direct_atomic_strategy", "device_atomic_capabilities", "explicit_adjoint_only")),
+        PrimitiveAOTRoute("aot.Module.add_execution_plan", ("graph.GraphBuilder.keyed_reduce",), _ALL,
+                          ("fixed_scalar_ndarrays", "min_max", "mutable_i32_keys", "invalid_ids_ignored",
+                           "optional_first_i32_index", "optional_device_extent", "disjoint_outputs",
+                           "device_dtype_capabilities", "forward_only")),
     ),
     "segmented_reduce": (
         _sequence(("segmented_reduce",), "packed_scalar", "sum", "i32_u32_f32_i64_u64_f64",

@@ -482,12 +482,20 @@ class DevicePrefix:
         self.workspace._refresh_usage()
         return DevicePrefix(unique_keys, output_extent, workspace=self.workspace)
 
-    def grouped_reduce(self, keys, output, *, op="sum", method="auto"):
-        """Reduce key/value pairs from the valid prefix into fixed groups."""
+    def grouped_reduce(self, keys, output, *, op="sum", method="auto", indices=None):
+        """Reduce the valid prefix, optionally locating each min/max in the input."""
 
-        if op != "sum":
-            raise ValueError("DevicePrefix.grouped_reduce() currently supports sum")
         _require_scalar_array(keys, "group keys", self.capacity)
+        if op in ("min", "max"):
+            # Zero padding is neutral for sum but would create a candidate in group zero.
+            _alg.experimental_grouped_reduce(
+                keys, self.values, output, op=op, method=method, indices=indices, extent=self.extent,
+                workspace=self.workspace._grouped_workspace(int(output.shape[0])),
+            )
+            self.workspace._refresh_usage()
+            return output
+        if op != "sum" or indices is not None:
+            raise ValueError("DevicePrefix.grouped_reduce() supports sum and optionally indexed min/max")
         staged_keys = self.workspace._buffer("group_keys", keys.dtype, self.capacity)
         staged_values = self.workspace._buffer(
             "group_values", self.values.dtype, self.capacity
@@ -628,6 +636,8 @@ class _RecordedDevicePrefix:
         )
 
     def grouped_reduce(self, keys, output, *, op="sum", method="auto"):
+        if op != "sum":
+            raise ValueError("Recorded DevicePrefix sequences support grouped sum only. Use GraphBuilder.keyed_reduce.")
         self._sequence._append(
             "grouped_reduce",
             self._token,

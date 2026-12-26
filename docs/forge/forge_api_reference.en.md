@@ -2423,7 +2423,7 @@ alive across frames.
 | `experimental_scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write: `dst[indices[i]] = src[i]`. |
 | `experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add: `dst[indices[i]] += src[i]`. |
 | `experimental_bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | Build grouped output for integer bucket keys. |
-| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None)` | Reduce values by integer group key. |
+| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | Sum or select extrema with optional original positions per integer key. |
 
 Common limits:
 
@@ -2910,6 +2910,41 @@ or select `cuda` or `vulkan`. The example produces gaps and loads business
 point IDs in the same Graph. On replay the first tied gap increases to 6 and
 the last segment becomes all NaN. The global and first-segment minima both
 select index 2 (ID 208). The last segment clears its ID to −1.
+
+### Selecting a point per unordered key
+
+Use any one of these calls with i32 keys, matching scalar values and a dense
+output of one value per group. Each optional i32 index refers to a position
+in the current input. After compaction, use the matching compacted attribute
+table. Guard each lookup with `index >= 0`.
+
+```python
+extent = ti.DeviceExtent(7)
+extent.set(7)
+ti.algorithms.experimental_grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+ti.algorithms.DevicePrefix(gaps, extent).grouped_reduce(keys, output, op="min", indices=indices)
+builder.keyed_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+```
+
+Min and max accept f32, i32, u32, f64, i64 and u64 on CPU, CUDA and capable
+Vulkan devices. Vulkan 64-bit extrema require shaderInt64 and f64 also needs
+shaderFloat64. Use disjoint rank-one ndarrays and the default method.
+Keys outside `[0, output.shape[0])` are ignored. Equal extrema select the
+earliest input, with −0 below +0. Numbers including infinities outrank NaN.
+Each replay overwrites every group. Empty and all-NaN groups return −1 with
+NaN for floats or the integer reduction identity.
+
+Omit `extent` to read the full capacity. A producer can call
+`ti.device_extent_publish(state, capacity, n)` with `extent.state` in a kernel.
+The consumer reads only the active prefix, preserves overflow and requires
+the same positive capacity for keys, values and extent. The indexed and
+bounded paths use a single device writer. The native sum and recorded
+DevicePrefix sequence APIs retain their existing scope. Extrema are forward only.
+
+Run `python -m taichi_forge.examples.graph.keyed_extrema --arch cuda --archive keyed.tcm`
+(or select `cpu` or `vulkan`). The Graph retains the arrays. Name them, including
+the state when used, in `source_bindings` for AOT. Shrinking from seven points
+to four excludes ID 409 in slot four. Group zero selects ID 305 instead.
 
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 

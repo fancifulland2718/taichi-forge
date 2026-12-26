@@ -629,12 +629,15 @@ class _GraphAssembly:
         self._graph_native_algorithm_sources.append(source)
         return self
 
-    def keyed_reduce(self, keys, values, output, *, op="sum"):
+    def keyed_reduce(self, keys, values, output, *, op="sum", indices=None, extent=None):
         """Group values by unsorted i32 keys on CPU, CUDA or Vulkan.
 
         Each replay reads the current keys, ignores out-of-range keys and
         overwrites every output group. Sum, min and max have the same empty
-        result as segmented_reduce. Output must be disjoint from both inputs.
+        result as segmented_reduce. For min/max, optional i32 indices receive
+        the first winning input position (-1 if absent). A DeviceExtent with
+        matching capacity limits selection to the current device prefix.
+        Both outputs must be disjoint from each other and all inputs.
         """
 
         from taichi_forge.graph._operators._aggregation import (
@@ -647,6 +650,8 @@ class _GraphAssembly:
             values,
             output,
             op=op,
+            indices=indices,
+            extent=extent,
         )
         source._recipe_source_key = (
             f"native_algorithm:{len(self._graph_native_algorithm_sources)}"

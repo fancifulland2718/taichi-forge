@@ -1980,7 +1980,7 @@ workspace 可以复用 scratch buffer 和 native plan。
 | `experimental_scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write：`dst[indices[i]] = src[i]`。 |
 | `experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add：`dst[indices[i]] += src[i]`。 |
 | `experimental_bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | 按整数 bucket key 构建 grouped output。 |
-| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None)` | 按整数 group key reduce values。 |
+| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | 按整数键求和或选择每组极值及其原下标。 |
 
 共同局限：
 
@@ -2402,6 +2402,33 @@ builder.segmented_reduce(values, layout, spans, op="min", indices=indices)
 运行 `python -m taichi_forge.examples.graph.extremum_location --arch cpu --archive points.tcm`，
 也可选 `cuda` 或 `vulkan`。示例在同一图内生成间隙并读取业务点 ID。重放时将第一个并列点
 的间隙改为 6、末段改为全 NaN，全局与首段都选下标 2（ID 208），末段 ID 清为 −1。
+
+### 按无序键为每组选择一个点
+
+以下三种入口任选一个。键为 i32，值和输出同类型，每组一个输出。可选的 i32 下标指向本次输入，
+若上游已经压实，请用同样压实的属性表。先检查 `index >= 0` 再取属性。
+
+```python
+extent = ti.DeviceExtent(7)
+extent.set(7)
+ti.algorithms.experimental_grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+ti.algorithms.DevicePrefix(gaps, extent).grouped_reduce(keys, output, op="min", indices=indices)
+builder.keyed_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+```
+
+min 和 max 使用互不重叠的一维标量 ndarray 和默认方法。CPU、CUDA 和具备对应能力的 Vulkan
+支持 f32、i32、u32、f64、i64、u64。Vulkan 的 64 位极值需要 shaderInt64，f64 还需要 shaderFloat64。
+忽略 `[0, output.shape[0])` 之外的键。并列取最小原下标，负零低于正零，含无穷的数值优先于 NaN。
+重放时覆盖所有组。空组或全 NaN 组下标为 −1，浮点值为 NaN，整数值为相应的归约单位元。
+
+省略 `extent` 时读取全部容量。生产内核可接收 `extent.state`，调用
+`ti.device_extent_publish(state, capacity, n)`。键、值与有效长度状态的容量必须相同且为正。
+归约只读取有效前缀，保留溢出标志。带下标或有效长度的极值由设备上的单个写入者顺序处理，
+仅支持前向计算。原生求和与录制式 DevicePrefix 序列的适用范围保持不变。
+
+运行 `python -m taichi_forge.examples.graph.keyed_extrema --arch cuda --archive keyed.tcm`，
+也可选 `cpu` 或 `vulkan`。Graph 保留固定数组，AOT 导出时用 `source_bindings` 为它们和用到的
+状态数组命名。有效长度从 7 缩到 4 时，下标 4 的点 ID 409 被排除，第 0 组改选 ID 305。
 
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 
