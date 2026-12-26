@@ -697,11 +697,28 @@ class _GraphAssembly:
         The graph validates the entire active index prefix before copying any
         column. Downstream operators can consume output_extent directly.
         """
-        from taichi_forge.algorithms._operations._device_gather import columns
+        from taichi_forge.algorithms._operations._device_indexed import columns
         from taichi_forge.graph._operators._device_gather import DeviceGatherNode
 
         return self._append_native(
             DeviceGatherNode(columns(values), indices, columns(output), output_extent, status, source_extent, index_extent)
+        )
+
+    def device_scatter_sum(
+        self, values, indices, output, output_extent, status, *, contribution_extent, target_extent
+    ):
+        """Record algorithms.device_scatter_sum with device-published counts.
+
+        Each submission clears the outputs and validates all active records
+        before the first indexed write. Consume output_extent downstream.
+        """
+        from taichi_forge.algorithms._operations._device_indexed import columns
+        from taichi_forge.graph._operators._device_scatter_sum import DeviceScatterSumNode
+
+        return self._append_native(
+            DeviceScatterSumNode(
+                columns(values), indices, columns(output), output_extent, status, contribution_extent, target_extent
+            )
         )
 
     def device_segmented_reduce(self, values, offsets, output, status, *, extent, op="sum", indices=None):

@@ -142,7 +142,12 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         accumulation = ti.algorithms.primitive_capability("scatter_add").aot_routes
         assert any(r.forms == ("scatter_add",) and r.backends == ("cpu", "cuda", "vulkan") for r in accumulation)
         assert any(r.forms == ("builtin/scatter_add",) and "device_atomic_capabilities" in r.constraints for r in accumulation)
-        assert all("explicit_adjoint_only" in r.constraints for r in accumulation)
+        sums = next(r for r in accumulation if r.forms == ("graph.GraphBuilder.device_scatter_sum",))
+        assert sums.backends == ("cpu", "cuda", "vulkan")
+        assert {"contribution_and_target_extents", "independent_output_extent", "multiple_columns",
+                "overwrite_targets", "input_order", "device_status", "duplicate_target_accumulation",
+                "disjoint_bindings", "no_automatic_ad"} <= set(sums.constraints)
+        assert all("explicit_adjoint_only" in r.constraints for r in accumulation if r != sums)
         assert any("one_dimensional_packed_tensor_fields" in r.constraints for r in accumulation)
         assert any("packed_field_strategy" in r.constraints for r in accumulation)
         grouped = ti.algorithms.primitive_capability("grouped_reduce").aot_routes

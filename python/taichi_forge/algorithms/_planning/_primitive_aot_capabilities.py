@@ -282,6 +282,13 @@ _ROUTES = MappingProxyType({
                           ("nonempty_fixed_prefix", "packed_scalar", "i32_u32_f32_i64_u64_f64",
                            "mutable_i32_indices", "duplicate_target_accumulation", "disjoint_output",
                            "prepared_cpu_partial", "device_atomic_capabilities", "explicit_adjoint_only")),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_scatter_sum",), _ALL,
+            ("fixed_scalar_ndarrays", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities",
+             "mutable_i32_indices", "duplicate_target_accumulation", "contribution_and_target_extents",
+             "independent_output_extent", "multiple_columns", "overwrite_targets", "input_order",
+             "device_status", "disjoint_bindings", "no_automatic_ad"),
+        ),
     ),
     "grouped_reduce": (
         _sequence(("grouped_reduce",), "nonempty", "one_dimensional_packed_tensor_fields",

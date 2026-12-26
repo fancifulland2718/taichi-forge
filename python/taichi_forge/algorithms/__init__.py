@@ -4,6 +4,7 @@ from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._height_bounds import height_bounds as height_bounds
 from ._operations._reduce import argmin as argmin, argmax as argmax
 from ._operations._device_gather import device_gather as device_gather
+from ._operations._device_scatter_sum import device_scatter_sum as device_scatter_sum
 from ._operations._device_segmented_coalesce import device_segmented_coalesce as device_segmented_coalesce
 from ._operations._device_segmented_match import device_segmented_match as device_segmented_match
 from ._operations._device_segmented_reduce import device_segmented_reduce as device_segmented_reduce
