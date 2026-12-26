@@ -482,10 +482,13 @@ same Program's borrowed Runtime. The archive contains no CUDA handles.
 
 #### Update a texture and sample it on CUDA or Vulkan
 
-Both backends accept `ti.types.rw_texture(2, fmt=ti.Format.r32f)` for a managed,
-single-level 2D `r32f` image. CUDA requires NVIDIA driver support for surface
-objects and extents within the device's 2D surface limits. Read-only sampling
-keeps its existing formats and mip chain support.
+Both backends accept managed single-level 2D and 3D `r32f` and `rgba32f`
+images through `ti.types.rw_texture(rank, fmt=fmt)`. Match the rank and format
+of the texture. CUDA writes require NVIDIA surface objects, physical extents
+within the device's surface limits and a signed 32-bit byte offset. CUDA
+rejects 1D, other storage formats and mip chains for this access mode.
+Vulkan needs storage, sampling and linear filtering support for the format.
+Read-only sampling and Vulkan's other storage formats and mip views remain available.
 
 ```python
 import taichi_forge as ti
@@ -503,12 +506,12 @@ reads the result in a third kernel. The first frame reports 31 before, 35 after,
 12 at the untouched (2,1) and 27.5 for the linear sample at (2/3,3/5). Both
 later frames return 34 after the update and 27.25 for the filtered sample.
 
-* `.shape` reports logical width and height. For in-range i32 coordinates,
+* For this 2D scalar example, `.shape` gives width and height. For in-range i32 coordinates,
   `.load()` returns (r,0,0,1) and `.store()` writes the first component of an
   f32 vector of length four. Initialize every texel that will be read before
   partial updates. One thread can read and then update its own location.
-* Ordered kernels may use different views of the same image. CUDA rejects
-  aliasing a writable image with another argument or sampled collection member
+* Ordered kernels may use different views of the same image. Both backends reject
+  aliasing a writable single-level image with another argument or sampled collection member
   in one dispatch. Read newly written values in a later kernel. Across threads,
   parallel branches or streams, keep conflicting accesses disjoint or order
   them explicitly. Retain resources until completion and update all relevant
@@ -518,6 +521,40 @@ later frames return 34 after the update and 27.25 for the filtered sample.
   `pixels`, then update only `delta`. The second plan accepts an initialized
   `image/sampled` resource with `storage=True`. Borrowed CUDA sampled images
   remain read-only. Archives contain reconstruction metadata and no live handles.
+
+#### Feed a filtered field back into a volume
+
+```python
+from taichi_forge.examples.graph import texture_feedback
+
+# After ti.init(arch=ti.cuda, enable_fallback=False) or the Vulkan equivalent
+for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
+    print(paths, values[:4], values[4:8], values[12:16], values[24:])
+```
+
+The same kernels handle 3D scalar fields (`rgba=False`) and 2D vectors
+(`run(2)`). Use `eager=True` without an archive for ordinary calls. The device
+kernel `seed` fills both textures once by logical index. Each frame updates
+one texel of A, samples A with spatial linear filtering into B, then fetches B
+and writes it back to A. Each step has its own ordered dispatch. The next
+frame loads the previous filtered value. Only a small observation array is
+read back. For (3,4,5), the first update at (1,1,2) yields (9,-2,0,128).
+Sampling (2/3,1/2,3/5) averages eight neighbors at level zero, giving
+(2.5,2.5,-2.25,169.5). Scalar results are 120 and 168.5.
+
+* `.shape` and coordinates use logical (x,y[,z]). For packed uploads, CUDA
+  expects y fastest in 2D and z fastest in 3D. Vulkan expects x fastest,
+  then y, then z. Each texel contains one f32 or four consecutive RGBA f32s
+  (4 or 16 bytes). Use the red component for scalar sampling. Keep the
+  filter and coordinates in the kernel to avoid repacking between frames.
+* Export separately for each target. In the standalone Runtime, prepare
+  `step` with `pixels_a`, `pixels_b` and `out` (24 + rank f32s), initialize
+  once, then submit repeatedly. Alternatively prepare `public` with `a` and
+  `b` bound to distinct initialized writable sampled images plus `out`.
+  See `tests/python/aot/graphics/rw_texture_update_probe.py` for both calls.
+  CUDA Graph JIT can replay a captured graph. Vulkan JIT submits ordered
+  kernels on the same device. Prepared Runtime calls use CUDA graphs or
+  Vulkan command buffers.
 
 #### Generate a height texture on CUDA or Vulkan
 

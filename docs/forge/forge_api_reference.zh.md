@@ -388,9 +388,12 @@ AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixel
 
 #### 在 CUDA 或 Vulkan 上局部更新纹理并采样
 
-`ti.types.rw_texture(2, fmt=ti.Format.r32f)` 在两个后端都支持受管的单级二维
-`r32f` 纹理。CUDA 要求 NVIDIA 驱动支持 surface object，且图像满足设备的
-二维 surface 尺寸上限。只读采样仍可使用原有的格式和 mip 链。
+两个后端都支持用 `ti.types.rw_texture(rank, fmt=fmt)` 读写受管的单级
+二维、三维 `r32f` 和 `rgba32f` 纹理。维数和格式须与纹理一致。CUDA 要求
+NVIDIA 驱动支持 surface object，物理尺寸满足设备的 surface 上限，
+字节偏移能用有符号 32 位整数表示。CUDA 读写不支持一维、其他格式和多级
+纹理。Vulkan 设备需支持对应格式的存储、采样和线性过滤。只读采样、
+Vulkan 原有的其他存储格式和 mip 视图仍可使用。
 
 ```python
 import taichi_forge as ti
@@ -407,17 +410,47 @@ for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
 新值 35、未改动的 (2,1) 值 12 和 (2/3,3/5) 处的线性采样值 27.5。
 后两帧的新值为 34、34，采样值均为 27.25。
 
-* `.shape` 给出逻辑宽和高。用范围内的 i32 坐标调用 `.load()` 得到
+* 在这个二维标量示例中，`.shape` 给出逻辑宽和高。用范围内的 i32 坐标调用 `.load()` 得到
   (r,0,0,1)，`.store()` 写入四分量 f32 向量中的第一项。局部更新前先
   初始化所有会读取的纹素。一个线程可先读再写自己的位置。
-* 同一张图像可在按顺序提交的不同内核间复用。CUDA 拒绝同一派发中
-  可写图像与另一参数或采样集合成员重叠。把依赖新值的读取放入后续内核。
+* 同一张图像可在按顺序提交的不同内核间复用。两端均拒绝同一派发中
+  单级可写图像与另一参数或采样集合成员重叠。把依赖新值的读取放入后续内核。
   不同线程、并行分支或流之间涉及写入的访问必须互不重叠或显式排序。
   保持资源有效至完成。图像替换须更新相关的全部绑定。
 * `run(eager=True)` 使用普通调用。`run("update.tcm")` 为当前后端导出
   `step` 和 `public`。前者用 `pixels` 初始化一次，之后只需更新 `delta`。
   后者接收已初始化的 `image/sampled` 资源，参数含 `storage=True`。
   CUDA 借用的采样图像仍为只读。归档只保存重建描述，不含进程内句柄。
+
+#### 将过滤结果写回体纹理
+
+```python
+from taichi_forge.examples.graph import texture_feedback
+
+# 先调用 ti.init(arch=ti.cuda, enable_fallback=False)，也可指定 ti.vulkan
+for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
+    print(paths, values[:4], values[4:8], values[12:16], values[24:])
+```
+
+同一组内核还可运行三维标量场（`rgba=False`）和二维向量场（`run(2)`）。
+普通调用使用 `eager=True`，省略归档路径。设备内核 `seed` 按逻辑索引
+初始化两张纹理一次。每帧分三次有序派发，先更新 A 的一个纹素，再对 A
+做空间线性采样并写入 B，最后从 B 精确取值写回 A。下一帧读到上帧的
+过滤结果。主机只读取小型观测数组。对于 (3,4,5)，首帧在 (1,1,2)
+更新后得到 (9,-2,0,128)，在 (2/3,1/2,3/5) 采样得到同一层八个邻点的
+平均值 (2.5,2.5,-2.25,169.5)。标量场对应结果为 120 和 168.5。
+
+* `.shape` 和坐标按逻辑 (x,y[,z]) 排列。上传紧密排列的原始像素时，
+  CUDA 二维按 y 最快、三维按 z 最快排列。Vulkan 按 x 最快、其次 y、
+  最后 z 排列。每个纹素是一个 f32 或四个连续的 RGBA f32，分别占 4 或
+  16 字节。标量采样取红色分量。设备内按坐标计算，无需逐帧重排。
+* 分别为两个后端导出。独立 Runtime 用 `pixels_a`、`pixels_b` 和
+  `out`（24 加维数个 f32）准备 `step`，初始化一次再连续提交。
+  也可用两张已初始化且相互独立的可写采样图像绑定 `a`、`b`，连同
+  `out` 准备 `public`。完整调用见
+  `tests/python/aot/graphics/rw_texture_update_probe.py`。
+  CUDA Graph JIT 可捕获后重放，Vulkan JIT 在原设备按序提交内核。
+  Runtime 准备后分别重放 CUDA Graph 和 Vulkan 命令缓冲区。
 
 #### 在 CUDA 或 Vulkan 设备上生成高度图
 

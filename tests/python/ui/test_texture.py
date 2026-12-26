@@ -1,9 +1,8 @@
 import gc
-from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 import pytest
-import requests
 from PIL import Image
 from taichi_forge._lib import core as ti_core
 from taichi_forge.lang import impl
@@ -625,7 +624,7 @@ def test_vulkan_texture_raw_upload_and_coordinate_store(shape):
 def test_texture_from_field():
     res = (128, 128)
     f = ti.Vector.field(2, ti.f32, res)
-    tex = ti.Texture(ti.Format.r32f, res)
+    tex = ti.Texture(ti.Format.rg32f, res)
 
     @ti.kernel
     def init_taichi_logo_field():
@@ -633,6 +632,9 @@ def test_texture_from_field():
             f[i, j] = [taichi_logo(ti.Vector([i / res[0], j / res[1]])), 0]
 
     init_taichi_logo_field()
+    if ti.cfg.arch == ti.vulkan:
+        with pytest.raises(RuntimeError, match="tightly packed"):
+            ti.Texture(ti.Format.r32f, res).from_field(f)
     tex.from_field(f)
 
 
@@ -640,7 +642,7 @@ def test_texture_from_field():
 def test_texture_from_ndarray():
     res = (128, 128)
     f = ti.Vector.ndarray(2, ti.f32, res)
-    tex = ti.Texture(ti.Format.r32f, res)
+    tex = ti.Texture(ti.Format.rg32f, res)
 
     @ti.kernel
     def init_taichi_logo_ndarray(f: ti.types.ndarray(ndim=2)):
@@ -648,6 +650,9 @@ def test_texture_from_ndarray():
             f[i, j] = [taichi_logo(ti.Vector([i / res[0], j / res[1]])), 0]
 
     init_taichi_logo_ndarray(f)
+    if ti.cfg.arch == ti.vulkan:
+        with pytest.raises(RuntimeError, match="texel size"):
+            ti.Texture(ti.Format.r32f, res).from_ndarray(f)
     tex.from_ndarray(f)
 
 
@@ -661,9 +666,7 @@ def test_texture_3d():
 
 @test_utils.test(arch=supported_archs_texture)
 def test_from_to_image():
-    url = "https://github.com/taichi-dev/taichi/blob/master/misc/logo.png?raw=true"
-    response = requests.get(url)
-    img = Image.open(BytesIO(response.content))
+    img = Image.open(Path(__file__).resolve().parents[3] / "misc" / "logo.png")
     tex = ti.Texture(ti.Format.rgba8, img.size)
 
     tex.from_image(img)

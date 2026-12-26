@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 import taichi_forge_runtime
-from taichi_forge.examples.graph import rw_texture
+from taichi_forge.examples.graph import rw_texture, texture_feedback
 from tests import test_utils
 
 
@@ -33,6 +33,10 @@ def test_rw_texture_update(tmp_path):
             np.testing.assert_allclose(values, expected, atol=1e-4, rtol=0)
 
     ti.reset()
+    _probe(arch, archive)
+
+
+def _probe(arch, archive):
     probe = Path(__file__).with_name("rw_texture_update_probe.py")
     result = subprocess.run(
         [sys.executable, "-S", str(probe), arch, str(archive)],
@@ -82,6 +86,83 @@ def test_rw_texture_rebind():
         ti.reset()
         with pytest.raises(ti.TaichiRuntimeError, match="before ti.reset"):
             graph.submit(bound).wait()
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_texture_feedback(tmp_path):
+    from tests.python.aot.graphics.rw_texture_update_probe import check_feedback
+
+    arch = ti.cfg.arch.name
+    for dim, rgba in ((3, False), (3, True), (2, True)):
+        archive = tmp_path / f"feedback-{dim}-{rgba}.tcm"
+        for eager in (True, False):
+            previous = None
+            frames = texture_feedback.run(dim, rgba=rgba, eager=eager, archive=None if eager else archive)
+            for index, (values, paths) in enumerate(frames):
+                previous = check_feedback(values.tolist(), dim, rgba, 0, previous)
+                if not eager and arch == "cuda" and index:
+                    assert paths == ("cuda_exact_replay",)
+        _probe(arch, archive)
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_texture_feedback_rebind():
+    from tests.python.aot.graphics.rw_texture_update_probe import check_feedback
+
+    shape, fmt = (3, 4, 5), ti.Format.rgba32f
+    ops = texture_feedback.kernels(shape, fmt)
+    seed, _, filter_into, _ = ops
+    out = ti.ndarray(ti.f32, 27)
+    pairs = {}
+    for bias in (0, 100):
+        a, b = ti.Texture(fmt, shape), ti.Texture(fmt, shape)
+        seed(a, bias)
+        seed(b, bias + 1000)
+        pairs[bias] = texture_feedback.views(a, b)
+    with pytest.raises(RuntimeError, match="alias"):
+        filter_into(a, a, out)
+    with closing(texture_feedback.make_graph(ops, 3, fmt)) as graph:
+        bound = graph.bind(dict(pairs[0], out=out))
+        previous = {}
+        for bias in (0, 100, 0, 100):
+            bound.update(**pairs[bias])
+            revision = bound.revision
+            out.fill(-1)
+            for invalid, error in (
+                (pairs[bias]["read_a"], "alias"),
+                (ti.Texture(fmt, (3, 4)), "dimensionality"),
+                (ti.Texture(ti.Format.r32f, shape), "format"),
+            ):
+                with pytest.raises(ti.TaichiRuntimeError, match=error):
+                    bound.update(write_b=invalid)
+                with pytest.raises(ti.TaichiRuntimeError, match=error):
+                    graph.run(dict(pairs[bias], write_b=invalid, out=out))
+                assert bound.revision == revision and out.to_numpy().tolist() == [-1] * 27
+            graph.submit(bound).wait()
+            previous[bias] = check_feedback(out.to_numpy().tolist(), 3, True, bias, previous.get(bias))
+
+
+@test_utils.test(arch=ti.cuda, offline_cache=False)
+def test_cuda_rw_texture_byte_offsets():
+    @ti.kernel
+    def write(image: ti.types.rw_texture(3, fmt=ti.Format.rgba32f), out: ti.types.ndarray(ti.f32, 1)):
+        # Either index would wrap to the first texel after an unchecked i32 shift.
+        for z in ti.static((1 << 28, -(1 << 28))):
+            p = ti.Vector([0, 0, z])
+            out[ti.static(int(z < 0))] = image.load(p).w
+            image.store(p, ti.Vector([0.0, 0.0, 0.0, 23.0]))
+
+    @ti.kernel
+    def inspect(image: ti.types.texture(3), out: ti.types.ndarray(ti.f32, 1)):
+        out[2] = image.fetch(ti.Vector([0, 0, 0]), 0).w
+
+    seed, *_ = texture_feedback.kernels((3, 4, 5), ti.Format.rgba32f)
+    image = ti.Texture(ti.Format.rgba32f, (3, 4, 5))
+    out = ti.ndarray(ti.f32, 3)
+    seed(image, 7)
+    write(image, out)
+    inspect(image, out)
+    assert out.to_numpy().tolist() == [0, 0, 7]
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)

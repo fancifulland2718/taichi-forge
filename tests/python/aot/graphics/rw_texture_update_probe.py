@@ -1,6 +1,7 @@
 """Replay one exported update using only the standalone Runtime and Python."""
 
 import array
+from contextlib import closing
 import json
 import os
 import sys
@@ -44,12 +45,127 @@ def _replay(call, frame, offset):
         print("READ", offset, delta, result)
 
 
+def check_feedback(values, dim, rgba, bias, previous=None):
+    """Independent reference at the center of four or eight neighboring texels."""
+    n = 4 if rgba else 1
+    shape = [3, 4, 5][:dim]
+    assert values[24:] == shape
+    first = [1, 2, -2, 112 + bias] if dim == 3 else [1, 2, 0, 110 + bias]
+    corner = [2, 6, -4, 234 + bias] if dim == 3 else [2, 6, 0, 230 + bias]
+    mean = [1.5, 3, -2.5, 167.5 + bias] if dim == 3 else [1.5, 3, 0, 165 + bias]
+    if not rgba:
+        first, corner, mean = [first[-1]], [corner[-1]], [mean[-1]]
+        assert values[1:4] == [0, 0, 1]
+    before = first if previous is None else previous
+    updated = [x + dx for x, dx in zip(before, [8, -4, 2, 16])]
+    assert values[:n] == before and values[4:4 + n] == updated, values
+    assert values[8:8 + n] == corner, values
+    corner[-1] += 1000
+    assert values[20:20 + n] == corner, values
+    # Only one texel in the neighborhood changed. Use tolerance solely for
+    # interpolation. Fetching the stored sample and loading it next frame are exact.
+    expected = [m + (v - x) / (2**dim) for m, v, x in zip(mean, updated, first)]
+    filtered = values[12:12 + n]
+    assert all(abs(x - y) < 1e-4 for x, y in zip(filtered, expected)), values
+    assert values[16:16 + n] == filtered, values
+    return filtered
+
+
+def _feedback_pixels(runtime, arch, shape, rgba, bias):
+    import itertools
+
+    # Pack exactly once at the consumer boundary, never between dispatches.
+    axes = shape if arch == "cuda" else shape[::-1]
+    data = array.array("f")
+    for indices in itertools.product(*(range(size) for size in axes)):
+        point = indices if arch == "cuda" else indices[::-1]
+        x, y, z = (*point, 0)[:3]
+        s = 100 * x + 10 * y + z + bias
+        data.extend((x, 2 * y, -z, s) if rgba else (s,))
+    pixels = runtime.ndarray("f32", tuple(shape) + ((4,) if rgba else ()))
+    pixels.write(data)
+    return pixels
+
+
+def _feedback(runtime, arch, module, plan, doc, images):
+    assert len(images) == len(doc["initialization"]) == 2
+    a, b = (image["name"] for image in images)
+    assert [op["arguments"][:-1] for op in doc["operations"]] == [[a], [a, b], [b, a]]
+    params = images[0]["parameters"]
+    assert params == images[1]["parameters"] and params["storage"] is True
+    shape = params["shape"]
+    assert shape in ([3, 4], [3, 4, 5]) and params["format"] in ("r32f", "rgba32f")
+    dim, rgba = len(shape), params["format"] == "rgba32f"
+    out = runtime.ndarray("f32", 24 + dim)
+    expected = "cuda_graph" if arch == "cuda" else "vulkan_commands"
+
+    def replay(call, bias, previous=None):
+        assert call.info["execution_kind"] == expected
+        for _ in range(3):
+            with call.submit() as ticket:
+                ticket.wait()
+            values = _read(out)
+            previous = check_feedback(values, dim, rgba, bias, previous)
+            print("FEEDBACK", expected, bias, values)
+        return previous
+
+    def pixels(bias):
+        return _feedback_pixels(runtime, arch, shape, rgba, bias)
+
+    def public_image(bias, storage=True):
+        with closing(pixels(bias)) as seed:
+            return runtime.native_resource(
+                "image", "sampled", parameters=dict(params, storage=storage), bindings=dict(pixels=seed)
+            )
+
+    seed_a, seed_b = pixels(0), pixels(1000)
+    with plan.prepare(module, dict(out=out, pixels_a=seed_a, pixels_b=seed_b)) as private:
+        private.initialize()
+        seed_a.close()
+        seed_b.close()
+        last = replay(private, 0)
+        with public_image(100) as first, public_image(1100) as second:
+            def bind(other):
+                return module.prepare_execution("public", dict(out=out, a=first, b=other))
+
+            sentinel = [-1] * (24 + dim)
+            out.write(array.array("f", sentinel))
+            with public_image(1100, storage=False) as readonly:
+                _reject(lambda: bind(readonly))
+            wrong_shape = [3, 4] if dim == 3 else [3, 4, 5]
+            wrong_params = dict(params, shape=wrong_shape, address_modes=["repeat"] * len(wrong_shape))
+            with closing(_feedback_pixels(runtime, arch, wrong_shape, rgba, 0)) as seed:
+                with runtime.native_resource(
+                    "image", "sampled", parameters=wrong_params, bindings=dict(pixels=seed)
+                ) as wrong:
+                    _reject(lambda: bind(wrong))
+            wrong_params = dict(params, format="r32f" if rgba else "rgba32f")
+            with closing(_feedback_pixels(runtime, arch, shape, not rgba, 0)) as seed:
+                with runtime.native_resource(
+                    "image", "sampled", parameters=wrong_params, bindings=dict(pixels=seed)
+                ) as wrong:
+                    _reject(lambda: bind(wrong))
+            _reject(lambda: bind(first))
+            assert _read(out) == sentinel
+            with bind(second) as public:
+                public.initialize()
+                replay(public, 100)
+                second.close()
+                _reject(public)
+        private()
+        check_feedback(_read(out), dim, rgba, 0, last)
+
+
 def main(arch, archive):
     device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")) if arch == "vulkan" else 0
     with Runtime(arch, device_index=device) as runtime, runtime.load_module(archive) as module:
         plan = module.execution_plan("step")
         doc = json.loads(plan.to_json())
         images = [resource for resource in doc["resources"] if resource.get("provider") == "image"]
+        if len(images) == 2:
+            _feedback(runtime, arch, module, plan, doc, images)
+            assert "taichi_forge" not in sys.modules and "numpy" not in sys.modules
+            return
         assert len(images) == len(doc["initialization"]) == 1
         definition = images[0]
         assert definition["operation"] == "sampled"
