@@ -780,6 +780,14 @@ void check_image_alias(const LaunchContextBuilder &ctx,
 
 void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
                                            const Texture &tex) {
+  if (arch_is_cpu(kernel_->arch)) {
+    const auto &parameter = kernel_->nested_parameters.at(arg_id);
+    TI_ERROR_IF(!tex.owning_program() ||
+                    parameter.ptype != ParameterType::kTexture ||
+                    parameter.total_dim !=
+                        (tex.get_dimension() == ImageDimension::d3D ? 3 : 2),
+                "CPU Texture requires a managed image with matching dimensions");
+  }
   check_image_alias(*this, tex, false);
   if (Program *owner = tex.owning_program()) {
     TextureResourceRef ref;
@@ -810,13 +818,17 @@ void LaunchContextBuilder::set_arg_rw_texture(const std::vector<int> &arg_id,
   const auto &parameter = kernel_->nested_parameters.at(arg_id);
   const auto shape = tex.get_mip_size(parameter.texture_lod);
   intptr_t ptr = tex.get_device_allocation_ptr_as_int();
-  if (tex.is_cuda_texture()) {
+  TI_ERROR_IF(arch_is_cpu(kernel_->arch) && !tex.owning_program(),
+              "CPU RWTexture requires a managed image");
+  if (tex.is_cuda_texture() || arch_is_cpu(kernel_->arch)) {
     TI_ERROR_IF(parameter.ptype != ParameterType::kRWTexture ||
                     parameter.format != tex.get_buffer_format() ||
                     parameter.total_dim !=
                         (tex.get_dimension() == ImageDimension::d3D ? 3 : 2) ||
                     parameter.texture_lod != 0,
-                "CUDA RWTexture requires matching dimensions and format at level zero");
+                "CPU/CUDA RWTexture requires matching dimensions and format at level zero");
+  }
+  if (tex.is_cuda_texture()) {
     ptr = reinterpret_cast<intptr_t>(tex.cuda_surface_object_address());
   }
   check_image_alias(*this, tex, true);

@@ -377,7 +377,72 @@ class TaskCodeGenCPU : public TaskCodeGenLLVM {
     current_offload = nullptr;
   }
 
+  void visit(TexturePtrStmt *stmt) override {
+    TI_ERROR_IF(stmt->collection_index || (stmt->dimensions != 2 && stmt->dimensions != 3) ||
+                    (stmt->is_storage && (stmt->lod != 0 ||
+                     (stmt->format != BufferFormat::r32f && stmt->format != BufferFormat::rgba32f))),
+                "CPU textures require single-level 2D/3D r32f or rgba32f images");
+    auto index = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
+    index.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
+    auto *image = get_struct_arg(index, /*create_load=*/true);
+    llvm_val[stmt] = image->getType()->isPointerTy()
+                         ? image
+                         : builder->CreateIntToPtr(image, builder->getPtrTy());
+  }
+
+  void visit(TextureOpStmt *stmt) override {
+    const auto *texture = stmt->texture_ptr->as<TexturePtrStmt>();
+    const int dim = texture->dimensions;
+    auto *image = llvm_val[stmt->texture_ptr];
+    const bool sample = stmt->op == TextureOpType::kSampleLod;
+    const bool store = stmt->op == TextureOpType::kStore;
+    const bool load = stmt->op == TextureOpType::kLoad;
+    TI_ERROR_IF(!sample && !load && !store && stmt->op != TextureOpType::kFetchTexel,
+                "CPU textures support load, store, fetch and sample_lod");
+    TI_ASSERT(texture->is_storage == (store || load));
+    TI_ASSERT(stmt->args.size() == std::size_t(dim + (store ? 4 : load ? 0 : 1)));
+    const auto arg = [&](int i) { return llvm_val[stmt->args[i]]; };
+    auto *f32 = builder->getFloatTy();
+    auto *i32 = builder->getInt32Ty();
+    for (int i = 0; i < dim; ++i)
+      TI_ERROR_IF(arg(i)->getType() != (sample ? f32 : i32),
+                  "CPU textures require f32 sample or i32 texel coordinates");
+    if (store) {
+      for (int i = dim; i < dim + 4; ++i)
+        TI_ERROR_IF(arg(i)->getType() != f32, "CPU texture store requires f32 channels");
+      llvm_val[stmt] = call("cpu_texture_store", image, arg(0), arg(1),
+                            dim == 3 ? arg(2) : builder->getInt32(0),
+                            arg(dim), arg(dim + 1), arg(dim + 2), arg(dim + 3));
+      return;
+    }
+    auto *result = create_entry_block_alloca(llvm::ArrayType::get(f32, 4));
+    if (sample) {
+      auto *lod = arg(dim);
+      if (lod->getType() == i32)
+        lod = builder->CreateSIToFP(lod, f32);
+      TI_ERROR_IF(lod->getType() != f32, "CPU sample_lod requires f32 or i32 LOD");
+      call("cpu_texture_sample", image, arg(0), arg(1),
+           dim == 3 ? arg(2) : llvm::ConstantFP::get(f32, 0), lod, result);
+    } else {
+      auto *lod = load ? builder->getInt32(0) : arg(dim);
+      TI_ERROR_IF(lod->getType() != i32, "CPU fetch requires i32 LOD");
+      call("cpu_texture_fetch", image, arg(0), arg(1),
+           dim == 3 ? arg(2) : builder->getInt32(0), lod, result);
+    }
+    llvm_val[stmt] = result;
+  }
+
   void visit(InternalFuncStmt *stmt) override {
+    if (stmt->args.size() == 1 && stmt->args[0]->is<TextureOpStmt>() &&
+        stmt->func_name.rfind("composite_extract_", 0) == 0) {
+      const int lane = stmt->func_name.back() - '0';
+      TI_ASSERT(lane >= 0 && lane < 4);
+      auto *f32 = builder->getFloatTy();
+      auto *ptr = builder->CreateGEP(f32, llvm_val[stmt->args[0]],
+                                     builder->getInt32(lane));
+      llvm_val[stmt] = builder->CreateLoad(f32, ptr);
+      return;
+    }
     if (stmt->func_name == "private_atomic_add_f32") {
       // Keep fadd(x, -y) distinct from fsub(x, y), including the NaN sign.
       auto *f32 = builder->getFloatTy();

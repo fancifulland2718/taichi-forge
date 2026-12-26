@@ -4,6 +4,7 @@
 #include "taichi/runtime/texture_collection.h"
 
 #include <limits>
+#include "taichi/rhi/arch.h"
 #include "taichi/program/ndarray.h"
 #include "taichi/program/program.h"
 #include "taichi/rhi/device.h"
@@ -322,6 +323,21 @@ Texture::Texture(Program *prog,
   num_channels_ = static_cast<int>(num_channels);
   TI_ASSERT(num_channels > 0 && num_channels <= 4);
 
+#ifdef TI_WITH_LLVM
+  if (arch_is_cpu(prog_->compile_config().arch)) {
+    ImageParams params{};
+    params.dimension = dimension;
+    params.format = format;
+    params.x = width;
+    params.y = height;
+    params.z = depth;
+    params.mip_levels = mip_levels;
+    params.sampler_config = sampler_config;
+    params.usage = ImageAllocUsage::Sampled | ImageAllocUsage::Storage;
+    texture_alloc_ = cpu::allocate_texture(*prog_->get_compute_device(), params);
+    return;
+  }
+#endif
 #ifdef TI_WITH_CUDA
   if (prog_->compile_config().arch == Arch::cuda) {
     ImageParams params{};
@@ -517,6 +533,22 @@ void Texture::from_ndarray_level(Ndarray *ndarray, int level) {
   auto resource_guard = prog_->acquire_runtime_resource_submission_guard();
   auto texture_lease = prog_->acquire_texture_external_lease(this);
   prog_->validate_ndarrays_for_external_submission({ndarray});
+#ifdef TI_WITH_LLVM
+  if (arch_is_cpu(prog_->compile_config().arch)) {
+    const std::size_t dim = dimension_ == ImageDimension::d3D ? 3 : 2;
+    TI_ERROR_IF(ndarray->shape.size() != dim ||
+                    !std::equal(ndarray->shape.begin(), ndarray->shape.end(), extent.begin()) ||
+                    ndarray->get_element_data_type() != dtype_ ||
+                    ndarray->get_element_size() != sizeof(float) * num_channels_ ||
+                    (num_channels_ > 1 && ndarray->layout == ExternalArrayLayout::kSOA),
+                "CPU texture upload requires matching shape and packed f32 channels");
+    // The complete product was checked before allocating the destination.
+    const auto bytes = std::size_t(width_) * height_ * depth_ * num_channels_ * sizeof(float);
+    prog_->synchronize();
+    cpu::TextureUpload(texture_alloc_, ndarray->ndarray_alloc_.get_ptr(), bytes).run();
+    return;
+  }
+#endif
 
 #ifdef TI_WITH_VULKAN
   if (prog_->compile_config().arch == Arch::vulkan) {
@@ -627,6 +659,8 @@ void Texture::from_snode(SNode *snode) {
   TI_ERROR_IF(!snode, "Texture upload received a null SNode");
   TI_ERROR_IF(!prog_,
               "Texture upload from SNode requires a Program-owned Texture");
+  TI_ERROR_IF(arch_is_cpu(prog_->compile_config().arch),
+              "CPU texture upload requires from_ndarray or a kernel store");
   auto tree_guard = prog_->acquire_snode_tree_lifecycle_read_guard();
   auto resource_guard = prog_->acquire_runtime_resource_submission_guard();
   auto texture_lease = prog_->acquire_texture_external_lease(this);
@@ -745,6 +779,10 @@ void Texture::from_snode(SNode *snode) {
 }
 
 Texture::~Texture() {
+  if (prog_ && arch_is_cpu(prog_->compile_config().arch)) {
+    texture_alloc_.device->dealloc_memory(texture_alloc_);
+    return;
+  }
 #ifdef TI_WITH_CUDA
   if (cuda_texture_) {
     cuda_texture_.reset();

@@ -187,6 +187,10 @@ class RWTextureAccessor:
 class Texture:
     """Taichi Texture class.
 
+    On ti.cpu, use single-level 2D or 3D r32f and rgba32f textures with
+    software sampling at level zero. Initialize with kernel stores or a
+    packed f32 ndarray. See ti.hardware.sampling.SamplerConfig for options.
+
     Args:
         fmt (ti.Format): Color format of the texture.
         shape (Tuple[int]): Shape of the Texture.
@@ -231,7 +235,8 @@ class Texture:
             raise ValueError("Texture mip_levels is outside the complete mip chain")
         if mip_levels > 1 and (arch not in (_ti_core.Arch.vulkan, _ti_core.Arch.cuda) or len(arr_shape) != 2):
             raise ValueError("Managed mip chains require a 2D Vulkan or CUDA Texture")
-        graphics_texture_arches = (
+        texture_arches = (
+            _ti_core.host_arch(),
             _ti_core.Arch.cuda,
             _ti_core.Arch.vulkan,
             _ti_core.Arch.opengl,
@@ -239,7 +244,7 @@ class Texture:
             _ti_core.Arch.metal,
             _ti_core.Arch.dx11,
         )
-        if arch not in graphics_texture_arches:
+        if arch not in texture_arches:
             self._runtime_prog = None
             raise RuntimeError(
                 f"Texture resources are unavailable on the {arch.name} backend; "
@@ -259,6 +264,14 @@ class Texture:
         if arch == _ti_core.Arch.cuda and not sampler.max_anisotropy.is_integer():
             raise ValueError("CUDA max_anisotropy must be an integer in [1, 16]")
         self._definition = definition = TextureDefinition(fmt, arr_shape, mip_levels, sampler)
+        if arch == _ti_core.host_arch():
+            if len(arr_shape) not in (2, 3) or fmt not in (_ti_core.Format.r32f, _ti_core.Format.rgba32f):
+                raise ValueError("CPU textures require single-level 2D/3D r32f or rgba32f images")
+            modes = (sampler.address_mode_u, sampler.address_mode_v, sampler.address_mode_w)
+            if sampler != definition.basic_sampler or any(mode not in ("repeat", "clamp_to_edge") for mode in modes):
+                raise ValueError(
+                    "CPU textures require matching basic min/mag filters and repeat or clamp_to_edge"
+                )
         sampler_config = definition.sampler._as_core_config()
         self.tex = self._runtime_prog.create_texture(
             definition.format, definition.shape, sampler_config, definition.mip_levels
@@ -310,7 +323,7 @@ class Texture:
     def from_ndarray(self, ndarray, *, mip_level=0):
         """Upload one complete level without changing other levels.
 
-        CUDA preserves logical ndarray axes. Vulkan copies matching extents and texel sizes in raw
+        CPU and CUDA preserve logical ndarray axes. Vulkan copies matching extents and texel sizes in raw
         memory order. The texture varies fastest in x, a dense ndarray in
         its last axis. To preserve logical indices, use a kernel with
         `rw_texture.store` or supply x-fastest data in the original shape.

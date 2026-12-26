@@ -27,6 +27,7 @@
 #include "taichi/inc/cuda_kernel_utils.inc.h"
 #include "taichi/math/arithmetic.h"
 #include "taichi/runtime/llvm/list_manager_constants.h"
+#include "taichi/runtime/cpu/texture_layout.h"
 #include "taichi/runtime/llvm/snode_runtime_state.h"
 #include "taichi/runtime/llvm/sparse_tree_statistics.h"
 #include "taichi/runtime/llvm/runtime_initialization.h"
@@ -2951,6 +2952,10 @@ void cpu_parallel_range_for_cancellable(RuntimeContext *context,
                         (end - begin + block_dim - 1) / block_dim, num_threads,
                         &ctx, cpu_parallel_range_for_cancellable_task);
 }
+
+#if !ARCH_cuda && !ARCH_amdgpu
+#include "taichi/runtime/llvm/runtime_module/cpu_texture.inc.h"
+#endif
 
 int cpu_bounded_range_end(RuntimeContext *context, int begin, int end) {
   auto binding = (CpuBoundedRangeBinding *)(

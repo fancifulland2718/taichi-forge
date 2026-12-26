@@ -682,14 +682,18 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
       return nullptr;
   }
   for (const auto &entry : ti_kernel->nested_parameters) {
-    if (runtime2.arch == taichi::Arch::cuda &&
-        entry.second.ptype == ParameterType::kRWTexture &&
+    const auto type = entry.second.ptype;
+    const bool cpu_image = taichi::arch_is_cpu(runtime2.arch) &&
+                           (type == ParameterType::kTexture || type == ParameterType::kRWTexture);
+    if ((cpu_image || (runtime2.arch == taichi::Arch::cuda &&
+                       type == ParameterType::kRWTexture)) &&
         entry.first.size() == 1) {
       const auto index = static_cast<uint32_t>(entry.first.front());
       if (index >= arg_count ||
           (!managed.count(index) &&
            args[index].type != TI_ARGUMENT_TYPE_NATIVE_RESOURCE_EXT))
-        throw MemoryBindingError("CUDA RWTexture requires a managed image");
+        throw MemoryBindingError(cpu_image ? "CPU textures require a managed image"
+                                           : "CUDA RWTexture requires a managed image");
     }
     if (!entry.second.needs_grad)
       continue;
@@ -998,6 +1002,9 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
       std::any_of(graph.args.begin(), graph.args.end(), [&](const auto &entry) {
         return entry.second.tag == taichi::lang::aot::ArgKind::kArgPack ||
                entry.second.tag == taichi::lang::aot::ArgKind::kTextureCollection ||
+               (taichi::arch_is_cpu(runtime2.arch) &&
+                (entry.second.tag == taichi::lang::aot::ArgKind::kTexture ||
+                 entry.second.tag == taichi::lang::aot::ArgKind::kRWTexture)) ||
                (runtime2.arch == taichi::Arch::cuda &&
                 entry.second.tag == taichi::lang::aot::ArgKind::kRWTexture);
       })) {

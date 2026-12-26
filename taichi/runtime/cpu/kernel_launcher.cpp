@@ -271,6 +271,19 @@ void KernelLauncher::bind_runtime_context(const Context &registration,
     std::vector<int> grad_ptr_idx = key;
     grad_ptr_idx.push_back(TypeFactory::GRAD_PTR_POS_IN_NDARRAY);
 
+    if (parameter.ptype == ParameterType::kTexture ||
+        parameter.ptype == ParameterType::kRWTexture) {
+      using Kind = LaunchContextBuilder::DevAllocType;
+      const auto expected = parameter.ptype == ParameterType::kTexture
+                                ? Kind::kTexture : Kind::kRWTexture;
+      auto *allocation = static_cast<DeviceAllocation *>(ctx.array_ptrs.at(key));
+      TI_ERROR_IF(ctx.device_allocation_type.at(key) != expected || !allocation,
+                  "CPU texture requires a matching managed image");
+      auto *base = executor->get_device_alloc_info_ptr(*allocation);
+      TI_ERROR_IF(!base, "CPU texture has no backing storage");
+      ctx.set_struct_arg<uint64_t>(data_ptr_idx, reinterpret_cast<uint64_t>(base));
+      continue;
+    }
     if (parameter.is_array && ctx.device_allocation_type[key] ==
                                   LaunchContextBuilder::DevAllocType::kNone) {
       ctx.set_ndarray_ptrs(key, (uint64)ctx.array_ptrs[data_ptr_idx],

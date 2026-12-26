@@ -27,6 +27,24 @@ ImageParams image_mip_parameters(const ImageParams &params, uint32_t level);
 std::size_t image_logical_bytes(const ImageParams &params);
 bool cuda_rw_texture_supported(const ImageParams &params);
 
+#ifdef TI_WITH_LLVM
+namespace cpu {
+DeviceAllocation allocate_texture(Device &device, const ImageParams &params);
+
+// The enclosing launch or prepared plan retains both allocations.
+class TextureUpload {
+ public:
+  TextureUpload(DeviceAllocation image, DevicePtr pixels, std::size_t bytes);
+  void run() const;
+
+ private:
+  std::size_t bytes_;
+  void *dst_{nullptr};
+  void *src_{nullptr};
+};
+}  // namespace cpu
+#endif
+
 // Backend storage shared by managed JIT textures and native AOT resources.
 // The enclosing owner retains its CUDA context, serializes device updates and
 // retires all sampling work before destruction. This object does not create a

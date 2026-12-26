@@ -1,5 +1,6 @@
 from typing import Any
 
+from taichi_forge._lib import core
 from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import Ndarray
 from taichi_forge.lang._texture import Texture, TextureCollection
@@ -226,7 +227,8 @@ def _produce_injected_arg(arg, symbolic_arg=None, has_symbolic_arg=False):
                     f"expected ndim={expected.ndim}, got {actual.kind} "
                     f"ndim={actual.ndim}."
                 )
-        return Texture(Format.rgba8, (2,) * anno.num_dimensions)
+        fmt = Format.r32f if impl.current_cfg().arch == core.host_arch() else Format.rgba8
+        return Texture(fmt, (2,) * anno.num_dimensions)
     if isinstance(anno, TextureCollectionType):
         if has_symbolic_arg:
             expected = describe_annotation(anno)

@@ -35,6 +35,10 @@ def _choice(value, choices, label):
 class SamplerConfig:
     """Immutable texture sampling state.
 
+    CPU kernels use software sampling of single-level 2D/3D r32f or rgba32f
+    images. Choose matching nearest or linear filters, and repeat or
+    clamp_to_edge per axis. Leave other settings at their defaults.
+
     Vulkan reduction modes "min" and "max" take the component-wise extrema
     of the nonzero-weight texels in the filter footprint. The selected device
     and image format must support sampler min/max filtering.

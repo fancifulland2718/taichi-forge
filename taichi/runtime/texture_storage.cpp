@@ -2,8 +2,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <new>
 #include "taichi/program/texture.h"
+#ifdef TI_WITH_LLVM
+#include "taichi/rhi/cpu/cpu_device.h"
+#include "taichi/runtime/cpu/texture_layout.h"
+#endif
 
 #ifdef TI_WITH_CUDA
 #include "taichi/rhi/cuda/cuda_context.h"
@@ -55,6 +61,72 @@ std::size_t image_logical_bytes(const ImageParams &params) {
   }
   return total;
 }
+
+#ifdef TI_WITH_LLVM
+namespace cpu {
+
+DeviceAllocation allocate_texture(Device &device, const ImageParams &p) {
+  const bool volume = p.dimension == ImageDimension::d3D;
+  if ((!volume && p.dimension != ImageDimension::d2D) ||
+      (!volume && p.z != 1) || p.mip_levels != 1 ||
+      (p.format != BufferFormat::r32f && p.format != BufferFormat::rgba32f) ||
+      p.export_sharing || bool(p.usage & ImageAllocUsage::Attachment))
+    throw std::invalid_argument(
+        "CPU textures require single-level 2D/3D r32f or rgba32f images");
+  for (auto extent : {p.x, p.y, p.z})
+    if (!extent || extent > std::numeric_limits<int32_t>::max())
+      throw std::invalid_argument("CPU texture extent must fit positive i32");
+  const auto &s = p.sampler_config;
+  if (s.has_extended_sampling() || s.min_filter != s.mag_filter ||
+      (s.min_filter != ImageFilter::linear && s.min_filter != ImageFilter::nearest))
+    throw std::invalid_argument("CPU textures require matching basic min/mag filters");
+  int mask = 0;
+  int axis = 0;
+  for (auto mode : {s.address_mode_u, s.address_mode_v, s.address_mode_w}) {
+    if (mode == ImageAddressMode::clamp_to_edge)
+      mask |= 1 << axis;
+    else if (mode != ImageAddressMode::repeat)
+      throw std::invalid_argument("CPU textures require repeat or clamp_to_edge");
+    ++axis;
+  }
+
+  const auto bytes = image_logical_bytes(p);
+  if (bytes > std::numeric_limits<std::ptrdiff_t>::max() - sizeof(TextureLayout))
+    throw std::overflow_error("CPU texture allocation size overflows");
+  auto *cpu = dynamic_cast<CpuDevice *>(&device);
+  DeviceAllocation result{};
+  if (!cpu || cpu->allocate_memory({bytes + sizeof(TextureLayout)}, &result) !=
+                  RhiResult::success)
+    throw std::runtime_error("Cannot allocate CPU texture storage");
+  void *base = nullptr;
+  if (cpu->map_range_for_cpu_native(result.get_ptr(), bytes + sizeof(TextureLayout),
+                                    &base) != RhiResult::success) {
+    cpu->dealloc_memory(result);
+    throw std::runtime_error("Cannot map CPU texture storage");
+  }
+  auto *header = new (base) TextureLayout{
+      {int(p.x), int(p.y), int(p.z)}, volume ? 3 : 2,
+      p.format == BufferFormat::r32f ? 1 : 4, s.min_filter == ImageFilter::linear, mask};
+  std::memset(header + 1, 0, bytes);
+  return result;
+}
+
+TextureUpload::TextureUpload(DeviceAllocation image, DevicePtr pixels, std::size_t bytes)
+    : bytes_(bytes) {
+  auto *cpu = dynamic_cast<CpuDevice *>(image.device);
+  if (!cpu || !bytes || pixels.device != cpu || image.alloc_id == pixels.alloc_id ||
+      cpu->map_range_for_cpu_native(image.get_ptr(sizeof(TextureLayout)), bytes,
+                                    &dst_) != RhiResult::success ||
+      cpu->map_range_for_cpu_native(pixels, bytes, &src_) != RhiResult::success)
+    throw std::invalid_argument("CPU texture upload requires valid disjoint storage");
+}
+
+void TextureUpload::run() const {
+  std::memcpy(dst_, src_, bytes_);
+}
+
+}  // namespace cpu
+#endif
 
 #ifdef TI_WITH_CUDA
 namespace {

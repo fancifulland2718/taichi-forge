@@ -108,11 +108,11 @@ class SourceImageBindings:
         if len(shape) != len(arg.texture_shape):
             raise TaichiRuntimeError("AOT Texture dimension differs from the Graph kernel argument")
         if arg.tag == core.ArgKind.RWTEXTURE:
-            if arch == core.Arch.cuda:
+            if arch in (core.Arch.cuda, core.host_arch()):
                 if len(shape) not in (2, 3) or fmt not in (core.Format.r32f, core.Format.rgba32f) or mip_levels != 1:
-                    raise TaichiRuntimeError("CUDA RWTexture export requires a single-level 2D/3D r32f or rgba32f image")
+                    raise TaichiRuntimeError("CPU/CUDA RWTexture export requires a single-level 2D/3D r32f or rgba32f image")
             elif arch != core.Arch.vulkan:
-                raise TaichiRuntimeError("AOT RWTexture Graph export requires CUDA or Vulkan")
+                raise TaichiRuntimeError("AOT RWTexture Graph export requires CPU, CUDA or Vulkan")
             matches = (
                 fmt == arg.texture_format
                 if arg.texture_format != core.Format.unknown
@@ -178,13 +178,13 @@ class SourceImageBindings:
             raise TaichiRuntimeError("AOT image clear requires a qualified attachment")
         if not sampled and (context.arch != core.Arch.vulkan or not (attachment or id(owner) in self._storage_owners)):
             raise TaichiRuntimeError("AOT integer image requires a Vulkan storage-image or attachment use")
-        if context.arch not in (core.Arch.cuda, core.Arch.vulkan) or (
+        if context.arch not in (core.host_arch(), core.Arch.cuda, core.Arch.vulkan) or (
             mip_levels != 1 and len(shape) != 2
         ):
             raise TaichiRuntimeError(
-                "AOT sampled-image reconstruction requires CUDA/Vulkan; mip chains require 2D Vulkan or CUDA"
+                "AOT sampled-image reconstruction requires CPU/CUDA/Vulkan; mip chains require 2D Vulkan or CUDA"
             )
-        if context.arch == core.Arch.cuda and mip_levels == 1 and sampler != definition.basic_sampler:
+        if context.arch in (core.host_arch(), core.Arch.cuda) and mip_levels == 1 and sampler != definition.basic_sampler:
             raise TaichiRuntimeError(
                 "AOT sampled-image reconstruction requires a basic sampler with matching min/mag filters"
             )

@@ -9,6 +9,7 @@
 #include "taichi/runtime/native_array_contract.h"
 #include "taichi/runtime/native_texture_collection.h"
 #include "taichi/runtime/native_operation_registry.h"
+#include "taichi/runtime/cpu/texture_layout.h"
 #include "taichi/runtime/texture_storage.h"
 #include "taichi/program/runtime_fault.h"
 #ifdef TI_WITH_VULKAN
@@ -20,15 +21,19 @@
 #endif
 
 namespace taichi::lang {
+#ifdef TI_WITH_LLVM
+namespace {
+DeviceAllocation cpu_image_allocation(const NativeSampledImage &image);
+}
+#endif
 void NativeImageKernelBinding::validate_parameter(
     Arch arch,
     Device &device,
     const CallableBase &kernel) const {
-  if (!image_ || (arch != Arch::cuda && arch != Arch::vulkan) ||
+  if (!image_ || (arch != Arch::cuda && arch != Arch::vulkan && arch != host_arch()) ||
       image_->arch() != arch || &image_->device() != &device)
     throw std::invalid_argument(
-        "Kernel sampled image requires a qualified same-device CUDA/Vulkan "
-        "owner");
+        "Kernel sampled image requires a qualified same-device CPU/CUDA/Vulkan owner");
   const auto found = kernel.nested_parameters.find(argument_);
   if (found == kernel.nested_parameters.end() ||
       (found->second.ptype != ParameterType::kTexture &&
@@ -97,21 +102,26 @@ NativeImageKernelBinding::NativeImageKernelBinding(
     bind_cuda_texture_metadata(context, argument_, image_->cuda_fetch_object(),
                                image_->parameters().mip_levels);
   } else {
-    gfx_image_ = image_->gfx_sampled_allocation();
-    if (gfx_image_.device != &device)
+#ifdef TI_WITH_LLVM
+    if (arch_is_cpu(arch))
+      allocation_ = cpu_image_allocation(*image_);
+    else
+#endif
+      allocation_ = image_->gfx_sampled_allocation();
+    if (allocation_.device != &device)
       throw std::invalid_argument(
-          "Managed GFX sampled image is foreign or null");
+          "Managed sampled image is foreign or null");
     const auto &parameter = kernel.nested_parameters.at(argument_);
     if (parameter.ptype == ParameterType::kRWTexture) {
       const auto p = image_mip_parameters(image_->parameters(),
                                           uint32_t(parameter.texture_lod));
       context.set_arg_rw_texture_impl(argument_,
-                                      reinterpret_cast<intptr_t>(&gfx_image_),
+                                      reinterpret_cast<intptr_t>(&allocation_),
                                       {int(p.x), int(p.y), int(p.z)});
       return;
     }
     context.set_arg_texture_impl(argument_,
-                                 reinterpret_cast<intptr_t>(&gfx_image_));
+                                 reinterpret_cast<intptr_t>(&allocation_));
   }
   const auto &p = image_->parameters();
   const std::uint32_t shape[] = {p.x, p.y, p.z};
@@ -139,7 +149,7 @@ void NativeImageKernelBinding::validate(
   const auto kind = context.device_allocation_type.find(argument_);
   const void *descriptor = arch == Arch::cuda
                                ? static_cast<const void *>(&cuda_object_)
-                               : static_cast<const void *>(&gfx_image_);
+                               : static_cast<const void *>(&allocation_);
   if (kernel_ != &kernel || context_ != &context ||
       pointer == context.array_ptrs.end() || pointer->second != descriptor ||
       kind == context.device_allocation_type.end() ||
@@ -199,6 +209,7 @@ struct SampledImageDescription {
   std::optional<NativeArrayBinding> pixels;
   bool application_initialization{false};
   bool anisotropy_rounded{false};
+  bool lod_underflow{false};
 };
 // Both descriptions use the same image owner, upload operations and retirement.
 // Storage-only images are distinct from sampled images with storage usage.
@@ -408,6 +419,84 @@ void validate_pixels(Device &device,
   if (pixels.bytes != bytes)
     throw std::invalid_argument("Image pixels require exact packed storage");
 }
+
+#ifdef TI_WITH_LLVM
+class CpuSampledImage final : public NativeSampledImage {
+ public:
+  CpuSampledImage(Device &device, const SampledImageDescription &d)
+      : NativeSampledImage(d.parameters, bool(d.pixels)),
+        bytes_(image_logical_bytes(d.parameters)),
+        allocation_(cpu::allocate_texture(device, d.parameters)) {
+  }
+  ~CpuSampledImage() override {
+    allocation_.device->dealloc_memory(allocation_);
+  }
+  Arch arch() const override {
+    return host_arch();
+  }
+  Device &device() const override {
+    return *allocation_.device;
+  }
+  size_t workspace_bytes() const override {
+    return 0;
+  }
+  size_t logical_bytes() const override {
+    return bytes_;
+  }
+  size_t device_payload_bytes() const override {
+    return bytes_ + sizeof(cpu::TextureLayout);
+  }
+  std::optional<NativePreparationDependencies> preparation_dependencies()
+      const override {
+    return NativePreparationDependencies{};
+  }
+  DeviceAllocation allocation() const {
+    return allocation_;
+  }
+
+ private:
+  const size_t bytes_;
+  const DeviceAllocation allocation_;
+};
+
+DeviceAllocation cpu_image_allocation(const NativeSampledImage &image) {
+  const auto *owner = dynamic_cast<const CpuSampledImage *>(&image);
+  if (!owner)
+    throw std::invalid_argument("CPU image requires a managed CPU allocation");
+  return owner->allocation();
+}
+
+class CpuImageUpload final : public NativeOperation {
+ public:
+  explicit CpuImageUpload(const ImageUploadOperation &op)
+      : image_(op.image),
+        upload_(cpu_image_allocation(*image_), op.pixels.pointer, op.pixels.bytes) {
+  }
+  Arch arch() const override {
+    return host_arch();
+  }
+  Device &device() const override {
+    return image_->device();
+  }
+  size_t workspace_bytes() const override {
+    return 0;
+  }
+  std::optional<NativePreparationDependencies> preparation_dependencies()
+      const override {
+    return NativePreparationDependencies{{}, {image_.get()}};
+  }
+  void validate_recording(NativeRecordingState &state) const override {
+    state.initialized.insert(image_.get());
+  }
+  void run_cpu() override {
+    upload_.run();
+  }
+
+ private:
+  std::shared_ptr<NativeSampledImage> image_;
+  cpu::TextureUpload upload_;
+};
+#endif
 
 #ifdef TI_WITH_CUDA
 struct ImageUpdateRegion {
@@ -871,9 +960,19 @@ void register_image_operations(NativeOperationRegistry &registry) {
           rounded = ratio.ty == liong::json::L_JSON_FLOAT &&
                     ratio.num_float != config.sampler_config.max_anisotropy;
         }
-        return [config, rounded](const NativeOperationBindings &b) {
+        bool underflow = false;
+        if (p.obj.inner.count("sampler")) {
+          const auto &s = p["sampler"];
+          for (const auto *key : {"lod_bias", "min_lod"}) {
+            if (s.obj.inner.count(key) && s[key].ty == liong::json::L_JSON_FLOAT &&
+                s[key].num_float != 0 && float(s[key].num_float) == 0)
+              underflow = true;
+          }
+        }
+        return [config, rounded, underflow](const NativeOperationBindings &b) {
           SampledImageDescription d{config};
           d.anisotropy_rounded = rounded;
+          d.lod_underflow = underflow;
           if (b.count("pixels"))
             d.pixels = b.at("pixels").array();
           return d;
@@ -943,6 +1042,23 @@ void register_image_operations(NativeOperationRegistry &registry) {
         };
       },
       {}, {}, {{"mip_levels", {"pixels"}}});
+#ifdef TI_WITH_LLVM
+  registry.register_context_factory<SampledImageDescription>(
+      host_arch(), NativeOperationMode::cpu,
+      [](NativePreparationContext &c, const SampledImageDescription &d) {
+        if (d.anisotropy_rounded || d.lod_underflow)
+          throw std::invalid_argument("CPU textures require basic sampler state");
+        auto owner = std::make_shared<CpuSampledImage>(c.device, d);
+        if (d.pixels)
+          cpu::TextureUpload(owner->allocation(), d.pixels->pointer, d.pixels->bytes).run();
+        return owner;
+      });
+  registry.register_factory<ImageUploadOperation>(
+      host_arch(), NativeOperationMode::cpu,
+      [](Arch, Device &, const ImageUploadOperation &op) {
+        return std::make_shared<CpuImageUpload>(op);
+      });
+#endif
 #ifdef TI_WITH_CUDA
   registry.register_context_factory<SampledImageDescription>(
       Arch::cuda, NativeOperationMode::cuda_capture,

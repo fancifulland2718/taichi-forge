@@ -97,7 +97,7 @@ class NativeImageKernelBinding final : public NativeKernelResourceBinding {
   const CallableBase *kernel_;
   const LaunchContextBuilder *context_;
   std::uint64_t cuda_object_{0};
-  DeviceAllocation gfx_image_{kDeviceNullAllocation};
+  DeviceAllocation allocation_{kDeviceNullAllocation};
 };
 
 // Collect the image owners of one ordered sequence. Different arguments of
