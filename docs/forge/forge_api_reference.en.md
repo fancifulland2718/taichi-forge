@@ -911,12 +911,34 @@ premultiplied = gfx.ColorTarget(
 # An independent accumulation target can use one/one. Integer IDs cannot blend.
 ```
 
-Color and depth targets must be distinct live 2D single-level textures with
-attachment usage and equal extents; depth targets require `depth32f`. Preparation
-checks the actual image/view, framebuffer and viewport device limits, and queries
+To draw into a managed 2D color mip, first upload **every** level with
+`image.from_ndarray(pixels, mip_level=i)`. Select the level explicitly, including
+level 0 on a chain. Omitting it still requires a single level.
+
+```python
+pipeline.draw(image, buffers, draw=gfx.Draw(3), mip_level=1)
+overlay = pipeline.record_pass(
+    (draw,), colors=(gfx.ColorAttachment("image", mip_level=1, load_op="load"),)
+)
+```
+
+`pipeline.record(..., mip_level=1)` also fixes the selection at recording time.
+Clear, load, store and viewport use the selected level. A subsequent kernel can
+fetch any level of the same texture. Other levels stay unchanged. Use distinct
+live single-sample 2D textures with attachment usage and matching **selected**
+extents. Each color can select a different level. Depth requires single-level
+`depth32f`. Whole-image dependencies and exclusive ownership still apply.
+
+Run `python -m taichi_forge.examples.graph.graphics_mip --archive preview.tcm`
+for a 16×8 image with an 8×4 preview. Its AOT plan binds one input per level
+(`pixels_0`, `pixels_1`, `pixels_2`) for `image/upload_mips` at initialization.
+Use the matching Runtime for the new color field. The plan uses a private
+texture in both ordinary execution and an explicit graphics domain.
+
+Preparation checks the actual image/view, framebuffer and viewport device limits, and queries
 format capabilities once per distinct format in the pass. Blending checks reuse
 those results. Aliasing sampled inputs with attachments,
-MSAA resolves, sparse output locations and mip/layer attachment views are not
+MSAA resolves, sparse output locations and array-layer attachment views are not
 exposed. Limits are checked during preparation, not every draw. A prepared
 MRT call returns its color textures as a tuple; single-color calls keep their
 single-Texture result. Subsequent kernels can consume float targets through

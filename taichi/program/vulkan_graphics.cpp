@@ -661,6 +661,15 @@ std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pas
     Texture *depth,
     const std::vector<VulkanGraphicsDrawCommand> &commands,
     const VulkanGraphicsPassInfo &pass) {
+  return prepare_vulkan_graphics_pass(colors, depth, commands, pass, {});
+}
+
+std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pass(
+    const std::vector<VulkanGraphicsColorAttachment> &colors,
+    Texture *depth,
+    const std::vector<VulkanGraphicsDrawCommand> &commands,
+    const VulkanGraphicsPassInfo &pass,
+    const std::vector<std::optional<std::uint32_t>> &color_mips) {
   auto submission_guard = acquire_runtime_resource_submission_guard();
   auto packet = std::make_shared<PreparedVulkanGraphicsPass>();
   packet->state = std::make_shared<PreparedVulkanGraphicsPass::State>();
@@ -673,12 +682,22 @@ std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pas
   std::vector<VulkanGraphicsColorTarget> color_targets;
   std::vector<const Ndarray *> arrays;
   std::vector<const Texture *> textures;
-  for (const auto &attachment : colors) {
+  TI_ERROR_IF(!color_mips.empty() && color_mips.size() != colors.size(),
+              "Color mip selection must match the attachment count");
+  for (size_t i = 0; i < colors.size(); ++i) {
+    const auto &attachment = colors[i];
     const auto *target = attachment.texture;
     TI_ERROR_IF(!target || target->owning_program() != this,
                 "Vulkan graphics attachment belongs to another Program or is null.");
-    color_targets.push_back({target->get_device_allocation(), attachment.clear,
-                             attachment.clear_bits});
+    const auto level = color_mips.empty() ? std::nullopt : color_mips[i];
+    const auto allocation = target->get_device_allocation();
+    if (level && target->get_mip_levels() > 1) {
+      TI_ERROR_IF(*level >= target->get_mip_levels(),
+                  "Graphics color mip level is outside the allocated chain");
+      TI_ERROR_IF(!std::get<0>(device->get_vk_image(allocation))->has_complete_uploads(),
+                  "Multilevel color attachments require initialization of every mip level");
+    }
+    color_targets.push_back({allocation, attachment.clear, attachment.clear_bits, level});
     textures.push_back(target);
   }
   TI_ERROR_IF(depth && depth->owning_program() != this,
@@ -929,11 +948,12 @@ std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pas
     // attachment collision and is deliberately not used.
     replay_key.reserve(32 + commands.size() * 32);
     replay_key.push_back(0x4652475250415353ull);  // "FRGRPASS"
-    replay_key.push_back(3);
+    replay_key.push_back(4);
     replay_key.push_back(reinterpret_cast<std::uintptr_t>(this));
     replay_key.push_back(colors.size());
     for (std::size_t i = 0; i < colors.size(); ++i) {
       append_graphics_allocation_key(replay_key, device, color_allocations[i]);
+      replay_key.push_back(color_targets[i].mip_level.value_or(0));
       replay_key.push_back(colors[i].clear);
       for (const auto component : colors[i].clear_bits) {
         replay_key.push_back(component);
@@ -1590,6 +1610,13 @@ void Program::destroy_vulkan_graphics_pipeline(std::uint64_t) {
 std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pass(
     const std::vector<VulkanGraphicsColorAttachment> &, Texture *, const std::vector<VulkanGraphicsDrawCommand> &,
     const VulkanGraphicsPassInfo &) {
+  TI_ERROR("Vulkan graphics passes are unavailable in this build.");
+}
+
+std::shared_ptr<PreparedVulkanGraphicsPass> Program::prepare_vulkan_graphics_pass(
+    const std::vector<VulkanGraphicsColorAttachment> &, Texture *,
+    const std::vector<VulkanGraphicsDrawCommand> &, const VulkanGraphicsPassInfo &,
+    const std::vector<std::optional<std::uint32_t>> &) {
   TI_ERROR("Vulkan graphics passes are unavailable in this build.");
 }
 

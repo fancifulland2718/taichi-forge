@@ -723,10 +723,29 @@ premultiplied = gfx.ColorTarget(
 # 独立累积附件可用 one/one；整数 ID 附件仍必须禁用混合。
 ```
 
-颜色和深度附件必须是互不相同、尺寸一致、具有 attachment usage 的存活二维单级 Texture；
-深度格式须为 `depth32f`。准备阶段检查实际图像/view，以及设备的 framebuffer 和 viewport 限值；
+向受管二维彩色纹理的某一层绘制前，先用 `image.from_ndarray(pixels, mip_level=i)`
+完整上传**每一层**。多级纹理必须显式选层，包括选择第 0 层。省略层号时仍要求单级纹理。
+
+```python
+pipeline.draw(image, buffers, draw=gfx.Draw(3), mip_level=1)
+overlay = pipeline.record_pass(
+    (draw,), colors=(gfx.ColorAttachment("image", mip_level=1, load_op="load"),)
+)
+```
+
+`pipeline.record(..., mip_level=1)` 也可在录制时指定层号。清除、加载、存储和视口只作用于
+所选层，其他层保持不变，后续内核可直接读取同一纹理的各层。各附件必须是互不相同、具备
+attachment usage 的存活二维单采样纹理。多个彩色附件可分别选层，所选层的**实际尺寸**必须一致。
+深度附件须为同尺寸的单级 `depth32f`。依赖与排他借用仍以整张纹理为单位。
+
+运行 `python -m taichi_forge.examples.graph.graphics_mip --archive preview.tcm` 可在
+16×8 纹理上绘制 8×4 预览。示例的 AOT 计划为 `image/upload_mips` 逐层绑定初始化输入
+（`pixels_0`、`pixels_1`、`pixels_2`），请使用支持新选层字段的配套 Runtime。
+默认执行和显式 graphics 执行域均可使用该计划的实例私有纹理。
+
+准备阶段检查实际图像和视图，以及设备的 framebuffer 和 viewport 限值。
 每个 pass 中每种格式的能力只查询一次，混合校验复用结果。不开放采样输入与附件别名、
-MSAA resolve、稀疏 output location、mip/layer 附件 view。准备阶段检查限值，不逐 draw 重验。
+MSAA resolve、稀疏 output location 和数组层附件视图。准备阶段检查限值，不逐 draw 重验。
 多附件 prepared 调用返回按 location 排列的 Texture tuple；旧单附件调用仍返回单 Texture。
 后续 kernel 可用 `Texture.fetch` 消费浮点目标，用匹配格式的 `rw_texture.load` 读取整数 ID
 （如 `fmt=ti.Format.r32u`），无需 readback 或 ID 打包。比较多 pass 时计入所有附件显存及完整

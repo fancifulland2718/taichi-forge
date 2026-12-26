@@ -91,6 +91,7 @@ def graphics_recording_identity(recording, *, single_draw=False):
             ),
         )
         colors = ((recording.color, "clear", "store", recording.clear_color),)
+        levels = (recording.mip_level,)
         depth_load, depth_store = "clear", "store"
     else:
         draws = tuple(
@@ -112,10 +113,12 @@ def graphics_recording_identity(recording, *, single_draw=False):
             for item in recording.colors
         )
         depth_load, depth_store = recording.depth_load_op, recording.depth_store_op
+        levels = tuple(item.mip_level for item in recording.colors)
     facts = {
         "schema": "taichi_forge.graphics_recording.v1",
         "draws": draws,
         "colors": colors,
+        **({"color_mip_levels": levels} if any(level is not None for level in levels) else {}),
         "depth": (
             None
             if recording.depth is None

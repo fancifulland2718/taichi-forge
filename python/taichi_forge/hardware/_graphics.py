@@ -137,17 +137,21 @@ def _bytes(value, label):
 class ColorAttachment:
     """A color output at its tuple position (fragment output location).
 
-    Clear values remain typed: use integers for integer textures. Only mip zero,
-    single-sample 2D attachments and ``store`` are currently supported.
+    Use integer clear values for integer textures. Set ``mip_level`` to render
+    to one level of an initialized 2D chain. Omitting it requires a single
+    level. Clear, load, store and viewport apply to the selected extent.
     """
 
     name: str
     load_op: str = "clear"
     store_op: str = "store"
     clear_value: tuple = (0, 0, 0, 1)
+    mip_level: int | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "name", _name(self.name, "color binding"))
+        if self.mip_level is not None:
+            _u32(self.mip_level, "color mip_level")
         if self.load_op not in _ATTACHMENT_LOAD_OPS:
             raise ValueError("color load_op must be 'clear' or 'load'")
         if self.store_op != "store":
@@ -622,9 +626,10 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
         vertex_buffers=None,
         depth=None,
         index_buffer=None,
-        clear_color=(0.0, 0.0, 0.0, 1.0),
+        clear_color=(0, 0, 0, 1),
         clear_depth=0.0,
         viewport=None,
+        mip_level=None,
     ):
         if not isinstance(pipeline, VulkanGraphicsPipeline):
             raise TypeError(
@@ -671,7 +676,13 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
         if len(binding_names) != len(set(binding_names)):
             raise ValueError("graphics resource binding names must be unique")
 
-        clear_color = tuple(float(component) for component in clear_color)
+        # The original single-color call takes floats. Explicit mip selection
+        # uses the typed pass ABI, including exact integer clear values.
+        clear_color = (
+            tuple(float(component) for component in clear_color)
+            if mip_level is None
+            else ColorAttachment(color, clear_value=clear_color, mip_level=mip_level).clear_value
+        )
         if len(clear_color) != 4:
             raise ValueError("clear_color must contain four values")
         if viewport is None:
@@ -709,6 +720,7 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
         object.__setattr__(self, "_pipeline_handle", pipeline_handle)
         object.__setattr__(self, "draw", draw)
         object.__setattr__(self, "color", color)
+        object.__setattr__(self, "mip_level", mip_level)
         object.__setattr__(self, "depth", depth)
         object.__setattr__(
             self, "vertex_buffers", MappingProxyType(normalized_vertices)
@@ -738,7 +750,8 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
 
     @property
     def resource_effects(self):
-        effects = [ResourceEffect(self.color, GraphAccess.WRITE)]
+        access = GraphAccess.WRITE if self.mip_level is None else GraphAccess.READ_WRITE
+        effects = [ResourceEffect(self.color, access)]
         if self.depth is not None:
             effects.append(ResourceEffect(self.depth, GraphAccess.WRITE))
         effects.extend(
@@ -801,6 +814,21 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
             index is not None,
         )
         with hardware_failure_phase("provider_execution_failure"):
+            if self.mip_level is not None:
+                # Resolve the identical typed attachment packet as record_pass.
+                program = self.pipeline._runtime_prog
+                packet = program._prepare_vulkan_graphics_pass(
+                    ((color.tex, True, self.clear_color, self.mip_level),),
+                    None if depth is None else depth.tex,
+                    (raw_draw,),
+                    depth is not None,
+                    self.viewport,
+                    self._experimental_retained_replay
+                    and os.environ.get("TI_VULKAN_GRAPHICS_RETAINED_REPLAY_PROOF") == "1",
+                    self.clear_depth,
+                )
+                program._execute_vulkan_graphics_pass(packet)
+                return color
             self.pipeline._runtime_prog._vulkan_graphics_pass(
                 color.tex,
                 None if depth is None else depth.tex,
@@ -834,6 +862,7 @@ class VulkanGraphicsDrawRecording(BackendCommandRecording):
             lifetime_leases=lambda item: (item.pipeline,),
             debug_info=lambda item: {
                 "kind": "vulkan_graphics_draw",
+                "mip_level": item.mip_level,
                 "indexed": item.index_buffer is not None,
                 "vertex_binding_count": len(item.vertex_buffers),
             },
@@ -955,7 +984,9 @@ class VulkanGraphicsPassRecording(BackendCommandRecording):
         effects = {}
         for attachment in colors:
             effects[attachment.name] = (
-                GraphAccess.WRITE if attachment.load_op == "clear" else GraphAccess.READ_WRITE
+                GraphAccess.WRITE
+                if attachment.load_op == "clear" and attachment.mip_level is None
+                else GraphAccess.READ_WRITE
             )
         if depth is not None:
             effects[depth] = (
@@ -1238,7 +1269,11 @@ class VulkanGraphicsPassRecording(BackendCommandRecording):
 
         with hardware_failure_phase("provider_plan_failure"):
             command = self._runtime_prog._prepare_vulkan_graphics_pass(
-                tuple((bindings[x.name].tex, x.load_op == "clear", x.clear_value) for x in self.colors),
+                tuple(
+                    (bindings[x.name].tex, x.load_op == "clear", x.clear_value)
+                    + (() if x.mip_level is None else (x.mip_level,))
+                    for x in self.colors
+                ),
                 None if depth is None else depth.tex,
                 tuple(raw_draws),
                 depth is not None and self.depth_load_op == "clear",
@@ -1327,6 +1362,7 @@ class VulkanGraphicsPassRecording(BackendCommandRecording):
                 ),
                 "color_load_op": item.color_load_op,
                 "color_attachments": tuple((x.name, x.load_op, x.store_op, x.clear_value) for x in item.colors),
+                "color_mip_levels": tuple(x.mip_level for x in item.colors),
                 "depth_load_op": item.depth_load_op,
             },
             publish_time_binding_validation_stable=True,
@@ -1580,10 +1616,12 @@ class VulkanGraphicsPipeline:
         draw,
         depth=None,
         index_buffer=None,
-        clear_color=(0.0, 0.0, 0.0, 1.0),
+        clear_color=(0, 0, 0, 1),
         clear_depth=0.0,
         viewport=None,
+        mip_level=None,
     ):
+        """Draw to a single-level texture or the selected mip of a fully uploaded chain."""
         symbolic_vertices = {binding: f"vertex_{binding}" for binding in vertex_buffers}
         recording = self.record(
             draw,
@@ -1594,6 +1632,7 @@ class VulkanGraphicsPipeline:
             clear_color=clear_color,
             clear_depth=clear_depth,
             viewport=viewport,
+            mip_level=mip_level,
         )
         bindings = {"color": color}
         if depth is not None:

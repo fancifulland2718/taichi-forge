@@ -3,6 +3,7 @@
 #include "taichi/runtime/native_acceleration_structure.h"
 #include "taichi/runtime/native_host_blob.h"
 #include "taichi/runtime/native_image.h"
+#include "taichi/runtime/texture_storage.h"
 #include "taichi/runtime/vulkan_graphics_pipeline.h"
 #include "taichi/runtime/vulkan_graphics_pass.h"
 #include "taichi/common/operation_json.h"
@@ -223,6 +224,7 @@ struct PassDescription {
   struct Color {
     bool clear;
     std::array<uint32_t, 4> bits;
+    std::optional<uint32_t> mip_level;
   };
   std::vector<Color> colors;
   bool depth_clear{true};
@@ -352,7 +354,7 @@ class PreparedPass final : public NativeOperation {
     VulkanGraphicsPassTargets targets;
     std::vector<Draw> draws;
     std::vector<size_t> indirect_draws;
-    std::vector<std::shared_ptr<NativeSampledImage>> reads, clears;
+    std::vector<std::shared_ptr<NativeSampledImage>> reads, clears, mip_targets;
     std::vector<std::pair<std::shared_ptr<NativeShaderAccelerationStructure>,
                           NativeShaderStages>>
         scene_reads;
@@ -381,7 +383,7 @@ class PreparedPass final : public NativeOperation {
     std::vector<VulkanGraphicsColorTarget> colors;
     for (size_t i = 0; i < d.colors.size(); ++i)
       colors.push_back({d.targets[i]->gfx_sampled_allocation(),
-                        d.colors[i].clear, d.colors[i].bits});
+                        d.colors[i].clear, d.colors[i].bits, d.colors[i].mip_level});
     payload_->targets = prepare_vulkan_graphics_pass_targets(
         device_, colors,
         d.depth ? d.depth->gfx_sampled_allocation() : kDeviceNullAllocation,
@@ -408,7 +410,12 @@ class PreparedPass final : public NativeOperation {
       if (inserted)
         images_.emplace_back(allocation, layout);
       image_uses_.push_back({image, layout == ImageLayout::shader_read});
-      (clear ? payload_->clears : payload_->reads).push_back(image);
+      // A render pass clears only its one-level attachment view. It can
+      // never initialize a chain, even when it overwrites every pixel there.
+      if (layout == ImageLayout::color_attachment && image->parameters().mip_levels > 1)
+        payload_->mip_targets.push_back(image);
+      else
+        (clear ? payload_->clears : payload_->reads).push_back(image);
     };
     for (size_t i = 0; i < d.targets.size(); ++i) {
       retain_image(d.targets[i], ImageLayout::color_attachment,
@@ -588,6 +595,14 @@ class PreparedPass final : public NativeOperation {
           state);
     for (const auto &image : payload_->reads)
       image->validate_sampling(state);
+    for (const auto &image : payload_->mip_targets) {
+      if (state.initialized.count(image.get())) continue;
+      if (image->gfx_managed_owner() &&
+          std::get<0>(device_.get_vk_image(image->gfx_sampled_allocation()))->has_complete_uploads())
+        continue;
+      throw std::invalid_argument(
+          "Multilevel color attachments require initialization of every mip level with image/upload_mips");
+    }
     for (const auto &image : payload_->clears)
       state.initialized.insert(image.get());
   }
@@ -762,8 +777,10 @@ PassDescription pass_parameters(const Json &p, PassFeatures features) {
       d.viewport[i] = u32(v[i]);
   }
   for (const auto &v : array(p, "colors")) {
-    fields(v, {"clear", "clear_bits"});
-    PassDescription::Color color{optional_bool(v, "clear", true), {}};
+    fields(v, {"clear", "clear_bits", "mip_level"});
+    PassDescription::Color color{optional_bool(v, "clear", true), {}, std::nullopt};
+    if (v.obj.inner.count("mip_level"))
+      color.mip_level = u32(v["mip_level"]);
     if (v.obj.inner.count("clear_bits")) {
       const auto &bits = array(v, "clear_bits");
       if (bits.size() != 4)
@@ -941,16 +958,17 @@ static void register_graphics_pass(NativeOperationRegistry &registry) {
       same_device(device, d.depth);
     if (d.attachments) {
       const auto &contract = *d.attachments;
-      const auto match = [&](const NativeSampledImage &image,
-                             BufferFormat format) {
+      const auto match = [&](const NativeSampledImage &image, BufferFormat format,
+                             std::optional<uint32_t> level = std::nullopt) {
         const auto &p = image.parameters();
-        if (p.dimension != ImageDimension::d2D || p.x != contract.width ||
-            p.y != contract.height || p.z != 1 || p.mip_levels != 1 ||
+        const auto extent = image_mip_parameters(p, level.value_or(0));
+        if (p.dimension != ImageDimension::d2D || extent.x != contract.width ||
+            extent.y != contract.height || p.z != 1 || (!level && p.mip_levels != 1) ||
             p.format != format)
           throw std::invalid_argument("Graphics attachment layout contract mismatch");
       };
       for (size_t i = 0; i < d.targets.size(); ++i)
-        match(*d.targets[i], contract.colors[i]);
+        match(*d.targets[i], contract.colors[i], d.colors[i].mip_level);
       if (bool(d.depth) != contract.depth.has_value())
         throw std::invalid_argument("Graphics attachment depth contract mismatch");
       if (d.depth)

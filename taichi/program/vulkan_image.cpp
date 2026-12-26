@@ -313,6 +313,18 @@ void Program::execute_vulkan_buffer_image_copy(
     else
       enqueue_compute_op_lambda(copy, refs);
     mark_runtime_submission_pending();
+    // The submission gate orders this upload before any later prepared pass.
+    // A validated copy covering the full extent necessarily starts at zero.
+    if (to_image && slot.view->get_mip_levels() > 1) {
+      const auto level = params.image_mip_level;
+      const auto full = slot.view->get_mip_size(level);
+      const auto &extent = params.image_extent;
+      if (level < 32 && extent.x == full[0] && extent.y == full[1] &&
+          extent.z == full[2]) {
+        auto *device = static_cast<vulkan::VulkanDevice *>(image.device);
+        std::get<0>(device->get_vk_image(image))->uploaded_mips |= uint32_t{1} << level;
+      }
+    }
   });
 }
 

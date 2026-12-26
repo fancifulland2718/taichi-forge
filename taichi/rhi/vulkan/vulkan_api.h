@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "taichi/rhi/vulkan/vulkan_common.h"
 #include "taichi/rhi/backend_error.h"
 
@@ -241,6 +243,13 @@ struct DeviceObjVkImage : public DeviceObj {
   VkImageUsageFlags usage{0};
   VmaAllocator allocator{nullptr};
   VmaAllocation allocation{nullptr};
+  // Only complete, ordered buffer uploads count. Clearing a render view never
+  // proves that the other levels of a managed image have been populated.
+  std::atomic<uint32_t> uploaded_mips{0};
+  bool has_complete_uploads() const {
+    return mip_levels <= 32 &&
+           uploaded_mips.load() == ((uint64_t{1} << mip_levels) - 1);
+  }
   ~DeviceObjVkImage() override;
 };
 using IVkImage = std::shared_ptr<DeviceObjVkImage>;

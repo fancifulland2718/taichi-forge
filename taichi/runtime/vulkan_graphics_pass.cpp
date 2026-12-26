@@ -33,34 +33,44 @@ VulkanGraphicsPassTargets prepare_vulkan_graphics_pass_targets(
   std::unordered_set<VkImage> images;
   std::unordered_map<VkFormat, VkFormatFeatureFlags> formats;
   const auto &limits = device.get_vk_physical_device_props().limits;
-  auto validate = [&](DeviceAllocation allocation, bool is_depth) {
+  auto validate = [&](DeviceAllocation allocation, bool is_depth,
+                      std::optional<uint32_t> mip_level = std::nullopt) {
     TI_ERROR_IF(
         allocation == kDeviceNullAllocation || allocation.device != &device,
         "Vulkan graphics attachment belongs to another device or is null.");
-    const auto [image, view, format] = device.get_vk_image(allocation);
+    auto [image, view, format] = device.get_vk_image(allocation);
     TI_ERROR_IF(image->type != VK_IMAGE_TYPE_2D ||
                     view->type != VK_IMAGE_VIEW_TYPE_2D || image->width == 0 ||
                     image->height == 0 || image->depth != 1,
                 "Vulkan graphics attachments must be nonempty 2D images.");
+    const uint32_t level = mip_level.value_or(0);
+    TI_ERROR_IF(level >= image->mip_levels || level >= 32,
+                "Graphics color mip level is outside the allocated chain");
+    if (mip_level)
+      view = device.get_vk_lod_imageview(allocation, int(level));
     const auto &range = view->subresource_range;
-    TI_ERROR_IF(image->mip_levels != 1 || range.baseMipLevel != 0 ||
+    TI_ERROR_IF((!mip_level && image->mip_levels != 1) ||
+                    range.baseMipLevel != level ||
                     range.levelCount != 1 || image->array_layers != 1 ||
                     range.baseArrayLayer != 0 || range.layerCount != 1,
-                "Graphics attachments currently require single-level, "
-                "single-layer Texture views");
+                "Graphics attachments require single-level, single-layer "
+                "Texture views (select a color mip explicitly for chains)");
+    if (!is_depth) result.color_views.push_back(view);
     TI_ERROR_IF(!images.insert(image->image).second,
                 "Graphics attachments must not alias");
+    const uint32_t width = std::max(1u, image->width >> level);
+    const uint32_t height = std::max(1u, image->height >> level);
     if (!result.width) {
-      result.width = image->width;
-      result.height = image->height;
+      result.width = width;
+      result.height = height;
     }
-    TI_ERROR_IF(image->width != result.width || image->height != result.height,
+    TI_ERROR_IF(width != result.width || height != result.height,
                 "Vulkan graphics attachments must have the same 2D shape.");
     TI_ERROR_IF(
-        image->width > limits.maxFramebufferWidth ||
-            image->height > limits.maxFramebufferHeight ||
-            image->width > uint32_t((std::numeric_limits<int>::max)()) ||
-            image->height > uint32_t((std::numeric_limits<int>::max)()),
+        width > limits.maxFramebufferWidth ||
+            height > limits.maxFramebufferHeight ||
+            width > uint32_t((std::numeric_limits<int>::max)()) ||
+            height > uint32_t((std::numeric_limits<int>::max)()),
         "Vulkan graphics attachment exceeds the device framebuffer or command "
         "coordinate limit.");
     const bool depth_format = format == VK_FORMAT_D16_UNORM ||
@@ -92,7 +102,7 @@ VulkanGraphicsPassTargets prepare_vulkan_graphics_pass_targets(
   };
   for (size_t i = 0; i < colors.size(); ++i) {
     const auto &color = colors[i];
-    const auto [format, features] = validate(color.allocation, false);
+    const auto [format, features] = validate(color.allocation, false, color.mip_level);
     const auto [status, buffer_format] = vulkan::buffer_format_vk_to_ti(format);
     TI_ERROR_IF(status != RhiResult::success,
                 "Unsupported Vulkan graphics color attachment format");
@@ -154,7 +164,8 @@ void begin_vulkan_graphics_pass(CommandList *commands,
   vk->begin_renderpass_typed(
       0, 0, int(targets.width), int(targets.height), targets.colors.size(),
       targets.colors.data(), targets.color_clears.get(),
-      targets.clear_colors.data(), depth_ptr, depth_ptr && targets.depth_clear);
+      targets.clear_colors.data(), depth_ptr, depth_ptr && targets.depth_clear,
+      targets.color_views.data());
   const auto &viewport = targets.viewport;
   commands->set_raster_viewport_and_scissor(int(viewport[0]), int(viewport[1]),
                                             int(viewport[0] + viewport[2]),

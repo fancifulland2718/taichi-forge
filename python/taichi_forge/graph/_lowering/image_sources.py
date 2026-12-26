@@ -54,18 +54,21 @@ class SourceImageBindings:
             raise TaichiRuntimeError("AOT storage image source differs from its fixed launch binding")
         self._storage_owners.add(id(owner))
 
-    def require_attachment(self, name):
+    def require_attachment(self, name, *, mip_level=None):
         owner = self.require(name)
-        self.qualify_attachment(owner)
+        self.qualify_attachment(owner, mip_level=mip_level)
+        return owner.mip_shape(0 if mip_level is None else mip_level)
 
-    def qualify_attachment(self, owner):
+    def qualify_attachment(self, owner, *, mip_level=None):
         """Qualify an exact retained attachment without inventing public names."""
         if type(owner) is not Texture:
             raise TaichiRuntimeError("AOT attachment requires a Texture, not a collection")
         self._validate_owner(owner)
         _, shape, mip_levels, _ = owner._creation_metadata
-        if len(shape) != 2 or mip_levels != 1:
-            raise TaichiRuntimeError("AOT graphics attachments require single-mip 2D textures")
+        if len(shape) != 2 or (mip_level is None and mip_levels != 1):
+            raise TaichiRuntimeError("AOT graphics requires single-mip 2D attachments or an explicit color mip")
+        if mip_level is not None and not 0 <= mip_level < mip_levels:
+            raise TaichiRuntimeError("AOT color mip level is outside the allocated chain")
         self._attachment_owners.add(id(owner))
 
     def retained_attachment(self, context, owner, *, first_clear=False):
@@ -194,7 +197,9 @@ class SourceImageBindings:
             # a conditional clear/copy cannot authorize an unconditional read.
             inputs = (
                 context.resource_inputs.require(owner, ports)
-                if not (first_clear or full_overwrite) or context.resource_inputs.has_inputs(owner) else None
+                if (attachment and mip_levels > 1)
+                or not (first_clear or full_overwrite)
+                or context.resource_inputs.has_inputs(owner) else None
             )
             resource = NativeResourceBinding(
                 owner,

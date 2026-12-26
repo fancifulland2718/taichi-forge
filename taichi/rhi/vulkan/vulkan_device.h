@@ -636,14 +636,16 @@ class VulkanCommandList : public CommandList {
   void begin_renderpass_typed(int x0, int y0, int x1, int y1,
                              uint32_t count, const DeviceAllocation *colors,
                              const bool *clear, const VkClearColorValue *values,
-                             DeviceAllocation *depth, bool depth_clear);
+                             DeviceAllocation *depth, bool depth_clear,
+                             const vkapi::IVkImageView *color_views = nullptr);
 
  private:
   void begin_renderpass_impl(int x0, int y0, int x1, int y1,
                             uint32_t count, const DeviceAllocation *colors,
                             const bool *clear, const VkClearColorValue *values,
                             const std::vector<float> *float_values,
-                            DeviceAllocation *depth, bool depth_clear);
+                            DeviceAllocation *depth, bool depth_clear,
+                            const vkapi::IVkImageView *color_views = nullptr);
 
  public:
 

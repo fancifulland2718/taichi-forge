@@ -2181,17 +2181,19 @@ void VulkanCommandList::begin_renderpass_typed(
     int x0, int y0, int x1, int y1, uint32_t num_color_attachments,
     const DeviceAllocation *color_attachments, const bool *color_clear,
     const VkClearColorValue *clear_colors,
-    DeviceAllocation *depth_attachment, bool depth_clear) {
+    DeviceAllocation *depth_attachment, bool depth_clear,
+    const vkapi::IVkImageView *color_views) {
   begin_renderpass_impl(x0, y0, x1, y1, num_color_attachments,
                        color_attachments, color_clear, clear_colors, nullptr,
-                       depth_attachment, depth_clear);
+                       depth_attachment, depth_clear, color_views);
 }
 
 void VulkanCommandList::begin_renderpass_impl(
     int x0, int y0, int x1, int y1, uint32_t num_color_attachments,
     const DeviceAllocation *color_attachments, const bool *color_clear,
     const VkClearColorValue *clear_colors, const std::vector<float> *float_colors,
-    DeviceAllocation *depth_attachment, bool depth_clear) {
+    DeviceAllocation *depth_attachment, bool depth_clear,
+    const vkapi::IVkImageView *color_views) {
   const auto clear_value = [&](uint32_t i) {
     if (clear_colors) {
       return clear_colors[i];
@@ -2223,6 +2225,8 @@ void VulkanCommandList::begin_renderpass_impl(
     for (uint32_t i = 0; i < num_color_attachments; i++) {
       auto [image, view, format] =
           ti_device_->get_vk_image(color_attachments[i]);
+      if (color_views) view = color_views[i];
+      buffer_->refs.push_back(view);
       bool clear = color_clear[i];
       rp_desc.color_attachments.emplace_back(format, clear);
 
@@ -2306,6 +2310,7 @@ void VulkanCommandList::begin_renderpass_impl(
 
   for (uint32_t i = 0; i < num_color_attachments; i++) {
     auto [image, view, format] = ti_device_->get_vk_image(color_attachments[i]);
+    if (color_views) view = color_views[i];
     rp_desc.color_attachments.emplace_back(format, color_clear[i]);
     fb_desc.attachments.push_back(view);
     clear_values[i].color = clear_value(i);
@@ -4988,7 +4993,10 @@ vkapi::IVkImageView VulkanDevice::get_vk_imageview(
 vkapi::IVkImageView VulkanDevice::get_vk_lod_imageview(
     const DeviceAllocation &alloc,
     int lod) const {
-  return get_image_alloc_internal(alloc).view_lods[lod];
+  const auto &views = get_image_alloc_internal(alloc).view_lods;
+  TI_ERROR_IF(lod < 0 || size_t(lod) >= views.size(),
+              "Vulkan image has no view for the requested mip level");
+  return views[lod];
 }
 
 DeviceAllocation VulkanDevice::create_image(const ImageParams &params) {

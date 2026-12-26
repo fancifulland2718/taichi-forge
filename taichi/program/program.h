@@ -1552,6 +1552,13 @@ class TI_DLL_EXPORT Program {
       Texture *depth,
       const std::vector<VulkanGraphicsDrawCommand> &commands,
       const VulkanGraphicsPassInfo &pass);
+  // Keep the original entry and attachment layout for single-level callers.
+  std::shared_ptr<PreparedVulkanGraphicsPass> prepare_vulkan_graphics_pass(
+      const std::vector<VulkanGraphicsColorAttachment> &colors,
+      Texture *depth,
+      const std::vector<VulkanGraphicsDrawCommand> &commands,
+      const VulkanGraphicsPassInfo &pass,
+      const std::vector<std::optional<std::uint32_t>> &color_mips);
   std::size_t execute_vulkan_graphics_pass(
       const std::shared_ptr<PreparedVulkanGraphicsPass> &packet);
   std::shared_ptr<gfx::ExternalGraphCommand> vulkan_graphics_graph_command(

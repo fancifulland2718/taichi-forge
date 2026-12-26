@@ -57,7 +57,7 @@ def _parts(recording):
                     index_buffer=recording.index_buffer,
                 ),
             ),
-            (ColorAttachment(recording.color, clear_value=recording.clear_color),),
+            (ColorAttachment(recording.color, clear_value=recording.clear_color, mip_level=recording.mip_level),),
             "clear",
         )
     return recording.draws, recording.colors, recording.depth_load_op
@@ -82,9 +82,13 @@ def preflight(recording, context):
             raise TaichiRuntimeError("AOT graphics recording requires classic raster or direct mesh draws")
     if any(type(item.draw) is IndirectDraw for item in draws) and any(type(item.draw) is MeshDraw for item in draws):
         raise TaichiRuntimeError("AOT pass_indirect cannot mix mesh and classic indirect draws")
-    for name in (*(value.name for value in colors), recording.depth):
-        if name is not None:
-            context.source_images.require_attachment(name)
+    extents = {
+        context.source_images.require_attachment(value.name, mip_level=value.mip_level) for value in colors
+    }
+    if recording.depth is not None:
+        extents.add(context.source_images.require_attachment(recording.depth))
+    if len(extents) != 1:
+        raise TaichiRuntimeError("AOT graphics attachments must have the same selected 2D shape")
     cache[id(recording)] = parts
     return parts
 
@@ -208,6 +212,7 @@ def export(recording, context):
         colors=[
             dict(
                 clear=value.load_op == "clear",
+                **({"mip_level": value.mip_level} if value.mip_level is not None else {}),
                 clear_bits=_clear_bits(
                     context.source_images.require(value.name)._creation_metadata[0], value.clear_value
                 ),

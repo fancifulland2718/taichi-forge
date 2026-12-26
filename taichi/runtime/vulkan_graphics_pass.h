@@ -19,6 +19,7 @@ struct VulkanGraphicsIndirectParameters {
 }  // namespace taichi::lang
 
 #ifdef TI_WITH_VULKAN
+#include "taichi/rhi/vulkan/vulkan_api.h"
 #include "taichi/rhi/vulkan/vulkan_common.h"
 #include <functional>
 #include <map>
@@ -34,13 +35,15 @@ struct VulkanGraphicsColorTarget {
   DeviceAllocation allocation{kDeviceNullAllocation};
   bool clear{true};
   std::array<uint32_t, 4> clear_bits{};
+  std::optional<uint32_t> mip_level;
 };
 
 // Physical attachment certificate prepared once, without a Program. The caller
 // retains image owners and supplies initialization, layout and queue ordering.
-// This packet owns no images and does not establish initialized contents.
+// The retained views pin their backing images but establish no initial contents.
 struct VulkanGraphicsPassTargets {
   std::vector<DeviceAllocation> colors;
+  std::vector<vkapi::IVkImageView> color_views;
   std::vector<VkClearColorValue> clear_colors;
   std::shared_ptr<bool[]> color_clears;
   std::vector<int> color_types;

@@ -112,11 +112,14 @@ void bind_program_graphics(ProgramBinding &program) {
     }
     return targets;
   };
-  auto parse_graphics_colors = [](const py::sequence &raw) {
+  auto parse_graphics_colors = [](const py::sequence &raw,
+                                  std::vector<std::optional<uint32_t>> &mips) {
     std::vector<VulkanGraphicsColorAttachment> colors;
     for (const auto item_handle : raw) {
       const auto item = py::cast<py::tuple>(item_handle);
-      TI_ERROR_IF(item.size() != 3, "Color attachment requires texture, load operation and clear values");
+      TI_ERROR_IF(item.size() != 3 && item.size() != 4,
+                  "Color attachment requires texture, load operation, clear values and optional mip level");
+      mips.push_back(item.size() == 4 ? py::cast<std::optional<uint32_t>>(item[3]) : std::nullopt);
       VulkanGraphicsColorAttachment color;
       color.texture = py::cast<Texture *>(item[0]);
       color.clear = py::cast<bool>(item[1]);
@@ -492,14 +495,15 @@ void bind_program_graphics(ProgramBinding &program) {
              const std::array<std::uint32_t, 4> &viewport, bool retained_replay,
              float clear_depth) {
             auto commands = parse_vulkan_graphics_draws(raw_draws);
-            auto colors = parse_graphics_colors(raw_colors);
+            std::vector<std::optional<uint32_t>> mips;
+            auto colors = parse_graphics_colors(raw_colors, mips);
             VulkanGraphicsPassInfo pass;
             pass.depth_clear = depth_clear;
             pass.clear_depth = clear_depth;
             pass.retained_replay = retained_replay;
             pass.viewport = viewport;
             py::gil_scoped_release release;
-            return program->prepare_vulkan_graphics_pass(colors, depth, commands, pass);
+            return program->prepare_vulkan_graphics_pass(colors, depth, commands, pass, mips);
           },
           py::arg("colors"), py::arg("depth"), py::arg("draws"),
           py::arg("depth_clear"), py::arg("viewport"),
