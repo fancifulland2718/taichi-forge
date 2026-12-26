@@ -57,7 +57,34 @@ def test_trig_f64(taichi_op, np_op):
     _test_op(ti.f64, taichi_op, np_op)
 
 
-@pytest.mark.parametrize("name", ("atan2", "sin", "cos", "tan", "asin", "acos", "exp", "log"))
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, offline_cache=False)
+def test_exp_log_f32():
+    @ti.kernel
+    def evaluate(x: ti.f32) -> ti.types.vector(2, ti.f32):
+        return ti.Vector([ti.exp(x), ti.log(x)])
+
+    for x in (0.125, 1.0, 2.0):
+        np.testing.assert_allclose(list(evaluate(x)), [np.exp(x), np.log(x)], rtol=1e-5, atol=1e-7)
+
+
+@test_utils.test(arch=ti.vulkan, default_fp=ti.f32, offline_cache=False)
+def test_vulkan_exp_log_explicit_f64_default_mode():
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+        pytest.skip("Vulkan device lacks shaderFloat64")
+
+    @ti.kernel
+    def evaluate(x: ti.f64, y: ti.f64) -> ti.types.vector(2, ti.f64):
+        return ti.Vector([ti.exp(x), ti.log(y)])
+
+    for x in (-2.0**-33, 2.0**-33, -0.25, 0.5):
+        y = 1.0 + x
+        factor, strain = evaluate(x, y)
+        np.testing.assert_allclose([factor, strain], [np.exp(x), np.log(y)], rtol=1e-12, atol=0)
+        assert (factor < 1) == (x < 0) and factor != 1
+    assert list(evaluate(0.0, 1.0)) == [1.0, 0.0]
+
+
+@pytest.mark.parametrize("name", ("atan2", "sin", "cos", "tan", "asin", "acos"))
 @test_utils.test(arch=ti.vulkan, fast_math=False, offline_cache=False)
 def test_vulkan_f64_transcendental_diagnostic(name):
     if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):

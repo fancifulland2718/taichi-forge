@@ -34,6 +34,7 @@
 #include "taichi/util/line_appender.h"
 #include "taichi/codegen/spirv/kernel_utils.h"
 #include "taichi/codegen/spirv/spirv_ir_builder.h"
+#include "taichi/codegen/spirv/spirv_f64_math.h"
 #include "taichi/codegen/spirv/sparse_grid_layout.h"
 #include "taichi/codegen/spirv/spirv_redundancy_elimination.h"
 #include "taichi/ir/transforms.h"
@@ -4583,6 +4584,12 @@ class TaskCodegen : public IRVisitor {
       } else {
         TI_NOT_IMPLEMENTED
       }
+    } else if (arch_ == Arch::vulkan && src_dt == PrimitiveType::f64 &&
+               (stmt->op_type == UnaryOpType::exp ||
+                stmt->op_type == UnaryOpType::log)) {
+      F64Math math(*ir_);
+      val = stmt->op_type == UnaryOpType::exp ? math.exp(operand_val)
+                                              : math.log(operand_val);
     } else if (stmt->op_type == UnaryOpType::frexp) {
       // FrexpStruct is an SSA composite, with no storage-buffer offsets.
       constexpr uint32_t frexp_struct = 52;

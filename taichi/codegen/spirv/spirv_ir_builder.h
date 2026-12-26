@@ -669,6 +669,9 @@ class IRBuilder {
   SType u32_type() const {
     return t_uint32_;
   }
+  SType v2_int_type() const {
+    return t_v2_int_;
+  }
   // §16.12 (S2): uvec4 result type for OpGroupNonUniformBallot. Valid
   // only when the device cap spirv_has_subgroup_ballot is on.
   SType v4_uint_type() const {
