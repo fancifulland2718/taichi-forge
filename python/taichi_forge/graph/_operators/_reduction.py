@@ -216,7 +216,7 @@ class _GraphReductionRecipeSource:
         dtype = values.dtype()
         if dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64) or output.dtype() != dtype:
             raise TypeError("Graph reduction input/output must share a 32- or 64-bit integer or floating dtype")
-        reduction_backend(dtype, operation)
+        self.backend = reduction_backend(dtype, operation)
         identity, associativity, order, determinism = ReductionSemantics.properties(operation, str(dtype))
         if determinism == "within_tolerance" and (absolute_tolerance is None or relative_tolerance is None):
             raise ValueError(f"{dtype} Graph reduction requires explicit absolute_tolerance and relative_tolerance")
@@ -558,6 +558,20 @@ class _GraphReductionRecipeSource:
         self._prepare_manifests()
         return self._manifests
 
+    def memory_contracts(self):
+        return dict(
+            memory_layout_requirements=tuple(
+                (
+                    port.name,
+                    self.semantics.count if i == 0 else 1,
+                    _ti_core.data_type_size(port.dtype()),
+                    _ti_core.data_type_alignment(port.dtype()),
+                )
+                for i, port in enumerate(self.ports)
+            ),
+            memory_disjoint_pairs=tuple(combinations((port.name for port in self.ports), 2)),
+        )
+
     def materialize(
         self,
         builder,
@@ -695,19 +709,10 @@ class _GraphReductionRecipeSource:
 
         start = len(builder._pending_ir_nodes)
         builder.append(sequence)
-        requirements = tuple(
-            (port.name, self.semantics.count if i == 0 else 1,
-             _ti_core.data_type_size(port.dtype()), _ti_core.data_type_alignment(port.dtype()))
-            for i, port in enumerate(self.ports)
-        )
-        disjoint = tuple(combinations((port.name for port in self.ports), 2))
+        contracts = self.memory_contracts()
         for index in range(start, len(builder._pending_ir_nodes)):
             node = builder._pending_ir_nodes[index]
-            builder._pending_ir_nodes[index] = replace(
-                node,
-                memory_disjoint_pairs=disjoint,
-                memory_layout_requirements=requirements,
-            )
+            builder._pending_ir_nodes[index] = replace(node, **contracts)
         if record_selection:
             self.selected_recipe_id = manifest.recipe_id
             self.selected_strategy = manifest.strategy
@@ -721,6 +726,7 @@ def append_typed_graph_reduction(
     output,
     *,
     count,
+    capacity=None,
     op="sum",
     indices=None,
     absolute_tolerance=None,
@@ -731,13 +737,18 @@ def append_typed_graph_reduction(
     source = _GraphReductionRecipeSource(
         values,
         output,
-        count,
+        count if capacity is None else capacity,
         operation=op,
         indices=indices,
         absolute_tolerance=absolute_tolerance,
         relative_tolerance=relative_tolerance,
     )
-    source.materialize(builder, requested_recipe_id, label=label)
+    if capacity is not None:
+        from ._bounded_reduction import append_bounded_reduction
+
+        append_bounded_reduction(builder, source, count, label)
+    else:
+        source.materialize(builder, requested_recipe_id, label=label)
     return source
 
 

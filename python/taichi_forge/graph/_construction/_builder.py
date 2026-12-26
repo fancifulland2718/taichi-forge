@@ -500,6 +500,7 @@ class _GraphAssembly:
         output,
         *,
         count,
+        capacity=None,
         op="sum",
         indices=None,
         absolute_tolerance=None,
@@ -508,9 +509,13 @@ class _GraphAssembly:
     ):
         """Append one typed, complete Graph reduction phase.
 
-        Reduce the first positive `count` elements of a rank-one array into
-        `output[0]` using sum (default), min or max. Both arrays must be
-        disjoint and have the same i32/u32/f32 or supported i64/u64/f64 dtype.
+        Reduce a rank-one prefix into `output[0]` using sum (default), min or max.
+        Supply a fixed positive `count` or a symbolic i32 `count` with positive
+        `capacity`. The latter shares the graph-wide clamped count with bounded
+        dispatches. Empty prefixes write zero for sums, NaN for floating
+        extrema, the integer identity otherwise, and -1 for any index.
+        Arrays must be disjoint and have the same i32/u32/f32 or supported
+        i64/u64/f64 dtype.
         CPU, CUDA and Vulkan execute on device. Floating sums require both
         tolerances with at least one positive. Extrema prefer numbers to NaNs
         and order negative zero below positive zero. For min/max, optionally
@@ -524,14 +529,24 @@ class _GraphAssembly:
 
         operation_start = len(self._runtime_graph_recipe_operations)
 
+        if capacity is not None:
+            if getattr(count, "tag", None) != ArgKind.SCALAR or count.dtype() != i32:
+                raise TypeError("Graph reduction with capacity requires a symbolic i32 count")
+            if isinstance(capacity, bool) or not isinstance(capacity, int) or not 1 <= capacity <= 0x7FFFFFFF:
+                raise ValueError("Graph reduction capacity must be an integer in [1, 2^31-1]")
+        elif getattr(count, "tag", None) == ArgKind.SCALAR:
+            raise ValueError("Graph reduction with a symbolic count requires capacity")
         if indices is not None:
             values, output, indices = _bind_managed_array_arguments(self, (values, output, indices))
+        elif capacity is not None:
+            values, output = _bind_managed_array_arguments(self, (values, output))
         self._bind_declared_private_args((values, output) if indices is None else (values, output, indices))
         source = append_typed_graph_reduction(
             self,
             values,
             output,
             count=count,
+            capacity=capacity,
             op=op,
             indices=indices,
             absolute_tolerance=absolute_tolerance,
@@ -539,6 +554,10 @@ class _GraphAssembly:
             label=label,
             requested_recipe_id=None,
         )
+        if capacity is not None:
+            # The bounded kernel and its count contract were recorded together.
+            # Fixed-count recipe selection must not replace this operation.
+            return self
         source._recipe_source_key = (
             f"graph_reduction:{len(self._graph_reduction_sources)}"
         )
@@ -1028,6 +1047,13 @@ class _GraphAssembly:
         )
         return packet_arg, packet, True, gap
 
+    def _host_count_contract(self, handle):
+        name = handle.count_name
+        contract = self._bounded_count_contracts.setdefault(name, handle)
+        if contract.capacity != handle.capacity:
+            raise TaichiRuntimeError(f"Bounded count {name!r} changes capacity within one Graph")
+        return contract
+
     def _bounded_extent_contract(self, extent_name, capacity, *, expected_extent=None):
         contract = self._bounded_extent_contracts.get(extent_name)
         if contract is None:
@@ -1212,11 +1238,10 @@ class _GraphAssembly:
                 kernel_cpp, backend, allow_range_setup=True
             )
             _verify_bounded_host_range(kernel_cpp, unzipped_args, count)
-            contract = self._bounded_count_contracts.get(count.name)
-            if contract is not None and contract.capacity != capacity:
-                raise TaichiRuntimeError(
-                    f"Bounded count {count.name!r} changes capacity within one Graph"
-                )
+            handle = HostBoundedDispatchHandle(
+                count_name=count.name, capacity=capacity, block_dim=selected_block, backend=backend
+            )
+            contract = self._host_count_contract(handle)
             self._record_dispatch(kernel_cpp, unzipped_args, label)
             self._pending_ir_nodes[-1] = replace(
                 self._pending_ir_nodes[-1],
@@ -1229,14 +1254,8 @@ class _GraphAssembly:
                     count_source="host_scalar",
                 ),
             )
-            handle = HostBoundedDispatchHandle(
-                count_name=count.name,
-                capacity=capacity,
-                block_dim=selected_block,
-                backend=backend,
-            )
             # Keep per-dispatch geometry for reporting but bind each scalar once.
-            self._retain_runtime_graph_lease(self._bounded_count_contracts.setdefault(count.name, handle))
+            self._retain_runtime_graph_lease(contract)
             return handle
 
         selected_block = _bounded_kernel_geometry(

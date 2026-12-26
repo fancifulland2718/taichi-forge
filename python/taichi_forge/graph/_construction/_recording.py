@@ -72,7 +72,8 @@ def _record_backend_dispatch(builder, backend, dispatch, ir_node):
         )
         return
     domain = ir_node.bounded_domain if isinstance(ir_node, DispatchNode) else None
-    if domain is None:
+    if domain is None or domain.count_source == "host_scalar":
+        # Host counts are ordinary scalar arguments, never device extent packets.
         builder.dispatch(kernel, args, label)
         return
     requirement = domain.physical_grid_requirement
