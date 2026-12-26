@@ -1544,10 +1544,14 @@ typedef enum TiExecutionControlCapabilityFlagBitsExt {
   TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_MASKED_WHILE_BIT_EXT = 1 << 2,
   // One compact iteration, including its trailing condition dispatches.
   TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_SINGLE_COMPACT_256_BIT_EXT = 1 << 3,
+  // Ordinary-queue scalar replay, independent of execution-domain features.
+  TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F32_BIT_EXT = 1 << 4,
+  TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F64_BIT_EXT = 1 << 5,
   TI_EXECUTION_CONTROL_CAPABILITY_FLAG_BITS_MAX_ENUM_EXT = 0x7fffffff,
 } TiExecutionControlCapabilityFlagBitsExt;
 
-// Cold availability of qualified flat kernel while routes on this runtime.
+// Cold availability of flat kernel while routes and ordinary floating
+// parameter updates on this runtime and device.
 // Does not allocate control arrays, compile, capture, or launch work. This is
 // not admission of arbitrary nested/provider graphs; preparation still checks
 // concrete operands, layouts, backend limits and capture legality.
@@ -1684,7 +1688,10 @@ TI_DLL_EXPORT TiSubmissionTicket TI_API_CALL
 ti_submit_prepared_ext(TiRuntime runtime, TiPreparedExecution execution);
 // Ordinary-queue live scalar frames share prepared code. CUDA try-submit
 // returns false while a prior replay uses its staging frame. Vulkan records
-// live integer values on the same ordered queue as the prepared compute work.
+// live values on the same ordered queue as the prepared compute work.
+// Replay-only i32/u32/i64/u64/f32/f64 values use their compiled bit patterns,
+// with zero upper bits for 32-bit values. Query ordinary floating support via
+// ti_get_execution_control_capabilities_ext before selecting a new route.
 TI_DLL_EXPORT TiPreparedExecution TI_API_CALL
 ti_prepare_execution_plan_parameters_ext(
     TiRuntime runtime, TiAotModule module, uint64_t description_size,
@@ -1695,12 +1702,12 @@ TI_DLL_EXPORT TiBool TI_API_CALL
 ti_try_submit_prepared_ordinary_parameters_ext(
     TiRuntime runtime, TiPreparedExecution execution, uint32_t parameter_count,
     const uint64_t *parameters, TiSubmissionTicket *ticket);
-// Enqueue live integer arguments and a flat Vulkan compute Graph on the ordinary queue.
+// Enqueue live scalar arguments and a flat Vulkan compute Graph on the ordinary queue.
 TI_DLL_EXPORT void TI_API_CALL
 ti_launch_prepared_vulkan_parameters_ext(
     TiRuntime runtime, TiPreparedExecution execution, uint32_t parameter_count,
     const uint64_t *parameters);
-// Replay live integer arguments on CPU (synchronous) or the ordinary Vulkan queue.
+// Replay live scalar arguments on CPU (synchronous) or the ordinary Vulkan queue.
 TI_DLL_EXPORT void TI_API_CALL
 ti_launch_prepared_ordinary_parameters_ext(
     TiRuntime runtime, TiPreparedExecution execution, uint32_t parameter_count,

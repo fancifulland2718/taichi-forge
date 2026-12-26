@@ -504,7 +504,7 @@ FixedExecution::FixedExecution(
                 dispatch->kernel->args_size - patch.argument_offset <
                     patch.bytes)
               throw std::invalid_argument(
-                  "Invalid Vulkan integer submission parameter binding");
+                  "Invalid Vulkan scalar submission parameter binding");
             const auto next = offsets.lower_bound(patch.argument_offset);
             if ((next != offsets.end() &&
                  next->first - patch.argument_offset < patch.bytes) ||

@@ -37,6 +37,55 @@ def publish_floats(out: ti.types.ndarray(ti.u64, 2), index: ti.i32,
     out[index, 2] = ti.bit_cast(weight, ti.u64)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_ordinary_mixed_float_parameters(tmp_path):
+    import struct
+
+    backend = ti.cfg.arch.name
+    caps = ["spirv_has_int64", "spirv_has_float64"] if backend == "vulkan" else []
+    if caps and not all(ti.lang.impl.get_runtime().prog.get_device_caps().get(c) for c in caps):
+        pytest.skip("Vulkan u64 bit-pattern output needs shaderInt64 and shaderFloat64")
+    artifact = ti.aot.Module(caps=caps, artifact_format="bc-library" if backend == "cuda" else None)
+    artifact.add_kernel(publish_floats)
+    path = tmp_path / "mixed.tcm"
+    artifact.archive(str(path))
+    op = dict(kind="kernel", entry="publish_floats", arguments=["out", "index", "alpha", "guard", "weight"])
+    if backend != "vulkan":
+        # Live values take precedence over constant candidates.
+        op["specialization"] = dict(constant_args=[1, 2, 3, 4])
+    plan = ExecutionPlan([op])
+    with Runtime(backend) as runtime:
+        assert {"ordinary_parameters_f32", "ordinary_parameters_f64"} <= runtime.execution_control_capabilities()
+        module = runtime.load_module(path)
+        values = ((-0.0, -0.0), (0.1, 1.0 + 2**-30), (float("inf"), -float("inf")), (float("nan"), float("nan")))
+        out = runtime.ndarray("u64", (len(values), 3))
+        args = dict(out=out, index=0, alpha=0.0, guard=12345, weight=Scalar("f64", 0))
+        names = ("weight", "index", "alpha")
+        with pytest.raises(RuntimeError, match="ABI"):
+            plan.prepare(module, dict(args, weight=0.0), mutable_parameters=names)
+        with pytest.raises(RuntimeError, match="replay-only"):
+            ExecutionPlan([op], initialization=[op]).prepare(module, args, mutable_parameters=names)
+        with plan.prepare(module, args, mutable_parameters=names) as call:
+            call.initialize()
+            from contextlib import ExitStack
+
+            # Vulkan records all four updates before any host wait. CUDA
+            # reuses one staging frame only after its completion.
+            with ExitStack() as scope:
+                tickets = []
+                for i, (alpha, weight) in enumerate(values):
+                    ticket = scope.enter_context(call.submit(values=dict(index=i, alpha=alpha, weight=weight)))
+                    if backend == "cuda":
+                        ticket.wait()
+                    else:
+                        tickets.append(ticket)
+                for ticket in tickets:
+                    ticket.wait()
+        expected = [(int.from_bytes(struct.pack("<f", a), "little"), 12345,
+                     int.from_bytes(struct.pack("<d", w), "little")) for a, w in values]
+        np.testing.assert_array_equal(np.frombuffer(out.read(), np.uint64).reshape(-1, 3), np.array(expected, np.uint64))
+
+
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
 def test_jit_aot_float_submission_abi_and_instances(tmp_path):
     import struct

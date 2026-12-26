@@ -768,7 +768,14 @@ class ExecutionPlan:
 
     def prepare(self, module, arguments, *, gradients=None, execution_domain=None, mutable_parameters=(),
                 snode_instance=None):
-        """Resolve a frozen plan to the same native executor as kernel.prepare()."""
+        """Resolve a frozen plan to the same native executor as kernel.prepare().
+
+        Declare replay-only scalar names in mutable_parameters. Ordinary
+        CPU/CUDA/Vulkan kernel plans support i32/u32/i64/u64 and, on runtimes
+        advertising ordinary_parameters_f32 or ordinary_parameters_f64, the
+        corresponding floating type. Use Scalar("f64", value) for doubles.
+        Supply all declared values together to each submit() call.
+        """
         return self._prepare(module, arguments, gradients=gradients, execution_domain=execution_domain,
                              mutable_parameters=mutable_parameters, snode_instance=snode_instance)
 
@@ -856,10 +863,12 @@ class ExecutionPlan:
             raise ValueError("Bounded host counts require ordinary CPU/CUDA/Vulkan execution")
         submission_parameters = SubmissionParameters(mutable_parameters, bounded_counts=self._bounded_counts)
         if submission_parameters.names and execution_domain is None:
-            ordinary_integers = (runtime.arch in ("cpu", "x64", "arm64", "vulkan")
-                                 and snode_instance is None
-                                 and runtime._api.ordinary_parameter_launch(runtime.arch) is not None)
-            if ((runtime.arch != "cuda" and not ordinary_integers)
+            ordinary_parameters = (
+                runtime.arch in ("cpu", "x64", "arm64", "vulkan")
+                and snode_instance is None
+                and runtime._api.ordinary_parameter_launch(runtime.arch) is not None
+            )
+            if ((runtime.arch != "cuda" and not ordinary_parameters)
                     or source is not None or self.binding_strategy is not None):
                 raise ValueError("mutable_parameters requires an ordinary CPU/CUDA/Vulkan kernel plan or an independent execution domain")
         with runtime._lock:

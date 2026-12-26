@@ -321,7 +321,10 @@ class Runtime:
             }
 
     def execution_control_capabilities(self):
-        """Cold native route facts for flat kernel while preparation.
+        """Cold native routes for flat kernel loops and ordinary scalar updates.
+
+        ordinary_parameters_f32 and ordinary_parameters_f64 describe this
+        device's ordinary queue. Older runtimes may not advertise these bits.
 
         Queries this loaded Runtime and device, without compiling, capturing or
         allocating arrays. Concrete graph eligibility remains a prepare check;
@@ -337,6 +340,8 @@ class Runtime:
                     (2, "cuda_conditional_while"),
                     (4, "vulkan_masked_while"),
                     (8, "vulkan_single_compact_256"),
+                    (16, "ordinary_parameters_f32"),
+                    (32, "ordinary_parameters_f64"),
                 ) if flags & bit
             )
 

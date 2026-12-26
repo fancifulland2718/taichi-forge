@@ -1548,6 +1548,33 @@ TiPreparedExecution ti_prepare_compute_graph_ext(
   return TI_NULL_HANDLE;
 }
 
+// Report the route for this runtime, not the independent-domain build flags.
+// A Vulkan double is uploaded as two words. The shader needs Float64, but
+// scalar transport does not perform any 64-bit integer arithmetic on device.
+static TiFlags ordinary_float_parameters(Runtime &rt) {
+  constexpr TiFlags f32 =
+      TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F32_BIT_EXT;
+  constexpr TiFlags f64 =
+      TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F64_BIT_EXT;
+#ifdef TI_WITH_LLVM
+  if (taichi::arch_is_cpu(rt.arch))
+    return f32 | f64;
+#endif
+#ifdef TI_WITH_CUDA
+  if (rt.arch == taichi::Arch::cuda)
+    return f32 | f64;
+#endif
+#ifdef TI_WITH_VULKAN
+  if (rt.arch == taichi::Arch::vulkan && dynamic_cast<::GfxRuntime *>(&rt)) {
+    const auto &caps = rt.get().get_caps();
+    return caps.get(taichi::lang::DeviceCapability::spirv_has_float64)
+               ? f32 | f64
+               : f32;
+  }
+#endif
+  return 0;
+}
+
 // The scalar ABI carries zero-extended i32 bits. Inspect the sign bit before
 // comparing with capacity so a negative request cannot select the full range.
 static uint32_t bounded_host_count(uint32_t bits, uint32_t capacity) {
@@ -1658,6 +1685,8 @@ static TiPreparedExecution prepare_execution_plan_impl(
           "Execution plan argument names must be unique and nonempty");
   }
   std::unordered_map<std::string, std::size_t> parameter_slots;
+  const auto ordinary_floats =
+      parameter_count && !domain ? ordinary_float_parameters(rt) : 0;
   for (uint32_t i = 0; i < parameter_count; ++i) {
     if (!parameter_names[i] || !*parameter_names[i] ||
         !parameter_slots.emplace(parameter_names[i], i).second)
@@ -1667,20 +1696,29 @@ static TiPreparedExecution prepare_execution_plan_impl(
     const auto argument = arguments.find(name);
     if (argument == arguments.end() ||
         argument->second->type != TI_ARGUMENT_TYPE_SCALAR ||
-        (argument->second->value.scalar.type != TI_DATA_TYPE_U64 &&
-         argument->second->value.scalar.type != TI_DATA_TYPE_I64 &&
-         argument->second->value.scalar.type != TI_DATA_TYPE_U32 &&
-         argument->second->value.scalar.type != TI_DATA_TYPE_I32 &&
-         !((rt.arch == taichi::Arch::cuda ||
-            (domain && rt.arch == taichi::Arch::vulkan)) &&
-           (argument->second->value.scalar.type == TI_DATA_TYPE_F32 ||
-            argument->second->value.scalar.type == TI_DATA_TYPE_F64))) ||
         !plan.replay_bindings.count(name) ||
         plan.initialization_bindings.count(name))
       throw MemoryBindingError(
-          "Submission parameters require replay-only i32/u32/i64/u64 "
-          "scalars (also f32/f64 on CUDA or an independent Vulkan domain): " +
-          name);
+          "Submission parameters require replay-only scalars: " + name);
+    const auto type = argument->second->value.scalar.type;
+    if (type == TI_DATA_TYPE_F32 || type == TI_DATA_TYPE_F64) {
+      if (domain && rt.arch != taichi::Arch::cuda &&
+          rt.arch != taichi::Arch::vulkan)
+        throw MemoryBindingError("Unsupported floating parameter domain: " + name);
+      const auto required =
+          type == TI_DATA_TYPE_F32
+              ? TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F32_BIT_EXT
+              : TI_EXECUTION_CONTROL_CAPABILITY_ORDINARY_PARAMETERS_F64_BIT_EXT;
+      if (!domain && !(ordinary_floats & required))
+        throw MemoryBindingError(
+            rt.arch == taichi::Arch::vulkan && type == TI_DATA_TYPE_F64
+                ? "Ordinary Vulkan f64 parameters require spirv_has_float64: " + name
+                : "Unsupported ordinary floating parameter: " + name);
+    } else if (type != TI_DATA_TYPE_U64 && type != TI_DATA_TYPE_I64 &&
+               type != TI_DATA_TYPE_U32 && type != TI_DATA_TYPE_I32) {
+      throw MemoryBindingError(
+          "Submission parameters require i32/u32/i64/u64/f32/f64 scalars: " + name);
+    }
   }
   std::unordered_set<std::string> patched_parameters;
   std::unordered_set<std::string> frozen_metadata;
@@ -3328,23 +3366,24 @@ TiFlags ti_get_execution_control_capabilities_ext(TiRuntime runtime) {
   }
   auto &rt = *reinterpret_cast<Runtime *>(runtime);
   std::lock_guard<std::recursive_mutex> lock(rt.submission_mutex());
+  auto flags = ordinary_float_parameters(rt);
 #ifdef TI_WITH_LLVM
   if (taichi::arch_is_cpu(rt.arch))
-    return TI_EXECUTION_CONTROL_CAPABILITY_CPU_EXACT_WHILE_BIT_EXT;
+    flags |= TI_EXECUTION_CONTROL_CAPABILITY_CPU_EXACT_WHILE_BIT_EXT;
 #endif
 #ifdef TI_WITH_CUDA
   if (rt.arch == taichi::Arch::cuda &&
       taichi::lang::cuda::FixedGraph::conditional_control_available())
-    return TI_EXECUTION_CONTROL_CAPABILITY_CUDA_CONDITIONAL_WHILE_BIT_EXT;
+    flags |= TI_EXECUTION_CONTROL_CAPABILITY_CUDA_CONDITIONAL_WHILE_BIT_EXT;
 #endif
 #ifdef TI_WITH_VULKAN
   // Compact masked replay uses core Vulkan compute indirect dispatch. The
   // prepared executor checks the specific region and control bindings.
   if (rt.arch == taichi::Arch::vulkan && dynamic_cast<::GfxRuntime *>(&rt))
-    return TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_MASKED_WHILE_BIT_EXT |
-           TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_SINGLE_COMPACT_256_BIT_EXT;
+    flags |= TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_MASKED_WHILE_BIT_EXT |
+             TI_EXECUTION_CONTROL_CAPABILITY_VULKAN_SINGLE_COMPACT_256_BIT_EXT;
 #endif
-  return 0;
+  return flags;
   TI_CAPI_TRY_CATCH_END();
   return 0;
 }
