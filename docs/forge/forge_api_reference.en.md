@@ -2413,7 +2413,8 @@ alive across frames.
 | `experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | Encode consecutive equal integer-key runs into unique keys and i32 lengths. |
 | `experimental_unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select the first value from each consecutive equal-value run. |
 | `experimental_unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select one key and the first payload from each consecutive key run. |
-| `experimental_segmented_reduce(values, layout, output, *, op="sum", method="auto", workspace=None)` | Sum each segment described by an immutable `SegmentedLayout`. |
+| `experimental_segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | Segment sums or ndarray min/max with optional original indices. |
+| `argmin(values, output, indices, *, count=None)`, `argmax(...)` | Write the extremum and first original index of a positive prefix. |
 | `experimental_segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | Inclusive or exclusive sum within each segment. |
 | `experimental_reduce(values, output, *, op="sum", method="auto", workspace=None)` | Reduce 1D `values` into scalar `output[0]`. `op` supports `"sum"`, `"min"`, and `"max"` where the selected backend supports them. |
 | `experimental_histogram(values, bins, *, method="auto", workspace=None)` | Histogram integer values into fixed bins. |
@@ -2503,9 +2504,11 @@ segment and must be disjoint from input. Scan output has exactly `capacity`
 elements and may be exactly in-place or disjoint. Only the scan prefix below
 `num_items` is defined; the padded tail is capacity storage, not another
 segment. Matrix fields, StructNdarray views/raw payloads, and sparse SNodes are
-not supported by the current contract. Only `op="sum"` is implemented.
+not supported by the current contract. For ndarray min/max, auto and serial
+use the same ordered device fold as Graph segmented reduction. Omit
+`indices` to request just the value. Grouped reduction and fields require sum.
 
-Reduce `method="auto"` uses the grouped ndarray provider where possible and
+For sum, reduce `method="auto"` uses the grouped ndarray provider where possible and
 the stable segment-local `serial` method for dense fields. Integer results are
 exact; grouped floating sum can vary with backend atomic order, while explicit
 `serial` follows stable left-to-right segment order. Reverse AD is supported
@@ -2845,7 +2848,7 @@ is unchanged.
 Dense Field-specific layouts, lifetime, concurrency, AD, and backend behavior
 are documented in [Dense Field Graph](dense_field_graph.en.md).
 
-### `GraphBuilder.reduce(values, output, *, count, op="sum", absolute_tolerance=None, relative_tolerance=None, label=None)`
+### `GraphBuilder.reduce(values, output, *, count, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
 
 Reduce the first `count` elements of `values` into `output[0]`. Each replay
 overwrites this element. A later dispatch can read it on the same device.
@@ -2861,6 +2864,52 @@ graph = builder.compile()
 - CPU, CUDA and Vulkan support `sum`, `min` and `max`. Use disjoint rank-one scalar arrays with matching `i32`, `u32`, `f32`, `i64`, `u64` or `f64` elements and a fixed count in `[1, 2**31 - 1]`. Vulkan needs the corresponding 64-bit shader capability. Floating-point 64-bit extrema also need shaderInt64 for bit comparisons.
 - Integer sums wrap at the element width. Floating sums allow reassociation and require explicit finite, nonnegative absolute and relative tolerances, at least one positive. Other operations require zero or omitted tolerances.
 - Floating extrema ignore NaNs when any number is present, return NaN for all-NaN input and order negative zero below positive zero. CUDA retains its specialized i32 and f32 sum recipes. The portable path uses disjoint stripes and a Graph-owned intermediate for counts above 32.
+
+#### Locate extrema and gather properties
+
+The following ordinary calls and Graph recording are independent. Use
+`ti.algorithms.argmax` and `op="max"` for maxima. Omitting `count` in an
+ordinary argmin or argmax reduces the entire nonempty input.
+
+```python
+import numpy as np
+
+layout = ti.algorithms.SegmentedLayout.from_offsets(np.array([0, 3, 3, 6], np.int32))
+values = ti.ndarray(ti.f32, 6)
+values.from_numpy(np.array([4, 1, 1, 7, -2, 5], np.float32))
+best, index = ti.ndarray(ti.f32, 1), ti.ndarray(ti.i32, 1)
+spans, indices = ti.ndarray(ti.f32, 3), ti.ndarray(ti.i32, 3)
+
+ti.algorithms.argmin(values, best, index, count=6)
+ti.algorithms.experimental_segmented_reduce(values, layout, spans, op="min", indices=indices)
+
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, best, count=6, op="min", indices=index)
+builder.segmented_reduce(values, layout, spans, op="min", indices=indices)
+```
+
+The minimum is −2 at index 4. The segment values are [1, NaN, −2] with
+indices [1, −1, 4]. Ties always select the smallest **original** zero-based
+index, including across stripes. Infinities are numbers. Negative zero
+precedes positive zero. All-NaN inputs and empty floating segments yield
+(NaN, −1). An empty integer segment yields the dtype maximum for min or
+minimum for max, with index −1. A real candidate at that same limit has a
+valid index. Always test `index >= 0` before reading a property.
+
+Use disjoint rank-one scalar ndarrays. The value output retains the input
+dtype. Indices are i32. Global calls overwrite element zero of both outputs.
+Each segment overwrites one entry of each output, even without a hit. Ignore
+padding beyond the last offset. The indexed global Graph accepts symbolic
+arrays or fixed arrays. Segmented Graph calls retain fixed arrays and a
+host-published immutable layout. For AOT name the fixed arrays in
+`source_bindings`. Offsets are reconstructed from the archive. The indexed
+forms support neither sum nor automatic differentiation.
+
+Run `python -m taichi_forge.examples.graph.extremum_location --arch cpu --archive points.tcm`
+or select `cuda` or `vulkan`. The example produces gaps and loads business
+point IDs in the same Graph. On replay the first tied gap increases to 6 and
+the last segment becomes all NaN. The global and first-segment minima both
+select index 2 (ID 208). The last segment clears its ID to −1.
 
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 

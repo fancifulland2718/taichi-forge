@@ -500,6 +500,7 @@ class _GraphAssembly:
         *,
         count,
         op="sum",
+        indices=None,
         absolute_tolerance=None,
         relative_tolerance=None,
         label=None,
@@ -511,8 +512,9 @@ class _GraphAssembly:
         disjoint and have the same i32/u32/f32 or supported i64/u64/f64 dtype.
         CPU, CUDA and Vulkan execute on device. Floating sums require both
         tolerances with at least one positive. Extrema prefer numbers to NaNs
-        and order negative zero below positive zero. A subsequent dispatch
-        can read the result in the same Graph.
+        and order negative zero below positive zero. For min/max, optionally
+        write the first original index to a distinct i32 indices[0], or -1
+        if all candidates are NaN. A later dispatch can read both results.
         """
 
         from taichi_forge.graph._operators._reduction import (
@@ -521,13 +523,16 @@ class _GraphAssembly:
 
         operation_start = len(self._runtime_graph_recipe_operations)
 
-        self._bind_declared_private_args((values, output))
+        if indices is not None:
+            values, output, indices = _bind_managed_array_arguments(self, (values, output, indices))
+        self._bind_declared_private_args((values, output) if indices is None else (values, output, indices))
         source = append_typed_graph_reduction(
             self,
             values,
             output,
             count=count,
             op=op,
+            indices=indices,
             absolute_tolerance=absolute_tolerance,
             relative_tolerance=relative_tolerance,
             label=label,
@@ -605,16 +610,18 @@ class _GraphAssembly:
 
         return append_pair(self, lower, upper, pixels, shape, mip_levels, source_level)
 
-    def segmented_reduce(self, values, layout, output, *, op="sum"):
+    def segmented_reduce(self, values, layout, output, *, op="sum", indices=None):
         """Reduce fixed segments of a scalar ndarray on CPU, CUDA or Vulkan.
 
         Write one sum, min or max per segment to a separate output. Empty
         segments yield zero for sum, the opposite bound for integer extrema
         and NaN for floating extrema. Integer addition wraps at the dtype width.
+        With min/max, a separate i32 indices array receives the first original
+        input index per segment, or -1 for an empty or all-NaN segment.
         """
         from taichi_forge.graph._operators._segmented_reduce import append_graph_segmented_reduce
 
-        source = append_graph_segmented_reduce(self, values, layout, output, op=op)
+        source = append_graph_segmented_reduce(self, values, layout, output, op=op, indices=indices)
         source._recipe_source_key = (
             f"native_algorithm:{len(self._graph_native_algorithm_sources)}"
         )

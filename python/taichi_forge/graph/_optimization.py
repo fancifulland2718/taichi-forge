@@ -886,10 +886,14 @@ class _GraphBoundedExecutionRecipeManifest:
         return {"recipe_id": self.recipe_id, **json.loads(self.payload_json)}
 
 
+def _strided_fold_lanes(count):
+    return min(4096, (count + 31) // 32)
+
+
 def _strided_fold_layout(semantics):
     """Each lane folds a stripe; a final lane merges at most 4096 results."""
     count = semantics.count
-    lanes = min(4096, (count + 31) // 32)
+    lanes = _strided_fold_lanes(count)
     elements = lanes if lanes > 1 else 0
     topology = dict(
         kind="strided_fold", block_dim=0, items_per_thread=(count + lanes - 1) // lanes,
@@ -897,8 +901,8 @@ def _strided_fold_layout(semantics):
     )
     workspace = dict(
         ownership="graph_instance" if elements else "none",
-        exclusive_submission=bool(elements), elements=elements,
-        bytes=elements * (int(semantics.dtype[1:]) // 8),
+        exclusive_submission=bool(elements), elements=elements * (2 if semantics.indices else 1),
+        bytes=elements * (int(semantics.dtype[1:]) // 8 + (4 if semantics.indices else 0)),
     )
     return lanes, topology, workspace
 
@@ -944,7 +948,7 @@ class _GraphReductionRecipeManifest:
                 "Graph reduction recipe strategy is unsupported"
             ) from error
         semantics = payload.get("semantics")
-        if not isinstance(semantics, dict) or frozenset(semantics) != {
+        required = {
             "operation",
             "dtype",
             "count",
@@ -956,7 +960,10 @@ class _GraphReductionRecipeManifest:
             "relative_tolerance",
             "input",
             "output",
-        }:
+        }
+        if isinstance(semantics, dict) and semantics.get("indices") is not None:
+            required.add("indices")
+        if not isinstance(semantics, dict) or set(semantics) != required:
             raise ValueError("Graph reduction typed semantics are incomplete")
         typed = ReductionSemantics(**semantics)
         if strategy != "strided_fold" and (
@@ -964,10 +971,13 @@ class _GraphReductionRecipeManifest:
         ):
             raise ValueError("Specialized Graph reductions require i32 or f32 sum")
         abi = payload.get("symbolic_abi")
-        if not isinstance(abi, list) or len(abi) != 2:
+        ports = [(typed.input, typed.dtype), (typed.output, typed.dtype)]
+        if typed.indices:
+            ports.append((typed.indices, "i32"))
+        if not isinstance(abi, list) or len(abi) != len(ports):
             raise ValueError("Graph reduction requires input/output symbolic ABI")
-        for entry, name in zip(abi, (typed.input, typed.output)):
-            if entry != dict(name=name, kind="ndarray", dtype=typed.dtype, rank=1, element_shape=[]):
+        for entry, (name, dtype) in zip(abi, ports):
+            if entry != dict(name=name, kind="ndarray", dtype=dtype, rank=1, element_shape=[]):
                 raise ValueError("Graph reduction symbolic ABI disagrees with typed semantics")
 
         stages = payload.get("physical_stages")

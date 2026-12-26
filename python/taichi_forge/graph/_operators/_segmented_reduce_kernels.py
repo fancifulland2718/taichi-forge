@@ -1,6 +1,6 @@
 """Device implementations for complete fixed-layout segmented reductions."""
 
-from taichi_forge.graph._operators._reduction_ops import partition_identity, reduction_combiner
+from taichi_forge.graph._operators._reduction_ops import indexed_combiner, partition_identity, reduction_combiner
 from taichi_forge.lang import impl, ops, simt
 from taichi_forge.lang.kernel_impl import kernel
 from taichi_forge.lang.misc import loop_config
@@ -11,15 +11,34 @@ from taichi_forge.types.primitive_types import i32, u32
 _KERNELS = {}
 
 
-def reduction_kernel(dtype, segment_count, *, block_dim=0, op="sum"):
+def reduction_kernel(dtype, segment_count, *, block_dim=0, op="sum", indexed=False):
     """One owner per segment, with optional cooperating CUDA lanes for 32-bit sums."""
     if block_dim and (op != "sum" or dtype not in (i32, u32) or block_dim not in (32, 128)):
         raise ValueError("unsupported segmented reduction kernel topology")
-    key = (dtype, int(segment_count), block_dim, op)
+    key = (dtype, int(segment_count), block_dim, op, indexed)
     if key in _KERNELS:
         return _KERNELS[key]
 
-    if block_dim == 0 and (op != "sum" or dtype not in (i32, u32)):
+    if indexed:
+        if block_dim or op not in ("min", "max"):
+            raise ValueError("Indexed segments require the ordered min/max fold")
+        select = indexed_combiner(dtype, op)
+        initial = partition_identity(dtype, op)
+
+        @kernel
+        def reduce(
+            values: ndarray_type.ndarray(dtype=dtype, ndim=1),
+            offsets: ndarray_type.ndarray(dtype=i32, ndim=1),
+            output: ndarray_type.ndarray(dtype=dtype, ndim=1),
+            indices: ndarray_type.ndarray(dtype=i32, ndim=1),
+        ):
+            for segment in range(segment_count):
+                best, origin = initial(), i32(-1)
+                for index in range(offsets[segment], offsets[segment + 1]):
+                    best, origin = select(best, origin, values[index], index)
+                output[segment], indices[segment] = best, origin
+
+    elif block_dim == 0 and (op != "sum" or dtype not in (i32, u32)):
         combine = reduction_combiner(dtype, op)
         initial = partition_identity(dtype, op)
 

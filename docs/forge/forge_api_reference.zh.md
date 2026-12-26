@@ -1970,7 +1970,8 @@ workspace 可以复用 scratch buffer 和 native plan。
 | `experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | 把连续相等的整数 key run 编码为 unique key 与 i32 length。 |
 | `experimental_unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续相等 value run 的首项。 |
 | `experimental_unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续 key run 的 key 与第一个 payload。 |
-| `experimental_segmented_reduce(values, layout, output, *, op="sum", method="auto", workspace=None)` | 按不可变 `SegmentedLayout` 对每个 segment 求和。 |
+| `experimental_segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | 按不可变布局逐段求和，ndarray 还可求 min/max 并选择输出原下标。 |
+| `argmin(values, output, indices, *, count=None)`, `argmax(...)` | 同时返回有效前缀中的极值和首个原下标。 |
 | `experimental_segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | 在每个 segment 内执行 inclusive/exclusive sum scan。 |
 | `experimental_reduce(values, output, *, op="sum", method="auto", workspace=None)` | 将 1D `values` reduce 到 scalar `output[0]`。选定后端支持时 `op` 可为 `"sum"`、`"min"`、`"max"`。 |
 | `experimental_histogram(values, bins, *, method="auto", workspace=None)` | 将整数 values 统计到固定 bins。 |
@@ -2050,10 +2051,11 @@ scalar 1D plain ndarray，或 root-dense field；元素可为
 `i32/u32/i64/u64/f32/f64`。Reduce output 必须恰有每 segment 一个元素，并与输入
 disjoint；scan output 必须恰为 `capacity`，可 exact in-place 或 disjoint。
 只有 `num_items` 以下的 scan prefix 有定义；padded tail 只是容量 storage，不是额外
-segment。当前合同不支持 matrix field、StructNdarray view/raw payload 与 sparse SNode，
-也只实现 `op="sum"`。
+segment。当前合同不支持 matrix field、StructNdarray view/raw payload 与 sparse SNode。
+ndarray 的 min/max 在 auto 和 serial 下沿用 Graph 分段归约的有序设备内核。
+省略 `indices` 可只取极值。grouped 归约和 field 归约仅支持求和。
 
-Reduce 的 `method="auto"` 在可用时让 ndarray 走 grouped provider，dense field
+求和时 Reduce 的 `method="auto"` 在可用时让 ndarray 走 grouped provider，dense field
 走保持 segment 内顺序的 `serial`。整数结果 exact；grouped 浮点 sum 可受后端 atomic
 顺序影响，显式 `serial` 则按 segment 内 left-to-right 稳定执行。Reverse AD 只支持
 grouped ndarray sum；FwdMode 和 serial/dense-field AD 都会在写入前拒绝。
@@ -2347,7 +2349,7 @@ Windows CPU、CUDA、Vulkan 的独立原生部署测试覆盖 f32 标量/vector/
 Dense Field 专属 layout、生命周期、并发、AD 与后端行为见
 [Dense Field Graph](dense_field_graph.zh.md)。
 
-### `GraphBuilder.reduce(values, output, *, count, op="sum", absolute_tolerance=None, relative_tolerance=None, label=None)`
+### `GraphBuilder.reduce(values, output, *, count, op="sum", indices=None, absolute_tolerance=None, relative_tolerance=None, label=None)`
 
 将 `values` 的前 `count` 项归约到 `output[0]`。每次重放都会覆盖这一项，后续 dispatch 可以直接在设备上读取结果。
 
@@ -2362,6 +2364,44 @@ graph = builder.compile()
 - CPU、CUDA 和 Vulkan 支持 `sum`、`min`、`max`。输入与输出须为存储不重叠的一维标量数组，使用相同的 `i32`、`u32`、`f32`、`i64`、`u64` 或 `f64` 类型。固定数量须在 `[1, 2**31 - 1]` 内。Vulkan 的 64 位运算需要对应的着色器能力，f64 极值还需要 shaderInt64 做位比较。
 - 整数求和按元素位宽回绕。浮点求和允许改变加法顺序，需要显式给出非负且有限的绝对和相对容差，至少一项为正。其他操作的容差须省略或为零。
 - 浮点极值优先选择数值，全部为 NaN 时返回 NaN，负零排在正零之前。CUDA 保留 i32 和 f32 求和专用方案。通用路径按步长分组，数量超过 32 时用 Graph 私有工作区保存各组结果。
+
+#### 定位极值并读取属性
+
+下例的普通调用与 Graph 录制相互独立。求最大值时选 `ti.algorithms.argmax` 和
+`op="max"`。普通 argmin 或 argmax 省略 `count` 时处理整个非空输入。
+
+```python
+import numpy as np
+
+layout = ti.algorithms.SegmentedLayout.from_offsets(np.array([0, 3, 3, 6], np.int32))
+values = ti.ndarray(ti.f32, 6)
+values.from_numpy(np.array([4, 1, 1, 7, -2, 5], np.float32))
+best, index = ti.ndarray(ti.f32, 1), ti.ndarray(ti.i32, 1)
+spans, indices = ti.ndarray(ti.f32, 3), ti.ndarray(ti.i32, 3)
+
+ti.algorithms.argmin(values, best, index, count=6)
+ti.algorithms.experimental_segmented_reduce(values, layout, spans, op="min", indices=indices)
+
+builder = ti.graph.GraphBuilder()
+builder.reduce(values, best, count=6, op="min", indices=index)
+builder.segmented_reduce(values, layout, spans, op="min", indices=indices)
+```
+
+全局最小值 −2 位于下标 4。分段最小值为 [1, NaN, −2]，对应下标 [1, −1, 4]。
+并列时始终选取**原输入**中较小的零基下标，分条带合并也遵守该规则。无穷值正常参与比较，
+负零排在正零之前。全 NaN 或空浮点段返回 (NaN, −1)。空整数段对 min 返回类型上限，
+对 max 返回类型下限，下标均为 −1。真实输入恰好等于该边界时仍有有效下标。
+读取属性前先检查 `index >= 0`。
+
+使用存储互不重叠的一维标量 ndarray。极值与输入同类型，下标使用 i32。
+全局归约仅覆盖两个输出的第 0 项。分段归约忽略末边界之外的填充，每段覆盖两个输出各一项，
+无命中时也会更新。带下标的全局 Graph 支持符号或固定数组。分段 Graph 保留固定数组和
+已在主机发布的不可变布局。AOT 导出用 `source_bindings` 为固定数组命名，段边界由归档重建。
+带下标的入口不支持求和或自动微分。
+
+运行 `python -m taichi_forge.examples.graph.extremum_location --arch cpu --archive points.tcm`，
+也可选 `cuda` 或 `vulkan`。示例在同一图内生成间隙并读取业务点 ID。重放时将第一个并列点
+的间隙改为 6、末段改为全 NaN，全局与首段都选下标 2（ID 208），末段 ID 清为 −1。
 
 ### `GraphBuilder.dispatch(kernel, *args, template_args=None, label=None)`
 

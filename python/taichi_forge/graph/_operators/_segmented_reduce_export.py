@@ -14,6 +14,10 @@ def export_segmented_reduce(executable, context):
     arrays = context.retained_arrays
     values, output = arrays.require(source.values), arrays.require(source.output)
     context.binding_constraints.append(dict(kind="disjoint", left=values, right=output))
+    if source.indices is not None:
+        indices = arrays.require(source.indices)
+        for name in (values, output):
+            context.binding_constraints.append(dict(kind="disjoint", left=name, right=indices))
     if strategy == _PARTIAL:
         # This selected graph never binds the original offsets or per-item IDs.
         # Reconstruct immutable boundaries from the materialized source, not

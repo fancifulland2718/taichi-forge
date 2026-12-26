@@ -49,18 +49,15 @@ def partition_properties(dtype, op):
 
 
 @lru_cache(maxsize=None)
-def reduction_combiner(dtype, op):
+def _extremum_order(dtype, op):
     floating = dtype in (ti.f32, ti.f64)
     integer = ti.i64 if dtype == ti.f64 else ti.i32
     magnitude = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
     infinity = 0x7FF0000000000000 if dtype == ti.f64 else 0x7F800000
 
     @ti.func
-    def combine(a, b):
-        result = a
-        if ti.static(op == "sum"):
-            result = a + b
-        elif ti.static(floating):
+    def order(a, b):
+        if ti.static(floating):
             # Order IEEE bits with -0 below +0. Comparisons stay valid under
             # fast math. Ignore NaNs unless the entire input consists of NaNs.
             left = ti.bit_cast(a, integer)
@@ -69,7 +66,26 @@ def reduction_combiner(dtype, op):
             lhs = left ^ ti.select(left < 0, mask, integer(0))
             rhs = right ^ ti.select(right < 0, mask, integer(0))
             choose = rhs < lhs if ti.static(op == "min") else rhs > lhs
-            if (left & mask) > integer(infinity) or ((right & mask) <= integer(infinity) and choose):
+            return (left & mask) > integer(infinity), (right & mask) <= integer(infinity), choose, lhs == rhs
+        else:
+            choose = b < a if ti.static(op == "min") else b > a
+            return False, True, choose, a == b
+
+    return order
+
+
+@lru_cache(maxsize=None)
+def reduction_combiner(dtype, op):
+    order = _extremum_order(dtype, op)
+
+    @ti.func
+    def combine(a, b):
+        result = a
+        if ti.static(op == "sum"):
+            result = a + b
+        elif ti.static(dtype in (ti.f32, ti.f64)):
+            missing, valid, better, _ = order(a, b)
+            if missing or (valid and better):
                 result = b
         elif ti.static(op == "min"):
             result = ti.min(a, b)
@@ -81,9 +97,28 @@ def reduction_combiner(dtype, op):
 
 
 @lru_cache(maxsize=None)
+def indexed_combiner(dtype, op):
+    """Fold value/index pairs. Only the index encodes an absent candidate."""
+    order = _extremum_order(dtype, op)
+
+    @ti.func
+    def combine(a, ai, b, bi):
+        _, valid, better, equal = order(a, b)
+        value, index = a, ai
+        if bi >= 0 and valid and (ai < 0 or better or (equal and bi < ai)):
+            value, index = b, bi
+        return value, index
+
+    return combine
+
+
+@lru_cache(maxsize=None)
 def partition_identity(dtype, op):
     identity, _, _ = partition_properties(dtype, op)
     value = float("nan") if identity == "nan" else identity
+    # Graph symbols can return a distinct Python wrapper for the same
+    # DataType. Literal constructors are recognized by object identity.
+    dtype = getattr(ti, str(dtype))
 
     @ti.func
     def initial():

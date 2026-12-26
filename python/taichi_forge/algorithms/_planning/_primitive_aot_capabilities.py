@@ -185,6 +185,11 @@ _ROUTES = MappingProxyType({
             ("selected_materialized_graph", "i32_f32_sum", "exported_helper_closure",
              "preserved_numeric_contract", "explicit_adjoint_only"),
         ),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.reduce",), _ALL,
+            ("min_max", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities", "positive_fixed_count",
+             "optional_first_i32_index", "disjoint_arrays", "no_automatic_ad"),
+        ),
     ),
     "transform": (
         _sequence(("transform",), "nonempty", "one_dimensional_scalar", "i32_u32_f32_i64_u64_f64",
@@ -292,6 +297,11 @@ _ROUTES = MappingProxyType({
             ("selected_materialized_graph", "i32_u32_sum", "frozen_segment_layout",
              "exported_helper_closure", "selected_strategy_scratch", "disjoint_input_output",
              "no_automatic_ad"),
+        ),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.segmented_reduce",), _ALL,
+            ("min_max", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities", "frozen_segment_layout",
+             "optional_first_i32_index", "disjoint_arrays", "no_automatic_ad"),
         ),
     ),
     "segmented_scan": (

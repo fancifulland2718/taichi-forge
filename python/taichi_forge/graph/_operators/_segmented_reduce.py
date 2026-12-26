@@ -134,14 +134,16 @@ class _ReductionExecutable(NativeGraphExecutable):
                 partials=partials,
             )
         else:
-            builder.dispatch(
-                reduction_kernel(
-                    dtype, source.layout.num_segments, block_dim=_BLOCK_DIMS[strategy], op=source.operation
-                ),
-                values,
-                offsets,
-                output,
+            indexed = source.indices is not None
+            fold = reduction_kernel(
+                dtype, source.layout.num_segments, block_dim=_BLOCK_DIMS[strategy], op=source.operation, indexed=indexed
             )
+            if indexed:
+                indices = Arg(ArgKind.NDARRAY, "indices", i32, ndim=1)
+                bindings["indices"] = source.indices
+                builder.dispatch(fold, values, offsets, output, indices)
+            else:
+                builder.dispatch(fold, values, offsets, output)
         self._graph = builder.compile()
         self._bindings = self._graph.bind(bindings)
 
@@ -223,11 +225,13 @@ class _ReductionNode(NativeGraphNode, FrozenNativeRecipeSource):
         self._source.layout._require_current_runtime()
         self._source.values._check_runtime()
         self._source.output._check_runtime()
+        if self._source.indices is not None:
+            self._source.indices._check_runtime()
         return _ReductionExecutable(self._source, self._manifest)
 
 
 class _SegmentedReductionSource:
-    def __init__(self, values, layout, output, *, operation):
+    def __init__(self, values, layout, output, *, operation, indices=None):
         if is_tape_active() or is_fwd_mode_active():
             raise TaichiRuntimeError(
                 "Graph segmented reduction recipes do not support automatic differentiation"
@@ -249,6 +253,11 @@ class _SegmentedReductionSource:
             raise TypeError("Graph segment operations require scalar ndarrays")
         values._check_runtime()
         output._check_runtime()
+        if indices is not None:
+            from taichi_forge.graph._operators._arg_reduction import check_extrema
+
+            check_extrema(values, output, indices, operation, layout=layout)
+        self.indices = indices
         self.backend = reduction_backend(values.dtype, operation)
         self.operation = operation
         cooperative = supports_cuda_segments(self.backend, values.dtype, operation, layout)
@@ -298,10 +307,18 @@ class _SegmentedReductionSource:
             "topology_fingerprint": "segmented-layout:" + _hash(self.offsets),
             "input": {"shape": list(self.values.shape), "fixed_resource": True},
             "output": {"shape": list(self.output.shape), "fixed_resource": True},
+            **(
+                {"indices": {"shape": list(self.indices.shape), "dtype": "i32", "fixed_resource": True,
+                             "order": "first_input_index", "invalid": -1}}
+                if self.indices is not None else {}
+            ),
         }
 
     @property
     def semantic_root(self):
+        writes = ["fixed_segmented_reduce_output"]
+        if self.indices is not None:
+            writes.append("fixed_segmented_reduce_indices")
         return SequentialRegion(
             (
                 NativeCallNode(
@@ -310,9 +327,7 @@ class _SegmentedReductionSource:
                         ResourceEffect(
                             "fixed_segmented_reduce_input", GraphAccess.READ
                         ),
-                        ResourceEffect(
-                            "fixed_segmented_reduce_output", GraphAccess.WRITE
-                        ),
+                        *(ResourceEffect(name, GraphAccess.WRITE) for name in writes),
                     ),
                     bindings=(),
                     temporaries=(),
@@ -395,7 +410,7 @@ class _SegmentedReductionSource:
         return manifest
 
 
-def append_graph_segmented_reduce(builder, values, layout, output, *, op="sum"):
-    source = _SegmentedReductionSource(values, layout, output, operation=op)
+def append_graph_segmented_reduce(builder, values, layout, output, *, op="sum", indices=None):
+    source = _SegmentedReductionSource(values, layout, output, operation=op, indices=indices)
     source.materialize(builder)
     return source

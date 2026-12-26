@@ -782,12 +782,16 @@ def experimental_segmented_reduce(
     output,
     *,
     op="sum",
+    indices=None,
     method="auto",
     workspace=None,
 ):
     """Reduce fixed-capacity values over one immutable segment layout.
 
-    `method="grouped"` reuses native grouped-reduce providers for ndarrays.
+    For min/max on scalar ndarrays, use auto or serial. Optionally supply
+    a disjoint i32 indices array to select the first original input index
+    per segment. Empty and all-NaN segments have index -1.
+    For sum, `method="grouped"` reuses native grouped-reduce providers for ndarrays.
     `method="serial"` reduces each segment in stable left-to-right order.
     Auto selects serial for dense fields and for Vulkan ndarrays without
     grouped atomic support for their dtype. Segments still run in parallel
@@ -795,8 +799,8 @@ def experimental_segmented_reduce(
     """
 
     _warn_cuda_toolkit_reference_method(method)
-    if op != "sum":
-        raise ValueError("experimental_segmented_reduce() currently supports op='sum'.")
+    if op not in ("sum", "min", "max") or (indices is not None and op == "sum"):
+        raise ValueError("Segmented reduction supports sum, min and max. Indices require min or max.")
     if is_fwd_mode_active():
         raise RuntimeError(
             "experimental_segmented_reduce() does not support ti.ad.FwdMode()."
@@ -810,6 +814,23 @@ def experimental_segmented_reduce(
         workspace=workspace,
         scan=False,
     )
+    if op != "sum":
+        from taichi_forge.graph._operators._arg_reduction import check_extrema
+        from taichi_forge.graph._operators._segmented_reduce_kernels import reduction_kernel
+
+        if method == "grouped":
+            raise ValueError("Grouped segmented reduction requires sum")
+        check_extrema(values, output, indices, op, layout=layout)
+        indexed = indices is not None
+        if workspace is None:
+            workspace = _segmented_default_workspace("reduce", values, layout, output, (op, method, indexed))
+        fold = reduction_kernel(values.dtype, layout.num_segments, op=op, indexed=indexed)
+        if indexed:
+            fold(values, layout._offsets, output, indices)
+        else:
+            fold(values, layout._offsets, output)
+        workspace._update_usage()
+        return workspace
     if method == "grouped" and not ndarray_mode:
         raise RuntimeError(
             "experimental_segmented_reduce() method='grouped' requires plain "

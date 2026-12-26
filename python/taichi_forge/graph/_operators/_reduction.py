@@ -4,6 +4,7 @@ import hashlib
 import json
 import threading
 from dataclasses import asdict, replace
+from itertools import combinations
 
 import taichi_forge as ti
 from taichi_forge._lib import core as _ti_core
@@ -195,12 +196,21 @@ class _GraphReductionRecipeSource:
         operation,
         absolute_tolerance,
         relative_tolerance,
+        indices=None,
     ):
         from taichi_forge.graph._graph import ArgKind
 
         arch = impl.current_cfg().arch
         values = _require_symbolic_ndarray(values, "input", ArgKind.NDARRAY)
         output = _require_symbolic_ndarray(output, "output", ArgKind.NDARRAY)
+        if indices is not None:
+            from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+
+            if is_fwd_mode_active() or is_tape_active():
+                raise TaichiRuntimeError("Graph extremum location does not support automatic differentiation")
+            _require_symbolic_ndarray(indices, "indices", ArgKind.NDARRAY)
+            if indices.dtype() != ti.i32:
+                raise TypeError("Graph reduction indices must have dtype i32")
         if values.name == output.name:
             raise ValueError("Graph reduction input and output must be distinct")
         dtype = values.dtype()
@@ -225,10 +235,13 @@ class _GraphReductionRecipeSource:
             relative_tolerance=0.0 if relative_tolerance is None else relative_tolerance,
             input=values.name,
             output=output.name,
+            indices=None if indices is None else indices.name,
         )
         self._cuda_sum = arch == _ti_core.Arch.cuda and operation == "sum" and dtype in _DIRECT_KERNELS
         self.values = values
         self.output = output
+        self.indices = indices
+        self.ports = (values, output) if indices is None else (values, output, indices)
         self.dtype = dtype
         self.semantics = semantics
         reduction_threads = (count + _ITEMS_PER_THREAD - 1) // _ITEMS_PER_THREAD
@@ -250,7 +263,7 @@ class _GraphReductionRecipeSource:
                     name="typed_graph_reduction",
                     effects=(
                         ResourceEffect(self.values.name, GraphAccess.READ),
-                        ResourceEffect(self.output.name, GraphAccess.WRITE),
+                        *(ResourceEffect(port.name, GraphAccess.WRITE) for port in self.ports[1:]),
                     ),
                     bindings=(),
                     opaque=False,
@@ -315,6 +328,16 @@ class _GraphReductionRecipeSource:
             "tasks": tasks,
         }
 
+    def _indexed_stages(self, lanes, count, width, partial, origins):
+        from taichi_forge.graph._operators._arg_reduction import indexed_kernels
+
+        fold, merge = indexed_kernels(self.dtype, self.semantics.operation)
+        if lanes > 1:
+            yield fold, (self.values, partial, origins, count, width)
+            yield merge, (partial, origins, self.output, self.indices)
+        else:
+            yield fold, (self.values, self.output, self.indices, count, width)
+
     def _prepare_manifests(self):
         if self._manifests is not None:
             return
@@ -332,16 +355,23 @@ class _GraphReductionRecipeSource:
                     "rank": int(value.field_dim),
                     "element_shape": list(value.element_shape),
                 }
-                for value in (self.values, self.output)
+                for value in self.ports
             ]
             if not self._cuda_sum:
                 lanes, topology, workspace = _strided_fold_layout(self.semantics)
-                fold = _strided_fold_kernel(self.dtype, self.semantics.operation)
                 partial, count, width, _ = self._symbolic_arguments("fold")
-                pairs = [(self.values, partial), (partial, self.output)] if lanes > 1 else [(self.values, self.output)]
+                if self.indices is not None:
+                    from taichi_forge.graph._graph import Arg, ArgKind
+
+                    origins = Arg(ArgKind.NDARRAY, f"{self.prefix}_origins", ti.i32, ndim=1)
+                    calls = self._indexed_stages(lanes, count, width, partial, origins)
+                else:
+                    fold = _strided_fold_kernel(self.dtype, self.semantics.operation)
+                    pairs = [(self.values, partial), (partial, self.output)] if lanes > 1 else [(self.values, self.output)]
+                    calls = ((fold, (src, dst, count, width)) for src, dst in pairs)
                 stages = [
-                    self._stage(f"fold_{i}", gen_cpp_kernel(fold, (src, dst, count, width)))
-                    for i, (src, dst) in enumerate(pairs)
+                    self._stage(f"fold_{i}", gen_cpp_kernel(kernel, args))
+                    for i, (kernel, args) in enumerate(calls)
                 ]
                 manifest = _GraphReductionRecipeManifest.from_payload(
                     {
@@ -536,6 +566,13 @@ class _GraphReductionRecipeSource:
         label=None,
         record_selection=True,
     ):
+        if self.indices is not None:
+            # Fixed-only graphs can publish an empty public binding. Reject
+            # undersized managed and private arrays before compiling any stage.
+            for port, required in zip(self.ports, (self.semantics.count, 1, 1)):
+                owner = builder._runtime_graph_fixed_args.get(port.name)
+                if owner is not None and owner.shape[0] < required:
+                    raise ValueError(f"Graph extremum capacity for {port.name!r} must be at least {required}")
         self._prepare_manifests()
         manifest_by_id = {manifest.recipe_id: manifest for manifest in self._manifests}
         if requested_recipe_id is None:
@@ -552,7 +589,17 @@ class _GraphReductionRecipeSource:
         sequence = builder.create_sequential()
         recipe_spec = self._recipe_specs[manifest.recipe_id]
         label = "" if label is None else str(label)
-        if manifest.strategy == "strided_fold":
+        if self.indices is not None:
+            lanes = recipe_spec["lanes"]
+            count = sequence._bind_internal_scalar(f"{self.prefix}_count", ti.i32, self.semantics.count)
+            width = sequence._bind_internal_scalar(f"{self.prefix}_width", ti.i32, lanes)
+            partial = origins = None
+            if lanes > 1:
+                partial = sequence.private_ndarray(f"{self.prefix}_partial", self.dtype, lanes, exclusive_submission=True)
+                origins = sequence.private_ndarray(f"{self.prefix}_origins", ti.i32, lanes, exclusive_submission=True)
+            for i, (kernel, args) in enumerate(self._indexed_stages(lanes, count, width, partial, origins)):
+                sequence.dispatch(kernel, *args, label=f"{label or 'graph_arg_reduction'}/fold_{i}")
+        elif manifest.strategy == "strided_fold":
             fold = _strided_fold_kernel(self.dtype, self.semantics.operation)
             lanes = recipe_spec["lanes"]
             prefix = label or "graph_reduction"
@@ -648,13 +695,12 @@ class _GraphReductionRecipeSource:
 
         start = len(builder._pending_ir_nodes)
         builder.append(sequence)
-        scalar_bytes = _ti_core.data_type_size(self.dtype)
-        scalar_alignment = _ti_core.data_type_alignment(self.dtype)
-        requirements = (
-            (self.values.name, self.semantics.count, scalar_bytes, scalar_alignment),
-            (self.output.name, 1, scalar_bytes, scalar_alignment),
+        requirements = tuple(
+            (port.name, self.semantics.count if i == 0 else 1,
+             _ti_core.data_type_size(port.dtype()), _ti_core.data_type_alignment(port.dtype()))
+            for i, port in enumerate(self.ports)
         )
-        disjoint = ((self.values.name, self.output.name),)
+        disjoint = tuple(combinations((port.name for port in self.ports), 2))
         for index in range(start, len(builder._pending_ir_nodes)):
             node = builder._pending_ir_nodes[index]
             builder._pending_ir_nodes[index] = replace(
@@ -676,6 +722,7 @@ def append_typed_graph_reduction(
     *,
     count,
     op="sum",
+    indices=None,
     absolute_tolerance=None,
     relative_tolerance=None,
     label=None,
@@ -686,6 +733,7 @@ def append_typed_graph_reduction(
         output,
         count,
         operation=op,
+        indices=indices,
         absolute_tolerance=absolute_tolerance,
         relative_tolerance=relative_tolerance,
     )

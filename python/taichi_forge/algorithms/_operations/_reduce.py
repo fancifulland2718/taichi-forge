@@ -992,6 +992,25 @@ def _reduce_field_atomic(values, output, op, workspace):
         reduce_f32_field(values, output, values.shape[0], op_id)
 
 
+def argmin(values, output, indices, *, count=None):
+    """Write the minimum and first original i32 index of a scalar ndarray.
+
+    Reduce a positive prefix (default all). Write only element zero in each
+    disjoint output. Ignore NaNs, returning (NaN, -1) when no number exists.
+    Negative zero precedes positive zero.
+    """
+    from taichi_forge.graph._operators._arg_reduction import locate
+
+    locate(values, output, indices, count, "min")
+
+
+def argmax(values, output, indices, *, count=None):
+    """Like argmin, selecting the maximum and its first original i32 index."""
+    from taichi_forge.graph._operators._arg_reduction import locate
+
+    locate(values, output, indices, count, "max")
+
+
 def experimental_reduce(values, output, *, op="sum", method="auto", workspace=None):
     """Reduce a 1D array into a scalar output.
 

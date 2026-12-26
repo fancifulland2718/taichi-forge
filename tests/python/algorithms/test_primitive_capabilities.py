@@ -146,12 +146,17 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert tensor_sort.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_prepared_record_sort", "raw_payload_bits", "no_automatic_ad"} <= set(tensor_sort.constraints)
         segmented = ti.algorithms.primitive_capability("segmented_reduce").aot_routes
-        assert len(segmented) == 2
+        assert len(segmented) == 3
+        for name, routes in (("reduce", reduction.aot_routes), ("segmented_reduce", segmented)):
+            extrema = next(r for r in routes if "optional_first_i32_index" in r.constraints)
+            assert extrema.forms == (f"graph.GraphBuilder.{name}",)
+            assert extrema.backends == ("cpu", "cuda", "vulkan")
+            assert {"min_max", "disjoint_arrays", "device_dtype_capabilities"} <= set(extrema.constraints)
         sequence = next(r for r in segmented if r.entry_point == "algorithms.PrimitiveSequence")
         assert sequence.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_grouped_or_serial_strategy", "serial_field_snapshot", "explicit_adjoint_only"} <= set(sequence.constraints)
         assert {"host_or_device_published_immutable_layout", "selected_topology_snapshot"} <= set(sequence.constraints)
-        selected = next(r for r in segmented if r.forms == ("graph.GraphBuilder.segmented_reduce",))
+        selected = next(r for r in segmented if "i32_u32_sum" in r.constraints)
         assert selected.backends == ("cuda",)
         assert {"selected_strategy_scratch", "no_automatic_ad"} <= set(selected.constraints)
         scans = ti.algorithms.primitive_capability("segmented_scan").aot_routes

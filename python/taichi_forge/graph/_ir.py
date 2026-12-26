@@ -152,6 +152,7 @@ class ReductionSemantics:
     relative_tolerance: float
     input: str
     output: str
+    indices: Optional[str] = None
 
     @staticmethod
     def properties(operation, dtype):
@@ -184,6 +185,11 @@ class ReductionSemantics:
             raise ValueError("Graph reduction output must be a nonempty resource")
         if self.input == self.output:
             raise ValueError("Graph reduction input and output must be distinct")
+        if self.indices is not None:
+            if self.operation not in ("min", "max"):
+                raise ValueError("Graph reduction indices require min or max")
+            if not isinstance(self.indices, str) or not self.indices or self.indices in (self.input, self.output):
+                raise ValueError("Graph reduction indices must be a distinct resource")
         tolerances = (self.absolute_tolerance, self.relative_tolerance)
         if any(
             isinstance(value, bool)
@@ -215,6 +221,7 @@ class ReductionSemantics:
             "relative_tolerance": float(self.relative_tolerance),
             "input": self.input,
             "output": self.output,
+            **({"indices": self.indices} if self.indices is not None else {}),
         }
 
 
