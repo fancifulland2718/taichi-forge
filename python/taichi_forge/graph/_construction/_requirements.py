@@ -36,8 +36,10 @@ def _graph_resource_binding_requirements(nodes):
     """Collect frozen symbolic resource contracts, never inspect replay values."""
     requirements = {}
     packs = []
+    image_aliases = set()
 
-    def add(args):
+    def add(args, *, dispatch=True):
+        images = []
         for arg in args:
             if arg.tag == getattr(ArgKind, "ARGPACK", None):
                 packs.append(arg)
@@ -60,10 +62,17 @@ def _graph_resource_binding_requirements(nodes):
                 if arg.tag == ArgKind.RWTEXTURE:
                     key += (str(arg.channel_format()), arg.num_channels, str(arg.texture_format))
                 requirements[key] = arg
+                if dispatch and arg.tag in (ArgKind.TEXTURE, ArgKind.RWTEXTURE, ArgKind.TEXTURE_COLLECTION):
+                    images.append(arg)
+        # Only simultaneous access is ambiguous. Different dispatches may
+        # name the very same image through different views.
+        for index, write in enumerate(images):
+            if write.tag == ArgKind.RWTEXTURE:
+                image_aliases.update((write.name, other.name) for i, other in enumerate(images) if i != index)
 
     def visit(node):
         if isinstance(node, _CompiledNativeGraphNode):
-            add(node.executable.graph_binding_symbols)
+            add(node.executable.graph_binding_symbols, dispatch=False)
         for dispatch in getattr(node, "recording_dispatches", ()):
             add(dispatch.args)
         for child in getattr(node, "nodes", ()):
@@ -77,7 +86,7 @@ def _graph_resource_binding_requirements(nodes):
 
     for node in nodes:
         visit(node)
-    return (*requirements.values(), *packs)
+    return (*requirements.values(), *packs), tuple(sorted(image_aliases))
 
 
 def _graph_native_preparation_nodes(nodes):

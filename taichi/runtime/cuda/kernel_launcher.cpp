@@ -22,6 +22,17 @@ namespace cuda {
 
 namespace {
 
+bool is_image_binding(LaunchContextBuilder::DevAllocType kind,
+                      ParameterType parameter) {
+  using Kind = LaunchContextBuilder::DevAllocType;
+  if (kind != Kind::kTexture && kind != Kind::kRWTexture)
+    return false;
+  const auto expected = kind == Kind::kRWTexture ? ParameterType::kRWTexture
+                                                  : ParameterType::kTexture;
+  TI_ERROR_IF(parameter != expected, "CUDA texture binding has the wrong access mode");
+  return true;
+}
+
 // Managed collection owners write the actual device address into the packet
 // before launch. It must never enter host array staging or scalar handle fixup.
 void validate_texture_table(LaunchContextBuilder &ctx,
@@ -912,7 +923,7 @@ bool KernelLauncher::prepare_cuda_graph_context(
         continue;
       }
       const auto kind = ctx.device_allocation_type[key];
-      if (kind == LaunchContextBuilder::DevAllocType::kTexture) {
+      if (is_image_binding(kind, parameter.ptype)) {
         // Program resolved the generation-qualified texture before capture;
         // the owning Graph retains its registry lease, not a buffer lease.
         const auto found = ctx.array_ptrs.find(key);
@@ -1776,8 +1787,7 @@ void KernelLauncher::launch_ordinary_context(const Context &selected,
         validate_texture_table(ctx, key);
         continue;
       }
-      if (ctx.device_allocation_type[key] ==
-          LaunchContextBuilder::DevAllocType::kTexture) {
+      if (is_image_binding(ctx.device_allocation_type[key], parameter.ptype)) {
         const auto found = ctx.array_ptrs.find(key);
         TI_ERROR_IF(found == ctx.array_ptrs.end() || found->second == nullptr,
                     "CUDA texture argument resolved to a null resource");

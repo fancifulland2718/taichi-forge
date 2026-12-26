@@ -369,7 +369,7 @@ CUDA 二维多级纹理可通过 `SamplerConfig(max_anisotropy=8)` 开启各向�
 Vulkan buffer-image copy 是 x 最快的
 原始 texel 搬运，并不把 NumPy `(height, width, channels)` 自动转置为逻辑 `(x, y)` 数组。
 mip 便利上传要求匹配的紧密 texel；field 目前限定匹配的 root-dense 存储，其他布局需显式转换。
-`ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` 将已分配的单级绑定为 storage view；
+在 Vulkan 上，`ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` 将已分配的单级绑定为 storage view，
 `.shape` 和迭代范围均使用该级尺寸。LOD 是编译期元数据，不是 replay 参数；sampled 参数使用
 整条 mip 链视图。同一 task 可绑定同一 allocation 的不同 storage view，但调用方仍须避免数据竞争。
 发布绑定前验证所需层级，沿用 Texture owner，不为每个 view 分配图像。暂不开放 array layer 和
@@ -381,10 +381,43 @@ Texture 类型和维度；原位上传保持 capture，替换 Texture 使用另�
 支持此能力的 runtime 上，immutable-binding-frame 完整 recipe 也接受 sampled texture 和
 dispatch label。每个已发布 frame 保留 sampler 资源，只在准备时上传参数；切换已准备 frame
 复用同一 Graph executable，原位内容更新仍可见。frame/executor 退役前，即使原 wrapper
-退役，已发布 frame 仍持有其资源；准备新 frame 则要求源资源有效。CUDA 仍不支持 RW texture。
+退役，已发布 frame 仍持有其资源。准备新 frame 则要求源资源有效。
 AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixels_0` 至
 `pixels_N` 提供全部层级，或在同一 Program 的借用 Runtime 中导入已初始化的纹理。
 归档不包含 CUDA 句柄。
+
+#### 在 CUDA 或 Vulkan 上局部更新纹理并采样
+
+`ti.types.rw_texture(2, fmt=ti.Format.r32f)` 在两个后端都支持受管的单级二维
+`r32f` 纹理。CUDA 要求 NVIDIA 驱动支持 surface object，且图像满足设备的
+二维 surface 尺寸上限。只读采样仍可使用原有的格式和 mip 链。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.rw_texture import run
+
+ti.init(arch=ti.cuda, enable_fallback=False)  # 也可使用 ti.vulkan
+for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
+    print(delta, values[:4], paths)
+```
+
+示例将 3×5 纹理初始化为 `10*y+x`。CUDA 保留 ndarray 的逻辑 (x, y)
+顺序，y 连续。Vulkan 原始上传按 x 连续排列。每帧先采样，再由下一内核
+在 (1,3) 加上增量，最后在第三个内核读取新值。首帧依次得到旧值 31、
+新值 35、未改动的 (2,1) 值 12 和 (2/3,3/5) 处的线性采样值 27.5。
+后两帧的新值为 34、34，采样值均为 27.25。
+
+* `.shape` 给出逻辑宽和高。用范围内的 i32 坐标调用 `.load()` 得到
+  (r,0,0,1)，`.store()` 写入四分量 f32 向量中的第一项。局部更新前先
+  初始化所有会读取的纹素。一个线程可先读再写自己的位置。
+* 同一张图像可在按顺序提交的不同内核间复用。CUDA 拒绝同一派发中
+  可写图像与另一参数或采样集合成员重叠。把依赖新值的读取放入后续内核。
+  不同线程、并行分支或流之间涉及写入的访问必须互不重叠或显式排序。
+  保持资源有效至完成。图像替换须更新相关的全部绑定。
+* `run(eager=True)` 使用普通调用。`run("update.tcm")` 为当前后端导出
+  `step` 和 `public`。前者用 `pixels` 初始化一次，之后只需更新 `delta`。
+  后者接收已初始化的 `image/sampled` 资源，参数含 `storage=True`。
+  CUDA 借用的采样图像仍为只读。归档只保存重建描述，不含进程内句柄。
 
 #### 在 CUDA 或 Vulkan 设备上生成高度图
 

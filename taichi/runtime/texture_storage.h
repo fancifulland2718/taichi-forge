@@ -25,6 +25,7 @@ void bind_cuda_texture_metadata(LaunchContextBuilder &context,
 // These sizes describe packed texels, not driver allocation/residency.
 ImageParams image_mip_parameters(const ImageParams &params, uint32_t level);
 std::size_t image_logical_bytes(const ImageParams &params);
+bool cuda_rw_texture_supported(const ImageParams &params);
 
 // Backend storage shared by managed JIT textures and native AOT resources.
 // The enclosing owner retains its CUDA context, serializes device updates and
@@ -45,6 +46,12 @@ class CudaTextureStorage {
   }
   std::uint64_t fetch_object() const {
     return fetch_object_ ? fetch_object_ : sampled_object_;
+  }
+  std::uint64_t surface_object() const {
+    return surface_object_;
+  }
+  const std::uint64_t *surface_object_address() const {
+    return &surface_object_;
   }
   // Logical texel bytes, not driver allocation/residency accounting.
   std::size_t texel_bytes() const {
@@ -85,6 +92,7 @@ class CudaTextureStorage {
   std::atomic<std::uint32_t> uploaded_levels_{0};
   std::uint64_t sampled_object_{0};
   std::uint64_t fetch_object_{0};
+  std::uint64_t surface_object_{0};
   std::array<std::size_t, 3> physical_extent_{};
   std::size_t texel_bytes_{0};
   std::size_t logical_bytes_{0};

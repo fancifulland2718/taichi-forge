@@ -345,15 +345,64 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
   void visit(TexturePtrStmt *stmt) override {
-    TI_ERROR_IF(stmt->is_storage,
-                "CUDA texture resources are sampled-only; RW texture load "
-                "and store are unavailable");
+    TI_ERROR_IF(stmt->is_storage &&
+                    (stmt->dimensions != 2 || stmt->lod != 0 ||
+                     stmt->format != BufferFormat::r32f),
+                "CUDA RWTexture requires a single-level 2D r32f texture");
     auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
     arg_id.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
     llvm_val[stmt] = get_struct_arg(arg_id, /*create_load=*/true);
   }
 
+  void emit_surface_access(TextureOpStmt *stmt) {
+    auto *texture = stmt->texture_ptr->as<TexturePtrStmt>();
+    const bool store = stmt->op == TextureOpType::kStore;
+    TI_ASSERT(texture->is_storage && stmt->args.size() == (store ? 6 : 2));
+    auto *i32 = builder->getInt32Ty();
+    auto *i64 = builder->getInt64Ty();
+    auto *handle = llvm_val[texture];
+    if (handle->getType()->isPointerTy())
+      handle = builder->CreatePtrToInt(handle, i64);
+    TI_ASSERT(handle->getType() == i64);
+
+    // The packed CUDA array has logical y contiguous. Surface instructions
+    // take a byte offset on that axis. Never wrap a large i32 into the image.
+    auto *row = llvm_val[stmt->args[0]];
+    auto *y = llvm_val[stmt->args[1]];
+    auto *offset = builder->CreateSelect(
+        builder->CreateICmpULT(y, builder->getInt32(1u << 29)),
+        builder->CreateShl(y, 2), builder->getInt32(-4));
+    // Surface reads are not pure. Keep them out of the sampled-value cache
+    // and preserve ordering relative to other memory operations.
+    if (store) {
+      auto *type = llvm::FunctionType::get(builder->getVoidTy(),
+                                            {i64, i32, i32, i32}, false);
+      auto *write = llvm::InlineAsm::get(
+          type, "sust.b.2d.b32.zero [$0, {$1,$2}], $3;",
+          "l,r,r,r,~{memory}", /*hasSideEffects=*/true);
+      auto *bits = builder->CreateBitCast(llvm_val[stmt->args[2]], i32);
+      llvm_val[stmt] = builder->CreateCall(write, {handle, offset, row, bits});
+      return;
+    }
+    auto *type = llvm::FunctionType::get(i32, {i64, i32, i32}, false);
+    auto *read = llvm::InlineAsm::get(
+        type, "suld.b.2d.b32.zero $0, [$1, {$2,$3}];",
+        "=r,l,r,r,~{memory}", /*hasSideEffects=*/true);
+    auto *bits = builder->CreateCall(read, {handle, offset, row});
+    auto *f32 = builder->getFloatTy();
+    auto *result_type = llvm::StructType::get(*llvm_context,
+                                             {f32, f32, f32, f32});
+    llvm::Value *result = llvm::Constant::getNullValue(result_type);
+    result = builder->CreateInsertValue(result, builder->CreateBitCast(bits, f32), 0);
+    result = builder->CreateInsertValue(result, llvm::ConstantFP::get(f32, 1), 3);
+    store_texture_result(stmt, result);
+  }
+
   void visit(TextureOpStmt *stmt) override {
+    if (stmt->op == TextureOpType::kLoad || stmt->op == TextureOpType::kStore) {
+      emit_surface_access(stmt);
+      return;
+    }
     const bool gradient = stmt->op == TextureOpType::kSampleGrad;
     TI_ERROR_IF(!gradient && stmt->op != TextureOpType::kSampleLod &&
                     stmt->op != TextureOpType::kFetchTexel,
@@ -538,6 +587,14 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       result = value;
     }
 
+    store_texture_result(stmt, result);
+    texture_op_cache_.push_back(
+        {builder->GetInsertBlock(), texture_arg_id, index, stmt->op,
+         stmt->args, llvm_val[stmt]});
+  }
+
+  void store_texture_result(TextureOpStmt *stmt, llvm::Value *result) {
+    auto *f32_type = builder->getFloatTy();
     auto *storage_type = llvm::ArrayType::get(f32_type, 4);
     auto *storage = create_entry_block_alloca(storage_type);
     for (int i = 0; i < 4; ++i) {
@@ -549,9 +606,6 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     }
     llvm_val[stmt] = builder->CreateBitCast(
         storage, llvm::PointerType::get(f32_type, 0));
-    texture_op_cache_.push_back(
-        {builder->GetInsertBlock(), texture_arg_id, index, stmt->op,
-         stmt->args, llvm_val[stmt]});
   }
 
   void visit(InternalFuncStmt *stmt) override {

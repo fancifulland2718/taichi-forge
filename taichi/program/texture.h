@@ -58,6 +58,7 @@ class TI_DLL_EXPORT Texture {
 
   std::uint64_t get_cuda_texture_object() const;
   std::uint64_t get_cuda_fetch_object() const;
+  const std::uint64_t *cuda_surface_object_address() const;
   bool has_complete_cuda_uploads() const;
   bool has_uploaded_prefix(int count) const;
   void upload_generated_mips(const std::vector<Ndarray *> &levels,

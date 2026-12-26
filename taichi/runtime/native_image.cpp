@@ -1,11 +1,13 @@
 #include "taichi/runtime/native_image.h"
 #include "taichi/runtime/image_transfer.h"
 
+#include <algorithm>
 #include <limits>
 #include "taichi/common/operation_json.h"
 #include "taichi/program/texture.h"
 #include "taichi/program/launch_context_builder.h"
 #include "taichi/runtime/native_array_contract.h"
+#include "taichi/runtime/native_texture_collection.h"
 #include "taichi/runtime/native_operation_registry.h"
 #include "taichi/runtime/texture_storage.h"
 #include "taichi/program/runtime_fault.h"
@@ -46,10 +48,9 @@ void NativeImageKernelBinding::validate_parameter(
     throw std::invalid_argument(
         "Managed image does not match the kernel dimension contract");
   if (storage) {
-    if (arch != Arch::vulkan || !bool(p.usage & ImageAllocUsage::Storage) ||
-        parameter.format != p.format)
+    if (!bool(p.usage & ImageAllocUsage::Storage) || parameter.format != p.format)
       throw std::invalid_argument(
-          "RWTexture requires a Vulkan storage image with matching format");
+          "RWTexture requires a storage image with matching format");
     if (parameter.texture_lod < 0 ||
         uint32_t(parameter.texture_lod) >= p.mip_levels)
       throw std::invalid_argument(
@@ -77,6 +78,17 @@ NativeImageKernelBinding::NativeImageKernelBinding(
       context_(&context) {
   validate_parameter(arch, device, kernel);
   if (arch == Arch::cuda) {
+    if (!sampled_only()) {
+      cuda_object_ = image_->cuda_surface_object();
+      if (!cuda_object_)
+        throw std::invalid_argument(
+            "CUDA RWTexture requires a managed surface object");
+      const auto &p = image_->parameters();
+      context.set_arg_rw_texture_impl(argument_,
+                                      reinterpret_cast<intptr_t>(&cuda_object_),
+                                      {int(p.x), int(p.y), int(p.z)});
+      return;
+    }
     cuda_object_ = image_->cuda_sampled_object();
     if (!cuda_object_)
       throw std::invalid_argument("Managed CUDA sampled object is null");
@@ -140,6 +152,45 @@ void NativeImageKernelBinding::validate(
   image_->validate_sampling(state);
 }
 
+void CudaImageAccess::record(const NativeKernelResourceBinding *binding) {
+  if (const auto *image =
+          dynamic_cast<const NativeImageKernelBinding *>(binding)) {
+    writes_[image->image().get()] |= !image->sampled_only();
+  } else if (const auto *table =
+                 dynamic_cast<const NativeTextureCollectionKernelBinding *>(
+                     binding)) {
+    for (const auto &member : table->owners())
+      writes_.try_emplace(member.get(), false);
+  }
+}
+
+void CudaImageAccess::merge_concurrent(const CudaImageAccess &other) {
+  for (const auto &[owner, write] : other.writes_) {
+    auto [it, inserted] = writes_.try_emplace(owner, write);
+    if (!inserted && (write || it->second))
+      throw std::invalid_argument(
+          "CUDA RWTexture cannot alias another argument or parallel branch "
+          "without an ordered kernel boundary");
+  }
+}
+
+void validate_cuda_image_aliases(
+    const std::vector<std::shared_ptr<NativeKernelResourceBinding>> &bindings) {
+  if (bindings.size() < 2 ||
+      std::none_of(bindings.begin(), bindings.end(), [](const auto &binding) {
+        const auto *image =
+            dynamic_cast<const NativeImageKernelBinding *>(binding.get());
+        return image && !image->sampled_only();
+      }))
+    return;
+  CudaImageAccess dispatch;
+  for (const auto &binding : bindings) {
+    CudaImageAccess argument;
+    argument.record(binding.get());
+    dispatch.merge_concurrent(argument);
+  }
+}
+
 namespace {
 struct SampledImageDescription {
   static constexpr const char *kind = "sampled_image";
@@ -150,7 +201,7 @@ struct SampledImageDescription {
   bool anisotropy_rounded{false};
 };
 // Both descriptions use the same image owner, upload operations and retirement.
-// A separate capability prevents CUDA from advertising Vulkan storage images.
+// Storage-only images are distinct from sampled images with storage usage.
 struct StorageImageDescription : SampledImageDescription {
   static constexpr const char *kind = "storage_image";
 };
@@ -427,6 +478,9 @@ class CudaSampledImage final : public NativeSampledImage {
   }
   uint64_t cuda_fetch_object() const override {
     return storage_->fetch_object();
+  }
+  uint64_t cuda_surface_object() const override {
+    return storage_->surface_object();
   }
   void upload_cuda(uint64_t source, void *stream, uint32_t level) override {
     storage_->upload_device_async(source, stream, level);
@@ -896,8 +950,11 @@ void register_image_operations(NativeOperationRegistry &registry) {
         if (d.anisotropy_rounded)
           throw std::invalid_argument(
               "CUDA max_anisotropy must be an integer in [1, 16]");
-        if (bool(d.parameters.usage & ImageAllocUsage::Storage))
-          throw std::invalid_argument("Managed storage images require Vulkan");
+        if (bool(d.parameters.usage & ImageAllocUsage::Storage) &&
+            !cuda_rw_texture_supported(d.parameters))
+          throw std::invalid_argument(
+              "Managed storage images require Vulkan or a supported "
+              "single-level 2D r32f CUDA image");
         if (bool(d.parameters.usage & ImageAllocUsage::Attachment))
           throw std::invalid_argument(
               "Managed attachment images require Vulkan");

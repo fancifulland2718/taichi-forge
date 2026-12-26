@@ -362,7 +362,7 @@ def test_capability_and_provider_queries_are_stable_and_fail_closed():
     assert "sample_grad:explicit_gradients_2d_vec4_f32" in cuda_texture.numeric_contracts
     assert any("anisotropy" in note for note in cuda_texture.notes)
     assert "Driver API symbols" in cuda_texture.notes[0]
-    assert "CUDA RW textures remain unsupported" in cuda_texture.notes[1]
+    assert "rw_texture load/store requires managed single-level 2D r32f" in cuda_texture.notes[1]
     assert any("Cached CUDA Graph capture retains sampled texture generations" in note for note in cuda_texture.notes)
     assert "does not silently replace ndarray loads" in cuda_texture.notes[5]
     assert len(cuda_texture.requirements) == 4

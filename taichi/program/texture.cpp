@@ -333,6 +333,10 @@ Texture::Texture(Program *prog,
     params.mip_levels = mip_levels;
     params.sampler_config = sampler_config;
     params.usage = ImageAllocUsage::Sampled;
+    // A managed texture may later be bound through either view. Establish
+    // both on the same allocation before graph capture or first upload.
+    if (cuda_rw_texture_supported(params))
+      params.usage = params.usage | ImageAllocUsage::Storage;
     cuda_texture_ = std::make_unique<CudaTextureStorage>(params);
     TI_TRACE("CUDA texture created, format={}, w={}, h={}, d={}",
              type.to_string(), width, height, depth);
@@ -410,6 +414,12 @@ std::uint64_t Texture::get_cuda_texture_object() const {
 std::uint64_t Texture::get_cuda_fetch_object() const {
   TI_ERROR_IF(!cuda_texture_, "Texture has no CUDA fetch view");
   return cuda_texture_->fetch_object();
+}
+
+const std::uint64_t *Texture::cuda_surface_object_address() const {
+  TI_ERROR_IF(!cuda_texture_ || !cuda_texture_->surface_object(),
+              "CUDA RWTexture requires a supported single-level 2D r32f texture");
+  return cuda_texture_->surface_object_address();
 }
 
 bool Texture::has_complete_cuda_uploads() const {

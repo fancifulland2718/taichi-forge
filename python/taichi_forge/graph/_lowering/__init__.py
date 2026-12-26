@@ -1092,6 +1092,8 @@ def lower_frozen_graph(context, graph, *, observations=None):
     """
     spec = graph._spec
     context.source_resources.images.preflight(context.arch, spec._texture_binding_requirements)
+    if context.arch == core.Arch.cuda:
+        spec._validate_cuda_image_aliases(context.source_resources.images.owners)
     context.source_resources.argpacks.preflight(context, spec._argpack_binding_requirements)
     context.control_names = set(spec.control_binding_plan.names)
     context.declare_recipe_bindings(graph)

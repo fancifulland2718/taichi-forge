@@ -52,6 +52,7 @@ class LaunchContextBuilder {
     Program *owner{nullptr};
     const Texture *texture{nullptr};
     RuntimeResourceHandle handle;
+    bool writable{false};
   };
 
   std::unordered_map<std::vector<int>, std::vector<DeviceAllocation>,

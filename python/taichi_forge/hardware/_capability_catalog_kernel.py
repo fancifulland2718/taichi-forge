@@ -92,7 +92,7 @@ def kernel_intrinsic_operations(_operation):
             public_api="ti.Texture(..., sampler=ti.hardware.sampling.SamplerConfig(...))",
             notes=(
                 "Driver API symbols are loaded from the installed NVIDIA driver; the wheel has no CUDART or Toolkit dependency.",
-                "2D mip chains support nearest/linear mip filtering and LOD clamps with NVIDIA mipmapped arrays. CUDA RW textures remain unsupported.",
+                "2D mip chains support nearest/linear mip filtering and LOD clamps with NVIDIA mipmapped arrays. CUDA rw_texture load/store requires managed single-level 2D r32f and CUDA surface objects.",
                 "fetch is lowered to a hardware texture instruction at the normalized texel center so integer coordinates remain exact.",
                 "Formats that cannot satisfy the existing vec4-f32 sampled contract fail before CUDA array allocation.",
                 "Cached CUDA Graph capture retains sampled texture generations; content uploads preserve the object and replacement uses a bounded executable slot. Capable runtimes also expose immutable binding-frame recipes with preparation-only parameter uploads and retained sampled resources.",

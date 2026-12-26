@@ -117,6 +117,30 @@ CUarray_format cuda_array_format(DataType type) {
 }  // namespace
 #endif
 
+bool cuda_rw_texture_supported(const ImageParams &params) {
+#ifdef TI_WITH_CUDA
+  if (params.dimension != ImageDimension::d2D || params.mip_levels != 1 ||
+      params.format != BufferFormat::r32f)
+    return false;
+  auto &driver = CUDADriver::get_instance();
+  if (driver.get_provider() != CUDADriverProvider::nvidia_cuda ||
+      !driver.surf_object_create.available() ||
+      !driver.surf_object_destroy.available())
+    return false;
+  // Surface limits may be smaller than sampling limits. CUDA's physical
+  // width is the contiguous (logical y) extent of the managed array.
+  constexpr uint32_t kSurfaceWidth = 56, kSurfaceHeight = 57;
+  int width = 0, height = 0;
+  auto device = CUDAContext::get_instance().get_device();
+  driver.device_get_attribute(&width, kSurfaceWidth, device);
+  driver.device_get_attribute(&height, kSurfaceHeight, device);
+  return width > 0 && height > 0 && params.y <= uint32_t(width) &&
+         params.x <= uint32_t(height);
+#else
+  return false;
+#endif
+}
+
 CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
 #ifdef TI_WITH_CUDA
   const auto &sampler = params.sampler_config;
@@ -204,6 +228,12 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
       params.dimension == ImageDimension::d3D ? physical_extent_[2] : 0;
   array_desc.Format = cuda_array_format(type);
   array_desc.NumChannels = channels;
+  const bool writable = bool(params.usage & ImageAllocUsage::Storage);
+  if (writable) {
+    TI_ERROR_IF(!cuda_rw_texture_supported(params),
+                "CUDA RWTexture requires a supported single-level 2D r32f array");
+    array_desc.Flags |= CUDA_ARRAY3D_SURFACE_LDST;
+  }
   CUDA_TEXTURE_DESC texture_desc{};
   texture_desc.addressMode[0] = cuda_address_mode(sampler.address_mode_u);
   texture_desc.addressMode[1] = cuda_address_mode(sampler.address_mode_v);
@@ -238,6 +268,8 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
       levels_[0] = array_ = array;
       resource_desc.resType = CU_RESOURCE_TYPE_ARRAY;
       resource_desc.res.array.hArray = array;
+      if (writable)
+        driver.surf_object_create(&surface_object_, &resource_desc);
     }
     driver.tex_object_create(&sampled_object_, &resource_desc, &texture_desc,
                              nullptr);
@@ -366,6 +398,8 @@ CudaTextureStorage::~CudaTextureStorage() {
 void CudaTextureStorage::release() noexcept {
 #ifdef TI_WITH_CUDA
   auto &driver = CUDADriver::get_instance();
+  if (surface_object_)
+    driver.surf_object_destroy.call_with_warning(surface_object_);
   if (fetch_object_)
     driver.tex_object_destroy.call_with_warning(fetch_object_);
   if (sampled_object_ && driver.tex_object_destroy.available())

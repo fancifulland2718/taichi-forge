@@ -110,3 +110,4 @@ PER_CUDA_OPTIONAL_FUNCTION(graph_exec_kernel_node_set_params_v1,
 PER_CUDA_OPTIONAL_FUNCTION(graph_exec_update_v1,
                            cuGraphExecUpdate, CUgraphExec, CUgraph, void **,
                            std::uint32_t *);
+PER_CUDA_OPTIONAL_FUNCTION(surf_object_destroy, cuSurfObjectDestroy, CUsurfObject);

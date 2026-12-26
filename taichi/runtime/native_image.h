@@ -1,5 +1,7 @@
 #pragma once
 
+#include <unordered_map>
+
 #include "taichi/runtime/native_operation.h"
 #include "taichi/runtime/native_kernel_resource.h"
 #include "taichi/program/runtime_resource_registry.h"
@@ -39,6 +41,10 @@ class NativeSampledImage : public NativeResource {
   virtual std::uint64_t cuda_fetch_object() const {
     throw std::invalid_argument("Sampled image has no CUDA fetch view");
   }
+  // Borrowing a sampled object does not grant write access to its array.
+  virtual std::uint64_t cuda_surface_object() const {
+    return 0;
+  }
   virtual void upload_cuda(std::uint64_t, void *, uint32_t) {
     throw std::invalid_argument("Sampled image has no CUDA upload");
   }
@@ -57,7 +63,7 @@ class NativeSampledImage : public NativeResource {
 };
 
 // Cold kernel binding, never a public raw image handle. The backend copies the
-// sampled object into its launch packet; the enclosing execution retains this
+// sampled or surface object into its launch packet; the execution retains this
 // owner until the packet's last submission retires.
 class NativeImageKernelBinding final : public NativeKernelResourceBinding {
  public:
@@ -93,5 +99,19 @@ class NativeImageKernelBinding final : public NativeKernelResourceBinding {
   std::uint64_t cuda_object_{0};
   DeviceAllocation gfx_image_{kDeviceNullAllocation};
 };
+
+// Collect the image owners of one ordered sequence. Different arguments of
+// a dispatch and different branches of a fork have no ordering guarantee.
+class CudaImageAccess {
+ public:
+  void record(const NativeKernelResourceBinding *binding);
+  void merge_concurrent(const CudaImageAccess &other);
+
+ private:
+  std::unordered_map<const NativeSampledImage *, bool> writes_;
+};
+
+void validate_cuda_image_aliases(
+    const std::vector<std::shared_ptr<NativeKernelResourceBinding>> &bindings);
 
 }  // namespace taichi::lang

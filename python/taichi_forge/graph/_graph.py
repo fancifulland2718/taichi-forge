@@ -600,7 +600,7 @@ class _GraphSpec:
     ):
         source_nodes = tuple(nodes)
         structured_control_nodes = _prepare_structured_definition_tree(source_nodes)
-        resource_requirements = _graph_resource_binding_requirements(source_nodes)
+        resource_requirements, self._image_aliases = _graph_resource_binding_requirements(source_nodes)
         self._argpack_binding_requirements = tuple(
             arg for arg in resource_requirements if arg.tag == getattr(ArgKind, "ARGPACK", None)
         )
@@ -1406,27 +1406,9 @@ class _GraphSpec:
             runtime_bindings.append((name, runtime_argument))
         return replace(certificate, runtime_bindings=tuple(runtime_bindings))
 
-    def build_binding_version(
-        self,
-        args,
-        revision,
-        *,
-        fixed_runtime_args=None,
-        allow_fixed_binding_fast_path=False,
-        allow_fast_path=True,
-        entrypoint="Graph.bind",
-    ):
-        self._validate_runtime_arg_names(args, entrypoint)
-        slot_values = tuple(
-            _snapshot_graph_binding_value(args[name])
-            for name in self.binding_plan.public_names
-        )
-        snapshot = MappingProxyType(
-            dict(zip(self.binding_plan.public_names, slot_values))
-        )
-        # Publish immutable image bindings only after their symbolic contracts
-        # match. Native replay retains and validates the existing resource
-        # generation; it does not repeat these Python shape/format checks.
+    def _validate_texture_bindings(self, snapshot):
+        # Check the entire invocation before any dispatch, both for raw
+        # mappings and at BindingVersion publication. Fast replay can reuse it.
         for arg in self._texture_binding_requirements:
             if arg.name not in snapshot:
                 continue  # Provider-owned overlays are resolved by their owner.
@@ -1459,6 +1441,8 @@ class _GraphSpec:
                 raise TaichiRuntimeError(
                     f"Graph argument {arg.name!r} requires a live Texture"
                 )
+            if value._runtime_prog is not impl.get_runtime().prog:
+                raise TaichiRuntimeError("Graph Texture belongs to another runtime")
             if value.num_dims != len(arg.texture_shape):
                 raise TaichiRuntimeError(
                     f"Graph Texture {arg.name!r} has the wrong dimensionality"
@@ -1473,6 +1457,40 @@ class _GraphSpec:
                     raise TaichiRuntimeError(
                         f"Graph RWTexture {arg.name!r} has the wrong format"
                     )
+                if impl.current_cfg().arch == _ti_core.Arch.cuda:
+                    value.tex._validate_cuda_rw_texture()
+        if self._image_aliases and impl.current_cfg().arch == _ti_core.Arch.cuda:
+            self._validate_cuda_image_aliases(snapshot)
+
+    def _validate_cuda_image_aliases(self, snapshot):
+        for write, other in self._image_aliases:
+            if write not in snapshot or other not in snapshot:
+                continue
+            value = snapshot[other]
+            members = value.members if isinstance(value, TextureCollection) else (value,)
+            if any(snapshot[write].tex is member.tex for member in members):
+                raise TaichiRuntimeError(
+                    f"CUDA RWTexture {write!r} cannot alias {other!r} in the same dispatch"
+                )
+
+    def build_binding_version(
+        self,
+        args,
+        revision,
+        *,
+        fixed_runtime_args=None,
+        allow_fixed_binding_fast_path=False,
+        allow_fast_path=True,
+        entrypoint="Graph.bind",
+    ):
+        self._validate_runtime_arg_names(args, entrypoint)
+        slot_values = tuple(
+            _snapshot_graph_binding_value(args[name])
+            for name in self.binding_plan.public_names
+        )
+        snapshot = MappingProxyType(
+            dict(zip(self.binding_plan.public_names, slot_values))
+        )
         for arg in self._acceleration_structure_binding_requirements:
             if arg.name not in snapshot:
                 continue
@@ -1951,6 +1969,8 @@ class _GraphSpec:
         validate_control_bindings=True,
         validate_observation_bindings=True,
     ):
+        if self._texture_binding_requirements:
+            self._validate_texture_bindings(validation_args)
         if validate_observation_bindings:
             for node in self.observation_nodes:
                 node.validate_bindings(validation_args)

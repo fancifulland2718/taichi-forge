@@ -104,12 +104,15 @@ class SourceImageBindings:
             return
         if type(owner) is not Texture:
             raise TaichiRuntimeError("AOT Texture argument requires a Texture source")
-        fmt, shape, _, _ = owner._creation_metadata
+        fmt, shape, mip_levels, _ = owner._creation_metadata
         if len(shape) != len(arg.texture_shape):
             raise TaichiRuntimeError("AOT Texture dimension differs from the Graph kernel argument")
         if arg.tag == core.ArgKind.RWTEXTURE:
-            if arch != core.Arch.vulkan:
-                raise TaichiRuntimeError("AOT RWTexture Graph export requires Vulkan")
+            if arch == core.Arch.cuda:
+                if len(shape) != 2 or fmt != core.Format.r32f or mip_levels != 1:
+                    raise TaichiRuntimeError("CUDA RWTexture export requires a single-level 2D image in r32f format")
+            elif arch != core.Arch.vulkan:
+                raise TaichiRuntimeError("AOT RWTexture Graph export requires CUDA or Vulkan")
             matches = (
                 fmt == arg.texture_format
                 if arg.texture_format != core.Format.unknown

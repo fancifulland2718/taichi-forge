@@ -763,8 +763,25 @@ void bind_cuda_texture_metadata(LaunchContextBuilder &context,
   write(CudaTextureWord::levels, levels);
 }
 
+namespace {
+// Separate launches can order access to both views of an array. Within
+// one CUDA launch neither aliasing writes nor texture-cache visibility
+// can be enforced. Include members of sampled collections in this check.
+void check_cuda_image_alias(const LaunchContextBuilder &ctx,
+                            const Texture &tex,
+                            bool writable) {
+  if (tex.is_cuda_texture()) {
+    for (const auto &ref : ctx.texture_ptrs)
+      TI_ERROR_IF(ref.texture == &tex && (writable || ref.writable),
+                  "CUDA RWTexture cannot alias another argument in the same "
+                  "dispatch");
+  }
+}
+}  // namespace
+
 void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
                                            const Texture &tex) {
+  check_cuda_image_alias(*this, tex, false);
   if (Program *owner = tex.owning_program()) {
     TextureResourceRef ref;
     ref.arg_offset = args_type->get_element_offset(arg_id);
@@ -791,10 +808,20 @@ void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
 
 void LaunchContextBuilder::set_arg_rw_texture(const std::vector<int> &arg_id,
                                               const Texture &tex) {
-  const auto shape =
-      tex.get_mip_size(kernel_->nested_parameters.at(arg_id).texture_lod);
+  const auto &parameter = kernel_->nested_parameters.at(arg_id);
+  const auto shape = tex.get_mip_size(parameter.texture_lod);
+  intptr_t ptr = tex.get_device_allocation_ptr_as_int();
+  if (tex.is_cuda_texture()) {
+    TI_ERROR_IF(parameter.ptype != ParameterType::kRWTexture ||
+                    parameter.format != tex.get_buffer_format() ||
+                    parameter.total_dim != 2 || parameter.texture_lod != 0,
+                "CUDA RWTexture requires a matching 2D r32f argument at level zero");
+    check_cuda_image_alias(*this, tex, true);
+    ptr = reinterpret_cast<intptr_t>(tex.cuda_surface_object_address());
+  }
   if (Program *owner = tex.owning_program()) {
     TextureResourceRef ref;
+    ref.writable = true;
     ref.arg_offset = args_type->get_element_offset(arg_id);
     ref.owner = owner;
     ref.texture = &tex;
@@ -803,7 +830,6 @@ void LaunchContextBuilder::set_arg_rw_texture(const std::vector<int> &arg_id,
                 "Cannot bind an unregistered Texture runtime resource");
     texture_ptrs.push_back(std::move(ref));
   }
-  intptr_t ptr = tex.get_device_allocation_ptr_as_int();
   set_arg_rw_texture_impl(arg_id, ptr, shape);
 }
 
@@ -819,6 +845,7 @@ void LaunchContextBuilder::set_arg_texture_collection(
           member.texture);
       TI_ERROR_IF(lease.handle() != member.handle,
                   "CUDA TextureCollection member has been replaced");
+      check_cuda_image_alias(*this, *member.texture, false);
       TI_ERROR_IF(!lease->has_complete_cuda_uploads(),
                   "CUDA TextureCollection requires all mip levels to be "
                   "initialized before sampling");

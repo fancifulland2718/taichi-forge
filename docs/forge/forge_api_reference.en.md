@@ -454,7 +454,7 @@ not the base image. Copies without a region and convenience `from_ndarray()` /
 `(height, width, channels)` buffer is not a logical `(x, y)` array transpose.
 Mipped convenience uploads require matching tightly packed texels; field uploads
 currently accept matching root-dense storage. Repacking unsupported layouts is
-explicit. `ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` binds exactly one
+explicit. On Vulkan, `ti.types.rw_texture(num_dimensions=2, fmt=fmt, lod=N)` binds one
 allocated level as a storage view; `.shape` and iteration use that level's extent.
 The LOD is compile-time metadata, not a replay parameter. Sampled arguments retain
 the full-chain view. Distinct storage views may use the same allocation in one
@@ -474,11 +474,50 @@ dispatch labels. Each published frame retains the sampled resource and uploads
 its argument image only during preparation; switching prepared frames reuses one
 Graph executable. In-place content updates remain visible. Published frames own
 their resource leases until frame/executor retirement, even if the source wrapper
-is retired; preparing a new frame still requires a live source. CUDA RW textures
-remain unsupported. AOT Graph export records the sampled image description.
+is retired; preparing a new frame still requires a live source.
+AOT Graph export records the sampled image description.
 Supply `pixels_0` through `pixels_N` for all allocated levels to the
 `image/upload_mips` operation, or import a live initialized Texture into the
 same Program's borrowed Runtime. The archive contains no CUDA handles.
+
+#### Update a texture and sample it on CUDA or Vulkan
+
+Both backends accept `ti.types.rw_texture(2, fmt=ti.Format.r32f)` for a managed,
+single-level 2D `r32f` image. CUDA requires NVIDIA driver support for surface
+objects and extents within the device's 2D surface limits. Read-only sampling
+keeps its existing formats and mip chain support.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.rw_texture import run
+
+ti.init(arch=ti.cuda, enable_fallback=False)  # or use ti.vulkan
+for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
+    print(delta, values[:4], paths)
+```
+
+The example seeds a 3×5 texture with `10*y+x`. CUDA preserves logical (x, y)
+ndarray indexing with y contiguous. Vulkan uploads raw pixels with x contiguous.
+Each frame samples first, adds the increment at (1,3) in a second kernel and
+reads the result in a third kernel. The first frame reports 31 before, 35 after,
+12 at the untouched (2,1) and 27.5 for the linear sample at (2/3,3/5). Both
+later frames return 34 after the update and 27.25 for the filtered sample.
+
+* `.shape` reports logical width and height. For in-range i32 coordinates,
+  `.load()` returns (r,0,0,1) and `.store()` writes the first component of an
+  f32 vector of length four. Initialize every texel that will be read before
+  partial updates. One thread can read and then update its own location.
+* Ordered kernels may use different views of the same image. CUDA rejects
+  aliasing a writable image with another argument or sampled collection member
+  in one dispatch. Read newly written values in a later kernel. Across threads,
+  parallel branches or streams, keep conflicting accesses disjoint or order
+  them explicitly. Retain resources until completion and update all relevant
+  bindings when replacing an image.
+* Use `run(eager=True)` for ordinary calls. `run("update.tcm")` exports `step`
+  and `public` for the current backend. Initialize the first plan once from
+  `pixels`, then update only `delta`. The second plan accepts an initialized
+  `image/sampled` resource with `storage=True`. Borrowed CUDA sampled images
+  remain read-only. Archives contain reconstruction metadata and no live handles.
 
 #### Generate a height texture on CUDA or Vulkan
 

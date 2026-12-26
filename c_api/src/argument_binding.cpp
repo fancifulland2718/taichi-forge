@@ -682,6 +682,15 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
       return nullptr;
   }
   for (const auto &entry : ti_kernel->nested_parameters) {
+    if (runtime2.arch == taichi::Arch::cuda &&
+        entry.second.ptype == ParameterType::kRWTexture &&
+        entry.first.size() == 1) {
+      const auto index = static_cast<uint32_t>(entry.first.front());
+      if (index >= arg_count ||
+          (!managed.count(index) &&
+           args[index].type != TI_ARGUMENT_TYPE_NATIVE_RESOURCE_EXT))
+        throw MemoryBindingError("CUDA RWTexture requires a managed image");
+    }
     if (!entry.second.needs_grad)
       continue;
     if (entry.first.size() != 1) {
@@ -944,6 +953,15 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
       }
     }
   }
+  // Direct launches and prepared dispatches share this binding boundary.
+  // CUDA texture and surface caches are not coherent within one dispatch.
+  if (runtime2.arch == taichi::Arch::cuda && !result->kernel_resources.empty()) {
+    try {
+      taichi::lang::validate_cuda_image_aliases(result->kernel_resources);
+    } catch (const std::invalid_argument &error) {
+      throw MemoryBindingError(error.what());
+    }
+  }
   return result;
 }
 
@@ -977,9 +995,11 @@ std::unique_ptr<BoundGraphArguments> bind_graph_arguments(
     }
   }
   if (has_kernel_arguments ||
-      std::any_of(graph.args.begin(), graph.args.end(), [](const auto &entry) {
+      std::any_of(graph.args.begin(), graph.args.end(), [&](const auto &entry) {
         return entry.second.tag == taichi::lang::aot::ArgKind::kArgPack ||
-               entry.second.tag == taichi::lang::aot::ArgKind::kTextureCollection;
+               entry.second.tag == taichi::lang::aot::ArgKind::kTextureCollection ||
+               (runtime2.arch == taichi::Arch::cuda &&
+                entry.second.tag == taichi::lang::aot::ArgKind::kRWTexture);
       })) {
     if (named_args.size() != graph.args.size())
       throw MemoryBindingError("Argument names do not match the exported Graph ABI");

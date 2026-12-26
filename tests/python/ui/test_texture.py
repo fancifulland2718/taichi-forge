@@ -672,7 +672,7 @@ def test_from_to_image():
     assert (np.asarray(out) == np.asarray(img.convert("RGB"))).all()
 
 
-@test_utils.test(arch=supported_archs_texture)
+@test_utils.test(arch=[ti.vulkan, ti.cuda])
 def test_rw_texture_2d_struct_for():
     res = (128, 128)
     tex = ti.Texture(ti.Format.r32f, res)
@@ -782,7 +782,7 @@ def test_rw_texture_wrong_ndim():
         write(tex)
 
 
-@test_utils.test(arch=supported_archs_texture)
+@test_utils.test(arch=[ti.vulkan, ti.cuda])
 def test_texture_registry_keeps_inflight_launch_alive_until_sync():
     @ti.kernel
     def write(tex: ti.types.rw_texture(num_dimensions=2, fmt=ti.Format.r32f, lod=0)):
@@ -825,7 +825,7 @@ def test_texture_registry_keeps_inflight_launch_alive_until_sync():
     assert completed["released_total"] == baseline["released_total"] + 1
 
 
-@test_utils.test(arch=supported_archs_texture)
+@test_utils.test(arch=[ti.vulkan, ti.cuda])
 def test_texture_launch_context_rejects_stale_resource_generation():
     @ti.kernel
     def write(tex: ti.types.rw_texture(num_dimensions=2, fmt=ti.Format.r32f, lod=0)):
@@ -836,9 +836,6 @@ def test_texture_launch_context_rejects_stale_resource_generation():
     key = primal.ensure_compiled(old)
     kernel_cpp = primal.compiled_kernels[key]
     prog = impl.get_runtime().prog
-    compiled = prog.compile_kernel(
-        prog.config(), prog.get_device_caps(), kernel_cpp
-    )
     old_identity = prog._debug_texture_resource_identity(old.tex)
 
     old_native = old.tex
@@ -863,7 +860,7 @@ def test_texture_launch_context_rejects_stale_resource_generation():
         old_identity["generation"],
     )
     with pytest.raises(RuntimeError, match="stale or retired Texture"):
-        prog.launch_kernel(compiled, launch_ctx)
+        prog.compile_and_launch_kernel(prog.config(), prog.get_device_caps(), kernel_cpp, launch_ctx)
 
 
 @pytest.mark.run_in_serial

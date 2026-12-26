@@ -592,6 +592,7 @@ FixedExecution::FixedExecution(
           throw std::invalid_argument(
               "Fixed parallel requires CUDA or selected Vulkan, a flat region "
               "and at least two branches");
+        CudaImageAccess fork_images;
         for (const auto &branch : parallel->branches) {
           if (branch.empty())
             throw std::invalid_argument(
@@ -605,6 +606,13 @@ FixedExecution::FixedExecution(
           }
           auto branch_state = recording_state.control_branch();
           validate(branch, branch_state, true);
+          if (arch == Arch::cuda) {
+            CudaImageAccess branch_images;
+            for (const auto &item : branch)
+              for (const auto &resource : std::get<Dispatch>(item).resources)
+                branch_images.record(resource.get());
+            fork_images.merge_concurrent(branch_images);
+          }
         }
         continue;
       }

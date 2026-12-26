@@ -45,6 +45,9 @@ class NativeTextureCollection final : public NativeResource {
   const std::vector<DeviceAllocation> &allocations() const {
     return allocations_;
   }
+  const auto &owners() const {
+    return owners_;
+  }
   void validate_sampling(const NativeRecordingState &state) const;
 
  private:
@@ -70,6 +73,9 @@ class NativeTextureCollectionKernelBinding final
       LaunchContextBuilder &context);
   const std::vector<int> &argument() const override {
     return argument_;
+  }
+  const auto &owners() const {
+    return collection_->owners();
   }
   void validate(Arch arch,
                 Device &device,
