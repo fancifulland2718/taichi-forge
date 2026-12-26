@@ -4019,6 +4019,48 @@ reports the route for the same policy before construction. An unavailable
 explicit `"extent"` route fails closed instead of silently becoming a capacity
 launch.
 
+For a host count, use the same symbolic i32 as the sole loop bound and as
+the kernel argument. Every use of that name in the graph, including ordinary
+dispatches, sees `min(max(raw, 0), capacity)`. Bounded consumers must agree on
+one positive i32 capacity. Use a separate symbol to pass an unclamped value.
+Booleans, floats and integers outside signed i32 are rejected before launch.
+On JIT, `handle.snapshot(raw)` reports the useful count and flags either end
+of the clamp as overflow. The logical range is exactly `[0, n)`. Zero executes
+no loop iterations. CPU scheduling and GPU setup, grid rounding or striding
+can still occur. Allocate enough storage for each kernel's accesses at capacity.
+
+```python
+n = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "n", ti.i32)
+builder.dispatch_bounded(transform, n, x, y, count=n, capacity=65)
+builder.dispatch_bounded(reduce_prefix, n, y, state, count=n, capacity=65)
+module.add_execution_plan("batch", builder.compile())
+```
+
+In a separate Runtime process, bind ordinary arrays from the loaded module's
+runtime. This example serializes submissions so the parameter frame is free.
+
+```python
+plan = loaded.execution_plan("batch")
+args = dict(n=70, x=x, y=y, state=state)
+with plan.prepare(loaded, args) as fixed:
+    fixed()
+with plan.prepare(loaded, args, mutable_parameters=("n",)) as call:
+    call.initialize()
+    for raw in (33, 0, -1, 70, 1, 33):
+        with call.submit(values={"n": raw}) as ticket:
+            ticket.wait()
+```
+
+The CPU, CUDA and Vulkan ordinary queues accept flat kernels with public
+scalar and ndarray bindings. The plan stores a version 30 `bounded_count`
+constraint. Older readers reject it. Plans without it retain their previous
+minimum version. Keep the arrays alive through completion. A busy frame may
+return `None` from `submit`. Wait for the earlier ticket before retrying.
+An invalid update leaves the previous output intact. This path excludes
+independent domains, nested control, indirect launches and gradient recipes.
+See [the batch example](../../python/taichi_forge/examples/graph/host_bounded.py)
+and [the standalone consumer](../../tests/python/aot/graph/aot_host_bounded_probe.py).
+
 The lowering contract is backend-honest:
 
 - A host-known count is clamped to `[0, capacity]` before enqueue and uses the
@@ -4106,7 +4148,9 @@ against the segment count. Offsets are clamped for safe execution; an explicit
 snapshot reports invalid topology through `overflow` and per-segment
 `invalid_offsets`. The segment count is fixed in `[1, 4096]`.
 
-These APIs are JIT Graph features. AOT export fails explicitly. Consecutive
+Legacy `Module.add_graph` cannot reconstruct bounded bindings. Use
+`Module.add_execution_plan` for host counts and supported device extent
+recipes. Unsupported launch and storage combinations fail at export. Consecutive
 standalone Vulkan consumers with the same extent, capacity, and block
 dimension share one 12-byte Graph-instance packet and one preparation
 dispatch; an intervening action conservatively starts a new packet. An

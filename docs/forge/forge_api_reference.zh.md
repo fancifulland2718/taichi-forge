@@ -3302,6 +3302,42 @@ graph.run({"extent": extent, "input": values, "output": output})
 `ti.graph.bounded_dispatch_capabilities(policy)` 查询同一策略的实际 route；显式请求的
 `"extent"` 路线不可用时会 fail closed，不会静默退化成 capacity launch。
 
+主机计数使用同一个符号 i32 作为内核实参和唯一的循环上界。图中所有引用该名称的派发，
+包括普通派发，都读到 `min(max(raw, 0), capacity)`。共享计数的有界内核须约定同一个
+正 i32 容量。需要原值时，另用一个标量名。布尔值、浮点数及超出有符号 i32 范围的整数
+会在发射前被拒绝。JIT 的 `handle.snapshot(raw)` 报告有效数量，负数和超容量请求都标记
+为越界。逻辑范围恰为 `[0, n)`，零条时循环体不执行。CPU 仍可能调度任务，GPU 也可能
+执行准备命令、按块取整或跨步遍历。数组须能容纳各内核在满容量时的访问。
+
+```python
+n = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "n", ti.i32)
+builder.dispatch_bounded(transform, n, x, y, count=n, capacity=65)
+builder.dispatch_bounded(reduce_prefix, n, y, state, count=n, capacity=65)
+module.add_execution_plan("batch", builder.compile())
+```
+
+在独立 Runtime 进程中，用加载模块的运行时分配数组。下例逐帧等待完成，确保参数可复用。
+
+```python
+plan = loaded.execution_plan("batch")
+args = dict(n=70, x=x, y=y, state=state)
+with plan.prepare(loaded, args) as fixed:
+    fixed()
+with plan.prepare(loaded, args, mutable_parameters=("n",)) as call:
+    call.initialize()
+    for raw in (33, 0, -1, 70, 1, 33):
+        with call.submit(values={"n": raw}) as ticket:
+            ticket.wait()
+```
+
+CPU、CUDA、Vulkan 普通队列支持由公开标量和 ndarray 绑定组成的扁平内核图。
+主机计数导出为执行计划版本 30 的 `bounded_count` 约束。旧读取器会拒绝该版本，
+未用此功能的计划沿用原最低版本。完成前保持绑定数组存活。参数帧忙时 `submit`
+可能返回 `None`，等待前一次提交完成后可重试。错误更新不会改写上一次输出。
+本路径不涵盖独立执行域、嵌套控制、间接发射或梯度配方。
+参见[变长批次示例](../../python/taichi_forge/examples/graph/host_bounded.py)和
+[独立消费示例](../../tests/python/aot/graph/aot_host_bounded_probe.py)。
+
 lowering 合同会如实区分后端：
 
 - host-known count 在 enqueue 前钳制到 `[0, capacity]`，并在 CPU、CUDA、Vulkan 上使用
@@ -3367,7 +3403,9 @@ physical blocks/threads。
 index。offset 会先钳制以保证执行安全；显式 snapshot 通过总 `overflow` 和逐 segment
 `invalid_offsets` 报告非法 topology。固定 segment count 必须在 `[1, 4096]`。
 
-这些接口只用于 JIT Graph，AOT export 会明确失败。extent、capacity、block dimension 完全
+旧入口 `Module.add_graph` 无法重建有界绑定。主机计数和已支持的设备 extent 配方
+可用 `Module.add_execution_plan` 导出。无法重建的发射和存储组合会在导出时被拒绝。
+extent、capacity、block dimension 完全
 相同的连续 standalone Vulkan consumer 会共享一个 12-byte Graph-instance packet 和一次
 preparation dispatch；中间出现任何 action 都会保守地重新创建 packet。自动 specialized
 worklist publication 持有一个共享的 16-byte packet。需要按绑定判断时，保留一次准备调度供回退。

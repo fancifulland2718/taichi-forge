@@ -710,7 +710,8 @@ def test_plan_specialization_keeps_submission_parameters_live(tmp_path, changing
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_path):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_path, bounded):
     import ctypes as C
     import threading
     import numpy as np
@@ -724,8 +725,11 @@ def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_pat
     artifact.add_kernel(publish)
     path = tmp_path / "parameter-frames.tcm"
     artifact.archive(str(path))
-    plan = ExecutionPlan([dict(kind="kernel", entry="publish", arguments=["out", "fixed", "slot", "value"],
-                               specialization=dict(constant_args=[1, 2, 3]))])
+    plan = ExecutionPlan(
+        [dict(kind="kernel", entry="publish", arguments=["out", "fixed", "slot", "value"],
+              specialization=dict(constant_args=[1, 2, 3]))],
+        constraints=[dict(kind="bounded_count", count="value", capacity=25)] if bounded else None,
+    )
     driver = C.WinDLL("nvcuda.dll") if sys.platform == "win32" else C.CDLL("libcuda.so.1")
     callback_type = (C.WINFUNCTYPE if sys.platform == "win32" else C.CFUNCTYPE)(None, C.c_void_p)
     enqueue = driver.cuLaunchHostFunc
@@ -756,7 +760,7 @@ def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_pat
             try:
                 assert enqueue(None, gate, None) == 0
                 assert entered.wait(3)
-                first.submit(values=dict(slot=0, value=11)).close()
+                first.submit(values=dict(slot=0, value=-1 if bounded else 11)).close()
                 second.submit(values=dict(slot=1, value=22)).close()
                 assert first.submit(values=dict(slot=2, value=99)) is None
                 assert second.submit(values=dict(slot=2, value=99)) is None
@@ -767,7 +771,7 @@ def test_ordinary_parameter_frames_retain_pending_use_after_ticket_close(tmp_pat
             first._wait_parameter_frame()
             with first.submit(values=dict(slot=2, value=33)) as ticket:
                 ticket.wait()
-            np.testing.assert_array_equal(np.frombuffer(out.read(), np.int32), [41, 52, 63])
+            np.testing.assert_array_equal(np.frombuffer(out.read(), np.int32), [30, 52, 55] if bounded else [41, 52, 63])
 
 
 @test_utils.test(arch=ti.cuda, offline_cache=False)
