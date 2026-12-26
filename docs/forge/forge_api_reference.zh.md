@@ -3338,6 +3338,37 @@ CPU、CUDA、Vulkan 普通队列支持由公开标量和 ndarray 绑定组成的
 参见[变长批次示例](../../python/taichi_forge/examples/graph/host_bounded.py)和
 [独立消费示例](../../tests/python/aot/graph/aot_host_bounded_probe.py)。
 
+**普通队列逐次更新浮点系数**
+
+[步进示例](../../python/taichi_forge/examples/graph/step_parameters.py)在一次提交中更新
+计数和 f32 系数，按有效前缀写入 `y[i] = gain * x[i] + bias`。只有计数按容量钳制，
+固定偏置始终为 0.25。[独立消费代码](../../tests/python/aot/graph/aot_step_parameters_probe.py)
+复用同一组数组，逐次等待票据完成再复用参数帧。
+
+```python
+from taichi_forge_runtime.aot import Scalar
+
+plan = loaded.execution_plan("batch")
+args = dict(x=x, y=y, state=state, n=0, gain=Scalar("f32", 0), bias=0.25)
+with plan.prepare(loaded, args, mutable_parameters=("n", "gain")) as call:
+    call.initialize()
+    for raw, gain in ((33, 0.5), (0, -0.25), (70, -0.25), (1, 2.0)):
+        with call.submit(values={"n": raw, "gain": gain}) as ticket:
+            ticket.wait()
+```
+
+仅重放阶段使用的标量可以逐次改变。准备时 Python 浮点数绑定为 f32，双精度请用
+`Scalar("f64", initial)`。每次提交须恰好提供全部可变名称和数值，按绑定精度编码，
+同名参数的所有使用点共享一份快照。允许传入负零、无穷和 NaN，内核运算可能改变
+其表示。布尔、文本等非法更新在发射前拒绝。普通内核图也可以只更新浮点系数。
+
+从当前 CPU、CUDA 或 Vulkan 的 `runtime.execution_control_capabilities()` 查询
+`ordinary_parameters_f32` 或 `ordinary_parameters_f64`。独立执行域的 manifest
+标记不能证明普通队列支持。旧版可能没有这两个名称，部分旧版 CUDA 已可执行，
+可用实际准备结果核实或使用明确报告能力的配套版本。单独更新浮点量不提高计划版本。
+Vulkan 的 f64 标量运算需要 `spirv_has_float64`，当前 f64 ndarray 存储还需要
+`spirv_has_int64`。单独导出 f32 模块，即可在缺少双精度的设备上使用该模块。
+
 lowering 合同会如实区分后端：
 
 - host-known count 在 enqueue 前钳制到 `[0, capacity]`，并在 CPU、CUDA、Vulkan 上使用

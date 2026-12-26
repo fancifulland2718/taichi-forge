@@ -130,6 +130,22 @@ This keeps the original width, including -32768 at the negative limit.
 For a positive result of 32768, use an i32 expression and an i32 output.
 Forge does not select this workaround by device name.
 
+### Double scalar inputs and storage / 双精度输入与存储
+
+With an AOT target declaring only `spirv_has_float64`, the
+[scalar example](../../python/taichi_forge/examples/graph/step_parameters.py)
+stores `ti.cast(weight - 1.0, ti.f32)` in a float array. An f64 input of
+`1 + 2**-30` produced `2**-30`. Changing the destination to an f64 ndarray
+and storing `weight` directly produced `Type u64 not supported` at export.
+The current storage lowering uses unsigned words of the element width.
+Include `spirv_has_int64` for that storage route. Recheck if storage lowering
+changes. The scalar parameter update itself writes two 32-bit words.
+
+仅声明 `spirv_has_float64` 时，示例先做双精度减法再写入 f32 数组，实测保留了
+`2**-30` 的差值。将输出改为 f64 数组并直接写入双精度实参，导出时会报告缺少
+u64。当前存储路径使用等宽无符号字，须同时声明 `spirv_has_int64`。逐次更新标量
+只需写入两个 32 位字。若存储实现变更，再复核这一额外要求。
+
 ### Explicit floating-point round trips
 
 With `fast_math=False`, Forge preserves the intermediate precision of a

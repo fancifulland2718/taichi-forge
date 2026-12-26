@@ -4061,6 +4061,44 @@ independent domains, nested control, indirect launches and gradient recipes.
 See [the batch example](../../python/taichi_forge/examples/graph/host_bounded.py)
 and [the standalone consumer](../../tests/python/aot/graph/aot_host_bounded_probe.py).
 
+**Updating floating coefficients on the ordinary queue**
+
+The [step example](../../python/taichi_forge/examples/graph/step_parameters.py)
+updates a count and an f32 coefficient together. For each active row it writes
+`y[i] = gain * x[i] + bias`. Only the count is clamped. The fixed bias stays
+at 0.25. The [Runtime consumer](../../tests/python/aot/graph/aot_step_parameters_probe.py)
+reuses the same arrays and waits for each ticket before reusing its frame.
+
+```python
+from taichi_forge_runtime.aot import Scalar
+
+plan = loaded.execution_plan("batch")
+args = dict(x=x, y=y, state=state, n=0, gain=Scalar("f32", 0), bias=0.25)
+with plan.prepare(loaded, args, mutable_parameters=("n", "gain")) as call:
+    call.initialize()
+    for raw, gain in ((33, 0.5), (0, -0.25), (70, -0.25), (1, 2.0)):
+        with call.submit(values={"n": raw, "gain": gain}) as ticket:
+            ticket.wait()
+```
+
+Use replay-only scalars. A Python float binds f32 at preparation. For f64
+bind `Scalar("f64", initial)`. Each submission takes a mapping of exactly
+the mutable names to numeric values, encoded once at their bound widths.
+All uses of a name share that snapshot. Negative zero, infinities and NaNs
+can be passed. Kernel arithmetic may change their representation. Invalid
+values such as booleans and text fail before any command runs. A plain
+kernel plan can update only a coefficient without a count.
+
+On current CPU, CUDA and Vulkan runtimes check
+`runtime.execution_control_capabilities()` for `ordinary_parameters_f32` or
+`ordinary_parameters_f64`. The independent-domain manifest flags do not
+qualify ordinary queues. Older builds can lack both names even when CUDA
+accepts these updates. Check preparation on that exact runtime or use a
+matched pair advertising the route. The parameter update adds no plan
+version requirement. Vulkan f64 scalar arithmetic needs `spirv_has_float64`.
+The current f64 ndarray storage path also needs `spirv_has_int64`.
+Keep the f32 module separate for devices without double precision.
+
 The lowering contract is backend-honest:
 
 - A host-known count is clamped to `[0, capacity]` before enqueue and uses the
