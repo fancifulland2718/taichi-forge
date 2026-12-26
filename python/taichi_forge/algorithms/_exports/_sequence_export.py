@@ -338,6 +338,20 @@ def _indexed_copy(call, context):
     definition.bind(src, indices, dst).lower(context)
 
 
+def _ordered_sum(call, context):
+    from taichi_forge.algorithms._operations._ordered_sum import ordered_sum_stages
+    from taichi_forge.graph._lowering.calls import lower_array_template_call
+
+    if call.plan is not None:
+        raise TaichiRuntimeError("Ordered accumulation cannot replace a cached native strategy")
+    _, stages = ordered_sum_stages(call.kind, call.args, call.workspace, op=call.kwargs.get("op", "sum"))
+    left, right, output = (context.retained_arrays.require(array) for array in call.args)
+    for source in (left, right):
+        context.binding_constraints.append(dict(kind="disjoint", left=source, right=output))
+    for kernel, arguments in stages:
+        lower_array_template_call(context, kernel, arguments)
+
+
 def _scatter_add(call, context):
     from taichi_forge.algorithms import _algorithms as algorithms
 
@@ -349,6 +363,8 @@ def _scatter_add(call, context):
         or len(call.args) != 3
     ):
         raise TaichiRuntimeError("AOT scatter-add requires its concrete ScatterAddWorkspace")
+    if call.ordered_sum:
+        return _ordered_sum(call, context)
     src, indices, dst = call.args
     binding = _scatter_add_binding(src, indices, dst, call.kwargs["method"], call.plan)
     parameters = binding.definition.parameters
@@ -473,6 +489,8 @@ def _grouped_reduce(call, context):
         or len(call.args) != 3
     ):
         raise TaichiRuntimeError("AOT grouped reduce requires its concrete GroupedReduceWorkspace")
+    if call.ordered_sum:
+        return _ordered_sum(call, context)
     keys, values, output = call.args
     if all(type(a) is algorithms.MatrixField for a in (values, output)):
         _packed_grouped_reduce(call, context)

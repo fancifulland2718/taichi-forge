@@ -299,6 +299,43 @@ CPU 每次写入前校验唯一性，但复用 owner 持有的存储；GPU 保�
 `builtin/indexed_copy` v1。此路线尚不覆盖 strided member sequence 或融合策略，
 不自动生成伴随；可组合导出的 kernel 构成显式伴随。
 
+**显式按输入顺序累加 f64**
+
+CPU、CUDA 和 Vulkan 支持 `method="ordered"`。以下展示普通调用和入图两种用法。
+若要直接重放序列，调用 `seq.run()`。每次运行都读取当前绑定的键和值。
+
+```python
+ti.algorithms.experimental_scatter_add(values, keys, dst, method="ordered")
+ti.algorithms.experimental_grouped_reduce(keys, values, sums, method="ordered")
+
+seq = ti.algorithms.primitive_sequence()
+seq.scatter_add(values, keys, dst, method="ordered")
+seq.grouped_reduce(keys, values, sums, method="ordered")
+builder = ti.graph.GraphBuilder()
+builder.append_native(seq)
+```
+
+使用连续的一维标量 ndarray，键为 i32，与 f64 值等长。每个 f64 输出都要与输入存储
+物理分离。目标数可与输入数不同。每个操作按自身目标数跳过负键及越界键。
+散射把每项加到对应目标的当前值，未命中处保持原值。分组仅支持 sum，每次先清零
+全部组。重复键均参与计算。普通 ndarray 的维度须为正，按完整数组形状固定范围。
+独立计划要求完全匹配的形状，长数组可通过等长视图绑定，视图以外的值保持不变。
+原有原生分组计划的空输入约定不变。
+
+求和使用单个设备线程，按输入顺序执行 f64 加法，无原子加法和额外部分和工作区。
+逐次舍入可能影响结果，适合希望控制累加顺序或缺少原子能力的小批量任务。
+未评估大规模吞吐。该方法不支持 Field、其他值类型、自动微分或变长前缀。
+`auto`、显式原子、分桶与旧计划保持原有策略。
+
+[示例](../../python/taichi_forge/examples/graph/ordered_sum.py)用 `source_bindings` 命名数组，
+再在设备端使用两份结果。Vulkan 导出使用
+`ti.aot.Module(caps=["spirv_has_int64", "spirv_has_float64"])`，消费端需要相同的存储与计算能力。
+运行 `python -m taichi_forge.examples.graph.ordered_sum --arch vulkan --archive ordered.tcm`，
+再将 `vulkan ordered.tcm` 传给[独立运行脚本](../../tests/python/aot/algorithms/aot_ordered_sum_probe.py)。
+CPU 和 CUDA 分别导出自己的归档。
+
+**原生散射累加**
+
 `PrimitiveSequence.scatter_add()` 与显式 `builtin/scatter_add` v1 描述支持
 CPU/CUDA/Vulkan 的 packed scalar i32/u32/f32/i64/u64/f64 数组和标量 i32 索引；
 Vulkan 散射累加与分组求和优先使用原生 f32 原子加。设备缺少这条指令时，
@@ -346,7 +383,7 @@ Vulkan serial 的 64 位类型需在 `Module(caps=[...])` 中声明对应
 准备不执行运算；该路线暂不重建 device 发布的布局。可组合导出 kernel 提供
 显式伴随，不自动生成 AOT 伴随或增加前向 AD。
 
-`PrimitiveSequence.grouped_reduce()` 与显式 `builtin/grouped_reduce` v1 描述支持
+`PrimitiveSequence.grouped_reduce()` 的原生路线与显式 `builtin/grouped_reduce` v1 描述支持
 CPU/CUDA/Vulkan 的 packed scalar sum：key 为 i32，value/output 为
 i32/u32/f32/i64/u64/f64。参数为 `size`、非零 `num_groups`、`dtype` 和可选的
 正整数 `cpu_max_threads`，绑定名为 `keys`、`values`、`output`。每次覆盖目标组，

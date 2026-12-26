@@ -147,7 +147,8 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert {"contribution_and_target_extents", "independent_output_extent", "multiple_columns",
                 "overwrite_targets", "input_order", "device_status", "duplicate_target_accumulation",
                 "disjoint_bindings", "no_automatic_ad"} <= set(sums.constraints)
-        assert all("explicit_adjoint_only" in r.constraints for r in accumulation if r != sums)
+        ordered_add = next(r for r in accumulation if "method_ordered" in r.constraints)
+        assert all("explicit_adjoint_only" in r.constraints for r in accumulation if r not in (sums, ordered_add))
         assert any("one_dimensional_packed_tensor_fields" in r.constraints for r in accumulation)
         assert any("packed_field_strategy" in r.constraints for r in accumulation)
         grouped = ti.algorithms.primitive_capability("grouped_reduce").aot_routes
@@ -156,7 +157,13 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         keyed = next(r for r in grouped if r.forms == ("graph.GraphBuilder.keyed_reduce",))
         assert {"min_max", "optional_first_i32_index", "optional_device_extent"} <= set(keyed.constraints)
         assert all("gpu_direct_atomic_strategy" in r.constraints and "explicit_adjoint_only" in r.constraints
-                   for r in grouped if r != keyed)
+                   for r in grouped if r != keyed and "method_ordered" not in r.constraints)
+        ordered_group = next(r for r in grouped if "method_ordered" in r.constraints)
+        for route, effect in ((ordered_add, "add_to_destination"), (ordered_group, "overwrite_groups")):
+            assert route.entry_point == "algorithms.PrimitiveSequence"
+            assert route.backends == ("cpu", "cuda", "vulkan")
+            assert {effect, "f64", "input_order", "disjoint_output", "no_automatic_ad"} <= set(route.constraints)
+            assert "device_atomic_capabilities" not in route.constraints
         tensor_grouped = next(r for r in grouped if "one_dimensional_packed_tensor_fields" in r.constraints)
         assert tensor_grouped.entry_point == "algorithms.PrimitiveSequence"
         assert {"preserved_zero_fill_and_packed_scatter", "overwrite_groups"} <= set(tensor_grouped.constraints)

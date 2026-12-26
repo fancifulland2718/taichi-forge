@@ -38,6 +38,14 @@ def _sequence(forms, *constraints):
     )
 
 
+def _ordered_sum(name, effect):
+    return PrimitiveAOTRoute(
+        "algorithms.PrimitiveSequence", (name,), _ALL,
+        ("method_ordered", "fixed_scalar_ndarrays", "f64", "mutable_i32_keys", "invalid_ids_ignored",
+         "input_order", effect, "disjoint_output", "device_dtype_capabilities", "no_automatic_ad"),
+    )
+
+
 def _prepared(forms, *constraints):
     return PrimitiveAOTRoute(
         "aot.Module.add_execution_plan", forms, _GPU,
@@ -282,6 +290,7 @@ _ROUTES = MappingProxyType({
                           ("nonempty_fixed_prefix", "packed_scalar", "i32_u32_f32_i64_u64_f64",
                            "mutable_i32_indices", "duplicate_target_accumulation", "disjoint_output",
                            "prepared_cpu_partial", "device_atomic_capabilities", "explicit_adjoint_only")),
+        _ordered_sum("scatter_add", "add_to_destination"),
         PrimitiveAOTRoute(
             "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_scatter_sum",), _ALL,
             ("fixed_scalar_ndarrays", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities",
@@ -306,6 +315,7 @@ _ROUTES = MappingProxyType({
                            "i32_u32_f32_i64_u64_f64", "mutable_i32_keys", "overwrite_groups",
                            "invalid_ids_ignored", "disjoint_output", "prepared_cpu_partial",
                            "gpu_direct_atomic_strategy", "device_atomic_capabilities", "explicit_adjoint_only")),
+        _ordered_sum("grouped_reduce", "overwrite_groups"),
         PrimitiveAOTRoute("aot.Module.add_execution_plan", ("graph.GraphBuilder.keyed_reduce",), _ALL,
                           ("fixed_scalar_ndarrays", "min_max", "mutable_i32_keys", "invalid_ids_ignored",
                            "optional_first_i32_index", "optional_device_extent", "disjoint_outputs",

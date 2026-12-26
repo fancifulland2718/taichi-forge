@@ -73,9 +73,17 @@ Runtime 的默认索引 0 不同。
 导出端支持 f64 原子加法、独立端缺少该能力时，两条旧路线均在准备阶段拒绝。
 将测试进程的 `TI_TEST_VULKAN_DEVICE_INDEX` 指向与导出端能力相符的设备后，两项通过。
 该变量由测试脚本读取。应用应核对 `Runtime("vulkan", device_index=...)` 的
-`device_capabilities()`。新 `device_scatter_sum` 按记录顺序求和，无需浮点原子加法，
-在上述两类消费端均通过双列和宽类型验证。两种路线的覆盖和累加语义不同，不能自动替换。
-若后续需要跨设备分发原生原子计划，再检查导出能力声明与准备阶段的错误细分。
+`device_capabilities()`。对于连续一维 f64 数组和 i32 键，可在导出前显式选择
+[`method="ordered"`](native_algorithms.zh.md)。
+在实测的两类消费端上，同一份 Vulkan 归档均能保留 2⁻³³ 残差。归档只要求
+shaderInt64 与 shaderFloat64 以及基础 SPIR-V 版本。可分别设置测试进程的
+`TI_TEST_VULKAN_DEVICE_INDEX`，用同一个 `ordered.tcm` 运行
+`aot_ordered_sum_probe.py vulkan ordered.tcm` 复核。脚本报告实际 f64 原子加法能力。
+
+已有原子计划仍按原能力检查执行。原生分组计划缺少 f64 原子加法时，准备错误
+仍可能同时提到类型和数量。应先核对消费端能力，再检查绑定。若将来要在准备前
+精确分类此类失败，再复查原生计划的能力声明。`device_scatter_sum` 则在任一有效
+下标越界时拒绝整批，且每次覆盖，不能直接替换上述两种逐项跳过非法键的求和。
 
 ## 资源布局的验收范围
 

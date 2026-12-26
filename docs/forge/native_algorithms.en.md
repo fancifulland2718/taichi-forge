@@ -392,6 +392,51 @@ Strided member sequences and fused strategies are not covered by this route;
 automatic adjoint generation is not added. Explicit adjoints can be composed
 with exported kernels.
 
+**Explicit input-order f64 accumulation**
+
+Select `method="ordered"` on CPU, CUDA or Vulkan. The first two lines show
+ordinary calls. The sequence can run directly with `seq.run()` or enter a graph
+as shown below. Each invocation reads the current keys and values.
+
+```python
+ti.algorithms.experimental_scatter_add(values, keys, dst, method="ordered")
+ti.algorithms.experimental_grouped_reduce(keys, values, sums, method="ordered")
+
+seq = ti.algorithms.primitive_sequence()
+seq.scatter_add(values, keys, dst, method="ordered")
+seq.grouped_reduce(keys, values, sums, method="ordered")
+builder = ti.graph.GraphBuilder()
+builder.append_native(seq)
+```
+
+Use contiguous 1D scalar ndarrays with equally long i32 keys and f64 values.
+Each f64 output must be physically disjoint from its inputs. Target and input
+counts may differ. Both operations skip negative keys and keys outside their
+own target range. Scatter adds each contribution to the current destination
+and leaves untouched targets unchanged. Grouped reduction supports sum only
+and clears all groups on every invocation. Both retain duplicate contributions.
+Use positive ndarray dimensions. Each full shape fixes the active range.
+A deployed plan accepts exact shapes, including matching views into larger
+buffers. Values outside a view are preserved. The native grouped plan keeps
+its existing empty-input behavior.
+
+One device thread performs the f64 additions in input order without atomics
+or partial storage. Each addition can round. This route suits small batches
+where order matters or floating atomic addition is unavailable. Large-batch
+throughput is unmeasured. Fields, other value types, automatic differentiation
+and variable prefixes are unsupported here. Existing auto, atomic and bucket
+strategies and previously exported plans are unchanged.
+
+The [example](../../python/taichi_forge/examples/graph/ordered_sum.py) names
+arrays with `source_bindings` and consumes both results on device. For Vulkan
+use `ti.aot.Module(caps=["spirv_has_int64", "spirv_has_float64"])` and a consumer
+with both capabilities. Run
+`python -m taichi_forge.examples.graph.ordered_sum --arch vulkan --archive ordered.tcm`
+then pass `vulkan ordered.tcm` to the [standalone script](../../tests/python/aot/algorithms/aot_ordered_sum_probe.py).
+Export separate archives for CPU and CUDA.
+
+**Native scatter accumulation**
+
 `PrimitiveSequence.scatter_add()` and explicit `builtin/scatter_add` v1
 descriptions support CPU/CUDA/Vulkan packed scalar i32/u32/f32/i64/u64/f64
 arrays and scalar i32 indices. Vulkan scatter-add and grouped sum use native
@@ -456,7 +501,7 @@ type capability. Preparation does not execute the operation. Device-published
 layouts are not reconstructed by this route. Exported kernels can provide
 explicit adjoints; AOT does not generate automatic adjoints or add forward AD.
 
-`PrimitiveSequence.grouped_reduce()` and explicit `builtin/grouped_reduce` v1
+The native `PrimitiveSequence.grouped_reduce()` route and explicit `builtin/grouped_reduce` v1
 descriptions support packed scalar sums on CPU/CUDA/Vulkan: i32 keys and
 i32/u32/f32/i64/u64/f64 values/outputs. Parameters are `size`, nonzero
 `num_groups`, `dtype`, and optional positive `cpu_max_threads`; bindings are
