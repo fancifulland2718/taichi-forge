@@ -480,9 +480,9 @@ Supply `pixels_0` through `pixels_N` for all allocated levels to the
 `image/upload_mips` operation, or import a live initialized Texture into the
 same Program's borrowed Runtime. The archive contains no CUDA handles.
 
-#### Update a texture and sample it on CUDA or Vulkan
+#### Update a texture and sample it on CPU, CUDA or Vulkan
 
-Both backends accept managed single-level 2D and 3D `r32f` and `rgba32f`
+All three backends accept managed single-level 2D and 3D `r32f` and `rgba32f`
 images through `ti.types.rw_texture(rank, fmt=fmt)`. Match the rank and format
 of the texture. CUDA writes require NVIDIA surface objects, physical extents
 within the device's surface limits and a signed 32-bit byte offset. CUDA
@@ -494,12 +494,12 @@ Read-only sampling and Vulkan's other storage formats and mip views remain avail
 import taichi_forge as ti
 from taichi_forge.examples.graph.rw_texture import run
 
-ti.init(arch=ti.cuda, enable_fallback=False)  # or use ti.vulkan
+ti.init(arch=ti.cpu, enable_fallback=False)  # or use ti.cuda or ti.vulkan
 for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
     print(delta, values[:4], paths)
 ```
 
-The example seeds a 3×5 texture with `10*y+x`. CUDA preserves logical (x, y)
+The example seeds a 3×5 texture with `10*y+x`. CPU and CUDA preserve logical (x, y)
 ndarray indexing with y contiguous. Vulkan uploads raw pixels with x contiguous.
 Each frame samples first, adds the increment at (1,3) in a second kernel and
 reads the result in a third kernel. The first frame reports 31 before, 35 after,
@@ -510,7 +510,7 @@ later frames return 34 after the update and 27.25 for the filtered sample.
   `.load()` returns (r,0,0,1) and `.store()` writes the first component of an
   f32 vector of length four. Initialize every texel that will be read before
   partial updates. One thread can read and then update its own location.
-* Ordered kernels may use different views of the same image. Both backends reject
+* Ordered kernels may use different views of the same image. All three backends reject
   aliasing a writable single-level image with another argument or sampled collection member
   in one dispatch. Read newly written values in a later kernel. Across threads,
   parallel branches or streams, keep conflicting accesses disjoint or order
@@ -527,7 +527,7 @@ later frames return 34 after the update and 27.25 for the filtered sample.
 ```python
 from taichi_forge.examples.graph import texture_feedback
 
-# After ti.init(arch=ti.cuda, enable_fallback=False) or the Vulkan equivalent
+# After initializing ti.cpu, ti.cuda or ti.vulkan
 for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
     print(paths, values[:4], values[4:8], values[12:16], values[24:])
 ```
@@ -542,8 +542,8 @@ read back. For (3,4,5), the first update at (1,1,2) yields (9,-2,0,128).
 Sampling (2/3,1/2,3/5) averages eight neighbors at level zero, giving
 (2.5,2.5,-2.25,169.5). Scalar results are 120 and 168.5.
 
-* `.shape` and coordinates use logical (x,y[,z]). For packed uploads, CUDA
-  expects y fastest in 2D and z fastest in 3D. Vulkan expects x fastest,
+* `.shape` and coordinates use logical (x,y[,z]). For packed uploads, CPU and CUDA
+  expect y fastest in 2D and z fastest in 3D. Vulkan expects x fastest,
   then y, then z. Each texel contains one f32 or four consecutive RGBA f32s
   (4 or 16 bytes). Use the red component for scalar sampling. Keep the
   filter and coordinates in the kernel to avoid repacking between frames.
@@ -553,8 +553,39 @@ Sampling (2/3,1/2,3/5) averages eight neighbors at level zero, giving
   `b` bound to distinct initialized writable sampled images plus `out`.
   See `tests/python/aot/graphics/rw_texture_update_probe.py` for both calls.
   CUDA Graph JIT can replay a captured graph. Vulkan JIT submits ordered
-  kernels on the same device. Prepared Runtime calls use CUDA graphs or
+  kernels on the same device. On these GPUs, prepared Runtime calls use CUDA graphs or
   Vulkan command buffers.
+
+#### CPU software sampling
+
+Choose `ti.init(arch=ti.cpu, enable_fallback=False)` for compiled CPU kernels.
+Use a logical-index store or `image.from_ndarray(pixels)` with an identically
+shaped scalar or packed four-component f32 ndarray. Use `ti.types.texture(rank)`
+for sampling. No graphics context or GPU provider is required. GPU requests
+retain their own backend contracts. The hardware capability report describes
+the GPU providers separately.
+
+* Integer `load`, `store` and `fetch` use i32 indices in `[0, extent)` per axis,
+  independent of filtering. On CPU an invalid index reads four zeros or drops
+  the write. A valid scalar read gives (r,0,0,1). RGBA preserves all channels.
+* Use `sample_lod(uv, 0.0)` with normalized f32 coordinates. For size N on one
+  axis, linear interpolation uses adjacent centers around `u*N - 0.5`.
+  Combine four taps in 2D or eight in 3D. Nearest uses `floor(u*N)`.
+  The default is linear with repeat. To clamp the first axis, pass
+  `sampler=ti.hardware.sampling.SamplerConfig(address_mode_u="clamp_to_edge")`.
+  For nearest, set both `min_filter` and `mag_filter` to `"nearest"`.
+  Each axis wraps or clamps independently. Other sampler states and mip
+  chains are rejected. Nonzero levels return zero for CPU fetch and sampling.
+* For `100*x+10*y+z` on (3,4,5), sampling (-1/8,3/8,1/2) gives 187 with
+  linear repeat, 12 with x clamped, and 212 with nearest repeat. Check
+  interpolation with a tolerance for f32 rounding. Integer readback of a
+  stored f32 is exact.
+
+Run `python -m taichi_forge.examples.graph.texture_feedback --arch cpu --archive volume.tcm`.
+With only the matching Runtime installed, run
+`python tests/python/aot/graphics/rw_texture_update_probe.py cpu volume.tcm`.
+The CPU Graph submits kernels in order. The standalone plan uses `cpu_batch`
+and retains each instance's image contents until release.
 
 #### Generate a height texture on CUDA or Vulkan
 

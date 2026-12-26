@@ -36,7 +36,7 @@ def after(image: ti.types.texture(2), output: ti.types.ndarray(ti.f32, 1)):
 def make_image(offset=0):
     pixels = ti.ndarray(ti.f32, (3, 5))
     data = np.fromfunction(lambda x, y: 10 * y + x + offset, (3, 5), dtype=np.float32)
-    # Vulkan uploads raw x-fastest pixels. CUDA preserves ndarray indexing.
+    # Vulkan uploads raw x-fastest pixels. CPU and CUDA preserve ndarray indexing.
     if ti.cfg.arch == ti.vulkan:
         data = data.T.copy().reshape(3, 5)
     pixels.from_numpy(data)
@@ -100,7 +100,7 @@ def run(archive=None, *, eager=False, deltas=(4.0, -1.0, 0.0)):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
+    parser.add_argument("--arch", choices=("cpu", "cuda", "vulkan"), default="cuda")
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--archive")
     args = parser.parse_args()

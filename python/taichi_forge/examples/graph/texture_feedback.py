@@ -128,7 +128,7 @@ def run(dim=3, *, rgba=True, eager=False, archive=None, frames=3):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("cuda", "vulkan"), default="cuda")
+    parser.add_argument("--arch", choices=("cpu", "cuda", "vulkan"), default="cuda")
     parser.add_argument("--dim", type=int, choices=(2, 3), default=3)
     parser.add_argument("--scalar", action="store_true")
     parser.add_argument("--eager", action="store_true")

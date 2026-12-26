@@ -386,9 +386,9 @@ AOT Graph 导出采样图像的创建参数。用 `image/upload_mips` 按 `pixel
 `pixels_N` 提供全部层级，或在同一 Program 的借用 Runtime 中导入已初始化的纹理。
 归档不包含 CUDA 句柄。
 
-#### 在 CUDA 或 Vulkan 上局部更新纹理并采样
+#### 在 CPU、CUDA 或 Vulkan 上局部更新纹理并采样
 
-两个后端都支持用 `ti.types.rw_texture(rank, fmt=fmt)` 读写受管的单级
+三个后端都支持用 `ti.types.rw_texture(rank, fmt=fmt)` 读写受管的单级
 二维、三维 `r32f` 和 `rgba32f` 纹理。维数和格式须与纹理一致。CUDA 要求
 NVIDIA 驱动支持 surface object，物理尺寸满足设备的 surface 上限，
 字节偏移能用有符号 32 位整数表示。CUDA 读写不支持一维、其他格式和多级
@@ -399,12 +399,12 @@ Vulkan 原有的其他存储格式和 mip 视图仍可使用。
 import taichi_forge as ti
 from taichi_forge.examples.graph.rw_texture import run
 
-ti.init(arch=ti.cuda, enable_fallback=False)  # 也可使用 ti.vulkan
+ti.init(arch=ti.cpu, enable_fallback=False)  # 也可使用 ti.cuda 或 ti.vulkan
 for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
     print(delta, values[:4], paths)
 ```
 
-示例将 3×5 纹理初始化为 `10*y+x`。CUDA 保留 ndarray 的逻辑 (x, y)
+示例将 3×5 纹理初始化为 `10*y+x`。CPU 和 CUDA 保留 ndarray 的逻辑 (x, y)
 顺序，y 连续。Vulkan 原始上传按 x 连续排列。每帧先采样，再由下一内核
 在 (1,3) 加上增量，最后在第三个内核读取新值。首帧依次得到旧值 31、
 新值 35、未改动的 (2,1) 值 12 和 (2/3,3/5) 处的线性采样值 27.5。
@@ -413,7 +413,7 @@ for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
 * 在这个二维标量示例中，`.shape` 给出逻辑宽和高。用范围内的 i32 坐标调用 `.load()` 得到
   (r,0,0,1)，`.store()` 写入四分量 f32 向量中的第一项。局部更新前先
   初始化所有会读取的纹素。一个线程可先读再写自己的位置。
-* 同一张图像可在按顺序提交的不同内核间复用。两端均拒绝同一派发中
+* 同一张图像可在按顺序提交的不同内核间复用。三端均拒绝同一派发中
   单级可写图像与另一参数或采样集合成员重叠。把依赖新值的读取放入后续内核。
   不同线程、并行分支或流之间涉及写入的访问必须互不重叠或显式排序。
   保持资源有效至完成。图像替换须更新相关的全部绑定。
@@ -427,7 +427,7 @@ for delta, values, paths in run(deltas=(4.0, -1.0, 0.0)):
 ```python
 from taichi_forge.examples.graph import texture_feedback
 
-# 先调用 ti.init(arch=ti.cuda, enable_fallback=False)，也可指定 ti.vulkan
+# 先初始化 ti.cpu、ti.cuda 或 ti.vulkan
 for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
     print(paths, values[:4], values[4:8], values[12:16], values[24:])
 ```
@@ -441,16 +441,42 @@ for values, paths in texture_feedback.run(3, rgba=True, archive="volume.tcm"):
 平均值 (2.5,2.5,-2.25,169.5)。标量场对应结果为 120 和 168.5。
 
 * `.shape` 和坐标按逻辑 (x,y[,z]) 排列。上传紧密排列的原始像素时，
-  CUDA 二维按 y 最快、三维按 z 最快排列。Vulkan 按 x 最快、其次 y、
+  CPU 和 CUDA 二维按 y 最快、三维按 z 最快排列。Vulkan 按 x 最快、其次 y、
   最后 z 排列。每个纹素是一个 f32 或四个连续的 RGBA f32，分别占 4 或
   16 字节。标量采样取红色分量。设备内按坐标计算，无需逐帧重排。
-* 分别为两个后端导出。独立 Runtime 用 `pixels_a`、`pixels_b` 和
+* 按目标后端分别导出。独立 Runtime 用 `pixels_a`、`pixels_b` 和
   `out`（24 加维数个 f32）准备 `step`，初始化一次再连续提交。
   也可用两张已初始化且相互独立的可写采样图像绑定 `a`、`b`，连同
   `out` 准备 `public`。完整调用见
   `tests/python/aot/graphics/rw_texture_update_probe.py`。
   CUDA Graph JIT 可捕获后重放，Vulkan JIT 在原设备按序提交内核。
   Runtime 准备后分别重放 CUDA Graph 和 Vulkan 命令缓冲区。
+
+#### CPU 软件采样
+
+用 `ti.init(arch=ti.cpu, enable_fallback=False)` 显式选择 CPU。按逻辑索引写入，
+或用形状一致的标量或四分量紧密排列的 f32 数组调用 `image.from_ndarray(pixels)`。
+采样参数用 `ti.types.texture(rank)`。编译后的 CPU 内核无需图形上下文和 GPU。
+硬件能力报告中的 CUDA、Vulkan 路径仍各自要求对应设备。
+
+* 整数 `load`、`store` 和 `fetch` 按各轴 `[0, extent)` 范围内的 i32 索引
+  直接访问，不应用过滤或寻址模式。CPU 越界读取返回四个零，越界写入忽略。
+  有效的标量读取返回 (r,0,0,1)，RGBA 保留所有通道。
+* `sample_lod(uv, 0.0)` 使用归一化 f32 坐标。单轴长度为 N 时，线性过滤取
+  `u*N - 0.5` 两侧的纹素，二维合并四点，三维合并八点。最近点取
+  `floor(u*N)`。默认线性过滤、周期寻址。可传入
+  `sampler=ti.hardware.sampling.SamplerConfig(address_mode_u="clamp_to_edge")`
+  钳制第一轴。最近点要求 `min_filter` 与 `mag_filter` 同为 `"nearest"`。
+  各轴独立选择周期或边缘钳制。其他采样状态和多级纹理会被拒绝。
+  CPU 上 `fetch` 和 `sample_lod` 请求非零层返回零。
+* 对 (3,4,5) 场 `100*x+10*y+z`，在 (-1/8,3/8,1/2) 处周期线性结果为
+  187，钳制 x 后为 12，周期最近点为 212。过滤结果需考虑 f32 舍入误差，
+  按整数索引读回已写入的 f32 值可精确比对。
+
+运行 `python -m taichi_forge.examples.graph.texture_feedback --arch cpu --archive volume.tcm`。
+在仅装配套 Runtime 的环境执行
+`python tests/python/aot/graphics/rw_texture_update_probe.py cpu volume.tcm`。
+CPU Graph 按序提交内核，独立执行计划使用 `cpu_batch`，每个实例单独保留纹理内容直至释放。
 
 #### 在 CUDA 或 Vulkan 设备上生成高度图
 

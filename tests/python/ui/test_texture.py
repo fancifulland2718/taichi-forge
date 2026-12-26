@@ -828,7 +828,7 @@ def test_texture_registry_keeps_inflight_launch_alive_until_sync():
     assert completed["released_total"] == baseline["released_total"] + 1
 
 
-@test_utils.test(arch=[ti.vulkan, ti.cuda])
+@test_utils.test(arch=[ti.cpu, ti.vulkan, ti.cuda])
 def test_texture_launch_context_rejects_stale_resource_generation():
     @ti.kernel
     def write(tex: ti.types.rw_texture(num_dimensions=2, fmt=ti.Format.r32f, lod=0)):

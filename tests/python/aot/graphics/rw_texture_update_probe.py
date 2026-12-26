@@ -11,7 +11,7 @@ from taichi_forge_runtime.aot import Runtime
 
 def _seed(runtime, arch, offset):
     pixels = runtime.ndarray("f32", (3, 5))
-    if arch == "cuda":
+    if arch != "vulkan":
         values = [10 * y + x for x in range(3) for y in range(5)]
     else:
         values = [10 * y + x for y in range(5) for x in range(3)]
@@ -57,7 +57,7 @@ def check_feedback(values, dim, rgba, bias, previous=None):
         first, corner, mean = [first[-1]], [corner[-1]], [mean[-1]]
         assert values[1:4] == [0, 0, 1]
     before = first if previous is None else previous
-    updated = [x + dx for x, dx in zip(before, [8, -4, 2, 16])]
+    updated = array.array("f", (x + dx for x, dx in zip(before, [8, -4, 2, 16]))).tolist()
     assert values[:n] == before and values[4:4 + n] == updated, values
     assert values[8:8 + n] == corner, values
     corner[-1] += 1000
@@ -75,10 +75,10 @@ def _feedback_pixels(runtime, arch, shape, rgba, bias):
     import itertools
 
     # Pack exactly once at the consumer boundary, never between dispatches.
-    axes = shape if arch == "cuda" else shape[::-1]
+    axes = shape if arch != "vulkan" else shape[::-1]
     data = array.array("f")
     for indices in itertools.product(*(range(size) for size in axes)):
-        point = indices if arch == "cuda" else indices[::-1]
+        point = indices if arch != "vulkan" else indices[::-1]
         x, y, z = (*point, 0)[:3]
         s = 100 * x + 10 * y + z + bias
         data.extend((x, 2 * y, -z, s) if rgba else (s,))
@@ -97,7 +97,7 @@ def _feedback(runtime, arch, module, plan, doc, images):
     assert shape in ([3, 4], [3, 4, 5]) and params["format"] in ("r32f", "rgba32f")
     dim, rgba = len(shape), params["format"] == "rgba32f"
     out = runtime.ndarray("f32", 24 + dim)
-    expected = "cuda_graph" if arch == "cuda" else "vulkan_commands"
+    expected = {"cpu": "cpu_batch", "cuda": "cuda_graph", "vulkan": "vulkan_commands"}[arch]
 
     def replay(call, bias, previous=None):
         assert call.info["execution_kind"] == expected
@@ -117,6 +117,12 @@ def _feedback(runtime, arch, module, plan, doc, images):
             return runtime.native_resource(
                 "image", "sampled", parameters=dict(params, storage=storage), bindings=dict(pixels=seed)
             )
+
+    if arch == "cpu":
+        for sampler in (dict(min_filter="nearest"), dict(address_mode_w="mirrored_repeat"),
+                        dict(lod_bias=1e-50), dict(max_anisotropy=1.00000001)):
+            bad = dict(shape=shape, format=params["format"], sampler=sampler)
+            _reject(lambda: runtime.native_resource("image", "sampled", parameters=bad))
 
     seed_a, seed_b = pixels(0), pixels(1000)
     with plan.prepare(module, dict(out=out, pixels_a=seed_a, pixels_b=seed_b)) as private:
@@ -176,7 +182,7 @@ def main(arch, archive):
         assert doc["initialization"][0]["bindings"] == dict(image=definition["name"], pixels="pixels")
 
         frame = dict(delta=runtime.ndarray("f32", 1), output=runtime.ndarray("f32", 10))
-        expected = "cuda_graph" if arch == "cuda" else "vulkan_commands"
+        expected = {"cpu": "cpu_batch", "cuda": "cuda_graph", "vulkan": "vulkan_commands"}[arch]
         pixels = _seed(runtime, arch, 0)
         with plan.prepare(module, dict(frame, pixels=pixels)) as private:
             private.initialize()
