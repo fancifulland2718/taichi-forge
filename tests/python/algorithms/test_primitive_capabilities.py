@@ -172,7 +172,9 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert any(r.forms == ("builtin/histogram",) and "empty_input_supported" in r.constraints for r in histogram)
         assert all("discrete_no_automatic_ad" in r.constraints for r in histogram)
         bucket = ti.algorithms.primitive_capability("bucket_builder").aot_routes
-        assert len(bucket) == 2
+        assert len(bucket) == 3
+        stable = next(r for r in bucket if r.forms == ("graph.GraphBuilder.stable_bucket_indices",))
+        assert {"stable_input_indices", "optional_input_extent", "independent_output_extent"} <= set(stable.constraints)
         assert all(r.backends == ("cpu", "cuda", "vulkan") and "no_automatic_ad" in r.constraints for r in bucket)
         explicit = next(r for r in bucket if r.forms == ("builtin/bucket_builder",))
         assert {"scalar_or_tensor", "prepared_owner_scratch"} <= set(explicit.constraints)

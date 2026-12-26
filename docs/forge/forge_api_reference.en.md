@@ -2135,7 +2135,7 @@ Limits:
 
 `DevicePrefix` pairs a fixed-capacity scalar 1D ndarray with a
 `ti.DeviceExtent`. Its `compact()`, `scan()`, `reduce()`, `sort()`, `unique()`,
-`run_length_encode()`, `grouped_reduce()`, and `bucket_builder()` methods pass
+`run_length_encode()`, `grouped_reduce()`, and `stable_bucket_indices()` methods pass
 the device-written valid count from one operation to the next without reading
 it in Python:
 
@@ -2174,6 +2174,49 @@ the default explicit admission keeps a diagnostic segmented route whose
 manifest and `physical_plan()` report loose helpers and queue topology. This
 contract does not imply backend Graph recording or cross-operation kernel
 fusion.
+
+### Stable groups of input indices
+
+For four groups, seven i32 keys and a one-element i32 sum output, the following
+calls compute the sum of the valid original positions without reading the count
+in Python. In a kernel use `indices[j]` for `j` in `range(offsets[g], offsets[g + 1])` to look up
+multiple columns in the same input order within each group.
+
+```python
+source, target = ti.DeviceExtent(7), ti.DeviceExtent(7)
+source.set(7)
+offsets, indices = ti.ndarray(ti.i32, 5), ti.ndarray(ti.i32, 7)
+result = ti.algorithms.stable_bucket_indices(keys, offsets, indices, target, extent=source)
+result.reduce(total)
+```
+
+Omit `extent` for full capacity. To use an existing key prefix call
+`ti.algorithms.device_prefix(keys, source).stable_bucket_indices(offsets, indices, target)`.
+The same method on a `DevicePrefixSequence` input accepts symbolic arguments.
+For JIT and AOT use `builder.stable_bucket_indices(keys, offsets, indices, target, extent=source)`.
+Name the fixed arrays and the participating extent states in `source_bindings`
+when exporting an execution plan.
+
+Use disjoint one-dimensional i32 arrays and separate input and output extents.
+Keys, indices and both extents share a positive capacity. For G groups the
+offsets array has G+1 entries. Capacity and array lengths must fit i32. The
+first offset is zero. The last equals the output count. Repeated offsets
+denote empty groups. Invalid keys and inactive input slots are ignored.
+The result retains repeated keys and points. It preserves upstream overflow.
+Discarding out-of-range keys alone does not set overflow. The index tail
+is left untouched and must not be consumed. A single device writer reuses
+offsets as cursors on CPU, CUDA and Vulkan. Automatic differentiation is
+unsupported.
+
+The existing `DevicePrefix.bucket_builder` and recorded equivalent preserve
+the input extent and do not promise stable ordering across backends. Only
+chain the returned prefix if every active key is valid. Otherwise consume
+the offset ranges or use the explicit stable operation above.
+
+Run `python -m taichi_forge.examples.graph.stable_bucket_indices --arch cpu --archive groups.tcm`
+or select `cuda` or `vulkan`. On the second frame, four active keys yield
+three valid indices [3, 0, 2], point IDs [502, 101, 208] and group weight sums
+[0, 0, −2, 3].
 
 ### Device worklists
 

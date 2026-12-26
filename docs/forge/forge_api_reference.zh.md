@@ -1757,8 +1757,8 @@ recording 和 AOT 导出共用已有描述，workspace 所有权和 capture 限�
 
 `DevicePrefix` 将固定容量的一维 scalar ndarray 与 `ti.DeviceExtent` 配对。它的
 `compact()`、`scan()`、`reduce()`、`sort()`、`unique()`、
-`run_length_encode()`、`grouped_reduce()` 和 `bucket_builder()` 可以把前一操作写在
-device 上的有效数量直接交给下一操作，不在 Python 中读取：
+`run_length_encode()`、`grouped_reduce()` 和 `stable_bucket_indices()` 可以把前一操作写在
+设备上的有效数量直接交给下一操作，无需在 Python 中读取。
 
 ```python
 workspace = ti.algorithms.DevicePrefixWorkspace(capacity)
@@ -1786,6 +1786,39 @@ allocation 为 0。当前核心 Prefix provider 尚未提供完整的外层 back
 因此 `append_native(..., admission="auto")` 会拒绝 fragmented plan；默认显式 admission 保留
 诊断用 segmented 路线，其 manifest 与 `physical_plan()` 如实报告 loose helper 和 queue
 topology。这一合同不表示 backend Graph recording 或跨 operation kernel fusion。
+
+### 稳定分桶与原下标
+
+下面的例子使用四组、七个 i32 键和长度为 1 的 i32 数组 `total`，直接对有效原下标求和。
+后续内核可以遍历 `range(offsets[g], offsets[g + 1])`，按同一张下标表读取多列属性。
+每组内都保持本次输入的顺序。
+
+```python
+source, target = ti.DeviceExtent(7), ti.DeviceExtent(7)
+source.set(7)
+offsets, indices = ti.ndarray(ti.i32, 5), ti.ndarray(ti.i32, 7)
+result = ti.algorithms.stable_bucket_indices(keys, offsets, indices, target, extent=source)
+result.reduce(total)
+```
+
+省略 `extent` 时使用全部容量。已有键前缀可调用
+`ti.algorithms.device_prefix(keys, source).stable_bucket_indices(offsets, indices, target)`。
+`DevicePrefixSequence` 的输入支持同名方法，传入符号参数。JIT 与 AOT 可用
+`builder.stable_bucket_indices(keys, offsets, indices, target, extent=source)`。
+导出执行计划时通过 `source_bindings` 为固定数组和用到的状态数组命名。
+
+使用存储互不重叠的一维 i32 数组。输入与输出各用独立的 DeviceExtent，两者与键、下标数组容量相同且为正。
+G 组需要 G+1 个边界，容量和数组长度须在 i32 正数范围内。首边界为 0，末边界等于实际入桶数，
+空组两端边界相同。非法键和未激活的输入尾部不参与，重复键和重复属性保留。输出继承上游溢出信号，
+仅丢弃非法键不会触发溢出。下标表尾部保持原样，后续只能消费有效前缀。
+CPU、CUDA、Vulkan 上使用单个设备写入者，复用边界数组作游标。不支持自动微分。
+
+原有 `DevicePrefix.bucket_builder` 和录制式同名方法沿用输入长度，跨后端不保证组内顺序。
+仅当所有有效输入的键均合法时，才能直接串接返回的前缀。否则按边界消费或使用上面的稳定分桶入口。
+
+运行 `python -m taichi_forge.examples.graph.stable_bucket_indices --arch cpu --archive groups.tcm`，
+也可选 `cuda` 或 `vulkan`。第二帧有四个活跃键，实际入桶三个，原下标 [3, 0, 2]，
+点 ID [502, 101, 208]，逐组权重和 [0, 0, −2, 3]。
 
 ### Device worklist
 

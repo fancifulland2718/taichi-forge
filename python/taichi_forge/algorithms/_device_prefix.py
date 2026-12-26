@@ -516,8 +516,19 @@ class DevicePrefix:
         self.workspace._refresh_usage()
         return output
 
+    def stable_bucket_indices(self, offsets, indices, output_extent):
+        """Group this prefix of i32 keys and return the actual prefix of input positions."""
+        return _stable_bucket_indices(
+            self.values, offsets, indices, output_extent, self.extent, self.workspace
+        )
+
     def bucket_builder(self, keys, offsets, output, *, method="auto"):
-        """Bucket the valid prefix; negative staged tail keys are ignored."""
+        """Bucket payloads without a general order guarantee.
+
+        The returned extent is the input extent. Its length is valid for
+        chaining only when every active key is in range. Otherwise use
+        stable_bucket_indices on the keys or consume only the offset ranges.
+        """
 
         _require_scalar_array(keys, "bucket keys", self.capacity)
         _require_scalar_array(output, "bucket output", self.capacity, self.values.dtype)
@@ -648,7 +659,17 @@ class _RecordedDevicePrefix:
         )
         return output
 
+    def stable_bucket_indices(self, offsets, indices, output_extent):
+        """Record stable grouping of the key prefix with an independent result extent."""
+        args = self.values_arg, self.extent_arg, offsets, indices, output_extent
+        for arg in args:
+            _device_prefix_symbolic_arg(arg, "stable bucket indices", dtype=i32)
+        if len({arg.name for arg in args}) != len(args):
+            raise ValueError("Stable bucket arguments must not alias")
+        return self._sequence._derived("stable_bucket_indices", self, indices, output_extent, offsets=offsets)
+
     def bucket_builder(self, keys, offsets, output, *, method="auto"):
+        """Reuse the input extent. Only chain when every active key is valid."""
         token = self._sequence._new_token(output, self.extent_arg)
         self._sequence._append(
             "bucket_builder",
@@ -837,6 +858,9 @@ class DevicePrefixSequence:
                 kwargs.pop("run_lengths"), "run lengths", dtype=i32
             )
             extra = (run_lengths.name,)
+        elif "offsets" in kwargs:
+            offsets = self._register_arg(kwargs.pop("offsets"), "offsets", dtype=i32)
+            extra = (offsets.name,)
         else:
             extra = ()
         result = self._new_token(output, output_extent)
@@ -940,6 +964,7 @@ class _DevicePrefixSequenceGraphExecutable(NativeGraphExecutable):
             "run_length_encode": 4,
             "grouped_reduce": 3,
             "bucket_builder": 3,
+            "stable_bucket_indices": 1,
         }
         backend = {
             _ti_core.Arch.x64: "cpu",
@@ -1061,6 +1086,16 @@ class _DevicePrefixSequenceGraphExecutable(NativeGraphExecutable):
                 )
 
             return grouped_reduce
+        if kind == "stable_bucket_indices":
+            source, indices, offsets, output_extent = args
+            output_token = options["output_token"]
+
+            def stable_buckets(runtime_args, prefixes):
+                prefixes[output_token] = self._get_prefix(runtime_args, prefixes, source).stable_bucket_indices(
+                    runtime_args[offsets], runtime_args[indices], runtime_args[output_extent]
+                )
+
+            return stable_buckets
         if kind == "bucket_builder":
             source, keys, offsets, output = args
             output_token = options["output_token"]
@@ -1147,6 +1182,12 @@ class _DevicePrefixSequenceGraphExecutable(NativeGraphExecutable):
                 self._get_prefix(runtime_args, prefixes, source).grouped_reduce(
                     runtime_args[keys], runtime_args[output], **options
                 )
+            elif kind == "stable_bucket_indices":
+                source, indices, offsets, output_extent = args
+                prefix = self._get_prefix(runtime_args, prefixes, source)
+                prefixes[options["output_token"]] = prefix.stable_bucket_indices(
+                    runtime_args[offsets], runtime_args[indices], runtime_args[output_extent]
+                )
             elif kind == "bucket_builder":
                 source, keys, offsets, output = args
                 output_token = options.pop("output_token")
@@ -1211,6 +1252,28 @@ class _DevicePrefixSequenceGraphNode(NativeGraphNode):
         return _DevicePrefixSequenceGraphExecutable(self._sequence)
 
 
+def _stable_bucket_indices(keys, offsets, indices, output_extent, extent, workspace):
+    from taichi_forge.algorithms._operations._stable_bucket import bucket_kernel, prepare_buckets
+
+    arrays = prepare_buckets(keys, offsets, indices, output_extent, extent)
+    result = DevicePrefix(indices, output_extent, workspace=workspace)
+    kernel = bucket_kernel(result.capacity, int(offsets.shape[0]) - 1, extent is not None)
+    kernel(*arrays.values())
+    return result
+
+
+def stable_bucket_indices(keys, offsets, indices, output_extent, *, extent=None):
+    """Return a DevicePrefix of input positions grouped by i32 key, in input order.
+
+    For G groups, supply G+1 i32 offsets, one i32 index slot per key and
+    a separate DeviceExtent of the same capacity as keys. Ignore keys
+    outside [0, G) and positions beyond the optional device prefix. The
+    last offset equals the valid count. Only this prefix of indices is
+    defined. The output inherits any overflow from the input extent.
+    """
+    return _stable_bucket_indices(keys, offsets, indices, output_extent, extent, None)
+
+
 def device_prefix(values, extent, *, workspace=None):
     """Pair fixed-capacity scalar ndarray storage with a ``DeviceExtent``."""
 
@@ -1222,4 +1285,5 @@ __all__ = [
     "DevicePrefixSequence",
     "DevicePrefixWorkspace",
     "device_prefix",
+    "stable_bucket_indices",
 ]

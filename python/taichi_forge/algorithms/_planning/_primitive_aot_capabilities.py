@@ -335,6 +335,12 @@ _ROUTES = MappingProxyType({
              "cpu_stable_gpu_unspecified_order", "prepared_owner_scratch",
              "frozen_algorithm_preferences", "no_automatic_ad"),
         ),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.stable_bucket_indices",), _ALL,
+            ("fixed_scalar_i32_ndarrays", "stable_input_indices", "optional_input_extent",
+             "independent_output_extent", "invalid_ids_ignored", "preserved_output_tail",
+             "disjoint_bindings", "no_automatic_ad"),
+        ),
     ),
     "histogram": (
         _sequence(("histogram",), "packed_scalar", "i32_u32_ids", "i32_i64_counters",

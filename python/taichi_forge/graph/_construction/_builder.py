@@ -660,6 +660,17 @@ class _GraphAssembly:
         self._graph_native_algorithm_sources.append(source)
         return self
 
+    def stable_bucket_indices(self, keys, offsets, indices, output_extent, *, extent=None):
+        """Record stable grouping of fixed i32 keys on CPU, CUDA or Vulkan.
+
+        Supply one index per key, one more offset than groups and a separate
+        output DeviceExtent. Replay reads the current optional input extent.
+        Only positions below the last offset are valid for gathering.
+        """
+        from taichi_forge.graph._operators._stable_bucket import StableBucketNode
+
+        return self._append_native(StableBucketNode(keys, offsets, indices, output_extent, extent))
+
     def _dispatch_shared_staged_1d(
         self, kernel_fn, *args, template_args=None, label=None
     ):
