@@ -4930,6 +4930,77 @@ to exercise changes in row structure, disabled rows, guarded updates and
 recovery. Select `cuda` or `vulkan` for a GPU, or replace the archive option
 with `--eager` for ordinary calls.
 
+### Per-channel bounds and locks for device CSR least squares
+
+Use `ti.linalg.device_csr_box_least_squares` or the identically named
+`ti.graph.GraphBuilder` method on CPU, CUDA or Vulkan to minimize the weighted
+damped objective above subject to `lower <= x <= upper`. With one row [1, 1],
+target 3 and unit weight and damping, both channels initially supply 1.
+Capping the first at 0.5 lets the second increase to 1.25. This gives an
+objective of 3.375 versus 3.5 for clipping the old solution to [0.5, 1].
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+
+offsets = put([0, 2], ti.i32)
+columns = put([0, 1], ti.i32)
+values = put([1, 1], ti.f32)
+b, weights = put([3], ti.f32), put([1], ti.f32)
+lower, upper = put([0, 0], ti.f32), put([0.5, 2], ti.f32)
+nnz = ti.DeviceExtent(2).set(2)
+limit = put([32], ti.i32)
+x, g, scale = (ti.ndarray(ti.f32, 2) for _ in range(3))
+status, steps = (ti.ndarray(ti.i32, 1) for _ in range(2))
+error = ti.ndarray(ti.f32, 1)
+ti.linalg.device_csr_box_least_squares(
+    offsets, columns, values, b, weights, lower, upper, x, g, scale,
+    limit, status, steps, error, extent=nnz, mu=1.0, atol=1e-6,
+)
+ti.sync()
+assert status[0] == 0
+print(x.to_numpy(), g.to_numpy(), steps[0], error[0])
+```
+
+* Follow the CSR, dtype and lifetime rules above. Use disjoint one-dimensional
+  f32 arrays of column length for finite bounds, optional finite `initial`, x,
+  gradient and `scale` scratch. Supply one more f32 element in `error`.
+  Equal bounds lock that channel at the specified value, including nonzero
+  values. Change data, bounds and budget in place between completed solves.
+* Each call projects the seed (zero by default) onto the current box. An empty
+  prefix uses the projection of zero directly. A zero budget tests this first
+  candidate. Copy x into a separate seed buffer only on status 0. Pass status as
+  `upstream_status` for the next CSR multiply and gate writeback on success.
+* The solver recomputes `g = JᵀW(Jx − b) + mu x` at the stored x. The error is
+  the largest absolute violation in these gradient units. Use g in the
+  interior, min(g, 0) at a lower bound, max(g, 0) at an upper bound and zero
+  on a lock. Success requires feasibility and `error[0] <= atol` (default 1e-5).
+  The raw g can be nonzero at a solution, e.g. [−0.75, 0] here.
+* Status 1 retains the checked candidate, g and error at exhaustion. Invalid
+  data including reversed bounds (2), numerical failure including a rounded
+  step that stalls above tolerance (3), and invalid or overflowing extent (4)
+  clear x and g and set error to −1. Never accept these frames.
+* A single device writer takes projected gradient steps. The diagonal scale
+  for a column starts at mu. Each stored entry adds its absolute value times
+  the row's weight and sum of absolute entry values. This bounds the quadratic
+  curvature even for repeated columns. Work per step is linear in rows, columns
+  and active entries. No normal matrix is formed. Use small, moderately scaled
+  f32 systems. Poor conditioning can slow convergence, and rounding or
+  underflow can limit accuracy. Choose an absolute tolerance in gradient units.
+
+Run `python -m taichi_forge.examples.graph.device_csr_box_least_squares --arch cpu --archive channels.tcm`
+to replay tightening, locking, release and failure recovery. Use `cuda` or
+`vulkan` for another backend, or replace the archive option with `--eager`.
+
 ## Sparse Layout APIs
 
 For workload-level layout selection and feature status, see

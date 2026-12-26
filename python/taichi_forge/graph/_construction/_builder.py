@@ -551,6 +551,20 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_csr_box_least_squares(
+        self, row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
+        limit, status, iterations, error, *, extent, mu, atol=1e-5, initial=None
+    ):
+        """Record linalg.device_csr_box_least_squares with mutable bounds and optional seed."""
+        from taichi_forge.graph._operators._device_csr_box_least_squares import DeviceCSRBoxLeastSquaresNode
+
+        return self._append_native(
+            DeviceCSRBoxLeastSquaresNode(
+                row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
+                limit, status, iterations, error, extent, mu, atol, initial,
+            )
+        )
+
     def device_csr_least_squares(
         self, row_offsets, column_indices, values, b, weights, x, gradient, direction, limit,
         status, iterations, *, extent, mu, atol=1e-5

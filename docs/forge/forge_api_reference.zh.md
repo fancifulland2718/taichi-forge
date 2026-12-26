@@ -4040,6 +4040,70 @@ mu 乘 p 的平方范数计算曲率。每步工作量随维数和有效条目�
 查看换结构、关闭一行、条件写回及恢复。可换 `cuda` 或 `vulkan`，
 把归档选项换为 `--eager` 可走普通调用。
 
+### 动态稀疏最小二乘的限幅与锁定
+
+在 CPU、CUDA 或 Vulkan 上，使用 `ti.linalg.device_csr_box_least_squares`
+或 `ti.graph.GraphBuilder` 的同名同参数方法，给上述加权阻尼目标加上
+`lower <= x <= upper`。一行 [1, 1]，目标为 3，权重与阻尼均为 1 时，
+两个通道原本各出力 1。第一通道上限降为 0.5 后，第二通道补偿至 1.25，
+目标值为 3.375。直接裁剪旧解得到 [0.5, 1]，目标值为 3.5。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+
+offsets = put([0, 2], ti.i32)
+columns = put([0, 1], ti.i32)
+values = put([1, 1], ti.f32)
+b, weights = put([3], ti.f32), put([1], ti.f32)
+lower, upper = put([0, 0], ti.f32), put([0.5, 2], ti.f32)
+nnz = ti.DeviceExtent(2).set(2)
+limit = put([32], ti.i32)
+x, g, scale = (ti.ndarray(ti.f32, 2) for _ in range(3))
+status, steps = (ti.ndarray(ti.i32, 1) for _ in range(2))
+error = ti.ndarray(ti.f32, 1)
+ti.linalg.device_csr_box_least_squares(
+    offsets, columns, values, b, weights, lower, upper, x, g, scale,
+    limit, status, steps, error, extent=nnz, mu=1.0, atol=1e-6,
+)
+ti.sync()
+assert status[0] == 0
+print(x.to_numpy(), g.to_numpy(), steps[0], error[0])
+```
+
+* 沿用上文 CSR、类型与寿命约定。有限上下界、可选的有限初值 `initial`、
+  x、梯度及工作数组 `scale` 按列各分配一个 f32 元素，另给 `error` 分配
+  一个 f32 元素。所有数组均为互不重叠的一维标量数组。两界相等即锁定，
+  可锁在非零值。每次完成后可原地更新数据、边界和预算。
+* 每次调用先将初值（默认零）投影到当前区间。有效前缀为空时直接取零向量
+  的投影。预算为零时仍检查首个候选解。仅在状态为 0 时把 x 复制到独立的
+  初值缓冲区。后接 CSR 乘法时把求解状态传给 `upstream_status`，成功后再写回。
+* 用实际存储的 x 复算 `g = JᵀW(Jx − b) + mu x`。内点取 g，只触及下界取
+  min(g, 0)，只触及上界取 max(g, 0)，锁定分量取零。各分量绝对值的最大值
+  为误差。成功要求解可行且 `error[0] <= atol`，默认绝对容差为 1e-5。
+  最优解的原始梯度可以非零，本例为 [−0.75, 0]。
+* 预算用尽（1）保留最后检查的候选解、梯度与误差。非法数据或上下界颠倒（2）、
+  数值失效（3，含舍入导致更新停滞且误差超限）、长度非法或上游溢出（4）
+  将 x、梯度清零并置误差为 −1。所有失败帧均不可接收。
+* 单个设备写入者执行投影梯度迭代。每列的对角缩放量从 mu 开始，每个条目
+  贡献其绝对值乘行权重与该行条目绝对值之和。即使列号重复，仍可界定二次项
+  的曲率。每步工作量随行数、列数和有效条目数线性增长，无需组装正规矩阵。
+  适用于尺度适中的小型 f32 系统。病态问题可能收敛缓慢，舍入和下溢可能
+  限制精度。应按梯度尺度选择绝对容差。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_box_least_squares --arch cpu --archive channels.tcm`
+查看收紧、锁定、释放和失败恢复。可换 `cuda` 或 `vulkan`，
+把归档选项换为 `--eager` 可走普通调用。
+
 ## 稀疏布局 API
 
 按workload选择布局及功能状态见

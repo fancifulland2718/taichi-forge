@@ -44,6 +44,45 @@ def prepare_least_squares(
     mu,
     atol=1e-5,
 ):
+    arrays, mu, atol = _least_squares_arrays(
+        row_offsets,
+        column_indices,
+        values,
+        b,
+        weights,
+        x,
+        gradient,
+        direction,
+        limit,
+        status,
+        iterations,
+        extent=extent,
+        mu=mu,
+        atol=atol,
+    )
+    kernel = _solver(int(b.shape[0]), int(x.shape[0]), extent.capacity, mu, atol)
+    return kernel, arrays, mu, atol
+
+
+def _least_squares_arrays(
+    row_offsets,
+    column_indices,
+    values,
+    b,
+    weights,
+    x,
+    gradient,
+    scratch,
+    limit,
+    status,
+    iterations,
+    *,
+    extent,
+    mu,
+    atol,
+    scratch_name="direction",
+    extra=None,
+):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR least squares does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -52,22 +91,26 @@ def prepare_least_squares(
         raise TypeError("extent must be a DeviceExtent")
     mu = _positive_f32(mu, "mu")
     atol = _positive_f32(atol, "atol")
-    arrays = dict(
-        row_offsets=row_offsets,
-        column_indices=column_indices,
-        values=values,
-        b=b,
-        weights=weights,
-        x=x,
-        gradient=gradient,
-        direction=direction,
-        limit=limit,
-        status=status,
-        iterations=iterations,
-        state=extent.state,
-    )
+    arrays = {
+        "row_offsets": row_offsets,
+        "column_indices": column_indices,
+        "values": values,
+        "b": b,
+        "weights": weights,
+        "x": x,
+        "gradient": gradient,
+        scratch_name: scratch,
+        "limit": limit,
+        "status": status,
+        "iterations": iterations,
+        "state": extent.state,
+    }
+    if extra:
+        arrays.update(extra)
     for name, array in arrays.items():
-        dtype = ti.f32 if name in ("values", "b", "weights", "x", "gradient", "direction") else ti.i32
+        dtype = (
+            ti.i32 if name in ("row_offsets", "column_indices", "limit", "status", "iterations", "state") else ti.f32
+        )
         if not isinstance(array, ScalarNdarray) or len(array.shape) != 1 or array.dtype != dtype:
             raise TypeError(f"{name} must be a one-dimensional scalar {dtype} ndarray")
         array._check_runtime()
@@ -76,20 +119,18 @@ def prepare_least_squares(
         raise ValueError("column_indices and values must match the positive extent capacity")
     if not 0 < rows < 0x7FFFFFFF or row_offsets.shape != (rows + 1,) or weights.shape != (rows,):
         raise ValueError("b and weights require one element per row, row_offsets includes the terminal count")
-    if not 0 < cols <= 0x7FFFFFFF or gradient.shape != (cols,) or direction.shape != (cols,):
-        raise ValueError("x, gradient and direction require one element per column")
+    if not 0 < cols <= 0x7FFFFFFF or gradient.shape != (cols,) or scratch.shape != (cols,):
+        raise ValueError(f"x, gradient and {scratch_name} require one element per column")
     if any(buf.shape != (1,) for buf in (limit, status, iterations)):
         raise ValueError("limit, status and iterations must each have length one")
     for left, right in combinations(arrays, 2):
         if _same_ndarray_storage(arrays[left], arrays[right]):
             raise ValueError(f"Device CSR least squares {left} and {right} must not alias")
-    return _solver(rows, cols, capacity, mu, atol), arrays, mu, atol
+    return arrays, mu, atol
 
 
-@lru_cache(maxsize=128)
-def _solver(rows, cols, capacity, mu, atol):
-    index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(ti.f32, 1)
+def _least_squares_ops(rows, cols, capacity, mu):
+    """Shared CSR validation and true-gradient evaluation for both solvers."""
     index_error = _csr_index_check(rows, cols, capacity)
 
     @ti.func
@@ -135,6 +176,44 @@ def _solver(rows, cols, capacity, mu, atol):
         return bad, maximum
 
     @ti.func
+    def validate(
+        offsets: ti.template(),
+        columns: ti.template(),
+        values: ti.template(),
+        b: ti.template(),
+        weights: ti.template(),
+        limit: ti.template(),
+        state: ti.template(),
+    ):
+        code = 0
+        invalid = index_error(offsets, columns, state, 0)
+        if invalid == 1:
+            code = 4
+        elif invalid != 0 or limit[0] < 0:
+            code = 2
+        else:
+            for i in range(ti.device_extent_count(state)):
+                if nonfinite(values[i]):
+                    code = 2
+            for r in range(rows):
+                w = weights[r]
+                if nonfinite(b[r]) or nonfinite(w) or w < 0:
+                    code = 2
+                # Refuse to silently disable a weight on a flush-to-zero device.
+                elif w == 0 and (ti.bit_cast(w, ti.i32) & 0x7FFFFFFF) != 0:
+                    code = 3
+        return code
+
+    return validate, evaluate, row_dot, nonfinite
+
+
+@lru_cache(maxsize=128)
+def _solver(rows, cols, capacity, mu, atol):
+    index = ti.types.ndarray(ti.i32, 1)
+    vector = ti.types.ndarray(ti.f32, 1)
+    validate, evaluate, row_dot, nonfinite = _least_squares_ops(rows, cols, capacity, mu)
+
+    @ti.func
     def curvature(
         offsets: ti.template(),
         columns: ti.template(),
@@ -168,24 +247,8 @@ def _solver(rows, cols, capacity, mu, atol):
         state: index,
     ):
         for writer in range(1):
-            code = 0
             steps = 0
-            invalid = index_error(offsets, columns, state, 0)
-            if invalid == 1:
-                code = 4
-            elif invalid != 0 or limit[0] < 0:
-                code = 2
-            else:
-                for i in range(ti.device_extent_count(state)):
-                    if nonfinite(values[i]):
-                        code = 2
-                for r in range(rows):
-                    w = weights[r]
-                    if nonfinite(b[r]) or nonfinite(w) or w < 0:
-                        code = 2
-                    # Refuse to silently disable a weight on a flush-to-zero device.
-                    elif w == 0 and (ti.bit_cast(w, ti.i32) & 0x7FFFFFFF) != 0:
-                        code = 3
+            code = validate(offsets, columns, values, b, weights, limit, state)
             for j in range(cols):
                 x[j] = ti.f32(0.0)
                 direction[j] = ti.f32(0.0)
