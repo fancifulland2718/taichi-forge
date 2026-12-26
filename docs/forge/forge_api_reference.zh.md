@@ -426,6 +426,48 @@ AOT 导出提供 `source_bindings={"image": image}`。传入底图时，生成�
 或选择 `--arch vulkan`。底图左右为 1 和 5 时，2×1 层为 (1, 5)，1×1 层为 3。
 同绑定把右半改为 9 后，结果变为 (1, 9) 和 5。
 
+#### 查询高度范围
+
+两种 `generate_mips` 入口都能单独选用 `reduction="min"` 或 `"max"`，沿用上述分组。
+省略时仍取 `"mean"`。以形状为 (11, 5) 的标量 f32 ndarray `base` 为例，分别生成两张纹理。
+
+```python
+lower, upper = (ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4) for _ in range(2))
+lower.generate_mips(base, reduction="min")
+upper.generate_mips(base, reduction="max")
+
+@ti.kernel
+def check(lo: ti.types.texture(2), hi: ti.types.texture(2)) -> ti.i32:
+    a, b, valid = ti.algorithms.height_bounds(
+        lo, hi, ti.Vector([11, 5]), 4, ti.Vector([9, 3]), ti.Vector([11, 5]), 2
+    )
+    return ti.cast(valid and b <= 6.0, ti.i32)
+```
+
+图内用 `builder.generate_height_bounds(lo, hi, pixels, shape=(11, 5), mip_levels=4)`
+从同一底图生成两条链，随后直接调度消费内核。配对入口要求两个不同的 TEXTURE 符号，
+绑定和导出时拒绝别名。符号名为 lo、hi 时，导出指定
+`source_bindings={"lo": lower, "hi": upper}`。独立 Runtime 自有两张图像，首次及此后每次
+提交都写入两条链，无需提供占位图。也可按上节要求初始化两张图后，省略 pixels 并传
+`source_level=1`，从各自第 1 层刷新更粗层。调用方要保证该层仍包围细层数据，生成过程
+无法核实这一前提。
+
+传入真实底图形状和分配层数。矩形坐标为 i32，含起点、不含终点。设备函数用整数坐标
+逐格精确读取所有相交单元。长度为 n 的轴在第 L 层有 `m = max(1, n >> L)` 格，底图像素
+i 映射到 `min(i >> L, m - 1)`。第 j 格从 `j << L` 起，止于 `(j + 1) << L` 之前，
+末格延伸至 n。查询范围向外取整至这些边界，工作量随覆盖格数增长。
+
+极值按位序选取有限 f32 原值，−0 排在 +0 之前。遇到 NaN 或无穷值，受影响的粗层下界
+记为 −∞，上界记为 +∞，原底图保持不变。缺测、上下界颠倒、空矩形、越界或层号无效时
+返回 (−∞, +∞, 0)。只有有效区间才能据以排除。调用方负责正确传入上下界顺序及几何参数。
+适用于 CUDA 和 Vulkan 受管二维 r32f 图像。
+
+运行 `python -m taichi_forge.examples.graph.height_bounds --arch cuda --archive bounds.tcm`
+或选 Vulkan。除 (0,0) 为 −3、(10,4) 为 9 外，底图全为 2。上例右侧查询在第 2 层实际
+覆盖 [4,11) × [0,5)，区间为 [2,9]。将角点改为 −5 后区间变为 [−5,2]，此时可排除
+高于 6 的情况。跨格矩形 [3,5) × [1,2) 在第 2 层会同时读两格，在第 1 层只覆盖
+[2,6) × [0,2)，两次都得到 [2,2]。
+
 #### 在两个内核之间更新一个 mip
 
 先一次性初始化**所有层级**。在生成像素的 dispatch 和采样 dispatch 之间，向同一张图加入设备拷贝。

@@ -321,17 +321,19 @@ class Texture:
         """
         self.tex.from_ndarray_level(ndarray.arr, self._mip_index(mip_level))
 
-    def generate_mips(self, pixels=None, *, source_level=0):
+    def generate_mips(self, pixels=None, *, source_level=0, reduction="mean"):
         """Generate a 2D r32f mip chain on CUDA or Vulkan.
 
         Supply a complete f32 ndarray in logical [x, y] order to replace the
         base and generate all coarser levels. Omit it to read an initialized
-        source_level and replace only the coarser levels. Each axis averages
-        adjacent pairs, with a final triple for odd lengths and no change at 1.
+        source_level and replace only the coarser levels. Reduce adjacent
+        pairs, with a final triple for odd lengths and no change at 1.
+        Choose "mean" (default), "min" or "max". A nonfinite input opens
+        the corresponding coarse bound to -inf (min) or +inf (max).
         """
         from taichi_forge.graph._operators._mip_generation import generate
 
-        generate(self, pixels, source_level)
+        generate(self, pixels, source_level, reduction)
 
     def from_field(self, field):
         """Loads a field to texture.

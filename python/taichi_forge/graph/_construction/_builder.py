@@ -583,16 +583,27 @@ class _GraphAssembly:
         self._graph_native_algorithm_sources.append(source)
         return self
 
-    def generate_mips(self, image, pixels=None, *, shape, mip_levels, source_level=0):
+    def generate_mips(self, image, pixels=None, *, shape, mip_levels, source_level=0, reduction="mean"):
         """Record Texture.generate_mips for fixed 2D r32f geometry.
 
         Use a TEXTURE symbol and an optional 2D f32 NDARRAY of base pixels.
-        Private arrays hold intermediate levels. Generation repeats on every
+        Select "mean", "min" or "max". Generation repeats on every
         submission. AOT export needs the texture in source_bindings.
         """
         from taichi_forge.graph._operators._mip_generation import append
 
-        return append(self, image, pixels, shape, mip_levels, source_level)
+        return append(self, image, pixels, shape, mip_levels, source_level, reduction)
+
+    def generate_height_bounds(self, lower, upper, pixels=None, *, shape, mip_levels, source_level=0):
+        """Generate disjoint min and max textures for algorithms.height_bounds.
+
+        Supply the same base pixels for both chains, or omit pixels to
+        refresh each chain from its own initialized source level. AOT
+        reconstructs two distinct Runtime-owned images.
+        """
+        from taichi_forge.graph._operators._mip_generation import append_pair
+
+        return append_pair(self, lower, upper, pixels, shape, mip_levels, source_level)
 
     def segmented_reduce(self, values, layout, output, *, op="sum"):
         """Reduce fixed segments of a scalar ndarray on CPU, CUDA or Vulkan.

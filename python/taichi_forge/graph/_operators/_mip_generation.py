@@ -5,6 +5,7 @@ import math
 import operator
 
 import taichi_forge as ti
+from taichi_forge.algorithms._height_bounds import _height_key, _height_value, _NEG_INF, _POS_INF
 from taichi_forge.graph._ir import GraphAccess, ResourceEffect
 from taichi_forge.graph._native import BackendCommandRecording
 from taichi_forge.hardware._native_adapter import native_recording_node, validate_runtime_generation
@@ -61,6 +62,35 @@ def _downsample(source: ti.types.ndarray(ti.f32, 2), target: ti.types.ndarray(ti
         target[_packed(x, y, target.shape[0], target.shape[1])] = value
 
 
+@ti.func
+def _extremum(source: ti.template(), x, y, minimum: ti.template()):
+    w, h = source.shape[0], source.shape[1]
+    best = ti.i32(_POS_INF) if ti.static(minimum) else ti.i32(_NEG_INF)
+    for i in range(ti.i32(0), ti.cast(_span(x, w), ti.i32)):
+        for j in range(ti.i32(0), ti.cast(_span(y, h), ti.i32)):
+            key = _height_key(source[_packed(2 * x + i, 2 * y + j, w, h)], minimum)
+            if ti.static(minimum):
+                best = ti.min(best, key)
+            else:
+                best = ti.max(best, key)
+    return _height_value(best)
+
+
+@ti.kernel
+def _minimum(source: ti.types.ndarray(ti.f32, 2), target: ti.types.ndarray(ti.f32, 2)):
+    for x, y in target:
+        target[_packed(x, y, target.shape[0], target.shape[1])] = _extremum(source, x, y, True)
+
+
+@ti.kernel
+def _maximum(source: ti.types.ndarray(ti.f32, 2), target: ti.types.ndarray(ti.f32, 2)):
+    for x, y in target:
+        target[_packed(x, y, target.shape[0], target.shape[1])] = _extremum(source, x, y, False)
+
+
+_REDUCERS = {"mean": _downsample, "min": _minimum, "max": _maximum}
+
+
 def _index(value):
     if isinstance(value, bool):
         raise TypeError("Mip generation requires integer extents and levels")
@@ -102,7 +132,9 @@ def _check_array(array, shape):
         raise ValueError(f"Mip generation requires a matching scalar f32 ndarray of shape {shape}")
 
 
-def _build(image, pixels, shapes, source_level, allocate, dispatch):
+def _build(image, pixels, shapes, source_level, reduction, allocate, dispatch):
+    if not isinstance(reduction, str) or reduction not in _REDUCERS:
+        raise ValueError("Mip reduction must be 'mean', 'min' or 'max'")
     source = pixels
     if pixels is None or ti.cfg.arch == ti.vulkan:
         source = allocate(source_level, shapes[source_level])
@@ -113,13 +145,13 @@ def _build(image, pixels, shapes, source_level, allocate, dispatch):
     levels = [] if pixels is None else [source]
     for level in range(source_level + 1, len(shapes)):
         target = allocate(level, shapes[level])
-        dispatch(_downsample, source, target)
+        dispatch(_REDUCERS[reduction], source, target)
         levels.append(target)
         source = target
     return levels
 
 
-def generate(image, pixels, source_level):
+def generate(image, pixels, source_level, reduction):
     source_level = _index(source_level)
     shapes = _shapes(image.shape, image.mip_levels, source_level, pixels is not None)
     first = source_level + 1 if pixels is None else 0
@@ -131,20 +163,32 @@ def generate(image, pixels, source_level):
         pixels,
         shapes,
         source_level,
+        reduction,
         lambda _, size: ti.ndarray(ti.f32, size),
         lambda kernel, *args: kernel(*args),
     )
     image.tex._upload_generated_mips([array.arr for array in levels], first)
 
 
+def _check_distinct(image, peer):
+    if image.tex is peer.tex or image._device_allocation_ptr() == peer._device_allocation_ptr():
+        raise ValueError("Height bounds require distinct min and max textures")
+
+
 class _PublishMips(BackendCommandRecording):
     """One complete device transfer sequence, after all generating kernels."""
 
-    def __init__(self, image, pixels, levels, shapes):
+    def __init__(self, image, pixels, levels, shapes, reduction, peer):
         names = tuple(array.name for array in levels)
         base = None if pixels is None else pixels.name
         ports = names if base is None or base in names else (base, *names)
-        super().__init__(backend=ti.cfg.arch.name, binding_names=(image.name, *ports), command_count=len(names))
+        images = (image,) if peer is None else (image, peer)
+        super().__init__(
+            backend=ti.cfg.arch.name, binding_names=(*(i.name for i in images), *ports), command_count=len(names)
+        )
+        object.__setattr__(self, "reduction", reduction)
+        object.__setattr__(self, "peer", None if peer is None else peer.name)
+        object.__setattr__(self, "ports", ports)
         object.__setattr__(self, "_runtime_prog", impl.get_runtime().prog)
         object.__setattr__(self, "_runtime_generation", int(impl.runtime_generation()))
         object.__setattr__(self, "image", image.name)
@@ -153,18 +197,20 @@ class _PublishMips(BackendCommandRecording):
         object.__setattr__(self, "shapes", shapes)
         object.__setattr__(self, "first", len(shapes) - len(names))
         symbols = (pixels, *levels) if base is not None and base not in names else tuple(levels)
-        object.__setattr__(self, "_graph_binding_symbols", (image, *symbols))
+        object.__setattr__(self, "_graph_binding_symbols", (*images, *symbols))
 
     @property
     def _graph_semantic_fingerprint(self):
-        return repr(("r32f_box_tail3_v1", self.shapes, self.first, self.levels, self.base))
+        key = ("r32f_box_tail3_v1", self.shapes, self.first, self.levels, self.base)
+        return repr(key if self.reduction == "mean" else (*key, self.reduction, self.peer))
 
     @property
     def resource_effects(self):
         access = GraphAccess.READ_WRITE if self.first else GraphAccess.WRITE
         return (
             ResourceEffect(self.image, access),
-            *(ResourceEffect(name, GraphAccess.READ) for name in self.binding_names[1:]),
+            # The peer is used only for identity validation, never sampled here.
+            *(ResourceEffect(name, GraphAccess.READ) for name in self.ports),
         )
 
     def validate_graph_lifetime(self):
@@ -173,6 +219,9 @@ class _PublishMips(BackendCommandRecording):
     def validate_graph_bindings(self, bindings):
         self.validate_graph_lifetime()
         _check_image(bindings[self.image], self.shapes, self.first)
+        if self.peer is not None:
+            _check_image(bindings[self.peer], self.shapes, self.first)
+            _check_distinct(bindings[self.image], bindings[self.peer])
         if self.base is not None:
             _check_array(bindings[self.base], self.shapes[0])
         for level, name in enumerate(self.levels, self.first):
@@ -187,7 +236,7 @@ class _PublishMips(BackendCommandRecording):
         return native_recording_node(
             self,
             runtime_bindings=tuple(
-                (name, "texture" if name == self.image else "ndarray") for name in self.binding_names
+                (name, "texture" if name in (self.image, self.peer) else "ndarray") for name in self.binding_names
             ),
             debug_info={"kind": "generate_mips", "first_level": self.first, "mip_levels": len(self.shapes)},
         )
@@ -196,6 +245,12 @@ class _PublishMips(BackendCommandRecording):
         self.validate_graph_lifetime()
         owner = context.source_images.require_transfer(self.image)
         _check_image(owner, self.shapes, self.first, exporting=True)
+        if self.peer is not None:
+            peer = context.source_images.require_transfer(self.peer)
+            _check_image(peer, self.shapes, self.first, exporting=True)
+            _check_distinct(owner, peer)
+            if any(context.public_resource(item) is not None for item in (owner, peer)):
+                raise TaichiRuntimeError("Paired height bounds require Runtime-owned AOT images")
         if not self.first:
             # Put the full upload in the repeated body. The native recorder
             # validates every level before publishing the image to later reads.
@@ -236,11 +291,25 @@ class _PublishMips(BackendCommandRecording):
         return ()
 
 
-def append(builder, image, pixels, shape, mip_levels, source_level):
-    source_level = _index(source_level)
-    shapes = _shapes(shape, mip_levels, source_level, pixels is not None)
+def _check_symbol(image):
     if getattr(image, "tag", None) != ti.graph.ArgKind.TEXTURE or len(image.texture_shape) != 2:
         raise TypeError("Mip generation requires a symbolic 2D sampled texture")
+
+
+def append_pair(builder, lower, upper, pixels, shape, mip_levels, source_level):
+    _check_symbol(lower)
+    _check_symbol(upper)
+    shape = tuple(shape)
+    if lower.name == upper.name or upper.name == getattr(pixels, "name", None):
+        raise ValueError("Height bounds require distinct texture and pixel symbols")
+    append(builder, lower, pixels, shape, mip_levels, source_level, "min", peer=upper)
+    return append(builder, upper, pixels, shape, mip_levels, source_level, "max")
+
+
+def append(builder, image, pixels, shape, mip_levels, source_level, reduction, *, peer=None):
+    source_level = _index(source_level)
+    shapes = _shapes(shape, mip_levels, source_level, pixels is not None)
+    _check_symbol(image)
     if pixels is not None and (
         getattr(pixels, "tag", None) != ti.graph.ArgKind.NDARRAY
         or pixels.field_dim != 2
@@ -255,8 +324,9 @@ def append(builder, image, pixels, shape, mip_levels, source_level):
             pixels,
             shapes,
             source_level,
+            reduction,
             lambda level, size: builder.private_ndarray(f"mip_{level}", ti.f32, size),
             builder.dispatch,
         )
-        publish = _PublishMips(image, pixels, levels, shapes)
+        publish = _PublishMips(image, pixels, levels, shapes, reduction, peer)
         return builder.append_native(publish.node(), admission="explicit")

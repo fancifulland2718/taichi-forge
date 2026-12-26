@@ -1,6 +1,7 @@
 from ._algorithms import *
 from ._group import warp_sum as warp_sum
 from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
+from ._height_bounds import height_bounds as height_bounds
 from ._deterministic_reduce import *
 from ._device_prefix import *
 from ._device_worklist import *

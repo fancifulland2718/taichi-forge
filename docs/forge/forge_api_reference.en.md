@@ -528,6 +528,57 @@ coarser levels. Run `python -m taichi_forge.examples.graph.texture_mip_generatio
 right halves 1 and 5, the 2×1 result is (1, 5) and the 1×1 result is 3.
 Changing the right half to 9 gives (1, 9) and 5 on the same binding.
 
+#### Query conservative height bounds
+
+Use `reduction="min"` or `"max"` independently on either `generate_mips` entry
+point. Both use the groups above. Omitting the option preserves `"mean"`.
+Given a scalar f32 ndarray `base` of shape (11, 5), build two distinct chains.
+
+```python
+lower, upper = (ti.Texture(ti.Format.r32f, (11, 5), mip_levels=4) for _ in range(2))
+lower.generate_mips(base, reduction="min")
+upper.generate_mips(base, reduction="max")
+
+@ti.kernel
+def check(lo: ti.types.texture(2), hi: ti.types.texture(2)) -> ti.i32:
+    a, b, valid = ti.algorithms.height_bounds(
+        lo, hi, ti.Vector([11, 5]), 4, ti.Vector([9, 3]), ti.Vector([11, 5]), 2
+    )
+    return ti.cast(valid and b <= 6.0, ti.i32)
+```
+
+In a Graph, use `builder.generate_height_bounds(lo, hi, pixels, shape=(11, 5), mip_levels=4)`
+with two distinct TEXTURE symbols and a common base. Dispatch a consumer in
+the same Graph. The paired operation rejects aliasing. Export with
+`source_bindings={"lo": lower, "hi": upper}` for symbols named lo and hi.
+The Runtime owns both images. Both uploads run on every submission including
+the first, with no initial image data. To regenerate a suffix, omit pixels
+and pass `source_level=1` after initializing both chains as described above.
+Each chain reads its own level 1. Its values must already bound the finer
+data for the result to be conservative. Generation cannot verify that premise.
+
+Pass the real base shape and allocated count. Coordinates are i32 and the
+end is exclusive. The device function fetches every intersecting mip cell
+at integer coordinates. For an axis of length n at level L there are
+`m = max(1, n >> L)` cells. Pixel i maps to `min(i >> L, m - 1)`.
+Each cell j starts at `j << L` and ends before `(j + 1) << L`, except that
+the last cell extends to n. Thus the result covers the rectangle rounded
+outward to those boundaries. Cost scales with the number of covered cells.
+
+Extrema select finite f32 values by bit order, with −0 before +0. A NaN
+or infinity opens the affected coarse bound to −∞ for min or +∞ for max.
+The base stays unchanged. Missing or inverted bounds, empty or out-of-range
+rectangles and invalid levels return (−∞, +∞, 0). Only exclude with a valid
+interval. The caller supplies matching chain metadata and order. These
+contracts are for managed CUDA and Vulkan 2D r32f images.
+
+Run `python -m taichi_forge.examples.graph.height_bounds --arch cuda --archive bounds.tcm`
+or choose Vulkan. With 2 everywhere except −3 at (0,0) and 9 at (10,4),
+the right query covers [4,11) × [0,5) at level 2. Its interval [2,9]
+becomes [−5,2] when the corner changes to −5. Only then can it exclude
+heights above 6. The crossing rectangle [3,5) × [1,2) touches both cells
+at level 2. At level 1 it covers [2,6) × [0,2), giving [2,2] on both runs.
+
 #### Update one mip between two kernels
 
 Initialize **every level** once. Between the producer and sampling dispatches
