@@ -691,6 +691,19 @@ class _GraphAssembly:
 
         return self._append_native(ExpandCountsNode(counts, offsets, output_extent, status, extent, sources, ordinals))
 
+    def device_gather(self, values, indices, output, output_extent, status, *, source_extent, index_extent):
+        """Record algorithms.device_gather with fixed arrays and mutable lengths.
+
+        The graph validates the entire active index prefix before copying any
+        column. Downstream operators can consume output_extent directly.
+        """
+        from taichi_forge.algorithms._operations._device_gather import columns
+        from taichi_forge.graph._operators._device_gather import DeviceGatherNode
+
+        return self._append_native(
+            DeviceGatherNode(columns(values), indices, columns(output), output_extent, status, source_extent, index_extent)
+        )
+
     def device_segmented_reduce(self, values, offsets, output, status, *, extent, op="sum", indices=None):
         """Record algorithms.device_segmented_reduce with fixed buffers and mutable boundaries.
 

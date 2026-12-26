@@ -134,6 +134,11 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
             routes = ti.algorithms.primitive_capability(mode).aot_routes
             assert any(r.forms == (mode,) and r.backends == ("cpu", "cuda", "vulkan") for r in routes)
             assert any(r.forms == ("builtin/indexed_copy",) and "mutable_i32_indices" in r.constraints for r in routes)
+        gather = ti.algorithms.primitive_capability("gather").aot_routes
+        device = next(r for r in gather if r.forms == ("graph.GraphBuilder.device_gather",))
+        assert device.backends == ("cpu", "cuda", "vulkan")
+        assert {"source_and_index_extents", "independent_output_extent", "multiple_columns",
+                "device_status", "repeated_indices_supported", "disjoint_bindings"} <= set(device.constraints)
         accumulation = ti.algorithms.primitive_capability("scatter_add").aot_routes
         assert any(r.forms == ("scatter_add",) and r.backends == ("cpu", "cuda", "vulkan") for r in accumulation)
         assert any(r.forms == ("builtin/scatter_add",) and "device_atomic_capabilities" in r.constraints for r in accumulation)

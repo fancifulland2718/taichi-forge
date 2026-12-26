@@ -253,7 +253,15 @@ _ROUTES = MappingProxyType({
              "no_automatic_ad"),
         ),
     ),
-    "gather": _indexed_copy_routes("gather"),
+    "gather": _indexed_copy_routes("gather") + (
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_gather",), _ALL,
+            ("fixed_scalar_ndarrays", "i32_u32_f32_i64_u64_f64", "device_dtype_capabilities",
+             "mutable_i32_indices", "repeated_indices_supported", "source_and_index_extents",
+             "independent_output_extent", "multiple_columns", "device_status", "disjoint_bindings",
+             "no_automatic_ad"),
+        ),
+    ),
     "scatter": _indexed_copy_routes("scatter"),
     "scatter_add": (
         _sequence(("scatter_add",), "nonempty_fixed_prefix", "packed_scalar", "i32_u32_f32_i64_u64_f64",
