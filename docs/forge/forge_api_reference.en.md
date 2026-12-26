@@ -2489,6 +2489,63 @@ or select `cuda` or `vulkan`. On the second frame, four active keys yield
 three valid indices [3, 0, 2], point IDs [502, 101, 208] and group weight sums
 [0, 0, −2, 3].
 
+### Gather columns from a variable device index prefix
+
+Use `ti.algorithms.device_gather` or `builder.device_gather` with the same
+arguments. Pass one input and output array or matching nonempty tuples or
+lists. The producer fills the two columns, indices and input extents before
+this example runs.
+
+```python
+source = ti.DeviceExtent(7)
+selected, packed = ti.DeviceExtent(4), ti.DeviceExtent(4)
+ids, weights = ti.ndarray(ti.i32, 7), ti.ndarray(ti.f32, 7)
+order = ti.ndarray(ti.i32, 4)
+out_ids, out_weights = ti.ndarray(ti.i32, 4), ti.ndarray(ti.f32, 4)
+status = ti.ndarray(ti.i32, 1)
+
+builder = ti.graph.GraphBuilder()
+builder.device_gather(
+    (ids, weights), order, (out_ids, out_weights), packed, status,
+    source_extent=source, index_extent=selected,
+)
+```
+
+The source and index extents have independent positive capacities and live
+counts n and m. Each source column has the source capacity. The i32 index table,
+each output column and the output extent all have the index capacity. Use
+disjoint 1D scalar ndarrays, including the three extent states and a one-element
+i32 status. Each column pair shares an i32, u32, f32, i64, u64 or f64 dtype.
+CPU, CUDA and Vulkan are supported. On Vulkan, 64-bit integers require
+shaderInt64 and f64 arrays also require shaderFloat64. Declare the corresponding
+capabilities in `ti.aot.Module(caps=...)` at export.
+
+Only the first m indices are checked. Each must satisfy `0 <= order[j] < n`.
+Indices may repeat or arrive out of order and m may exceed n. After validation,
+each column writes `out[j] = src[order[j]]` and zeroes the remaining tail.
+Inputs are preserved. Keep bindings alive and inputs stable through completion.
+
+| `status[0]` | Meaning | Output state | Output columns |
+| --- | --- | --- | --- |
+| 0 | Success, including an empty batch | [m, 0] | Gathered prefix with a zero tail |
+| 1 | Invalid count or upstream overflow | [0, 1] | All zero |
+| 2 | Invalid active index | [0, 1] | All zero |
+
+For n = 4 and indices [3, 0, 3, 4], m = 3 selects source slots 3, 0 and 3.
+Changing only m to 4 rejects the entire frame even if physical slot 4 exists.
+The producer can restore valid counts and clear upstream overflow on the next
+frame. Pass the output extent `packed` downstream to distinguish failure
+from a valid empty batch.
+
+The [bucket example](../../python/taichi_forge/examples/graph/device_gather.py)
+gathers IDs and weights, reduces the original segments and reads each winning
+ID from its packed slot. Name fixed arrays and all three `.state` buffers in
+`source_bindings`. Run
+`python -m taichi_forge.examples.graph.device_gather --arch cpu --archive gather.tcm`
+and pass `cpu gather.tcm` to the
+[Runtime consumer](../../tests/python/aot/algorithms/aot_device_gather_probe.py).
+Export each backend separately. Fixed-length `experimental_gather` is unchanged.
+
 ### Reduce mutable device segments and locate extrema
 
 Use `ti.algorithms.device_segmented_reduce` or `builder.device_segmented_reduce`

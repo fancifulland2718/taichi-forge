@@ -2050,6 +2050,54 @@ CPU、CUDA、Vulkan 上使用单个设备写入者，复用边界数组作游标
 也可选 `cuda` 或 `vulkan`。第二帧有四个活跃键，实际入桶三个，原下标 [3, 0, 2]，
 点 ID [502, 101, 208]，逐组权重和 [0, 0, −2, 3]。
 
+### 按设备端变长下标收集属性
+
+`ti.algorithms.device_gather` 和 `builder.device_gather` 参数相同。可传单个源数组和
+输出数组，也可传等长的非空元组或列表。下例声明两列，运行前由上游写入源数据、
+下标表以及两份输入长度。
+
+```python
+source = ti.DeviceExtent(7)
+selected, packed = ti.DeviceExtent(4), ti.DeviceExtent(4)
+ids, weights = ti.ndarray(ti.i32, 7), ti.ndarray(ti.f32, 7)
+order = ti.ndarray(ti.i32, 4)
+out_ids, out_weights = ti.ndarray(ti.i32, 4), ti.ndarray(ti.f32, 4)
+status = ti.ndarray(ti.i32, 1)
+
+builder = ti.graph.GraphBuilder()
+builder.device_gather(
+    (ids, weights), order, (out_ids, out_weights), packed, status,
+    source_extent=source, index_extent=selected,
+)
+```
+
+源和下标各自具有固定正容量和当前有效长度 n、m。每个源列长度等于源容量，
+i32 下标表、各输出列长度及输出容量都等于下标容量。所有数组均为存储互不重叠的
+一维标量 ndarray，包括三份独立的长度状态和长度为 1 的 i32 状态码。
+每对输入输出列使用相同的 i32、u32、f32、i64、u64 或 f64 类型。
+CPU、CUDA 和 Vulkan 均支持。Vulkan 的 64 位整数需要 shaderInt64，f64 数组还需要
+shaderFloat64，导出时通过 `ti.aot.Module(caps=...)` 声明对应能力。
+
+只校验下标表前 m 项，每项都须满足 `0 <= order[j] < n`。允许乱序、重复及 m 大于 n。
+校验通过后按列收集，`out[j] = src[order[j]]`，各列尾部补零。
+输入保持原样，直至执行完成前不得改写或释放绑定。
+
+| `status[0]` | 含义 | 输出长度状态 | 输出列 |
+| --- | --- | --- | --- |
+| 0 | 成功，含合法空批 | [m, 0] | 有效前缀和零尾部 |
+| 1 | 任一长度非法或上游溢出 | [0, 1] | 全零 |
+| 2 | 有效区存在非法下标 | [0, 1] | 全零 |
+
+例如 n 为 4，下标表为 [3, 0, 3, 4]。m 为 3 时取源槽位 3、0、3，末项忽略。
+仅把 m 改为 4 就会拒绝整帧，即使源数组物理上存在槽位 4。下一帧由生产者重新发布
+合法长度和溢出标志即可恢复。下游应使用输出 `packed`，以区分失败与空批。
+
+[设备分桶示例](../../python/taichi_forge/examples/graph/device_gather.py)同时收集 ID 和权重，
+再按原边界归约并用获选槽位取回 ID。通过 `source_bindings` 命名固定数组及三份
+`.state`。运行 `python -m taichi_forge.examples.graph.device_gather --arch cpu --archive gather.tcm`，
+再将 `cpu gather.tcm` 传给[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_gather_probe.py)。
+其他后端分别导出对应归档。固定长度的 `experimental_gather` 保持原有语义。
+
 ### 用设备端可变边界归约并定位极值
 
 普通入口 `ti.algorithms.device_segmented_reduce` 与
