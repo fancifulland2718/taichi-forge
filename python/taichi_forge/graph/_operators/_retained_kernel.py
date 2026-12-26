@@ -22,7 +22,9 @@ class RetainedKernelExecutable(NativeGraphExecutable):
         )
         self._reason = reason
         builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
-        builder.dispatch(kernel, *(Arg(ArgKind.NDARRAY, name, array.dtype, ndim=1) for name, array in arrays.items()))
+        builder.dispatch(
+            kernel, *(Arg(ArgKind.NDARRAY, name, array.dtype, ndim=len(array.shape)) for name, array in arrays.items())
+        )
         self._graph = builder.compile()
         self._bindings = self._graph.bind(arrays)
 

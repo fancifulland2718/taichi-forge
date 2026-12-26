@@ -551,6 +551,12 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_fft(self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0):
+        """Record linalg.device_fft with fixed arrays and a caller-owned complex workspace."""
+        from taichi_forge.graph._operators._device_fft import DeviceFftNode
+
+        return self._append_native(DeviceFftNode(src, dst, workspace, transform, direction, output_scale))
+
     def device_csr_box_least_squares(
         self, row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
         limit, status, iterations, error, *, extent, mu, atol=1e-5, initial=None

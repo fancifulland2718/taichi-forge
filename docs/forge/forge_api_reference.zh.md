@@ -1143,6 +1143,62 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 一维批量 FFT 与实信号周期滤波
+
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0)`
+和 `ti.graph.GraphBuilder.device_fft` 使用相同参数。在当前 CPU、CUDA 或 Vulkan
+设备上执行基 2 快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
+`CufftPlan1D` 和 `VulkanFftPlan` 仍按各自的约定工作。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+x = ti.ndarray(ti.f32, 8)
+y = ti.ndarray(ti.f32, 8)
+bins = ti.ndarray(ti.f32, (5, 2))
+work = ti.ndarray(ti.f32, (8, 2))
+x.from_numpy(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.float32))
+ti.linalg.device_fft(x, bins, work, transform="r2c")
+ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / 8)
+ti.sync()
+print(bins.to_numpy()[2], y.to_numpy())
+```
+
+正变换第 2 个频点（从 0 起）为 [0, −1]，逆变换还原位置 1 的单位脉冲。
+正变换用负号，逆变换用正号，默认均不归一化。输出乘 `output_scale`，
+该值须为零或能舍入到有限正规 f32。往返时在任一方向乘一次 1/N。
+
+| transform | direction | src | dst |
+|---|---|---|---|
+| `c2c` | 默认 `forward`，可选 `inverse` | (N, 2) | (N, 2) |
+| `r2c` | 仅 `forward` | (N,) | (N/2+1, 2) |
+| `c2r` | 仅 `inverse` | (N/2+1, 2) | (N,) |
+
+* N 为不小于 2 的二次幂，workspace 为 (N, 2)。批量处理时三个数组都加上
+  相同的正批次维 B，例如实数输入 (B, N)，全谱工作区 (B, N, 2)。各批独立。
+  使用互不重叠的紧凑 f32 标量 ndarray，末轴复数对为实部、虚部。工作区
+  占 8BN 字节，限制在有符号 32 位字节范围内。不会自动补齐或截断。
+* 输入须有限。实信号的负频率由正频率共轭得到。DC 和 Nyquist（0 和 N/2）
+  自共轭，R2C 返回的这两项虚部为零。处理半谱时须保持此条件。C2R 遇到
+  任一端点虚部非零时，对应批次的全部实数输出为 NaN。所有变换均保留输入。
+* 每次调用都先重写工作区，然后按级执行蝶形运算，工作量为 O(BN log N)。
+  形状、方向和缩放在录制时确定。按依赖顺序复用工作区，并发执行须另备工作区。
+  在提交完成前保留缓冲区，等完成后再从主机读取、修改或释放。运行时重置后
+  重新创建数组和图。AOT 导出用 `source_bindings` 命名所有数组，包含工作区。
+  仅限一维 f32，未提供自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_fft --arch cpu --archive filter.tcm`
+可查看两批信号的周期滤波与残差。将 `cpu` 换成 `cuda` 或 `vulkan` 时分别导出，
+用 `--eager` 替换归档选项可走普通调用。示例在设备上生成滤波核，将两个半谱
+逐点相乘再还原信号。位置 7 的脉冲经 [1, 2] 滤波后，位置 0 得到 2。
+
+在该示例中，FFT 节点之间的用户内核各自形成单次派发的段。
+Vulkan 的执行统计可能显示 `ordinary_fallback`，此时用户内核仍在 Vulkan 上
+执行。若改变分段或单次派发录制策略，可用上面的示例重新检查 paths。
+本接口无需改变全局录制策略。
+
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND`（0.6.3）
 
 面向 C2C、R2C 与 C2R transform 的显式 single-GPU cuFFT provider：

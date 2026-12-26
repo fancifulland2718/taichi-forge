@@ -1426,6 +1426,72 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Batched 1D FFT and circular filtering
+
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0)`
+and `ti.graph.GraphBuilder.device_fft` take the same arguments. They run a
+radix-2 FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
+or VkFFT. The existing `record_fft`, `CufftPlan1D` and `VulkanFftPlan` APIs keep
+their own contracts and provider selection.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+x = ti.ndarray(ti.f32, 8)
+y = ti.ndarray(ti.f32, 8)
+bins = ti.ndarray(ti.f32, (5, 2))
+work = ti.ndarray(ti.f32, (8, 2))
+x.from_numpy(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.float32))
+ti.linalg.device_fft(x, bins, work, transform="r2c")
+ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / 8)
+ti.sync()
+print(bins.to_numpy()[2], y.to_numpy())
+```
+
+Bin 2 (zero-based) is [0, −1]. The inverse recovers a unit pulse at index 1.
+The forward exponent has a negative sign, the inverse a positive sign. Both
+are unnormalized by default. Each output is multiplied by `output_scale`,
+which must be zero or round to a finite normal f32. For a round trip, scale
+one direction by 1/N.
+
+| transform | direction | src | dst |
+|---|---|---|---|
+| `c2c` | `forward` (default) or `inverse` | (N, 2) | (N, 2) |
+| `r2c` | `forward` only | (N,) | (N/2+1, 2) |
+| `c2r` | `inverse` only | (N/2+1, 2) | (N,) |
+
+* Use a power of two N >= 2 and workspace of shape (N, 2). For independent
+  batches, prepend the same positive B to all three shapes, e.g. real input
+  (B, N) and workspace (B, N, 2). Supply disjoint compact f32 scalar ndarrays.
+  Pairs store the real component first. Workspace occupies 8BN bytes within
+  the signed 32-bit byte range. The transform never pads or truncates.
+* Use finite inputs. For real signals, negative frequencies are the conjugates
+  of positive frequencies. DC and Nyquist (0 and N/2) are self-conjugate.
+  R2C returns zero imaginary components at both endpoints. Preserve these
+  zeros when editing the half-spectrum. C2R returns NaNs throughout a batch
+  member if either endpoint has a nonzero imaginary component. All transforms
+  preserve their input.
+* Each call overwrites scratch before the butterfly stages. Work is
+  O(BN log N). Recording fixes the shapes, direction and scale. Reuse scratch
+  in execution order and use separate workspaces for concurrent transforms.
+  Keep buffers alive and wait for completion before host access or release.
+  Recreate the arrays and graph after a runtime reset. Name all arrays,
+  including workspace, in `source_bindings` for AOT export. Only 1D f32
+  transforms are supported. Automatic differentiation is unavailable.
+
+Run `python -m taichi_forge.examples.graph.device_fft --arch cpu --archive filter.tcm`
+to filter two signals and compute residuals. Export separately for `cuda` or
+`vulkan`, or replace the archive option with `--eager`. The example generates
+filter taps on device and multiplies two half-spectra before reconstruction.
+Filtering a pulse at index 7 with [1, 2] wraps the value 2 to index 0.
+
+The example places each user kernel in a single-dispatch segment. Vulkan
+statistics can show `ordinary_fallback` for these segments. The kernels still
+execute on Vulkan, so the example needs no global recording policy change.
+Recheck the printed paths if segmentation or single-dispatch recording changes.
+
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND` (0.6.3)
 
 An explicit single-GPU cuFFT provider for C2C, R2C, and C2R transforms:
