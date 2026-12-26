@@ -396,6 +396,14 @@ _ROUTES = MappingProxyType({
                            "cpu_cuda_f32_f64_vulkan_f32", "nan_maps_to_infinity", "disjoint_output",
                            "first_output_element", "prepared_owner_scratch", "no_automatic_ad")),
     ),
+    "segmented_match": (
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_segmented_match",), _ALL,
+            ("fixed_scalar_i32_ndarrays", "mutable_i32_offsets", "independent_input_extents",
+             "unique_within_group", "bidirectional_indices", "device_status", "disjoint_bindings",
+             "no_automatic_ad"),
+        ),
+    ),
 })
 
 

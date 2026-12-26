@@ -551,6 +551,24 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_segmented_match(
+        self, previous_ids, previous_offsets, current_ids, current_offsets, current_to_previous,
+        previous_to_current, status, *, previous_extent, current_extent
+    ):
+        """Match stable IDs within each group using the algorithms.device_segmented_match contract.
+
+        Replay reads both active lists and replaces both maps. Check status
+        before updating caller-owned history.
+        """
+        from taichi_forge.graph._operators._device_segmented_match import DeviceSegmentedMatchNode
+
+        return self._append_native(
+            DeviceSegmentedMatchNode(
+                previous_ids, previous_offsets, current_ids, current_offsets, current_to_previous,
+                previous_to_current, status, previous_extent, current_extent
+            )
+        )
+
     def device_segmented_topk(
         self, scores, offsets, indices, output_offsets, output_extent, status, *, extent, k, largest=False
     ):

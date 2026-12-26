@@ -2379,6 +2379,70 @@ Run `python -m taichi_forge.examples.graph.device_segmented_topk --arch cpu --ar
 for a complete graph using stable buckets, expansion, selection, tag lookup
 and segmented tag sums. Add `--largest` to reverse the score order.
 
+### Match records across frames by group and ID
+
+Use `ti.algorithms.device_segmented_match` or `builder.device_segmented_match`
+with the same arguments on CPU, CUDA or Vulkan. Match a pair of unsorted
+lists by group position and caller-supplied stable i32 record ID. Keep the
+same group order across frames. An ID must be unique within its group in
+each frame. It may occur in multiple groups. A slot or rank can change
+after reordering. If a point has several records, give them distinct
+stable IDs within that group.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+def put(values):
+    buf = ti.ndarray(ti.i32, len(values))
+    buf.from_numpy(np.array(values, np.int32))
+    return buf
+
+prev, curr = ti.DeviceExtent(5).set(5), ti.DeviceExtent(5).set(5)
+old_ids, old_bounds = put([40, 10, 20, 40, 70]), put([0, 2, 4, 4, 5])
+new_ids, new_bounds = put([10, 50, 40, 40, 70]), put([0, 3, 4, 5, 5])
+to_old, to_new, status = (ti.ndarray(ti.i32, n) for n in (5, 5, 1))
+ti.algorithms.device_segmented_match(
+    old_ids, old_bounds, new_ids, new_bounds, to_old, to_new, status,
+    previous_extent=prev, current_extent=curr,
+)
+```
+
+`to_old` is `[1, -1, 0, 3, -1]` in current order. `to_new` is
+`[2, 0, -1, 3, -1]` in previous order. Each entry is a global zero-based
+index into the other list. The two occurrences of ID 40 match within their
+own groups. ID 70 leaves one group and enters another as a new record.
+
+* Use disjoint one-dimensional scalar i32 ndarrays, including the two
+  extent states. Input capacities P and C are independently positive.
+  The previous IDs and `to_new` have length P. Current IDs and `to_old` have
+  length C. Both offset arrays have G+1 entries for G positive groups.
+  Lengths fit i32. Each set of boundaries starts at zero, never decreases and
+  ends at that list's active count. Empty groups use repeated boundaries.
+* The operation preserves both inputs and ignores their inactive tails.
+  All i32 IDs are legal, including −1. In a map, −1 marks a miss or unused
+  tail. Test the one-element status before treating a miss as an entry or exit.
+  Zero means success, including one or both lists empty. Code 1 means an
+  invalid count or upstream overflow, 2 invalid boundaries, 3 a duplicate
+  within a previous group and 4 a duplicate within a current group.
+  Any error fills both maps with −1. Replay with valid inputs to recover.
+* Store history separately. On success, gather only nonnegative indices in
+  the current prefix, initialize new records and finish all reads of old
+  history before saving the new frame. On failure, leave history untouched.
+  For AOT name retained arrays and both extent states in `source_bindings`.
+  Keep buffers alive through completion and wait before host reuse.
+* One device writer compares records within each group. For active group
+  sizes p and c, validation and matching cost O(p² + c² + pc) per group,
+  plus linear boundary checks and map initialization. Prefer small groups.
+  Output storage is O(P+C), independent of the ID range. No additional
+  workspace or automatic differentiation is provided.
+
+Run `python -m taichi_forge.examples.graph.device_segmented_match --arch cpu --archive history.tcm`
+to bucket current IDs, transfer state, process exits and consume the updated
+history on a later replay. Choose `cuda` or `vulkan` for a GPU.
+
 ### Device worklists
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

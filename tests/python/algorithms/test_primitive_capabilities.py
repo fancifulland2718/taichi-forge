@@ -29,6 +29,7 @@ _FAMILIES = (
     "grouped_reduce",
     "check",
     "metric",
+    "segmented_match",
 )
 
 
@@ -155,6 +156,13 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert tensor_sort.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_prepared_record_sort", "raw_payload_bits", "no_automatic_ad"} <= set(tensor_sort.constraints)
         segmented = ti.algorithms.primitive_capability("segmented_reduce").aot_routes
+        match = ti.algorithms.primitive_capability("device_segmented_match")
+        assert match.name == "segmented_match" and match.dtypes == ("i32",)
+        route, = match.aot_routes
+        assert route.entry_point == "aot.Module.add_execution_plan"
+        assert route.forms == ("graph.GraphBuilder.device_segmented_match",)
+        assert route.backends == ("cpu", "cuda", "vulkan")
+        assert {"independent_input_extents", "unique_within_group", "bidirectional_indices"} <= set(route.constraints)
         topk = next(r for r in segmented if r.forms == ("graph.GraphBuilder.device_segmented_topk",))
         assert topk.entry_point == "aot.Module.add_execution_plan"
         assert topk.backends == ("cpu", "cuda", "vulkan")

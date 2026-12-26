@@ -1955,6 +1955,56 @@ ti.algorithms.device_segmented_topk(
 运行 `python -m taichi_forge.examples.graph.device_segmented_topk --arch cpu --archive select.tcm`，
 可查看稳定分桶、展开、选取、回查标签及按段求和的完整示例。加 `--largest` 可反向选取。
 
+### 按组和记录 ID 跨帧匹配
+
+CPU、CUDA、Vulkan 上的 `ti.algorithms.device_segmented_match` 和
+`builder.device_segmented_match` 参数相同。两份列表按组序号和调用方提供的稳定 i32 记录 ID
+匹配，无需组内排序。组序保持一致，每帧组内 ID 唯一，跨组可重复。重排会改变下标或排名。
+若一个点在同组内产生多条记录，须为每条记录提供可跨帧识别的独立 ID。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+
+def put(values):
+    buf = ti.ndarray(ti.i32, len(values))
+    buf.from_numpy(np.array(values, np.int32))
+    return buf
+
+prev, curr = ti.DeviceExtent(5).set(5), ti.DeviceExtent(5).set(5)
+old_ids, old_bounds = put([40, 10, 20, 40, 70]), put([0, 2, 4, 4, 5])
+new_ids, new_bounds = put([10, 50, 40, 40, 70]), put([0, 3, 4, 5, 5])
+to_old, to_new, status = (ti.ndarray(ti.i32, n) for n in (5, 5, 1))
+ti.algorithms.device_segmented_match(
+    old_ids, old_bounds, new_ids, new_bounds, to_old, to_new, status,
+    previous_extent=prev, current_extent=curr,
+)
+```
+
+按当前顺序查询前帧，`to_old` 为 `[1, -1, 0, 3, -1]`。按前帧顺序查询当前帧，
+`to_new` 为 `[2, 0, -1, 3, -1]`。两者给出对侧完整列表的零基下标。
+两个 40 分别取本组历史。70 迁组，旧组视为退出，新组视为新增。
+
+* 所有数组均为一维标量 i32 ndarray，包括两个长度状态，各自独占存储。前帧与当前容量 P 和 C
+  独立且为正。前帧 ID 与 `to_new` 长 P，当前 ID 与 `to_old` 长 C。组数 G 为正，
+  两个偏移数组均长 G+1，长度须能用 i32 表示。各侧边界从 0 开始，单调不减，
+  末端等于本侧有效长度。重复边界表示空组。
+* 保留两侧输入，忽略无效尾部。ID 允许全部 i32 值，包括 −1。映射中的 −1 表示未命中或无效尾部。
+  先读取长度为 1 的状态数组，再判断新增或退出。0 为成功，包括单侧或两侧为空。
+  1 为任一侧长度异常或上游溢出，2 为边界非法，3 为前帧组内重复，4 为当前帧组内重复。
+  失败时两张映射全部填 −1，合法重放可恢复。
+* 历史由调用方独立保存。成功后仅在当前有效前缀内使用非负下标查历史，新增项取初值。
+  完成全部旧历史读取后再保存新帧，失败时保留上次有效历史。导出 AOT 时用
+  `source_bindings` 命名固定数组及两个长度状态。保持缓冲区存活，提交完成后再从主机复用。
+* 该实现由一个设备写入者逐组比较。若某组两侧有效条数为 p 和 c，组内校验与匹配耗时
+  O(p² + c² + pc)，另有线性边界检查和映射初始化，适合小组。两张映射共占 O(P+C) 空间，
+  与 ID 范围无关，无需额外工作区。不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_segmented_match --arch cpu --archive history.tcm`
+可查看稳定分桶、状态迁移、退出处理及下一帧消费更新结果的完整示例。也可选 `cuda` 或 `vulkan`。
+
 ### Device worklist
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

@@ -1366,6 +1366,34 @@ _CAPABILITIES = {
         fallback="none_clear_rejection",
         layouts=_SCALAR_LAYOUTS,
     ),
+    "segmented_match": _capability(
+        "segmented_match",
+        entry_points=("device_segmented_match",),
+        dtypes=("i32",),
+        storages=("ndarray",),
+        layouts=("contiguous",),
+        operands=tuple(
+            _operand(name, access, ("i32",), ("ndarray",), layouts=("contiguous",), constraints=(constraint,))
+            for name, access, constraint in (
+                ("previous_ids", "read", "unique_within_group"),
+                ("previous_offsets", "read", "num_groups_plus_one"),
+                ("current_ids", "read", "unique_within_group"),
+                ("current_offsets", "read", "num_groups_plus_one"),
+                ("current_to_previous", "write", "current_capacity"),
+                ("previous_to_current", "write", "previous_capacity"),
+                ("status", "write", "length_one"),
+                ("previous_extent", "read", "device_extent"),
+                ("current_extent", "read", "device_extent"),
+            )
+        ),
+        methods=(_method("kernel", implementation="kernel"),),
+        stability="preserve_input_order",
+        determinism="deterministic",
+        atomic_order_dependent="never",
+        ad=_ad_none(),
+        workspace="none",
+        fallback="none_clear_rejection",
+    ),
 }
 
 _CAPABILITIES = MappingProxyType(_CAPABILITIES)
