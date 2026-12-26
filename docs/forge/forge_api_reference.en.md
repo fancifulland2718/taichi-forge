@@ -2489,6 +2489,59 @@ or select `cuda` or `vulkan`. On the second frame, four active keys yield
 three valid indices [3, 0, 2], point IDs [502, 101, 208] and group weight sums
 [0, 0, −2, 3].
 
+### Reduce mutable device segments and locate extrema
+
+Use `ti.algorithms.device_segmented_reduce` or `builder.device_segmented_reduce`
+with the same arguments on CPU, CUDA or Vulkan. Each invocation reads the
+current device length and boundaries. Output length fixes the number of groups.
+
+```python
+# The producer supplies seven values, five offsets and a ti.DeviceExtent(7).
+sums, peaks = ti.ndarray(ti.f32, 4), ti.ndarray(ti.f32, 4)
+slots = ti.ndarray(ti.i32, 4)
+sum_status, max_status = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.algorithms.device_segmented_reduce(values, offsets, sums, sum_status, extent=extent)
+ti.algorithms.device_segmented_reduce(
+    values, offsets, peaks, max_status, extent=extent, op="max", indices=slots
+)
+```
+
+Use disjoint 1D scalar arrays within each reduction. The input length equals the
+positive capacity. Input and output share an i32, u32, i64, u64, f32 or f64
+dtype. Capacity and the number of groups plus one must each fit i32. On Vulkan,
+64-bit integers need shaderInt64 and f64 arrays need both shaderInt64 and
+shaderFloat64. Declare both for f64 export with
+`ti.aot.Module(caps=["spirv_has_int64", "spirv_has_float64"])`. Name fixed
+buffers including `extent.state` in `source_bindings`. Keep them alive until
+the completion ticket finishes.
+
+Supply one more i32 offset than groups, nondecreasing from zero through the
+active count. Equal adjacent offsets give an empty group. For a single group
+publish `[0, n]`. Sums visit each segment in input order. Integers wrap at
+element width and floating results need not be bitwise equal across devices.
+For `op="min"` or `"max"`, numbers take priority over NaNs and negative zero
+sorts below positive zero. Optional i32 `indices` has the output shape and
+stores the smallest global input index on ties. All-NaN extrema give NaN and −1.
+
+Check `status[0]` on device. Zero means success, 1 means an invalid count or
+upstream overflow, and 2 means malformed offsets. The whole partition is
+checked before reading values by offset. On failure every group gets the
+empty result. Empty sums are zero. Empty extrema give NaN for floats or the
+upper (min) or lower (max) integer bound, with index −1. The operation leaves
+all inputs unchanged. The producer must publish a fresh count and overflow
+flag for recovery.
+
+The [bucket example](../../python/taichi_forge/examples/graph/device_segmented_reduce.py)
+changes the request from 7 to 4. The second frame gives sums [0, 0, −2, 3]
+and slots [−1, −1, 0, 1]. On success, map each nonnegative slot through
+`points[order[slot]]` to get point IDs [−1, −1, 502, 101]. Equal weights select
+the earlier slot. Run
+`python -m taichi_forge.examples.graph.device_segmented_reduce --arch cpu --archive buckets.tcm`
+and pass `cpu buckets.tcm` to the
+[Runtime consumer](../../tests/python/aot/algorithms/aot_device_segmented_reduce_probe.py).
+Export separately for each backend. The current implementation uses one device
+thread per reduction and has no large-batch throughput guarantee.
+
 ### Segment sums from mutable device offsets
 
 Use `ti.algorithms.device_segmented_scan` or

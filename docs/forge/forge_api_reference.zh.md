@@ -2050,6 +2050,49 @@ CPU、CUDA、Vulkan 上使用单个设备写入者，复用边界数组作游标
 也可选 `cuda` 或 `vulkan`。第二帧有四个活跃键，实际入桶三个，原下标 [3, 0, 2]，
 点 ID [502, 101, 208]，逐组权重和 [0, 0, −2, 3]。
 
+### 用设备端可变边界归约并定位极值
+
+普通入口 `ti.algorithms.device_segmented_reduce` 与
+`builder.device_segmented_reduce` 接受相同参数。CPU、CUDA 和 Vulkan 都能直接
+使用上游写入的长度和分段边界。每次调用读取当前数据，组数由输出长度固定。
+
+```python
+# values 有 7 项，offsets 有 5 项，extent 是上游发布的 ti.DeviceExtent(7)。
+sums, peaks = ti.ndarray(ti.f32, 4), ti.ndarray(ti.f32, 4)
+slots = ti.ndarray(ti.i32, 4)
+sum_status, max_status = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.algorithms.device_segmented_reduce(values, offsets, sums, sum_status, extent=extent)
+ti.algorithms.device_segmented_reduce(
+    values, offsets, peaks, max_status, extent=extent, op="max", indices=slots
+)
+```
+
+每次归约使用互不重叠的一维标量数组。输入长度与正容量一致，输入与输出同为
+i32、u32、i64、u64、f32 或 f64。容量、组数加一均须能用 i32 表示。
+Vulkan 的 64 位整数需要 shaderInt64，f64 数组还需要 shaderFloat64。
+导出 f64 图时在 `ti.aot.Module(caps=["spirv_has_int64", "spirv_has_float64"])`
+中声明两项能力。固定数组通过 `source_bindings` 命名，包含 `extent.state`。
+目标端应保留各数组直到完成票据返回。
+
+偏移为 i32，长度是组数加一，从零开始，单调不减，末项等于有效长度。
+相邻边界相同表示空段。只用一组时发布 `[0, n]`。每个段内按输入顺序相加，
+整数按位宽回绕，浮点不保证跨设备逐位相同。极值支持 `op="min"` 或 `"max"`，
+优先选数值，负零小于正零，并列时取最小的全局输入下标。可选的 i32 数组
+`indices` 与输出等长。全 NaN 浮点段的极值为 NaN，下标为 −1。
+
+先检查设备上的 `status[0]`。0 为成功，1 为长度非法或上游溢出，2 为边界非法。
+检查整帧通过后才按偏移读取输入。失败时所有组都写入空段结果。空段和为 0，
+浮点极值为 NaN，整数取最小值时写类型上界、取最大值时写类型下界，下标为 −1。
+归约不会修改输入或清除上游溢出，生产者须为新帧重新发布有效长度和状态。
+
+[分桶和归约示例](../../python/taichi_forge/examples/graph/device_segmented_reduce.py)
+将请求从 7 改为 4，第二帧组和为 [0, 0, −2, 3]，获选槽位为 [−1, −1, 0, 1]。
+下游仅在成功且槽位非负时通过 `points[order[slot]]` 读取点 ID，得到
+[−1, −1, 502, 101]。两项同权时保留靠前的槽位。
+运行 `python -m taichi_forge.examples.graph.device_segmented_reduce --arch cpu --archive buckets.tcm`，
+再用[独立消费脚本](../../tests/python/aot/algorithms/aot_device_segmented_reduce_probe.py)
+传入 `cpu buckets.tcm`。其他后端分别导出对应归档。当前实现由一个设备线程完成每次归约，未针对大规模吞吐调优。
+
 ### 根据设备端可变边界计算段内前缀和
 
 普通调用 `ti.algorithms.device_segmented_scan` 和
