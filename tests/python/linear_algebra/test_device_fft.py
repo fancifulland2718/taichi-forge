@@ -38,7 +38,8 @@ def _run_cases(cases, workspace_shape, **options):
                 np.testing.assert_allclose(result, expected, rtol=2e-5, atol=2e-5, equal_nan=True)
                 if options.get("transform") == "r2c":
                     rank = options.get("spatial_rank", 1)
-                    for j in (0, -1):
+                    boundaries = (0, -1) if workspace_shape[-2] % 2 == 0 else (0,)
+                    for j in boundaries:
                         plane = result[..., j, 0] + 1j * result[..., j, 1]
                         partner = plane
                         for axis in range(1 - rank, 0):
@@ -49,7 +50,7 @@ def _run_cases(cases, workspace_shape, **options):
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_device_fft():
     rng = np.random.default_rng(67)
-    for shape in ((2,), (8,), (1, 16), (3, 512)):
+    for shape in ((2,), (8,), (9,), (1, 16), (2, 30), (3, 512)):
         n = shape[-1]
         work = (*shape, 2)
         x = rng.uniform(-1, 1, shape).astype(np.float32)
@@ -87,8 +88,8 @@ def test_device_fft_contract():
         for args in ((src, src, work), (src, dst, src), (src, dst, dst)):
             with pytest.raises(ValueError, match="alias"):
                 fft(*args)
-        for shape in ((1, 2), (7, 2), (2, 4), (16,), (1, 1, 8, 2)):
-            with pytest.raises(ValueError, match="workspace|power"):
+        for shape in ((1, 2), (11, 2), (2, 4), (16,), (1, 1, 8, 2)):
+            with pytest.raises(ValueError, match="workspace|at least|prime factors"):
                 fft(src, dst, _buf(*shape))
         for left, right, kind in (
             (_buf(1, 8, 2), dst, "c2c"),
@@ -96,6 +97,8 @@ def test_device_fft_contract():
             (_buf(8), _buf(4, 2), "r2c"),
             (_buf(8), _buf(8, 2), "r2c"),
             (_buf(5, 2), _buf(7), "c2r"),
+            (_buf(5, 2), _buf(9), "c2r"),
+            (_buf(9), _buf(5, 2), "r2c"),
             (_buf(2, 5), _buf(8), "c2r"),
         ):
             with pytest.raises(ValueError, match="shapes"):
@@ -132,16 +135,18 @@ def test_device_fft_contract():
         ((16, 2), {}),
         ((8, 2), dict(transform="r2c")),
         ((8, 2), dict(transform="c2r")),
+        ((9, 2), dict(transform="r2c")),
+        ((9, 2), dict(transform="c2r")),
     ):
         kind = options.get("transform")
         a, b = (_buf(*shape) for _ in range(2))
         if kind == "r2c":
-            a, b = _buf(8), _buf(5, 2)
+            a, b = _buf(shape[0]), _buf(5, 2)
         if kind == "c2r":
-            a, b = _buf(5, 2), _buf(8)
+            a, b = _buf(5, 2), _buf(shape[0])
         with closing(ti.graph.GraphBuilder().device_fft(a, b, _buf(*shape), **options).compile()) as graph:
             plans.add(graph._spec.nodes[0].executable.graph_physical_plan_id)
-    assert len(plans) == 8
+    assert len(plans) == 10
     frozen = ti.graph.GraphBuilder().device_fft(src, dst, work).freeze()
     ti.reset()
     ti.init(arch=ti.cpu, offline_cache=False)
@@ -154,7 +159,15 @@ def test_device_fft_contract():
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_device_fft_nd():
     rng = np.random.default_rng(108)
-    for shape, rank in (((4, 8), 2), ((2, 8, 4), 2), ((2, 4, 8), 3), ((2, 4, 8, 16), 3)):
+    for shape, rank in (
+        ((4, 8), 2),
+        ((2, 8, 4), 2),
+        ((2, 4, 8), 3),
+        ((2, 4, 8, 16), 3),
+        ((2, 15, 21), 2),
+        ((5, 6), 2),
+        ((2, 2, 3, 7), 3),
+    ):
         axes = tuple(range(-rank, 0))
         volume = int(np.prod(shape[-rank:]))
         work = (*shape, 2)
@@ -226,8 +239,8 @@ def test_device_fft_rank_contract():
         for rank in (0, 4, 1.0, True, None):
             with pytest.raises(ValueError, match="spatial_rank"):
                 fft(_buf(4, 8, 2), _buf(4, 8, 2), _buf(4, 8, 2), spatial_rank=rank)
-        for shape, rank in (((4, 8, 2), 3), ((1, 4, 8, 2), 3), ((2, 3, 8, 2), 2), ((2, 2, 4, 8, 2), 2)):
-            with pytest.raises(ValueError, match="workspace|power"):
+        for shape, rank in (((4, 8, 2), 3), ((1, 4, 8, 2), 3), ((2, 33, 8, 2), 2), ((2, 2, 4, 8, 2), 2)):
+            with pytest.raises(ValueError, match="workspace|at least|prime factors"):
                 fft(_buf(*shape), _buf(*shape), _buf(*shape), spatial_rank=rank)
         with pytest.raises(ValueError, match="shapes"):
             fft(_buf(4, 8), _buf(3, 8, 2), _buf(4, 8, 2), transform="r2c", spatial_rank=2)
@@ -241,3 +254,36 @@ def test_device_fft_rank_contract():
             with closing(ti.graph.GraphBuilder().device_fft(*args, spatial_rank=rank).compile()) as graph:
                 identifiers.add(graph._spec.nodes[0].executable.graph_physical_plan_id)
         assert len(identifiers) == 2
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_fft_odd_boundary():
+    # The two half-spectra have identical shape. Only the even transform
+    # treats the last pair as a self-conjugate Nyquist component.
+    half = np.zeros((2, 5, 2), np.float32)
+    half[0, -1, 1] = 1
+    half[1, 0, 0] = 2
+    for n in (8, 9):
+        expected = np.fft.irfft(half[..., 0] + 1j * half[..., 1], n=n)
+        if n == 8:
+            expected[0] = np.nan
+        _run_cases([(half, expected)], (2, n, 2), transform="c2r", output_scale=1 / n)
+
+    # Odd outer extents still require pairing at zero. On the last
+    # stored plane a single arbitrary complex value is legal.
+    spectrum = np.zeros((2, 5, 4, 2), np.float32)
+    spectrum[:, 1, 0] = [2, 1]
+    spectrum[:, 4, 0] = [2, -1]
+    spectrum[0, 1, 3] = [1, -3]
+    x = np.fft.irfftn(spectrum[..., 0] + 1j * spectrum[..., 1], s=(5, 7), axes=(-2, -1))
+    bad = spectrum.copy()
+    bad[0, 4, 0, 1] = 0.0
+    invalid = x.copy()
+    invalid[0] = np.nan
+    _run_cases(
+        [(spectrum, x), (bad, invalid), (spectrum, x)],
+        (2, 5, 7, 2),
+        spatial_rank=2,
+        transform="c2r",
+        output_scale=1 / 35,
+    )

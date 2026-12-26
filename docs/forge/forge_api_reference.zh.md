@@ -1147,7 +1147,7 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 
 `ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
 和 `ti.graph.GraphBuilder.device_fft` 使用相同参数。在当前 CPU、CUDA 或 Vulkan
-设备上执行基 2 快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
+设备上执行混合基快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
 `CufftPlan1D` 和 `VulkanFftPlan` 仍按各自的约定工作。
 
 ```python
@@ -1155,34 +1155,39 @@ import numpy as np
 import taichi_forge as ti
 
 ti.init(arch=ti.cpu, enable_fallback=False)
-x = ti.ndarray(ti.f32, 8)
-y = ti.ndarray(ti.f32, 8)
-bins = ti.ndarray(ti.f32, (5, 2))
-work = ti.ndarray(ti.f32, (8, 2))
-x.from_numpy(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.float32))
+samples = np.array([0, 1, 0, 0, 0, 0, 0, 0, 0], np.float32)
+n = len(samples)
+x, y = (ti.ndarray(ti.f32, n) for _ in range(2))
+bins = ti.ndarray(ti.f32, (n // 2 + 1, 2))
+work = ti.ndarray(ti.f32, (n, 2))
+x.from_numpy(samples)
 ti.linalg.device_fft(x, bins, work, transform="r2c")
-ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / 8)
+ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / n)
 ti.sync()
-print(bins.to_numpy()[2], y.to_numpy())
+print(bins.to_numpy()[-1], y.to_numpy())
 ```
 
-正变换第 2 个频点（从 0 起）为 [0, −1]，逆变换还原位置 1 的单位脉冲。
+长度 9 的最后一个频点 k = 4 约为 [−0.93969, −0.34202]。将 samples 改成
+长度 8 的同位置脉冲，该频点为 [−1, 0]。两种半谱均有 5 个复数，原长由
+全尺寸工作区和实数信号的形状确定。逆变换均还原位置 1 的单位脉冲。
 正变换用负号，逆变换用正号，默认均不归一化。输出乘 `output_scale`，
 该值须为零或能舍入到有限正规 f32。往返时在任一方向乘一次 1/N。
 
 | transform | direction | src | dst |
 |---|---|---|---|
 | `c2c` | 默认 `forward`，可选 `inverse` | (N, 2) | (N, 2) |
-| `r2c` | 仅 `forward` | (N,) | (N/2+1, 2) |
-| `c2r` | 仅 `inverse` | (N/2+1, 2) | (N,) |
+| `r2c` | 仅 `forward` | (N,) | (N//2+1, 2) |
+| `c2r` | 仅 `inverse` | (N//2+1, 2) | (N,) |
 
-* N 为不小于 2 的二次幂，workspace 为 (N, 2)。批量处理时三个数组都加上
+* N 须不小于 2，质因子只能是 2、3、5、7，允许重复。其他长度报错。
+  workspace 为 (N, 2)。批量处理时三个数组都加上
   相同的正批次维 B，例如实数输入 (B, N)，全谱工作区 (B, N, 2)。各批独立。
   使用互不重叠的紧凑 f32 标量 ndarray，末轴复数对为实部、虚部。工作区
   占 8BN 字节，限制在有符号 32 位字节范围内。不会自动补齐或截断。
-* 输入须有限。实信号的负频率由正频率共轭得到。DC 和 Nyquist（0 和 N/2）
-  自共轭，R2C 返回的这两项虚部为零。处理半谱时须保持此条件。C2R 遇到
-  任一端点虚部非零时，对应批次的全部实数输出为 NaN。所有变换均保留输入。
+* 输入须有限。实信号的负频率由正频率共轭得到。DC 自共轭。
+  只有偶数 N 才有自共轭的 Nyquist 频点 N/2。这些点的虚部须为零，否则
+  C2R 对应批次的输出全为 NaN。奇数长度最后一个频点可以有非零虚部。
+  所有变换均保留输入。
 * 每次调用都先重写工作区，然后按级执行蝶形运算，工作量为 O(BN log N)。
   形状、方向和缩放在录制时确定。按依赖顺序复用工作区，并发执行须另备工作区。
   在提交完成前保留缓冲区，等完成后再从主机读取、修改或释放。运行时重置后
@@ -1203,8 +1208,8 @@ Vulkan 的执行统计可能显示 `ordinary_fallback`，此时用户内核仍�
 
 `ti.linalg.device_fft` 和 `GraphBuilder.device_fft` 都接受 `spatial_rank`。
 默认 1 沿用上述一维布局。对同一个 (4, 8) 实数数组，默认执行四次长度为 8
-的变换，指定 2 才执行一次二维变换。用 3 选择三维变换。各空间轴独立做基 2
-蝶形运算，每轴长度均须为不小于 2 的二次幂。仍可在全部数组前加一个批次轴。
+的变换，指定 2 才执行一次二维变换。用 3 选择三维变换。各空间轴独立分解，
+每轴长度均须不小于 2，质因子限于 2、3、5、7。仍可在全部数组前加一个批次轴。
 
 ```python
 import numpy as np
@@ -1229,16 +1234,16 @@ print(bins.to_numpy()[[1, 3, 1], [0, 0, 4]], y[1, 7])
 
 | spatial_rank | 实数信号 | 全复数信号及工作区 | 实数半谱 |
 |---|---|---|---|
-| 2 | (H, W) | (H, W, 2) | (H, W/2+1, 2) |
-| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W/2+1, 2) |
+| 2 | (H, W) | (H, W, 2) | (H, W//2+1, 2) |
+| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W//2+1, 2) |
 
 * 只压缩末空间轴。C2C 正逆均用全复数形状。设 P 为每个网格的空间点数，
   往返只乘一次 1/P，批次不计入。工作区占 8BP 字节，仍限有符号 32 位字节
   范围。空间维数是计划的一部分，绑定、寿命及数组隔离约定与一维相同。
 * 输入须有限。C2R 在工作区补齐负频率时对全部空间坐标同时取负并按各轴
-  长度取模，然后取复共轭。末轴频率为 0 和 W/2 的两个面上，镜像点也在
-  已存储范围。R2C 在这两个面上输出精确共轭对。
-* 所有轴都处于 0 或各自半长的点必须为实数，虚部允许正负零。其他共轭对
+  长度取模，然后取复共轭。在末轴零频面以及偶数 W 的 W/2 面上，
+  镜像点也在已存储范围。R2C 在这些面上输出精确共轭对。
+* 所有轴都处于 0 或各自半长（仅偶数轴）的点必须为实数，虚部允许正负零。其他共轭对
   按分量比较实部和实部、虚部和对方虚部的相反数。允许的绝对差为
   `1e-5 * max(1, abs(a), abs(b))`。容差内保留输入并取逆变换的实部。
   边界非有限、配对超差或自共轭点虚部非零会使该批次输出全为 NaN。
@@ -1248,6 +1253,11 @@ print(bins.to_numpy()[[1, 3, 1], [0, 0, 4]], y[1, 7])
 查看两个 2×4×8 体网格的周期滤波。设备内核更换频响，将沿每轴平移一格的信号
 加权叠加到原信号，再对单位脉冲目标求残差。第一批三帧原点残差依次为
 −1、1、−1.5。可将归档选项换成 `--eager`，或分别为 `cuda` 和 `vulkan` 导出。
+
+运行 `python -m taichi_forge.examples.graph.device_fft_nd --plane --arch cpu --archive plane.tcm`
+切换到两个 15×21 平面。半谱形状为 (2, 15, 11, 2)，逆变换乘 1/315。
+设备频响将 (14, 20) 的单位脉冲沿两轴平移一格，增益从 2 改为 −0.5 时，
+原点的回绕项随之从 2 变为 −0.5。补到 16×32 再截断会改变周期。
 
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND`（0.6.3）
 

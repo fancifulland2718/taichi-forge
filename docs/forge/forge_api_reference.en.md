@@ -1430,7 +1430,7 @@ Measure the complete rendering/query-consumer window rather than assuming a spee
 
 `ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
 and `ti.graph.GraphBuilder.device_fft` take the same arguments. They run a
-radix-2 FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
+mixed-radix FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
 or VkFFT. The existing `record_fft`, `CufftPlan1D` and `VulkanFftPlan` APIs keep
 their own contracts and provider selection.
 
@@ -1439,18 +1439,22 @@ import numpy as np
 import taichi_forge as ti
 
 ti.init(arch=ti.cpu, enable_fallback=False)
-x = ti.ndarray(ti.f32, 8)
-y = ti.ndarray(ti.f32, 8)
-bins = ti.ndarray(ti.f32, (5, 2))
-work = ti.ndarray(ti.f32, (8, 2))
-x.from_numpy(np.array([0, 1, 0, 0, 0, 0, 0, 0], np.float32))
+samples = np.array([0, 1, 0, 0, 0, 0, 0, 0, 0], np.float32)
+n = len(samples)
+x, y = (ti.ndarray(ti.f32, n) for _ in range(2))
+bins = ti.ndarray(ti.f32, (n // 2 + 1, 2))
+work = ti.ndarray(ti.f32, (n, 2))
+x.from_numpy(samples)
 ti.linalg.device_fft(x, bins, work, transform="r2c")
-ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / 8)
+ti.linalg.device_fft(bins, y, work, transform="c2r", output_scale=1 / n)
 ti.sync()
-print(bins.to_numpy()[2], y.to_numpy())
+print(bins.to_numpy()[-1], y.to_numpy())
 ```
 
-Bin 2 (zero-based) is [0, −1]. The inverse recovers a unit pulse at index 1.
+The final bin k = 4 is approximately [−0.93969, −0.34202]. Shorten the input
+to eight samples with the same impulse and this bin becomes [−1, 0]. Both
+half-spectra have five pairs. The workspace and real signal shapes determine
+the original length. Both inverses recover a unit pulse at index 1.
 The forward exponent has a negative sign, the inverse a positive sign. Both
 are unnormalized by default. Each output is multiplied by `output_scale`,
 which must be zero or round to a finite normal f32. For a round trip, scale
@@ -1459,20 +1463,20 @@ one direction by 1/N.
 | transform | direction | src | dst |
 |---|---|---|---|
 | `c2c` | `forward` (default) or `inverse` | (N, 2) | (N, 2) |
-| `r2c` | `forward` only | (N,) | (N/2+1, 2) |
-| `c2r` | `inverse` only | (N/2+1, 2) | (N,) |
+| `r2c` | `forward` only | (N,) | (N//2+1, 2) |
+| `c2r` | `inverse` only | (N//2+1, 2) | (N,) |
 
-* Use a power of two N >= 2 and workspace of shape (N, 2). For independent
+* Use N >= 2 with prime factors drawn from 2, 3, 5 and 7, including repeats.
+  Other lengths raise an error. Use workspace of shape (N, 2). For independent
   batches, prepend the same positive B to all three shapes, e.g. real input
   (B, N) and workspace (B, N, 2). Supply disjoint compact f32 scalar ndarrays.
   Pairs store the real component first. Workspace occupies 8BN bytes within
   the signed 32-bit byte range. The transform never pads or truncates.
 * Use finite inputs. For real signals, negative frequencies are the conjugates
-  of positive frequencies. DC and Nyquist (0 and N/2) are self-conjugate.
-  R2C returns zero imaginary components at both endpoints. Preserve these
-  zeros when editing the half-spectrum. C2R returns NaNs throughout a batch
-  member if either endpoint has a nonzero imaginary component. All transforms
-  preserve their input.
+  of positive frequencies. DC is self-conjugate. Only even N has a
+  self-conjugate Nyquist bin at N/2. A nonzero imaginary part at either
+  self-conjugate bin makes the C2R output NaN throughout that batch member.
+  The last bin for odd N may be complex. All transforms preserve their input.
 * Each call overwrites scratch before the butterfly stages. Work is
   O(BN log N). Recording fixes the shapes, direction and scale. Reuse scratch
   in execution order and use separate workspaces for concurrent transforms.
@@ -1497,8 +1501,8 @@ Recheck the printed paths if segmentation or single-dispatch recording changes.
 Both `ti.linalg.device_fft` and `GraphBuilder.device_fft` accept `spatial_rank`.
 The default 1 preserves the 1D layouts above. For a real array of shape (4, 8)
 it computes four independent length-8 transforms. Select 2 for a single 2D
-transform, or 3 for volume data. Each spatial axis has its own radix-2
-butterfly stages and must have power-of-two length >= 2. An optional leading
+transform, or 3 for volume data. Each spatial axis has its own butterfly stages.
+Its length must be >= 2 with prime factors drawn from 2, 3, 5 and 7. A leading
 batch axis is allowed on all arrays.
 
 ```python
@@ -1525,8 +1529,8 @@ boundary planes would lose this phase information.
 
 | spatial_rank | Real signal | Full complex signal and workspace | Half-spectrum |
 |---|---|---|---|
-| 2 | (H, W) | (H, W, 2) | (H, W/2+1, 2) |
-| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W/2+1, 2) |
+| 2 | (H, W) | (H, W, 2) | (H, W//2+1, 2) |
+| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W//2+1, 2) |
 
 * Only the last spatial axis is compressed. C2C uses full complex shapes in
   both directions. For P spatial points per grid, apply 1/P once for a round
@@ -1535,9 +1539,9 @@ boundary planes would lose this phase information.
   lifetime and disjointness rules still apply.
 * Use finite input. To reconstruct omitted frequencies in scratch, C2R negates
   all spatial coordinates modulo their respective extents and conjugates the
-  result. On the planes at last-axis frequencies 0 and W/2, both partners
-  are stored. R2C emits exact conjugate pairs there.
-* Points where every axis is at zero or half its length must be real, with
+  result. Both partners are stored at last-axis frequency zero and, only for
+  even W, W/2. R2C emits exact conjugate pairs on these planes.
+* Points where every axis is at zero or half its even length must be real, with
   either sign of imaginary zero. For other pairs compare the real components
   and the imaginary components with one sign reversed. The allowed difference
   is `1e-5 * max(1, abs(a), abs(b))` per component. Within tolerance, C2R
@@ -1551,6 +1555,13 @@ adds a weighted copy shifted by one cell on each axis, then compute a residual
 against a unit impulse. The first volume's residual at the origin changes from
 −1 to 1 to −1.5. Replace the archive option with `--eager` or export separately
 for `cuda` and `vulkan`.
+
+Run `python -m taichi_forge.examples.graph.device_fft_nd --plane --arch cpu --archive plane.tcm`
+for two 15×21 planes. The half-spectrum has shape (2, 15, 11, 2) and the
+inverse scale is 1/315. The device response shifts an impulse at (14, 20)
+one cell along each axis. The wrapped contribution at the origin changes
+from 2 to −0.5 when the gain changes. Padding to 16×32 and cropping would
+change the period.
 
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND` (0.6.3)
 

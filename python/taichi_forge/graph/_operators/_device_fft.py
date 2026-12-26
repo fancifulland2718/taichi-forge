@@ -52,7 +52,7 @@ class _DeviceFft(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         return (
-            f"device-fft:radix2:v2:{self._backend}:f32:{s.spatial_rank}d:{s.workspace.shape}:"
+            f"device-fft:mixed-radix:v3:{self._backend}:f32:{s.spatial_rank}d:{s.workspace.shape}:"
             f"{s.transform}:{self._direction}:{self._scale.hex()}"
         )
 

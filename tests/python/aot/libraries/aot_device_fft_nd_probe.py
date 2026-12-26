@@ -56,22 +56,29 @@ def _bins(shape, shift, amplitude, *, half=False):
     ]
 
 
-def check_frame(name, data):
-    shift, gain = {"pulse": (1, 2), "wrap": (3, 2), "retune": (3, -0.5)}[name]
-    shape = (2, 4, 8)
-    near(data["gain"], [gain, -1])
-    for b, (p, a, g) in enumerate((((1, shift, 7), 1, gain), ((0, 2, 3), 2, -1))):
-        time = slice(b * 64, (b + 1) * 64)
-        freq = slice(b * 80, (b + 1) * 80)
+def _case(name, plane):
+    shape = (15, 21) if plane else (2, 4, 8)
+    shift = 1 if name == "pulse" else shape[-2] - 1
+    gain = -0.5 if name == "retune" else 2
+    positions = ((shift, 20), (2, 3)) if plane else ((1, shift, 7), (0, 2, 3))
+    return shape, ((positions[0], 1, gain), (positions[1], 2, -1))
+
+
+def check_frame(name, data, *, plane=False):
+    shape, signals = _case(name, plane)
+    size = math.prod(shape)
+    width = 2 * math.prod(shape[:-1]) * (shape[-1] // 2 + 1)
+    near(data["gain"], [g for _, _, g in signals])
+    for b, (p, a, g) in enumerate(signals):
+        time = slice(b * size, (b + 1) * size)
+        freq = slice(b * width, (b + 1) * width)
         x = _pulse(shape, p, a)
-        target = _pulse(shape, (0, 0, 0), 1)
-        # Compute the same filter entirely in the spatial domain.
-        y = []
-        for z, j, k in _grid(shape):
-            previous = ((z - 1) % 2 * 4 + (j - 1) % 4) * 8 + (k - 1) % 8
-            y.append(x[len(y)] + g * x[previous])
+        target = _pulse(shape, (0,) * len(shape), 1)
+        # Independent circular shift in the original spatial grid.
+        shifted = tuple((k + 1) % n for k, n in zip(p, shape))
+        y = [v + u for v, u in zip(x, _pulse(shape, shifted, a * g))]
         bins = _bins(shape, p, a, half=True)
-        response = [1 + z for z in _bins(shape, (1, 1, 1), g, half=True)]
+        response = [1 + z for z in _bins(shape, (1,) * len(shape), g, half=True)]
         assert data["signal"][time] == x
         assert data["target"][time] == target
         near(data["spectrum"][freq], _pairs(bins))
@@ -81,27 +88,32 @@ def check_frame(name, data):
         near(data["residual"][time], [v - t for v, t in zip(y, target)])
 
 
-def _volume(runtime, module):
-    plan = module.execution_plan("volume")
-    args = {name: runtime.ndarray("f32", (2, 2, 4, 8)) for name in ("signal", "filtered", "target", "residual")}
+def _filter(runtime, module, plane):
+    key = "plane" if plane else "volume"
+    plan = module.execution_plan(key)
+    shape, _ = _case("pulse", plane)
+    prefix = (2, *shape[:-1])
+    n = shape[-1]
+    args = {name: runtime.ndarray("f32", (2, *shape)) for name in ("signal", "filtered", "target", "residual")}
     for name in ("spectrum", "response", "product"):
-        args[name] = runtime.ndarray("f32", (2, 2, 4, 5, 2))
+        args[name] = runtime.ndarray("f32", (*prefix, n // 2 + 1, 2))
     args["gain"] = runtime.ndarray("f32", 2)
-    args["workspace"] = runtime.ndarray("f32", (2, 2, 4, 8, 2))
-    _reject(plan, module, dict(args, workspace=runtime.ndarray("f32", (2, 2, 4, 7, 2))))
-    _reject(plan, module, dict(args, spectrum=runtime.ndarray("f32", (2, 2, 4, 4, 2))))
-    shape = (2, 4, 8)
-    _write(args["target"], _pulse(shape, (0, 0, 0), 1) * 2)
+    args["workspace"] = runtime.ndarray("f32", (2, *shape, 2))
+    _reject(plan, module, dict(args, workspace=runtime.ndarray("f32", (*prefix, n - 1, 2))))
+    _reject(plan, module, dict(args, spectrum=runtime.ndarray("f32", (*prefix, n // 2, 2))))
+    _write(args["target"], _pulse(shape, (0,) * len(shape), 1) * 2)
     with plan.prepare(module, args) as call:
-        print("EXECUTION", "volume", call.info["execution_kind"])
-        for name, shift, gain in (("pulse", 1, 2), ("wrap", 3, 2), ("retune", 3, -0.5)):
-            _write(args["signal"], _pulse(shape, (1, shift, 7), 1) + _pulse(shape, (0, 2, 3), 2))
-            _write(args["gain"], [gain, -1])
+        print("EXECUTION", key, call.info["execution_kind"])
+        for name in ("pulse", "wrap", "retune"):
+            _, signals = _case(name, plane)
+            _write(args["signal"], [v for p, a, _ in signals for v in _pulse(shape, p, a)])
+            _write(args["gain"], [g for _, _, g in signals])
             with call.submit() as ticket:
                 ticket.wait()
             data = {key: _read(buf) for key, buf in args.items() if key != "workspace"}
-            check_frame(name, data)
-            print("READ", name, data["spectrum"][10:12], data["filtered"][0], data["residual"][0])
+            check_frame(name, data, plane=plane)
+            k = 20 if plane else 10
+            print("READ", name, data["spectrum"][k : k + 2], data["filtered"][0], data["residual"][0])
 
 
 def _planes(runtime, module):
@@ -152,7 +164,7 @@ def _complex(runtime, module, shape):
     points = math.prod(shape)
     with plan.prepare(module, args) as call:
         print("EXECUTION", name, call.info["execution_kind"])
-        for shift in (7, 1):
+        for shift in (shape[-1] - 1, 1):
             p, q = (1, 1, shift)[-len(shape) :], (0, 2, 3)[-len(shape) :]
             src = _pairs(_pulse(shape, p, 1 + 0.5j) + _pulse(shape, q, -2j))
             _write(args["src"], src)
@@ -162,22 +174,88 @@ def _complex(runtime, module, shape):
             near(bins, _pairs(_bins(shape, p, 1 + 0.5j) + _bins(shape, q, -2j)))
             dst = _read(args["dst"])
             near(dst, [points * z for z in src])
-            print("READ", name, shift, bins[18:20], max(dst), min(dst))
+            print("READ", name, shift, bins[2:4], max(dst), min(dst))
 
 
-def main(arch, archive, direct=None):
+def _parity(runtime, module):
+    # Both spectra are five pairs wide. Exercise the same extra imaginary
+    # coefficient as an invalid Nyquist term and a valid interior frequency.
+    plan = module.execution_plan("parity")
+    args = {"edge": runtime.ndarray("f32", (2, 5, 2))}
+    for n in (8, 9):
+        for key in ("src", "dst", "edited"):
+            args[key + str(n)] = runtime.ndarray("f32", (2, n))
+        args["bins" + str(n)] = runtime.ndarray("f32", (2, 5, 2))
+        args["work" + str(n)] = runtime.ndarray("f32", (2, n, 2))
+        _write(args["src" + str(n)], _pulse((n,), (1,), 1) + _pulse((n,), (3,), 2))
+    _reject(plan, module, dict(args, work9=args["work8"]))
+    with plan.prepare(module, args) as call:
+        print("EXECUTION", "parity", call.info["execution_kind"])
+        for im in (0, 1, 0):
+            edge = [0.0] * 20
+            edge[9] = im
+            _write(args["edge"], edge)
+            call()
+            assert _read(args["edge"]) == edge
+            for n in (8, 9):
+                bins = _read(args["bins" + str(n)])
+                near(bins, _pairs(_bins((n,), (1,), 1, half=True) + _bins((n,), (3,), 2, half=True)))
+                near(_read(args["dst" + str(n)]), _pulse((n,), (1,), 1) + _pulse((n,), (3,), 2))
+                edited = _read(args["edited" + str(n)])
+                if im and n == 8:
+                    assert all(math.isnan(v) for v in edited[:n])
+                else:
+                    near(edited[:n], [-2 * im * math.sin(2 * math.pi * 4 * t / n) / n for t in range(n)])
+                near(edited[n:], [0] * n)
+                print("READ", "parity", n, bins[8:10], edited[1])
+
+
+def _mixed(runtime, module):
+    shape = (2, 3, 7)
+    plan = module.execution_plan("mixed")
+    args = {key: runtime.ndarray("f32", (2, *shape)) for key in ("src", "dst")}
+    args["bins"] = runtime.ndarray("f32", (2, 2, 3, 4, 2))
+    args["workspace"] = runtime.ndarray("f32", (2, *shape, 2))
+    with plan.prepare(module, args) as call:
+        print("EXECUTION", "mixed", call.info["execution_kind"])
+        for shift in (6, 1):
+            p, q = (1, 1, shift), (0, 2, 3)
+            src = _pulse(shape, p, 1) + _pulse(shape, q, 2)
+            _write(args["src"], src)
+            call()
+            assert _read(args["src"]) == src
+            bins = _read(args["bins"])
+            near(bins, _pairs(_bins(shape, p, 1, half=True) + _bins(shape, q, 2, half=True)))
+            near(_read(args["dst"]), src)
+            print("READ", "mixed", shift, bins[6:8])
+
+
+def main(arch, archive, direct=None, *, plane=False):
     device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")) if arch == "vulkan" else 0
     with Runtime(arch, device_index=device) as runtime:
         with runtime.load_module(archive) as module:
-            _volume(runtime, module)
+            _filter(runtime, module, plane)
         if direct:
             with runtime.load_module(direct) as module:
-                _planes(runtime, module)
-                _complex(runtime, module, (4, 8))
-                _complex(runtime, module, (2, 4, 8))
+                if plane:
+                    _parity(runtime, module)
+                    _mixed(runtime, module)
+                    _complex(runtime, module, (5, 7))
+                    _complex(runtime, module, (2, 3, 7))
+                else:
+                    _planes(runtime, module)
+                    _complex(runtime, module, (4, 8))
+                    _complex(runtime, module, (2, 4, 8))
     assert "taichi_forge" not in sys.modules
     assert "numpy" not in sys.modules
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("arch")
+    parser.add_argument("archive")
+    parser.add_argument("direct", nargs="?")
+    parser.add_argument("--plane", action="store_true")
+    main(**vars(parser.parse_args()))
