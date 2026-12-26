@@ -133,6 +133,12 @@ _ROUTES = MappingProxyType({
             "aot.ExecutionPlan", ("cuda_driver/retained_scan",), ("cuda",),
             ("i32_u32", "inplace_inclusive_sum", "explicit_exact_scratch", "fixed_prefix_extent"),
         ),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.expand_counts",), _ALL,
+            ("fixed_scalar_i32_ndarrays", "exclusive_offsets_with_endpoint", "nonnegative_counts",
+             "independent_output_extent", "checked_total_capacity", "optional_sources_and_ordinals",
+             "device_status", "disjoint_bindings", "no_automatic_ad"),
+        ),
     ),
     "reduce": (
         _sequence(("reduce",), "sum_min_max", "i32_u32_f32_i64_u64_f64",

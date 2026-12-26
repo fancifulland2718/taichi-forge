@@ -4,6 +4,7 @@ from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._height_bounds import height_bounds as height_bounds
 from ._operations._reduce import argmin as argmin, argmax as argmax
 from ._operations._device_segmented_scan import device_segmented_scan as device_segmented_scan
+from ._operations._expand_counts import expand_counts as expand_counts
 from ._deterministic_reduce import *
 from ._device_prefix import *
 from ._device_worklist import *

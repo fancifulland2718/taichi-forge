@@ -83,6 +83,12 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert scan_sequence.backends == ("cpu", "cuda", "vulkan")
         retained = next(r for r in scan.aot_routes if r.forms == ("cuda_driver/retained_scan",))
         assert retained.backends == ("cuda",)
+        expansion = next(r for r in scan.aot_routes if r.forms == ("graph.GraphBuilder.expand_counts",))
+        assert expansion.entry_point == "aot.Module.add_execution_plan"
+        assert expansion.backends == ("cpu", "cuda", "vulkan")
+        assert {"independent_output_extent", "checked_total_capacity", "optional_sources_and_ordinals"} <= set(
+            expansion.constraints
+        )
         reduction = ti.algorithms.primitive_capability("reduce")
         reduce_sequence = next(r for r in reduction.aot_routes if r.entry_point == "algorithms.PrimitiveSequence")
         assert reduce_sequence.forms == ("reduce",)

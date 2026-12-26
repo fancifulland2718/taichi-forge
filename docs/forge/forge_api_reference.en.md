@@ -2275,6 +2275,55 @@ or select `cuda` or `vulkan`. The example buckets keys, gathers record counts,
 writes point IDs into group slots and sums the IDs. An overfull group rejects
 the frame. The same graph accepts the next valid input.
 
+### Expand device counts into records
+
+Use `ti.algorithms.expand_counts` or `builder.expand_counts` on CPU, CUDA or Vulkan.
+Each call reads the active input prefix and packs the records into one shared capacity.
+Buckets are optional.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+items = ti.DeviceExtent(3).set(3)
+records = ti.DeviceExtent(5)
+counts = ti.ndarray(ti.i32, 3)
+counts.from_numpy(np.array([2, 0, 3], np.int32))
+offsets, status = ti.ndarray(ti.i32, 4), ti.ndarray(ti.i32, 1)
+sources, ordinals = ti.ndarray(ti.i32, 5), ti.ndarray(ti.i32, 5)
+ti.algorithms.expand_counts(
+    counts, offsets, records, status, extent=items,
+    sources=sources, ordinals=ordinals,
+)
+```
+
+Here `offsets` is `[0, 2, 2, 5]`, `sources` is `[0, 0, 2, 2, 2]` and
+`ordinals` is `[0, 1, 0, 1, 2]`. The empty range belongs to item 1.
+
+* Use disjoint one-dimensional scalar i32 ndarrays, including both extent states.
+  Input capacity N must be positive and N+1 must fit i32. Provide `counts[N]`,
+  `offsets[N+1]`, `status[1]` and an independent output extent of capacity M.
+  Supply both reverse arrays of length M or omit both for ranges only.
+* Item i owns `[offsets[i], offsets[i+1])`. Inactive counts are ignored.
+  Unused offsets repeat the record count. Unused reverse entries are −1.
+  For a reordered input, `sources[j]` is a position in that input. Use
+  `order[sources[j]]` for the original index. Each item starts at ordinal zero.
+* Status 0 means success, including empty output. Status 1 indicates an invalid
+  input length or upstream overflow. The first failing active item gives 2 for
+  a negative count or 3 for exceeding the remaining capacity, checked before addition.
+  On failure the input remains intact, the output state is `[0, 1]`, all offsets
+  are zero and both reverse arrays contain only −1. A valid replay clears the error.
+* Consume only the prefix given by `ti.device_extent_count(records.state)`.
+  Keep bindings live and wait for completion before host reads or reuse. For AOT,
+  name all fixed arrays and both extent states in `source_bindings`. This path
+  uses one device writer and does not support automatic differentiation.
+
+Run `python -m taichi_forge.examples.graph.expand_counts --arch cpu --archive expand.tcm`
+to map stable bucket boundaries through the offsets and sum original point IDs
+per group. The example shares 13 slots across four groups. Use
+`device_segmented_scan(..., segment_capacity=...)` for fixed per-group limits.
+
 ### Device worklists
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

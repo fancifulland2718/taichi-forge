@@ -551,6 +551,16 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def expand_counts(self, counts, offsets, output_extent, status, *, extent, sources=None, ordinals=None):
+        """Expand current counts using the algorithms.expand_counts contract.
+
+        Each replay uses the current input extent and publishes a separate
+        record extent. Supply both sources and ordinals for reverse lookup.
+        """
+        from taichi_forge.graph._operators._expand_counts import ExpandCountsNode
+
+        return self._append_native(ExpandCountsNode(counts, offsets, output_extent, status, extent, sources, ordinals))
+
     def device_segmented_scan(
         self, values, offsets, output, totals, status, *, extent, inclusive=False, segment_capacity=None
     ):

@@ -1869,6 +1869,48 @@ ti.algorithms.device_segmented_scan(
 也可选 `cuda` 或 `vulkan`。示例分桶后取回记录数，按起点写点 ID，再按组对写出的 ID 求和。
 某一组空间不足时整帧拒绝分配，后续合法输入可以直接重放。
 
+### 按设备计数稳定展开记录
+
+CPU、CUDA、Vulkan 上的 `ti.algorithms.expand_counts` 和 `builder.expand_counts`
+使用相同参数。每次调用读取当帧有效项的需求，按输入顺序共用一段输出空间，可独立于分桶使用。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+items = ti.DeviceExtent(3).set(3)
+records = ti.DeviceExtent(5)
+counts = ti.ndarray(ti.i32, 3)
+counts.from_numpy(np.array([2, 0, 3], np.int32))
+offsets, status = ti.ndarray(ti.i32, 4), ti.ndarray(ti.i32, 1)
+sources, ordinals = ti.ndarray(ti.i32, 5), ti.ndarray(ti.i32, 5)
+ti.algorithms.expand_counts(
+    counts, offsets, records, status, extent=items,
+    sources=sources, ordinals=ordinals,
+)
+```
+
+这里 `offsets` 为 `[0, 2, 2, 5]`，`sources` 为 `[0, 0, 2, 2, 2]`，
+`ordinals` 为 `[0, 1, 0, 1, 2]`。第 1 项的区间为空。
+
+* 所有数组均为一维标量 i32 ndarray，包括两个长度状态，各自独占存储。输入容量 N 为正，
+  N+1 可用 i32 表示。提供 `counts[N]`、`offsets[N+1]`、`status[1]` 和容量为 M 的独立输出
+  DeviceExtent。两个反查数组的长度均为 M。只需区间时可同时省略。
+* 第 i 项的区间是 `[offsets[i], offsets[i+1])`。忽略无效尾部需求，剩余偏移填记录总数，
+  两个反查数组的尾部填 −1。`sources[j]` 是展开前的输入位置。若已分桶，则用
+  `order[sources[j]]` 找回原始下标。每一项的序号从零开始。
+* 状态 0 表示成功，包括合法空帧。1 表示输入长度非法或上游溢出。逐项检查时，
+  首个错误若为负需求则返回 2，若超过剩余总容量则返回 3，在相加前判断。
+  失败时保留输入，输出状态为 `[0, 1]`，全部偏移清零，反查数组全填 −1。合法重放会清除错误。
+* 下游只消费 `ti.device_extent_count(records.state)` 指定的前缀。保持绑定存活，
+  等待提交完成后再从主机读取或复用缓冲区。导出 AOT 时用 `source_bindings`
+  命名固定数组和两个长度状态。该路径使用单个设备写入者，不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.expand_counts --arch cpu --archive expand.tcm`，
+可查看四组共用 13 个槽的例子。示例用逐项偏移转换稳定分桶的组边界，再按组累加原始点 ID。
+若需要固定的逐组限额，继续使用 `device_segmented_scan(..., segment_capacity=...)`。
+
 ### Device worklist
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`
