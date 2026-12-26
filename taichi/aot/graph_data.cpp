@@ -1752,6 +1752,14 @@ CompiledGraphCudaState *get_cuda_graph_state(CompiledGraphJITCache &cache) {
   return cache.cuda_graph_state.get();
 }
 
+// Both image argument kinds carry a managed Texture IValue. The compiled
+// dispatch fixes the access mode and selects its texture or surface object.
+// Keep the runtime tag in the signature to retain and check its generation.
+bool cuda_argument_kind_matches(ArgKind declared, ArgKind value) {
+  return declared == value ||
+         (declared == ArgKind::kRWTexture && value == ArgKind::kTexture);
+}
+
 std::optional<CudaGraphSignatureCandidate>
 make_cuda_graph_signature(const CompiledGraph &graph,
                           Program &program,
@@ -1762,7 +1770,7 @@ make_cuda_graph_signature(const CompiledGraph &graph,
   for (const auto &kv : args) {
     const auto declared_it = graph.args.find(kv.first);
     if (declared_it == graph.args.end() ||
-        declared_it->second.tag != kv.second.tag) {
+        !cuda_argument_kind_matches(declared_it->second.tag, kv.second.tag)) {
       return std::nullopt;
     }
     // Fixed AoS structures use the ordinary argument path. Native CUDA graph
@@ -1878,7 +1886,7 @@ make_cuda_graph_signature(const CompiledGraph &graph,
           !texture->is_cuda_texture()) {
         return std::nullopt;
       }
-      // CUDA arrays and sampled objects are not CudaDevice allocations. Retain
+      // CUDA arrays and their views are not CudaDevice allocations. Retain
       // their existing registry owner for the complete capture lifetime.
       auto lease = program.acquire_texture_external_lease(texture);
       entry.texture_handle = lease.handle();
@@ -1932,7 +1940,7 @@ bool cuda_graph_arguments_match_cached_signature(
     const auto declared_it = graph.args.find(entry.name);
     if (value_it == args.end() || declared_it == graph.args.end() ||
         value_it->second.tag != entry.tag ||
-        declared_it->second.tag != entry.tag) {
+        !cuda_argument_kind_matches(declared_it->second.tag, entry.tag)) {
       return false;
     }
     const IValue &value = value_it->second;

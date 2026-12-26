@@ -23,7 +23,10 @@ def test_rw_texture_update(tmp_path):
         [35, 34, 12, 27.25, 3, 5, 35, 0, 0, 1],
         [34, 34, 12, 27.25, 3, 5, 34, 0, 0, 1],
     ]
-    for frames in (rw_texture.run(eager=True), rw_texture.run(archive)):
+    eager, recorded = rw_texture.run(eager=True), rw_texture.run(archive)
+    if arch == "cuda":
+        assert recorded[1][2] == recorded[2][2] == ("cuda_exact_replay",)
+    for frames in (eager, recorded):
         assert [delta for delta, _, _ in frames] == [4, -1, 0]
         for (_, values, paths), expected in zip(frames, reference):
             assert paths
@@ -66,6 +69,8 @@ def test_rw_texture_rebind():
             delta.fill(change)
             graph.submit(bound).wait()
             np.testing.assert_array_equal(output.to_numpy()[:2], [before, before + change])
+            if ti.cfg.arch == ti.cuda and change == -1:
+                assert graph.execution_stats().segments[0].last_path == "cuda_exact_replay"
 
         pixels = ti.ndarray(ti.f32, (3, 5))
         for image, offset, value in ((first, 0, 34), (other, 100, 133)):
