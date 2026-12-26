@@ -155,7 +155,11 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert tensor_sort.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_prepared_record_sort", "raw_payload_bits", "no_automatic_ad"} <= set(tensor_sort.constraints)
         segmented = ti.algorithms.primitive_capability("segmented_reduce").aot_routes
-        assert len(segmented) == 3
+        topk = next(r for r in segmented if r.forms == ("graph.GraphBuilder.device_segmented_topk",))
+        assert topk.entry_point == "aot.Module.add_execution_plan"
+        assert topk.backends == ("cpu", "cuda", "vulkan")
+        assert {"mutable_i32_offsets", "fixed_k", "skip_nan", "stable_input_indices"} <= set(topk.constraints)
+        assert len(segmented) == 4
         for name, routes in (("reduce", reduction.aot_routes), ("segmented_reduce", segmented)):
             extrema = next(r for r in routes if "optional_first_i32_index" in r.constraints)
             assert extrema.forms == (f"graph.GraphBuilder.{name}",)

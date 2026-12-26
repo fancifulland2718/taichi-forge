@@ -2324,6 +2324,61 @@ to map stable bucket boundaries through the offsets and sum original point IDs
 per group. The example shares 13 slots across four groups. Use
 `device_segmented_scan(..., segment_capacity=...)` for fixed per-group limits.
 
+### Stable top-k from device segment boundaries
+
+Use `ti.algorithms.device_segmented_topk` or `builder.device_segmented_topk` with
+the same arguments on CPU, CUDA and Vulkan. Each call reads fresh scores, segment
+boundaries and the active input length. It returns packed zero-based indices into
+the current score array. Use them to gather any per-record attributes.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+records, selected = ti.DeviceExtent(6).set(6), ti.DeviceExtent(3)
+scores = ti.ndarray(ti.f32, 6)
+scores.from_numpy(np.array([3, 1, 1, np.nan, 5, np.nan], np.float32))
+offsets, indices, groups, status = (ti.ndarray(ti.i32, n) for n in (4, 3, 4, 1))
+offsets.from_numpy(np.array([0, 3, 3, 6], np.int32))
+ti.algorithms.device_segmented_topk(
+    scores, offsets, indices, groups, selected, status, extent=records, k=2
+)
+```
+
+This selects indices `[1, 2, 4]` with boundaries `[0, 2, 2, 3]`. The middle
+segment is empty. The last one contains only one eligible record.
+
+* The default selects the smallest scores in ascending order. Set `largest=True`
+  for descending order. Skip NaNs, include infinities and order −0 below +0.
+  Both directions prefer the smaller input index on ties, including at the cutoff.
+  Each record can appear once. Distinct records may share a source.
+* Use disjoint one-dimensional scalar ndarrays, including both extent states.
+  Scores are f32, i32 or u32. The remaining arrays use i32. Input and output
+  capacities are positive and match the lengths of scores and indices respectively.
+  For G positive segments, both offset arrays have G+1 entries and their lengths
+  must fit i32. Input offsets start at zero, never decrease and end at the current
+  input length. Repeated offsets represent empty segments.
+* Fix direction and the Python integer `k` in [0, 2³¹−1] when building a graph.
+  The result length is the sum of the smaller of k and the eligible count in
+  each segment. Empty and all-NaN segments retain repeated boundaries. Setting
+  k to zero still validates the input. Unused indices are −1.
+* The one-element status array reports 0 on success, including empty selections,
+  1 for invalid input length or upstream overflow, 2 for invalid boundaries
+  and 3 when the actual winners exceed output capacity. Failures preserve input,
+  set the output state to `[0, 1]`, zero all output offsets and fill indices with −1.
+  The next valid replay clears the error.
+* Gather only the prefix given by `ti.device_extent_count(selected.state)`.
+  Keep buffers alive through completion and wait before host access or reuse.
+  For AOT name all retained arrays and both states in `source_bindings`.
+  Selection uses one device writer and the output itself for insertion.
+  Work per segment of length L can reach O(L × min(k, L)) comparisons.
+  Prefer small k. Automatic differentiation is unsupported.
+
+Run `python -m taichi_forge.examples.graph.device_segmented_topk --arch cpu --archive select.tcm`
+for a complete graph using stable buckets, expansion, selection, tag lookup
+and segmented tag sums. Add `--largest` to reverse the score order.
+
 ### Device worklists
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

@@ -36,7 +36,8 @@ def emit(
             tags[j] = -1
 
 
-def build_graph():
+def append_records(builder):
+    """Append the bucket, expansion and point-tag stages for a downstream consumer."""
     source, items, records = ti.DeviceExtent(7), ti.DeviceExtent(7), ti.DeviceExtent(13)
     fixed = {
         name: ti.ndarray(ti.i32, n)
@@ -54,13 +55,9 @@ def build_graph():
             ("record_groups", 5),
             ("ids", 13),
             ("tags", 13),
-            ("prefix", 13),
-            ("sums", 4),
-            ("scan_status", 1),
         )
     }
     fixed.update(source=source.state, items=items.state, records=records.state)
-    builder = ti.graph.GraphBuilder()
     size = ti.graph.Arg(ti.graph.ArgKind.NDARRAY, "size", ti.i32, ndim=1)
     builder.dispatch(produce, size, fixed["keys"], source.state)
     builder.stable_bucket_indices(fixed["keys"], fixed["item_groups"], fixed["order"], items, extent=source)
@@ -87,6 +84,13 @@ def build_graph():
         fixed["ids"],
         fixed["tags"],
     )
+    return fixed, records
+
+
+def build_graph():
+    builder = ti.graph.GraphBuilder()
+    fixed, records = append_records(builder)
+    fixed.update(prefix=ti.ndarray(ti.i32, 13), sums=ti.ndarray(ti.i32, 4), scan_status=ti.ndarray(ti.i32, 1))
     builder.device_segmented_scan(
         fixed["ids"], fixed["record_groups"], fixed["prefix"], fixed["sums"], fixed["scan_status"], extent=records
     )

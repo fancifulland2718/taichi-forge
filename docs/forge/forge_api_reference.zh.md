@@ -1911,6 +1911,50 @@ ti.algorithms.expand_counts(
 可查看四组共用 13 个槽的例子。示例用逐项偏移转换稳定分桶的组边界，再按组累加原始点 ID。
 若需要固定的逐组限额，继续使用 `device_segmented_scan(..., segment_capacity=...)`。
 
+### 按设备端变长分组稳定选取前 k 条
+
+在 CPU、CUDA、Vulkan 上，`ti.algorithms.device_segmented_topk` 和
+`builder.device_segmented_topk` 使用相同参数。每次读取当帧分数、分段偏移和有效输入长度，
+紧凑返回入选记录在本次分数数组中的零基下标，可直接按下标读取其他属性。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+records, selected = ti.DeviceExtent(6).set(6), ti.DeviceExtent(3)
+scores = ti.ndarray(ti.f32, 6)
+scores.from_numpy(np.array([3, 1, 1, np.nan, 5, np.nan], np.float32))
+offsets, indices, groups, status = (ti.ndarray(ti.i32, n) for n in (4, 3, 4, 1))
+offsets.from_numpy(np.array([0, 3, 3, 6], np.int32))
+ti.algorithms.device_segmented_topk(
+    scores, offsets, indices, groups, selected, status, extent=records, k=2
+)
+```
+
+结果下标为 `[1, 2, 4]`，新边界为 `[0, 2, 2, 3]`。中间段为空，末段只有一条有效记录。
+
+* 默认由小到大，`largest=True` 时由大到小。跳过 NaN，无穷正常参与，−0 小于 +0。
+  两个方向同分时都优先取较小输入下标，包括第 k 名并列的情形。每条记录最多入选一次，
+  同一来源的不同记录可同时入选。
+* 所有数组均为一维标量 ndarray，包括两个长度状态，各自独占存储。分数支持 f32、i32 和 u32，
+  其余数组均为 i32。输入和输出容量为正，分别对应分数和下标数组的长度。段数 G 为正，
+  两个偏移数组均长 G+1，长度须能用 i32 表示。输入边界从 0 开始，单调不减，
+  末端等于本次有效输入长度。重复边界表示空段。
+* 构图时固定方向和 Python 整数 `k`，允许范围为 [0, 2³¹−1]。每段取 k 和有效候选数的较小值，
+  实际入选数之和决定输出长度。空段和全 NaN 段保留重复边界。k 为零时仍检查输入。
+  未用的下标位置填 −1。
+* 长度为 1 的状态数组返回 0 表示成功，包括合法空结果。1 表示输入长度异常或上游溢出，
+  2 表示边界非法，3 表示实际入选数超过输出容量。失败时保留输入，输出状态为 `[0, 1]`，
+  输出偏移全零，下标全为 −1。合法重放可恢复。
+* 只读取 `ti.device_extent_count(selected.state)` 指定的有效前缀。保持缓冲区存活，
+  提交完成后再从主机读取或复用。导出 AOT 时用 `source_bindings` 命名各固定数组和两个长度状态。
+  该实现由一个设备写入者直接在输出区间中插入下标。长度为 L 的段最坏需要
+  O(L × min(k, L)) 次比较，建议优先用于小 k。不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_segmented_topk --arch cpu --archive select.tcm`，
+可查看稳定分桶、展开、选取、回查标签及按段求和的完整示例。加 `--largest` 可反向选取。
+
 ### Device worklist
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

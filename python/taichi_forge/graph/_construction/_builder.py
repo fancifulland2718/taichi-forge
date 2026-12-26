@@ -551,6 +551,20 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_segmented_topk(
+        self, scores, offsets, indices, output_offsets, output_extent, status, *, extent, k, largest=False
+    ):
+        """Select current records using the algorithms.device_segmented_topk contract.
+
+        Fix k and direction at construction. Each replay reads fresh scores,
+        segment boundaries and input extent and replaces the packed results.
+        """
+        from taichi_forge.graph._operators._device_segmented_topk import DeviceSegmentedTopKNode
+
+        return self._append_native(
+            DeviceSegmentedTopKNode(scores, offsets, indices, output_offsets, output_extent, status, extent, k, largest)
+        )
+
     def expand_counts(self, counts, offsets, output_extent, status, *, extent, sources=None, ordinals=None):
         """Expand current counts using the algorithms.expand_counts contract.
 
