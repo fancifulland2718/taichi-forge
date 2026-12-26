@@ -252,6 +252,20 @@ policy before `prepare()` performs device validation and construction. It does
 not replace preparation or authorize device access. Required binding groups are
 bounded by the supplied binding inventory, not an arbitrary column limit.
 
+### Aliasing in custom history transfers
+
+On Vulkan, record a migration kernel via `builder.dispatch` with separate
+four-element f64 arrays for history and scratch. After export, binding the
+same array to both arguments at `plan.prepare` succeeded. This binding was
+never submitted. Binding the two ID columns of `device_segmented_match` to
+one array in the same plan failed preparation. The latter exports explicit
+disjointness constraints.
+
+Interleaving reads and writes could overwrite an old value during a swap.
+The small example stages all reads in a kernel-local vector. General kernels
+can support in-place use, so keep their policy unchanged. Recheck exported
+binding constraints when introducing caller-provided transfer scratch.
+
 ## Review evidence
 
 Review one real creation/recording/export/consumer slice before expanding an

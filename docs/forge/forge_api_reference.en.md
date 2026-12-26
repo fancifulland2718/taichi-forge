@@ -2809,7 +2809,8 @@ segment is empty. The last one contains only one eligible record.
   Both directions prefer the smaller input index on ties, including at the cutoff.
   Each record can appear once. Distinct records may share a source.
 * Use disjoint one-dimensional scalar ndarrays, including both extent states.
-  Scores are f32, i32 or u32. The remaining arrays use i32. Input and output
+  Compare f32, i32, u32, f64, i64 or u64 scores in their original dtype.
+  The remaining arrays use i32. Input and output
   capacities are positive and match the lengths of scores and indices respectively.
   For G positive segments, both offset arrays have G+1 entries and their lengths
   must fit i32. Input offsets start at zero, never decrease and end at the current
@@ -2838,7 +2839,7 @@ and segmented tag sums. Add `--largest` to reverse the score order.
 
 Use `ti.algorithms.device_segmented_match` or `builder.device_segmented_match`
 with the same arguments on CPU, CUDA or Vulkan. Match a pair of unsorted
-lists by group position and caller-supplied stable i32 record ID. Keep the
+lists by group position and caller-supplied stable record ID. Keep the
 same group order across frames. An ID must be unique within its group in
 each frame. It may occur in multiple groups. A slot or rank can change
 after reordering. If a point has several records, give them distinct
@@ -2870,14 +2871,14 @@ ti.algorithms.device_segmented_match(
 index into the other list. The two occurrences of ID 40 match within their
 own groups. ID 70 leaves one group and enters another as a new record.
 
-* Use disjoint one-dimensional scalar i32 ndarrays, including the two
-  extent states. Input capacities P and C are independently positive.
+* Use disjoint one-dimensional scalar ndarrays. Both ID arrays use the same
+  dtype (i32, i64 or u64). Other arrays use i32. Input capacities P and C are independently positive.
   The previous IDs and `to_new` have length P. Current IDs and `to_old` have
   length C. Both offset arrays have G+1 entries for G positive groups.
   Lengths fit i32. Each set of boundaries starts at zero, never decreases and
   ends at that list's active count. Empty groups use repeated boundaries.
 * The operation preserves both inputs and ignores their inactive tails.
-  All i32 IDs are legal, including −1. In a map, −1 marks a miss or unused
+  All ID bit patterns are legal, including all ones. In a map, −1 marks a miss or unused
   tail. Test the one-element status before treating a miss as an entry or exit.
   Zero means success, including one or both lists empty. Code 1 means an
   invalid count or upstream overflow, 2 invalid boundaries, 3 a duplicate
@@ -2940,11 +2941,12 @@ points from each input row to its global zero-based output position.
   sums have independent capacity M. Both capacities are positive. Offsets
   for G ≥ 1 groups have length G+1, start at zero, never decrease and end
   at the active count. Empty groups repeat a boundary.
-* All arrays are i32 except that values and sums may both use f32 or f64. Integer
-  sums wrap modulo 2³². Each float sum starts at zero and accumulates in
+* Input and unique IDs share one dtype (i32, i64 or u64). Independently,
+  values and sums share i32, f32 or f64. Other arrays use i32. Integer sums
+  wrap modulo 2³². Each float sum starts at zero and accumulates in
   input order in the chosen dtype. Allow for rounding and subnormal handling.
   Nonfinite active values or partial sums reject the frame. Input tails
-  are ignored. Every signed i32 ID is valid, including −1.
+  are ignored. All ID bit patterns are valid.
 * Groups stay in order. Within each group the first occurrence selects
   the output slot. Only distinct records consume slots. Read the prefix
   published in `output_extent`. ID, count and sum tails are zero. The
@@ -2972,6 +2974,29 @@ in `source_bindings` and prepare the plan once.
 Run `python -m taichi_forge.examples.graph.device_segmented_coalesce --arch cpu --archive contributions.tcm`
 for the full pipeline. Choose `cuda` or `vulkan` for a GPU. Replace the
 archive option with `--eager` to exercise ordinary calls.
+
+#### Transfer history by full ID after selection
+
+Run `python -m taichi_forge.examples.graph.device_segmented_records --arch cpu --archive records.tcm`.
+Replace the archive option with `--eager` for ordinary calls. Export separately for
+`cuda` or `vulkan`. The example adds f64 contributions per group, keeps the top two
+and uses `device_gather` to collect u64 IDs and scores together. Match against
+the last successful frame. Finish all history reads before saving the new state.
+Upstream errors propagate through extent overflow. A failed match preserves the
+snapshot and a valid empty frame clears it.
+
+In the first group, 5 and 2³²+5 share their low 32 bits. Both score 1+2⁻³³,
+beating the earlier ID 2⁶⁴−1 with score 1. Their selected indices are [1, 2].
+When their ranks swap, both maps start with [1, 0]. The second group maintains
+its own history for ID 5.
+
+Coalesce, selection and matching limit each array to 2³¹−1 bytes at its actual
+element width. Offsets, lengths, counts, status, maps and CSR column indices stay
+i32. Vulkan i64 and u64 require `shaderInt64`. The f64 path additionally needs
+`shaderFloat64`. Declare `spirv_has_int64` and, for f64, `spirv_has_float64` in
+`ti.aot.Module(caps=...)`. Keep history and output arrays separate. Name every
+array in `source_bindings` and prepare the `records` plan once per binding set.
+The floating accumulation example uses `fast_math=False`.
 
 ### Device worklists
 
