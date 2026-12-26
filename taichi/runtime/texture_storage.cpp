@@ -119,23 +119,34 @@ CUarray_format cuda_array_format(DataType type) {
 
 bool cuda_rw_texture_supported(const ImageParams &params) {
 #ifdef TI_WITH_CUDA
-  if (params.dimension != ImageDimension::d2D || params.mip_levels != 1 ||
-      params.format != BufferFormat::r32f)
+  const bool volume = params.dimension == ImageDimension::d3D;
+  if ((!volume && params.dimension != ImageDimension::d2D) ||
+      params.mip_levels != 1 || (params.format != BufferFormat::r32f &&
+                                 params.format != BufferFormat::rgba32f))
     return false;
   auto &driver = CUDADriver::get_instance();
   if (driver.get_provider() != CUDADriverProvider::nvidia_cuda ||
       !driver.surf_object_create.available() ||
       !driver.surf_object_destroy.available())
     return false;
-  // Surface limits may be smaller than sampling limits. CUDA's physical
-  // width is the contiguous (logical y) extent of the managed array.
-  constexpr uint32_t kSurfaceWidth = 56, kSurfaceHeight = 57;
-  int width = 0, height = 0;
-  auto device = CUDAContext::get_instance().get_device();
-  driver.device_get_attribute(&width, kSurfaceWidth, device);
-  driver.device_get_attribute(&height, kSurfaceHeight, device);
-  return width > 0 && height > 0 && params.y <= uint32_t(width) &&
-         params.x <= uint32_t(height);
+  // CU_DEVICE_ATTRIBUTE_MAXIMUM_SURFACE{2D,3D}_{WIDTH,HEIGHT,DEPTH}.
+  // These limits can be smaller than the sampled array limits. The
+  // contiguous logical axis is physical X, addressed in signed bytes.
+  constexpr uint32_t kWidth2D = 56, kHeight2D = 57;
+  constexpr uint32_t kWidth3D = 58, kHeight3D = 59, kDepth3D = 60;
+  const auto device = CUDAContext::get_instance().get_device();
+  const auto fits = [&](uint32_t extent, uint32_t attribute) {
+    int limit = 0;
+    driver.device_get_attribute(&limit, attribute, device);
+    return extent && limit > 0 && extent <= uint32_t(limit);
+  };
+  const auto width = volume ? params.z : params.y;
+  const uint32_t bytes = params.format == BufferFormat::r32f ? 4 : 16;
+  if (!width || width - 1 > std::numeric_limits<int32_t>::max() / bytes)
+    return false;
+  return volume ? fits(width, kWidth3D) && fits(params.y, kHeight3D) &&
+                      fits(params.x, kDepth3D)
+                : fits(width, kWidth2D) && fits(params.x, kHeight2D);
 #else
   return false;
 #endif
@@ -231,7 +242,7 @@ CudaTextureStorage::CudaTextureStorage(const ImageParams &params) {
   const bool writable = bool(params.usage & ImageAllocUsage::Storage);
   if (writable) {
     TI_ERROR_IF(!cuda_rw_texture_supported(params),
-                "CUDA RWTexture requires a supported single-level 2D r32f array");
+                "CUDA RWTexture requires a supported single-level 2D/3D r32f or rgba32f array");
     array_desc.Flags |= CUDA_ARRAY3D_SURFACE_LDST;
   }
   CUDA_TEXTURE_DESC texture_desc{};

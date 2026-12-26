@@ -109,8 +109,8 @@ class SourceImageBindings:
             raise TaichiRuntimeError("AOT Texture dimension differs from the Graph kernel argument")
         if arg.tag == core.ArgKind.RWTEXTURE:
             if arch == core.Arch.cuda:
-                if len(shape) != 2 or fmt != core.Format.r32f or mip_levels != 1:
-                    raise TaichiRuntimeError("CUDA RWTexture export requires a single-level 2D image in r32f format")
+                if len(shape) not in (2, 3) or fmt not in (core.Format.r32f, core.Format.rgba32f) or mip_levels != 1:
+                    raise TaichiRuntimeError("CUDA RWTexture export requires a single-level 2D/3D r32f or rgba32f image")
             elif arch != core.Arch.vulkan:
                 raise TaichiRuntimeError("AOT RWTexture Graph export requires CUDA or Vulkan")
             matches = (

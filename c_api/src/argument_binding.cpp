@@ -954,10 +954,10 @@ std::unique_ptr<BoundKernelArguments> bind_kernel_arguments(
     }
   }
   // Direct launches and prepared dispatches share this binding boundary.
-  // CUDA texture and surface caches are not coherent within one dispatch.
-  if (runtime2.arch == taichi::Arch::cuda && !result->kernel_resources.empty()) {
+  // Conflicting single-level views need an ordered dispatch boundary.
+  if (!result->kernel_resources.empty()) {
     try {
-      taichi::lang::validate_cuda_image_aliases(result->kernel_resources);
+      taichi::lang::validate_image_aliases(result->kernel_resources);
     } catch (const std::invalid_argument &error) {
       throw MemoryBindingError(error.what());
     }

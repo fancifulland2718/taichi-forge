@@ -102,16 +102,16 @@ class NativeImageKernelBinding final : public NativeKernelResourceBinding {
 
 // Collect the image owners of one ordered sequence. Different arguments of
 // a dispatch and different branches of a fork have no ordering guarantee.
-class CudaImageAccess {
+class ImageAccessSet {
  public:
   void record(const NativeKernelResourceBinding *binding);
-  void merge_concurrent(const CudaImageAccess &other);
+  void merge_concurrent(const ImageAccessSet &other);
 
  private:
   std::unordered_map<const NativeSampledImage *, bool> writes_;
 };
 
-void validate_cuda_image_aliases(
+void validate_image_aliases(
     const std::vector<std::shared_ptr<NativeKernelResourceBinding>> &bindings);
 
 }  // namespace taichi::lang

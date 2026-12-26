@@ -418,7 +418,7 @@ std::uint64_t Texture::get_cuda_fetch_object() const {
 
 const std::uint64_t *Texture::cuda_surface_object_address() const {
   TI_ERROR_IF(!cuda_texture_ || !cuda_texture_->surface_object(),
-              "CUDA RWTexture requires a supported single-level 2D r32f texture");
+              "CUDA RWTexture requires a supported single-level 2D/3D r32f or rgba32f texture");
   return cuda_texture_->surface_object_address();
 }
 

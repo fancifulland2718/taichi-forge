@@ -1459,18 +1459,21 @@ class _GraphSpec:
                     )
                 if impl.current_cfg().arch == _ti_core.Arch.cuda:
                     value.tex._validate_cuda_rw_texture()
-        if self._image_aliases and impl.current_cfg().arch == _ti_core.Arch.cuda:
-            self._validate_cuda_image_aliases(snapshot)
+        if self._image_aliases:
+            self._validate_image_aliases(snapshot)
 
-    def _validate_cuda_image_aliases(self, snapshot):
+    def _validate_image_aliases(self, snapshot):
         for write, other in self._image_aliases:
             if write not in snapshot or other not in snapshot:
+                continue
+            # Vulkan permits disjoint mip views of the same image.
+            if snapshot[write].mip_levels != 1:
                 continue
             value = snapshot[other]
             members = value.members if isinstance(value, TextureCollection) else (value,)
             if any(snapshot[write].tex is member.tex for member in members):
                 raise TaichiRuntimeError(
-                    f"CUDA RWTexture {write!r} cannot alias {other!r} in the same dispatch"
+                    f"RWTexture {write!r} cannot alias {other!r} in the same dispatch"
                 )
 
     def build_binding_version(

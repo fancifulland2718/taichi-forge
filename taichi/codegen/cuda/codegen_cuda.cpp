@@ -346,9 +346,11 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
 
   void visit(TexturePtrStmt *stmt) override {
     TI_ERROR_IF(stmt->is_storage &&
-                    (stmt->dimensions != 2 || stmt->lod != 0 ||
-                     stmt->format != BufferFormat::r32f),
-                "CUDA RWTexture requires a single-level 2D r32f texture");
+                    ((stmt->dimensions != 2 && stmt->dimensions != 3) ||
+                     stmt->lod != 0 ||
+                     (stmt->format != BufferFormat::r32f &&
+                      stmt->format != BufferFormat::rgba32f)),
+                "CUDA RWTexture requires a single-level 2D/3D r32f or rgba32f texture");
     auto arg_id = stmt->arg_load_stmt->as<ArgLoadStmt>()->arg_id;
     arg_id.push_back(TypeFactory::DATA_PTR_POS_IN_NDARRAY);
     llvm_val[stmt] = get_struct_arg(arg_id, /*create_load=*/true);
@@ -357,7 +359,10 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   void emit_surface_access(TextureOpStmt *stmt) {
     auto *texture = stmt->texture_ptr->as<TexturePtrStmt>();
     const bool store = stmt->op == TextureOpType::kStore;
-    TI_ASSERT(texture->is_storage && stmt->args.size() == (store ? 6 : 2));
+    const int dim = texture->dimensions;
+    const bool rgba = texture->format == BufferFormat::rgba32f;
+    TI_ASSERT(texture->is_storage &&
+              stmt->args.size() == std::size_t(dim + (store ? 4 : 0)));
     auto *i32 = builder->getInt32Ty();
     auto *i64 = builder->getInt64Ty();
     auto *handle = llvm_val[texture];
@@ -365,36 +370,70 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
       handle = builder->CreatePtrToInt(handle, i64);
     TI_ASSERT(handle->getType() == i64);
 
-    // The packed CUDA array has logical y contiguous. Surface instructions
-    // take a byte offset on that axis. Never wrap a large i32 into the image.
-    auto *row = llvm_val[stmt->args[0]];
-    auto *y = llvm_val[stmt->args[1]];
+    // Reverse the packed axes just as for tex.fetch. PTX takes physical X
+    // in bytes and a fourth (ignored) coordinate for 3D. Route negatives
+    // and overflowing products out of bounds before they can wrap in range.
+    const int shift = rgba ? 4 : 2;
+    auto *fast = llvm_val[stmt->args[dim - 1]];
     auto *offset = builder->CreateSelect(
-        builder->CreateICmpULT(y, builder->getInt32(1u << 29)),
-        builder->CreateShl(y, 2), builder->getInt32(-4));
-    // Surface reads are not pure. Keep them out of the sampled-value cache
-    // and preserve ordering relative to other memory operations.
+        builder->CreateICmpULT(fast, builder->getInt32(1u << (31 - shift))),
+        builder->CreateShl(fast, shift), builder->getInt32(-(1 << shift)));
+
+    const int channels = rgba ? 4 : 1;
+    const int outputs = store ? 0 : channels;
+    std::vector<llvm::Value *> inputs{handle};
+    std::string constraints = store ? "l" : rgba ? "=r,=r,=r,=r,l" : "=r,l";
+    auto operand = [&](llvm::Value *v) {
+      TI_ASSERT(v->getType() == i32);
+      constraints += ",r";
+      inputs.push_back(v);
+      return fmt::format("${}", outputs + inputs.size() - 1);
+    };
+    std::string coords = operand(offset);
+    for (int i = dim - 2; i >= 0; --i)
+      coords += "," + operand(llvm_val[stmt->args[i]]);
+    if (dim == 3)
+      coords += "," + operand(builder->getInt32(0));
+    auto address = fmt::format("[${}, {{{}}}]", outputs, coords);
+    std::string data = store ? "" : rgba ? "{$0,$1,$2,$3}" : "$0";
     if (store) {
-      auto *type = llvm::FunctionType::get(builder->getVoidTy(),
-                                            {i64, i32, i32, i32}, false);
-      auto *write = llvm::InlineAsm::get(
-          type, "sust.b.2d.b32.zero [$0, {$1,$2}], $3;",
-          "l,r,r,r,~{memory}", /*hasSideEffects=*/true);
-      auto *bits = builder->CreateBitCast(llvm_val[stmt->args[2]], i32);
-      llvm_val[stmt] = builder->CreateCall(write, {handle, offset, row, bits});
+      for (int c = 0; c < channels; ++c) {
+        if (c)
+          data += ",";
+        data += operand(builder->CreateBitCast(llvm_val[stmt->args[dim + c]], i32));
+      }
+      if (rgba)
+        data = "{" + data + "}";
+    }
+    auto instruction = fmt::format("{}.b.{}d.{}b32.zero {}, {};",
+                                   store ? "sust" : "suld", dim,
+                                   rgba ? "v4." : "", store ? address : data,
+                                   store ? data : address);
+    std::vector<llvm::Type *> types(inputs.size(), i32);
+    types[0] = i64;
+    llvm::Type *ret = i32;
+    if (store)
+      ret = builder->getVoidTy();
+    else if (rgba)
+      ret = llvm::StructType::get(*llvm_context, {i32, i32, i32, i32});
+    // Keep both reads and writes ordered and outside the sampled-value cache.
+    auto *access = llvm::InlineAsm::get(
+        llvm::FunctionType::get(ret, types, false), instruction,
+        constraints + ",~{memory}", /*hasSideEffects=*/true);
+    auto *bits = builder->CreateCall(access, inputs);
+    if (store) {
+      llvm_val[stmt] = bits;
       return;
     }
-    auto *type = llvm::FunctionType::get(i32, {i64, i32, i32}, false);
-    auto *read = llvm::InlineAsm::get(
-        type, "suld.b.2d.b32.zero $0, [$1, {$2,$3}];",
-        "=r,l,r,r,~{memory}", /*hasSideEffects=*/true);
-    auto *bits = builder->CreateCall(read, {handle, offset, row});
     auto *f32 = builder->getFloatTy();
-    auto *result_type = llvm::StructType::get(*llvm_context,
-                                             {f32, f32, f32, f32});
+    auto *result_type = llvm::StructType::get(*llvm_context, {f32, f32, f32, f32});
     llvm::Value *result = llvm::Constant::getNullValue(result_type);
-    result = builder->CreateInsertValue(result, builder->CreateBitCast(bits, f32), 0);
-    result = builder->CreateInsertValue(result, llvm::ConstantFP::get(f32, 1), 3);
+    for (int c = 0; c < channels; ++c) {
+      auto *lane = rgba ? builder->CreateExtractValue(bits, c) : bits;
+      result = builder->CreateInsertValue(result, builder->CreateBitCast(lane, f32), c);
+    }
+    if (!rgba)
+      result = builder->CreateInsertValue(result, llvm::ConstantFP::get(f32, 1), 3);
     store_texture_result(stmt, result);
   }
 

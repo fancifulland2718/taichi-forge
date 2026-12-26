@@ -764,16 +764,15 @@ void bind_cuda_texture_metadata(LaunchContextBuilder &context,
 }
 
 namespace {
-// Separate launches can order access to both views of an array. Within
-// one CUDA launch neither aliasing writes nor texture-cache visibility
-// can be enforced. Include members of sampled collections in this check.
-void check_cuda_image_alias(const LaunchContextBuilder &ctx,
-                            const Texture &tex,
-                            bool writable) {
-  if (tex.is_cuda_texture()) {
+// Require ordered launches for conflicting views of a single-level image.
+// Vulkan also supports disjoint views of different mip levels.
+void check_image_alias(const LaunchContextBuilder &ctx,
+                       const Texture &tex,
+                       bool writable) {
+  if (tex.get_mip_levels() == 1) {
     for (const auto &ref : ctx.texture_ptrs)
       TI_ERROR_IF(ref.texture == &tex && (writable || ref.writable),
-                  "CUDA RWTexture cannot alias another argument in the same "
+                  "RWTexture cannot alias another argument in the same "
                   "dispatch");
   }
 }
@@ -781,7 +780,7 @@ void check_cuda_image_alias(const LaunchContextBuilder &ctx,
 
 void LaunchContextBuilder::set_arg_texture(const std::vector<int> &arg_id,
                                            const Texture &tex) {
-  check_cuda_image_alias(*this, tex, false);
+  check_image_alias(*this, tex, false);
   if (Program *owner = tex.owning_program()) {
     TextureResourceRef ref;
     ref.arg_offset = args_type->get_element_offset(arg_id);
@@ -814,11 +813,13 @@ void LaunchContextBuilder::set_arg_rw_texture(const std::vector<int> &arg_id,
   if (tex.is_cuda_texture()) {
     TI_ERROR_IF(parameter.ptype != ParameterType::kRWTexture ||
                     parameter.format != tex.get_buffer_format() ||
-                    parameter.total_dim != 2 || parameter.texture_lod != 0,
-                "CUDA RWTexture requires a matching 2D r32f argument at level zero");
-    check_cuda_image_alias(*this, tex, true);
+                    parameter.total_dim !=
+                        (tex.get_dimension() == ImageDimension::d3D ? 3 : 2) ||
+                    parameter.texture_lod != 0,
+                "CUDA RWTexture requires matching dimensions and format at level zero");
     ptr = reinterpret_cast<intptr_t>(tex.cuda_surface_object_address());
   }
+  check_image_alias(*this, tex, true);
   if (Program *owner = tex.owning_program()) {
     TextureResourceRef ref;
     ref.writable = true;
@@ -845,7 +846,7 @@ void LaunchContextBuilder::set_arg_texture_collection(
           member.texture);
       TI_ERROR_IF(lease.handle() != member.handle,
                   "CUDA TextureCollection member has been replaced");
-      check_cuda_image_alias(*this, *member.texture, false);
+      check_image_alias(*this, *member.texture, false);
       TI_ERROR_IF(!lease->has_complete_cuda_uploads(),
                   "CUDA TextureCollection requires all mip levels to be "
                   "initialized before sampling");
@@ -855,8 +856,17 @@ void LaunchContextBuilder::set_arg_texture_collection(
   } else {
     std::vector<DeviceAllocation> allocations;
     allocations.reserve(collection.members().size());
-    for (const auto &member : collection.members())
+    for (const auto &member : collection.members()) {
+      for (const auto &ref : texture_ptrs) {
+        if (ref.writable && ref.texture == member.texture) {
+          const auto lease = collection.owning_program()->acquire_texture_external_lease(
+              member.texture);
+          TI_ERROR_IF(lease.handle() != member.handle || lease->get_mip_levels() == 1,
+                      "RWTexture cannot alias a sampled collection member");
+        }
+      }
       allocations.push_back(member.allocation);
+    }
     set_arg_texture_collection_impl(arg_id, collection.num_dimensions(),
                                     std::move(allocations),
                                     collection.snapshot_id());

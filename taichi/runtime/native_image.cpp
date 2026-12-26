@@ -152,7 +152,7 @@ void NativeImageKernelBinding::validate(
   image_->validate_sampling(state);
 }
 
-void CudaImageAccess::record(const NativeKernelResourceBinding *binding) {
+void ImageAccessSet::record(const NativeKernelResourceBinding *binding) {
   if (const auto *image =
           dynamic_cast<const NativeImageKernelBinding *>(binding)) {
     writes_[image->image().get()] |= !image->sampled_only();
@@ -164,17 +164,17 @@ void CudaImageAccess::record(const NativeKernelResourceBinding *binding) {
   }
 }
 
-void CudaImageAccess::merge_concurrent(const CudaImageAccess &other) {
+void ImageAccessSet::merge_concurrent(const ImageAccessSet &other) {
   for (const auto &[owner, write] : other.writes_) {
     auto [it, inserted] = writes_.try_emplace(owner, write);
-    if (!inserted && (write || it->second))
+    if (!inserted && (write || it->second) && owner->parameters().mip_levels == 1)
       throw std::invalid_argument(
-          "CUDA RWTexture cannot alias another argument or parallel branch "
+          "RWTexture cannot alias another argument or parallel branch "
           "without an ordered kernel boundary");
   }
 }
 
-void validate_cuda_image_aliases(
+void validate_image_aliases(
     const std::vector<std::shared_ptr<NativeKernelResourceBinding>> &bindings) {
   if (bindings.size() < 2 ||
       std::none_of(bindings.begin(), bindings.end(), [](const auto &binding) {
@@ -183,9 +183,9 @@ void validate_cuda_image_aliases(
         return image && !image->sampled_only();
       }))
     return;
-  CudaImageAccess dispatch;
+  ImageAccessSet dispatch;
   for (const auto &binding : bindings) {
-    CudaImageAccess argument;
+    ImageAccessSet argument;
     argument.record(binding.get());
     dispatch.merge_concurrent(argument);
   }
@@ -954,7 +954,7 @@ void register_image_operations(NativeOperationRegistry &registry) {
             !cuda_rw_texture_supported(d.parameters))
           throw std::invalid_argument(
               "Managed storage images require Vulkan or a supported "
-              "single-level 2D r32f CUDA image");
+              "single-level 2D/3D r32f or rgba32f CUDA image");
         if (bool(d.parameters.usage & ImageAllocUsage::Attachment))
           throw std::invalid_argument(
               "Managed attachment images require Vulkan");
