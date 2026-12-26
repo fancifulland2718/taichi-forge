@@ -177,6 +177,7 @@ struct PreparedExecution {
   std::vector<DeviceAllocation> preparation_allocations;
   std::vector<SubmissionParameterValue> submission_values;
   std::vector<std::size_t> submission_widths;
+  std::vector<std::pair<std::size_t, uint32_t>> bounded_slots;
   RuntimeCompletion ordinary_parameter_use;
   bool ordinary_parameter_failed{false};
   // Declared before backend recordings so owned buffers are destroyed last.
@@ -1547,6 +1548,12 @@ TiPreparedExecution ti_prepare_compute_graph_ext(
   return TI_NULL_HANDLE;
 }
 
+// The scalar ABI carries zero-extended i32 bits. Inspect the sign bit before
+// comparing with capacity so a negative request cannot select the full range.
+static uint32_t bounded_host_count(uint32_t bits, uint32_t capacity) {
+  return (bits & 0x80000000u) ? 0u : std::min(bits, capacity);
+}
+
 static TiPreparedExecution prepare_execution_plan_impl(
     TiRuntime runtime,
     TiAotModule module,
@@ -1609,6 +1616,12 @@ static TiPreparedExecution prepare_execution_plan_impl(
     }
   }
   const auto &plan = family ? family->plan : parsed->plan;
+  if (!plan.bounded_counts.empty() &&
+      (domain || family || snode_instance ||
+       (!arch_is_cpu(rt.arch) && rt.arch != taichi::Arch::cuda &&
+        rt.arch != taichi::Arch::vulkan)))
+    throw MemoryBindingError(
+        "Bounded host counts require ordinary CPU/CUDA/Vulkan execution");
   // External storage is admitted only by recipes which install a complete
   // acquire/work/release epoch. Binding-frame families retain their original
   // exclusion; default CUDA support is checked by FixedExecution before use.
@@ -1722,6 +1735,21 @@ static TiPreparedExecution prepare_execution_plan_impl(
     prepared->replay_resources.insert(prepared->snode_instance.get());
     prepared->external_resources.push_back(snode_instance);
     prepared->replay_external_resources.insert(snode_instance);
+  }
+  // Bind copies, never mutate the caller's named arguments or the cached plan.
+  // A mutable scalar starts with the same validated value as a fixed one.
+  std::map<std::string, TiArgument> bounded_arguments;
+  for (const auto &[name, capacity] : plan.bounded_counts) {
+    auto &argument = arguments.at(name);
+    if (argument->type != TI_ARGUMENT_TYPE_SCALAR ||
+        argument->value.scalar.type != TI_DATA_TYPE_I32)
+      throw MemoryBindingError("Bounded host count requires i32: " + name);
+    auto &copy = bounded_arguments.emplace(name, *argument).first->second;
+    auto &bits = copy.value.scalar.value.x32;
+    bits = bounded_host_count(bits, capacity);
+    argument = &copy;
+    if (const auto slot = parameter_slots.find(name); slot != parameter_slots.end())
+      prepared->bounded_slots.emplace_back(slot->second, capacity);
   }
   prepared->submission_values.resize(parameter_count);
   for (uint32_t i = 0; i < parameter_count; ++i)
@@ -2485,6 +2513,12 @@ static TiPreparedExecution prepare_execution_plan_impl(
             // reinterpret a public native-resource handle.
             kernel_args.emplace_back();
             continue;
+          }
+          if (plan.bounded_counts.count(name)) {
+            const auto param = parameters.find({static_cast<int>(i)});
+            if (param == parameters.end() || param->second.is_array ||
+                param->second.get_dtype() != PrimitiveType::i32)
+              throw MemoryBindingError("Bounded count kernel ABI requires i32: " + name);
           }
           kernel_args.push_back(*arguments.at(name));
           if (auto binding = layouts.find(name); binding != layouts.end()) {
@@ -3441,6 +3475,10 @@ static TiBool launch_ordinary_parameters(
   if (ticket)
     rt.prepare_submission_completion();
   std::copy_n(parameters, parameter_count, entry.submission_values.begin());
+  for (const auto &[slot, capacity] : entry.bounded_slots) {
+    auto &value = entry.submission_values[slot];
+    value = bounded_host_count(static_cast<uint32_t>(value), capacity);
+  }
   try {
     entry.native->run_parameters(entry.submission_values);
     if (!ticket)

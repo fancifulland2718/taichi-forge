@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -21,7 +22,7 @@ namespace taichi::lang::aot {
 // handles, backend commands and storage ownership. Binding consumes this only
 // in the cold phase; replay retains no JSON or symbolic argument lookups.
 struct ExecutionPlan {
-  static constexpr std::uint32_t kMaxVersion = 29;
+  static constexpr std::uint32_t kMaxVersion = 30;
   struct Kernel {
     struct BoundedRange {
       bool cuda{false};
@@ -133,6 +134,8 @@ struct ExecutionPlan {
       std::variant<ArrayLayout, StructArrayLayout, Disjoint, DisjointWrites,
                    ResourceAlias>;
   std::vector<Constraint> constraints;
+  // A count is one public replay scalar shared by every use of its name.
+  std::map<std::string, std::uint32_t> bounded_counts;
   std::vector<Operation> operations;
   std::vector<Operation> initialization;
   // Runtime dependencies exclude shape-only references resolved at prepare.

@@ -1204,9 +1204,14 @@ class HostBoundedDispatchHandle:
     def bind_graph_arguments(self, args):
         raw = self._host_count(args[self.count_name])
         bounded = min(max(raw, 0), self.capacity)
-        if bounded == raw:
+        if bounded == raw and type(args[self.count_name]) is int:
             return {}
         return {self.count_name: bounded}
+
+    def _export_aot_bindings(self, context):
+        from taichi_forge.graph._lowering.bounded import host_count_contract
+
+        host_count_contract(self, context)
 
     def snapshot(self, count):
         """Return a host-only report; no synchronization is required."""

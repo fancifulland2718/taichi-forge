@@ -65,6 +65,7 @@ class GraphLoweringContext:
         self.binding_constraints = []
         self._native_export_facts = {}
         self.bounded_extents = {}
+        self.bounded_counts = {}
         self.private_bindings = {}
         self.private_extent_inputs = set()
         self._private_names = {}

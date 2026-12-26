@@ -552,7 +552,16 @@ ExecutionPlan ExecutionPlan::parse(const std::string &json) {
       };
       for (const auto &constraint : found->second.arr.inner) {
         const auto kind = name(constraint["kind"]);
-        if (kind == "array_layout") {
+        if (kind == "bounded_count") {
+          fields(constraint, {"kind", "count", "capacity"});
+          const auto count = binding(constraint["count"]);
+          const auto capacity = integer(constraint["capacity"]);
+          if (version < 30 || !capacity || capacity > INT32_MAX ||
+              !plan.replay_bindings.count(count) ||
+              !plan.bounded_counts.emplace(count, capacity).second)
+            throw std::invalid_argument(
+                "Expected one positive i32 capacity per replay count in plan v30");
+        } else if (kind == "array_layout") {
           fields(constraint, {"kind", "array", "minimum_shape", "exact_shape",
                               "element_shape", "record_bytes", "alignment",
                               "dtype"});
@@ -638,6 +647,20 @@ ExecutionPlan ExecutionPlan::parse(const std::string &json) {
           throw std::invalid_argument("Unsupported execution constraint: " +
                                       kind);
         }
+      }
+    }
+    if (!plan.bounded_counts.empty()) {
+      if (has_initialization || plan.cuda_binding_frames ||
+          root.obj.inner.count("submission_recipe") ||
+          root.obj.inner.count("storage_recipe") ||
+          !plan.resources.declarations.empty() || !plan.resources.gradients.empty())
+        throw std::invalid_argument(
+            "Bounded host counts require ordinary public replay bindings");
+      for (const auto &op : plan.operations) {
+        const auto *kernel = std::get_if<Kernel>(&op);
+        if (!kernel || kernel->bounded_range || kernel->indirect_packet)
+          throw std::invalid_argument(
+              "Bounded host counts require a flat ordinary kernel plan");
       }
     }
     if (plan.cuda_binding_frames) {

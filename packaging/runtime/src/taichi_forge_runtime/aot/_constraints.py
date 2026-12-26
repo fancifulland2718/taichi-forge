@@ -8,6 +8,7 @@ def validate_constraints(constraints, used):
         raise ValueError("Execution constraints must be a list")
 
     references = set()
+    bounded_counts = set()
 
     def binding(value):
         _name(value)
@@ -22,7 +23,15 @@ def validate_constraints(constraints, used):
     for constraint in constraints:
         if not isinstance(constraint, dict):
             raise ValueError("Execution constraints must be objects")
-        if constraint.get("kind") == "array_layout":
+        if constraint.get("kind") == "bounded_count":
+            if set(constraint) != {"kind", "count", "capacity"}:
+                raise ValueError("Bounded host count requires count and capacity")
+            count, capacity = constraint["count"], constraint["capacity"]
+            binding(count)
+            if type(capacity) is not int or not 1 <= capacity <= 0x7FFFFFFF or count in bounded_counts:
+                raise ValueError("Expected one positive i32 capacity per bounded host count")
+            bounded_counts.add(count)
+        elif constraint.get("kind") == "array_layout":
             required = {"kind", "array", "record_bytes", "alignment"}
             if not required <= set(constraint) or set(constraint) - required - {
                 "element_shape",

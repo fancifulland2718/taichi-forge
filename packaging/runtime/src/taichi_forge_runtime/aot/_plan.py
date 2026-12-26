@@ -8,7 +8,7 @@ import math
 import weakref
 from pathlib import Path
 
-_MAX_EXECUTION_PLAN_VERSION = 29
+_MAX_EXECUTION_PLAN_VERSION = 30
 _MAX_PLAN_BYTES = 256 << 20
 
 
@@ -60,6 +60,8 @@ def _resource_version(resources):
 
 
 def _constraint_version(constraints):
+    if any(isinstance(c, dict) and c.get("kind") == "bounded_count" for c in constraints):
+        return 30
     if any(isinstance(c, dict) and c.get("kind") == "struct_array_layout" for c in constraints):
         return 24
     return 17 if any(isinstance(c, dict) and c.get("kind") == "resource_alias" for c in constraints) else 1
@@ -681,7 +683,15 @@ class ExecutionPlan:
         )
         from ._constraints import validate_constraints
 
-        validate_constraints(document.get("constraints", []), self._retained_argument_names)
+        constraints = document.get("constraints", [])
+        validate_constraints(constraints, self._retained_argument_names)
+        self._bounded_counts = frozenset(c["count"] for c in constraints if c["kind"] == "bounded_count")
+        if self._bounded_counts and (
+            resources or gradients
+            or {"initialization", "binding_strategy", "submission_recipe", "storage_recipe"} & document.keys()
+            or any(op["kind"] != "kernel" or "launch" in op for op in operations)
+        ):
+            raise ValueError("Bounded host counts require a flat ordinary kernel plan with public replay bindings")
         self._replay_argument_names = retained_arguments(
             resources, gradients, replay if "initialization" in document else arguments
         )
@@ -836,8 +846,15 @@ class ExecutionPlan:
                     module._legacy_vulkan_tasks = counts
                 if module._legacy_vulkan_tasks is not None:
                     self._check_vulkan_packets(module._legacy_vulkan_tasks, 64, "loaded runtime")
-        from ._parameters import SubmissionParameters
-        submission_parameters = SubmissionParameters(mutable_parameters)
+        from ._parameters import SubmissionParameters, host_count_i32
+        from ._runtime import Scalar
+
+        if self._bounded_counts and (
+            execution_domain is not None or snode_instance is not None or source is not None
+            or runtime.arch not in ("cpu", "x64", "arm64", "cuda", "vulkan")
+        ):
+            raise ValueError("Bounded host counts require ordinary CPU/CUDA/Vulkan execution")
+        submission_parameters = SubmissionParameters(mutable_parameters, bounded_counts=self._bounded_counts)
         if submission_parameters.names and execution_domain is None:
             ordinary_integers = (runtime.arch in ("cpu", "x64", "arm64", "vulkan")
                                  and snode_instance is None
@@ -880,6 +897,12 @@ class ExecutionPlan:
             native = (abi.NamedArgument * len(arguments))()
             for index, (name, value) in enumerate(arguments.items()):
                 retained = []
+                if name in self._bounded_counts:
+                    if isinstance(value, Scalar):
+                        if value.dtype != "i32":
+                            raise TypeError("Bounded host count requires an i32 scalar")
+                        value = value.value
+                    value = host_count_i32(value)
                 argument = _argument(runtime, value, retained)
                 if name in self._retained_argument_names:
                     owners.extend(retained)

@@ -206,8 +206,8 @@ class _AOTGraphBuilderPlan:
     def _compile(self, map_composer_max_group_size, allowed_source_groups):
         if self._has_internal_fixed_bindings:
             raise TaichiRuntimeError(
-                "Graph bounded dispatch uses JIT-only internal fixed bindings "
-                "and cannot be added to an AOT module"
+                "Module.add_graph cannot reconstruct internal fixed bindings. "
+                "Use Module.add_execution_plan for supported bounded dispatches."
             )
         if self._has_indirect_dispatch:
             raise TaichiRuntimeError(
@@ -305,6 +305,7 @@ class _GraphAssembly:
         self._runtime_graph_fixed_args = {}
         self._runtime_graph_lifetime_leases = []
         self._bounded_extent_contracts = {}
+        self._bounded_count_contracts = {}
         self._ordered_offsets_contracts = {}
         self._runtime_graph_source_native_count = 0
         self._runtime_graph_native_action_manifests = []
@@ -1072,7 +1073,7 @@ class _GraphAssembly:
         _recipe_update_policy=None,
         _register_recipe_source=True,
     ):
-        """Append one device-count-driven bounded payload dispatch.
+        """Append one bounded payload dispatch.
 
         Pass either a device ``extent`` ndarray or a host scalar ``count``.
         The device payload must mask its semantic body with
@@ -1081,7 +1082,10 @@ class _GraphAssembly:
         scheduler chunks, a CUDA device-bounded grid-stride range, or Vulkan
         indirect dispatch. A host count is accepted only when compiler
         metadata proves it is the payload's sole range domain, and is clamped
-        before launch. ``physical_grid='extent'`` requires a no-readback
+        before launch. All dispatches using that scalar name see the same
+        clamped value and must agree on capacity. Export host counts with
+        ``Module.add_execution_plan`` for ordinary CPU/CUDA/Vulkan kernels.
+        ``physical_grid='extent'`` requires a no-readback
         backend route whose physical work tracks the clamped device extent;
         ``'capacity'`` is the explicit fixed-grid baseline, and ``'auto'``
         keeps the backend's conservative admission policy.
@@ -1208,6 +1212,11 @@ class _GraphAssembly:
                 kernel_cpp, backend, allow_range_setup=True
             )
             _verify_bounded_host_range(kernel_cpp, unzipped_args, count)
+            contract = self._bounded_count_contracts.get(count.name)
+            if contract is not None and contract.capacity != capacity:
+                raise TaichiRuntimeError(
+                    f"Bounded count {count.name!r} changes capacity within one Graph"
+                )
             self._record_dispatch(kernel_cpp, unzipped_args, label)
             self._pending_ir_nodes[-1] = replace(
                 self._pending_ir_nodes[-1],
@@ -1226,7 +1235,8 @@ class _GraphAssembly:
                 block_dim=selected_block,
                 backend=backend,
             )
-            self._retain_runtime_graph_lease(handle)
+            # Keep per-dispatch geometry for reporting but bind each scalar once.
+            self._retain_runtime_graph_lease(self._bounded_count_contracts.setdefault(count.name, handle))
             return handle
 
         selected_block = _bounded_kernel_geometry(

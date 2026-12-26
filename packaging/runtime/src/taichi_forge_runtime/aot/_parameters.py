@@ -4,10 +4,22 @@ import ctypes
 import operator
 import struct
 from collections.abc import Mapping
+from numbers import Integral
+
+
+def host_count_i32(value):
+    # Validate before packing. In particular, bool is a subclass of int.
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError("Bounded host count requires an integer")
+    value = operator.index(value)
+    if not -0x80000000 <= value <= 0x7FFFFFFF:
+        raise ValueError("Bounded host count is outside signed i32")
+    return value
 
 
 class SubmissionParameters:
-    def __init__(self, names=()):
+    def __init__(self, names=(), *, bounded_counts=()):
+        self._bounded_counts = bounded_counts
         if isinstance(names, (str, bytes)):
             raise TypeError("mutable_parameters must be a sequence of names")
         self.names = tuple(names)
@@ -58,6 +70,9 @@ class SubmissionParameters:
         result = []
         for name, (dtype, lower, upper, mask) in zip(self.names, self._schema):
             value = frozen[name]
+            if name in self._bounded_counts:
+                result.append(host_count_i32(value) & 0xFFFFFFFF)
+                continue
             if dtype.startswith("f"):
                 if isinstance(value, (bool, str, bytes)):
                     raise TypeError("Floating submission parameters require numeric values, not bool or text")

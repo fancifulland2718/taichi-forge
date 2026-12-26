@@ -29,6 +29,20 @@ def extent_contract(contract, context):
     context.reconstructed_binding_validators.add(id(contract))
 
 
+def host_count_contract(contract, context):
+    contract.validate_graph_lifetime()
+    name = context.binding(contract.count_name)
+    if name != contract.count_name:
+        raise TaichiRuntimeError("AOT bounded host count must be a public scalar")
+    if name not in context.bounded_counts:
+        context.bounded_counts[name] = contract.capacity
+        context.binding_constraints.append(dict(kind="bounded_count", count=name, capacity=contract.capacity))
+    elif context.bounded_counts[name] != contract.capacity:
+        raise TaichiRuntimeError("AOT bounded host count has conflicting capacities")
+    context.reconstructed_binding_validators.add(id(contract))
+    context.reconstructed_argument_binders.add(id(contract))
+
+
 def offsets_contract(contract, context):
     _array(context, contract.offsets_name, [contract.segment_count + 1])
     context.reconstructed_binding_validators.add(id(contract))
@@ -45,8 +59,13 @@ def validate_domains(context, nodes, dispatches):
         domain = node.bounded_domain if isinstance(node, DispatchNode) else None
         if domain is None:
             continue
+        if domain.count_source == "host_scalar":
+            if (context.bounded_counts.get(context.binding(domain.extent)) != domain.capacity
+                    or domain.physical_grid_requirement != "logical_exact" or dispatch.dispatch_packet is not None):
+                raise TaichiRuntimeError("AOT bounded dispatch requires its host count contract")
+            continue
         if domain.count_source != "device_extent":
-            raise TaichiRuntimeError("AOT host bounded counts require their clamping recipe")
+            raise TaichiRuntimeError("AOT bounded dispatch has an unsupported count source")
         if context.bounded_extents.get(context.binding(domain.extent)) != domain.capacity:
             raise TaichiRuntimeError("AOT bounded dispatch requires its extent contract")
         if dispatch.dispatch_packet is None and domain.physical_grid_requirement not in (

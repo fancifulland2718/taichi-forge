@@ -1979,7 +1979,7 @@ def test_graph_bounded_dispatch_validates_binding_and_aot_boundary():
         graph.run({"extent": raw_extent, "output": output})
 
     module = ti.aot.Module()
-    with pytest.raises(RuntimeError, match="JIT-only internal fixed bindings"):
+    with pytest.raises(RuntimeError, match="add_graph cannot reconstruct internal fixed bindings"):
         module.add_graph("bounded", graph)
 
     count_arg = ti.graph.Arg(ti.graph.ArgKind.SCALAR, "count", ti.i32)
