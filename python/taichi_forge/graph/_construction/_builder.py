@@ -551,6 +551,32 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_csr_matvec(
+        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
+    ):
+        """Record linalg.device_csr_matvec with retained arrays and device status."""
+        from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
+
+        return self._append_native(
+            DeviceCSRMatvecNode(
+                row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+                transpose=False,
+            )
+        )
+
+    def device_csr_transpose_matvec(
+        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
+    ):
+        """Record linalg.device_csr_transpose_matvec with retained arrays and device status."""
+        from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
+
+        return self._append_native(
+            DeviceCSRMatvecNode(
+                row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+                transpose=True,
+            )
+        )
+
     def device_segmented_coalesce(
         self, ids, offsets, values, unique_ids, output_offsets, counts, sums, inverse, status,
         *, extent, output_extent

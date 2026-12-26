@@ -3906,6 +3906,65 @@ driver 对象、RHS/output/initial guess 以及 operator/preconditioner 资源�
 必须重新执行 `factorize()`。pattern、matrix、ndarray 和 solver 都属于
 Program generation，执行 `ti.reset()` 后全部失效。
 
+### 动态稀疏行的正向与转置乘法
+
+CPU、CUDA 和 Vulkan 上用 `ti.linalg.device_csr_matvec` 计算 Jv，
+用 `ti.linalg.device_csr_transpose_matvec` 计算 Jᵀλ。
+`ti.graph.GraphBuilder` 提供同名同参数方法，每次调用或重放读取设备上的当前内容。
+拓扑固定、行内列号有序且唯一时仍可用 `SparsePattern.csr`。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+offsets = put([0, 2, 2, 5], ti.i32)
+columns = put([2, 0, 3, 1, 2], ti.i32)
+values = put([1, -1, 1, 1, -2], ti.f32)
+v = put([1, 2, 4, 8], ti.f32)
+nnz = ti.DeviceExtent(5).set(5)
+y, z = ti.ndarray(ti.f32, 3), ti.ndarray(ti.f32, 4)
+sy, sz = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_matvec(offsets, columns, values, v, y, sy, extent=nnz)
+ti.linalg.device_csr_transpose_matvec(
+    offsets, columns, values, y, z, sz, extent=nnz, upstream_status=sy,
+)
+ti.sync()
+assert sz[0] == 0
+print(y.to_numpy(), z.to_numpy())
+```
+
+结果为 y = [3, 0, 2]、z = [−3, 2, −1, 2]。转置入口也能直接读取独立的行向量 λ，
+独立调用可省略 `upstream_status`。若先用 `device_segmented_coalesce` 合并贡献，
+可将新边界、唯一 ID、和及输出长度直接用作 offsets、columns、values 和 nnz。
+这里的 ID 必须是合法列号。
+
+* 所有数组含长度状态均为互不重叠的一维标量 ndarray。行数 R、列数 C、条目容量 N
+  固定且为正。正向读 C 个元素、写 R 个元素，转置读 R 个元素、写 C 个元素。
+  向量和系数为 f32，列号为 i32。列号和系数长度均为 N，仅读有效前缀。
+* 行边界含终点，共 R+1 个 i32，从零开始，单调不降，终点等于设备有效数。
+  相邻边界相等表示空行。有效列号必须在 [0, C) 内，系数为零也不能越界。
+  列无需排序，行内重复和跨行共享都逐项贡献。每次覆盖全部输出，空行或未访问列写零。
+* 单个设备写入者按行序和行内存储顺序用 f32 累加，先合并重复项可能改变舍入。
+  考虑设备乘加融合及次正规数处理差异。小样本测试采用绝对容差 1e-6、相对容差 1e-5，
+  实际应用按输入尺度选取。工作量随行列数和有效条目数线性增长，适合小规模。
+  无需稠密化、存储转置或额外工作区。
+* 检查长度为 1 的 i32 状态。0 成功，含合法空矩阵。失败清零全部输出。
+  1 表示长度非法或上游长度溢出，2 边界错误，3 列号越界，
+  4 有效系数、引用的向量元素、乘积或中间和非有限。
+  可选的上游状态非零时优先返回 5。串联时传入前一步状态，用户更新须检查成功。
+* AOT 导出时用 `source_bindings` 为全部保留数组和长度状态命名。
+  缓冲区保活到执行结束，主机读取或复用前等待。运行时重置后绑定失效。不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_matvec --arch cpu --archive products.tcm`
+查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
+将归档选项换为 `--eager` 可走普通调用。
+
 ## 稀疏布局 API
 
 按workload选择布局及功能状态见

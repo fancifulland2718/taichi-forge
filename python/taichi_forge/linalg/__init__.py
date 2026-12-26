@@ -1,6 +1,7 @@
 """Runtime-bound and sparse linear algebra support."""
 
 from taichi_forge.linalg._decomposition import eig, polar_decompose, svd, sym_eig
+from taichi_forge.linalg._device_csr_matvec import device_csr_matvec, device_csr_transpose_matvec
 from taichi_forge.linalg._dense_solve import solve
 from taichi_forge.linalg import experimental
 from taichi_forge.linalg import small as small

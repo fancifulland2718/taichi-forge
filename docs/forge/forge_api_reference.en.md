@@ -4770,6 +4770,78 @@ until `factorize()` runs again. All patterns, matrices, ndarrays, and
 solvers are Program-generation objects and become invalid after
 `ti.reset()`.
 
+### Products with mutable CSR rows
+
+Use `ti.linalg.device_csr_matvec` for Jv and
+`ti.linalg.device_csr_transpose_matvec` for Jᵀλ on CPU, CUDA and Vulkan.
+Both also accept the same arguments as methods of `ti.graph.GraphBuilder`.
+They read the device arrays on every call or replay. Use the existing
+`SparsePattern.csr` path for fixed, sorted, unique patterns.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+def put(data, dtype):
+    buf = ti.ndarray(dtype, len(data))
+    buf.from_numpy(np.array(data, np.int32 if dtype == ti.i32 else np.float32))
+    return buf
+
+offsets = put([0, 2, 2, 5], ti.i32)
+columns = put([2, 0, 3, 1, 2], ti.i32)
+values = put([1, -1, 1, 1, -2], ti.f32)
+v = put([1, 2, 4, 8], ti.f32)
+nnz = ti.DeviceExtent(5).set(5)
+y, z = ti.ndarray(ti.f32, 3), ti.ndarray(ti.f32, 4)
+sy, sz = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_matvec(offsets, columns, values, v, y, sy, extent=nnz)
+ti.linalg.device_csr_transpose_matvec(
+    offsets, columns, values, y, z, sz, extent=nnz, upstream_status=sy,
+)
+ti.sync()
+assert sz[0] == 0
+print(y.to_numpy(), z.to_numpy())
+```
+
+The example gives y = [3, 0, 2] and z = [−3, 2, −1, 2]. The transpose
+also accepts any independent row vector λ. Omit `upstream_status` for an
+independent product. To use mutable contributions, pass the output offsets,
+unique IDs, sums and output extent from `device_segmented_coalesce` directly
+as offsets, columns, values and nnz. IDs must be valid column numbers.
+
+* Use disjoint one-dimensional scalar ndarrays including the extent state.
+  The row vector length R, column vector length C and entry capacity N
+  are fixed and positive. Forward reads C and writes R, transpose reads R
+  and writes C. The vectors and coefficients are f32. Both the coefficient
+  and i32 column arrays have length N. Only the active prefix participates.
+* Supply R+1 nondecreasing i32 offsets from zero through the device count.
+  Equal offsets describe an empty row. Every active column must be in
+  [0, C), including entries whose coefficient is zero. Columns may be
+  unsorted. Each entry contributes separately, including repeated columns
+  within and across rows. All output positions are overwritten.
+* One device writer accumulates in row and entry order in f32. Pre-summing
+  duplicates can change rounding. Allow for device arithmetic, contraction
+  and subnormal handling. The small numerical tests use absolute tolerance
+  1e-6 and relative tolerance 1e-5. Choose tolerances for your input scale.
+  The work is linear in dimensions and active entries. No dense matrix,
+  stored transpose or extra workspace is needed. Prefer small systems.
+* Check the length-one i32 status. Zero means success, including a valid
+  empty matrix. Errors clear the entire output. Code 1 indicates an invalid
+  count or upstream extent overflow, 2 malformed offsets, 3 a bad column
+  and 4 a nonfinite active coefficient, referenced vector element, product
+  or partial sum. A nonzero optional input status takes priority and gives 5.
+  Pass the prior status when chaining products. Gate user updates on success.
+* Name all retained arrays and extent states in AOT `source_bindings`.
+  Keep buffers alive until completion and wait before host access or reuse.
+  Runtime reset invalidates the bindings. Automatic differentiation is
+  unsupported.
+
+Run `python -m taichi_forge.examples.graph.device_csr_matvec --arch cpu --archive products.tcm`
+to see coalescing, both products, inner products and guarded updates over
+seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
+option with `--eager` for ordinary calls.
+
 ## Sparse Layout APIs
 
 For workload-level layout selection and feature status, see
