@@ -69,26 +69,36 @@ pipeline cache 与 kernel offline cache 独立：`offline_cache=False` 不会关
 
 Forge 0.7.3 checks the operand type when generating SPIR-V. The Vulkan device
 must provide `spirv_has_float64` for double precision. The table describes the
-operations Forge can emit through its current GLSL.std.450 path.
+operations Forge can emit on Vulkan.
 
 Forge 0.7.3 在生成 SPIR-V 时检查操作数类型。双精度要求设备支持
-`spirv_has_float64`。下表列出当前 GLSL.std.450 路径可生成的指令。
+`spirv_has_float64`。下表列出当前 Vulkan 后端可生成的操作。
 
 | Kernel functions / 内核函数 | f32 | f64 |
 | --- | --- | --- |
 | `ti.sqrt`, `ti.floor` | Supported / 支持 | Supported with device FP64 / 需要设备支持 |
 | `ti.sin`, `ti.cos`, `ti.tan`, `ti.asin`, `ti.acos`, `ti.atan2` | Supported / 支持 | Compile error / 编译时报错 |
-| `ti.exp`, `ti.log` | Supported / 支持 | Compile error / 编译时报错 |
+| `ti.exp`, `ti.log` | Supported / 支持 | Device f64 arithmetic / 设备端双精度算术 |
+
+For explicit f64, `ti.exp` and `ti.log` use range reduction and polynomials
+in both math modes. Use `fast_math=False` for accuracy checks. The default
+mode may optimize surrounding expressions. Current f64 ndarray storage
+also requires `spirv_has_int64`. The [example](../../python/taichi_forge/examples/graph/exp_log.py)
+declares both capabilities. Exponential overflow yields positive infinity.
+A subnormal result can flush to zero. Log of either signed zero yields
+negative infinity, and negative inputs yield NaN. Both operations propagate
+NaNs without promising a particular payload. See the
+[precision and replay checks](vulkan_atomic_compatibility.zh.md#指数与自然对数).
 
 For example, `Vulkan GLSL.std.450 Atan2 does not support f64 operands`
 identifies a code generation limit. Forge keeps the requested precision.
-Use CPU or CUDA for the double-precision functions in the last two rows.
+Use CPU or CUDA for double-precision trigonometric functions in the table.
 An explicit cast to f32 is appropriate only after checking the input range
 and error budget. The 3×3 symmetric solver `ti.sym_eig` uses Jacobi rotations
 and no longer depends on these trigonometric functions.
 
 若看到 `Vulkan GLSL.std.450 Atan2 does not support f64 operands`，说明当前
-代码生成路径不支持该组合。Forge 不会自动降低精度。需要表中后两行函数的
+代码生成路径不支持该组合。Forge 不会自动降低精度。需要表中三角函数的
 双精度结果时可选择 CPU 或 CUDA。显式转换到 f32 前应核对输入范围与误差预算。
 三阶实对称矩阵的 `ti.sym_eig` 使用 Jacobi 旋转，已消除对这些三角函数的依赖。
 
