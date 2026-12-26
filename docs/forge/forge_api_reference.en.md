@@ -2546,6 +2546,64 @@ and pass `cpu gather.tcm` to the
 [Runtime consumer](../../tests/python/aot/algorithms/aot_device_gather_probe.py).
 Export each backend separately. Fixed-length `experimental_gather` is unchanged.
 
+### Sum contributions by device target index
+
+Use `ti.algorithms.device_scatter_sum` or `builder.device_scatter_sum` with
+the same arguments. Pass one array per side or matching nonempty tuples or
+lists of columns. Upstream producers write the contributions, shared i32
+indices, record count m and target count n on each frame. Downstream
+operators use the independent `summed` extent.
+
+```python
+records, targets, summed = ti.DeviceExtent(4), ti.DeviceExtent(7), ti.DeviceExtent(7)
+indices, status = ti.ndarray(ti.i32, 4), ti.ndarray(ti.i32, 1)
+mass, momentum = ti.ndarray(ti.f32, 4), ti.ndarray(ti.f32, 4)
+total_mass, total_momentum = ti.ndarray(ti.f32, 7), ti.ndarray(ti.f32, 7)
+
+builder = ti.graph.GraphBuilder()
+builder.device_scatter_sum(
+    (mass, momentum), indices, (total_mass, total_momentum), summed, status,
+    contribution_extent=records, target_extent=targets,
+)
+```
+
+Each contribution column and the index table have positive capacity M.
+Each output column and its extent have positive capacity N. M and N can
+differ. Use disjoint one-dimensional scalar ndarrays, including all three
+extent states and the single i32 status element. Keep inputs and bindings
+stable until completion. Each submission validates the frame before summing
+from zero. Only the first m records contribute. Indices may repeat in any
+order, even with m greater than n. Untouched targets and the output tail
+are zero. Existing `experimental_scatter_add` accumulation is unchanged.
+
+| `status[0]` | Condition | `summed.state` | Result |
+| --- | --- | --- | --- |
+| 0 | Success, including m equal to zero | [n, 0] | Sums by target and column |
+| 1 | Count outside capacity or upstream overflow | [0, 1] | All zeros |
+| 2 | Any active index outside `0 <= indices[j] < n` | [0, 1] | All zeros |
+
+Zero targets require zero contributions. Failure preserves upstream state.
+Publish valid inputs to recover on the same binding. Each column pair uses
+a matching i32, u32, i64, u64, f32 or f64 dtype. One device thread per column
+adds contributions in input order without atomics. All integer partial sums
+must fit the dtype. Status does not detect arithmetic overflow. Validation
+and per-column sums are serial. Large-batch throughput is unmeasured. Floating
+addition uses the column precision. For long sequences or cancellation,
+scale the error tolerance with the number and absolute sum of terms.
+Vulkan 64-bit storage requires shaderInt64. Declare it and, for f64, also
+shaderFloat64 when exporting.
+
+The [velocity example](../../python/taichi_forge/examples/graph/device_scatter_sum.py)
+produces indices and contributions on device, sums mass and momentum,
+computes velocity and samples it with `device_gather`. With [3, 0, 3, 4],
+m=3 and n=4 the samples are approximately [1.8, −2, 1.8]. The example
+checks relative error within 1e−6 and exact zeros. Raising m to 4 rejects
+the frame. Raising n to 5 then gives a fourth velocity of −3.
+Name the fixed arrays and extent states in `source_bindings`. Run
+`python -m taichi_forge.examples.graph.device_scatter_sum --arch cpu --archive transfer.tcm`
+then pass `cpu transfer.tcm` to the [Runtime consumer](../../tests/python/aot/algorithms/aot_device_scatter_sum_probe.py).
+Export separate archives for CUDA and Vulkan.
+
 ### Reduce mutable device segments and locate extrema
 
 Use `ti.algorithms.device_segmented_reduce` or `builder.device_segmented_reduce`

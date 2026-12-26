@@ -61,6 +61,22 @@ f64 存储缓冲，原生共享浮点原子路线也需要 `spirv_has_float64` �
 - 任务布局构造失败时保留首个错误、kernel 名、从零开始的任务编号和任务名。描述符超限信息列出需求量、可用量及相关上限。普通与 update-after-bind 容量按原规则计算。失败的登记会重放首错，修正资源后需重新建立登记。
 - Vulkan 共享整数 `atomic_mul` 保留实际指针的符号与位宽。64 位路径要求 `spirv_has_int64` 和 `spirv_has_shared_atomic_int64`，另受设备策略限制。CPU 的共享工作组在既有顺序执行阶段可把乘法降为加载、乘法和存储，保留更新前的值。
 
+## 多设备上的累加计划
+
+`scatter_add` 与 `grouped_reduce` 的原生 f64 原子路线要求**消费端**具备
+`spirv_has_float64` 和 `spirv_has_atomic_float64_add`。仅支持 f64 存储或原子
+最小值和最大值不能满足加法要求。多设备环境中，前端自动选择的设备可能与独立
+Runtime 的默认索引 0 不同。
+
+实测可用 `tests/python/aot/algorithms/test_aot_scatter_add.py` 和
+`test_aot_grouped_reduce.py` 中的 `sequence_runtime_only_and_borrowed` 用例复核。
+导出端支持 f64 原子加法、独立端缺少该能力时，两条旧路线均在准备阶段拒绝。
+将测试进程的 `TI_TEST_VULKAN_DEVICE_INDEX` 指向与导出端能力相符的设备后，两项通过。
+该变量由测试脚本读取。应用应核对 `Runtime("vulkan", device_index=...)` 的
+`device_capabilities()`。新 `device_scatter_sum` 按记录顺序求和，无需浮点原子加法，
+在上述两类消费端均通过双列和宽类型验证。两种路线的覆盖和累加语义不同，不能自动替换。
+若后续需要跨设备分发原生原子计划，再检查导出能力声明与准备阶段的错误细分。
+
 ## 资源布局的验收范围
 
 外部 LX PRO 小场景已验证通用包及 Vulkan 专用包能建立 74 个启用

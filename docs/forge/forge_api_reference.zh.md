@@ -2098,6 +2098,52 @@ shaderFloat64，导出时通过 `ti.aot.Module(caps=...)` 声明对应能力。
 再将 `cpu gather.tcm` 传给[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_gather_probe.py)。
 其他后端分别导出对应归档。固定长度的 `experimental_gather` 保持原有语义。
 
+### 按设备端变长下标散射求和
+
+`ti.algorithms.device_scatter_sum` 和 `builder.device_scatter_sum` 参数相同。单列传数组，
+多列传等长的非空元组或列表。上游每帧写入贡献、共享的 i32 下标表、贡献数 m 和目标数 n。
+下游用独立的 `summed` 作为有效范围。
+
+```python
+records, targets, summed = ti.DeviceExtent(4), ti.DeviceExtent(7), ti.DeviceExtent(7)
+indices, status = ti.ndarray(ti.i32, 4), ti.ndarray(ti.i32, 1)
+mass, momentum = ti.ndarray(ti.f32, 4), ti.ndarray(ti.f32, 4)
+total_mass, total_momentum = ti.ndarray(ti.f32, 7), ti.ndarray(ti.f32, 7)
+
+builder = ti.graph.GraphBuilder()
+builder.device_scatter_sum(
+    (mass, momentum), indices, (total_mass, total_momentum), summed, status,
+    contribution_extent=records, target_extent=targets,
+)
+```
+
+每个贡献列与下标表的正容量均为 M，每个输出列与结果长度的正容量均为 N。
+M 和 N 可以不同。各数组都是存储互不重叠的一维标量 ndarray，包括三个长度状态和单元素
+i32 状态码。提交完成前保持绑定和输入内容稳定。每次提交先校验整批，再按列从零累加。
+仅前 m 项参与，允许乱序、重复及 m 大于 n。未命中目标与输出尾部都补零。原有
+`experimental_scatter_add` 的累加语义保持不变。
+
+| `status[0]` | 判定 | `summed.state` | 结果 |
+| --- | --- | --- | --- |
+| 0 | 成功，含 m 为零 | [n, 0] | 每个目标收到的各列之和 |
+| 1 | 长度不在各自容量内或任一上游溢出 | [0, 1] | 所有列全零 |
+| 2 | 前 m 项中有下标不满足 `0 <= indices[j] < n` | [0, 1] | 所有列全零 |
+
+当 n 为零时只有 m 也为零才合法。失败保留上游状态，重新发布合法输入即可恢复。
+每对输入输出列使用相同的 i32、u32、i64、u64、f32 或 f64 类型。每列由一个设备线程
+按记录顺序累加，无需原子加法。所有整数中间和都必须在对应类型范围内，状态码不检测数值溢出。
+校验和每列累加均为串行，尚未评估大批量吞吐。浮点使用原列精度，长序列或相消时应按累计绝对值与项数评估误差。Vulkan 的 64 位
+存储要求 shaderInt64，f64 还要求 shaderFloat64，导出时声明相应能力。
+
+[速度示例](../../python/taichi_forge/examples/graph/device_scatter_sum.py)在图内产生下标和贡献，
+先按目标汇总质量与动量，再计算速度并用 `device_gather` 取回。下标 [3, 0, 3, 4]，
+m=3、n=4 时取回约 [1.8, −2, 1.8]，示例按相对误差 1e−6 核对，零值精确匹配。
+m 改为 4 时整批拒绝，n 增至 5 后第四条速度为 −3。
+用 `source_bindings` 命名所有固定数组及各长度的 `.state`。
+运行 `python -m taichi_forge.examples.graph.device_scatter_sum --arch cpu --archive transfer.tcm`，
+再将 `cpu transfer.tcm` 传给[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_scatter_sum_probe.py)。
+CUDA 和 Vulkan 分别用对应后端导出与重放。
+
 ### 用设备端可变边界归约并定位极值
 
 普通入口 `ti.algorithms.device_segmented_reduce` 与
