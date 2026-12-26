@@ -37,7 +37,13 @@ def _run_cases(cases, workspace_shape, **options):
                 result = dst.to_numpy()
                 np.testing.assert_allclose(result, expected, rtol=2e-5, atol=2e-5, equal_nan=True)
                 if options.get("transform") == "r2c":
-                    assert not result[..., (0, -1), 1].any()
+                    rank = options.get("spatial_rank", 1)
+                    for j in (0, -1):
+                        plane = result[..., j, 0] + 1j * result[..., j, 1]
+                        partner = plane
+                        for axis in range(1 - rank, 0):
+                            partner = np.take(partner, -np.arange(plane.shape[axis]), axis=axis)
+                        np.testing.assert_array_equal(plane, np.conj(partner))
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -143,3 +149,95 @@ def test_device_fft_contract():
         frozen.compile()
     with pytest.raises(RuntimeError, match="reset|runtime"):
         ti.linalg.device_fft(src, dst, work)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_fft_nd():
+    rng = np.random.default_rng(108)
+    for shape, rank in (((4, 8), 2), ((2, 8, 4), 2), ((2, 4, 8), 3), ((2, 4, 8, 16), 3)):
+        axes = tuple(range(-rank, 0))
+        volume = int(np.prod(shape[-rank:]))
+        work = (*shape, 2)
+        x = rng.uniform(-0.5, 0.5, shape).astype(np.float32)
+        z = x + 1j * rng.uniform(-0.5, 0.5, shape).astype(np.float32)
+        _run_cases([(_pair(z), _pair(np.fft.fftn(z, axes=axes)))], work, spatial_rank=rank)
+        _run_cases(
+            [(_pair(z), _pair(np.fft.ifftn(z, axes=axes)))],
+            work,
+            spatial_rank=rank,
+            direction="inverse",
+            output_scale=1 / volume,
+        )
+        spectrum = _pair(np.fft.rfftn(x, axes=axes) / volume)
+        _run_cases([(x, spectrum)], work, transform="r2c", spatial_rank=rank, output_scale=1 / volume)
+        _run_cases([(spectrum, x)], work, transform="c2r", spatial_rank=rank)
+
+        # Feed this backend's compact output directly to its inverse.
+        src, bins, dst, scratch = _buf(*shape), _buf(*spectrum.shape), _buf(*shape), _buf(*work)
+        builder = ti.graph.GraphBuilder()
+        builder.device_fft(src, bins, scratch, transform="r2c", spatial_rank=rank)
+        builder.device_fft(bins, dst, scratch, transform="c2r", spatial_rank=rank, output_scale=1 / volume)
+        with closing(builder.compile()) as graph:
+            bound = graph.bind({})
+            for host in (x, -x):
+                src.from_numpy(host)
+                graph.submit(bound).wait()
+                np.testing.assert_allclose(dst.to_numpy(), host, rtol=1e-5, atol=2e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_fft_nd_boundary():
+    # Both outer coordinates must be negated, independently of the batch.
+    shape = (2, 4, 8, 4)
+    half = np.zeros((2, 4, 8, 3, 2), np.float32)
+    for j in (0, 2):
+        half[:, 1, 3, j] = [1, 2]
+        half[:, 3, 5, j] = [1, -2]
+    half[:, 1, 3, 1] = [0.25, 1.5]
+    half[1] *= 2
+
+    def inverse(a):
+        return np.fft.irfftn(a[..., 0] + 1j * a[..., 1], s=shape[1:], axes=(1, 2, 3))
+
+    valid = inverse(half)
+    rounded = half.copy()
+    rounded[0, 1, 3, 0, 0] += 5e-6
+    cases = [(half, valid), (rounded, inverse(rounded))]
+    for pos, value in (
+        ((1, 3, 0, 0), 1.01),
+        ((3, 5, 2, 1), 2.0),
+        ((2, 4, 2, 1), 1e-7),
+        ((0, 0, 0, 1), 1),
+        ((1, 3, 0, 0), np.inf),
+        ((3, 5, 2, 1), np.nan),
+    ):
+        bad = half.copy()
+        bad[(0, *pos)] = value
+        expected = valid.copy()
+        expected[0] = np.nan
+        cases.append((bad, expected))
+    cases.append((half, valid))
+    _run_cases(cases, (*shape, 2), transform="c2r", spatial_rank=3, output_scale=1 / 128)
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_device_fft_rank_contract():
+    for fft in (ti.linalg.device_fft, ti.graph.GraphBuilder().device_fft):
+        for rank in (0, 4, 1.0, True, None):
+            with pytest.raises(ValueError, match="spatial_rank"):
+                fft(_buf(4, 8, 2), _buf(4, 8, 2), _buf(4, 8, 2), spatial_rank=rank)
+        for shape, rank in (((4, 8, 2), 3), ((1, 4, 8, 2), 3), ((2, 3, 8, 2), 2), ((2, 2, 4, 8, 2), 2)):
+            with pytest.raises(ValueError, match="workspace|power"):
+                fft(_buf(*shape), _buf(*shape), _buf(*shape), spatial_rank=rank)
+        with pytest.raises(ValueError, match="shapes"):
+            fft(_buf(4, 8), _buf(3, 8, 2), _buf(4, 8, 2), transform="r2c", spatial_rank=2)
+        src = _buf(2, 4, 8, 2)
+        with pytest.raises(ValueError, match="alias"):
+            fft(src, _buf(*src.shape), src, spatial_rank=3)
+    for shape, ranks in (((4, 8, 2), (1, 2)), ((2, 4, 8, 2), (2, 3))):
+        identifiers = set()
+        for rank in ranks:
+            args = [_buf(*shape) for _ in range(3)]
+            with closing(ti.graph.GraphBuilder().device_fft(*args, spatial_rank=rank).compile()) as graph:
+                identifiers.add(graph._spec.nodes[0].executable.graph_physical_plan_id)
+        assert len(identifiers) == 2

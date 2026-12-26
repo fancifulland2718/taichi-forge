@@ -1428,7 +1428,7 @@ Measure the complete rendering/query-consumer window rather than assuming a spee
 
 ### Batched 1D FFT and circular filtering
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
 and `ti.graph.GraphBuilder.device_fft` take the same arguments. They run a
 radix-2 FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
 or VkFFT. The existing `record_fft`, `CufftPlan1D` and `VulkanFftPlan` APIs keep
@@ -1478,7 +1478,7 @@ one direction by 1/N.
   in execution order and use separate workspaces for concurrent transforms.
   Keep buffers alive and wait for completion before host access or release.
   Recreate the arrays and graph after a runtime reset. Name all arrays,
-  including workspace, in `source_bindings` for AOT export. Only 1D f32
+  including workspace, in `source_bindings` for AOT export. Only f32
   transforms are supported. Automatic differentiation is unavailable.
 
 Run `python -m taichi_forge.examples.graph.device_fft --arch cpu --archive filter.tcm`
@@ -1491,6 +1491,66 @@ The example places each user kernel in a single-dispatch segment. Vulkan
 statistics can show `ordinary_fallback` for these segments. The kernels still
 execute on Vulkan, so the example needs no global recording policy change.
 Recheck the printed paths if segmentation or single-dispatch recording changes.
+
+### Multidimensional FFTs for planes and volumes
+
+Both `ti.linalg.device_fft` and `GraphBuilder.device_fft` accept `spatial_rank`.
+The default 1 preserves the 1D layouts above. For a real array of shape (4, 8)
+it computes four independent length-8 transforms. Select 2 for a single 2D
+transform, or 3 for volume data. Each spatial axis has its own radix-2
+butterfly stages and must have power-of-two length >= 2. An optional leading
+batch axis is allowed on all arrays.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+x = ti.ndarray(ti.f32, (4, 8))
+y = ti.ndarray(ti.f32, (4, 8))
+bins = ti.ndarray(ti.f32, (4, 5, 2))
+work = ti.ndarray(ti.f32, (4, 8, 2))
+pulse = np.zeros((4, 8), np.float32)
+pulse[1, 7] = 1
+x.from_numpy(pulse)
+ti.linalg.device_fft(x, bins, work, transform="r2c", spatial_rank=2)
+ti.linalg.device_fft(bins, y, work, transform="c2r", spatial_rank=2, output_scale=1 / 32)
+ti.sync()
+print(bins.to_numpy()[[1, 3, 1], [0, 0, 4]], y[1, 7])
+```
+
+The shifted impulse has values −i, +i and +i at (1, 0), (3, 0) and (1, 4).
+The inverse recovers 1 at (1, 7). Clearing the imaginary parts across entire
+boundary planes would lose this phase information.
+
+| spatial_rank | Real signal | Full complex signal and workspace | Half-spectrum |
+|---|---|---|---|
+| 2 | (H, W) | (H, W, 2) | (H, W/2+1, 2) |
+| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W/2+1, 2) |
+
+* Only the last spatial axis is compressed. C2C uses full complex shapes in
+  both directions. For P spatial points per grid, apply 1/P once for a round
+  trip, excluding the batch count. Scratch uses 8BP bytes within the signed
+  32-bit byte range. Spatial rank is part of plan identity. The 1D binding,
+  lifetime and disjointness rules still apply.
+* Use finite input. To reconstruct omitted frequencies in scratch, C2R negates
+  all spatial coordinates modulo their respective extents and conjugates the
+  result. On the planes at last-axis frequencies 0 and W/2, both partners
+  are stored. R2C emits exact conjugate pairs there.
+* Points where every axis is at zero or half its length must be real, with
+  either sign of imaginary zero. For other pairs compare the real components
+  and the imaginary components with one sign reversed. The allowed difference
+  is `1e-5 * max(1, abs(a), abs(b))` per component. Within tolerance, C2R
+  preserves input and takes the real part of the inverse. Nonfinite boundary
+  values, excessive mismatches or imaginary self-conjugate points produce NaNs
+  throughout that batch member. Interior bins have no finiteness precheck.
+
+Run `python -m taichi_forge.examples.graph.device_fft_nd --arch cpu --archive volume.tcm`
+to filter two 2×4×8 volumes. Device kernels update a frequency response that
+adds a weighted copy shifted by one cell on each axis, then compute a residual
+against a unit impulse. The first volume's residual at the origin changes from
+−1 to 1 to −1.5. Replace the archive option with `--eager` or export separately
+for `cuda` and `vulkan`.
 
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND` (0.6.3)
 

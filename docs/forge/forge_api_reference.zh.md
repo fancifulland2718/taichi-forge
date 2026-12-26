@@ -1145,7 +1145,7 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 
 ### 一维批量 FFT 与实信号周期滤波
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
 和 `ti.graph.GraphBuilder.device_fft` 使用相同参数。在当前 CPU、CUDA 或 Vulkan
 设备上执行基 2 快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
 `CufftPlan1D` 和 `VulkanFftPlan` 仍按各自的约定工作。
@@ -1187,7 +1187,7 @@ print(bins.to_numpy()[2], y.to_numpy())
   形状、方向和缩放在录制时确定。按依赖顺序复用工作区，并发执行须另备工作区。
   在提交完成前保留缓冲区，等完成后再从主机读取、修改或释放。运行时重置后
   重新创建数组和图。AOT 导出用 `source_bindings` 命名所有数组，包含工作区。
-  仅限一维 f32，未提供自动微分。
+  仅支持 f32，未提供自动微分。
 
 运行 `python -m taichi_forge.examples.graph.device_fft --arch cpu --archive filter.tcm`
 可查看两批信号的周期滤波与残差。将 `cpu` 换成 `cuda` 或 `vulkan` 时分别导出，
@@ -1198,6 +1198,56 @@ print(bins.to_numpy()[2], y.to_numpy())
 Vulkan 的执行统计可能显示 `ordinary_fallback`，此时用户内核仍在 Vulkan 上
 执行。若改变分段或单次派发录制策略，可用上面的示例重新检查 paths。
 本接口无需改变全局录制策略。
+
+### 平面与体网格的多维 FFT
+
+`ti.linalg.device_fft` 和 `GraphBuilder.device_fft` 都接受 `spatial_rank`。
+默认 1 沿用上述一维布局。对同一个 (4, 8) 实数数组，默认执行四次长度为 8
+的变换，指定 2 才执行一次二维变换。用 3 选择三维变换。各空间轴独立做基 2
+蝶形运算，每轴长度均须为不小于 2 的二次幂。仍可在全部数组前加一个批次轴。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+x = ti.ndarray(ti.f32, (4, 8))
+y = ti.ndarray(ti.f32, (4, 8))
+bins = ti.ndarray(ti.f32, (4, 5, 2))
+work = ti.ndarray(ti.f32, (4, 8, 2))
+pulse = np.zeros((4, 8), np.float32)
+pulse[1, 7] = 1
+x.from_numpy(pulse)
+ti.linalg.device_fft(x, bins, work, transform="r2c", spatial_rank=2)
+ti.linalg.device_fft(bins, y, work, transform="c2r", spatial_rank=2, output_scale=1 / 32)
+ti.sync()
+print(bins.to_numpy()[[1, 3, 1], [0, 0, 4]], y[1, 7])
+```
+
+移位脉冲在 (1, 0)、(3, 0)、(1, 4) 的频谱依次为 −i、+i、+i，逆变换在
+(1, 7) 还原 1。若把末轴两端整面虚部清零，会丢失跨轴相位。
+
+| spatial_rank | 实数信号 | 全复数信号及工作区 | 实数半谱 |
+|---|---|---|---|
+| 2 | (H, W) | (H, W, 2) | (H, W/2+1, 2) |
+| 3 | (D, H, W) | (D, H, W, 2) | (D, H, W/2+1, 2) |
+
+* 只压缩末空间轴。C2C 正逆均用全复数形状。设 P 为每个网格的空间点数，
+  往返只乘一次 1/P，批次不计入。工作区占 8BP 字节，仍限有符号 32 位字节
+  范围。空间维数是计划的一部分，绑定、寿命及数组隔离约定与一维相同。
+* 输入须有限。C2R 在工作区补齐负频率时对全部空间坐标同时取负并按各轴
+  长度取模，然后取复共轭。末轴频率为 0 和 W/2 的两个面上，镜像点也在
+  已存储范围。R2C 在这两个面上输出精确共轭对。
+* 所有轴都处于 0 或各自半长的点必须为实数，虚部允许正负零。其他共轭对
+  按分量比较实部和实部、虚部和对方虚部的相反数。允许的绝对差为
+  `1e-5 * max(1, abs(a), abs(b))`。容差内保留输入并取逆变换的实部。
+  边界非有限、配对超差或自共轭点虚部非零会使该批次输出全为 NaN。
+  内部频点不做有限性预检。
+
+运行 `python -m taichi_forge.examples.graph.device_fft_nd --arch cpu --archive volume.tcm`
+查看两个 2×4×8 体网格的周期滤波。设备内核更换频响，将沿每轴平移一格的信号
+加权叠加到原信号，再对单位脉冲目标求残差。第一批三帧原点残差依次为
+−1、1、−1.5。可将归档选项换成 `--eager`，或分别为 `cuda` 和 `vulkan` 导出。
 
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND`（0.6.3）
 

@@ -13,7 +13,7 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 
-def prepare_device_fft(src, dst, workspace, transform, direction, output_scale):
+def prepare_device_fft(src, dst, workspace, transform, direction, output_scale, spatial_rank):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("device_fft does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -46,26 +46,35 @@ def prepare_device_fft(src, dst, workspace, transform, direction, output_scale):
             raise ValueError(f"{a} and {b} must not alias")
 
     shape = workspace.shape
-    if len(shape) not in (2, 3) or shape[-1] != 2:
-        raise ValueError("workspace shape must be (N, 2) or (B, N, 2)")
-    batch, n = math.prod(shape[:-2]), shape[-2]
-    if batch < 1 or n < 2 or n & (n - 1):
-        raise ValueError("device_fft needs a positive batch and a power of two N >= 2")
-    if batch * n * 8 > 0x7FFFFFFF:
+    if type(spatial_rank) is not int or spatial_rank not in (1, 2, 3):
+        raise ValueError("spatial_rank must be 1, 2 or 3")
+    if len(shape) not in (spatial_rank + 1, spatial_rank + 2) or shape[-1] != 2:
+        raise ValueError("workspace needs the spatial axes, a trailing pair and at most one batch axis")
+    spatial = shape[-spatial_rank - 1 : -1]
+    batch = math.prod(shape[: -spatial_rank - 1])
+    if batch < 1 or any(n < 2 or n & (n - 1) for n in spatial):
+        raise ValueError("device_fft needs a positive batch and a power of two >= 2 on each spatial axis")
+    if math.prod(shape) * 4 > 0x7FFFFFFF:
         raise ValueError("workspace exceeds the portable signed 32-bit byte range")
     real = shape[:-1]
-    spectrum = (*shape[:-2], n // 2 + 1, 2)
+    spectrum = (*shape[:-2], shape[-2] // 2 + 1, 2)
     expected = {"c2c": (shape, shape), "r2c": (real, spectrum), "c2r": (spectrum, real)}[transform]
     if (src.shape, dst.shape) != expected:
         raise ValueError(f"{transform} expects source and destination shapes {expected}")
-    return _fft_kernel(shape, transform, direction, scale), arrays, direction, scale
+    return _fft_kernel(shape, spatial_rank, transform, direction, scale), arrays, direction, scale
 
 
 @lru_cache(maxsize=128)
-def _fft_kernel(shape, transform, direction, scale):
-    batch, n = math.prod(shape[:-2]), shape[-2]
-    levels = n.bit_length() - 1
-    batched = len(shape) == 3
+def _fft_kernel(shape, spatial_rank, transform, direction, scale):
+    # Linear indices enumerate all signals. Each butterfly stays inside one
+    # axis of one signal. The optional leading batch never has a stage.
+    axes = shape[-spatial_rank - 1 : -1]
+    points, n = math.prod(axes), axes[-1]
+    total = math.prod(shape[:-1])
+    batch, rows = total // points, points // n
+    levels = tuple(size.bit_length() - 1 for size in axes)
+    strides = tuple(math.prod(axes[i + 1 :]) for i in range(spatial_rank))
+    stages = tuple((strides[i], 1 << level) for i in reversed(range(spatial_rank)) for level in range(levels[i]))
     real_input, real_output = transform == "r2c", transform == "c2r"
     stored = n // 2 + 1 if real_input else n
     sign = -1.0 if direction == "forward" else 1.0
@@ -75,99 +84,152 @@ def _fft_kernel(shape, transform, direction, scale):
     scratch_type = ti.types.ndarray(ti.f32, rank)
 
     @ti.func
-    def read_pair(a: ti.template(), b, j):
-        if ti.static(batched):
-            return a[b, j, 0], a[b, j, 1]
-        else:
-            return a[j, 0], a[j, 1]
+    def index(row, j):
+        # The row prefix has identical extents in full and compact storage.
+        coord = ti.Vector.zero(ti.i32, rank - 1)
+        coord[rank - 2] = j
+        for d in ti.static(range(rank - 2)):
+            axis = ti.static(rank - 3 - d)
+            coord[axis] = row % shape[axis]
+            row = row // shape[axis]
+        return coord
 
     @ti.func
-    def write_pair(a: ti.template(), b, j, re, im):
-        if ti.static(batched):
-            a[b, j, 0], a[b, j, 1] = re, im
+    def mirror(row):
+        partner = row
+        for d in ti.static(range(spatial_rank - 1)):
+            step = ti.static(strides[d] // n)
+            k = (row // step) % axes[d]
+            partner += (((axes[d] - k) % axes[d]) - k) * step
+        return partner
+
+    @ti.func
+    def read_pair(a: ti.template(), row, j):
+        p = index(row, j)
+        return a[p, 0], a[p, 1]
+
+    @ti.func
+    def write_pair(a: ti.template(), row, j, re, im):
+        p = index(row, j)
+        a[p, 0], a[p, 1] = re, im
+
+    @ti.func
+    def mismatch(a, b):
+        bound = ti.f32(1e-5) * ti.max(ti.f32(1.0), ti.max(ti.abs(a), ti.abs(b)))
+        return ti.abs(a - b) > bound
+
+    @ti.func
+    def invalid_boundary(src: ti.template(), row, j):
+        other = mirror(row)
+        re, im = read_pair(src, row, j)
+        peer_re, peer_im = read_pair(src, other, j)
+        bad = (ti.bit_cast(re, ti.i32) & 0x7FFFFFFF) >= 0x7F800000 or (
+            ti.bit_cast(im, ti.i32) & 0x7FFFFFFF
+        ) >= 0x7F800000
+        if row == other:
+            # Both signs of zero are valid. Do not flush subnormals to zero.
+            bad = bad or (ti.bit_cast(im, ti.i32) & 0x7FFFFFFF) != 0
         else:
-            a[j, 0], a[j, 1] = re, im
+            bad = bad or mismatch(re, peer_re) or mismatch(im, -peer_im)
+        return bad
 
     @ti.kernel
     def fft(src: src_type, dst: dst_type, workspace: scratch_type):
-        # Bit-reversed copy. Reconstruct negative frequencies only in scratch.
-        for flat in range(batch * n):
-            b, j = flat // n, flat % n
-            rev = 0
-            for bit in ti.static(range(levels)):
-                rev = (rev << 1) | ((j >> bit) & 1)
+        # Reverse bits within each axis independently, without moving batches.
+        for flat in range(total):
+            row, j = flat // n, flat % n
+            target = flat
+            for d in ti.static(range(spatial_rank)):
+                k = (flat // strides[d]) % axes[d]
+                rev = 0
+                for bit in ti.static(range(levels[d])):
+                    rev = (rev << 1) | ((k >> bit) & 1)
+                target += (rev - k) * strides[d]
             re, im = ti.f32(0.0), ti.f32(0.0)
             if ti.static(real_input):
-                if ti.static(batched):
-                    re = src[b, j]
-                else:
-                    re = src[j]
+                re = src[index(row, j)]
             elif ti.static(real_output):
-                re, im = read_pair(src, b, ti.min(j, n - j))
                 if j > n // 2:
+                    re, im = read_pair(src, mirror(row), n - j)
                     im = -im
+                else:
+                    re, im = read_pair(src, row, j)
             else:
-                re, im = read_pair(src, b, j)
-            write_pair(workspace, b, rev, re, im)
+                re, im = read_pair(src, row, j)
+            write_pair(workspace, target // n, target % n, re, im)
 
-        # Each stage is a separate parallel range. Every butterfly owns two
-        # disjoint locations, with device-wide ordering between stages.
-        for stage in ti.static(range(levels)):
-            for flat in range(batch * (n // 2)):
-                half = ti.static(1 << stage)
-                b, lane = flat // (n // 2), flat % (n // 2)
-                k = lane % half
-                left = (lane // half) * (2 * half) + k
-                ar, ai = read_pair(workspace, b, left)
-                br, bi = read_pair(workspace, b, left + half)
+        # Every stage has its own ordered range of disjoint butterflies.
+        for stage in ti.static(range(len(stages))):
+            for flat in range(total // 2):
+                stride = ti.static(stages[stage][0])
+                half = ti.static(stages[stage][1])
+                delta = ti.static(stride * half)
+                k = (flat // stride) % half
+                left = (flat // delta) * (2 * delta) + flat % delta
+                right = left + delta
+                ar, ai = read_pair(workspace, left // n, left % n)
+                br, bi = read_pair(workspace, right // n, right % n)
                 angle = ti.f32(sign * math.pi / half) * ti.cast(k, ti.f32)
                 c, s = ti.cos(angle), ti.sin(angle)
                 if 2 * k == half:
-                    # The quarter turn is exact even in f32.
                     c, s = ti.f32(0.0), ti.f32(sign)
                 tr, tj = br * c - bi * s, br * s + bi * c
-                write_pair(workspace, b, left, ar + tr, ai + tj)
-                write_pair(workspace, b, left + half, ar - tr, ai - tj)
+                write_pair(workspace, left // n, left % n, ar + tr, ai + tj)
+                write_pair(workspace, right // n, right % n, ar - tr, ai - tj)
 
-        for flat in range(batch * stored):
-            b, j = flat // stored, flat % stored
-            re, im = read_pair(workspace, b, j)
+        for flat in range((total // n) * stored):
+            row, j = flat // stored, flat % stored
+            re, im = read_pair(workspace, row, j)
             if ti.static(real_output):
-                # Self-conjugate bins must be real. Accept both signs of
-                # zero, reject even a subnormal imaginary part on FTZ devices.
-                _, dc = read_pair(src, b, 0)
-                _, ny = read_pair(src, b, n // 2)
-                value = re * ti.f32(scale)
-                if ((ti.bit_cast(dc, ti.i32) | ti.bit_cast(ny, ti.i32)) & 0x7FFFFFFF) != 0:
-                    value = ti.bit_cast(ti.i32(0x7FC00000), ti.f32)
-                if ti.static(batched):
-                    dst[b, j] = value
-                else:
-                    dst[j] = value
+                dst[index(row, j)] = re * ti.f32(scale)
             else:
                 if ti.static(real_input):
                     if j == 0 or j == n // 2:
-                        im = ti.f32(0.0)
-                write_pair(dst, b, j, re * ti.f32(scale), im * ti.f32(scale))
+                        # Emit both members from one representative, keeping
+                        # exact symmetry even when roundoff differs by bin.
+                        other = mirror(row)
+                        if row == other:
+                            im = ti.f32(0.0)
+                        elif row > other:
+                            re, im = read_pair(workspace, other, j)
+                            im = -im
+                write_pair(dst, row, j, re * ti.f32(scale), im * ti.f32(scale))
+
+        if ti.static(real_output):
+            # Validate the two stored boundary planes once per signal, after
+            # all stores. No extra flag buffer or host decision is needed.
+            for b in range(batch):
+                bad = False
+                for outer in range(rows):
+                    row = b * rows + outer
+                    if invalid_boundary(src, row, 0) or invalid_boundary(src, row, n // 2):
+                        bad = True
+                if bad:
+                    for point in range(points):
+                        dst[index(b * rows + point // n, point % n)] = ti.bit_cast(ti.i32(0x7FC00000), ti.f32)
 
     return fft
 
 
-def device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0):
-    """Run an out-of-place 1D radix-2 FFT on CPU, CUDA or Vulkan.
+def device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1):
+    """Run an out-of-place 1D, 2D or 3D radix-2 FFT on CPU, CUDA or Vulkan.
 
     Use disjoint f32 scalar ndarrays. Workspace and full complex signals
-    have shape (N, 2) or (B, N, 2) for N a power of two >= 2. The trailing
-    pair is (real, imaginary). Real signals omit the pair axis. Half-spectra
-    replace N with N // 2 + 1. Inputs remain unchanged.
+    have spatial_rank spatial axes followed by a (real, imaginary) pair.
+    Each spatial extent is a power of two >= 2. An optional leading batch
+    is independent. The default spatial_rank=1 preserves batched 1D calls.
+    Real signals omit the pair axis. Half-spectra replace only the last
+    spatial extent N with N // 2 + 1. Inputs remain unchanged.
 
     C2C defaults to forward. R2C is forward, C2R inverse. Use lowercase
     transform and direction names. Forward uses a negative exponent.
-    Both directions are unnormalized. Pass output_scale=1/N once for a
-    round trip. C2R requires a Hermitian half-spectrum. A nonzero imaginary
-    DC or Nyquist component produces NaNs for that batch member.
+    Both directions are unnormalized. Scale by the reciprocal spatial
+    volume once for a round trip. Use finite inputs. C2R requires conjugate
+    pairs on the two stored boundary planes. Self-conjugate bins must be
+    real. Other pairs allow 1e-5 times max(1, both magnitudes) per component.
+    Invalid boundary data produces NaNs for that batch member.
 
     Keep all arrays live through completion. Reuse workspace only in order.
     """
-    kernel, arrays, _, _ = prepare_device_fft(src, dst, workspace, transform, direction, output_scale)
+    kernel, arrays, _, _ = prepare_device_fft(src, dst, workspace, transform, direction, output_scale, spatial_rank)
     kernel(*arrays.values())

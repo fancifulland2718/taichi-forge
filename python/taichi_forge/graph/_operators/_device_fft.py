@@ -18,6 +18,7 @@ class DeviceFftNode(NativeGraphNode, FrozenNativeRecipeSource):
     transform: str
     direction: Optional[str]
     output_scale: float
+    spatial_rank: int = 1
 
     def materialize(self):
         return self.compile()
@@ -25,7 +26,9 @@ class DeviceFftNode(NativeGraphNode, FrozenNativeRecipeSource):
     def compile(self):
         return _DeviceFft(
             self,
-            *prepare_device_fft(self.src, self.dst, self.workspace, self.transform, self.direction, self.output_scale),
+            *prepare_device_fft(
+                self.src, self.dst, self.workspace, self.transform, self.direction, self.output_scale, self.spatial_rank
+            ),
         )
 
 
@@ -49,7 +52,7 @@ class _DeviceFft(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         return (
-            f"device-fft:radix2:v1:{self._backend}:f32:{s.workspace.shape}:"
+            f"device-fft:radix2:v2:{self._backend}:f32:{s.spatial_rank}d:{s.workspace.shape}:"
             f"{s.transform}:{self._direction}:{self._scale.hex()}"
         )
 
@@ -59,6 +62,7 @@ class _DeviceFft(RetainedKernelExecutable):
             kind="device_fft",
             dtype="f32",
             workspace_shape=self._source.workspace.shape,
+            spatial_rank=self._source.spatial_rank,
             transform=self._source.transform,
             direction=self._direction,
             output_scale=self._scale,
