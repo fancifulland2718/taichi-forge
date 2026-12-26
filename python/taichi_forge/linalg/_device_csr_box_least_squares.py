@@ -52,19 +52,15 @@ def prepare_box_least_squares(
         raise ValueError("lower, upper and optional initial require one element per column")
     if error.shape != (1,):
         raise ValueError("error must have length one")
-    kernel = _box_solver(int(b.shape[0]), int(x.shape[0]), extent.capacity, mu, atol, initial is not None)
+    kernel = _box_solver(int(b.shape[0]), int(x.shape[0]), extent.capacity, values.dtype, mu, atol, initial is not None)
     return kernel, arrays, mu, atol
 
 
 @lru_cache(maxsize=128)
-def _box_solver(rows, cols, capacity, mu, atol, warm):
+def _box_solver(rows, cols, capacity, dtype, mu, atol, warm):
     index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(ti.f32, 1)
-    validate, evaluate, _, nonfinite = _least_squares_ops(rows, cols, capacity, mu)
-
-    @ti.func
-    def flushed(value):
-        return value == 0 and (ti.bit_cast(value, ti.i32) & 0x7FFFFFFF) != 0
+    vector = ti.types.ndarray(dtype, 1)
+    validate, evaluate, _, nonfinite, flushed = _least_squares_ops(rows, cols, capacity, dtype, mu)
 
     @ti.func
     def diagonal(
@@ -78,10 +74,10 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
         # sum_k |a_ik| * sum_k |a_ik| p_k^2, even with duplicate entries.
         # This positive diagonal majorizes the Hessian of the half objective.
         for j in range(cols):
-            scale[j] = ti.f32(mu)
+            scale[j] = dtype(mu)
         for r in range(rows):
             if weights[r] > 0:
-                total = ti.f32(0.0)
+                total = dtype(0.0)
                 for i in range(offsets[r], offsets[r + 1]):
                     total += ti.abs(values[i])
                 for i in range(offsets[r], offsets[r + 1]):
@@ -96,19 +92,19 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
     @ti.func
     def optimality(x: ti.template(), gradient: ti.template(), lower: ti.template(), upper: ti.template()):
         feasible = True
-        maximum = ti.f32(0.0)
+        maximum = dtype(0.0)
         for j in range(cols):
             if nonfinite(x[j]) or x[j] < lower[j] or x[j] > upper[j]:
                 feasible = False
             # Check the gradient itself. A rounded projection step can be
-            # stationary in f32 while the free gradient is still large.
+            # stationary while the free gradient is still large.
             component = gradient[j]
             if lower[j] == upper[j]:
-                component = ti.f32(0.0)
+                component = dtype(0.0)
             elif x[j] == lower[j]:
-                component = ti.min(component, ti.f32(0.0))
+                component = ti.min(component, dtype(0.0))
             elif x[j] == upper[j]:
-                component = ti.max(component, ti.f32(0.0))
+                component = ti.max(component, dtype(0.0))
             maximum = ti.max(maximum, ti.abs(component))
         return feasible, maximum
 
@@ -136,7 +132,7 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
         if code == 0:
             for j in range(cols):
                 lo, hi = lower[j], upper[j]
-                seed = ti.f32(0.0)
+                seed = dtype(0.0)
                 if ti.static(warm):
                     seed = initial[j]
                 if nonfinite(lo) or nonfinite(hi) or lo > hi or nonfinite(seed):
@@ -145,7 +141,7 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
                     code = 3
                 else:
                     if ti.device_extent_count(state) == 0:
-                        seed = ti.f32(0.0)
+                        seed = dtype(0.0)
                     x[j] = ti.min(hi, ti.max(lo, seed))
 
         # Test the projected seed first, including when the budget is zero.
@@ -156,7 +152,7 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
                 code = 3
                 break
             error[0] = maximum
-            if maximum <= ti.f32(atol):
+            if maximum <= dtype(atol):
                 break
             if steps >= limit[0]:
                 code = 1
@@ -182,9 +178,9 @@ def _box_solver(rows, cols, capacity, mu, atol, warm):
 
         if code >= 2:
             for j in range(cols):
-                x[j] = ti.f32(0.0)
-                gradient[j] = ti.f32(0.0)
-            error[0] = ti.f32(-1.0)
+                x[j] = dtype(0.0)
+                gradient[j] = dtype(0.0)
+            error[0] = dtype(-1.0)
         status[0] = code
         iterations[0] = steps
 
@@ -295,13 +291,14 @@ def device_csr_box_least_squares(
 ):
     """Solve device_csr_least_squares subject to lower <= x <= upper.
 
-    Finite f32 bounds, x, gradient, scale scratch and optional initial each
+    Use one dtype (f32 or f64) for the matrix values and all floating arrays.
+    Finite bounds, x, gradient, scale scratch and optional initial each
     have one element per column. Equal bounds lock a channel. Start at the
     projection of initial or zero. An empty matrix uses the projection of
     zero directly. All arrays must be disjoint.
 
-    error is a length-one f32 output. It reports the infinity norm of the
-    gradient violating the box optimality conditions. Status 0 requires
+    error has one element of the same dtype. It reports the infinity norm
+    of the gradient violating the box optimality conditions. Status 0 requires
     feasibility and error <= atol. Status 1 retains the last checked candidate
     at the iteration limit. Invalid input (2), numerical failure (3) or an
     invalid or overflowing extent (4) clear x and gradient and set error to

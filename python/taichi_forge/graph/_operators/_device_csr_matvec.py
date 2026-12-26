@@ -56,7 +56,7 @@ class _CSRProduct(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         return (
-            f"device-csr-matvec:v1:{self._backend}:f32:i32:{s.extent.capacity}:"
+            f"device-csr-matvec:v1:{self._backend}:{s.values.dtype}:i32:{s.extent.capacity}:"
             f"{s.x.shape[0]}:{s.out.shape[0]}:{int(s.transpose)}:{int(s.upstream_status is not None)}"
         )
 
@@ -65,7 +65,7 @@ class _CSRProduct(RetainedKernelExecutable):
         s = self._source
         return dict(
             kind="device_csr_transpose_matvec" if s.transpose else "device_csr_matvec",
-            dtype="f32",
+            dtype=str(s.values.dtype),
             capacity=s.extent.capacity,
             rows=s.row_offsets.shape[0] - 1,
             cols=s.out.shape[0] if s.transpose else s.x.shape[0],

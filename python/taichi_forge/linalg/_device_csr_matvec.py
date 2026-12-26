@@ -1,12 +1,10 @@
 """Multiply a mutable, bounded CSR prefix by a dense vector on the current device."""
 
 from functools import lru_cache
-from itertools import combinations
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
@@ -29,11 +27,7 @@ def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, exte
     )
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
-    for name, array in arrays.items():
-        dtype = ti.f32 if name in ("values", "x", "out") else ti.i32
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1 or array.dtype != dtype:
-            raise TypeError(f"{name} must be a one-dimensional scalar {dtype} ndarray")
-        array._check_runtime()
+    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "x", "out"})
     capacity = extent.capacity
     if capacity <= 0 or values.shape != (capacity,) or column_indices.shape != (capacity,):
         raise ValueError("column_indices and values must match the positive extent capacity")
@@ -46,10 +40,7 @@ def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, exte
         raise ValueError("The column dimension must be positive and fit in i32")
     if status.shape != (1,) or (upstream_status is not None and upstream_status.shape != (1,)):
         raise ValueError("Each status must have length one")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"Device CSR product {left} and {right} must not alias")
-    kernel = _product_kernel(rows, cols, capacity, transpose, upstream_status is not None)
+    kernel = _product_kernel(rows, cols, capacity, dtype, transpose, upstream_status is not None)
     return kernel, arrays
 
 
@@ -80,15 +71,13 @@ def _csr_index_check(rows, cols, capacity):
 
 
 @lru_cache(maxsize=128)
-def _product_kernel(rows, cols, capacity, transpose, chained):
+def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
     index_error = _csr_index_check(rows, cols, capacity)
     index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(ti.f32, 1)
+    vector = ti.types.ndarray(dtype, 1)
     output_size = cols if transpose else rows
 
-    @ti.func
-    def nonfinite(value):
-        return (ti.bit_cast(value, ti.i32) & 0x7F800000) == 0x7F800000
+    nonfinite, _ = sparse_float_checks(dtype)
 
     @ti.func
     def apply(
@@ -104,7 +93,7 @@ def _product_kernel(rows, cols, capacity, transpose, chained):
         error = index_error(offsets, columns, state, upstream)
 
         for j in range(output_size):
-            out[j] = ti.f32(0.0)
+            out[j] = dtype(0.0)
         if error == 0:
             # One writer visits entries in storage order. In transpose mode
             # this also serializes contributions to a column shared by rows.
@@ -127,7 +116,7 @@ def _product_kernel(rows, cols, capacity, transpose, chained):
                     break
             if error != 0:
                 for j in range(output_size):
-                    out[j] = ti.f32(0.0)
+                    out[j] = dtype(0.0)
         status[0] = error
 
     if chained:
@@ -169,7 +158,8 @@ def device_csr_matvec(row_offsets, column_indices, values, x, out, status, *, ex
 
     Use disjoint rank-one arrays. Row offsets (including the terminal count),
     column indices and one-element statuses are i32. Coefficients, x and out
-    are f32. The lengths of out and x define the row and column dimensions.
+    share one dtype (f32 or f64). The lengths of out and x define the row
+    and column dimensions.
     Within each row every stored entry contributes, including repeats.
 
     Check status[0] before consuming out. Zero means success. Failure clears

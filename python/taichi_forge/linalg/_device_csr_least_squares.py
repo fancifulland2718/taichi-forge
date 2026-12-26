@@ -1,29 +1,29 @@
 """Matrix-free weighted, damped least squares over a mutable device CSR prefix."""
 
 from functools import lru_cache
-from itertools import combinations
 import math
 from numbers import Real
 import struct
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
 
-def _positive_f32(value, name):
+def _positive(value, name, dtype):
     if isinstance(value, bool) or not isinstance(value, Real):
         raise TypeError(f"{name} must be a real number")
     try:
-        rounded = struct.unpack("f", struct.pack("f", float(value)))[0]
+        rounded = float(value)
+        if dtype == ti.f32:
+            rounded = struct.unpack("f", struct.pack("f", rounded))[0]
     except OverflowError as exc:
-        raise ValueError(f"{name} exceeds the f32 range") from exc
+        raise ValueError(f"{name} exceeds the {dtype} range") from exc
     if not math.isfinite(rounded) or rounded <= 0:
-        raise ValueError(f"{name} must round to a finite positive f32")
+        raise ValueError(f"{name} must round to a finite positive {dtype}")
     return rounded
 
 
@@ -60,7 +60,7 @@ def prepare_least_squares(
         mu=mu,
         atol=atol,
     )
-    kernel = _solver(int(b.shape[0]), int(x.shape[0]), extent.capacity, mu, atol)
+    kernel = _solver(int(b.shape[0]), int(x.shape[0]), extent.capacity, values.dtype, mu, atol)
     return kernel, arrays, mu, atol
 
 
@@ -89,8 +89,6 @@ def _least_squares_arrays(
         raise TaichiRuntimeError("Device CSR least squares requires CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("extent must be a DeviceExtent")
-    mu = _positive_f32(mu, "mu")
-    atol = _positive_f32(atol, "atol")
     arrays = {
         "row_offsets": row_offsets,
         "column_indices": column_indices,
@@ -107,13 +105,9 @@ def _least_squares_arrays(
     }
     if extra:
         arrays.update(extra)
-    for name, array in arrays.items():
-        dtype = (
-            ti.i32 if name in ("row_offsets", "column_indices", "limit", "status", "iterations", "state") else ti.f32
-        )
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1 or array.dtype != dtype:
-            raise TypeError(f"{name} must be a one-dimensional scalar {dtype} ndarray")
-        array._check_runtime()
+    dtype = check_sparse_arrays(arrays, ("row_offsets", "column_indices", "limit", "status", "iterations", "state"))
+    mu = _positive(mu, "mu", dtype)
+    atol = _positive(atol, "atol", dtype)
     rows, cols, capacity = int(b.shape[0]), int(x.shape[0]), extent.capacity
     if capacity <= 0 or values.shape != (capacity,) or column_indices.shape != (capacity,):
         raise ValueError("column_indices and values must match the positive extent capacity")
@@ -123,23 +117,18 @@ def _least_squares_arrays(
         raise ValueError(f"x, gradient and {scratch_name} require one element per column")
     if any(buf.shape != (1,) for buf in (limit, status, iterations)):
         raise ValueError("limit, status and iterations must each have length one")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"Device CSR least squares {left} and {right} must not alias")
     return arrays, mu, atol
 
 
-def _least_squares_ops(rows, cols, capacity, mu):
+def _least_squares_ops(rows, cols, capacity, dtype, mu):
     """Shared CSR validation and true-gradient evaluation for both solvers."""
     index_error = _csr_index_check(rows, cols, capacity)
 
-    @ti.func
-    def nonfinite(value):
-        return (ti.bit_cast(value, ti.i32) & 0x7F800000) == 0x7F800000
+    nonfinite, flushed = sparse_float_checks(dtype)
 
     @ti.func
     def row_dot(offsets: ti.template(), columns: ti.template(), values: ti.template(), v: ti.template(), r: ti.i32):
-        result = ti.f32(0.0)
+        result = dtype(0.0)
         for i in range(offsets[r], offsets[r + 1]):
             result += values[i] * v[columns[i]]
         return result
@@ -158,7 +147,7 @@ def _least_squares_ops(rows, cols, capacity, mu):
         # Inconsistent targets can leave a large data residual at the optimum.
         bad = False
         for j in range(cols):
-            gradient[j] = ti.f32(mu) * x[j]
+            gradient[j] = dtype(mu) * x[j]
         for r in range(rows):
             if weights[r] > 0 and offsets[r] < offsets[r + 1]:
                 residual = row_dot(offsets, columns, values, x, r) - b[r]
@@ -168,7 +157,7 @@ def _least_squares_ops(rows, cols, capacity, mu):
                 for i in range(offsets[r], offsets[r + 1]):
                     j = columns[i]
                     gradient[j] = gradient[j] + values[i] * weighted
-        maximum = ti.f32(0.0)
+        maximum = dtype(0.0)
         for j in range(cols):
             if nonfinite(gradient[j]):
                 bad = True
@@ -200,18 +189,18 @@ def _least_squares_ops(rows, cols, capacity, mu):
                 if nonfinite(b[r]) or nonfinite(w) or w < 0:
                     code = 2
                 # Refuse to silently disable a weight on a flush-to-zero device.
-                elif w == 0 and (ti.bit_cast(w, ti.i32) & 0x7FFFFFFF) != 0:
+                elif flushed(w):
                     code = 3
         return code
 
-    return validate, evaluate, row_dot, nonfinite
+    return validate, evaluate, row_dot, nonfinite, flushed
 
 
 @lru_cache(maxsize=128)
-def _solver(rows, cols, capacity, mu, atol):
+def _solver(rows, cols, capacity, dtype, mu, atol):
     index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(ti.f32, 1)
-    validate, evaluate, row_dot, nonfinite = _least_squares_ops(rows, cols, capacity, mu)
+    vector = ti.types.ndarray(dtype, 1)
+    validate, evaluate, row_dot, nonfinite, _ = _least_squares_ops(rows, cols, capacity, dtype, mu)
 
     @ti.func
     def curvature(
@@ -222,9 +211,9 @@ def _solver(rows, cols, capacity, mu, atol):
         direction: ti.template(),
     ):
         # p^T (J^T W J + mu I) p without storing a transpose or Gram matrix.
-        result = ti.f32(0.0)
+        result = dtype(0.0)
         for j in range(cols):
-            result += ti.f32(mu) * direction[j] * direction[j]
+            result += dtype(mu) * direction[j] * direction[j]
         for r in range(rows):
             if weights[r] > 0:
                 projected = row_dot(offsets, columns, values, direction, r)
@@ -250,28 +239,28 @@ def _solver(rows, cols, capacity, mu, atol):
             steps = 0
             code = validate(offsets, columns, values, b, weights, limit, state)
             for j in range(cols):
-                x[j] = ti.f32(0.0)
-                direction[j] = ti.f32(0.0)
+                x[j] = dtype(0.0)
+                direction[j] = dtype(0.0)
 
-            previous = ti.f32(0.0)
+            previous = dtype(0.0)
             while code == 0:
                 bad, maximum = evaluate(offsets, columns, values, b, weights, x, gradient)
                 if bad:
                     code = 3
                     break
-                if maximum <= ti.f32(atol):
+                if maximum <= dtype(atol):
                     break
                 if steps >= limit[0]:
                     code = 1
                     break
 
-                squared = ti.f32(0.0)
+                squared = dtype(0.0)
                 for j in range(cols):
                     squared += gradient[j] * gradient[j]
                 if nonfinite(squared) or squared <= 0:
                     code = 3
                     break
-                beta = ti.f32(0.0)
+                beta = dtype(0.0)
                 if steps > 0:
                     beta = squared / previous
                 for j in range(cols):
@@ -294,8 +283,8 @@ def _solver(rows, cols, capacity, mu, atol):
             # A limited run retains its last checked candidate and gradient.
             if code >= 2:
                 for j in range(cols):
-                    x[j] = ti.f32(0.0)
-                    gradient[j] = ti.f32(0.0)
+                    x[j] = dtype(0.0)
+                    gradient[j] = dtype(0.0)
             status[0] = code
             iterations[0] = steps
 
@@ -322,10 +311,10 @@ def device_csr_least_squares(
     """Minimize sum(weights * (J x - b)^2) + mu * ||x||^2 from a zero start.
 
     Use disjoint rank-one ndarrays. The CSR index arrays and one-element
-    limit, status and iterations are i32. Other arrays are f32. Supply
-    row-sized b and weights, column-sized x, gradient and direction scratch,
-    and a DeviceExtent for the active CSR entries. Both mu and atol must
-    round to positive finite f32 values.
+    limit, status and iterations are i32. Other arrays share one dtype
+    (f32 or f64). Supply row-sized b and weights, column-sized x, gradient
+    and direction scratch, and a DeviceExtent for the active CSR entries.
+    Both mu and atol must round to positive finite values in that dtype.
 
     Status 0 means max(abs(gradient)) <= atol for the recomputed gradient
     J^T W (J x - b) + mu x. Code 1 retains the last candidate and gradient

@@ -70,7 +70,7 @@ class _LeastSquares(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         return (
-            f"device-csr-least-squares:v1:{self._backend}:f32:i32:{s.extent.capacity}:"
+            f"device-csr-least-squares:v1:{self._backend}:{s.values.dtype}:i32:{s.extent.capacity}:"
             f"{s.b.shape[0]}:{s.x.shape[0]}:{self._mu.hex()}:{self._atol.hex()}"
         )
 
@@ -79,7 +79,7 @@ class _LeastSquares(RetainedKernelExecutable):
         s = self._source
         return dict(
             kind="device_csr_least_squares",
-            dtype="f32",
+            dtype=str(s.values.dtype),
             capacity=s.extent.capacity,
             rows=s.b.shape[0],
             cols=s.x.shape[0],

@@ -1,12 +1,10 @@
 """Sum contributions to sparse IDs in first-occurrence order within each segment."""
 
 from functools import lru_cache
-from itertools import combinations
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
@@ -45,15 +43,7 @@ def prepare_coalesce(
         input_state=extent.state,
         output_state=output_extent.state,
     )
-    for name, array in arrays.items():
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
-            raise TypeError(f"{name} must be a one-dimensional scalar ndarray")
-        array._check_runtime()
-        if name in ("values", "sums"):
-            if array.dtype not in (ti.i32, ti.f32) or array.dtype != values.dtype:
-                raise TypeError("values and sums must have the same dtype, i32 or f32")
-        elif array.dtype != ti.i32:
-            raise TypeError(f"{name} must have dtype i32")
+    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "sums"}, allow_integer=True)
     n, m = extent.capacity, output_extent.capacity
     groups = int(offsets.shape[0]) - 1
     if n <= 0 or any(a.shape != (n,) for a in (ids, values, inverse)):
@@ -64,10 +54,7 @@ def prepare_coalesce(
         raise ValueError("Both offsets arrays must have the same length in [2, 2^31-1]")
     if status.shape != (1,):
         raise ValueError("status must have length one")
-    for left, right in combinations(arrays, 2):
-        if _same_ndarray_storage(arrays[left], arrays[right]):
-            raise ValueError(f"Device segmented coalesce {left} and {right} must not alias")
-    return _coalesce_kernel(values.dtype, n, m, groups), arrays
+    return _coalesce_kernel(dtype, n, m, groups), arrays
 
 
 @lru_cache(maxsize=128)
@@ -75,9 +62,7 @@ def _coalesce_kernel(dtype, n, m, groups):
     vector = ti.types.ndarray(ti.i32, 1)
     payload = ti.types.ndarray(dtype, 1)
 
-    @ti.func
-    def nonfinite(value):
-        return (ti.bit_cast(value, ti.i32) & 0x7F800000) == 0x7F800000
+    nonfinite, _ = sparse_float_checks(dtype)
 
     @ti.kernel
     def coalesce(
@@ -173,7 +158,7 @@ def device_segmented_coalesce(
     Use disjoint rank-one scalar ndarrays. Both offsets include the terminal
     count. IDs, counts, offsets, inverse and status are i32. Values and sums
     share a dtype. Integer sums wrap at 32 bits. Float sums accumulate in
-    input order in f32, rejecting nonfinite inputs and partial sums.
+    input order in f32 or f64, rejecting nonfinite inputs and partial sums.
 
     Each active inverse entry indexes the global output prefix. Its tail
     is -1. Unique ID, count and sum tails are zero. Check status[0] for
