@@ -5438,6 +5438,67 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Solve mutable CSR equations across frames
+
+Use `ti.linalg.device_csr_solve` or the GraphBuilder method with the same arguments
+on CPU, CUDA or Vulkan. Solve small square systems Ax = b with fixed order n
+and entry capacity. Each submission reads the active device prefix, offsets,
+columns, coefficients, right hand side, optional seed and step budget. Supply
+coalesced rows or unsorted CSR with repeated columns. Store the full matrix.
+Each entry contributes in storage order.
+
+```python
+# Allocate once. Use separate buffers for the seed, solution and workspace.
+x, residual, work = (ti.ndarray(ti.f64, m) for m in (n, n, 4 * n))
+status, steps = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_solve(
+    rows, columns, values, b, x, residual, work, limit, status, steps,
+    extent=matrix, method="cg", preconditioner="jacobi", initial=saved,
+    upstream_status=assembly, atol=1e-13, rtol=0.0,
+)
+ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
+                            extent=matrix, upstream_status=status)
+```
+
+* The default is `method="cg"`, `preconditioner=None`. For CG and Jacobi PCG
+  the caller guarantees a symmetric positive definite operator. Jacobi sums
+  every diagonal contribution on each replay and requires a positive sum per
+  row. Positive diagonals alone cannot establish definiteness. Nonpositive
+  curvature stops the solve. For nonsymmetric operators use unpreconditioned
+  `method="bicgstab"`, which permits zero diagonals. Both solve the original equation.
+* Bind disjoint rank-one scalar ndarrays. Row offsets have length n+1. Column
+  indices and values match the positive capacity. Use i32 for indices, extent
+  state and the one-element limit, status, iterations and optional upstream_status.
+  Each array is limited to 2³¹−1 bytes. Use one floating dtype (f32 or f64),
+  n entries per vector and 4n entries of disposable workspace. Omit initial
+  for a zero start. The step budget must be nonnegative.
+* Recompute `residual = b - Ax` from the stored iterate. Success requires the
+  Euclidean norm `||residual|| ≤ max(atol, rtol * ||b||)`. Defaults are 1e−5
+  and 0 respectively. Each tolerance must be zero or round to a finite positive
+  normal value in the selected dtype. Check the initial guess, the last allowed
+  update and the intermediate BiCGSTAB solution. Count one step per finished
+  update, including an accepted intermediate and a completed but stagnant
+  update. An unfinished failed update does not count.
+* Codes 0 (converged) and 1 (budget exhausted) preserve x and its true residual.
+  Codes 2 (invalid structure, budget or data), 3 (invalid diagonal or curvature,
+  breakdown, stagnation or arithmetic failure), 4 (invalid or overflowing extent)
+  and 5 (nonzero explicit upstream status, checked first) clear both. Pass status
+  as `upstream_status` to a subsequent product. Save the next seed only when
+  that product succeeds.
+* The Euclidean norm uses scaling. Subnormal inputs or intermediates, detected
+  underflow of nonzero products or quotients and nonfinite arithmetic can
+  conservatively fail a solve. Extreme problems may require rescaling. Rounding
+  and fused operations can change the step count. One device writer does work
+  proportional to n plus the active entries per step. No automatic differentiation.
+* For AOT name all arrays and extent states in `source_bindings`. Prepare once,
+  update contents and submit. Keep bindings alive until completion and wait
+  before host access or reuse. Vulkan f64 requires `spirv_has_float64` and
+  `spirv_has_int64`. The f32 path requires neither.
+
+Run `python -m taichi_forge.examples.graph.device_csr_solve --arch vulkan --archive solve.tcm`
+for f64 Jacobi PCG. Try `--method cg`, `--method bicgstab` or `--dtype f32`.
+Replace the archive option with `--eager` for ordinary calls.
+
 ### Weighted damped least squares on mutable CSR rows
 
 Use `ti.linalg.device_csr_least_squares` or the same arguments on

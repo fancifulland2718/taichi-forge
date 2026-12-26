@@ -4467,6 +4467,55 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 逐帧求解动态 CSR 方程
+
+在 CPU、CUDA 或 Vulkan 上，用 `ti.linalg.device_csr_solve` 或 GraphBuilder 的同名方法
+求解小型方阵系统 Ax = b。固定阶数 n 和条目容量。每次读取设备上的有效前缀、行边界、
+列号、系数、右端项、可选初值和步数预算。可直接接收按行合并的输出，也可逐项读取
+无序、含重复列的原始 CSR。完整存储矩阵，逐行按存储次序求和。
+
+```python
+# Allocate once. Use separate buffers for the seed, solution and workspace.
+x, residual, work = (ti.ndarray(ti.f64, m) for m in (n, n, 4 * n))
+status, steps = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_solve(
+    rows, columns, values, b, x, residual, work, limit, status, steps,
+    extent=matrix, method="cg", preconditioner="jacobi", initial=saved,
+    upstream_status=assembly, atol=1e-13, rtol=0.0,
+)
+ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
+                            extent=matrix, upstream_status=status)
+```
+
+* 默认 `method="cg"`、`preconditioner=None`。CG 和 Jacobi PCG 均要求调用方保证
+  整个算子对称正定。Jacobi 每帧累加各行全部对角贡献并要求结果为正。
+  正对角不能证明正定，遇到非正曲率会停止。非对称系统可选
+  `method="bicgstab"`，保持无预条件，允许零对角。两条路径都直接求原方程。
+* 所有数组均为独占存储的一维标量 ndarray。行边界长 n+1，列号和系数长度
+  等于正容量。索引、DeviceExtent 状态和长度为 1 的 `limit`、`status`、
+  `iterations`、可选 `upstream_status` 使用 i32。每个数组最多 2³¹−1 字节。
+  浮点数组统一为 f32 或 f64。向量长 n，工作区长 4n，内容可覆盖。
+  `initial=None` 表示从零开始。步数预算非负。
+* 每次用实际写入的 x 重算 `residual = b - Ax`。成功要求二范数
+  `||residual|| ≤ max(atol, rtol * ||b||)`。默认绝对容差 1e−5、相对容差 0。
+  两者均可为零，非零时须舍入为当前精度的有限正正规数。初值、最后允许的一步和
+  BiCGSTAB 的中间解都检查。一次完整更新计一步，中间解达标也计一步。
+  未完成的失效更新不计，完成后发现 x 停滞的更新计入。
+* 状态 0 表示收敛，1 表示用尽预算，均保留解和真实残差。2 表示行列、预算或
+  有效输入数据非法，3 表示对角或曲率失效、迭代中断、停滞或数值异常，
+  4 表示长度非法或上溢，5 表示显式上游状态非零，优先检查。状态 2–5 清零解和残差。
+  后接乘法时将状态传给 `upstream_status`，只在回代成功时保存下一帧初值。
+* 使用缩放二范数。次正规输入或中间量、检测到的非零乘积或商下溢以及非有限
+  运算会保守拒绝。极端尺度下可能需要先缩放问题。舍入和融合乘加可能影响步数。
+  一个设备写入者执行迭代，每步工作量与 n 加有效条目数成正比。无自动微分。
+* AOT 用 `source_bindings` 命名全部数组和长度状态，准备一次后更新内容并提交。
+  绑定保活到完成，主机读取或复用前等待。Vulkan f64 声明 `spirv_has_float64` 和
+  `spirv_has_int64`，f32 无需这两项。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_solve --arch vulkan --archive solve.tcm`，
+默认演示 f64 Jacobi PCG。可用 `--method cg`、`--method bicgstab` 或 `--dtype f32`，
+将归档选项换为 `--eager` 可执行普通调用。
+
 ### 动态稀疏行的加权阻尼最小二乘
 
 CPU、CUDA 和 Vulkan 上使用 `ti.linalg.device_csr_least_squares` 或
