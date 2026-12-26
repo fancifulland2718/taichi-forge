@@ -551,6 +551,21 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_segmented_scan(
+        self, values, offsets, output, totals, status, *, extent, inclusive=False, segment_capacity=None
+    ):
+        """Scan current device segments with the algorithms.device_segmented_scan contract.
+
+        Each replay validates the offsets and extent and overwrites the
+        prefixes, totals and status. For allocation use exclusive prefixes,
+        set segment_capacity and guard subsequent writes with status[0] == 0.
+        """
+        from taichi_forge.graph._operators._device_segmented_scan import DeviceSegmentedScanNode
+
+        return self._append_native(
+            DeviceSegmentedScanNode(values, offsets, output, totals, status, extent, inclusive, segment_capacity)
+        )
+
     def segmented_scan(
         self,
         values,

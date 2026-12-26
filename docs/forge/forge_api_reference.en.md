@@ -2218,6 +2218,63 @@ or select `cuda` or `vulkan`. On the second frame, four active keys yield
 three valid indices [3, 0, 2], point IDs [502, 101, 208] and group weight sums
 [0, 0, −2, 3].
 
+### Segment sums from mutable device offsets
+
+Use `ti.algorithms.device_segmented_scan` or
+`builder.device_segmented_scan` with the same arguments. Each call reads
+the current offsets and extent on CPU, CUDA or Vulkan. The default is
+exclusive sum. Set `inclusive=True` to include the current value. Both
+forms also write the sum of each segment into a separate array.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu)
+values, offsets, starts, totals, status = (ti.ndarray(ti.i32, n) for n in (7, 5, 7, 4, 1))
+values.from_numpy(np.array([1, 2, 2, 3, 4, 99, 99], np.int32))
+offsets.from_numpy(np.array([0, 2, 4, 5, 5], np.int32))
+extent = ti.DeviceExtent(7)
+extent.set(5)
+ti.algorithms.device_segmented_scan(
+    values, offsets, starts, totals, status, extent=extent, segment_capacity=5
+)
+```
+
+Here the active starts are [0, 1, 0, 2, 0] and totals are [3, 5, 4, 0].
+A kernel can produce new offsets, values and extent state on every replay.
+Use separate rank-one arrays. Values, output and totals share an i32 or u32
+dtype. Values and output match the positive extent capacity. For G segments
+supply G totals and G+1 i32 offsets. Boundaries start at zero, never decrease
+and end at the active count. Consecutive empty segments are valid.
+
+Check the one-element i32 `status[0]` on device before using the result.
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. Padding and empty totals are zero. |
+| 1 | Count outside capacity or upstream overflow. |
+| 2 | Invalid boundaries. |
+| 3 | A running sum would exceed the integer type. |
+| 4 | Negative record count or segment capacity exceeded in allocation mode. |
+
+On any error the entire output and all totals become zero. The input state
+is preserved. Each submission overwrites status, so valid data recovers on
+the same binding. For general signed sums omit `segment_capacity`. For
+allocation set it to the number of slots per group, use exclusive prefixes
+and allocate G times that many slots. This product must fit signed i32.
+The capacity check precedes addition. Writes must be guarded by status.
+
+For AOT name all fixed arrays including `extent.state` in `source_bindings`.
+Keep distinct buffers for the full chain. The existing immutable
+`SegmentedLayout` API retains its own methods. The mutable path uses a
+single device writer and does not support automatic differentiation.
+
+Run `python -m taichi_forge.examples.graph.device_segmented_scan --arch cpu --archive allocate.tcm`
+or select `cuda` or `vulkan`. The example buckets keys, gathers record counts,
+writes point IDs into group slots and sums the IDs. An overfull group rejects
+the frame. The same graph accepts the next valid input.
+
 ### Device worklists
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

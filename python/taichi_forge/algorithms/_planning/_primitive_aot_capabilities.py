@@ -319,6 +319,12 @@ _ROUTES = MappingProxyType({
             ("selected_materialized_graph", "i32_u32_sum", "frozen_segment_layout",
              "selected_provider_dependencies", "disjoint_input_output"),
         ),
+        PrimitiveAOTRoute(
+            "aot.Module.add_execution_plan", ("graph.GraphBuilder.device_segmented_scan",), _ALL,
+            ("fixed_scalar_ndarrays", "i32_u32_sum", "mutable_i32_offsets", "device_extent",
+             "inclusive_or_exclusive", "segment_totals", "checked_arithmetic", "device_status",
+             "optional_segment_capacity", "disjoint_bindings", "no_automatic_ad"),
+        ),
     ),
     "bucket_builder": (
         _sequence(("bucket_builder",), "one_dimensional_packed_payload",

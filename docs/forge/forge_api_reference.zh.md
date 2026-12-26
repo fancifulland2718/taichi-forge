@@ -1820,6 +1820,55 @@ CPU、CUDA、Vulkan 上使用单个设备写入者，复用边界数组作游标
 也可选 `cuda` 或 `vulkan`。第二帧有四个活跃键，实际入桶三个，原下标 [3, 0, 2]，
 点 ID [502, 101, 208]，逐组权重和 [0, 0, −2, 3]。
 
+### 根据设备端可变边界计算段内前缀和
+
+普通调用 `ti.algorithms.device_segmented_scan` 和
+`builder.device_segmented_scan` 使用相同参数。CPU、CUDA、Vulkan 在每次调用时
+读取当前边界和有效长度。默认计算不含当前项的前缀和，传 `inclusive=True` 可包含当前项。
+两种形式都会把各段总和写入独立数组。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu)
+values, offsets, starts, totals, status = (ti.ndarray(ti.i32, n) for n in (7, 5, 7, 4, 1))
+values.from_numpy(np.array([1, 2, 2, 3, 4, 99, 99], np.int32))
+offsets.from_numpy(np.array([0, 2, 4, 5, 5], np.int32))
+extent = ti.DeviceExtent(7)
+extent.set(5)
+ti.algorithms.device_segmented_scan(
+    values, offsets, starts, totals, status, extent=extent, segment_capacity=5
+)
+```
+
+有效起点为 [0, 1, 0, 2, 0]，段总量为 [3, 5, 4, 0]。同一绑定可由设备每帧生成新边界、
+数值和有效长度。使用独立的一维数组，数值、前缀和、总量同为 i32 或同为 u32。
+输入与前缀和数组长度等于正容量。G 段对应 G 个总量和 G+1 个 i32 边界。
+边界从零开始、非降，末边界等于有效长度。允许连续空段。
+
+使用结果前，在设备上检查长度为 1 的 i32 数组 `status[0]`。
+
+| 状态码 | 含义 |
+|---|---|
+| 0 | 成功。尾部和空段总量为零。 |
+| 1 | 长度超出容量范围或上游报告溢出。 |
+| 2 | 边界不合法。 |
+| 3 | 累加过程将超出整数类型范围。 |
+| 4 | 分配模式中记录数为负或段总量超出空间。 |
+
+任何错误都会清零全部前缀和及段总量，保留输入状态。每次提交重新写入状态码，恢复合法数据后
+可复用同一绑定。普通有符号求和省略 `segment_capacity`。按组分配时，将它设为每组槽数，
+使用不含当前项的前缀和，分配 G 倍槽数的空间。总槽数必须能用 i32 表示。每次相加前检查剩余空间，
+只有状态码为零才可按起点写入。
+
+导出 AOT 时用 `source_bindings` 命名固定数组及 `extent.state`。整条链使用独立缓冲区。
+既有不可变 `SegmentedLayout` 的方法保持不变。可变边界路径使用单个设备写入者，不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_segmented_scan --arch cpu --archive allocate.tcm`，
+也可选 `cuda` 或 `vulkan`。示例分桶后取回记录数，按起点写点 ID，再按组对写出的 ID 求和。
+某一组空间不足时整帧拒绝分配，后续合法输入可以直接重放。
+
 ### Device worklist
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

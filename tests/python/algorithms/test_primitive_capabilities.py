@@ -163,6 +163,9 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert selected.backends == ("cuda",)
         assert {"selected_strategy_scratch", "no_automatic_ad"} <= set(selected.constraints)
         scans = ti.algorithms.primitive_capability("segmented_scan").aot_routes
+        device = next(r for r in scans if r.forms == ("graph.GraphBuilder.device_segmented_scan",))
+        assert device.backends == ("cpu", "cuda", "vulkan")
+        assert {"mutable_i32_offsets", "segment_totals", "device_status", "optional_segment_capacity"} <= set(device.constraints)
         sequence_scan = next(r for r in scans if r.forms == ("segmented_scan",))
         assert sequence_scan.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_serial_or_integer_global_scan_strategy", "preserved_strategy_padding",
