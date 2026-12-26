@@ -84,7 +84,32 @@ def test_vulkan_exp_log_explicit_f64_default_mode():
     assert list(evaluate(0.0, 1.0)) == [1.0, 0.0]
 
 
-@pytest.mark.parametrize("name", ("atan2", "sin", "cos", "tan", "asin", "acos"))
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, offline_cache=False)
+def test_direction_f32():
+    @ti.kernel
+    def evaluate(y: ti.f32, x: ti.f32) -> ti.types.vector(3, ti.f32):
+        return ti.Vector([ti.atan2(y, x), ti.sin(y), ti.cos(x)])
+
+    result = evaluate(3.0, -4.0)
+    np.testing.assert_allclose(list(result), [np.arctan2(3, -4), np.sin(3), np.cos(-4)], rtol=1e-5, atol=1e-7)
+
+
+@test_utils.test(arch=ti.vulkan, default_fp=ti.f32, offline_cache=False)
+def test_vulkan_direction_explicit_f64_default_mode():
+    if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
+        pytest.skip("Vulkan device lacks shaderFloat64")
+
+    @ti.kernel
+    def evaluate(y: ti.f64, x: ti.f64, r: ti.f64) -> ti.types.vector(3, ti.f64):
+        return ti.Vector([ti.atan2(y, x), ti.sin(r), ti.cos(r)])
+
+    eps = 2.0**-33
+    for y, x, r in ((1 + eps, 1, np.pi / 2 + eps), (1 - eps, 1, np.pi / 2 - eps), (-eps, -1, 2.0**40 + 0.125)):
+        actual = list(evaluate(y, x, r))
+        np.testing.assert_allclose(actual, [np.arctan2(y, x), np.sin(r), np.cos(r)], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("name", ("tan", "asin", "acos"))
 @test_utils.test(arch=ti.vulkan, fast_math=False, offline_cache=False)
 def test_vulkan_f64_transcendental_diagnostic(name):
     if not ti.lang.impl.get_runtime().prog.get_device_caps().get("spirv_has_float64"):
@@ -93,10 +118,7 @@ def test_vulkan_f64_transcendental_diagnostic(name):
 
     @ti.kernel
     def evaluate(x: ti.f64) -> ti.f64:
-        if ti.static(name == "atan2"):
-            return op(x, x)
-        else:
-            return op(x)
+        return op(x)
 
     with pytest.raises(RuntimeError, match=rf"Vulkan GLSL\.std\.450 {name.capitalize()} .*f64.*f32"):
         evaluate(0.5)

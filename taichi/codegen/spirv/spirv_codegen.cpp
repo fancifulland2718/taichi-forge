@@ -4590,6 +4590,10 @@ class TaskCodegen : public IRVisitor {
       F64Math math(*ir_);
       val = stmt->op_type == UnaryOpType::exp ? math.exp(operand_val)
                                               : math.log(operand_val);
+    } else if (arch_ == Arch::vulkan && src_dt == PrimitiveType::f64 &&
+               (stmt->op_type == UnaryOpType::sin ||
+                stmt->op_type == UnaryOpType::cos)) {
+      val = F64Math(*ir_).trig(operand_val, stmt->op_type == UnaryOpType::cos);
     } else if (stmt->op_type == UnaryOpType::frexp) {
       // FrexpStruct is an SSA composite, with no storage-buffer offsets.
       constexpr uint32_t frexp_struct = 52;
@@ -5025,6 +5029,10 @@ class TaskCodegen : public IRVisitor {
     }                                                                          \
   }
 
+    else if (op_type == BinaryOpType::atan2 && arch_ == Arch::vulkan &&
+             bin->element_type() == PrimitiveType::f64) {
+      bin_value = F64Math(*ir_).atan2(lhs_value, rhs_value);
+    }
     FLOAT_BINARY_OP_TO_SPIRV_FLOAT_FUNC(atan2, Atan2, 25, 32)
     else if (op_type == BinaryOpType::pow &&
              (emit_integral_power(bin, lhs_value, rhs_value, bin_value) ||

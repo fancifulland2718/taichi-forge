@@ -35,9 +35,6 @@ def test_csqrt_signed_zeros_and_branch_cut(dtype, host):
 @pytest.mark.parametrize("dtype,host", [(ti.f32, np.float32), (ti.f64, np.float64)])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
 def test_scaled_complex_arithmetic(dtype, host):
-    # Vulkan has no FP64 log or atan2. The algebraic operations do not need them.
-    with_log = dtype == ti.f32 or ti.cfg.arch != ti.vulkan
-
     @ti.kernel
     def evaluate(x: ti.types.ndarray(dtype, 2), out: ti.types.ndarray(dtype, 3)):
         for i in range(x.shape[0]):
@@ -45,9 +42,8 @@ def test_scaled_complex_arithmetic(dtype, host):
             root, quotient, inv = ti.math.csqrt(z), ti.math.cdiv(z, z), ti.math.cinv(z)
             for j in ti.static(range(2)):
                 out[i, 0, j], out[i, 1, j], out[i, 2, j] = root[j], quotient[j], inv[j]
-            if ti.static(with_log):
-                log = ti.math.clog(z)
-                out[i, 3, 0], out[i, 3, 1] = log[0], log[1]
+            log = ti.math.clog(z)
+            out[i, 3, 0], out[i, 3, 1] = log[0], log[1]
 
     scales = [1.0, 0.5, 0.25, 1e-10, 1e-18, 1e-20, 1e-25, 1e-30, 1e10, 1e18, 1e20, 1e30]
     if dtype == ti.f64:
@@ -55,15 +51,13 @@ def test_scaled_complex_arithmetic(dtype, host):
     values = [(s, s) for s in scales]
     values += [(1, 0), (0, 1), (-1, 0), (-1, -0.0), (-1, 1e-7), (-1, -1e-7), (1e-30, -1e30), (-1e30, 1e-20)]
     x = np.asarray(values, dtype=host)
-    out = np.empty((len(x), 4 if with_log else 3, 2), host)
+    out = np.empty((len(x), 4, 2), host)
     evaluate(x, out)
     assert np.isfinite(out).all()
     rtol = 5e-6 if dtype == ti.f32 else 1e-13
     for xy, row in zip(x, out):
         z = complex(*xy)
-        expected = [cmath.sqrt(z), 1 + 0j, 1 / z]
-        if with_log:
-            expected.append(cmath.log(z))
+        expected = [cmath.sqrt(z), 1 + 0j, 1 / z, cmath.log(z)]
         for pair, value in zip(row, expected):
             assert abs(complex(*pair) - value) <= rtol * max(abs(value), 1e-300)
     # The small real root is representable even when the component ratio underflows.
