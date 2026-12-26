@@ -1366,6 +1366,37 @@ _CAPABILITIES = {
         fallback="none_clear_rejection",
         layouts=_SCALAR_LAYOUTS,
     ),
+    "segmented_coalesce": _capability(
+        "segmented_coalesce",
+        entry_points=("device_segmented_coalesce",),
+        dtypes=("i32", "f32"),
+        storages=("ndarray",),
+        layouts=("contiguous",),
+        operands=tuple(
+            _operand(name, access, ("i32", "f32") if name in ("values", "sums") else ("i32",),
+                     ("ndarray",), layouts=("contiguous",), constraints=(constraint,))
+            for name, access, constraint in (
+                ("ids", "read", "input_capacity"),
+                ("offsets", "read", "num_groups_plus_one"),
+                ("values", "read", "input_capacity"),
+                ("unique_ids", "write", "output_capacity"),
+                ("output_offsets", "write", "num_groups_plus_one"),
+                ("counts", "write", "output_capacity"),
+                ("sums", "write", "match_values_dtype"),
+                ("inverse", "write", "input_capacity"),
+                ("status", "write", "length_one"),
+                ("extent", "read", "device_extent"),
+                ("output_extent", "write", "device_extent"),
+            )
+        ),
+        methods=(_method("kernel", implementation="kernel"),),
+        stability="preserve_input_order",
+        determinism="deterministic",
+        atomic_order_dependent="never",
+        ad=_ad_none(),
+        workspace="none",
+        fallback="none_clear_rejection",
+    ),
     "segmented_match": _capability(
         "segmented_match",
         entry_points=("device_segmented_match",),

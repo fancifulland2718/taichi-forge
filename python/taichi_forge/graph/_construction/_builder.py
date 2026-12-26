@@ -551,6 +551,24 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_segmented_coalesce(
+        self, ids, offsets, values, unique_ids, output_offsets, counts, sums, inverse, status,
+        *, extent, output_extent
+    ):
+        """Record algorithms.device_segmented_coalesce with retained arrays and extents.
+
+        Each replay combines unsorted contributions by group and ID. Pass
+        unique_ids, output_offsets and output_extent to device_segmented_match.
+        """
+        from taichi_forge.graph._operators._device_segmented_coalesce import DeviceSegmentedCoalesceNode
+
+        return self._append_native(
+            DeviceSegmentedCoalesceNode(
+                ids, offsets, values, unique_ids, output_offsets, counts, sums, inverse, status,
+                extent, output_extent
+            )
+        )
+
     def device_segmented_match(
         self, previous_ids, previous_offsets, current_ids, current_offsets, current_to_previous,
         previous_to_current, status, *, previous_extent, current_extent

@@ -3,6 +3,7 @@ from ._group import warp_sum as warp_sum
 from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._height_bounds import height_bounds as height_bounds
 from ._operations._reduce import argmin as argmin, argmax as argmax
+from ._operations._device_segmented_coalesce import device_segmented_coalesce as device_segmented_coalesce
 from ._operations._device_segmented_match import device_segmented_match as device_segmented_match
 from ._operations._device_segmented_scan import device_segmented_scan as device_segmented_scan
 from ._operations._device_segmented_topk import device_segmented_topk as device_segmented_topk

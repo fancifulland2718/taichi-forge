@@ -2005,6 +2005,66 @@ ti.algorithms.device_segmented_match(
 运行 `python -m taichi_forge.examples.graph.device_segmented_match --arch cpu --archive history.tcm`
 可查看稳定分桶、状态迁移、退出处理及下一帧消费更新结果的完整示例。也可选 `cuda` 或 `vulkan`。
 
+#### 按组内稀疏 ID 合并贡献
+
+CPU、CUDA 和 Vulkan 上的 `ti.algorithms.device_segmented_coalesce` 与
+`builder.device_segmented_coalesce` 使用相同参数。组内同一 ID 的多行贡献可以不连续。
+不同物理记录即使来自同一来源，也要分配不同的稳定 ID。若重复本身代表错误，
+直接用 `device_segmented_match` 检查唯一性。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+src, dst = ti.DeviceExtent(8).set(8), ti.DeviceExtent(6)
+def vector(n):
+    return ti.ndarray(ti.i32, n)
+
+ids, offsets, values = vector(8), vector(5), vector(8)
+ids.from_numpy(np.array([40, -1, 40, 10, 40, 7, 40, -1], np.int32))
+offsets.from_numpy(np.array([0, 4, 4, 7, 8], np.int32))
+values.from_numpy(np.array([2, 3, 5, 7, 11, 13, 17, 19], np.int32))
+unique, ends, counts, sums = vector(6), vector(5), vector(6), vector(6)
+inverse, status = vector(8), vector(1)
+ti.algorithms.device_segmented_coalesce(
+    ids, offsets, values, unique, ends, counts, sums, inverse, status,
+    extent=src, output_extent=dst,
+)
+assert dst.check() == 6 and status[0] == 0
+print(ends.to_numpy(), sums.to_numpy(), inverse.to_numpy())
+```
+
+四组输出边界为 `[0, 3, 3, 5, 6]`，ID 为 `[40, -1, 10, 40, 7, -1]`，
+次数为 `[2, 1, 1, 2, 1, 1]`，和为 `[7, 3, 7, 28, 13, 19]`。
+反查表 `[0, 1, 0, 2, 3, 4, 3, 5]` 给出每笔输入在全部输出中的零基下标。
+
+* 使用互不重叠的一维标量 ndarray，包括两个长度状态。输入 ID、贡献和反查表
+  容量为 N，唯一 ID、次数与和的容量为 M。两者均为正，可独立设置。
+  G ≥ 1 组的两份边界长度均为 G+1，从零开始，单调不降，终点为各自有效长度。
+  空组的两端相等。
+* 默认均为 i32，贡献和求和输出也可同时使用 f32。整数按 32 位回绕。
+  浮点从零开始，按输入次序逐笔用 f32 相加，允许舍入误差和设备对次正规数的处理差异。
+  有效贡献或中间和非有限时整帧失败。忽略输入尾部。ID 覆盖完整有符号 i32 范围，含 −1。
+* 保持组顺序，组内按第一次出现分配槽位，只有新记录消耗容量。
+  读取 `output_extent` 给出的有效前缀。唯一 ID、次数、和的尾部清零，反查表尾部填 −1。
+* 检查长度为 1 的 i32 状态。0 成功，1 长度非法或上游溢出，2 边界非法，
+  3 唯一项容量不足，4 贡献或中间和非有限。失败时清零全部输出边界和记录，
+  反查表全部填 −1，有效数为零且置溢出位。合法空帧的有效数为零，溢出位为零。
+* 单写入者在本组已生成的唯一项中查找，适合小组。组内输入数为 nᵍ，唯一数为 uᵍ，
+  工作量为 O(N + M + G + Σ nᵍuᵍ)。存储随容量和组数线性增长，与 ID 范围无关。
+  无额外工作区，不支持自动微分。
+
+把 `unique`、`ends` 和 `dst` 直接传给 `device_segmented_match` 作为本帧列表。
+匹配会拒绝带溢出标记的长度。成功后，取回旧值或从零开始，每条记录只加一次和，
+再用 `updated[inverse[i]]` 回填每笔有效输入。旧状态全部读完再保存新历史。
+示例在合法空帧清空历史，失败时保留快照。所有缓冲区含调用方历史和临时数组均应独立，
+保活至执行完成，主机读取或复用前须等待。AOT 导出时用 `source_bindings`
+为数组及长度状态命名，消费端只准备一次计划。
+
+运行 `python -m taichi_forge.examples.graph.device_segmented_coalesce --arch cpu --archive contributions.tcm`
+可体验完整流程。可将后端改为 `cuda` 或 `vulkan`，将归档选项换成 `--eager` 可测试普通调用。
+
 ### Device worklist
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

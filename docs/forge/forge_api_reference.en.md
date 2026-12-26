@@ -2443,6 +2443,81 @@ Run `python -m taichi_forge.examples.graph.device_segmented_match --arch cpu --a
 to bucket current IDs, transfer state, process exits and consume the updated
 history on a later replay. Choose `cuda` or `vulkan` for a GPU.
 
+#### Combine contributions by sparse ID within each group
+
+Use `ti.algorithms.device_segmented_coalesce` or the same arguments with
+`builder.device_segmented_coalesce` on CPU, CUDA or Vulkan. A repeated ID
+within one group denotes another contribution to the same record. Assign
+distinct stable IDs to different records even when they share a source.
+For data that should already be unique, use `device_segmented_match`
+directly to detect duplicates.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+src, dst = ti.DeviceExtent(8).set(8), ti.DeviceExtent(6)
+def vector(n):
+    return ti.ndarray(ti.i32, n)
+
+ids, offsets, values = vector(8), vector(5), vector(8)
+ids.from_numpy(np.array([40, -1, 40, 10, 40, 7, 40, -1], np.int32))
+offsets.from_numpy(np.array([0, 4, 4, 7, 8], np.int32))
+values.from_numpy(np.array([2, 3, 5, 7, 11, 13, 17, 19], np.int32))
+unique, ends, counts, sums = vector(6), vector(5), vector(6), vector(6)
+inverse, status = vector(8), vector(1)
+ti.algorithms.device_segmented_coalesce(
+    ids, offsets, values, unique, ends, counts, sums, inverse, status,
+    extent=src, output_extent=dst,
+)
+assert dst.check() == 6 and status[0] == 0
+print(ends.to_numpy(), sums.to_numpy(), inverse.to_numpy())
+```
+
+The four groups produce boundaries `[0, 3, 3, 5, 6]`, IDs
+`[40, -1, 10, 40, 7, -1]`, counts `[2, 1, 1, 2, 1, 1]` and sums
+`[7, 3, 7, 28, 13, 19]`. The inverse map `[0, 1, 0, 2, 3, 4, 3, 5]`
+points from each input row to its global zero-based output position.
+
+* Use disjoint rank-one scalar ndarrays, including the two extent states.
+  IDs, values and inverse have input capacity N. Unique IDs, counts and
+  sums have independent capacity M. Both capacities are positive. Offsets
+  for G ≥ 1 groups have length G+1, start at zero, never decrease and end
+  at the active count. Empty groups repeat a boundary.
+* All arrays are i32 except that values and sums may both be f32. Integer
+  sums wrap modulo 2³². Each float sum starts at zero and accumulates in
+  input order in f32. Allow rounding and device-specific subnormal handling.
+  Nonfinite active values or partial sums reject the frame. Input tails
+  are ignored. Every signed i32 ID is valid, including −1.
+* Groups stay in order. Within each group the first occurrence selects
+  the output slot. Only distinct records consume slots. Read the prefix
+  published in `output_extent`. ID, count and sum tails are zero. The
+  inverse tail is −1.
+* Check the single i32 status before consuming. Zero means success, 1 an
+  invalid count or upstream overflow, 2 invalid offsets, 3 insufficient
+  unique capacity and 4 a nonfinite value or sum. Failures zero all output
+  boundaries and records, fill inverse with −1 and publish count zero
+  **with overflow**. A valid empty frame publishes zero without overflow.
+* One writer searches the current group's output. Work is O(N + M + G +
+  Σ nᵍuᵍ) for group lengths nᵍ and distinct counts uᵍ, suited to small
+  groups. Storage is linear in capacities and group count, independent of
+  ID range. No additional workspace or automatic differentiation.
+
+Pass `unique`, `ends` and `dst` as the current list to
+`device_segmented_match`. It rejects an overflowing extent. On success,
+gather the previous value or zero, add the sum once, then read
+`updated[inverse[i]]` for each active input. Finish all old-state reads
+before saving history. The example replaces history on valid empty frames
+and leaves it untouched on failure. Keep all buffers alive and disjoint
+through completion, including application history and scratch arrays.
+Wait before host access or reuse. For AOT, name arrays and extent states
+in `source_bindings` and prepare the plan once.
+
+Run `python -m taichi_forge.examples.graph.device_segmented_coalesce --arch cpu --archive contributions.tcm`
+for the full pipeline. Choose `cuda` or `vulkan` for a GPU. Replace the
+archive option with `--eager` to exercise ordinary calls.
+
 ### Device worklists
 
 #### `ti.algorithms.DeviceWorklist(capacity, dtype=ti.i32, *, workspace=None, telemetry=True, transition_mode="staged", unique_key_capacity=None)`

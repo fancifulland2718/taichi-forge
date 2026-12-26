@@ -29,6 +29,7 @@ _FAMILIES = (
     "grouped_reduce",
     "check",
     "metric",
+    "segmented_coalesce",
     "segmented_match",
 )
 
@@ -156,6 +157,13 @@ def test_aot_routes_distinguish_public_entry_points_without_runtime_probes(monke
         assert tensor_sort.backends == ("cpu", "cuda", "vulkan")
         assert {"preserved_prepared_record_sort", "raw_payload_bits", "no_automatic_ad"} <= set(tensor_sort.constraints)
         segmented = ti.algorithms.primitive_capability("segmented_reduce").aot_routes
+        coalesce = ti.algorithms.primitive_capability("device_segmented_coalesce")
+        assert coalesce.name == "segmented_coalesce" and coalesce.dtypes == ("i32", "f32")
+        route, = coalesce.aot_routes
+        assert route.entry_point == "aot.Module.add_execution_plan"
+        assert route.forms == ("graph.GraphBuilder.device_segmented_coalesce",)
+        assert route.backends == ("cpu", "cuda", "vulkan")
+        assert {"first_occurrence", "sparse_i32_ids", "inverse_indices"} <= set(route.constraints)
         match = ti.algorithms.primitive_capability("device_segmented_match")
         assert match.name == "segmented_match" and match.dtypes == ("i32",)
         route, = match.aot_routes
