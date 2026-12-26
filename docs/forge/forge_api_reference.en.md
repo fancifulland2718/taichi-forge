@@ -1591,8 +1591,8 @@ half-spectra have five pairs. The workspace and real signal shapes determine
 the original length. Both inverses recover a unit pulse at index 1.
 The forward exponent has a negative sign, the inverse a positive sign. Both
 are unnormalized by default. Each output is multiplied by `output_scale`,
-which must be zero or round to a finite normal f32. For a round trip, scale
-one direction by 1/N.
+which must be zero or round to a finite normal value in the array dtype.
+For a round trip, scale one direction by 1/N.
 
 | transform | direction | src | dst |
 |---|---|---|---|
@@ -1603,9 +1603,10 @@ one direction by 1/N.
 * Use N >= 2 with prime factors drawn from 2, 3, 5 and 7, including repeats.
   Other lengths raise an error. Use workspace of shape (N, 2). For independent
   batches, prepend the same positive B to all three shapes, e.g. real input
-  (B, N) and workspace (B, N, 2). Supply disjoint compact f32 scalar ndarrays.
-  Pairs store the real component first. Workspace occupies 8BN bytes within
-  the signed 32-bit byte range. The transform never pads or truncates.
+  (B, N) and workspace (B, N, 2). Supply disjoint compact scalar ndarrays,
+  all f32 or all f64. Pairs store the real component first. Workspace occupies
+  8BN (f32) or 16BN (f64) bytes within the signed 32-bit byte range.
+  The transform never pads or truncates.
 * Use finite inputs. For real signals, negative frequencies are the conjugates
   of positive frequencies. DC is self-conjugate. Only even N has a
   self-conjugate Nyquist bin at N/2. A nonzero imaginary part at either
@@ -1616,8 +1617,8 @@ one direction by 1/N.
   in execution order and use separate workspaces for concurrent transforms.
   Keep buffers alive and wait for completion before host access or release.
   Recreate the arrays and graph after a runtime reset. Name all arrays,
-  including workspace, in `source_bindings` for AOT export. Only f32
-  transforms are supported. Automatic differentiation is unavailable.
+  including workspace, in `source_bindings` for AOT export. Plans also fix
+  dtype and spatial rank. Automatic differentiation is unavailable.
 
 Run `python -m taichi_forge.examples.graph.device_fft --arch cpu --archive filter.tcm`
 to filter two signals and compute residuals. Export separately for `cuda` or
@@ -1668,8 +1669,8 @@ boundary planes would lose this phase information.
 
 * Only the last spatial axis is compressed. C2C uses full complex shapes in
   both directions. For P spatial points per grid, apply 1/P once for a round
-  trip, excluding the batch count. Scratch uses 8BP bytes within the signed
-  32-bit byte range. Spatial rank is part of plan identity. The 1D binding,
+  trip, excluding the batch count. Scratch uses 8BP (f32) or 16BP (f64) bytes
+  within the signed 32-bit byte range. The 1D binding,
   lifetime and disjointness rules still apply.
 * Use finite input. To reconstruct omitted frequencies in scratch, C2R negates
   all spatial coordinates modulo their respective extents and conjugates the
@@ -1678,7 +1679,8 @@ boundary planes would lose this phase information.
 * Points where every axis is at zero or half its even length must be real, with
   either sign of imaginary zero. For other pairs compare the real components
   and the imaginary components with one sign reversed. The allowed difference
-  is `1e-5 * max(1, abs(a), abs(b))` per component. Within tolerance, C2R
+  is `tol * max(1, abs(a), abs(b))` per component with `tol` equal to 1e-5
+  for f32 and 1e-12 for f64. Within tolerance, C2R
   preserves input and takes the real part of the inverse. Nonfinite boundary
   values, excessive mismatches or imaginary self-conjugate points produce NaNs
   throughout that batch member. Interior bins have no finiteness precheck.
@@ -1696,6 +1698,20 @@ inverse scale is 1/315. The device response shifts an impulse at (14, 20)
 one cell along each axis. The wrapped contribution at the origin changes
 from 2 to −0.5 when the gain changes. Padding to 16×32 and cropping would
 change the period.
+
+### Double precision periodic filtering
+
+Use `ti.f64` for every array in the example above and `np.float64` for host
+data. The transform uses f64 even with `default_fp=ti.f32`. For precision
+checks, set `fast_math=False`. Vulkan requires shaderFloat64 and shaderInt64.
+Export with `ti.aot.Module(caps=["spirv_has_float64", "spirv_has_int64"])`.
+
+Run `python -m taichi_forge.examples.graph.device_fft_f64 --arch cpu --archive filter64.tcm`.
+The graph runs R2C, spectral multiplication and C2R on device, reusing one
+workspace and applying 1/315 only on the inverse. A pulse of amplitude A at
+(1, 2) produces A at (1, 2) and gA at (2, 3). The second frame uses
+A = 1 + 2⁻³³ and g = −1 + 2⁻³³. The product spectrum has DC value A·2⁻³³.
+Check other signal scales, sizes and fast math settings independently.
 
 ### `ti.hardware.fft.CufftPlan1D` / `CufftPlanND` (0.6.3)
 
