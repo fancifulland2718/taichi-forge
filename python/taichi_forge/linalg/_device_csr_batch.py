@@ -52,7 +52,7 @@ def _layout(arrays, upstream_status, *, transpose=False, restart=0):
     sizes = dict(
         row_offsets=rows + slots, column_indices=entries, states=2 * slots, b=rows, weights=rows,
         x=rows if transpose else cols, out=cols if transpose else rows, gradient=cols, direction=cols,
-        lower=cols, upper=cols, scale=cols, error=slots, residual=cols, initial=cols,
+        lower=cols, upper=cols, scale=cols, error=slots, residual=cols, initial=cols, inverse_diagonal=cols,
         workspace=slots * workspace_size(cols // slots, restart),
         limit=slots, status=slots, iterations=slots,
         upstream_status=slots,
@@ -65,9 +65,10 @@ def _layout(arrays, upstream_status, *, transpose=False, restart=0):
 
 def prepare_batch_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-    *, orders, states, method, preconditioner, initial, upstream_status, atol, rtol, restart=None, transpose=False,
+    *, orders, states, method, preconditioner, initial, upstream_status, atol, rtol,
+    restart=None, transpose=False, inverse_diagonal=None,
 ):
-    restart = _check_method(method, preconditioner, restart, transpose)
+    restart, preconditioner = _check_method(method, preconditioner, restart, transpose, inverse_diagonal)
     arrays = dict(
         row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
         residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations, states=states,
@@ -76,12 +77,16 @@ def prepare_batch_solve(
     arrays["orders"] = orders
     if initial is not None:
         arrays["initial"] = initial
+    if inverse_diagonal is not None:
+        arrays["inverse_diagonal"] = inverse_diagonal
     order, _, capacity, dtype, slots = _layout(arrays, upstream_status, restart=restart)
     options = SolveOptions(
         order, capacity, dtype, method, preconditioner, _tolerance(atol, "atol", dtype),
         _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None, slots, restart, transpose,
     )
     ports += ("initial" if options.warm else "b", "upstream_status" if options.chained else "states", "orders")
+    if inverse_diagonal is not None:
+        ports += ("inverse_diagonal",)
     return solve_kernel(options), ports, arrays, options
 
 
@@ -179,7 +184,7 @@ def prepare_batch_matvec(
 def device_csr_batch_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
     *, orders, states, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
-    restart=None, transpose=False,
+    restart=None, transpose=False, inverse_diagonal=None,
 ):
     """Solve each independent, fully stored square CSR system in one device kernel.
 
@@ -191,9 +196,11 @@ def device_csr_batch_solve(
     except states). All floating arrays must share f32 or f64.
 
     Use CG or Jacobi CG for SPD systems and unpreconditioned BiCGSTAB
-    for general systems. Unpreconditioned MINRES requires fully stored
+    for general systems. MINRES requires fully stored
     symmetric nonsingular matrices. For general nonsingular systems use
-    unpreconditioned method='gmres', optionally with transpose=True. Supply
+    method='gmres', optionally with transpose=True. Both accept an optional
+    read-only inverse_diagonal as in device_csr_solve. Supply N entries per
+    slot. Only the active prefix is read. For GMRES reserve
     (r+2)*N + r*r + 4*r + 1 scratch elements per slot, r=min(restart,N),
     restart in [1,32] (default 16). Active order caps each cycle, with
     one total Arnoldi budget per slot. Use the device_csr_solve tolerances
@@ -206,6 +213,7 @@ def device_csr_batch_solve(
         row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         orders=orders, states=states, method=method, preconditioner=preconditioner, initial=initial,
         upstream_status=upstream_status, atol=atol, rtol=rtol, restart=restart, transpose=transpose,
+        inverse_diagonal=inverse_diagonal,
     )
     kernel(*(arrays[name] for name in ports))
 

@@ -14,6 +14,7 @@ def workspace_size(order, restart):
 
 def gmres_iteration(options, arithmetic):
     dtype, order, capacity = options.dtype, options.order, options.capacity
+    scaled = options.preconditioner == "inverse_diagonal"
     width = min(order, options.restart)
     stride = workspace_size(order, width)
     _, invalid, product, add, ratio, norm, accumulate, row, _ = arithmetic
@@ -96,7 +97,7 @@ def gmres_iteration(options, arithmetic):
         return code
 
     @ti.func
-    def candidate(w: ti.template(), x: ti.template(), base, seed, upper, y, g, start, j, n):
+    def candidate(w: ti.template(), x: ti.template(), p: ti.template(), base, seed, upper, y, g, start, j, n):
         # Solve the current triangular problem, preserving g for the next
         # rotation. Rebuild from the cycle seed, not the last trial iterate.
         bad = False
@@ -113,7 +114,11 @@ def gmres_iteration(options, arithmetic):
         for i in range(n):
             value = w[seed + i]
             for k in range(j + 1):
-                value, lost = accumulate(value, w[y + k], w[base + k * order + i])
+                v = w[base + k * order + i]
+                if ti.static(scaled):
+                    v, failed = product(p[start + i], v)
+                    bad = bad or failed
+                value, lost = accumulate(value, w[y + k], v)
                 bad = bad or lost
             x[start + i] = value
             changed = changed or value != w[seed + i]
@@ -121,7 +126,8 @@ def gmres_iteration(options, arithmetic):
 
     @ti.func
     def run(offsets: ti.template(), columns: ti.template(), values: ti.template(),
-            b: ti.template(), x: ti.template(), residual: ti.template(), w: ti.template(), limit, tol, slot, n):
+            b: ti.template(), x: ti.template(), residual: ti.template(), w: ti.template(), limit, tol, slot, n,
+            p: ti.template()):
         start = slot * order
         base = slot * stride
         seed = base + (width + 1) * order
@@ -169,7 +175,17 @@ def gmres_iteration(options, arithmetic):
             if bad:
                 code = 3
                 break
-            if apply(offsets, columns, values, w, w, first, first + order, slot, n):
+            if ti.static(scaled):
+                # Right preconditioning in both directions. Reuse residual
+                # for P v only after checking the original equation.
+                for i in range(n):
+                    v, lost = product(p[start + i], w[first + i])
+                    residual[start + i] = v
+                    bad = bad or lost
+                failed = apply(offsets, columns, values, residual, w, start, first + order, slot, n)
+            else:
+                failed = apply(offsets, columns, values, w, w, first, first + order, slot, n)
+            if bad or failed:
                 code = 3
                 break
             col = upper + j * width
@@ -181,7 +197,7 @@ def gmres_iteration(options, arithmetic):
             if code != 0:
                 break
             # A zero update inside an unfinished cycle is legitimate.
-            bad, changed = candidate(w, x, base, seed, upper, y, g, start, j, n)
+            bad, changed = candidate(w, x, p, base, seed, upper, y, g, start, j, n)
             if bad:
                 code = 3
                 break

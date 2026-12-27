@@ -143,13 +143,14 @@ def solve_kernel(options):
     batched = options.slots > 0
     bicg = options.method == "bicgstab"
     jacobi = options.preconditioner == "jacobi"
+    scaled = options.preconditioner == "inverse_diagonal"
     index_error = _csr_index_check(order, order, capacity)
     check_slot = _batch_index_check(order, capacity, order)
     arithmetic = _arithmetic(dtype, order, capacity)
     nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
     subspace = None
     if options.method == "minres":
-        subspace = minres_iteration(dtype, order, arithmetic)
+        subspace = minres_iteration(dtype, order, arithmetic, scaled)
     elif options.method == "gmres":
         subspace = gmres_iteration(options, arithmetic)
     index = ti.types.ndarray(ti.i32, 1)
@@ -328,7 +329,7 @@ def solve_kernel(options):
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
-        upstream: ti.template(), slot, n,
+        upstream: ti.template(), slot, n, unused_p: ti.template(),
     ):
         start = slot * order
         work = 4 * start
@@ -394,18 +395,53 @@ def solve_kernel(options):
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
-        upstream: ti.template(), slot, n,
+        upstream: ti.template(), slot, n, p: ti.template(),
     ):
         code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
         steps = 0
+        if ti.static(scaled):
+            # Check before accepting even an exact seed. Ignore inactive tails.
+            if code == 0:
+                for i in range(n):
+                    value = p[slot * order + i]
+                    if invalid(value) or value <= 0:
+                        code = 2
         if code == 0:
-            steps, code = subspace(offsets, columns, values, b, x, residual, w, limit[slot], tol, slot, n)
+            steps, code = subspace(offsets, columns, values, b, x, residual, w, limit[slot], tol, slot, n, p)
             # Only remap an actual recurrence breakdown. setup returns 6 for
             # a disabled batch slot before the iteration has run.
             if ti.static(batched):
                 if code == 6:
                     code = 7
         publish(x, residual, status, iterations, slot, n, steps, code)
+
+    # Keep the original signatures and binding lists for existing plans.
+    if scaled:
+        @ti.kernel
+        def scaled_single(
+            offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
+            w: vector, limit: index, status: index, iterations: index, state: index, initial: vector,
+            upstream: index, p: vector,
+        ):
+            for slot in range(1):
+                iterate_subspace(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, slot, order, p,
+                )
+
+        @ti.kernel
+        def scaled_batch(
+            offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
+            w: vector, limit: index, status: index, iterations: index, state: index, initial: vector,
+            upstream: index, orders: index, p: vector,
+        ):
+            for slot in range(options.slots):
+                iterate_subspace(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, slot, orders[slot], p,
+                )
+
+        return scaled_batch if batched else scaled_single
 
     run = iterate_subspace if subspace is not None else iterate
 
@@ -417,7 +453,7 @@ def solve_kernel(options):
         for slot in range(1):
             run(
                 offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                state, initial, upstream, slot, order,
+                state, initial, upstream, slot, order, b,
             )
 
     @ti.kernel
@@ -429,7 +465,7 @@ def solve_kernel(options):
         for slot in range(options.slots):
             run(
                 offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                state, initial, upstream, slot, orders[slot],
+                state, initial, upstream, slot, orders[slot], b,
             )
 
     return solve_batch if batched else solve

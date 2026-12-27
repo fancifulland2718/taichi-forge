@@ -32,6 +32,7 @@ class DeviceCSRBatchSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     rtol: float
     restart: int | None = None
     transpose: bool = False
+    inverse_diagonal: ScalarNdarray | None = None
 
     def materialize(self):
         return self.compile()
@@ -43,6 +44,7 @@ class DeviceCSRBatchSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
             method=self.method,
             preconditioner=self.preconditioner, initial=self.initial, upstream_status=self.upstream_status,
             atol=self.atol, rtol=self.rtol, restart=self.restart, transpose=self.transpose,
+            inverse_diagonal=self.inverse_diagonal,
         )
         return _Batch(self, arrays, ((kernel, ports),), options)
 
@@ -80,7 +82,7 @@ class _Batch(RetainedDispatchExecutable):
         inputs = ("row_offsets", "column_indices", "values", "states", "orders", "shapes", "upstream_status")
         super().__init__(
             source, arrays, dispatches,
-            read_only=inputs + (("b", "limit", "initial") if solving else ("x",)),
+            read_only=inputs + (("b", "limit", "initial", "inverse_diagonal") if solving else ("x",)),
             resource_prefix=f"fixed_{self._kind}_",
             reason=f"retained_{self._kind}",
         )
