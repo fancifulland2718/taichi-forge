@@ -1,0 +1,250 @@
+"""Stable device assembly of small, bounded coordinate lists."""
+
+from dataclasses import dataclass
+from functools import lru_cache
+from numbers import Integral
+
+import taichi_forge as ti
+from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
+from taichi_forge.lang.device_extent import DeviceExtent
+from taichi_forge.lang.exception import TaichiRuntimeError
+
+
+@dataclass(frozen=True)
+class AssemblyOptions:
+    slots: int
+    rows: int
+    cols: int
+    inputs: int
+    outputs: int
+    dtype: object
+    batched: bool
+    chained: bool
+
+
+def prepare_coo(
+    row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+    source, target, orders, ncols, upstream_status, *, batched,
+):
+    if is_tape_active() or is_fwd_mode_active():
+        raise TaichiRuntimeError("Device COO assembly does not support automatic differentiation")
+    if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
+        raise TaichiRuntimeError("Device COO assembly requires CPU, CUDA or Vulkan")
+    if not batched:
+        if not isinstance(source, DeviceExtent) or not isinstance(target, DeviceExtent):
+            raise TypeError("extent and output_extent must be DeviceExtent objects")
+        if isinstance(ncols, bool) or not isinstance(ncols, Integral) or not 0 < ncols <= 0x7FFFFFFF:
+            raise ValueError("ncols must be a positive i32 dimension")
+    arrays = dict(
+        row_indices=row_indices, column_indices=column_indices, values=values, row_offsets=row_offsets,
+        csr_columns=csr_columns, csr_values=csr_values, status=status,
+        states=source if batched else source.state, output_states=target if batched else target.state,
+    )
+    ports = tuple(arrays)
+    if batched:
+        arrays["orders"] = orders
+    if upstream_status is not None:
+        arrays["upstream_status"] = upstream_status
+    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "csr_values"})
+    slots = int(orders.shape[0]) if batched else 1
+    if slots <= 0:
+        raise ValueError("At least one slot is required")
+    # All allocations, including offsets and interleaved states, have already
+    # passed the signed i32 byte limit. Compute strides on the host in Python ints.
+    def stride(buf, name):
+        size, remainder = divmod(int(buf.shape[0]), slots)
+        if size <= 0 or remainder:
+            raise ValueError(f"{name} must have positive length divisible by the slot count")
+        return size
+
+    inputs = stride(values, "values")
+    outputs = stride(csr_values, "csr_values")
+    rows = stride(row_offsets, "row_offsets") - 1
+    if rows <= 0:
+        raise ValueError("row_offsets must include a positive row count and a terminal offset per slot")
+    if not batched and (source.capacity != inputs or target.capacity != outputs):
+        raise ValueError("Input and output extent capacities must match their respective buffers")
+    sizes = dict(
+        row_indices=inputs, column_indices=inputs, csr_columns=outputs, states=2,
+        output_states=2, status=1, upstream_status=1,
+    )
+    for name, size in sizes.items():
+        if name in arrays and arrays[name].shape != (slots * size,):
+            raise ValueError(f"{name} must have length {slots * size}")
+    options = AssemblyOptions(
+        slots, rows, rows if batched else int(ncols), inputs, outputs, dtype, batched, upstream_status is not None,
+    )
+    # Static branches eliminate unused read-only ports.
+    ports += ("orders" if batched else "states", "upstream_status" if options.chained else "states")
+    return _assembly_kernel(options), ports, arrays, options
+
+
+@lru_cache(maxsize=128)
+def _assembly_kernel(options):
+    index = ti.types.ndarray(ti.i32, 1)
+    dtype = options.dtype
+    payload = ti.types.ndarray(dtype, 1)
+    nonfinite, _ = sparse_float_checks(dtype)
+    bits = ti.i64 if dtype == ti.f64 else ti.i32
+    mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
+    normal = 0x0010000000000000 if dtype == ti.f64 else 0x00800000
+
+    @ti.func
+    def invalid(value):
+        magnitude = ti.bit_cast(value, bits) & bits(mask)
+        return nonfinite(value) or (magnitude != bits(0) and magnitude < bits(normal))
+
+    @ti.func
+    def insert(
+        rows: ti.template(), cols: ti.template(), values: ti.template(),
+        keys: ti.template(), sums: ti.template(), base, count, i,
+    ):
+        # Until publication, keys holds the source index of the first
+        # contribution at each coordinate. Never pack two i32 coordinates.
+        r = rows[i]
+        c = cols[i]
+        lo = 0
+        hi = count
+        while lo < hi:
+            mid = lo + (hi - lo) // 2
+            j = keys[base + mid]
+            if rows[j] < r or (rows[j] == r and cols[j] < c):
+                lo = mid + 1
+            else:
+                hi = mid
+        found = False
+        if lo < count:
+            j = keys[base + lo]
+            found = rows[j] == r and cols[j] == c
+
+        code = 0
+        used = count
+        if found:
+            # Sequential read/modify/write in input order, even at capacity.
+            previous = sums[base + lo]
+            total = previous + values[i]
+            if invalid(total) or (total == 0 and previous != -values[i]):
+                code = 3
+            sums[base + lo] = total
+        elif count == options.outputs:
+            code = 1
+        else:
+            for d in range(count - lo):
+                dst = base + count - d
+                keys[dst] = keys[dst - 1]
+                sums[dst] = sums[dst - 1]
+            keys[base + lo] = i
+            sums[base + lo] = values[i]
+            used += 1
+        return used, code
+
+    @ti.kernel
+    def assemble(
+        rows: index, cols: index, values: payload, offsets: index, keys: index, sums: payload,
+        status: index, states: index, result: index, orders: index, upstream: index,
+    ):
+        for slot in range(options.slots):
+            src = slot * options.inputs
+            dst = slot * options.outputs
+            rb = slot * (options.rows + 1)
+            nrows = options.rows
+            ncols = options.cols
+            if ti.static(options.batched):
+                nrows = orders[slot]
+                ncols = nrows
+            prior = 0
+            if ti.static(options.chained):
+                prior = upstream[slot]
+            size = states[2 * slot]
+            code = 0
+            if nrows == 0:
+                code = 6
+            elif prior != 0:
+                code = 5
+            elif nrows < 0 or nrows > options.rows:
+                code = 2
+            elif size < 0 or size > options.inputs or states[2 * slot + 1] != 0:
+                code = 4
+            else:
+                for k in range(size):
+                    i = src + k
+                    if rows[i] < 0 or rows[i] >= nrows or cols[i] < 0 or cols[i] >= ncols:
+                        code = 2
+                        break
+                    if invalid(values[i]):
+                        code = 3
+                        break
+
+            used = 0
+            if code == 0:
+                for k in range(size):
+                    used, code = insert(rows, cols, values, keys, sums, dst, used, src + k)
+                    if code != 0:
+                        break
+            if code != 0:
+                used = 0
+
+            # The sorted prefix also gives row counts, including empty rows.
+            # Failed frames publish a poisoned extent and no reusable prefix.
+            for r in range(options.rows + 1):
+                offsets[rb + r] = 0
+            for k in range(used):
+                i = keys[dst + k]
+                pos = rb + rows[i] + 1
+                offsets[pos] = offsets[pos] + 1
+                keys[dst + k] = cols[i]
+            for r in range(options.rows):
+                offsets[rb + r + 1] = offsets[rb + r] + offsets[rb + r + 1]
+            for k in range(used, options.outputs):
+                keys[dst + k] = -1
+                sums[dst + k] = dtype(0.0)
+            status[slot] = code
+            result[2 * slot] = used
+            result[2 * slot + 1] = ti.cast(code != 0, ti.i32)
+
+    return assemble
+
+
+def device_coo_to_csr(
+    row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+    *, extent, output_extent, ncols, upstream_status=None,
+):
+    """Assemble one bounded rectangular COO prefix into sorted local CSR.
+
+    Supply disjoint scalar 1D arrays. Use i32 indices, offsets and one-element
+    statuses, and a common f32 or f64 for values. The row count is len(row_offsets)-1.
+    Each DeviceExtent capacity matches its own storage. Duplicate contributions
+    add in input order. A zero sum still occupies one position. Output capacity
+    bounds unique positions only.
+
+    Status 0 publishes an exact count, including zero. Codes 1 (output full),
+    2 (invalid coordinate), 3 (numerical error), 4 (bad input count/overflow)
+    and 5 (upstream error) publish [0, 1] and clear all offsets and values.
+    Unused columns are -1. Pass status downstream as upstream_status.
+    """
+    kernel, ports, arrays, _ = prepare_coo(
+        row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+        extent, output_extent, None, ncols, upstream_status, batched=False,
+    )
+    kernel(*(arrays[name] for name in ports))
+
+
+def device_coo_batch_to_csr(
+    row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+    *, orders, states, output_states, upstream_status=None,
+):
+    """Assemble independent square slots using device_coo_to_csr semantics.
+
+    Divide each flat buffer into len(orders) equal contiguous slots. Each
+    orders entry gives the current square order up to the per-slot offset
+    length minus one. Coordinates and offsets are local. In each slot states
+    and output_states store i32 (count, overflow), statuses occupy one i32.
+    Order zero disables a slot (code 6), invalid order returns 2. Offset
+    tails repeat the final count. Errors and disabled slots publish [0, 1].
+    """
+    kernel, ports, arrays, _ = prepare_coo(
+        row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+        states, output_states, orders, None, upstream_status, batched=True,
+    )
+    kernel(*(arrays[name] for name in ports))

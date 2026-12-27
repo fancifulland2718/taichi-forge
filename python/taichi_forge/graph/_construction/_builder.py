@@ -605,6 +605,34 @@ class _GraphAssembly:
             )
         )
 
+    def device_coo_to_csr(
+        self, row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+        *, extent, output_extent, ncols, upstream_status=None,
+    ):
+        """Record linalg.device_coo_to_csr for one mutable rectangular prefix."""
+        from taichi_forge.graph._operators._device_coo_to_csr import DeviceCOOToCSRNode
+
+        return self._append_native(
+            DeviceCOOToCSRNode(
+                row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+                extent, output_extent, None, ncols, upstream_status, batched=False,
+            )
+        )
+
+    def device_coo_batch_to_csr(
+        self, row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+        *, orders, states, output_states, upstream_status=None,
+    ):
+        """Record linalg.device_coo_batch_to_csr for independently sized square slots."""
+        from taichi_forge.graph._operators._device_coo_to_csr import DeviceCOOToCSRNode
+
+        return self._append_native(
+            DeviceCOOToCSRNode(
+                row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
+                states, output_states, orders, None, upstream_status, batched=True,
+            )
+        )
+
     def device_csr_batch_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, orders, states, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
