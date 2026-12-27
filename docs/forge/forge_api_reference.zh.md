@@ -4669,6 +4669,39 @@ bound = graph.bind({})
 Vulkan 导出须声明 `spirv_has_float64` 和 `spirv_has_int64`。建表和前缀在设备端串行执行，
 密集或哈希冲突时工作量最坏为 O(N²)，详见[空间索引开销](../../benchmarks/geometry_radius.md#rebuild-and-consume-on-device)。
 
+#### 活动前缀和矩形邻接
+
+可选关键字 `source_extent`、`query`、`query_extent`、`query_radii` 和 `upstream_status` 均默认为 `None`。
+同集查邻时只需传 `source_extent=ti.DeviceExtent(N)`，即可将两侧限制在同一活动前缀。
+存储布局、去自身和唯一对规则不变。
+
+独立查询集的容量为 M > 0，源容量为 N。通过 `query` 元组传入查询坐标 f32 (M,D)、组和源 ID 各 i32 (M,)。
+两个集合分别检查活动点的组内 ID 唯一性。跨集允许相同 ID 和相同坐标，同组且满足距离条件的源点都计入该查询行。
+此模式禁止 `unordered=True`。球半径求和时同时传 `radii` (N,) 和 `query_radii` (M,)，沿用上述截断、端点、格点和行内顺序规则。
+
+```python
+builder.device_radius(
+    positions, groups, sources, offsets, columns, status, workspace,
+    extent=edges, radius=0.5, source_extent=active_sources,
+    query=(points, labels, ids), query_extent=active_queries, upstream_status=prior,
+)
+csr = offsets, columns, weights
+builder.device_csr_matmul(*csr, x, y, forward, extent=edges, upstream_status=status)
+builder.device_csr_matmul(*csr, y, z, adjoint, extent=edges, transpose=True, upstream_status=forward)
+```
+
+两个输入 extent 相互独立、只读，容量分别为 N 和 M。省略某侧的 extent 就使用该侧全部槽位。
+查邻前在设备端发布有效数，两侧都允许为零。查邻忽略失活尾部。
+工作区长度用 `device_radius_workspace_size(N, D, query_capacity=M)`，即 3×max(N,M) + D×(N+M) 个 i32。
+输出偏移共 M+1 项，失活查询行为空，列号是活动源点的原行号。
+另用容量 C 的输出边 extent、C 个单位权重、(N,2) 的 x 和 z、(M,2) 的 y，各状态分别使用 i32 (1,)。
+无贡献的输出行清零。
+
+点数越界或溢出标志非零时查邻状态为 4。`upstream_status[0]` 非零优先返回 5。
+两者均在访问点之前拒绝并按上述规则清空邻接，两次乘法随之返回 5 且清零。
+所有缓冲区保持独立，等待完成后检查末级状态。[完整示例](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
+在设备端发布两组数量，同一张表连续计算 JX 和 Jᵀ(JX)，导出时把三个 extent 的状态数组都纳入绑定。
+
 ### 可变 CSR 的多列正向与转置乘法
 
 `ti.linalg.device_csr_matmul` 计算 Y = JX，设置 `transpose=True` 则计算 JᵀX。

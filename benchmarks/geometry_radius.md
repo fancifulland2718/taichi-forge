@@ -121,6 +121,26 @@ CUDA and Vulkan. The origin of the host rounding mode is unconfirmed.
 Recheck at the conversion boundary if floating-point environment handling
 changes. A zero received by the kernel is a legal coordinate.
 
+### Two active point sets
+
+For [rectangular transfers](../python/taichi_forge/examples/graph/device_radius_transfer.py),
+give sources and queries separate capacities N and M. Validate the two
+prefixes independently and reuse a single directory for both identity
+checks. Only active sources enter the spatial hash. Store exact cells
+for each active row and visit the same 9 or 27 cells per active query.
+This avoids building within-set edges or allocating a Cartesian table.
+For active counts n and m the result has at most n×m entries. Dense cells
+can require that many comparisons. Long chains can also make either
+identity check quadratic. Clearing heads, offsets and the unused edge
+tail still costs work proportional to physical capacities.
+
+A 3×4 table with edge capacity 4 illustrates the distinction. With three
+sources and two queries active, the example has three edges. Activating
+the third query adds one edge. Activating the fourth source would require
+five. The failed call publishes zero edges with an error flag, and the
+next valid prefix can reuse the same bindings. No performance crossover
+has been measured for these small serial directory builds.
+
 ## Consume and confirm the count together
 
 If the consumer can use preallocated output, pass a zero-argument callable

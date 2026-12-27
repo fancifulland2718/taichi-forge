@@ -5675,6 +5675,51 @@ gives 5 and zero sums. Close the graph after the final wait. For AOT pass
 `spirv_has_float64` and `spirv_has_int64` on Vulkan. See [directory costs](../../benchmarks/geometry_radius.md#rebuild-and-consume-on-device)
 for the serial build and prefix and the quadratic worst case.
 
+#### Active prefixes and rectangular neighbor transfers
+
+The additional keyword arguments `source_extent`, `query`, `query_extent`,
+`query_radii` and `upstream_status` all default to `None`. For a single
+set of capacity N, supply only `source_extent=ti.DeviceExtent(N)` to limit
+both sides to the same active prefix. The existing shapes, self exclusion
+and optional unique-pair rule still apply.
+
+For independent query rows of capacity M > 0, pass a tuple of f32 (M,D)
+positions, i32 (M,) groups and i32 (M,) source IDs. N is the source
+capacity. Each active group in **each set** must have unique IDs. Equal
+IDs or coincident points across sets are valid. Every qualifying source
+in the same group contributes to its query row. Cross-set queries reject
+`unordered=True`. Supply both `radii` (N,) and `query_radii` (M,) for
+sphere sums. The cutoff, endpoint, lattice and row ordering rules above apply.
+
+```python
+builder.device_radius(
+    positions, groups, sources, offsets, columns, status, workspace,
+    extent=edges, radius=0.5, source_extent=active_sources,
+    query=(points, labels, ids), query_extent=active_queries, upstream_status=prior,
+)
+csr = offsets, columns, weights
+builder.device_csr_matmul(*csr, x, y, forward, extent=edges, upstream_status=status)
+builder.device_csr_matmul(*csr, y, z, adjoint, extent=edges, transpose=True, upstream_status=forward)
+```
+
+Use separate input extents of capacities N and M, each optional and read-only.
+Omitting one activates that entire set. Publish their counts before the search.
+Either count can be zero. Values outside the active prefixes are ignored.
+Use `device_radius_workspace_size(N, D, query_capacity=M)` i32 elements,
+equal to 3×max(N,M) + D×(N+M). The output has M+1 offsets, with empty
+inactive rows and original active source indices. Use a distinct edge
+extent of capacity C, C unit weights, x and z of shape (N,2), y of shape
+(M,2) and separate i32 (1,) statuses. Unused output rows are zero.
+
+An out-of-range count or nonzero overflow flag gives search status 4.
+Nonzero `upstream_status[0]` takes precedence and gives 5. Both fail
+before point lookup and clear the table as above. The two chained
+products then report 5 and clear their outputs. Keep every buffer
+distinct and check the final status after completion. The [runnable
+example](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
+publishes two counts on device, reuses one CSR for JX and Jᵀ(JX) and
+exports the graph with all three extent states bound as arrays.
+
 ### Multi-column products with mutable CSR rows
 
 `ti.linalg.device_csr_matmul` computes Y = JX. Set `transpose=True` for JᵀX.
