@@ -4657,6 +4657,34 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 默认演示 f64 Jacobi PCG。可用 `--method cg`、`--method bicgstab` 或 `--dtype f32`，
 将归档选项换为 `--eager` 可执行普通调用。
 
+### 批量求解带逐列上下界的稀疏最小二乘
+
+在下节的动态矩形批量目标上施加 lower ≤ x ≤ upper。每帧可独立修改约束、局部 CSR 和预算。可直接使用已有 CSR，或从 `device_coo_batch_to_csr` 接收 `states` 和装配状态。独立调用可省略 `upstream_status`。
+
+```python
+op = ti.linalg  # or a GraphBuilder
+op.device_csr_batch_box_least_squares(
+    offsets, columns, values, b, weights, lower, upper, x, gradient, scale,
+    limit, status, iterations, error, shapes=shapes, states=states,
+    mu=1.0, atol=1e-5, initial=saved, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    offsets, columns, values, x, fit, verified,
+    shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+沿用下节的行列容量、局部索引和精度。S 个槽、列上界 C 时，`lower, upper, x, gradient, scale` 及可选 `initial` 各有 S×C 项，`error` 有 S 项，全部与系数同为 f32 或 f64。所有数组使用独立的一维标量存储，每个数组不超过 2³¹−1 字节。每个槽只核验有效前缀，零权行也要合法。上下界和初值必须有限。下界超过上界为输入错误，相等则锁定该列。初值默认零，先投影到本帧区间。有效项数为零时始终投影零，全零权重且有结构项时仍从投影初值开始。
+
+`gradient` 返回实存解的 g = JᵀW(Jx−b)+μx。对自由列取 gⱼ，触下界取 min(gⱼ,0)，触上界取 max(gⱼ,0)，锁定取零。`error` 为这些分量绝对值的最大值。每步核实可行性与 error ≤ atol，包括投影初值与最后允许一步。以示例首槽为例，直接截断得到 (1/2,11/8)，违反量仍为 3/8。继续优化得到 (1/2,3/2)，原始梯度 (−1,0)，违反量为零。
+
+- 0 成功，1 用尽预算，两者均保留 x、g 和 error。仅回代状态 `verified` 为 0 才整段覆盖 `saved`。成功缩短时清尾，失败保留历史，更换槽身份前由调用方重置或重映射。
+- 2 输入非法，3 数值故障或舍入停滞，4 计数或上溢异常，5 上游失败，6 停用。此时 x 和 g 清零，error 为 −1。x 和 g 尾部始终为零。`iterations` 记录尝试的更新次数。
+
+适用于有界、尺度适中的小系统。一次派发覆盖整批，槽间并行。每槽用 C 项 `scale` 作为临时工作区，以对角上界缩放投影梯度，每步 O(m+n+有效项数)，不显式构造正规矩阵。仅支持固定正阻尼、正绝对容差和有限区间。沿用下节的数值保护、换绑及后端限制。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_batch_box_least_squares --arch vulkan --archive box_fit.tcm` 导出计划 `box_fit` 并连续执行限幅、锁定和解锁。
+
 ### 批量求解行列数可变的加权阻尼最小二乘
 
 在同一批内拟合多个独立小系统。槽数和存储上界固定，设备每帧可修改行列数、连接、贡献数、权重和预算。已有 CSR 可跳过装配，直接使用两个乘法或求解，独立调用可省略 `upstream_status`。原方阵入口仍传 `orders`，与 `shapes` 二选一。

@@ -5677,6 +5677,34 @@ Run `python -m taichi_forge.examples.graph.device_csr_solve --arch vulkan --arch
 for f64 Jacobi PCG. Try `--method cg`, `--method bicgstab` or `--dtype f32`.
 Replace the archive option with `--eager` for ordinary calls.
 
+### Batched sparse least squares with per-column bounds
+
+Apply lower ≤ x ≤ upper to the variable rectangular batch objective below. Change the bounds, local CSR and budgets independently each frame. Supply CSR directly or use `states` and the status from `device_coo_batch_to_csr`. Omit `upstream_status` for independent input.
+
+```python
+op = ti.linalg  # or a GraphBuilder
+op.device_csr_batch_box_least_squares(
+    offsets, columns, values, b, weights, lower, upper, x, gradient, scale,
+    limit, status, iterations, error, shapes=shapes, states=states,
+    mu=1.0, atol=1e-5, initial=saved, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    offsets, columns, values, x, fit, verified,
+    shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+Use the capacities, local indices and precision below. With S slots and column capacity C, allocate S×C entries each for `lower, upper, x, gradient, scale` and optional `initial`, plus S entries for `error`, all matching the f32 or f64 coefficients. Use disjoint flat scalar ndarrays of at most 2³¹−1 bytes each. Only active prefixes participate. Zero-weight rows still need valid data. Bounds and seeds must be finite. Reversed bounds are invalid. Equal bounds lock a column. Project the initial value (default zero) onto the current box. An empty CSR always projects zero. A nonempty CSR with all zero weights still starts at the projected seed.
+
+`gradient` returns g = JᵀW(Jx−b)+μx at the stored x. Use gⱼ in the interior, min(gⱼ,0) at a lower bound, max(gⱼ,0) at an upper bound and zero for locked columns. `error` is the maximum absolute value of these components. Check feasibility and error ≤ atol on every candidate, including the projected seed and the last allowed update. In the first example slot, clipping to (1/2,11/8) leaves a violation of 3/8. The optimum (1/2,3/2) has raw gradient (−1,0) and zero violation.
+
+- Status 0 (success) and 1 (budget exhausted) retain x, g and error. Replace the full slice of `saved` only if the product status `verified` is zero. This clears the tail after shrinkage and preserves history on failure. Reset or remap history when slot identities change.
+- Codes 2 (invalid input), 3 (numerical failure or stagnation), 4 (count or overflow), 5 (upstream failure) and 6 (disabled) clear x and g and set error to −1. Tails of x and g are always zero. `iterations` counts attempted updates.
+
+Use small, bounded, well-scaled problems. One dispatch covers the batch with independent workers. Each slot uses C scratch entries in `scale` for a diagonal upper bound. Projected gradient steps cost O(m+n+active entries) each without forming the normal matrix. Use fixed positive damping, positive absolute tolerance and finite intervals. Numerical guards, rebinding and backend requirements follow the section below.
+
+Run `python -m taichi_forge.examples.graph.device_csr_batch_box_least_squares --arch vulkan --archive box_fit.tcm` to export plan `box_fit`, apply bounds, lock a column and release it.
+
 ### Weighted damped least squares on variable rectangular CSR batches
 
 Fit independent small systems in one batch. Fix the slot count and storage bounds. Change the dimensions, connectivity, contribution counts, weights and budgets on the device each frame. With existing CSR, skip assembly and call either product or the solver directly, omitting `upstream_status` for independent inputs. The square API still takes `orders`. Choose exactly one of `orders` and `shapes` for assembly and products.
