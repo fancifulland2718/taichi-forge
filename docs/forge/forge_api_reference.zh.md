@@ -4624,6 +4624,44 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 设备端分组 k 近邻
+
+普通调用用 `ti.geometry.device_knn`，图内用同参数的 `GraphBuilder.device_knn`。
+[完整示例](../../python/taichi_forge/examples/graph/device_knn.py) 从设备发布的两组点数开始，
+选邻后按 1/(1+d²) 赋权，复用同一张 CSR 计算 JX 和 Jᵀ(JX)。等待最后一次消费完成再读结果。
+
+```python
+builder.device_knn(
+    positions, groups, sources, offsets, neighbors, squared_distances, status, workspace,
+    extent=edges, k=2, source_extent=active_sources,
+    query=(points, labels, ids), query_extent=active_queries, upstream_status=prior,
+)
+```
+
+关键字中只有 `extent` 和 `k` 必填。固定正容量 N、M、C 分别表示源点、查询点、输出边的槽数，整数 k 满足 1 ≤ k < 2³⁰。
+省略 `query` 时 M=N，两侧共用源活动前缀，去自身但保留重合异点。
+独立双集允许跨集同 ID 和同坐标。每帧只从当前同组活动源点中选邻，允许移动、重排、换组和清空。
+
+| 绑定 | 紧凑标量 ndarray 或 extent |
+| --- | --- |
+| positions、groups、sources | 坐标 f32 (N,D)，组和有符号源 ID 各 i32 (N,) |
+| query | 可选三元组，布局同源点，行数为 M |
+| source_extent、query_extent | 只读 DeviceExtent(N) 和 DeviceExtent(M)，省略某侧即使用该侧全部行。仅双集传 query_extent |
+| offsets、neighbors、squared_distances | i32 (M+1,)、i32 (C,)、f64 (C,) |
+| extent、status、upstream_status | 输出 DeviceExtent(C)、i32 (1,) 输出状态、可选 i32 (1,) 上游状态 |
+| workspace | i32，长度 `ti.geometry.device_knn_workspace_size(N, D, query_capacity=M)` 为 3×max(N,M)。同集省略 query_capacity |
+
+D 为 2 或 3。活动坐标为有限正规 f32 或零，两个集合分别要求组内 ID 唯一。
+各数组不重叠，单个缓冲区最多 2³¹−1 字节。提交期间保持资源存活，外部不改写。
+CPU、CUDA 和 Vulkan 要求 f64 与 i64。Vulkan AOT 须声明 `spirv_has_float64` 和 `spirv_has_int64`。
+
+第 i 行占用 [offsets[i], offsets[i+1])，按计算得到的 f64 平方距离升序输出原源行号和平方距离。
+没有半径截断。计算距离相等时按有符号源 ID 升序，包括第 k 位的并列。
+跨后端对照建议设 `fast_math=False`。候选不足时只写实际数量，失活查询行为空。有效边数以外的槽位填 −1 和 +∞，不得用于寻址或赋权。
+
+成功时状态为 0，边状态为 [边数, 0]，允许合法空表。输入非法为 1，边容量不足为 3，点数越界或溢出标志非零为 4，上游失败为 5。
+失败时边状态为 [0, 1]，偏移全部归零，所有边槽恢复填充值。修复后可直接重放。详见[代价和精度](../../benchmarks/geometry_radius.md#moving-point-prefixes)。
+
 ### 设备端分组半径查邻
 
 `ti.geometry.device_radius` 和 `GraphBuilder.device_radius` 的参数均为

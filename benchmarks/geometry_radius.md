@@ -412,6 +412,33 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Moving point prefixes
+
+Use [device_knn](../python/taichi_forge/examples/graph/device_knn.py)
+when coordinates or group membership change between submissions. The
+directory checks identities separately for each active prefix, then
+hashes only sources by group. Every bucket visit checks the full label.
+A row can stop counting at k, but selection still visits all matching
+sources. The bounded prefix sum rejects short storage before selection.
+Each row inserts directly into its allocated CSR range, reading only
+entries already written by that row during this submission.
+
+With source and query capacities N and M, active counts n and m and
+edge capacity C, directory scratch uses 3×max(N,M) i32 elements. The
+result needs M+1 offsets, C row indices and C f64 distances. Only the
+sum of actual row lengths must fit C. In a single dense group the
+distance pass can visit n×m candidates and insertion can cost
+O(n×m×min(n,k)) work. Long hash chains can make identity checks
+quadratic. Directory construction and prefix accumulation are serial
+on device. This path targets bounded workloads. Reassess spatial
+acceleration when group size or k becomes a measured bottleneck.
+
+Distance order uses f64 arithmetic on stored f32 values. For a query
+at the origin, (1, 2⁻¹³) has squared distance 1 + 2⁻²⁶, distinct from
+1 in f64 even when f32 addition would tie. With (1, 2⁻³⁰) the sum
+rounds to 1 even in f64 and the smaller signed ID wins. The exact
+search visits all eligible rows, subject to this computed ordering.
+
 ### Repeated batches on one device
 
 Use `ti.geometry.prepare_knn` for a fixed snapshot when the next operation

@@ -5621,6 +5621,59 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Grouped k nearest neighbors on device
+
+Use `ti.geometry.device_knn` or record the same call on a GraphBuilder.
+The [example](../../python/taichi_forge/examples/graph/device_knn.py)
+publishes the current counts on device, queries two independent point
+sets, computes 1/(1+d²) for each selected edge, and uses the same CSR
+for JX and Jᵀ(JX). Wait for the final consumer before inspecting results.
+
+```python
+builder.device_knn(
+    positions, groups, sources, offsets, neighbors, squared_distances, status, workspace,
+    extent=edges, k=2, source_extent=active_sources,
+    query=(points, labels, ids), query_extent=active_queries, upstream_status=prior,
+)
+```
+
+Only `extent` and `k` are required keywords. Use positive physical
+capacities N for sources, M for queries and C for output edges. Fix
+1 ≤ k < 2³⁰. Without `query`, M=N and the same source prefix supplies
+both sides. Each row excludes itself but keeps coincident other rows.
+For independent sets, equal IDs and coordinates across sets are eligible.
+Only active members of the same group participate. Every replay uses
+current positions, labels, IDs and counts.
+
+| Binding | Compact scalar ndarray or extent |
+| --- | --- |
+| positions, groups, sources | f32 (N,D), signed i32 (N,) groups and i32 (N,) IDs |
+| query | Optional tuple of the same three arrays with M rows |
+| source_extent, query_extent | Optional read-only DeviceExtent(N) and DeviceExtent(M). Each omitted extent selects all rows of its set. Pass query_extent only with query |
+| offsets, neighbors, squared_distances | i32 (M+1,), i32 (C,), f64 (C,) |
+| extent, status, upstream_status | Output DeviceExtent(C), i32 (1,) output and optional i32 (1,) input |
+| workspace | i32 of length `ti.geometry.device_knn_workspace_size(N, D, query_capacity=M)` = 3×max(N,M). Omit query_capacity for one set |
+
+D is 2 or 3. Require finite normal or zero f32 coordinates and unique
+signed IDs per active group within each set. Use distinct storage with
+each buffer at most 2³¹−1 bytes. Keep resources live and externally
+unchanged while in flight. CPU, CUDA and Vulkan require f64 and i64.
+Declare both `spirv_has_float64` and `spirv_has_int64` for Vulkan AOT.
+
+Row i occupies [offsets[i], offsets[i+1]). Each entry pairs the original
+source row with its squared distance. Exhaust the group without a radius
+cutoff, ordered by computed f64 distance then ascending signed source ID,
+including ties at k. Use `fast_math=False` for cross-backend comparisons.
+Short rows contain only available members. Inactive rows are empty. Slots
+past the edge count hold −1 and +∞. Never use these slots to index or weight.
+
+Success gives status 0 and [count, 0], including a valid empty table.
+Invalid input (1), insufficient total edge capacity (3), invalid point
+count or overflow flag (4), or failed upstream (5) gives [0, 1], zero
+offsets and entirely padded output. Correct inputs and reuse the binding.
+See [cost and precision](../../benchmarks/geometry_radius.md#moving-point-prefixes)
+for the dense-group worst case.
+
 ### Grouped radius neighbors on device
 
 Use `ti.geometry.device_radius` or `GraphBuilder.device_radius` with
