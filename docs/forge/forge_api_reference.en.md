@@ -6502,11 +6502,13 @@ ti.linalg.device_csr_batch_matvec(
 A plan fixes method, precision, layout, optional ports and tolerances. The single
 system rules below apply independently, including step counts and true residual
 checks. Use CG or Jacobi PCG for SPD operators. Jacobi sums the diagonal every
-frame. Use unpreconditioned BiCGSTAB for general operators. Each slot uses its
+frame. Use unpreconditioned BiCGSTAB for general operators or unpreconditioned
+MINRES for real symmetric nonsingular systems. Each slot uses its
 own right hand side and stored iterate for the norm test, even at zero budget and
 on the last step. Status 0 (converged) and 1 (budget exhausted) retain x and
 residual. Codes 2 (invalid input), 3 (breakdown), 4 (count or overflow),
-5 (upstream failure) and 6 (disabled) clear both. Disable takes precedence,
+5 (upstream failure), 6 (disabled) and 7 (MINRES cannot continue, single-system
+code 6) clear both. Disable takes precedence,
 followed by upstream failure. Products validate each slot independently and
 clear failed output. Passing the solver status downstream gives product status
 5 for active slots that did not converge. Invalid shapes, types, overlaps or
@@ -6535,6 +6537,56 @@ did not change this sample. Counts may vary. The result is consistent with
 rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
+
+### Variable-size symmetric block batches and MINRES
+
+Use `ti.linalg` or a GraphBuilder as op. With an existing fully stored symmetric CSR
+batch, start at the solve and omit the optional upstream status if unnecessary.
+
+```python
+op.device_csr_batch_symmetric_block(
+    A, J, H, K, assembled, shapes=shapes, a_states=sa, j_states=sj, h_states=sh,
+    states=states, orders=orders, a_status=prior_a, j_status=prior_j, h_status=prior_h,
+)
+op.device_csr_batch_solve(
+    *K, rhs, x, residual, work, limit, solved, steps, orders=orders, states=states,
+    method="minres", initial=seed, upstream_status=assembled, atol=2e-5,
+)
+op.device_csr_batch_matvec(*K, x, action, applied, orders=orders, states=states, upstream_status=solved)
+```
+
+Each slot holds local CSR triples A, J, H and K with positive row bounds N, M, M
+and N+M. Concatenate each flat buffer by slot. Keep buffers disjoint. Each triple
+has one more offset than its row bound and equal positive column and value
+capacities. Each states array stores two i32 entries (count, overflow) per slot.
+Each status and orders array stores one i32 per slot. The two i32 entries in
+shapes give the active primal and constraint dimensions (n,m).
+
+* For 1 ≤ n ≤ N and 0 ≤ m ≤ M, assemble K = [[A, Jᵀ], [J, H]] of order n+m.
+  Supply full symmetric A and H and guarantee symmetry and nonsingularity of K.
+  H may be empty. With m=0 only A and its status are consumed. Pack multipliers
+  immediately after the n active primal components in the RHS, seed and solution.
+  Reset or remap seeds on slot reassignment, constraint changes or reordering.
+* Columns are sorted. Duplicate positions sum in storage order. Allow at least
+  z(A)+2z(J)+z(H) output entries for distinct positions, including cancellations.
+  Offset tails repeat the count. Assembly returns 0 on success, 1 for output
+  overflow, 2 for bad dimensions or indices, 3 for numerical errors, 4 for bad
+  counts or input overflow, 5 for upstream errors and 6 for disabled (0,0).
+  Failures and disabled slots clear the structure and publish (0,1). The order
+  is zero for disabled slots and −1 for invalid shapes.
+* The batch rules above apply. MINRES tests ‖b−Kx‖₂ ≤ max(atol, rtol ‖b‖₂) on
+  stored x, allowing a zero first update. Status 1 retains x and the true
+  residual. Consume the product only when applied is zero. Change constraints,
+  prefixes and RHS between submissions. Keep bindings alive and externally
+  unmodified until completion.
+* One device worker per slot. Assembly needs no extra arrays. Scanning J and
+  locating rows take O(n(nnz(J)+m)) at most, plus sorted insertion and tail
+  clearing. Solve workspace holds 4(N+M) scalars per slot and each step costs
+  O(n+m+nnz(K)). Use matching f32 or f64. Vulkan f64 needs Float64 and Int64.
+
+Run [the example](../../python/taichi_forge/examples/graph/device_csr_batch_block.py) with
+`python -m taichi_forge.examples.graph.device_csr_batch_block --arch cuda --archive block.tcm`
+or replace the archive option with `--eager` for ordinary calls.
 
 ### Symmetric block assembly with dynamic CSR
 

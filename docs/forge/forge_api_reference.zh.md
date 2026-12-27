@@ -5342,9 +5342,9 @@ ti.linalg.device_csr_batch_matvec(
 
 每份计划固定方法、精度、布局、可选端口和容差。沿用下节单系统的方法前提、容差、
 真实残差和计步规则。对称正定用 CG 或按帧累加对角的 Jacobi PCG，非对称可用无预条件
-BiCGSTAB。每槽用自己的右端项和实存解核对二范数，包括零步和最后一步。
+BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己的右端项和实存解核对二范数，包括零步和最后一步。
 状态 0 收敛，1 限步，两者保留解和残差。2 输入非法，3 数值失效，4 计数或上溢错误，
-5 上游失败，6 停用，均清零该槽的解和残差。停用优先，其次检查上游。
+5 上游失败，6 停用，7 为 MINRES 无法继续（单组为 6），均清零该槽的解和残差。停用优先，其次检查上游。
 回代另做局部检查，仅状态 0 输出乘积。将求解状态作为回代上游时，活动槽求解未通过则
 回代状态为 5。整份绑定的形状、类型、存储或能力错误在使用前拒绝。
 
@@ -5363,6 +5363,43 @@ BiCGSTAB。每槽用自己的右端项和实存解核对二范数，包括零步
 预算为 3 时均收敛。切换 `fast_math` 未改变这组结果。具体数量不属于接口保证。
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
+
+### 变长批量对称分块装配与 MINRES
+
+用 `ti.linalg` 或 GraphBuilder 作为 op。已有完整对称 CSR 时可直接从求解开始，独立调用可省略上游状态。
+
+```python
+op.device_csr_batch_symmetric_block(
+    A, J, H, K, assembled, shapes=shapes, a_states=sa, j_states=sj, h_states=sh,
+    states=states, orders=orders, a_status=prior_a, j_status=prior_j, h_status=prior_h,
+)
+op.device_csr_batch_solve(
+    *K, rhs, x, residual, work, limit, solved, steps, orders=orders, states=states,
+    method="minres", initial=seed, upstream_status=assembled, atol=2e-5,
+)
+op.device_csr_batch_matvec(*K, x, action, applied, orders=orders, states=states, upstream_status=solved)
+```
+
+每槽给 A、J、H、K 各一组局部 CSR，行容量分别为 N、M、M、N+M，N 和 M 为正。
+同类数组按槽连续拼接，互不重叠。偏移长度为行容量加一，各表列号和值的容量相同且为正。
+每个 states 数组每槽两个 i32，依次为有效计数和溢出标记。每个状态和输出 orders 每槽一个 i32。
+shapes 每槽两个 i32，依次为有效原变量数 n 和约束数 m。
+
+* 在 1 ≤ n ≤ N、0 ≤ m ≤ M 时，用有效前缀装配 K = [[A, Jᵀ], [J, H]]，阶数为 n+m。
+  调用方保证 A 和 H 完整对称、K 对称非奇异。H 可空。m=0 时只读 A 及其上游状态。
+  右端、初值和解在第 n 个原变量后紧接乘子部分。槽位换系统、增减约束或重排时，先清零或重映射初值。
+* 每行按列排序，重复坐标按存储顺序求和。输出容量至少为不同坐标数 z(A)+2z(J)+z(H)，包括抵消零。
+  偏移尾部重复总数。装配状态 0 成功，1 容量不足，2 形状或索引非法，3 数值错误，4 计数或溢出错误，
+  5 上游失败，6 为 (0,0) 禁用。失败和禁用发布 (0,1) 并清空结构。禁用阶数为 0，非法形状为 −1。
+* 沿用上节批量求解规则。每步在存回的 x 上检查 ‖b−Kx‖₂ ≤ max(atol, rtol ‖b‖₂)。
+  即使首次更新为零，MINRES 仍可继续。限步状态 1 保留当前解和真实残差。只在 applied 为 0 时消费乘积。
+  同一图可改约束、前缀和右端，提交完成前保持绑定存活且不外改。
+* 每槽一个工作项。装配无额外数组，扫描 J 及定位源行最多 O(n(nnz(J)+m))，另有逐行有序插入与清尾成本。
+  求解每槽工作区为 4(N+M) 个浮点数，每步 O(n+m+nnz(K))。使用同精度 f32 或 f64，Vulkan f64 要求 Float64 和 Int64。
+
+[示例](../../python/taichi_forge/examples/graph/device_csr_batch_block.py)可用
+`python -m taichi_forge.examples.graph.device_csr_batch_block --arch cuda --archive block.tcm`
+导出，改用 `--eager` 可直接调用。
 
 ### 动态 CSR 对称分块装配
 
