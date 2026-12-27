@@ -25,6 +25,7 @@ class DeviceGridInterpolationNode(NativeGraphNode, FrozenNativeRecipeSource):
     extent: DeviceExtent
     basis: str
     upstream_status: ScalarNdarray | None
+    gradient_spacing: ScalarNdarray | None = None
 
     def materialize(self):
         return self.compile()
@@ -38,7 +39,7 @@ class _GridInterpolation(RetainedDispatchExecutable):
     def __init__(self, source, arrays, dispatches, options):
         super().__init__(
             source, arrays, dispatches,
-            read_only=("cells", "fractions", "point_state", "upstream_status"),
+            read_only=("cells", "fractions", "point_state", "upstream_status", "gradient_spacing"),
             resource_prefix="fixed_device_grid_interpolation_", reason="retained_device_grid_interpolation",
         )
         self._options = options
@@ -49,8 +50,9 @@ class _GridInterpolation(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         o = self._options
+        mode = "device-grid-gradient" if o.gradients else "device-grid-interpolation"
         return (
-            f"device-grid-interpolation:v1:{self._backend}:i32:f32:{o.n}:{o.nodes}:{o.dim}:"
+            f"{mode}:v1:{self._backend}:i32:f32:{o.n}:{o.nodes}:{o.dim}:"
             f"{o.basis}:{o.capacity}:{o.chained}"
         )
 
