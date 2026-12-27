@@ -6538,9 +6538,52 @@ rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
 
+### Positive diagonal preconditioning for dynamic CSR
+
+For MINRES or GMRES, pass `inverse_diagonal=p` to `device_csr_solve` or
+`device_csr_batch_solve`. Here `op` is `ti.linalg` or a GraphBuilder.
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_batch_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, method="gmres", restart=2, transpose=True,
+    inverse_diagonal=p, initial=seed, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, transpose=True, upstream_status=status,
+)
+```
+
+* Store the positive diagonal of the approximate inverse P directly. Its units
+  are solution units divided by corresponding RHS units. The matrix diagonal
+  itself may contain zeros. Pack N entries per slot at the vector precision
+  (f32 or f64). Only the active prefix of length n is read. For one system,
+  use `extent` and n=N. Bind a disjoint rank-one scalar array and keep bindings
+  alive through completion. An earlier device operation may produce p. Fix it
+  during the solve and update it between frames. Clear or remap seeds on slot
+  reassignment. Omitting p keeps existing behavior, including CG's separate
+  `preconditioner="jacobi"` option.
+* For fully stored real symmetric nonsingular K, set S=√P. MINRES solves
+  (S K S)y=S(b−Kx₀) and returns x=x₀+Sy. GMRES applies AP or AᵀP in Arnoldi,
+  then multiplies the cycle correction by P before adding it to the cycle
+  seed. The budget spans restarts. Test ‖b−op(A)x‖₂ ≤ max(atol,rtol‖b‖₂)
+  at the initial guess, every stored iterate and each restart.
+* The plan has a distinct identity with p enabled. Scratch per slot stays at
+  4N elements for MINRES or `(r+2)*N + r*r + 4*r + 1` for GMRES with
+  r=min(restart,N). Each array is limited to 2³¹−1 bytes. Active scales must
+  be positive finite normal numbers, even for exact seeds or zero budgets.
+  Invalid entries return 2. Detected arithmetic failure including overflow or
+  underflow returns 3. Both clear x and residual. Budget exhaustion (1)
+  preserves the last iterate and true residual. Consume products only where
+  verified is zero.
+* Run `python -m taichi_forge.examples.graph.device_csr_diagonal --arch cuda --archive diagonal.tcm`.
+  With only the matching Runtime installed, run
+  `python tests/python/aot/solvers/aot_device_csr_diagonal_probe.py cuda diagonal.tcm`.
+
 ### Restarted GMRES on dynamic CSR
 
-Use unpreconditioned GMRES for real nonsingular square systems. Here `op` is
+Use GMRES for real nonsingular square systems. The default is unpreconditioned. Here `op` is
 `ti.linalg` or a GraphBuilder. For a batch, call `device_csr_batch_solve`
 with `orders=orders, states=states` in place of `extent=extent`.
 
@@ -6695,7 +6738,7 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   row. Positive diagonals alone cannot establish definiteness. Nonpositive
   curvature stops the solve. For nonsymmetric operators use unpreconditioned
   `method="bicgstab"`, which permits zero diagonals. All methods solve the original equation.
-* The single-system API also accepts unpreconditioned `method="minres"`.
+* The single-system API also accepts `method="minres"`, unpreconditioned by default.
   Supply a real symmetric nonsingular matrix. Indefinite matrices and zero diagonals
   are allowed. Lanczos recurrences and orthogonal transformations use 4n workspace
   entries. A transient zero update counts as a step and triggers a true residual check.

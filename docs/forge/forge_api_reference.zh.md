@@ -5364,9 +5364,42 @@ BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己�
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
 
+### 动态 CSR 的正对角预条件
+
+单组 `device_csr_solve` 和变长 `device_csr_batch_solve` 的 MINRES、GMRES
+可传 `inverse_diagonal=p`。普通调用与 GraphBuilder 共用接口。下例将转置解交给同方向乘法。
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_batch_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, method="gmres", restart=2, transpose=True,
+    inverse_diagonal=p, initial=seed, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, transpose=True, upstream_status=status,
+)
+```
+
+* p 直接存 P 的对角元素，单位为对应未知量单位除以对应方程右端单位。调用方提供正的近似逆，
+  无需矩阵本身具有正对角。每槽连续存放最大阶数 N 个同精度 f32 或 f64 元素，
+  只读前 n 个活动项。单组用 `extent`，n=N。p 为独立一维标量数组，不得与其他端口重叠。
+  绑定从提交到完成保持有效。可在同图前序操作生成 p，求解期间固定，帧间可更新。
+  换槽应清零或重映射初值。省略 p 沿用原行为。CG 自带的 Jacobi 仍用 `preconditioner="jacobi"`。
+* 对完整存储的实对称非奇异 K，取 S=√P。MINRES 解 (S K S)y=S(b−Kx₀)，
+  返回 x=x₀+Sy。GMRES 的 Arnoldi 算子为 AP 或 AᵀP，周期增量左乘 P 后加到周期初值。
+  预算跨重启累计。初值、每步存回解和重启都按原方程核 ‖b−op(A)x‖₂ ≤ max(atol,rtol‖b‖₂)。
+* 额外输入仅 p。每槽工作区仍为 MINRES 的 4N 或 GMRES 的
+  `(r+2)*N + r*r + 4*r + 1` 个元素，r=min(restart,N)。每数组最多 2³¹−1 字节。
+  启用预条件会改变计划身份。活动项必须为有限正正规数，即使零预算或初值正确也先检查。
+  非法项返回 2，检测到运算上溢、下溢等数值失效返回 3，均清零解和残差。
+  限步 1 保留近似解和真实残差。只在 verified 为 0 时使用乘积。
+* 运行 `python -m taichi_forge.examples.graph.device_csr_diagonal --arch cuda --archive diagonal.tcm`。
+  在仅装配套 Runtime 的环境运行 `python tests/python/aot/solvers/aot_device_csr_diagonal_probe.py cuda diagonal.tcm`。
+
 ### 动态 CSR 的重启 GMRES
 
-实非奇异方阵可用无预条件 GMRES。下例中 `op` 为 `ti.linalg` 或 GraphBuilder。
+实非奇异方阵可用 GMRES，默认无预条件。下例中 `op` 为 `ti.linalg` 或 GraphBuilder。
 单组保留 `extent`，批量改用 `device_csr_batch_solve` 和 `orders=orders, states=states`。
 
 ```python
@@ -5491,7 +5524,7 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   整个算子对称正定。Jacobi 每帧累加各行全部对角贡献并要求结果为正。
   正对角不能证明正定，遇到非正曲率会停止。非对称系统可选
   `method="bicgstab"`，保持无预条件，允许零对角。各方法均直接求原方程。
-* 单系统还可选无预条件 `method="minres"`。由调用方保证实对称、非奇异，
+* 单系统还可选 `method="minres"`，默认无预条件。由调用方保证实对称、非奇异，
   允许不定和零对角。使用 Lanczos 递推及正交变换，工作区长 4n。
   暂时零更新计一步并继续核对真实残差。若尚未达标且仍有预算，
   遇到零旋转分母或无法继续生成方向时返回 6 并清零解和残差。
