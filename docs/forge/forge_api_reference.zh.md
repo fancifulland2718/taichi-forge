@@ -5480,6 +5480,56 @@ op.device_csr_batch_matvec(
 
 运行 `python -m taichi_forge.examples.graph.device_csr_batch_box_least_squares --arch vulkan --archive box_fit.tcm` 导出计划 `box_fit` 并连续执行限幅、锁定和解锁。
 
+### 动态 CSR 无阻尼加权最小范数拟合
+
+对实矩形 J、非负行权重 W 和右端 b，最小化 ‖√W (Jx−b)‖₂。
+使用 `ti.linalg` 或 GraphBuilder 的同名方法。单组取槽数 P = 1。
+
+```python
+ti.linalg.device_csr_min_norm(
+    offsets, columns, values, b, weights, x, scratch, metrics, limit, status, iterations,
+    shapes=shapes, states=states, upstream_status=assembled,
+)
+ti.linalg.device_csr_batch_matvec(
+    offsets, columns, values, x, fit, verified,
+    shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+每槽容量为 R 行、C 列、E 个条目，均为正。所有槽的同类数组首尾相接，
+传入互不重叠的一维紧凑标量 ndarray，单数组最多 2³¹−1 字节。提交完成前保持绑定存活且不并发改写。
+
+| 每槽输入或输出 | 类型 | 每槽长度与含义 |
+|---|---|---|
+| shapes、states | i32 | 各 2，依次为 (m,n) 和 (有效条目数,溢出标记) |
+| offsets、columns、values | i32、i32、浮点 | R+1、E、E，局部零基 CSR，允许乱序和重复列 |
+| b、weights | 浮点 | 各 R，零权行不参与拟合 |
+| x、scratch、metrics | 浮点 | C、3C、2，解、工作区及诊断 |
+| limit、status、iterations、可选 upstream_status | i32 | 各 1，非负步数上限、结果状态、已走步数、上游状态 |
+
+只读有效前缀。有效维度均为正，(0,0) 禁用。尾部解清零，工作区无保留语义。
+浮点统一为 f32 或 f64，支持 CPU、CUDA、Vulkan。Vulkan f64 需 Float64、Int64，
+导出须声明两项能力。不支持自动微分。改变输入数据、有效形状或步数上限可复用同一计划。
+[示例](../../python/taichi_forge/examples/graph/device_csr_min_norm.py)在同图中装配 COO、求解并计算 Jx，
+以 `verified == 0` 为消费条件。运行
+`python -m taichi_forge.examples.graph.device_csr_min_norm --arch cpu --archive fit.tcm`，
+将导出参数换成 `--eager` 可直接执行。
+
+每槽一个工作项。零初值 CGLS 每次通过 J 和 Jᵀ 计算，单步 O(m+n+有效条目数)，
+不存稠密矩阵或正规矩阵。按二的幂分别归一化 J、b、W，用标量恢复 x 的单位。
+实际存储的 x 每步重新计算加权残差和 g = Jᵀ W (Jx−b)。
+metrics 依次给出加权残差的二范数和 ‖g‖∞/‖g₀‖∞。初始梯度为零时比值为零。
+比值不超过固定关键字 `rtol` 即停止。默认 f32 为 1e−5，f64 为 1e−12。
+显式值须为零或能舍入到小于 1 的正正规数。非零残差也可能最优。
+
+精确算术下方向均在有效行空间内，迭代解与零空间正交，收敛时得到欧氏最小范数解。
+有限精度下仅适用于可分辨问题。相对梯度小不能保证病态问题的解精度或可靠判秩。
+次正规值、极端相对尺度、抵消与迭代漂移可能导致精度损失或失败。见[缩放与停止](sparse_runtime_and_linear_algebra.zh.md#无阻尼稀疏拟合的缩放与停止)。
+
+状态 0 才发布解。1 表示耗尽步数，保留最后一次检查的诊断并清空解。
+2 输入非法、3 数值失败或迭代停滞、4 有效计数或溢出错误、5 上游失败、6 禁用，均清空解和诊断。
+需要正阻尼或盒约束时，继续使用各自的专用入口。
+
 ### 批量求解行列数可变的加权阻尼最小二乘
 
 在同一批内拟合多个独立小系统。槽数和存储上界固定，设备每帧可修改行列数、连接、贡献数、权重和预算。已有 CSR 可跳过装配，直接使用两个乘法或求解，独立调用可省略 `upstream_status`。原方阵入口仍传 `orders`，与 `shapes` 二选一。

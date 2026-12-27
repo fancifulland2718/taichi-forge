@@ -6671,6 +6671,64 @@ Use small, bounded, well-scaled problems. One dispatch covers the batch with ind
 
 Run `python -m taichi_forge.examples.graph.device_csr_batch_box_least_squares --arch vulkan --archive box_fit.tcm` to export plan `box_fit`, apply bounds, lock a column and release it.
 
+### Undamped minimum-norm fits with dynamic CSR
+
+Minimize ‖√W (Jx−b)‖₂ for real rectangular J and nonnegative row weights.
+Call the same methods on GraphBuilder. Use one slot for a single system.
+
+```python
+ti.linalg.device_csr_min_norm(
+    offsets, columns, values, b, weights, x, scratch, metrics, limit, status, iterations,
+    shapes=shapes, states=states, upstream_status=assembled,
+)
+ti.linalg.device_csr_batch_matvec(
+    offsets, columns, values, x, fit, verified,
+    shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+Give each slot positive capacities R rows, C columns and E entries. Concatenate
+slots in disjoint flat compact scalar ndarrays, at most 2³¹−1 bytes each.
+Keep bindings alive without concurrent writes until completion.
+
+| Per-slot arrays | Type | Length and meaning per slot |
+|---|---|---|
+| shapes, states | i32 | Two each, (m,n) and (active count, overflow flag) |
+| offsets, columns, values | i32, i32, float | R+1, E, E, local zero-based CSR with unsorted and repeated columns allowed |
+| b, weights | float | R each, zero weight excludes a row from the fit |
+| x, scratch, metrics | float | C, 3C, 2, solution, temporary storage and diagnostics |
+| limit, status, iterations, optional upstream_status | i32 | One each, nonnegative budget, result code, completed steps and upstream code |
+
+Read only active prefixes. Dimensions are positive except (0,0) for disabled
+slots. Solution tails are zero. Scratch contents are unspecified. Use one
+precision (f32 or f64) on CPU, CUDA or Vulkan. Vulkan doubles need Float64
+and Int64, including at export. No autodiff. Change active shapes, data or
+budgets without rebuilding. The [example](../../python/taichi_forge/examples/graph/device_csr_min_norm.py)
+assembles COO, solves and computes Jx in one graph. Consume only if verified is
+zero. Run `python -m taichi_forge.examples.graph.device_csr_min_norm --arch cpu --archive fit.tcm`
+or substitute `--eager` for the archive option.
+
+One worker runs zero-start CGLS per slot. Each step costs O(m+n+active entries)
+using sparse J and Jᵀ actions, with no dense or normal matrix. Independent
+power-of-two scaling of J, b and W preserves the solution up to a scalar.
+Recompute the weighted residual and gradient g = Jᵀ W (Jx−b) from the stored
+x after every step. Metrics report the weighted residual norm and
+‖g‖∞/‖g₀‖∞ (zero for a zero initial gradient). Stop when this ratio is at
+most the fixed keyword `rtol`, default 1e−5 for f32 or 1e−12 for f64. Use zero
+or a positive normal value rounding below one. Optimal residuals can be nonzero.
+
+In exact arithmetic all directions lie in the effective row space, so a
+stationary iterate is orthogonal to the null space and has minimum Euclidean
+norm. Use for resolved problems. A small gradient alone cannot certify
+numerical rank or accuracy on ill-conditioned inputs. Subnormals, extreme
+relative scales, cancellation and drift may lose accuracy or fail.
+
+Only code 0 publishes x. Code 1 exhausts the budget and retains the last
+checked diagnostics but clears x. Codes 2 (invalid input), 3 (numerical
+failure or stagnation), 4 (count or overflow), 5 (upstream failure) and
+6 (disabled) clear both x and metrics. Positive damping and box constraints
+remain separate APIs.
+
 ### Weighted damped least squares on variable rectangular CSR batches
 
 Fit independent small systems in one batch. Fix the slot count and storage bounds. Change the dimensions, connectivity, contribution counts, weights and budgets on the device each frame. With existing CSR, skip assembly and call either product or the solver directly, omitting `upstream_status` for independent inputs. The square API still takes `orders`. Choose exactly one of `orders` and `shapes` for assembly and products.
