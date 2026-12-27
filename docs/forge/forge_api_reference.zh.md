@@ -4624,6 +4624,48 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 设备端多列整数键分组
+
+普通调用用 `ti.algorithms.device_group_rows`，图中用同参数的 `GraphBuilder.device_group_rows`。
+[占用体素示例](../../python/taichi_forge/examples/graph/voxel_pool.py) 在设备上发布活动点数、生成键、
+按组汇总两列特征并用转置乘法把均值写回原行。已有整数键的调用者可直接从分组开始。
+
+```python
+builder.device_voxel_keys(
+    positions, groups, sources, keys, encoded, workspace, extent=rows, radius=0.75,
+)
+builder.device_group_rows(
+    keys, unique, offsets, members, inverse, grouped,
+    extent=rows, group_extent=occupied, member_extent=entries, upstream_status=encoded,
+)
+```
+
+`rows`、`occupied`、`entries` 分别为容量 N、G、C 的独立 DeviceExtent，输入计数只读。
+固定正容量，逐次更新活动行数及内容即可。除坐标外均为紧凑 i32 标量 ndarray。
+
+| 绑定 | 形状和语义 |
+| --- | --- |
+| keys、unique | (N,W)、(G,W)，W 为 3 或 4。按完整有符号整数行判等，按首次出现顺序编号，从 0 开始 |
+| offsets、members | (G+1,)、(C,)。第 j 组的输入行号在 [offsets[j], offsets[j+1]) 内递增 |
+| inverse | (N,)，每个活动输入行所属的组号 |
+| encoded、grouped、可选 upstream_status | 各 (1,)，前两个分别为键生成与分组状态 |
+| positions、groups、sources、workspace | 仅生成体素键时需要。f32 (N,D)、i32 (N,)、i32 (N,)、i32 (3N,)，D 为 2 或 3 |
+
+`ti.geometry.device_voxel_keys` 与同名图方法生成 (组号, 格坐标…) 键，W=D+1。
+半径范围 [2⁻³⁰,2³⁰]，先存成 f32，再向上取到二次幂作为格宽。按 f64 做除法并向下取整，
+各格坐标绝对值须小于 2²⁹。活动坐标为有限正规 f32 或零，源 ID 在活动组内唯一。
+CPU、CUDA、Vulkan 的整数分组仅用 32 位整数，体素键需要 f64，Vulkan AOT 为后者声明 `spirv_has_float64`。
+
+成功时状态为 0，两个输出计数分别表示有效组数和成员数。失活行不参与，剩余唯一键填零，
+剩余偏移重复成员数，成员和逆映射尾部填 −1。合法空输出两个 [0,0]。
+键生成遇到非法坐标或重复身份返回 1 并清零全部键。组或成员不足返回 3，计数越界或带溢出标志返回 4，
+上游失败返回 5。传入前一步状态后，分组遇到失败会清空全部结果，两个输出状态均为 [0,1]。
+修复后直接重放。用 `member_extent` 和分组状态串联 CSR 乘法，勿用组数充当边数。
+
+每个数组最多 2³¹−1 字节。各独立绑定应分开分配，包括不同节点的状态与临时输出。
+算子只约束自身端口间的别名。等待提交完成后再读写或释放资源。
+分组借用输出作目录，无需额外工作区。详见[代价和边界](../../benchmarks/geometry_radius.md#stable-integer-rows)。
+
 ### 设备端分组 k 近邻
 
 普通调用用 `ti.geometry.device_knn`，图内用同参数的 `GraphBuilder.device_knn`。

@@ -5621,6 +5621,62 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Stable grouping of integer rows on device
+
+Use `ti.algorithms.device_group_rows` or its GraphBuilder counterpart.
+The [voxel pooling example](../../python/taichi_forge/examples/graph/voxel_pool.py)
+publishes a point count, builds keys, sums two features per group and
+broadcasts group means with the transpose of the same CSR matrix.
+For existing integer records, start with the second call and omit
+`upstream_status` if there is no preceding stage.
+
+```python
+builder.device_voxel_keys(
+    positions, groups, sources, keys, encoded, workspace, extent=rows, radius=0.75,
+)
+builder.device_group_rows(
+    keys, unique, offsets, members, inverse, grouped,
+    extent=rows, group_extent=occupied, member_extent=entries, upstream_status=encoded,
+)
+```
+
+Use separate DeviceExtent objects for input rows, output groups and
+output members with positive capacities N, G and C. The input extent is
+read-only. Vary its count and input data without rebuilding the graph.
+
+| Binding | Compact scalar ndarray |
+| --- | --- |
+| keys, unique | i32 (N,W), (G,W). W is 3 or 4. Compare every signed column and number distinct keys from zero in first occurrence order |
+| offsets, members | i32 (G+1,), (C,). Group j has increasing original row indices in [offsets[j], offsets[j+1]) |
+| inverse | i32 (N,), group index per active input row |
+| encoded, grouped, optional upstream_status | Separate i32 (1,) status arrays |
+| positions, groups, sources, workspace | Voxel encoding only. f32 (N,D), i32 (N,), i32 (N,), i32 (3N,) for D = 2 or 3 |
+
+`ti.geometry.device_voxel_keys` and the equivalent GraphBuilder method
+write (group, cell...) rows with W=D+1. Store the radius in [2⁻³⁰,2³⁰]
+as f32, round up to a power of two for cell width, then divide in f64
+and floor. Each cell coordinate must have magnitude below 2²⁹. Active
+coordinates must be normal finite f32 values or zero. Source IDs must
+be unique within each active group. CPU, CUDA and Vulkan grouping use
+32-bit integers only. Voxel encoding needs f64 arithmetic. Declare
+`spirv_has_float64` for Vulkan AOT with voxel encoding.
+
+Status 0 publishes the group and member counts separately. Inactive
+inputs are ignored. Unused unique rows are zero, trailing offsets repeat
+the member count, and unused members and inverse entries are −1. Empty
+success publishes [0,0] twice. Invalid coordinates or duplicate identities
+give encoding status 1 and clear all keys. Short group or member storage
+gives status 3. Bad counts or overflow flags give 4. An upstream failure
+gives 5. Chain the encoder status into grouping. Failed grouping clears
+the result and publishes [0,1] twice. Correct the input and replay.
+Pass the member extent and grouping status to CSR multiplication.
+
+Each buffer is limited to 2³¹−1 bytes. Allocate independent ports
+separately, including status and scratch across stages. Each operator
+enforces disjointness within its own bindings. Keep buffers alive and
+free of external writes until completion. Grouping reuses output
+storage for the directory. See [cost and limits](../../benchmarks/geometry_radius.md#stable-integer-rows).
+
 ### Grouped k nearest neighbors on device
 
 Use `ti.geometry.device_knn` or record the same call on a GraphBuilder.

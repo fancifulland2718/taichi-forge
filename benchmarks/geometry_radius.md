@@ -412,6 +412,33 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Stable integer rows
+
+[Device grouping](../python/taichi_forge/algorithms/_operations/_device_group_rows.py)
+stores the hash heads in group offsets and one link per distinct row in
+member storage. The active count must fit the member capacity before
+building the chains. Compare every column on a hash hit. The inverse
+then suffices to replace the heads with row ends and fill members
+backwards, leaving row starts and preserving input order. Tail clearing
+runs in parallel, including after a failed submission.
+
+For active count n, key width W and capacities N, G and C, storage is
+O((N+G)W+C) independent of coordinate span. Grouping uses no extra
+array. The serial device pass visits G heads and n rows with expected
+linear work for short chains. Full collisions can cost O(n²W). Tail
+cleanup also visits capacity-sized ranges. Voxel encoding has its own
+3N i32 scratch for per-group source identity checks, also quadratic
+in the worst case. Consider parallel alternatives if these passes
+dominate measured workloads.
+
+The [collision test](../tests/python/algorithms/test_device_group_rows.py)
+routes four distinct keys through one bucket and repeats the first key.
+The [moving example](../python/taichi_forge/examples/graph/voxel_pool.py)
+uses a capacity of four groups. With width one, moving −1 to −1.25
+creates a fifth key. The two counts are invalidated together and both
+matrix products clear their outputs. Returning to the original positions
+reuses the same buffers.
+
 ### Moving point prefixes
 
 Use [device_knn](../python/taichi_forge/examples/graph/device_knn.py)
