@@ -800,6 +800,33 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_product(
+        self, left, right, out, status, *, left_extent, right_extent, extent, left_cols, right_cols,
+        transpose_left=False, transpose_right=False, left_status=None, right_status=None,
+    ):
+        """Record linalg.device_csr_product with mutable input prefixes."""
+        from taichi_forge.graph._operators._device_csr_product import DeviceCSRProductNode
+
+        return self._append_native(
+            DeviceCSRProductNode(
+                left, right, out, status, left_extent, right_extent, extent, left_cols, right_cols,
+                transpose_left, transpose_right, left_status, right_status, None, False,
+            )
+        )
+
+    def device_csr_gram(
+        self, source, diagonal, out, status, *, source_extent, extent, cols, upstream_status=None,
+    ):
+        """Record linalg.device_csr_gram using one source table for both factors."""
+        from taichi_forge.graph._operators._device_csr_product import DeviceCSRProductNode
+
+        return self._append_native(
+            DeviceCSRProductNode(
+                source, None, out, status, source_extent, None, extent, cols, None,
+                True, False, upstream_status, None, diagonal, True,
+            )
+        )
+
     def device_csr_matmul(
         self, row_offsets, column_indices, values, x, out, status, *, extent, transpose=False, upstream_status=None,
     ):
