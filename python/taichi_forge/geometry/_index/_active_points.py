@@ -1,25 +1,15 @@
 """Dispatch helpers for grouped point prefixes and bounded CSR outputs."""
 
+import math
+
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._planning._views import _same_ndarray_storage
+from taichi_forge.algorithms._operations._device_sparse import bind_array as bind_array
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 from .._core.capabilities import has_f64, has_i64
-
-
-def bind_array(arrays, name, buf, dtype, shape):
-    if not isinstance(buf, ScalarNdarray) or buf.dtype != dtype:
-        raise TypeError(f"{name} must be a {dtype} scalar ndarray")
-    buf._check_runtime()
-    if buf.shape != shape:
-        raise ValueError(f"{name} must have shape {shape}")
-    for other, bound in arrays.items():
-        if _same_ndarray_storage(buf, bound):
-            raise ValueError(f"{name} and {other} must not alias")
-    arrays[name] = buf
 
 
 def point_arrays(
@@ -78,6 +68,21 @@ def point_arrays(
 def invalid(x):
     bits = ti.bit_cast(x, ti.u32) & ti.u32(0x7FFFFFFF)
     return bits >= ti.u32(0x7F800000) or (bits != 0 and bits < ti.u32(0x00800000))
+
+
+def cell_width(stored_radius):
+    return float(2.0 ** math.ceil(math.log2(stored_radius)))
+
+
+@ti.func
+def cell_coordinate(value, width):
+    cell, code = 0, 0
+    v = ti.floor(ti.cast(value, ti.f64) / width)
+    if invalid(value) or ti.abs(v) >= 2**29:
+        code = 1
+    else:
+        cell = ti.cast(v, ti.i32)
+    return cell, code
 
 
 def point_directory(span):

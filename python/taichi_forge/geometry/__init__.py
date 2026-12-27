@@ -67,6 +67,7 @@ __all__ = [
     "device_knn_workspace_size",
     "device_radius",
     "device_radius_workspace_size",
+    "device_voxel_keys",
     "dihedral_angle",
     "grid_corner",
     "grid_stencil",

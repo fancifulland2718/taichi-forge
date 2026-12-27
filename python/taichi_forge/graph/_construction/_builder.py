@@ -583,6 +583,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_voxel_keys(
+        self, positions, groups, sources, keys, status, workspace,
+        *, extent, radius, upstream_status=None,
+    ):
+        """Record geometry.device_voxel_keys on the active prefix."""
+        from taichi_forge.graph._operators._device_voxel_keys import DeviceVoxelKeysNode
+
+        return self._append_native(
+            DeviceVoxelKeysNode(
+                positions, groups, sources, keys, status, workspace,
+                extent, radius, upstream_status,
+            )
+        )
+
     def device_knn(
         self, positions, groups, sources, offsets, neighbors, squared_distances, status, workspace,
         *, extent, k, source_extent=None, query=None, query_extent=None, upstream_status=None,
@@ -807,6 +821,20 @@ class _GraphAssembly:
             DeviceCSRMatvecNode(
                 row_offsets, column_indices, values, x, out, status, extent, upstream_status,
                 transpose=True,
+            )
+        )
+
+    def device_group_rows(
+        self, keys, unique, offsets, members, inverse, status,
+        *, extent, group_extent, member_extent, upstream_status=None,
+    ):
+        """Record algorithms.device_group_rows on the active prefix."""
+        from taichi_forge.graph._operators._device_group_rows import DeviceGroupRowsNode
+
+        return self._append_native(
+            DeviceGroupRowsNode(
+                keys, unique, offsets, members, inverse, status,
+                extent, group_extent, member_extent, upstream_status,
             )
         )
 

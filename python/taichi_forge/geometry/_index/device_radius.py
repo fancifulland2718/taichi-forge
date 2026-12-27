@@ -2,13 +2,14 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-import math
 from operator import index
 
 import numpy as np
 import taichi_forge as ti
 
-from ._active_points import bind_array, csr_prefix, invalid, point_arrays, point_counts, point_directory
+from ._active_points import (
+    bind_array, cell_coordinate, cell_width, csr_prefix, invalid, point_arrays, point_counts, point_directory,
+)
 from .radius import _compare_radius
 
 
@@ -75,7 +76,7 @@ def _dispatches(o):
     n, dim = o.n, o.dim
     span = max(n, o.rows)
     query_base = n if o.cross else 0
-    width = float(2.0 ** math.ceil(math.log2(o.radius)))
+    width = cell_width(o.radius)
     points = ti.types.ndarray(ti.f32, 2)
     sizes = ti.types.ndarray(ti.f32, 1) if o.spheres else points
     vector = ti.types.ndarray(ti.i32, 1)
@@ -97,11 +98,9 @@ def _dispatches(o):
             w[h] = -1
         for i in range(count):
             for k in ti.static(range(dim)):
-                v = ti.floor(ti.cast(x[i, k], ti.f64) / ti.f64(width))
-                if invalid(x[i, k]) or ti.abs(v) >= 2**29:
-                    code = 1
-                else:
-                    w[3 * span + dim * (base + i) + k] = ti.cast(v, ti.i32)
+                cell_id, error = cell_coordinate(x[i, k], ti.f64(width))
+                code |= error
+                w[3 * span + dim * (base + i) + k] = cell_id
             if ti.static(o.spheres):
                 if invalid(r[i]) or r[i] < 0 or r[i] > ti.f32(o.radius * 0.5):
                     code = 1

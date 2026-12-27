@@ -8,6 +8,18 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.exception import TaichiRuntimeError
 
 
+def bind_array(arrays, name, buf, dtype, shape):
+    if not isinstance(buf, ScalarNdarray) or buf.dtype != dtype:
+        raise TypeError(f"{name} must be a {dtype} scalar ndarray")
+    buf._check_runtime()
+    if buf.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}")
+    for other, bound in arrays.items():
+        if _same_ndarray_storage(buf, bound):
+            raise ValueError(f"{name} and {other} must not alias")
+    arrays[name] = buf
+
+
 def record_id_type(ids):
     if not isinstance(ids, ScalarNdarray) or ids.dtype not in (ti.i32, ti.i64, ti.u64):
         raise TypeError("IDs must have dtype i32, i64 or u64")
