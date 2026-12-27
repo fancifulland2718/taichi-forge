@@ -613,6 +613,18 @@ class _GraphAssembly:
 
         return self._append_native(DeviceQRSolveNode(factor, tau, factor_status, rhs, out, workspace, status))
 
+    def device_svd_factor(self, a, u, s, v, factor_status, *, max_sweeps=32):
+        """Record a thin, one-sided Jacobi SVD on retained arrays."""
+        from taichi_forge.graph._operators._device_svd import DeviceSVDFactorNode
+
+        return self._append_native(DeviceSVDFactorNode(a, u, s, v, factor_status, max_sweeps))
+
+    def device_svd_solve(self, u, s, v, factor_status, rhs, out, rank, status, *, rcond=None):
+        """Record a minimum-norm solve using read-only SVD factors."""
+        from taichi_forge.graph._operators._device_svd import DeviceSVDSolveNode
+
+        return self._append_native(DeviceSVDSolveNode(u, s, v, factor_status, rhs, out, rank, status, rcond))
+
     def device_grid_interpolation(
         self, cells, fractions, nodes, offsets, columns, weights, status, workspace,
         *, point_extent, node_extent, extent, basis="linear", upstream_status=None, gradient_spacing=None,

@@ -29,17 +29,17 @@ def check_matrix_sizes(width, *shapes):
             raise ValueError("Dense matrix array exceeds the signed 32-bit byte range")
 
 
-def check_factor_storage(arrays, method):
+def check_factor_storage(arrays, method, *, primary="factor"):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError(f"Device {method} does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
         raise TaichiRuntimeError(f"Device {method} requires CPU, CUDA or Vulkan")
-    factor = arrays["factor"]
+    factor = arrays[primary]
     if not isinstance(factor, ScalarNdarray) or factor.dtype not in (ti.f32, ti.f64):
-        raise TypeError("factor must be an f32 or f64 scalar ndarray")
+        raise TypeError(f"{primary} must be an f32 or f64 scalar ndarray")
     dtype = factor.dtype
     for name, buf in arrays.items():
-        expected = ti.i32 if name in ("factor_status", "status", "perm") else dtype
+        expected = ti.i32 if name in ("factor_status", "status", "perm", "rank") else dtype
         if not isinstance(buf, ScalarNdarray) or buf.dtype != expected:
             raise TypeError(f"{name} must be a {expected} scalar ndarray")
         buf._check_runtime()

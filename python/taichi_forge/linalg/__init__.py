@@ -18,6 +18,7 @@ from taichi_forge.linalg._device_fft import device_fft, device_fft_aux_shape
 from taichi_forge.linalg._device_lu import device_lu_factor, device_lu_solve
 from taichi_forge.linalg._device_matmul import device_matmul
 from taichi_forge.linalg._device_qr import device_qr_apply, device_qr_factor, device_qr_solve
+from taichi_forge.linalg._device_svd import device_svd_factor, device_svd_solve
 from taichi_forge.linalg._dense_solve import solve
 from taichi_forge.linalg import experimental
 from taichi_forge.linalg import small as small
