@@ -53,9 +53,11 @@ class DeviceCSRBatchMatvecNode(NativeGraphNode, FrozenNativeRecipeSource):
     x: ScalarNdarray
     out: ScalarNdarray
     status: ScalarNdarray
-    orders: ScalarNdarray
+    orders: ScalarNdarray | None
     states: ScalarNdarray
     upstream_status: ScalarNdarray | None
+    shapes: ScalarNdarray | None = None
+    transpose: bool = False
 
     def materialize(self):
         return self.compile()
@@ -64,6 +66,7 @@ class DeviceCSRBatchMatvecNode(NativeGraphNode, FrozenNativeRecipeSource):
         kernel, ports, arrays, options = prepare_batch_matvec(
             self.row_offsets, self.column_indices, self.values, self.x, self.out, self.status,
             orders=self.orders, states=self.states, upstream_status=self.upstream_status,
+            shapes=self.shapes, transpose=self.transpose,
         )
         return _Batch(self, arrays, ((kernel, ports),), options)
 
@@ -72,7 +75,7 @@ class _Batch(RetainedDispatchExecutable):
     def __init__(self, source, arrays, dispatches, options):
         solving = isinstance(options, SolveOptions)
         self._kind = "device_csr_batch_solve" if solving else "device_csr_batch_matvec"
-        inputs = ("row_offsets", "column_indices", "values", "states", "orders", "upstream_status")
+        inputs = ("row_offsets", "column_indices", "values", "states", "orders", "shapes", "upstream_status")
         super().__init__(
             source, arrays, dispatches,
             read_only=inputs + (("b", "limit", "initial") if solving else ("x",)),
@@ -90,6 +93,8 @@ class _Batch(RetainedDispatchExecutable):
         key = f"{self._kind}:v1:{self._backend}:{o.dtype}:i32:{o.slots}:{o.order}:{o.capacity}:{o.chained}"
         if isinstance(o, SolveOptions):
             key += f":{o.method}:{o.preconditioner}:{o.atol.hex()}:{o.rtol.hex()}:{o.warm}"
+        elif o.rectangular or o.transpose:
+            key += f":{o.cols}:{o.rectangular}:{o.transpose}"
         return key
 
     @property

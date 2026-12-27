@@ -1,4 +1,4 @@
-"""Equal-capacity slots with independently variable square CSR prefixes."""
+"""Equal-capacity slots with independently variable CSR prefixes."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -18,9 +18,12 @@ class ProductOptions:
     dtype: object
     slots: int
     chained: bool
+    cols: int
+    rectangular: bool
+    transpose: bool
 
 
-def _layout(arrays, upstream_status):
+def _layout(arrays, upstream_status, *, transpose=False):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR batches do not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -28,24 +31,33 @@ def _layout(arrays, upstream_status):
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
     dtype = check_sparse_arrays(
-        arrays, ("row_offsets", "column_indices", "orders", "states", "limit", "status", "iterations", "upstream_status")
+        arrays, ("row_offsets", "column_indices", "orders", "shapes", "states",
+                 "limit", "status", "iterations", "upstream_status")
     )
-    slots = int(arrays["orders"].shape[0])
-    vectors = int(arrays["x"].shape[0])
+    cols = int(arrays["out" if transpose else "x"].shape[0])
     entries = int(arrays["values"].shape[0])
-    if min(slots, vectors, entries) <= 0 or vectors % slots or entries % slots:
-        raise ValueError("x and values must have positive lengths divisible by the positive length of orders")
+    if "shapes" in arrays:
+        slots, odd = divmod(int(arrays["shapes"].shape[0]), 2)
+        if odd:
+            raise ValueError("shapes must have two elements per slot")
+        rows = int(arrays["row_offsets"].shape[0]) - slots
+    else:
+        slots = int(arrays["orders"].shape[0])
+        rows = cols
+    if min(slots, rows, cols, entries) <= 0 or any(size % slots for size in (rows, cols, entries)):
+        raise ValueError("Each slot requires positive, equal storage bounds for rows, columns and entries")
     # Python integers here. check_sparse_arrays also bounds every complete
     # allocation (including workspace) in bytes before any i32 device math.
     sizes = dict(
-        row_offsets=vectors + slots, column_indices=entries, states=2 * slots, b=vectors, residual=vectors,
-        initial=vectors, out=vectors, workspace=4 * vectors, limit=slots, status=slots, iterations=slots,
+        row_offsets=rows + slots, column_indices=entries, states=2 * slots, b=rows, weights=rows,
+        x=rows if transpose else cols, out=cols if transpose else rows, gradient=cols, direction=cols,
+        residual=cols, initial=cols, workspace=4 * cols, limit=slots, status=slots, iterations=slots,
         upstream_status=slots,
     )
     for name, size in sizes.items():
         if name in arrays and arrays[name].shape != (size,):
             raise ValueError(f"{name} must have length {size} for this batch")
-    return vectors // slots, entries // slots, dtype, slots
+    return rows // slots, cols // slots, entries // slots, dtype, slots
 
 
 def prepare_batch_solve(
@@ -61,7 +73,7 @@ def prepare_batch_solve(
     arrays["orders"] = orders
     if initial is not None:
         arrays["initial"] = initial
-    order, capacity, dtype, slots = _layout(arrays, upstream_status)
+    order, _, capacity, dtype, slots = _layout(arrays, upstream_status)
     options = SolveOptions(
         order, capacity, dtype, method, preconditioner, _tolerance(atol, "atol", dtype),
         _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None, slots,
@@ -72,24 +84,33 @@ def prepare_batch_solve(
 
 @lru_cache(maxsize=128)
 def _matvec_kernel(options):
-    order, capacity, dtype = options.order, options.capacity, options.dtype
+    rows, cols, capacity, dtype = options.order, options.cols, options.capacity, options.dtype
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
-    check = _batch_index_check(order, capacity)
-    nonfinite, invalid, _, _, _, _, _, row, _ = _arithmetic(dtype, order, capacity)
+    check = _batch_index_check(rows, capacity, cols)
+    nonfinite, invalid, _, _, _, _, accumulate, row, _ = _arithmetic(dtype, rows, capacity)
+    inputs, outputs = (rows, cols) if options.transpose else (cols, rows)
 
     @ti.kernel
     def multiply(
         offsets: index, columns: index, values: vector, x: vector, out: vector,
-        status: index, orders: index, states: index, upstream: index,
+        status: index, dimensions: index, states: index, upstream: index,
     ):
         for slot in range(options.slots):
-            n = orders[slot]
-            start = slot * order
+            m = 0
+            n = 0
+            if ti.static(options.rectangular):
+                m = dimensions[2 * slot]
+                n = dimensions[2 * slot + 1]
+            else:
+                m = dimensions[slot]
+                n = m
+            start = slot * inputs
+            dst = slot * outputs
             prior = 0
             if ti.static(options.chained):
                 prior = upstream[slot]
-            code = check(offsets, columns, states, prior, slot, n)
+            code = check(offsets, columns, states, prior, slot, m, n)
             if code == 0:
                 for j in range(states[2 * slot]):
                     value = values[slot * capacity + j]
@@ -97,32 +118,58 @@ def _matvec_kernel(options):
                         code = 2
                     elif invalid(value) and code == 0:
                         code = 3
-                for i in range(n):
+                for i in range(m if ti.static(options.transpose) else n):
                     if nonfinite(x[start + i]):
                         code = 2
                     elif invalid(x[start + i]) and code == 0:
                         code = 3
+            for j in range(outputs):
+                out[dst + j] = dtype(0.0)
             if code == 0:
-                for i in range(n):
-                    ax, bad = row(offsets, columns, values, x, i, slot, start)
-                    if bad:
-                        code = 3
-                    out[start + i] = ax
-            for i in range(order):
-                if code != 0 or i >= n:
-                    out[start + i] = dtype(0.0)
+                for i in range(m):
+                    if ti.static(options.transpose):
+                        r = slot * (rows + 1) + i
+                        for j in range(offsets[r], offsets[r + 1]):
+                            k = slot * capacity + j
+                            col = dst + columns[k]
+                            value, bad = accumulate(out[col], values[k], x[start + i])
+                            out[col] = value
+                            if bad:
+                                code = 3
+                    else:
+                        ax, bad = row(offsets, columns, values, x, i, slot, start)
+                        out[dst + i] = ax
+                        if bad:
+                            code = 3
+            if code != 0:
+                for j in range(outputs):
+                    out[dst + j] = dtype(0.0)
             status[slot] = code
 
     return multiply
 
 
-def prepare_batch_matvec(row_offsets, column_indices, values, x, out, status, *, orders, states, upstream_status):
+def prepare_batch_matvec(
+    row_offsets, column_indices, values, x, out, status,
+    *, orders, states, upstream_status, shapes=None, transpose=False,
+):
+    if (orders is None) == (shapes is None):
+        raise ValueError("Specify exactly one of orders or shapes")
+    if not isinstance(transpose, bool):
+        raise TypeError("transpose must be a bool")
     arrays = dict(
-        row_offsets=row_offsets, column_indices=column_indices, values=values, x=x,
-        out=out, status=status, orders=orders, states=states,
+        row_offsets=row_offsets, column_indices=column_indices, values=values, x=x, out=out, status=status,
     )
+    if shapes is None:
+        arrays["orders"] = orders
+    else:
+        arrays["shapes"] = shapes
+    arrays["states"] = states
     ports = tuple(arrays) + ("upstream_status" if upstream_status is not None else "states",)
-    options = ProductOptions(*_layout(arrays, upstream_status), upstream_status is not None)
+    rows, cols, capacity, dtype, slots = _layout(arrays, upstream_status, transpose=transpose)
+    options = ProductOptions(
+        rows, capacity, dtype, slots, upstream_status is not None, cols, shapes is not None, transpose,
+    )
     return _matvec_kernel(options), ports, arrays, options
 
 
@@ -153,15 +200,21 @@ def device_csr_batch_solve(
     kernel(*(arrays[name] for name in ports))
 
 
-def device_csr_batch_matvec(row_offsets, column_indices, values, x, out, status, *, orders, states, upstream_status=None):
-    """Compute A*x per slot with the layout and checks of device_csr_batch_solve.
+def device_csr_batch_matvec(
+    row_offsets, column_indices, values, x, out, status,
+    *, orders=None, states, upstream_status=None, shapes=None, transpose=False,
+):
+    """Compute J*x (or J^T*x with transpose=True) per independent CSR slot.
 
-    Pass the solver status as upstream_status to select converged slots.
-    An active slot with nonzero upstream status returns 5. Only status 0
-    produces a product. Inactive elements and failed slots are zeroed.
+    Supply square orders or interleaved i32 shapes (rows, cols). With shapes,
+    the row bound is the offset stride minus one. The column bound comes from
+    x for J*x and out for J^T*x. Only active entries are read. A (0, 0) shape
+    disables a slot. Pass upstream_status to select successful results.
+    Nonzero upstream status gives code 5 for active slots. Only status 0
+    produces a product. Failed slots and output tails are zeroed.
     """
     kernel, ports, arrays, _ = prepare_batch_matvec(
         row_offsets, column_indices, values, x, out, status,
-        orders=orders, states=states, upstream_status=upstream_status,
+        orders=orders, states=states, upstream_status=upstream_status, shapes=shapes, transpose=transpose,
     )
     kernel(*(arrays[name] for name in ports))

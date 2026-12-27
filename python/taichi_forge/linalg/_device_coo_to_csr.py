@@ -21,33 +21,47 @@ class AssemblyOptions:
     dtype: object
     batched: bool
     chained: bool
+    rectangular: bool
 
 
 def prepare_coo(
     row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-    source, target, orders, ncols, upstream_status, *, batched,
+    source, target, orders, ncols, upstream_status, *, batched, shapes=None,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device COO assembly does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
         raise TaichiRuntimeError("Device COO assembly requires CPU, CUDA or Vulkan")
+    rectangular = shapes is not None
+    if batched and (orders is None) == (shapes is None):
+        raise ValueError("Specify exactly one of orders or shapes")
     if not batched:
         if not isinstance(source, DeviceExtent) or not isinstance(target, DeviceExtent):
             raise TypeError("extent and output_extent must be DeviceExtent objects")
+    if not batched or rectangular:
         if isinstance(ncols, bool) or not isinstance(ncols, Integral) or not 0 < ncols <= 0x7FFFFFFF:
             raise ValueError("ncols must be a positive i32 dimension")
+    elif ncols is not None:
+        raise ValueError("ncols is only needed with shapes for a batch")
     arrays = dict(
         row_indices=row_indices, column_indices=column_indices, values=values, row_offsets=row_offsets,
         csr_columns=csr_columns, csr_values=csr_values, status=status,
         states=source if batched else source.state, output_states=target if batched else target.state,
     )
     ports = tuple(arrays)
-    if batched:
+    if rectangular:
+        arrays["shapes"] = shapes
+    elif batched:
         arrays["orders"] = orders
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
     dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "csr_values"})
-    slots = int(orders.shape[0]) if batched else 1
+    if rectangular:
+        slots, odd = divmod(int(shapes.shape[0]), 2)
+        if odd:
+            raise ValueError("shapes must have two elements per slot")
+    else:
+        slots = int(orders.shape[0]) if batched else 1
     if slots <= 0:
         raise ValueError("At least one slot is required")
     # All allocations, including offsets and interleaved states, have already
@@ -73,10 +87,12 @@ def prepare_coo(
         if name in arrays and arrays[name].shape != (slots * size,):
             raise ValueError(f"{name} must have length {slots * size}")
     options = AssemblyOptions(
-        slots, rows, rows if batched else int(ncols), inputs, outputs, dtype, batched, upstream_status is not None,
+        slots, rows, rows if ncols is None else int(ncols), inputs, outputs, dtype,
+        batched, upstream_status is not None, rectangular,
     )
     # Static branches eliminate unused read-only ports.
-    ports += ("orders" if batched else "states", "upstream_status" if options.chained else "states")
+    dimensions = "shapes" if rectangular else "orders"
+    ports += (dimensions if batched else "states", "upstream_status" if options.chained else "states")
     return _assembly_kernel(options), ports, arrays, options
 
 
@@ -142,7 +158,7 @@ def _assembly_kernel(options):
     @ti.kernel
     def assemble(
         rows: index, cols: index, values: payload, offsets: index, keys: index, sums: payload,
-        status: index, states: index, result: index, orders: index, upstream: index,
+        status: index, states: index, result: index, dimensions: index, upstream: index,
     ):
         for slot in range(options.slots):
             src = slot * options.inputs
@@ -150,19 +166,22 @@ def _assembly_kernel(options):
             rb = slot * (options.rows + 1)
             nrows = options.rows
             ncols = options.cols
-            if ti.static(options.batched):
-                nrows = orders[slot]
+            if ti.static(options.rectangular):
+                nrows = dimensions[2 * slot]
+                ncols = dimensions[2 * slot + 1]
+            elif ti.static(options.batched):
+                nrows = dimensions[slot]
                 ncols = nrows
             prior = 0
             if ti.static(options.chained):
                 prior = upstream[slot]
             size = states[2 * slot]
             code = 0
-            if nrows == 0:
+            if nrows == 0 and ncols == 0:
                 code = 6
             elif prior != 0:
                 code = 5
-            elif nrows < 0 or nrows > options.rows:
+            elif nrows <= 0 or nrows > options.rows or ncols <= 0 or ncols > options.cols:
                 code = 2
             elif size < 0 or size > options.inputs or states[2 * slot + 1] != 0:
                 code = 4
@@ -232,19 +251,21 @@ def device_coo_to_csr(
 
 def device_coo_batch_to_csr(
     row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-    *, orders, states, output_states, upstream_status=None,
+    *, orders=None, states, output_states, upstream_status=None, shapes=None, ncols=None,
 ):
-    """Assemble independent square slots using device_coo_to_csr semantics.
+    """Assemble independent slots using device_coo_to_csr semantics.
 
-    Divide each flat buffer into len(orders) equal contiguous slots. Each
-    orders entry gives the current square order up to the per-slot offset
+    Supply orders for square systems or interleaved i32 shapes (rows, cols)
+    and a fixed ncols upper bound for rectangular systems. Each slot owns an
+    equal slice of each flat array. The row bound is the per-slot offset
     length minus one. Coordinates and offsets are local. In each slot states
     and output_states store i32 (count, overflow), statuses occupy one i32.
-    Order zero disables a slot (code 6), invalid order returns 2. Offset
-    tails repeat the final count. Errors and disabled slots publish [0, 1].
+    Order zero or shape (0, 0) disables a slot (code 6). Other dimensions
+    outside the positive bounds give code 2. Offset tails repeat the final
+    count. Errors and disabled slots publish [0, 1].
     """
     kernel, ports, arrays, _ = prepare_coo(
         row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-        states, output_states, orders, None, upstream_status, batched=True,
+        states, output_states, orders, ncols, upstream_status, batched=True, shapes=shapes,
     )
     kernel(*(arrays[name] for name in ports))

@@ -621,15 +621,29 @@ class _GraphAssembly:
 
     def device_coo_batch_to_csr(
         self, row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-        *, orders, states, output_states, upstream_status=None,
+        *, orders=None, states, output_states, upstream_status=None, shapes=None, ncols=None,
     ):
-        """Record linalg.device_coo_batch_to_csr for independently sized square slots."""
+        """Record linalg.device_coo_batch_to_csr for independent square or rectangular slots."""
         from taichi_forge.graph._operators._device_coo_to_csr import DeviceCOOToCSRNode
 
         return self._append_native(
             DeviceCOOToCSRNode(
                 row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-                states, output_states, orders, None, upstream_status, batched=True,
+                states, output_states, orders, ncols, upstream_status, batched=True, shapes=shapes,
+            )
+        )
+
+    def device_csr_batch_least_squares(
+        self, row_offsets, column_indices, values, b, weights, x, gradient, direction, limit, status, iterations,
+        *, shapes, states, mu, atol=1e-5, upstream_status=None,
+    ):
+        """Record independent weighted, damped least squares with mutable slot dimensions."""
+        from taichi_forge.graph._operators._device_csr_batch_least_squares import DeviceCSRBatchLeastSquaresNode
+
+        return self._append_native(
+            DeviceCSRBatchLeastSquaresNode(
+                row_offsets, column_indices, values, b, weights, x, gradient, direction, limit, status, iterations,
+                shapes, states, mu, atol, upstream_status,
             )
         )
 
@@ -647,13 +661,17 @@ class _GraphAssembly:
             )
         )
 
-    def device_csr_batch_matvec(self, row_offsets, column_indices, values, x, out, status, *, orders, states,
-                                upstream_status=None):
+    def device_csr_batch_matvec(
+        self, row_offsets, column_indices, values, x, out, status,
+        *, orders=None, states, upstream_status=None, shapes=None, transpose=False,
+    ):
         """Record batched CSR products with optional per-slot upstream status."""
         from taichi_forge.graph._operators._device_csr_batch import DeviceCSRBatchMatvecNode
 
         return self._append_native(
-            DeviceCSRBatchMatvecNode(row_offsets, column_indices, values, x, out, status, orders, states, upstream_status)
+            DeviceCSRBatchMatvecNode(
+                row_offsets, column_indices, values, x, out, status, orders, states, upstream_status, shapes, transpose,
+            )
         )
 
     def device_csr_solve(

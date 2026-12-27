@@ -7,31 +7,31 @@ from taichi_forge.algorithms._operations._device_sparse import sparse_float_chec
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
 
-def _batch_index_check(order, capacity):
+def _batch_index_check(rows, capacity, cols):
     """All offsets and column numbers are local. Only read a validated prefix."""
 
     @ti.func
     def check(
         offsets: ti.template(), columns: ti.template(), state: ti.template(),
-        upstream: ti.i32, slot: ti.i32, n: ti.i32,
+        upstream: ti.i32, slot: ti.i32, m: ti.i32, n: ti.i32,
     ):
         code = 0
-        rb = slot * (order + 1)
+        rb = slot * (rows + 1)
         eb = slot * capacity
-        if n == 0:
+        if m == 0 and n == 0:
             code = 6
         elif upstream != 0:
             code = 5
-        elif n < 0 or n > order:
+        elif m <= 0 or m > rows or n <= 0 or n > cols:
             code = 2
         else:
             count = state[2 * slot]
             if count < 0 or count > capacity or state[2 * slot + 1] != 0:
                 code = 4
-            elif offsets[rb] != 0 or offsets[rb + n] != count:
+            elif offsets[rb] != 0 or offsets[rb + m] != count:
                 code = 2
             else:
-                for i in range(n):
+                for i in range(m):
                     lo = offsets[rb + i]
                     hi = offsets[rb + i + 1]
                     if lo < 0 or hi < lo or hi > count:
@@ -142,7 +142,7 @@ def solve_kernel(options):
     bicg = options.method == "bicgstab"
     jacobi = options.preconditioner == "jacobi"
     index_error = _csr_index_check(order, order, capacity)
-    check_slot = _batch_index_check(order, capacity)
+    check_slot = _batch_index_check(order, capacity, order)
     nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = _arithmetic(dtype, order, capacity)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
@@ -163,7 +163,7 @@ def solve_kernel(options):
         code = 0
         count = 0
         if ti.static(batched):
-            code = check_slot(offsets, columns, state, prior, slot, n)
+            code = check_slot(offsets, columns, state, prior, slot, n, n)
             count = state[2 * slot]
         else:
             error = index_error(offsets, columns, state, prior)
