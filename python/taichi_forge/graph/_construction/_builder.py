@@ -583,6 +583,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_radius(
+        self, positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius,
+        radii=None, closed=True, unordered=False,
+    ):
+        """Record geometry.device_radius with a fresh spatial directory on every run."""
+        from taichi_forge.graph._operators._device_radius import DeviceRadiusNode
+
+        return self._append_native(
+            DeviceRadiusNode(
+                positions, groups, sources, offsets, neighbors, status, workspace,
+                extent, radius, radii, closed, unordered,
+            )
+        )
+
     def device_matmul(self, a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0):
         """Record linalg.device_matmul with fixed storage and coefficients."""
         from taichi_forge.graph._operators._device_matmul import DeviceMatmulNode

@@ -26,6 +26,35 @@ class _VoxelGroups(NamedTuple):
     sources: np.ndarray
 
 
+@ti.func
+def _compare_radius(a, b, ri, rj, scale, closed):
+    yes, unresolved = 0, 0
+    r = ri + rj
+    d = (a - b).norm_sqr()
+    if ti.abs(d - r * r) > r * r * 1.0e-13:
+        yes = ti.cast(d < r * r, ti.i32)
+    else:
+        # Exact dyadic comparison in a narrow band. Only differing
+        # components need to lie on the shared lattice.
+        limit = ti.cast(r * scale, ti.i64)
+        total = ti.cast(0, ti.i64)
+        # The rounded sum alone can land on the lattice even if a
+        # much smaller radius was lost. Recover it by subtraction.
+        valid = ti.cast(limit, ti.f64) == r * scale and r - ti.max(ri, rj) == ti.min(ri, rj)
+        for k in ti.static(range(a.n)):
+            if a[k] != b[k]:
+                u, v = a[k] * scale, b[k] * scale
+                if ti.floor(u) != u or ti.floor(v) != v:
+                    valid = False
+                diff = ti.cast(u - v, ti.i64)
+                total += diff * diff
+        if valid == 0:
+            unresolved = 1
+        else:
+            yes = ti.cast(total < limit * limit or (closed and total == limit * limit), ti.i32)
+    return yes, unresolved
+
+
 @ti.data_oriented
 class RadiusIndex:
     """Build from host f32 positions. Refresh after every coordinate change.
@@ -242,30 +271,9 @@ class RadiusIndex:
             eligible = self.source[i] < self.source[j]
         if self.group[i] == self.group[j] and eligible:
             a, b = ti.cast(self.x[i], ti.f64), ti.cast(self.x[j], ti.f64)
-            r = ri + rj
-            d = (a - b).norm_sqr()
-            if ti.abs(d - r * r) > r * r * 1.0e-13:
-                yes = ti.cast(d < r * r, ti.i32)
-            else:
-                # Exact dyadic comparison in a narrow band. Only differing
-                # components need to lie on the shared lattice.
-                scale = ti.cast(2.0**29 / self.width, ti.f64)
-                limit = ti.cast(r * scale, ti.i64)
-                total = ti.cast(0, ti.i64)
-                # The rounded sum alone can land on the lattice even if a
-                # much smaller radius was lost. Recover it by subtraction.
-                valid = ti.cast(limit, ti.f64) == r * scale and r - ti.max(ri, rj) == ti.min(ri, rj)
-                for k in ti.static(range(self.dim)):
-                    if a[k] != b[k]:
-                        u, v = a[k] * scale, b[k] * scale
-                        if ti.floor(u) != u or ti.floor(v) != v:
-                            valid = False
-                        diff = ti.cast(u - v, ti.i64)
-                        total += diff * diff
-                if valid == 0:
-                    ti.atomic_max(self.status[None], 2)
-                else:
-                    yes = ti.cast(total < limit * limit or (ti.static(self.closed) and total == limit * limit), ti.i32)
+            yes, unresolved = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / self.width), self.closed)
+            if unresolved:
+                ti.atomic_max(self.status[None], 2)
         return yes
 
     @ti.func

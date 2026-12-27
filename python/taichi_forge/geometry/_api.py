@@ -17,6 +17,8 @@ from ._differential.tri3 import principal_stretches as principal_stretches
 from ._index.morton import morton30 as morton30
 from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex
+from ._index.device_radius import device_radius as device_radius
+from ._index.device_radius import device_radius_workspace_size as device_radius_workspace_size
 from ._index.radius import RadiusIndex as RadiusIndex
 from ._index.knn import knn as knn
 from ._index.knn import prepare_knn as prepare_knn
