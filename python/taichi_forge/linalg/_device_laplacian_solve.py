@@ -1,4 +1,4 @@
-"""Small unanchored weighted graphs. All control and scratch stay on the device."""
+"""Small weighted graphs with floating and anchored components. All control and scratch stay on the device."""
 
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,6 +11,7 @@ from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.linalg._device_csr_krylov import _arithmetic
 from taichi_forge.linalg._device_csr_solve import _tolerance
+from taichi_forge.linalg._device_laplacian_boundary import BOUNDARY_PORTS, boundary_actions
 
 
 @dataclass(frozen=True)
@@ -23,11 +24,12 @@ class _Options:
     atol: float
     rtol: float
     flux: bool
+    mixed: bool
 
 
 def prepare_laplacian(
     src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
-    extent, project, upstream_status, atol, rtol, flux, balance,
+    extent, project, upstream_status, atol, rtol, flux, balance, boundary=None,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device Laplacian solve does not support automatic differentiation")
@@ -42,12 +44,17 @@ def prepare_laplacian(
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
     ports = tuple(arrays) if upstream_status is not None else (*arrays, "state")
+    if boundary is not None:
+        if not isinstance(boundary, tuple) or len(boundary) != len(BOUNDARY_PORTS):
+            raise TypeError("boundary must be a tuple of fixed, prescribed, conductance, external, exchange, reaction")
+        arrays.update(zip(BOUNDARY_PORTS, boundary))
+        ports += BOUNDARY_PORTS
     if (flux is None) != (balance is None):
         raise ValueError("Supply both flux and balance or neither")
     if flux is not None:
         arrays.update(flux=flux, balance=balance)
     dtype = check_sparse_arrays(
-        arrays, ("src", "dst", "labels", "forest", "limit", "status", "info", "state", "upstream_status"),
+        arrays, ("src", "dst", "labels", "forest", "limit", "status", "info", "state", "upstream_status", "fixed"),
     )
     n, capacity = int(b.shape[0]), extent.capacity
     if min(n, capacity) <= 0 or 10 * n * (8 if dtype == ti.f64 else 4) > 0x7FFFFFFF:
@@ -56,12 +63,13 @@ def prepare_laplacian(
         ("src", capacity), ("dst", capacity), ("values", capacity), ("x", n), ("removed", n),
         ("residual", n), ("labels", n), ("forest", n), ("workspace", 10*n), ("limit", 1),
         ("status", 1), ("info", 2), ("state", 2), ("upstream_status", 1), ("flux", capacity), ("balance", n),
+        *((key, n) for key in BOUNDARY_PORTS),
     ):
         if key in arrays and arrays[key].shape != (size,):
             raise ValueError(f"{key} must have length {size}")
     options = _Options(
         n, capacity, dtype, project, upstream_status is not None,
-        _tolerance(atol, "atol", dtype), _tolerance(rtol, "rtol", dtype), flux is not None,
+        _tolerance(atol, "atol", dtype), _tolerance(rtol, "rtol", dtype), flux is not None, boundary is not None,
     )
     dispatches = [(_kernel(options), ports)]
     if options.flux:
@@ -74,20 +82,25 @@ def prepare_laplacian(
 def _kernel(options):
     n, capacity, dtype = options.n, options.capacity, options.dtype
     root, join = _forest()
-    nonfinite, invalid, product, add, ratio, _, accumulate, _, _ = _arithmetic(dtype, n, capacity)
+    arithmetic = _arithmetic(dtype, n, capacity)
+    nonfinite, invalid, product, add, ratio, _, accumulate, _, _ = arithmetic
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
     # Five vertex vectors, then five reductions indexed by minimum vertex.
     rhs, y, r, p, ap, rho, tmp, tol, total, peak = (k*n for k in range(10))
+    validate, boundary_row, conserve = boundary_actions(options, arithmetic, rhs, tmp, peak, total)
     mean_tol = 32 * (2.0**-23 if dtype == ti.f32 else 2.0**-52)
 
     @ti.func
     def prepare(
         src: ti.template(), dst: ti.template(), weights: ti.template(), count,
         b: ti.template(), removed: ti.template(), labels: ti.template(), sizes: ti.template(), w: ti.template(),
+        fixed: ti.template(), prescribed: ti.template(), conductance: ti.template(), external: ti.template(),
     ):
         code = 0
         culprit = -1
+        if ti.static(options.mixed):
+            code = validate(fixed, prescribed, conductance, external)
         for i in range(n):
             sizes[i] = -1
             labels[i] = -1
@@ -117,12 +130,20 @@ def _kernel(options):
             for i in range(n):
                 g = labels[i]
                 sizes[g] += 1
-                w[total+g], bad = add(w[total+g], b[i])
-                if bad:
-                    code = 3
+            if ti.static(options.mixed):
+                # A negative size marks a physical anchor. Zero is unused.
+                for i in range(n):
+                    if fixed[i] != 0 or conductance[i] > 0:
+                        sizes[labels[i]] = -1
+            for i in range(n):
+                g = labels[i]
+                if sizes[g] > 0:
+                    w[total+g], bad = add(w[total+g], b[i])
+                    if bad:
+                        code = 3
             if ti.static(options.project):
                 for g in range(n):
-                    if sizes[g] == 0:
+                    if sizes[g] <= 0:
                         continue
                     w[total+g], bad = ratio(w[total+g], ti.cast(sizes[g], dtype))
                     if bad:
@@ -135,9 +156,15 @@ def _kernel(options):
                     code = 3
                 w[rhs+i] = v
                 w[peak+g] = ti.max(w[peak+g], ti.abs(v))
-                # Pin exactly the minimum vertex in each positive component.
+                # Only a floating group pins its minimum vertex numerically.
                 w[y+i] = dtype(0.0)
                 w[r+i] = v if i != g else dtype(0.0)
+                if ti.static(options.mixed):
+                    if sizes[g] < 0:
+                        # The initial full-row check supplies the free RHS.
+                        w[r+i] = dtype(0.0)
+                        if fixed[i] != 0:
+                            w[y+i] = prescribed[i]
                 w[p+i] = dtype(0.0)
                 w[rho+i] = dtype(0.0)
             for g in range(n):
@@ -173,7 +200,9 @@ def _kernel(options):
     @ti.func
     def check(
         src: ti.template(), dst: ti.template(), weights: ti.template(), count, labels: ti.template(),
-        sizes: ti.template(), w: ti.template(), x: ti.template(), residual: ti.template(),
+        sizes: ti.template(), w: ti.template(), x: ti.template(), residual: ti.template(), first,
+        fixed: ti.template(), prescribed: ti.template(), conductance: ti.template(), external: ti.template(),
+        exchange: ti.template(), reaction: ti.template(),
     ):
         # Check the rounded, gauge-shifted output. In particular, do not
         # accept the reduced recurrence residual as evidence for the pin.
@@ -184,21 +213,42 @@ def _kernel(options):
             w[tmp+i] = dtype(0.0)
         for i in range(n):
             g = labels[i]
-            w[total+g], lost = add(w[total+g], w[y+i])
-            bad = bad or lost
+            if sizes[g] > 0:
+                w[total+g], lost = add(w[total+g], w[y+i])
+                bad = bad or lost
         for i in range(n):
             g = labels[i]
-            shift, lost = ratio(w[total+g], ti.cast(sizes[g], dtype))
-            x[i], failed = add(w[y+i], -shift)
-            bad = bad or lost or failed
+            if sizes[g] > 0:
+                shift, lost = ratio(w[total+g], ti.cast(sizes[g], dtype))
+                x[i], failed = add(w[y+i], -shift)
+                bad = bad or lost or failed
+            else:
+                x[i] = w[y+i]
         bad_flux = apply(src, dst, weights, count, x, 0, w)
         bad = bad or bad_flux
         for i in range(n):
             g = labels[i]
-            residual[i], lost = add(w[rhs+i], -w[ap+i])
-            w[tmp+g], failed = add(w[tmp+g], x[i])
-            w[peak+g] = ti.max(w[peak+g], ti.abs(x[i]))
-            bad = bad or lost or failed
+            if ti.static(options.mixed):
+                residual[i], exchange[i], reaction[i], lost = boundary_row(
+                    fixed[i], prescribed[i], conductance[i], external[i], x[i], w[ap+i], w[rhs+i],
+                )
+                bad = bad or lost
+                if first and sizes[g] < 0 and fixed[i] == 0:
+                    w[r+i] = residual[i]
+                    w[peak+g] = ti.max(w[peak+g], ti.abs(residual[i]), ti.abs(w[rhs+i]))
+            else:
+                residual[i], lost = add(w[rhs+i], -w[ap+i])
+                bad = bad or lost
+            if sizes[g] > 0:
+                w[tmp+g], failed = add(w[tmp+g], x[i])
+                w[peak+g] = ti.max(w[peak+g], ti.abs(x[i]))
+                bad = bad or failed
+        if ti.static(options.mixed):
+            if first:
+                for g in range(n):
+                    if sizes[g] < 0:
+                        w[tol+g], lost = accumulate(dtype(options.atol), dtype(options.rtol), w[peak+g])
+                        bad = bad or lost
         for i in range(n):
             w[total+i] = dtype(0.0)
         pending = False
@@ -218,6 +268,7 @@ def _kernel(options):
     def step(
         src: ti.template(), dst: ti.template(), weights: ti.template(), count,
         labels: ti.template(), w: ti.template(), first,
+        sizes: ti.template(), fixed: ti.template(), conductance: ti.template(),
     ):
         # Independent reduced CG recurrences. A converged group has zero
         # direction and never participates in another group's dot products.
@@ -248,6 +299,10 @@ def _kernel(options):
                 w[p+i] = dtype(0.0)
         bad_flux = apply(src, dst, weights, count, w, p, w)
         bad = bad or bad_flux
+        if ti.static(options.mixed):
+            for i in range(n):
+                w[ap+i], lost = accumulate(w[ap+i], conductance[i], w[p+i])
+                bad = bad or lost
         for i in range(n):
             w[tmp+i] = dtype(0.0)
         for i in range(n):
@@ -261,11 +316,72 @@ def _kernel(options):
                 bad = bad or lost or denominator <= 0
         for i in range(n):
             g = labels[i]
-            if i != g and w[total+g] != 0:
+            free = i != g
+            if ti.static(options.mixed):
+                if sizes[g] < 0:
+                    free = fixed[i] == 0
+            if free and w[total+g] != 0:
                 w[y+i], lost = accumulate(w[y+i], w[tmp+g], w[p+i])
                 w[r+i], failed = accumulate(w[r+i], -w[tmp+g], w[ap+i])
                 bad = bad or lost or failed
         return bad
+
+    @ti.func
+    def solve_one(
+        src: ti.template(), dst: ti.template(), weights: ti.template(), b: ti.template(), x: ti.template(),
+        removed: ti.template(), residual: ti.template(), labels: ti.template(), sizes: ti.template(), w: ti.template(),
+        limit: ti.template(), status: ti.template(), info: ti.template(), state: ti.template(), upstream: ti.template(),
+        fixed: ti.template(), prescribed: ti.template(), conductance: ti.template(), external: ti.template(),
+        exchange: ti.template(), reaction: ti.template(),
+    ):
+        code = 0
+        steps = 0
+        culprit = -1
+        count = state[0]
+        if ti.static(options.chained):
+            if upstream[0] != 0:
+                code = 5
+        if code == 0:
+            if count < 0 or count > capacity or state[1] != 0:
+                code = 4
+            elif limit[0] < 0:
+                code = 2
+            else:
+                code, culprit = prepare(
+                    src, dst, weights, count, b, removed, labels, sizes, w,
+                    fixed, prescribed, conductance, external,
+                )
+        while code == 0:
+            pending, bad = check(
+                src, dst, weights, count, labels, sizes, w, x, residual, steps == 0,
+                fixed, prescribed, conductance, external, exchange, reaction,
+            )
+            if bad:
+                code = 3
+            elif not pending:
+                if ti.static(options.mixed):
+                    if conserve(labels, w, exchange, reaction):
+                        code = 3
+                break
+            elif steps == limit[0]:
+                code = 1
+            else:
+                failed = step(src, dst, weights, count, labels, w, steps == 0, sizes, fixed, conductance)
+                if failed:
+                    code = 3
+                steps += 1
+        if code != 0:
+            for i in range(n):
+                x[i] = dtype(0.0)
+                removed[i] = dtype(0.0)
+                residual[i] = dtype(0.0)
+                labels[i] = -1
+                if ti.static(options.mixed):
+                    exchange[i] = dtype(0.0)
+                    reaction[i] = dtype(0.0)
+        info[0] = steps
+        info[1] = culprit if code == 6 else -1
+        status[0] = code
 
     @ti.kernel
     def solve(
@@ -273,45 +389,28 @@ def _kernel(options):
         residual: vector, labels: index, sizes: index, w: vector, limit: index, status: index,
         info: index, state: index, upstream: index,
     ):
+        # Unused template arguments disappear at specialization. Preserve
+        # the original kernel's arguments and binding layout.
         for _ in range(1):
-            code = 0
-            steps = 0
-            culprit = -1
-            count = state[0]
-            if ti.static(options.chained):
-                if upstream[0] != 0:
-                    code = 5
-            if code == 0:
-                if count < 0 or count > capacity or state[1] != 0:
-                    code = 4
-                elif limit[0] < 0:
-                    code = 2
-                else:
-                    code, culprit = prepare(src, dst, weights, count, b, removed, labels, sizes, w)
-            while code == 0:
-                pending, bad = check(src, dst, weights, count, labels, sizes, w, x, residual)
-                if bad:
-                    code = 3
-                elif not pending:
-                    break
-                elif steps == limit[0]:
-                    code = 1
-                else:
-                    failed = step(src, dst, weights, count, labels, w, steps == 0)
-                    if failed:
-                        code = 3
-                    steps += 1
-            if code != 0:
-                for i in range(n):
-                    x[i] = dtype(0.0)
-                    removed[i] = dtype(0.0)
-                    residual[i] = dtype(0.0)
-                    labels[i] = -1
-            info[0] = steps
-            info[1] = culprit if code == 6 else -1
-            status[0] = code
+            solve_one(
+                src, dst, weights, b, x, removed, residual, labels, sizes, w, limit, status, info, state, upstream,
+                labels, b, b, b, x, x,
+            )
 
-    return solve
+    @ti.kernel
+    def solve_mixed(
+        src: index, dst: index, weights: vector, b: vector, x: vector, removed: vector,
+        residual: vector, labels: index, sizes: index, w: vector, limit: index, status: index,
+        info: index, state: index, upstream: index,
+        fixed: index, prescribed: vector, conductance: vector, external: vector, exchange: vector, reaction: vector,
+    ):
+        for _ in range(1):
+            solve_one(
+                src, dst, weights, b, x, removed, residual, labels, sizes, w, limit, status, info, state, upstream,
+                fixed, prescribed, conductance, external, exchange, reaction,
+            )
+
+    return solve_mixed if options.mixed else solve
 
 
 @lru_cache(maxsize=128)
@@ -343,9 +442,9 @@ def _flux_kernel(dtype, n, capacity):
 
 def device_laplacian_solve(
     src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
-    *, extent, project=False, upstream_status=None, atol=0.0, rtol=1e-5, flux=None, balance=None,
+    *, extent, project=False, upstream_status=None, atol=0.0, rtol=1e-5, flux=None, balance=None, boundary=None,
 ):
-    """Solve an unanchored weighted edge list in the component-wise zero-mean gauge.
+    """Solve a weighted edge list with optional prescribed potentials and exchange.
 
     Use disjoint live 1D ndarrays. The DeviceExtent counts active records
     in src, dst and weights. Each contributes once in both endpoint rows.
@@ -355,6 +454,16 @@ def device_laplacian_solve(
     status[1], info[2] and optional upstream_status[1], otherwise one common
     f32 or native f64. Scratch forest and workspace have no output contract.
 
+    Optional boundary=(fixed, prescribed, conductance, external, exchange,
+    reaction) contains six additional length-N arrays. fixed is an i32
+    0/1 mask. Set x=prescribed at those vertices. All other arrays use the
+    common float type. Return outward exchange=conductance*(x-external)
+    and injection reaction=Lx+exchange-b on fixed vertices only. Components
+    with any fixed potential or positive conductance keep their original
+    loads and absolute potentials. Check each free row against b-removed
+    and check total supply against total exchange within each group.
+
+    Only floating components use the zero-mean gauge and the following rule.
     By default require abs(sum(b)) <= atol + rtol*max(abs(b)) per component.
     project=True explicitly subtracts the component mean instead. On success
     labels give minimum vertex IDs, removed gives the per-vertex correction
@@ -369,11 +478,11 @@ def device_laplacian_solve(
     or gauge failure, 4 invalid extent, 5 upstream failure, 6 incompatible.
     info holds attempted steps and the first incompatible label (-1 otherwise).
     Gate downstream use on success. Failure clears x, removed and residual
-    and invalidates labels. Keep inputs stable until execution completes.
+    and any boundary outputs, and invalidates labels. Keep inputs stable until execution completes.
     """
     dispatches, arrays, _ = prepare_laplacian(
         src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
-        extent, project, upstream_status, atol, rtol, flux, balance,
+        extent, project, upstream_status, atol, rtol, flux, balance, boundary,
     )
     for kernel, ports in dispatches:
         kernel(*(arrays[k] for k in ports))

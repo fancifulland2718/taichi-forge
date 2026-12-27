@@ -32,6 +32,7 @@ class DeviceLaplacianSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     rtol: float
     flux: ScalarNdarray | None
     balance: ScalarNdarray | None
+    boundary: tuple | None = None
 
     def materialize(self):
         return self.compile()
@@ -45,7 +46,8 @@ class _Laplacian(RetainedDispatchExecutable):
     def __init__(self, source, arrays, dispatches, options):
         super().__init__(
             source, arrays, dispatches,
-            read_only=("src", "dst", "values", "b", "limit", "state", "upstream_status"),
+            read_only=("src", "dst", "values", "b", "limit", "state", "upstream_status",
+                       "fixed", "prescribed", "conductance", "external"),
             resource_prefix="fixed_device_laplacian_solve_",
             reason="retained_device_laplacian_solve",
         )
@@ -57,10 +59,11 @@ class _Laplacian(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         o = self._options
-        return (
+        key = (
             f"device-laplacian-solve:v1:{self._backend}:{o.dtype}:i32:{o.n}:{o.capacity}:"
             f"{o.project}:{o.atol.hex()}:{o.rtol.hex()}:{o.chained}:{o.flux}"
         )
+        return key + ":mixed" if o.mixed else key
 
     @property
     def debug_info(self):
