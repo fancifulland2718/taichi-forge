@@ -5621,6 +5621,52 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Integer offset lookup on sparse grids
+
+Call `ti.geometry.device_grid_lookup` directly or use the matching
+GraphBuilder method. The [transfer example](../../python/taichi_forge/examples/graph/grid_lookup.py)
+takes the unique rows and group count of `device_group_rows` as sources.
+Update the two input tables and their active prefixes independently.
+
+```python
+builder.device_grid_lookup(
+    sources, queries, shifts, offsets, columns, slots, status, workspace,
+    source_extent=occupied, query_extent=active_queries, extent=edges,
+    upstream_status=prior,
+)
+```
+
+For each active query i, visit shifts k in input order. Add the shift
+only to the spatial coordinates and keep the group unchanged. On a
+complete key match, emit the current source row and k, both zero-based.
+Repeated queries and repeated shifts retain their own hits. A zero
+shift tests the original cell. A sum outside signed i32 or an absent key
+is a miss. Empty and inactive rows have equal start and end offsets.
+
+| Binding | Compact i32 scalar ndarray or DeviceExtent |
+| --- | --- |
+| sources, queries | (N,D+1), (M,D+1). Group followed by D = 2 or 3 coordinates. Active source keys must be unique |
+| shifts | (K,D). All K rows participate |
+| source_extent, query_extent, extent | Capacities N, M, C. Read the first two and publish the hit count in the third |
+| offsets, columns, slots | (M+1,), (C,), (C,). Row i occupies [offsets[i], offsets[i+1]) |
+| status, optional upstream_status | Separate (1,) arrays for lookup and upstream status |
+| workspace | (3N,) for the source directory |
+
+Use fixed positive capacities N, M, K and C. Each array is limited to
+2³¹−1 bytes. Allocate independent bindings separately and keep buffers
+alive and free of external writes until completion. Lookup on CPU, CUDA
+and Vulkan uses only 32-bit integers. The full signed range is valid.
+Compare every column after hashing. No position quantization is needed.
+
+Status 0 publishes [hits,0]. Duplicate sources give 1, short output 3,
+invalid counts or overflow flags 4, and upstream failure 5. Failure
+publishes [0,1] with zero offsets. Unused columns and slots are −1.
+Correct the input and replay. Assign `factors[slots[e]]` only for valid
+entries. Pass the same CSR matrix and edge extent to both JX and Jᵀy
+with independent query loads y. Chain statuses between operations.
+Change weights without reading the count or rebuilding the graph.
+See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
+
 ### Stable grouping of integer rows on device
 
 Use `ti.algorithms.device_group_rows` or its GraphBuilder counterpart.

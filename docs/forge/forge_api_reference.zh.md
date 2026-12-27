@@ -4624,6 +4624,42 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 稀疏格点的整数偏移查找
+
+普通调用用 `ti.geometry.device_grid_lookup`。GraphBuilder 接受相同参数。
+[双向传值示例](../../python/taichi_forge/examples/graph/grid_lookup.py) 直接使用
+`device_group_rows` 生成的唯一源键和组计数。两个表分别更新内容及活动前缀，可复用同一绑定。
+
+```python
+builder.device_grid_lookup(
+    sources, queries, shifts, offsets, columns, slots, status, workspace,
+    source_extent=occupied, query_extent=active_queries, extent=edges,
+    upstream_status=prior,
+)
+```
+
+对每个活动查询行 i，依次取偏移行 k，只把它加到空间坐标，保留组号。
+完整键若在活动源表中，则写入当前源表行号和 k，两者均从零开始。
+查询可重复，重复偏移各自保留。使用全零偏移即可查原格。
+数学和超出 i32 或同组无匹配时跳过该槽。空行和失活行有相同的起止偏移。
+
+| 绑定 | 紧凑 i32 标量 ndarray 或 DeviceExtent |
+| --- | --- |
+| sources、queries | (N,D+1)、(M,D+1)，首列为组号，余下为 2 或 3 列格坐标。活动源键须唯一 |
+| shifts | (K,D)，按给定顺序使用全部 K 行 |
+| source_extent、query_extent、extent | 容量 N、M、C，前两者只读，后者发布实际命中条目数 |
+| offsets、columns、slots | (M+1,)、(C,)、(C,)。第 i 行占 [offsets[i],offsets[i+1]) |
+| status、可选 upstream_status | 各 (1,)，分别为查找状态和上游状态 |
+| workspace | (3N,)，源表哈希目录 |
+
+固定正容量 N、M、K、C，单数组不超过 2³¹−1 字节。各独立槽分开分配，提交期间保持存活且不外改。
+CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范围，哈希命中后逐列比较，无浮点量化。
+
+状态 0 发布 [命中数,0]。源键重复为 1，条目容量不足为 3，计数越界或带溢出标志为 4，
+上游失败为 5。失败发布 [0,1] 并清零全部偏移。无效列号与槽号均填 −1。修复后可直接重放。
+仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
+逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
+
 ### 设备端多列整数键分组
 
 普通调用用 `ti.algorithms.device_group_rows`，图中用同参数的 `GraphBuilder.device_group_rows`。

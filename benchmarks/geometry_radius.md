@@ -412,6 +412,31 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Integer offset lookup
+
+[Grid lookup](../python/taichi_forge/geometry/_index/device_grid_lookup.py)
+rebuilds a directory with 2N heads and N links. Every hit compares the
+group and all spatial columns. Unsigned addition detects signed overflow
+when the sign of a sum differs from both operands. Such a shift misses
+even if the wrapped coordinate is occupied.
+
+Each active query probes K shifts to count hits. The device prefix pass
+checks the remaining edge capacity before each addition. Nonempty rows
+probe again to fill their own ranges, so no M×K allocation or count
+product is required. Storage including inputs and output is O(N+M+K+C)
+for fixed dimension. Clearing, row traversal and tail work scale with
+capacities. With n active sources and m queries, short chains give
+expected O(n+mK) directory operations. A single long chain can take
+O(n²+nmK). Directory construction and prefix accumulation are serial on
+device. Consider parallel alternatives if profiling shows those passes
+or collisions dominate.
+
+The [transfer example](../python/taichi_forge/examples/graph/grid_lookup.py)
+fits nine hits. Moving the empty query to an occupied cell adds three
+hits and invalidates the entire output. Dropping the final query brings
+the total back to nine on the same binding. Repeated shifts emit multiple
+entries, so each shift weight contributes to both matrix products.
+
 ### Stable integer rows
 
 [Device grouping](../python/taichi_forge/algorithms/_operations/_device_group_rows.py)
