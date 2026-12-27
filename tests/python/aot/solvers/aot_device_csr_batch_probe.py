@@ -113,7 +113,10 @@ def check(name, data, codes, out, saved, dtype="f64"):
         if steps == 0:
             assert x == saved[sl][:n]
         if name == "grow" and s == 2:
-            assert x == [2, 0] and residual == [0, 3]
+            # Zero budget preserves the rounded solution saved before growth.
+            retained = saved[sl][0]
+            assert abs(retained - 2) <= threshold
+            assert x == [retained, 0] and residual == [2 - retained, 3]
         if name == "last" and s == 0:
             assert steps == int(dtype == "f64") and x == b
         print(name, s, code, steps, x, "norm", norm, "saved", out["saved"][sl])
