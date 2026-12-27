@@ -5,6 +5,7 @@ from taichi_forge.linalg._device_cholesky import device_cholesky_factor, device_
 from taichi_forge.linalg._device_csr_batch_block import device_csr_batch_symmetric_block
 from taichi_forge.linalg._device_csr_block import device_csr_symmetric_block
 from taichi_forge.linalg._device_csr_box_least_squares import device_csr_box_least_squares
+from taichi_forge.linalg._device_csr_box_qp import device_csr_box_qp
 from taichi_forge.linalg._device_csr_least_squares import device_csr_least_squares
 from taichi_forge.linalg._device_csr_min_norm import device_csr_min_norm
 from taichi_forge.linalg._device_csr_matmul import device_csr_batch_matmul, device_csr_matmul

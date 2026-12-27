@@ -731,6 +731,20 @@ class _GraphAssembly:
             DeviceFftNode(src, dst, workspace, transform, direction, output_scale, rank, auxiliary, selected)
         )
 
+    def device_csr_box_qp(
+        self, row_offsets, column_indices, values, b, lower, upper, x, gradient, limit, status, iterations, error,
+        *, extent=None, orders=None, states=None, atol=1e-5, initial=None, upstream_status=None,
+    ):
+        """Record linalg.device_csr_box_qp with mutable CSR, bounds, seeds and budgets."""
+        from taichi_forge.graph._operators._device_csr_box_qp import DeviceCSRBoxQPNode
+
+        return self._append_native(
+            DeviceCSRBoxQPNode(
+                row_offsets, column_indices, values, b, lower, upper, x, gradient, limit, status,
+                iterations, error, extent, orders, states, atol, initial, upstream_status,
+            )
+        )
+
     def device_csr_box_least_squares(
         self, row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
         limit, status, iterations, error, *, extent, mu, atol=1e-5, initial=None

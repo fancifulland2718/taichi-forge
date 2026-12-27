@@ -25,7 +25,7 @@ class ProductOptions:
     transpose: bool
 
 
-def _layout(arrays, upstream_status, *, transpose=False, restart=0, block_minres=False):
+def _layout(arrays, upstream_status, *, transpose=False, restart=0, block_minres=False, single=False):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR batches do not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -44,7 +44,7 @@ def _layout(arrays, upstream_status, *, transpose=False, restart=0, block_minres
             raise ValueError("shapes must have two elements per slot")
         rows = int(arrays["row_offsets"].shape[0]) - slots
     else:
-        slots = int(arrays["orders"].shape[0])
+        slots = 1 if single else int(arrays["orders"].shape[0])
         rows = cols
     if min(slots, rows, cols, entries) <= 0 or any(size % slots for size in (rows, cols, entries)):
         raise ValueError("Each slot requires positive, equal storage bounds for rows, columns and entries")
