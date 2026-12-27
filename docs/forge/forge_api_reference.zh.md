@@ -5337,7 +5337,7 @@ ti.linalg.device_csr_batch_matvec(
 | i32 | orders、limit、status、iterations、可选 upstream_status、回代状态 | 各 1 |
 | i32 | states | 2，按条目数和上溢位排列 |
 | i32 | row_offsets、column_indices | N+1、M |
-| 同一种 f32 或 f64 | values、workspace | M、4N（GMRES 见下文） |
+| 同一种 f32 或 f64 | values、workspace | M、4N（GMRES、块 MINRES 见下文） |
 | 同一种 f32 或 f64 | b、x、residual、可选 initial、回代结果 | 各 N |
 
 每份计划固定方法、精度、布局、可选端口和容差。沿用下节单系统的方法前提、容差、
@@ -5363,6 +5363,45 @@ BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己�
 预算为 3 时均收敛。切换 `fast_math` 未改变这组结果。具体数量不属于接口保证。
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
+
+### 动态 CSR 的块 Cholesky 预条件
+
+`device_csr_solve` 和 `device_csr_batch_solve` 接受 `block_cholesky=(factor, factor_status)`。
+下例的 op 为 `ti.linalg` 或 GraphBuilder，装配操作已写入 CSR 和 assembled。
+
+```python
+op.device_cholesky_factor(blocks, factor, factor_status)
+active = dict(orders=orders, states=states)
+op.device_csr_batch_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, method="minres", block_cholesky=(factor, factor_status),
+    initial=seed, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, upstream_status=status,
+)
+```
+
+* 调用方按未知量顺序给定实正定块。S 槽、每槽最大阶数 N、块宽 d，d 为 N 的正因子。
+  单组传 `extent`，S=1，活动阶数 n=N。blocks 和 factor 均为同精度 f32 或 f64
+  标量数组，形状 `(S*(N//d), d, d)`，factor_status 为 `i32[S*(N//d)]`。
+  槽 s 的第 k 块下标为 `s*(N//d)+k`，覆盖本槽从 kd 开始的 d 个分量。
+  只读前 n/d 块的状态与下三角，禁用槽和尾块即使分解失败也不参与。
+  分解操作本身仍处理全部输入块，应初始化所有块。
+* 数组独占且保活至执行结束，单数组最多 2³¹−1 字节。一次求解期间固定因子。
+  仅换右端可在图外分解一次，替换块必须成对刷新因子与状态，调用方负责版本一致。
+  换槽要重映射或清除初值。帧间可改内容与活动长度。改变容量、块宽、类型或方法须重新建计划。
+  不能与 Jacobi 或 `inverse_diagonal` 叠加。省略时原接口不变。
+* 令 L 为块下三角因子的直和，P=L⁻ᵀL⁻¹，逐块前代、回代。CG 要求完整存储 SPD 方程，使用 P 作用于残差。
+  完整实对称非奇异 K 用 MINRES 解 (L⁻¹ K L⁻ᵀ)y=L⁻¹(b−Kx₀)，交付 x₀+L⁻ᵀy。
+  非奇异 GMRES 每周期用 AP 或 AᵀP，增量经 P 还原，预算跨周期。转置乘回要用同一方向。
+  每槽工作区依次为 4N、5N、`(r+2)*N + r*r + 4*r + 1` 个浮点元素，r=min(restart,N)。
+* 先查活动块，初值正确和零预算也不例外。活动阶数不整除 d、非有限或次正规下三角、非正对角均报 2。
+  上游或活动分解状态非零报 5，检测到三角运算溢出等数值失效报 3。失败清零解和残差，修复后可复用。
+  状态 0 要求存回解满足 ‖b−op(A)x‖₂ ≤ max(atol,rtol‖b‖₂)。限步 1 保留近似和原残差。
+  仅状态 0 交给下游。Vulkan f64 要求 shaderFloat64 和 shaderInt64，f32 无新增 64 位能力要求。
+* 导出批量示例 `python -m taichi_forge.examples.graph.device_csr_block_cholesky --arch cuda --archive blocks.tcm`。
+  用同版 Runtime 执行 `python tests/python/aot/solvers/aot_device_csr_block_cholesky_probe.py cuda blocks.tcm`。
 
 ### 动态 CSR 的正对角预条件
 
@@ -5525,14 +5564,14 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   正对角不能证明正定，遇到非正曲率会停止。非对称系统可选
   `method="bicgstab"`，保持无预条件，允许零对角。各方法均直接求原方程。
 * 单系统还可选 `method="minres"`，默认无预条件。由调用方保证实对称、非奇异，
-  允许不定和零对角。使用 Lanczos 递推及正交变换，工作区长 4n。
+  允许不定和零对角。使用 Lanczos 递推及正交变换，工作区长 4n，块 MINRES 为 5n。
   暂时零更新计一步并继续核对真实残差。若尚未达标且仍有预算，
   遇到零旋转分母或无法继续生成方向时返回 6 并清零解和残差。
   数值异常仍返回 3。未提供奇异系统最小范数解。
-* 所有数组均为独占存储的一维标量 ndarray。行边界长 n+1，列号和系数长度
+* 除块因子外，均为独占存储的一维标量 ndarray。行边界长 n+1，列号和系数长度
   等于正容量。索引、DeviceExtent 状态和长度为 1 的 `limit`、`status`、
   `iterations`、可选 `upstream_status` 使用 i32。每个数组最多 2³¹−1 字节。
-  浮点数组统一为 f32 或 f64。向量长 n，除上述 GMRES 外工作区长 4n，内容可覆盖。
+  浮点数组统一为 f32 或 f64。向量长 n，除上述 GMRES 和块 MINRES 外工作区长 4n，内容可覆盖。
   `initial=None` 表示从零开始。步数预算非负。
 * 每次用实际写入的 x 重算 `residual = b - op(A)x`。成功要求二范数
   `||residual|| ≤ max(atol, rtol * ||b||)`。默认绝对容差 1e−5、相对容差 0。

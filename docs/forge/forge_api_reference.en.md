@@ -6496,7 +6496,7 @@ ti.linalg.device_csr_batch_matvec(
 | i32 | orders, limit, status, iterations, optional upstream_status, product status | 1 each |
 | i32 | states | 2, count followed by overflow |
 | i32 | row_offsets, column_indices | N+1, M |
-| Common f32 or f64 | values, workspace | M, 4N (see below for GMRES) |
+| Common f32 or f64 | values, workspace | M, 4N (see below for GMRES and block MINRES) |
 | Common f32 or f64 | b, x, residual, optional initial, product | N each |
 
 A plan fixes method, precision, layout, optional ports and tolerances. The single
@@ -6537,6 +6537,59 @@ did not change this sample. Counts may vary. The result is consistent with
 rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
+
+### Block Cholesky preconditioning for dynamic CSR
+
+Pass `block_cholesky=(factor, factor_status)` to `device_csr_solve` or
+`device_csr_batch_solve`. Here op is `ti.linalg` or a GraphBuilder.
+Assembly supplies the CSR and assembled status.
+
+```python
+op.device_cholesky_factor(blocks, factor, factor_status)
+active = dict(orders=orders, states=states)
+op.device_csr_batch_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, method="minres", block_cholesky=(factor, factor_status),
+    initial=seed, upstream_status=assembled,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, upstream_status=status,
+)
+```
+
+* Supply real SPD blocks in unknown order. For S slots of maximum order N,
+  choose a positive block width d dividing N. For one system pass `extent`
+  and use S=1 and active order n=N. Use disjoint scalar arrays at the vector
+  precision (f32 or f64). Both blocks and factor have shape `(S*(N//d), d, d)`.
+  Use `i32[S*(N//d)]` for factor_status. Block k of slot s has index
+  `s*(N//d)+k` and covers d components starting at kd in that slot. The solver
+  reads only the first n/d statuses and lower triangles. Failed tail blocks
+  and disabled slots are ignored. Initialize all blocks for the factorization.
+* Keep bindings alive through completion and each buffer within 2³¹−1 bytes.
+  Fix the pair for the whole solve. Factor once outside the graph to reuse it
+  for other RHS. Refresh both outputs together on a block change. Callers own
+  consistency and must clear or remap seeds when reassigning slots. Update
+  values and active lengths between frames. Replan for layout, width, dtype
+  or method changes. Use one preconditioner at a time. Omitting this option
+  preserves existing behavior including Jacobi and `inverse_diagonal`.
+* Let L be the direct sum of the factors. Apply P=L⁻ᵀL⁻¹ by forward and back
+  substitution. CG applies P to the residual of a fully stored SPD system.
+  For fully stored real symmetric nonsingular K, MINRES solves
+  (L⁻¹ K L⁻ᵀ)y=L⁻¹(b−Kx₀) and returns x₀+L⁻ᵀy. For nonsingular GMRES use
+  AP or AᵀP in Arnoldi, apply P to each cycle increment and count steps across
+  restarts. Check the product in the same direction. Per-slot workspace in
+  that order is 4N, 5N and `(r+2)*N + r*r + 4*r + 1` elements, r=min(restart,N).
+* Validate even with an exact seed or zero budget. Partial active blocks,
+  nonfinite or subnormal lower entries and nonpositive diagonals give 2.
+  Upstream or active factor failure gives 5. Detected arithmetic failure
+  including substitution overflow gives 3. Errors clear solution and residual.
+  Correct the inputs and replay. Only status 0 may feed the next operation.
+  It requires ‖b−op(A)x‖₂ ≤ max(atol,rtol‖b‖₂) for the stored x. Budget
+  exhaustion (1) retains the approximation and true residual. Vulkan f64
+  requires shaderFloat64 and shaderInt64. No new 64-bit requirements for f32.
+* Export with `python -m taichi_forge.examples.graph.device_csr_block_cholesky --arch cuda --archive blocks.tcm`.
+  Run `python tests/python/aot/solvers/aot_device_csr_block_cholesky_probe.py cuda blocks.tcm`
+  with the matching Runtime.
 
 ### Positive diagonal preconditioning for dynamic CSR
 
@@ -6741,15 +6794,15 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 * The single-system API also accepts `method="minres"`, unpreconditioned by default.
   Supply a real symmetric nonsingular matrix. Indefinite matrices and zero diagonals
   are allowed. Lanczos recurrences and orthogonal transformations use 4n workspace
-  entries. A transient zero update counts as a step and triggers a true residual check.
+  entries (5n for block MINRES). A transient zero update counts as a step and triggers a true residual check.
   If unconverged with budget remaining, a zero rotation denominator or exhausted
   recurrence returns 6 and clears the solution and residual. Arithmetic failure
   returns 3. Minimum-norm solutions of singular systems are outside this contract.
-* Bind disjoint rank-one scalar ndarrays. Row offsets have length n+1. Column
+* Bind disjoint scalar ndarrays of rank one except for block factors. Row offsets have length n+1. Column
   indices and values match the positive capacity. Use i32 for indices, extent
   state and the one-element limit, status, iterations and optional upstream_status.
   Each array is limited to 2³¹−1 bytes. Use one floating dtype (f32 or f64),
-  n entries per vector and 4n scratch entries (GMRES uses the formula above). Omit initial
+  n entries per vector and 4n scratch entries (see GMRES and block MINRES above). Omit initial
   for a zero start. The step budget must be nonnegative.
 * Recompute `residual = b - op(A)x` from the stored iterate. Success requires the
   Euclidean norm `||residual|| ≤ max(atol, rtol * ||b||)`. Defaults are 1e−5
