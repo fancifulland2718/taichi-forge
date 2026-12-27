@@ -1259,7 +1259,7 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 
 ### 一维批量 FFT 与实信号周期滤波
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None, axes=None)`
 和 `ti.graph.GraphBuilder.device_fft` 使用相同参数。在当前 CPU、CUDA 或 Vulkan
 设备上执行快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
 `CufftPlan1D` 和 `VulkanFftPlan` 仍按各自的约定工作。
@@ -1350,6 +1350,38 @@ L 为包含批次在内的总点数除以 N。每轴用 (L+1)M 个复数，含�
 运行 `python -m taichi_forge.examples.graph.device_fft_general --arch vulkan --archive periodic.tcm`
 可导出并执行计划 `periodic`。示例将 (16,18) 的脉冲沿两轴各平移一格后加回原信号，
 原点的值等于增益。默认 f64，可加 `--dtype f32` 或用 `--eager` 替换归档选项。
+
+### 按指定轴执行多通道 FFT
+
+`ti.linalg.device_fft`、`GraphBuilder.device_fft` 与 `device_fft_aux_shape` 接受同一个
+`axes` 元组或列表，按顺序选一至三个逻辑轴。去掉末尾复数分量对后从 0 编号，−1 指最后一个逻辑轴。
+负索引换算后不可重复。选中轴的长度至少为 2，未选轴可长为 1。所有轴保留原位置，
+每组未选坐标独立运算。省略 `axes` 时沿用末尾连续空间轴和至多一个前置批轴，
+`spatial_rank` 默认为 1。提供 `axes` 时自动推断维数，若同时给出 `spatial_rank`，须等于 `len(axes)`。
+
+```python
+axes = (1, 2)
+shape = (2, 17, 18, 3)
+x, y = (ti.ndarray(ti.f64, shape) for _ in range(2))
+work = ti.ndarray(ti.f64, (*shape, 2))
+extra = ti.linalg.device_fft_aux_shape(work.shape, axes=axes, dtype=ti.f64)
+aux = ti.ndarray(ti.f64, extra) if extra else None
+bins = ti.ndarray(ti.f64, (2, 17, 10, 3, 2))
+options = dict(workspace=work, axes=axes, auxiliary=aux)
+ti.linalg.device_fft(x, bins, transform="r2c", **options)
+ti.linalg.device_fft(bins, y, transform="c2r", output_scale=1 / 306, **options)
+```
+
+这里按批次和通道独立处理六张平面。只有最后一个选中轴压缩成半谱，工作区保留原长。
+改用 `axes=(2, 1)` 时，`bins` 改为 (2, 9, 18, 3, 2)，两种顺序的归一化均为 1/(17×18)。
+在零频面及偶长 Nyquist 面上，共轭配对只反转其余选中轴的频率坐标。
+坏边界仅使所属批次的对应通道输出全 NaN，下一次提交可恢复。
+
+工作区秩含分量对，受 ndarray 索引维数上限约束。只对选中轴计算辅助容量，
+总点数仍含所有维度。这里两种顺序都需 (6976, 2) 的辅助区。
+图录制时固定轴序、布局和精度。AOT 绑定需要相同形状，并按上述约定提供独立存储。
+运行 `python -m taichi_forge.examples.graph.device_fft_axes --arch cpu --archive channels.tcm`
+可导出逐通道周期滤波链。示例原地保留各维的顺序，改变增益后再次提交同一绑定。
 
 ### 平面与体网格的多维 FFT
 

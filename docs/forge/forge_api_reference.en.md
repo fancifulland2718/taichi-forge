@@ -1562,7 +1562,7 @@ Measure the complete rendering/query-consumer window rather than assuming a spee
 
 ### Batched 1D FFT and circular filtering
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None, axes=None)`
 and `ti.graph.GraphBuilder.device_fft` take the same arguments. They run a
 portable FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
 or VkFFT. The existing `record_fft`, `CufftPlan1D` and `VulkanFftPlan` APIs keep
@@ -1667,6 +1667,43 @@ Run `python -m taichi_forge.examples.graph.device_fft_general --arch vulkan --ar
 to export and execute plan `periodic`. Adding a scaled one-cell shift along both axes to a pulse
 at (16,18) yields the gain at the origin. The example defaults to f64. Add `--dtype f32` or
 replace the archive option with `--eager`.
+
+### Multichannel FFTs on selected axes
+
+Pass the same ordered tuple or list of one to three distinct `axes` to `ti.linalg.device_fft`,
+`GraphBuilder.device_fft` and `device_fft_aux_shape`. Number the logical dimensions from zero,
+excluding the trailing complex pair. Negative indices count from the end of the logical shape.
+Each selected extent must be at least two. Other extents may be one. Each combination of
+unselected coordinates is an independent signal. All dimensions keep their positions.
+Omitting `axes` selects the trailing `spatial_rank` dimensions (default one) with at most one
+leading batch. If supplied alongside `axes`, `spatial_rank` must equal `len(axes)`.
+
+```python
+axes = (1, 2)
+shape = (2, 17, 18, 3)
+x, y = (ti.ndarray(ti.f64, shape) for _ in range(2))
+work = ti.ndarray(ti.f64, (*shape, 2))
+extra = ti.linalg.device_fft_aux_shape(work.shape, axes=axes, dtype=ti.f64)
+aux = ti.ndarray(ti.f64, extra) if extra else None
+bins = ti.ndarray(ti.f64, (2, 17, 10, 3, 2))
+options = dict(workspace=work, axes=axes, auxiliary=aux)
+ti.linalg.device_fft(x, bins, transform="r2c", **options)
+ti.linalg.device_fft(bins, y, transform="c2r", output_scale=1 / 306, **options)
+```
+
+The two batches and three channels give six independent planes. Real transforms shorten
+only the last selected axis. The full workspace fixes its original length. For `axes=(2, 1)`,
+change the shape of `bins` to (2, 9, 18, 3, 2). Both orders use 1/(17×18) for a round trip.
+On the zero and even-length Nyquist planes, negate only the other selected frequency indices
+to find the conjugate partner. An invalid boundary produces NaNs only for the affected
+channel in its batch. A subsequent submission can recover.
+
+The workspace rank including the pair must fit the ndarray index limit. Use only selected axes
+in the auxiliary size calculation, counting all dimensions toward the total point count.
+Both orders above need (6976, 2) auxiliary storage. Graph recording fixes the axis order,
+layout and precision. Bind disjoint AOT buffers of the recorded shapes as described above.
+Run `python -m taichi_forge.examples.graph.device_fft_axes --arch cpu --archive channels.tcm`
+to export a circular filter that changes channel gains and resubmits the same bindings.
 
 ### Multidimensional FFTs for planes and volumes
 
