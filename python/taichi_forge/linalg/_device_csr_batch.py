@@ -7,6 +7,7 @@ import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.linalg._device_csr_gmres import workspace_size
 from taichi_forge.linalg._device_csr_krylov import _arithmetic, _batch_index_check, solve_kernel
 from taichi_forge.linalg._device_csr_solve import SolveOptions, _check_method, _tolerance
 
@@ -23,7 +24,7 @@ class ProductOptions:
     transpose: bool
 
 
-def _layout(arrays, upstream_status, *, transpose=False):
+def _layout(arrays, upstream_status, *, transpose=False, restart=0):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR batches do not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -51,7 +52,8 @@ def _layout(arrays, upstream_status, *, transpose=False):
     sizes = dict(
         row_offsets=rows + slots, column_indices=entries, states=2 * slots, b=rows, weights=rows,
         x=rows if transpose else cols, out=cols if transpose else rows, gradient=cols, direction=cols,
-        lower=cols, upper=cols, scale=cols, error=slots, residual=cols, initial=cols, workspace=4 * cols,
+        lower=cols, upper=cols, scale=cols, error=slots, residual=cols, initial=cols,
+        workspace=slots * workspace_size(cols // slots, restart),
         limit=slots, status=slots, iterations=slots,
         upstream_status=slots,
     )
@@ -63,9 +65,9 @@ def _layout(arrays, upstream_status, *, transpose=False):
 
 def prepare_batch_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-    *, orders, states, method, preconditioner, initial, upstream_status, atol, rtol,
+    *, orders, states, method, preconditioner, initial, upstream_status, atol, rtol, restart=None, transpose=False,
 ):
-    _check_method(method, preconditioner)
+    restart = _check_method(method, preconditioner, restart, transpose)
     arrays = dict(
         row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
         residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations, states=states,
@@ -74,10 +76,10 @@ def prepare_batch_solve(
     arrays["orders"] = orders
     if initial is not None:
         arrays["initial"] = initial
-    order, _, capacity, dtype, slots = _layout(arrays, upstream_status)
+    order, _, capacity, dtype, slots = _layout(arrays, upstream_status, restart=restart)
     options = SolveOptions(
         order, capacity, dtype, method, preconditioner, _tolerance(atol, "atol", dtype),
-        _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None, slots,
+        _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None, slots, restart, transpose,
     )
     ports += ("initial" if options.warm else "b", "upstream_status" if options.chained else "states", "orders")
     return solve_kernel(options), ports, arrays, options
@@ -177,11 +179,12 @@ def prepare_batch_matvec(
 def device_csr_batch_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
     *, orders, states, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    restart=None, transpose=False,
 ):
     """Solve each independent, fully stored square CSR system in one device kernel.
 
     Each of S slots owns N+1 local offsets, M local columns and values,
-    N elements per vector and 4*N scratch elements. S = len(orders),
+    N elements per vector and 4*N scratch elements except for GMRES. S = len(orders),
     N = len(x)//S, M = len(values)//S. Supply disjoint flat scalar ndarrays.
     Use i32 for indices, orders, interleaved states (count, overflow),
     limit, status, iterations and optional upstream_status (one per slot
@@ -189,16 +192,20 @@ def device_csr_batch_solve(
 
     Use CG or Jacobi CG for SPD systems and unpreconditioned BiCGSTAB
     for general systems. Unpreconditioned MINRES requires fully stored
-    symmetric nonsingular matrices. Use the device_csr_solve tolerances
+    symmetric nonsingular matrices. For general nonsingular systems use
+    unpreconditioned method='gmres', optionally with transpose=True. Supply
+    (r+2)*N + r*r + 4*r + 1 scratch elements per slot, r=min(restart,N),
+    restart in [1,32] (default 16). Active order caps each cycle, with
+    one total Arnoldi budget per slot. Use the device_csr_solve tolerances
     and true residual test. Status 6 disables a zero-order slot and 7
-    indicates MINRES cannot continue (single-system code 6).
+    indicates MINRES or GMRES cannot continue (single-system code 6).
     Output vectors have zero tails. Only the first orders[s]
     seed elements are used. Reset or remap initial on identity change.
     """
     kernel, ports, arrays, _ = prepare_batch_solve(
         row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         orders=orders, states=states, method=method, preconditioner=preconditioner, initial=initial,
-        upstream_status=upstream_status, atol=atol, rtol=rtol,
+        upstream_status=upstream_status, atol=atol, rtol=rtol, restart=restart, transpose=transpose,
     )
     kernel(*(arrays[name] for name in ports))
 

@@ -30,6 +30,8 @@ class DeviceCSRBatchSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     upstream_status: ScalarNdarray | None
     atol: float
     rtol: float
+    restart: int | None = None
+    transpose: bool = False
 
     def materialize(self):
         return self.compile()
@@ -40,7 +42,7 @@ class DeviceCSRBatchSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
             self.limit, self.status, self.iterations, orders=self.orders, states=self.states,
             method=self.method,
             preconditioner=self.preconditioner, initial=self.initial, upstream_status=self.upstream_status,
-            atol=self.atol, rtol=self.rtol,
+            atol=self.atol, rtol=self.rtol, restart=self.restart, transpose=self.transpose,
         )
         return _Batch(self, arrays, ((kernel, ports),), options)
 
@@ -93,6 +95,8 @@ class _Batch(RetainedDispatchExecutable):
         key = f"{self._kind}:v1:{self._backend}:{o.dtype}:i32:{o.slots}:{o.order}:{o.capacity}:{o.chained}"
         if isinstance(o, SolveOptions):
             key += f":{o.method}:{o.preconditioner}:{o.atol.hex()}:{o.rtol.hex()}:{o.warm}"
+            if o.restart:
+                key += f":{o.restart}:{o.transpose}"
         elif o.rectangular or o.transpose:
             key += f":{o.cols}:{o.rectangular}:{o.transpose}"
         return key

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import math
+import operator
 from numbers import Real
 import struct
 
@@ -10,6 +11,7 @@ from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.linalg._device_csr_gmres import workspace_size
 from taichi_forge.linalg._device_csr_krylov import solve_kernel
 
 
@@ -25,15 +27,31 @@ class SolveOptions:
     warm: bool
     chained: bool
     slots: int = 0
+    restart: int = 0
+    transpose: bool = False
 
 
-def _check_method(method, preconditioner):
-    if not isinstance(method, str) or method not in ("cg", "bicgstab", "minres"):
-        raise ValueError("method must be 'cg', 'bicgstab' or 'minres'")
+def _check_method(method, preconditioner, restart, transpose):
+    if not isinstance(method, str) or method not in ("cg", "bicgstab", "minres", "gmres"):
+        raise ValueError("method must be 'cg', 'bicgstab', 'minres' or 'gmres'")
     if preconditioner is not None and (
         not isinstance(preconditioner, str) or preconditioner != "jacobi" or method != "cg"
     ):
         raise ValueError("Only CG supports preconditioner='jacobi'")
+    if not isinstance(transpose, bool):
+        raise TypeError("transpose must be a bool")
+    if method != "gmres":
+        if restart is not None or transpose:
+            raise ValueError("restart and transpose=True require method='gmres'")
+        return 0
+    if restart is None:
+        return 16
+    if isinstance(restart, bool):
+        raise TypeError("restart must be an integer from 1 to 32")
+    restart = operator.index(restart)
+    if not 1 <= restart <= 32:
+        raise ValueError("restart must be an integer from 1 to 32")
+    return restart
 
 
 def _tolerance(value, name, dtype):
@@ -55,7 +73,7 @@ def _tolerance(value, name, dtype):
 
 def prepare_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-    *, extent, method, preconditioner, initial, upstream_status, atol, rtol,
+    *, extent, method, preconditioner, initial, upstream_status, atol, rtol, restart=None, transpose=False,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR solve does not support automatic differentiation")
@@ -63,7 +81,7 @@ def prepare_solve(
         raise TaichiRuntimeError("Device CSR solve requires CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("extent must be a DeviceExtent")
-    _check_method(method, preconditioner)
+    restart = _check_method(method, preconditioner, restart, transpose)
     arrays = dict(
         row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
         residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations,
@@ -85,14 +103,15 @@ def prepare_solve(
     for name in ("x", "residual", "initial"):
         if name in arrays and arrays[name].shape != (n,):
             raise ValueError(f"{name} must have the same length as b")
-    if workspace.shape != (4 * n,):
-        raise ValueError("workspace must have length 4 * len(b)")
+    size = workspace_size(n, restart)
+    if workspace.shape != (size,):
+        raise ValueError(f"workspace must have length {size}")
     for name in ("limit", "status", "iterations", "upstream_status"):
         if name in arrays and arrays[name].shape != (1,):
             raise ValueError(f"{name} must have length one")
     options = SolveOptions(
         n, capacity, dtype, method, preconditioner, _tolerance(atol, "atol", dtype), _tolerance(rtol, "rtol", dtype),
-        initial is not None, upstream_status is not None,
+        initial is not None, upstream_status is not None, restart=restart, transpose=transpose,
     )
     # Unused read-only arguments share an existing input port. No hidden buffers.
     ports += ("initial" if options.warm else "b", "upstream_status" if options.chained else "state")
@@ -102,6 +121,7 @@ def prepare_solve(
 def device_csr_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
     *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    restart=None, transpose=False,
 ):
     """Solve A x = b on the current device using a mutable square CSR prefix.
 
@@ -110,25 +130,31 @@ def device_csr_solve(
     Use method='bicgstab' without preconditioning for nonsymmetric systems.
     Use method='minres' for real symmetric nonsingular systems, including
     indefinite matrices, without preconditioning. Symmetry is not tested.
+    For general nonsingular matrices use unpreconditioned method='gmres'
+    with restart in [1, 32] (default 16). Set transpose=True only with
+    GMRES to solve A.T x = b directly from the same CSR. Count Arnoldi
+    steps across cycles and check the stored x against that operator.
     All allow unsorted repeated columns. Start at zero or a separate initial.
 
     Supply disjoint rank-one scalar ndarrays. CSR indices, limit, status,
     iterations and optional upstream_status use i32. The latter four each
     have one element. Use f32 or f64 throughout the floating arrays, with
-    n entries per vector and 4*n entries in workspace. Use zero or a finite
-    positive normal value of the chosen dtype for each tolerance.
+    n entries per vector. For GMRES let r=min(restart,n) and supply
+    (r+2)*n + r*r + 4*r + 1 workspace entries. Other methods need 4*n.
+    Use zero or a finite positive normal value of the chosen dtype for each tolerance.
 
-    Status 0 requires ||b - A x||_2 <= max(atol, rtol * ||b||_2) for the
+    Status 0 requires ||b - op(A) x||_2 <= max(atol, rtol * ||b||_2) for the
     stored x. Status 1 retains x and its true residual on budget exhaustion.
     Codes 2 (bad input), 3 (numerical breakdown), 4 (invalid or overflowing
-    extent), 5 (upstream failure) and 6 (MINRES cannot continue) clear
-    both outputs. A zero MINRES update can be valid. iterations counts
+    extent), 5 (upstream failure) and 6 (MINRES or GMRES cannot continue) clear
+    both outputs. A zero first update can be valid. iterations counts
     finished updates, including a converged BiCGSTAB alpha step. Pass status
-    to device_csr_matvec as upstream_status to accept only converged results.
+    to device_csr_matvec or device_csr_transpose_matvec as upstream_status
+    to accept only converged results in the matching direction.
     """
     kernel, ports, arrays, _ = prepare_solve(
         row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         extent=extent, method=method, preconditioner=preconditioner, initial=initial,
-        upstream_status=upstream_status, atol=atol, rtol=rtol,
+        upstream_status=upstream_status, atol=atol, rtol=rtol, restart=restart, transpose=transpose,
     )
     kernel(*(arrays[name] for name in ports))

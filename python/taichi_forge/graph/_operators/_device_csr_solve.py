@@ -29,6 +29,8 @@ class DeviceCSRSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     upstream_status: ScalarNdarray | None
     atol: float
     rtol: float
+    restart: int | None = None
+    transpose: bool = False
 
     def materialize(self):
         return self.compile()
@@ -38,7 +40,7 @@ class DeviceCSRSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
             self.row_offsets, self.column_indices, self.values, self.b, self.x, self.residual, self.workspace,
             self.limit, self.status, self.iterations, extent=self.extent, method=self.method,
             preconditioner=self.preconditioner, initial=self.initial, upstream_status=self.upstream_status,
-            atol=self.atol, rtol=self.rtol,
+            atol=self.atol, rtol=self.rtol, restart=self.restart, transpose=self.transpose,
         )
         return _Solve(self, arrays, ((kernel, ports),), options)
 
@@ -59,10 +61,11 @@ class _Solve(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         o = self._options
-        return (
+        key = (
             f"device-csr-solve:v1:{self._backend}:{o.dtype}:i32:{o.order}:{o.capacity}:"
             f"{o.method}:{o.preconditioner}:{o.atol.hex()}:{o.rtol.hex()}:{o.warm}:{o.chained}"
         )
+        return key + f":{o.restart}:{o.transpose}" if o.restart else key
 
     @property
     def debug_info(self):

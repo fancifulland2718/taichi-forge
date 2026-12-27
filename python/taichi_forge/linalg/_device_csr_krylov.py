@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import taichi_forge as ti
 from taichi_forge.algorithms._operations._device_sparse import sparse_float_checks
+from taichi_forge.linalg._device_csr_gmres import gmres_iteration
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 from taichi_forge.linalg._device_csr_minres import minres_iteration
 
@@ -146,7 +147,11 @@ def solve_kernel(options):
     check_slot = _batch_index_check(order, capacity, order)
     arithmetic = _arithmetic(dtype, order, capacity)
     nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
-    minres = minres_iteration(dtype, order, arithmetic) if options.method == "minres" else None
+    subspace = None
+    if options.method == "minres":
+        subspace = minres_iteration(dtype, order, arithmetic)
+    elif options.method == "gmres":
+        subspace = gmres_iteration(options, arithmetic)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
 
@@ -385,7 +390,7 @@ def solve_kernel(options):
         publish(x, residual, status, iterations, slot, n, steps, code)
 
     @ti.func
-    def iterate_minres(
+    def iterate_subspace(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
@@ -394,15 +399,15 @@ def solve_kernel(options):
         code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
         steps = 0
         if code == 0:
-            steps, code = minres(offsets, columns, values, b, x, residual, w, limit[slot], tol, slot, n)
-            # Only remap an actual Lanczos breakdown. setup returns 6 for
-            # a disabled batch slot before MINRES has run.
+            steps, code = subspace(offsets, columns, values, b, x, residual, w, limit[slot], tol, slot, n)
+            # Only remap an actual recurrence breakdown. setup returns 6 for
+            # a disabled batch slot before the iteration has run.
             if ti.static(batched):
                 if code == 6:
                     code = 7
         publish(x, residual, status, iterations, slot, n, steps, code)
 
-    run = iterate_minres if options.method == "minres" else iterate
+    run = iterate_subspace if subspace is not None else iterate
 
     @ti.kernel
     def solve(

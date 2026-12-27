@@ -832,6 +832,7 @@ class _GraphAssembly:
     def device_csr_batch_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, orders, states, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+        restart=None, transpose=False,
     ):
         """Record a single device dispatch for the entire batch of independent systems."""
         from taichi_forge.graph._operators._device_csr_batch import DeviceCSRBatchSolveNode
@@ -839,7 +840,7 @@ class _GraphAssembly:
         return self._append_native(
             DeviceCSRBatchSolveNode(
                 row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-                orders, states, method, preconditioner, initial, upstream_status, atol, rtol,
+                orders, states, method, preconditioner, initial, upstream_status, atol, rtol, restart, transpose,
             )
         )
 
@@ -858,7 +859,8 @@ class _GraphAssembly:
 
     def device_csr_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-        *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0
+        *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+        restart=None, transpose=False,
     ):
         """Record linalg.device_csr_solve with mutable CSR data, seed and step budget."""
         from taichi_forge.graph._operators._device_csr_solve import DeviceCSRSolveNode
@@ -866,7 +868,7 @@ class _GraphAssembly:
         return self._append_native(
             DeviceCSRSolveNode(
                 row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
-                extent, method, preconditioner, initial, upstream_status, atol, rtol,
+                extent, method, preconditioner, initial, upstream_status, atol, rtol, restart, transpose,
             )
         )
 
