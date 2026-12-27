@@ -5677,6 +5677,48 @@ Run `python -m taichi_forge.examples.graph.device_csr_solve --arch vulkan --arch
 for f64 Jacobi PCG. Try `--method cg`, `--method bicgstab` or `--dtype f32`.
 Replace the archive option with `--eager` for ordinary calls.
 
+### Weighted damped least squares on variable rectangular CSR batches
+
+Fit independent small systems in one batch. Fix the slot count and storage bounds. Change the dimensions, connectivity, contribution counts, weights and budgets on the device each frame. With existing CSR, skip assembly and call either product or the solver directly, omitting `upstream_status` for independent inputs. The square API still takes `orders`. Choose exactly one of `orders` and `shapes` for assembly and products.
+
+```python
+op = ti.linalg  # or a GraphBuilder
+csr = offsets, columns, values
+op.device_coo_batch_to_csr(
+    raw_rows, raw_cols, contributions, *csr, assembled,
+    shapes=shapes, ncols=C, states=source, output_states=states,
+)
+active = dict(shapes=shapes, states=states, upstream_status=assembled)
+op.device_csr_batch_matvec(*csr, v, jv, forward, **active)
+op.device_csr_batch_matvec(*csr, u, jtu, adjoint, transpose=True, **active)
+op.device_csr_batch_least_squares(
+    *csr, b, weights, x, gradient, direction, limit, status, iterations,
+    mu=1.0, atol=1e-5, **active,
+)
+op.device_csr_batch_matvec(
+    *csr, x, fit, verified, shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+Use disjoint flat scalar ndarrays. For S slots each length is S times the stride below, with at most 2³¹−1 bytes per array. Use i32 for indices, counts, shapes, limits, statuses and iteration counts. Use one common floating type, f32 or f64.
+
+| Slot stride | Arrays and active range |
+| --- | --- |
+| 2 | `shapes` holds (m,n), 1 ≤ m ≤ R and 1 ≤ n ≤ C. Only (0,0) disables a slot. `source` and `states` hold (count, overflow) for COO and CSR respectively |
+| K or M | K input triples, M output columns and values. Coordinates are local and zero-based. Duplicates sum in input order, retaining a position even for a zero sum |
+| R+1 | Local row offsets. The first m+1 entries increase monotonically from zero to the CSR count, allowing equal neighbors. Assembly repeats the last offset in the tail |
+| R | `b, weights, u, jv, fit` each use the first m entries |
+| C | `v, jtu, x, gradient, direction` each use the first n entries. The only extra solver scratch is `direction`. Discard its contents |
+| 1 | Each status array, the nonnegative `limit` and the completed step count `iterations` |
+
+Minimize Σᵢ wᵢ((Jx)ᵢ−bᵢ)² + μ‖x‖² from zero per slot. Weights must be nonnegative. Even zero-weight rows require valid active inputs. Fixed `mu` and `atol` (default 1e-5) must round to positive finite normal values in the working type. Recompute `gradient` g = JᵀW(Jx−b)+μx from the stored x at every candidate, including step zero and the final allowed step. Only ‖g‖∞ ≤ atol yields status 0. Empty input or all zero weights can succeed at step zero. The data residual may be nonzero.
+
+Solver status 1 retains x and g for diagnosis after exhausting the budget. Codes 2 (invalid input), 3 (numerical failure or stagnation), 4 (count or overflow), 5 (upstream failure) and 6 (disabled) clear both. Products clear their output on any failure. Vector output tails are zero and input tails are ignored. Assembly keeps its own status codes and writes (0,1) on failure. Propagate its status. Save the entire column slice only when `verified` is zero, including the cleared tail after shrinkage. Remap or reset history when slot identities change.
+
+Each operator dispatches once for the batch, with serial work within each independent slot. Conjugate gradients apply the factors in O(m+n+active entries) per step without forming the normal matrix. Use bounded budgets for small, well-scaled problems. Subnormals, nonfinite arithmetic and product underflow can trigger numerical guards. CPU, CUDA and capable Vulkan devices are supported. Declare `spirv_has_float64` and `spirv_has_int64` for Vulkan f64 archives. Rebind with matching layout, precision and disjoint storage. Rebuild the plan for new constants. Automatic differentiation is unsupported.
+
+Run `python -m taichi_forge.examples.graph.device_csr_batch_least_squares --arch vulkan --archive fit.tcm` to export and execute plan `fit`. Replace the archive option with `--eager` for direct calls.
+
 ### Weighted damped least squares on mutable CSR rows
 
 Use `ti.linalg.device_csr_least_squares` or the same arguments on

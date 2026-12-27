@@ -4657,6 +4657,48 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 默认演示 f64 Jacobi PCG。可用 `--method cg`、`--method bicgstab` 或 `--dtype f32`，
 将归档选项换为 `--eager` 可执行普通调用。
 
+### 批量求解行列数可变的加权阻尼最小二乘
+
+在同一批内拟合多个独立小系统。槽数和存储上界固定，设备每帧可修改行列数、连接、贡献数、权重和预算。已有 CSR 可跳过装配，直接使用两个乘法或求解，独立调用可省略 `upstream_status`。原方阵入口仍传 `orders`，与 `shapes` 二选一。
+
+```python
+op = ti.linalg  # or a GraphBuilder
+csr = offsets, columns, values
+op.device_coo_batch_to_csr(
+    raw_rows, raw_cols, contributions, *csr, assembled,
+    shapes=shapes, ncols=C, states=source, output_states=states,
+)
+active = dict(shapes=shapes, states=states, upstream_status=assembled)
+op.device_csr_batch_matvec(*csr, v, jv, forward, **active)
+op.device_csr_batch_matvec(*csr, u, jtu, adjoint, transpose=True, **active)
+op.device_csr_batch_least_squares(
+    *csr, b, weights, x, gradient, direction, limit, status, iterations,
+    mu=1.0, atol=1e-5, **active,
+)
+op.device_csr_batch_matvec(
+    *csr, x, fit, verified, shapes=shapes, states=states, upstream_status=status,
+)
+```
+
+每个参数使用互不重叠的一维标量 ndarray。S 个槽按下表连续存放，整块数组的长度为 S 乘以每槽长度，每块最多 2³¹−1 字节。索引、计数、形状、预算、状态和步数用 i32，浮点数组统一用 f32 或 f64。
+
+| 每槽长度 | 数组与有效范围 |
+| --- | --- |
+| 2 | `shapes` 为 (m,n)，1 ≤ m ≤ R，1 ≤ n ≤ C，仅 (0,0) 停用。端口 `source` 和 `states` 分别为 COO 与 CSR 的 (有效数, 上溢标志) |
+| K 或 M | K 个输入三元组，M 个输出列号及值。坐标从零起且相对本槽。重复位置按输入顺序累加，和为零仍占一项 |
+| R+1 | 局部行偏移，前 m+1 项从 0 单调不减至 CSR 有效数。装配将末值延续到尾部 |
+| R | `b, weights, u, jv, fit` 各一段，前 m 项有效 |
+| C | `v, jtu, x, gradient, direction` 各一段，前 n 项有效。求解只另需一段方向工作区 `direction`，内容勿复用 |
+| 1 | 每个状态数组、非负迭代上限 `limit` 和实际步数 `iterations` |
+
+逐槽从零最小化 Σᵢ wᵢ((Jx)ᵢ−bᵢ)² + μ‖x‖²。权重非负，零权行仍核验所有有效输入。固定 `mu` 与 `atol`（默认 1e-5）按工作精度舍入后必须为正的有限正规数。每次用实存 x 重算 `gradient` 即 g = JᵀW(Jx−b)+μx，包含零步和最后一步。仅 ‖g‖∞ ≤ atol 时返回 0。空贡献和全零权重可在零步成功，数据残差允许非零。
+
+求解状态 1 表示预算用尽，保留 x 与 g 供诊断。2 输入非法、3 数值故障或停滞、4 计数或上溢异常、5 上游失败、6 停用均清零二者。乘法遇非零状态清零输出。向量输出尾部总是清零，输入尾部忽略。装配沿用自身状态码，失败时写入 (0,1)，请传递装配状态。仅当 `verified` 为 0 时才覆盖整个历史列段，包括缩短后清零的尾部。槽的身份变更由调用方重映射或重置。
+
+每个算子整批一次派发，槽间可并行，槽内串行。求解用共轭梯度按因子计算，每步 O(m+n+有效项数)，不构造正规矩阵。适合尺度适中、预算有界的小系统，次正规数、非有限运算和乘积下溢可能触发数值保护。支持 CPU、CUDA 和具备所需能力的 Vulkan。Vulkan f64 归档须声明 `spirv_has_float64` 和 `spirv_has_int64`。换绑保持布局、精度和独立存储，修改固定参数需重建计划。不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_batch_least_squares --arch vulkan --archive fit.tcm` 可导出并运行计划 `fit`。用 `--eager` 替换归档选项可直接执行。
+
 ### 动态稀疏行的加权阻尼最小二乘
 
 CPU、CUDA 和 Vulkan 上使用 `ti.linalg.device_csr_least_squares` 或
