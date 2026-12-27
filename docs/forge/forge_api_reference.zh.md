@@ -4467,6 +4467,81 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 批量求解不同阶数的动态 CSR 方程
+
+CPU、CUDA 和 Vulkan 可一次提交多个独立的小型方阵系统。示例有三个槽，首帧阶数
+分别为 3、1、2。一次提交包含求解、回代和按槽保存三次派发，槽数增加时不复制图节点。
+每槽一个设备迭代循环，各自计算步长、范数和终止条件。槽间可以并行。
+
+```python
+from taichi_forge.examples.graph.device_csr_batch import buffers, build_graph, frames, upload
+
+# After ti.init(..., enable_fallback=False)
+a = buffers(ti.f64)
+graph = build_graph(a, method="pcg")
+try:
+    bound = graph.bind({})
+    for frame in frames("pcg"):
+        upload(a, frame)
+        graph.submit(bound).wait()
+        print(a["status"].to_numpy(), a["saved"].to_numpy())
+finally:
+    graph.close()
+```
+
+普通调用与 GraphBuilder 同名方法使用相同的参数。下面只展示前两个操作。
+
+```python
+csr = rows, columns, values
+ti.linalg.device_csr_batch_solve(
+    *csr, b, x, residual, work, limit, status, steps, orders=orders, states=states,
+    method="cg", preconditioner="jacobi", initial=saved, upstream_status=upstream,
+)
+ti.linalg.device_csr_batch_matvec(
+    *csr, x, product, verified, orders=orders, states=states, upstream_status=status,
+)
+```
+
+* 各数组均为存储互不重叠的一维标量 ndarray，每个数组至多 2³¹−1 字节。
+  固定槽数 S = len(orders)，最大阶数 N = len(x)/S，每槽条目容量 M = len(values)/S，
+  三者均为正整数。下表长度按单槽给出，总长度乘 S。每槽连续存储。
+* 每次从设备读取实际阶数 n、条目数 k 和上溢位。n = 0 停用，状态 6。
+  活动槽要求 1 ≤ n ≤ N，0 ≤ k ≤ M，上溢位为零。局部行边界从 0 单调到 k，
+  仅前 n+1 个有效。前 k 个列号在 [0,n) 内。完整存储，允许无序和重复列。
+  只读取有效输入。工作区内容未定义，其余向量输出尾部清零。
+
+| 类型 | 参数 | 每槽长度 |
+| --- | --- | --- |
+| i32 | orders、limit、status、iterations、可选 upstream_status、回代状态 | 各 1 |
+| i32 | states | 2，按条目数和上溢位排列 |
+| i32 | row_offsets、column_indices | N+1、M |
+| 同一种 f32 或 f64 | values、workspace | M、4N |
+| 同一种 f32 或 f64 | b、x、residual、可选 initial、回代结果 | 各 N |
+
+每份计划固定方法、精度、布局、可选端口和容差。沿用下节单系统的方法前提、容差、
+真实残差和计步规则。对称正定用 CG 或按帧累加对角的 Jacobi PCG，非对称可用无预条件
+BiCGSTAB。每槽用自己的右端项和实存解核对二范数，包括零步和最后一步。
+状态 0 收敛，1 限步，两者保留解和残差。2 输入非法，3 数值失效，4 计数或上溢错误，
+5 上游失败，6 停用，均清零该槽的解和残差。停用优先，其次检查上游。
+回代另做局部检查，仅状态 0 输出乘积。将求解状态作为回代上游时，活动槽求解未通过则
+回代状态为 5。整份绑定的形状、类型、存储或能力错误在使用前拒绝。
+
+从零开始或传入独立初值。示例将历史初始化为零，只在回代成功时连同零尾保存整个槽。
+降阶成功后再升阶，新增分量从零开始。失败或停用保留上一次成功的完整历史。
+调用方在槽位换系统、分量重排或不再允许沿用历史时，须先清零或重映射初值。
+提交完成前保持绑定有效，不修改在用缓冲区。不做自动压紧或自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_csr_batch --arch vulkan --archive batch.tcm`。
+默认导出 f64 Jacobi PCG，Vulkan 要求 shaderFloat64 和 shaderInt64。f32 无此要求。
+可选 `--method cg`、`--method bicgstab`、`--dtype f32`。用 `--eager` 替换归档选项
+执行普通调用。AOT 用 `source_bindings` 命名全部数组，在 Runtime 中准备一次并更新原绑定。
+
+**舍入与步数**。用 f32 CG、零初值、257 个一阶单位方程和右端项 1 到 257，
+令 `atol=1e-5, rtol=0`。一次 CUDA 和 Vulkan 对照中，两端首步均有 17 槽超限，
+预算为 3 时均收敛。切换 `fast_math` 未改变这组结果。具体数量不属于接口保证。
+这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
+修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
+
 ### 逐帧求解动态 CSR 方程
 
 在 CPU、CUDA 或 Vulkan 上，用 `ti.linalg.device_csr_solve` 或 GraphBuilder 的同名方法

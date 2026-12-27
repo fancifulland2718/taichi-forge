@@ -5438,6 +5438,100 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Batch mutable CSR systems of different orders
+
+On CPU, CUDA and Vulkan, submit independent small square systems together. The
+three slots in this example start at orders 3, 1 and 2. A submission dispatches
+solve, product and conditional save once each, regardless of the number of slots.
+Each slot runs its own device loop with independent coefficients, norms and
+termination. Slots can run in parallel.
+
+```python
+from taichi_forge.examples.graph.device_csr_batch import buffers, build_graph, frames, upload
+
+# After ti.init(..., enable_fallback=False)
+a = buffers(ti.f64)
+graph = build_graph(a, method="pcg")
+try:
+    bound = graph.bind({})
+    for frame in frames("pcg"):
+        upload(a, frame)
+        graph.submit(bound).wait()
+        print(a["status"].to_numpy(), a["saved"].to_numpy())
+finally:
+    graph.close()
+```
+
+Direct calls and GraphBuilder methods take the same arguments. Here are the
+first two operations.
+
+```python
+csr = rows, columns, values
+ti.linalg.device_csr_batch_solve(
+    *csr, b, x, residual, work, limit, status, steps, orders=orders, states=states,
+    method="cg", preconditioner="jacobi", initial=saved, upstream_status=upstream,
+)
+ti.linalg.device_csr_batch_matvec(
+    *csr, x, product, verified, orders=orders, states=states, upstream_status=status,
+)
+```
+
+* Use disjoint flat scalar ndarrays, each at most 2³¹−1 bytes. Fix the number of
+  slots S = len(orders), maximum order N = len(x)/S and entry capacity
+  M = len(values)/S to positive integers. Multiply the lengths below by S.
+  Each slot occupies a contiguous slice.
+* Each submission reads order n, count k and overflow from the device. An
+  order of zero disables the slot (status 6). Active slots require 1 ≤ n ≤ N,
+  0 ≤ k ≤ M and zero overflow. The first n+1 local offsets must increase
+  monotonically (ties allowed) from 0 to k. The first k columns must be in
+  [0,n). Store the full matrix. Unsorted and duplicate columns are allowed.
+  Input tails are ignored. Workspace is scratch. Output vectors have zero tails.
+
+| Type | Arguments | Elements per slot |
+| --- | --- | --- |
+| i32 | orders, limit, status, iterations, optional upstream_status, product status | 1 each |
+| i32 | states | 2, count followed by overflow |
+| i32 | row_offsets, column_indices | N+1, M |
+| Common f32 or f64 | values, workspace | M, 4N |
+| Common f32 or f64 | b, x, residual, optional initial, product | N each |
+
+A plan fixes method, precision, layout, optional ports and tolerances. The single
+system rules below apply independently, including step counts and true residual
+checks. Use CG or Jacobi PCG for SPD operators. Jacobi sums the diagonal every
+frame. Use unpreconditioned BiCGSTAB for general operators. Each slot uses its
+own right hand side and stored iterate for the norm test, even at zero budget and
+on the last step. Status 0 (converged) and 1 (budget exhausted) retain x and
+residual. Codes 2 (invalid input), 3 (breakdown), 4 (count or overflow),
+5 (upstream failure) and 6 (disabled) clear both. Disable takes precedence,
+followed by upstream failure. Products validate each slot independently and
+clear failed output. Passing the solver status downstream gives product status
+5 for active slots that did not converge. Invalid shapes, types, overlaps or
+capabilities reject the whole binding before use.
+
+Start at zero or supply a separate seed. The example initializes history to
+zero and saves a full slot, including zeros beyond n, only on product success.
+After a successful shrink, new components start at zero on regrowth. Failed
+and disabled slots retain the entire last accepted history. Reset or remap
+seeds before changing identities, reordering components or invalidating history.
+Keep bindings alive and inputs unchanged through completion. No automatic
+compaction or autodiff.
+
+Run `python -m taichi_forge.examples.graph.device_csr_batch --arch vulkan --archive batch.tcm`
+to export f64 Jacobi PCG. Vulkan requires shaderFloat64 and shaderInt64 for
+f64. Neither is required for f32. Try `--method cg`, `--method bicgstab` or
+`--dtype f32`. Replace the archive option with `--eager` for direct calls.
+For AOT, name every array via `source_bindings`, prepare once in Runtime and
+update the same bindings.
+
+**Rounding and iteration counts.** For f32 CG from zero, use 257 scalar
+identity systems with right hand sides 1 through 257 and `atol=1e-5, rtol=0`.
+In one CUDA and Vulkan comparison, 17 slots on each backend missed tolerance
+after one step. All converged with a budget of three. Toggling `fast_math`
+did not change this sample. Counts may vary. The result is consistent with
+rounding, though the responsible instruction was not isolated. The stored
+residual check already distinguishes these cases. Recheck with
+`test_one_dispatch_per_operation` when changing division or norms.
+
 ### Solve mutable CSR equations across frames
 
 Use `ti.linalg.device_csr_solve` or the GraphBuilder method with the same arguments
