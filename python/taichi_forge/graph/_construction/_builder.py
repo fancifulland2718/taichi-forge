@@ -583,6 +583,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_grid_lookup(
+        self, sources, queries, shifts, offsets, columns, slots, status, workspace,
+        *, source_extent, query_extent, extent, upstream_status=None,
+    ):
+        """Record geometry.device_grid_lookup on two active integer key tables."""
+        from taichi_forge.graph._operators._device_grid_lookup import DeviceGridLookupNode
+
+        return self._append_native(
+            DeviceGridLookupNode(
+                sources, queries, shifts, offsets, columns, slots, status, workspace,
+                source_extent, query_extent, extent, upstream_status,
+            )
+        )
+
     def device_voxel_keys(
         self, positions, groups, sources, keys, status, workspace,
         *, extent, radius, upstream_status=None,

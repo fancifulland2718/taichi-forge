@@ -17,6 +17,7 @@ from ._differential.tri3 import principal_stretches as principal_stretches
 from ._index.morton import morton30 as morton30
 from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex
+from ._index.device_grid_lookup import device_grid_lookup as device_grid_lookup
 from ._index.device_voxel_keys import device_voxel_keys as device_voxel_keys
 from ._index.device_knn import device_knn as device_knn
 from ._index.device_knn import device_knn_workspace_size as device_knn_workspace_size
