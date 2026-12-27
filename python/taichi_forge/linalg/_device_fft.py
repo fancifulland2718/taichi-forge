@@ -7,6 +7,7 @@ from numbers import Integral, Real
 import struct
 
 import taichi_forge as ti
+from taichi_forge._lib import core as _ti_core
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._planning._views import _same_ndarray_storage
 from taichi_forge.lang._ndarray import ScalarNdarray
@@ -27,47 +28,71 @@ def _radices(size):
     return tuple(factors) if size == 1 else ()
 
 
-def _layout(shape, spatial_rank, dtype):
+def _fft_rank(spatial_rank, axes):
+    if axes is not None and (not isinstance(axes, (tuple, list)) or not 1 <= len(axes) <= 3):
+        raise ValueError("axes must be a tuple or list of one to three logical axes")
+    # Distinguish omission from an explicit 1 that conflicts with a longer selection.
+    if spatial_rank is ...:
+        return 1 if axes is None else len(axes)
     if type(spatial_rank) is not int or spatial_rank not in (1, 2, 3):
         raise ValueError("spatial_rank must be 1, 2 or 3")
+    if axes is not None and spatial_rank != len(axes):
+        raise ValueError("spatial_rank must match the number of axes")
+    return spatial_rank
+
+
+def _layout(shape, spatial_rank, dtype, axes):
+    rank = _fft_rank(spatial_rank, axes)
     if dtype not in (ti.f32, ti.f64):
         raise TypeError("device_fft requires f32 or f64")
-    if not isinstance(shape, (tuple, list)) or len(shape) not in (spatial_rank + 1, spatial_rank + 2):
-        raise ValueError("workspace needs the spatial axes, a trailing pair and at most one batch axis")
-    if any(isinstance(d, bool) or not isinstance(d, Integral) for d in shape) or shape[-1] != 2:
-        raise ValueError("workspace requires integer dimensions and a trailing pair")
+    if not isinstance(shape, (tuple, list)) or not 2 <= len(shape) <= _ti_core.get_max_num_indices():
+        raise ValueError("workspace rank is outside the supported ndarray range")
+    if any(isinstance(d, bool) or not isinstance(d, Integral) or d < 1 for d in shape) or shape[-1] != 2:
+        raise ValueError("workspace requires positive integer dimensions and a trailing pair")
     shape = tuple(map(int, shape))
-    if len(shape) == spatial_rank + 2 and shape[0] < 1:
-        raise ValueError("device_fft requires a positive batch")
-    axes = shape[-spatial_rank - 1 : -1]
-    if min(axes) < 2:
+    ndim = len(shape) - 1
+    if axes is None:
+        if ndim not in (rank, rank + 1):
+            raise ValueError("workspace needs the spatial axes, a trailing pair and at most one batch axis")
+        selected = tuple(range(ndim - rank, ndim))
+    else:
+        if any(isinstance(a, bool) or not isinstance(a, Integral) or not -ndim <= a < ndim for a in axes):
+            raise ValueError("axes must be integer indices into the logical shape without the complex pair")
+        selected = tuple(int(a) % ndim for a in axes)
+        if len(set(selected)) != rank:
+            raise ValueError("axes must be distinct")
+    sizes = tuple(shape[a] for a in selected)
+    if min(sizes) < 2:
         raise ValueError("device_fft spatial extents must be at least 2")
     total = math.prod(shape[:-1])
     pair_bytes = 8 if dtype == ti.f32 else 16
     if total * pair_bytes > 0x7FFFFFFF:
         raise ValueError("workspace exceeds the portable signed 32-bit byte range")
-    factors = tuple(_radices(n) for n in axes)
+    factors = tuple(_radices(n) for n in sizes)
     # Python integers until every internal index and byte offset is bounded.
-    pairs = max(((total // n + 1) * _padded(n) for n, stages in zip(axes, factors) if not stages), default=0)
+    pairs = max(((total // n + 1) * _padded(n) for n, stages in zip(sizes, factors) if not stages), default=0)
     if pairs * pair_bytes > 0x7FFFFFFF:
         raise ValueError("auxiliary workspace exceeds the portable signed 32-bit byte range")
-    return factors, (pairs, 2) if pairs else None
+    return selected, factors, (pairs, 2) if pairs else None
 
 
 def _padded(n):
     return 1 << (2 * n - 2).bit_length()
 
 
-def device_fft_aux_shape(workspace_shape, *, spatial_rank=1, dtype=ti.f32):
+def device_fft_aux_shape(workspace_shape, *, spatial_rank=..., dtype=ti.f32, axes=None):
     """Return the exact auxiliary ndarray shape, or None for mixed-radix-only transforms.
 
     Pass the full complex workspace shape, including the trailing pair and
-    any leading batch axis. Supply the actual dtype for the byte-range check.
+    all independent dimensions. Supply the actual dtype for the byte-range
+    check. Axis numbering and defaults are the same as in device_fft.
     """
-    return _layout(workspace_shape, spatial_rank, dtype)[1]
+    return _layout(workspace_shape, spatial_rank, dtype, axes)[2]
 
 
-def prepare_device_fft(src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary=None):
+def prepare_device_fft(
+    src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary=None, axes=None,
+):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("device_fft does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -114,23 +139,24 @@ def prepare_device_fft(src, dst, workspace, transform, direction, output_scale, 
             raise ValueError(f"{a} and {b} must not alias")
 
     shape = workspace.shape
-    factors, required = _layout(shape, spatial_rank, dtype)
+    selected, factors, required = _layout(shape, spatial_rank, dtype, axes)
     if required is None:
         if auxiliary is not None:
             raise ValueError("mixed-radix workspace needs no auxiliary array")
     elif auxiliary is None or auxiliary.shape != required:
         raise ValueError(f"auxiliary workspace must have shape {required} for these spatial axes")
     real = shape[:-1]
-    spectrum = (*shape[:-2], shape[-2] // 2 + 1, 2)
+    last = selected[-1]
+    spectrum = (*shape[:last], shape[last] // 2 + 1, *shape[last + 1 :])
     expected = {"c2c": (shape, shape), "r2c": (real, spectrum), "c2r": (spectrum, real)}[transform]
     if (src.shape, dst.shape) != expected:
         raise ValueError(f"{transform} expects source and destination shapes {expected}")
-    kernel = _fft_kernel(shape, factors, transform, direction, dtype, scale.hex())
-    return kernel, arrays, direction, scale
+    kernel = _fft_kernel(shape, selected, factors, transform, direction, dtype, scale.hex())
+    return kernel, arrays, direction, scale, selected
 
 
 @lru_cache(maxsize=128)
-def _fft_kernel(shape, factors, transform, direction, dtype, scale_hex):
+def _fft_kernel(shape, selected, factors, transform, direction, dtype, scale_hex):
     scale = float.fromhex(scale_hex)
     tolerance = 1e-5 if dtype == ti.f32 else 1e-12
     # Exact IEEE masks distinguish signed zero from subnormal endpoint data.
@@ -139,10 +165,11 @@ def _fft_kernel(shape, factors, transform, direction, dtype, scale_hex):
     else:
         bits, mask, infinity, nan = ti.i32, 0x7FFFFFFF, 0x7F800000, 0x7FC00000
 
-    # Linear indices enumerate all signals. Each butterfly stays inside one
-    # axis of one signal. The optional leading batch never has a stage.
-    spatial_rank = len(factors)
-    axes = shape[-spatial_rank - 1 : -1]
+    # Enumerate independent coordinates first, then the requested axes in
+    # order. Only index() maps this logical traversal to physical storage.
+    spatial_rank = len(selected)
+    order = tuple(i for i in range(len(shape) - 1) if i not in selected) + selected
+    axes = tuple(shape[i] for i in selected)
     points, n = math.prod(axes), axes[-1]
     total = math.prod(shape[:-1])
     batch, rows = total // points, points // n
@@ -168,11 +195,11 @@ def _fft_kernel(shape, factors, transform, direction, dtype, scale_hex):
 
     @ti.func
     def index(row, j):
-        # The row prefix has identical extents in full and compact storage.
+        # j is the only coordinate whose extent can change for a half-spectrum.
         coord = ti.Vector.zero(ti.i32, rank - 1)
-        coord[rank - 2] = j
+        coord[order[-1]] = j
         for d in ti.static(range(rank - 2)):
-            axis = ti.static(rank - 3 - d)
+            axis = ti.static(order[rank - 3 - d])
             coord[axis] = row % shape[axis]
             row = row // shape[axis]
         return coord
@@ -366,33 +393,39 @@ def _fft_kernel(shape, factors, transform, direction, dtype, scale_hex):
 
 
 def device_fft(
-    src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None,
+    src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None, axes=None,
 ):
     """Run an out-of-place 1D, 2D or 3D FFT on CPU, CUDA or Vulkan.
 
     Use disjoint scalar ndarrays of one dtype (f32 or f64). On Vulkan,
     f64 arrays require shaderFloat64 and shaderInt64. Use fast_math=False
     for double precision checks. Workspace and full complex signals
-    have spatial_rank spatial axes followed by a (real, imaginary) pair.
-    Spatial extents must be >= 2. For axes with factors beyond 2, 3, 5, 7
-    pass a disjoint auxiliary array sized by device_fft_aux_shape.
-    An optional leading batch is independent. The default spatial_rank=1 preserves batched 1D calls.
-    Real signals omit the pair axis. Half-spectra replace only the last
-    spatial extent N with N // 2 + 1. Inputs remain unchanged.
+    use the full logical shape followed by a (real, imaginary) pair.
+    Real signals omit the pair. Select one to three distinct logical axes
+    by zero-based index (negative indices count from the last logical axis).
+    All other coordinates are independent. Only axes[-1] is shortened to
+    N // 2 + 1 for a half-spectrum. The workspace gives the original N.
+    With axes omitted, spatial_rank defaults to 1 and selects trailing
+    dimensions with at most one leading batch. With axes supplied, an
+    explicit spatial_rank must equal len(axes). Selected extents must be
+    >= 2. For factors beyond 2, 3, 5, 7 pass a disjoint auxiliary array
+    sized by device_fft_aux_shape with the same options. Inputs are read-only.
 
     C2C defaults to forward. R2C is forward, C2R inverse. Use lowercase
     transform and direction names. Forward uses a negative exponent.
     Both directions are unnormalized. Scale by the reciprocal spatial
-    volume once for a round trip. Use finite inputs. C2R requires conjugate
-    pairs at zero and, only for even N, N/2 on the last axis. The last
+    volume of the selected axes once for a round trip. Use finite inputs.
+    C2R requires conjugate pairs on the zero and (only for even N) N/2
+    planes of the last selected axis. Pair only over the other selected
+    axes, keeping all independent coordinates fixed. The last
     stored bin for odd N may be complex. Self-conjugate bins must be
     real. Other pairs allow 1e-5 (f32) or 1e-12 (f64) times the larger
     of one and the two component magnitudes, separately for real and imaginary.
-    Invalid boundary data produces NaNs for that batch member.
+    Invalid boundary data produces NaNs for that independent signal.
 
     Keep all arrays live through completion. Reuse workspace only in order.
     """
-    kernel, arrays, _, _ = prepare_device_fft(
-        src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary
+    kernel, arrays, _, _, _ = prepare_device_fft(
+        src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary, axes
     )
     kernel(*arrays.values())

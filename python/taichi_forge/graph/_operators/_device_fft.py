@@ -20,6 +20,7 @@ class DeviceFftNode(NativeGraphNode, FrozenNativeRecipeSource):
     output_scale: float
     spatial_rank: int = 1
     auxiliary: Optional[ScalarNdarray] = None
+    axes: Optional[tuple] = None
 
     def materialize(self):
         return self.compile()
@@ -29,13 +30,13 @@ class DeviceFftNode(NativeGraphNode, FrozenNativeRecipeSource):
             self,
             *prepare_device_fft(
                 self.src, self.dst, self.workspace, self.transform, self.direction, self.output_scale,
-                self.spatial_rank, self.auxiliary,
+                self.spatial_rank, self.auxiliary, self.axes,
             ),
         )
 
 
 class _DeviceFft(RetainedKernelExecutable):
-    def __init__(self, source, kernel, arrays, direction, scale):
+    def __init__(self, source, kernel, arrays, direction, scale, selected):
         super().__init__(
             source,
             arrays,
@@ -44,6 +45,7 @@ class _DeviceFft(RetainedKernelExecutable):
             resource_prefix="fixed_device_fft_",
             reason="retained_device_fft",
         )
+        self._axes = selected
         self._direction = direction
         self._scale = scale
 
@@ -54,6 +56,8 @@ class _DeviceFft(RetainedKernelExecutable):
     def graph_physical_plan_id(self):
         s = self._source
         path = "mixed-radix:v3" if s.auxiliary is None else f"bluestein:v1:{s.auxiliary.shape}"
+        if s.axes is not None:
+            path += f":axes={self._axes}"
         return (
             f"device-fft:{path}:{self._backend}:{s.workspace.dtype}:{s.spatial_rank}d:{s.workspace.shape}:"
             f"{s.transform}:{self._direction}:{self._scale.hex()}"
@@ -67,6 +71,7 @@ class _DeviceFft(RetainedKernelExecutable):
             workspace_shape=self._source.workspace.shape,
             auxiliary_shape=None if self._source.auxiliary is None else self._source.auxiliary.shape,
             spatial_rank=self._source.spatial_rank,
+            axes=self._axes,
             transform=self._source.transform,
             direction=self._direction,
             output_scale=self._scale,

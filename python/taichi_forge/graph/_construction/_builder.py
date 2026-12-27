@@ -572,13 +572,17 @@ class _GraphAssembly:
         return self
 
     def device_fft(
-        self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None,
+        self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None,
+        axes=None,
     ):
-        """Record linalg.device_fft with one to three spatial axes and an optional batch axis."""
+        """Record linalg.device_fft with the same ordered logical axes and workspace rules."""
         from taichi_forge.graph._operators._device_fft import DeviceFftNode
+        from taichi_forge.linalg._device_fft import _fft_rank
 
+        rank = _fft_rank(spatial_rank, axes)
+        selected = None if axes is None else tuple(axes)
         return self._append_native(
-            DeviceFftNode(src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary)
+            DeviceFftNode(src, dst, workspace, transform, direction, output_scale, rank, auxiliary, selected)
         )
 
     def device_csr_box_least_squares(
