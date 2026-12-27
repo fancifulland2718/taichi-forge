@@ -31,22 +31,49 @@ def prepare_batch_least_squares(
         shapes=shapes, states=states,
     )
     ports = tuple(arrays) + ("upstream_status" if upstream_status is not None else "states",)
+    options = BatchLeastSquaresOptions(*_fit_parameters(arrays, upstream_status, mu, atol))
+    return _solver(options), ports, arrays, options
+
+
+def _fit_parameters(arrays, upstream_status, mu, atol):
     rows, cols, capacity, dtype, slots = _layout(arrays, upstream_status)
     mu = _tolerance(mu, "mu", dtype)
     atol = _tolerance(atol, "atol", dtype)
     if mu <= 0 or atol <= 0:
         raise ValueError("mu and atol must round to positive normal values")
-    options = BatchLeastSquaresOptions(rows, cols, capacity, dtype, slots, mu, atol, upstream_status is not None)
-    return _solver(options), ports, arrays, options
+    return rows, cols, capacity, dtype, slots, mu, atol, upstream_status is not None
 
 
-@lru_cache(maxsize=128)
-def _solver(options):
+def _fit_operations(options):
+    """Validate a local CSR problem and rebuild the half-objective gradient from stored values."""
     rows, cols, capacity, dtype = options.rows, options.cols, options.capacity, options.dtype
-    index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(dtype, 1)
+    arithmetic = _arithmetic(dtype, rows, capacity)
+    nonfinite, invalid, product, add, _, _, accumulate, row, _ = arithmetic
     check = _batch_index_check(rows, capacity, cols)
-    nonfinite, invalid, product, add, ratio, _, accumulate, row, _ = _arithmetic(dtype, rows, capacity)
+
+    @ti.func
+    def validate(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
+        weights: ti.template(), limit: ti.template(), states: ti.template(), prior, slot, m, n,
+    ):
+        code = check(offsets, columns, states, prior, slot, m, n)
+        if code == 0:
+            if limit[slot] < 0:
+                code = 2
+            for j in range(states[2 * slot]):
+                value = values[slot * capacity + j]
+                if nonfinite(value):
+                    code = 2
+                elif invalid(value) and code == 0:
+                    code = 3
+            for i in range(m):
+                k = slot * rows + i
+                w = weights[k]
+                if nonfinite(w) or nonfinite(b[k]) or w < 0:
+                    code = 2
+                elif (invalid(w) or invalid(b[k])) and code == 0:
+                    code = 3
+        return code
 
     @ti.func
     def evaluate(
@@ -79,6 +106,17 @@ def _solver(options):
         for j in range(n):
             maximum = ti.max(maximum, ti.abs(gradient[start + j]))
         return maximum, bad
+
+    return validate, evaluate, arithmetic
+
+
+@lru_cache(maxsize=128)
+def _solver(options):
+    rows, cols, capacity, dtype = options.rows, options.cols, options.capacity, options.dtype
+    index = ti.types.ndarray(ti.i32, 1)
+    vector = ti.types.ndarray(dtype, 1)
+    validate, evaluate, arithmetic = _fit_operations(options)
+    _, _, product, _, ratio, _, accumulate, row, _ = arithmetic
 
     @ti.func
     def advance(
@@ -143,23 +181,7 @@ def _solver(options):
             prior = 0
             if ti.static(options.chained):
                 prior = upstream[slot]
-            code = check(offsets, columns, states, prior, slot, m, n)
-            if code == 0:
-                if limit[slot] < 0:
-                    code = 2
-                for j in range(states[2 * slot]):
-                    value = values[slot * capacity + j]
-                    if nonfinite(value):
-                        code = 2
-                    elif invalid(value) and code == 0:
-                        code = 3
-                for i in range(m):
-                    k = slot * rows + i
-                    w = weights[k]
-                    if nonfinite(w) or nonfinite(b[k]) or w < 0:
-                        code = 2
-                    elif (invalid(w) or invalid(b[k])) and code == 0:
-                        code = 3
+            code = validate(offsets, columns, values, b, weights, limit, states, prior, slot, m, n)
 
             for j in range(cols):
                 x[start + j] = dtype(0.0)

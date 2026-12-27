@@ -51,7 +51,8 @@ def _layout(arrays, upstream_status, *, transpose=False):
     sizes = dict(
         row_offsets=rows + slots, column_indices=entries, states=2 * slots, b=rows, weights=rows,
         x=rows if transpose else cols, out=cols if transpose else rows, gradient=cols, direction=cols,
-        residual=cols, initial=cols, workspace=4 * cols, limit=slots, status=slots, iterations=slots,
+        lower=cols, upper=cols, scale=cols, error=slots, residual=cols, initial=cols, workspace=4 * cols,
+        limit=slots, status=slots, iterations=slots,
         upstream_status=slots,
     )
     for name, size in sizes.items():

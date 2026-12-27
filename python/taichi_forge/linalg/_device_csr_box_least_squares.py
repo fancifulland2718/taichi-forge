@@ -56,11 +56,38 @@ def prepare_box_least_squares(
     return kernel, arrays, mu, atol
 
 
+def _box_optimality(dtype, nonfinite):
+    @ti.func
+    def optimality(
+        x: ti.template(), gradient: ti.template(), lower: ti.template(), upper: ti.template(), start, n,
+    ):
+        feasible = True
+        maximum = dtype(0.0)
+        for i in range(n):
+            j = start + i
+            if nonfinite(x[j]) or x[j] < lower[j] or x[j] > upper[j]:
+                feasible = False
+            # Check the gradient itself. A rounded projection step can be
+            # stationary while the free gradient is still large.
+            component = gradient[j]
+            if lower[j] == upper[j]:
+                component = dtype(0.0)
+            elif x[j] == lower[j]:
+                component = ti.min(component, dtype(0.0))
+            elif x[j] == upper[j]:
+                component = ti.max(component, dtype(0.0))
+            maximum = ti.max(maximum, ti.abs(component))
+        return feasible, maximum
+
+    return optimality
+
+
 @lru_cache(maxsize=128)
 def _box_solver(rows, cols, capacity, dtype, mu, atol, warm):
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
     validate, evaluate, _, nonfinite, flushed = _least_squares_ops(rows, cols, capacity, dtype, mu)
+    optimality = _box_optimality(dtype, nonfinite)
 
     @ti.func
     def diagonal(
@@ -88,25 +115,6 @@ def _box_solver(rows, cols, capacity, dtype, mu, atol, warm):
             if nonfinite(scale[j]) or scale[j] <= 0:
                 bad = True
         return bad
-
-    @ti.func
-    def optimality(x: ti.template(), gradient: ti.template(), lower: ti.template(), upper: ti.template()):
-        feasible = True
-        maximum = dtype(0.0)
-        for j in range(cols):
-            if nonfinite(x[j]) or x[j] < lower[j] or x[j] > upper[j]:
-                feasible = False
-            # Check the gradient itself. A rounded projection step can be
-            # stationary while the free gradient is still large.
-            component = gradient[j]
-            if lower[j] == upper[j]:
-                component = dtype(0.0)
-            elif x[j] == lower[j]:
-                component = ti.min(component, dtype(0.0))
-            elif x[j] == upper[j]:
-                component = ti.max(component, dtype(0.0))
-            maximum = ti.max(maximum, ti.abs(component))
-        return feasible, maximum
 
     @ti.func
     def solve(
@@ -147,7 +155,7 @@ def _box_solver(rows, cols, capacity, dtype, mu, atol, warm):
         # Test the projected seed first, including when the budget is zero.
         while code == 0:
             bad, unused = evaluate(offsets, columns, values, b, weights, x, gradient)
-            feasible, maximum = optimality(x, gradient, lower, upper)
+            feasible, maximum = optimality(x, gradient, lower, upper, 0, cols)
             if bad or not feasible:
                 code = 3
                 break

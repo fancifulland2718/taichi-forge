@@ -633,6 +633,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_batch_box_least_squares(
+        self, row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
+        limit, status, iterations, error, *, shapes, states, mu, atol=1e-5, initial=None, upstream_status=None,
+    ):
+        """Record independent box-constrained fits with optional projected initial values."""
+        from taichi_forge.graph._operators._device_csr_batch_box_least_squares import DeviceCSRBatchBoxLeastSquaresNode
+
+        return self._append_native(
+            DeviceCSRBatchBoxLeastSquaresNode(
+                row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
+                limit, status, iterations, error, shapes, states, mu, atol, initial, upstream_status,
+            )
+        )
+
     def device_csr_batch_least_squares(
         self, row_offsets, column_indices, values, b, weights, x, gradient, direction, limit, status, iterations,
         *, shapes, states, mu, atol=1e-5, upstream_status=None,
