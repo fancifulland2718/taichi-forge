@@ -5621,6 +5621,60 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Grouped radius neighbors on device
+
+Use `ti.geometry.device_radius` or `GraphBuilder.device_radius` with
+`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`.
+Each call rebuilds the nonperiodic CSR. Keep disjoint compact scalar ndarrays
+alive and unchanged while in flight. The plan fixes N > 0, D = 2 or 3, positive
+edge capacity C, cutoff and selection options.
+
+| Binding | Layout and meaning |
+| --- | --- |
+| positions | f32 (N,D), finite normal coordinates or zero |
+| groups, sources | i32 (N,) each, signed source IDs unique within each group |
+| radii | Optional f32 (N,), normal or zero in [0, radius/2] |
+| workspace | i32 of length `ti.geometry.device_radius_workspace_size(N, D)` = (3+D)N |
+| offsets, neighbors | i32 (N+1,) and (C,), original row indices |
+| extent, status | `ti.DeviceExtent(C)` and i32 (1,) |
+
+The f32 cutoff lies in [2⁻³⁰, 2³⁰]. Round it up to a power of two W for
+cell width. Require |floor(x/W)| < 2²⁹ on every axis. Each buffer fits
+signed 32-bit byte indexing. Test same-group distinct rows against the
+cutoff or current sum of radii. Coincident points remain distinct. Use
+`closed=False` for strict comparison or `unordered=True` to keep only
+the smaller signed ID's outgoing edge. Within a row, visit neighboring
+cells from −1 to +1 with x fastest, then increasing original row within
+a cell. Use only `neighbors[offsets[i]:offsets[i+1]]` for row i.
+
+CPU, CUDA and Vulkan require f64 and i64. Within 10⁻¹³ relative to the
+squared threshold, use integer squares on the W/2²⁹ lattice. Off-lattice
+differing coordinates, an off-lattice limit or an inexact radius sum
+in this band fail the entire call. Success gives status 0 and extent
+[count, 0], including [0, 0]. Invalid input (1), unresolved comparison
+(2) or insufficient capacity (3) gives [0, 1] and zero offsets. Unused
+neighbor entries are −1. Repair inputs and replay on the same binding.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_radius import buffers, build_graph
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, extent = buffers()
+a["weights"].fill(1)
+graph = build_graph(a, extent)
+bound = graph.bind({})
+```
+
+Upload positions, groups, sources, radii and two feature columns before
+each `graph.submit(bound).wait()`. The [example](../../python/taichi_forge/examples/graph/device_radius.py)
+passes the same extent and `upstream_status` to `device_csr_matmul`.
+Inspect `a["consumer"][0]` before reading `a["sums"]`. Upstream failure
+gives 5 and zero sums. Close the graph after the final wait. For AOT pass
+`source_bindings=a` including `extent.state` as `state` and declare both
+`spirv_has_float64` and `spirv_has_int64` on Vulkan. See [directory costs](../../benchmarks/geometry_radius.md#rebuild-and-consume-on-device)
+for the serial build and prefix and the quadratic worst case.
+
 ### Multi-column products with mutable CSR rows
 
 `ti.linalg.device_csr_matmul` computes Y = JX. Set `transpose=True` for JᵀX.

@@ -4624,6 +4624,51 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 设备端分组半径查邻
+
+`ti.geometry.device_radius` 和 `GraphBuilder.device_radius` 的参数均为
+`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`。
+每次执行都从当前数据重建非周期 CSR。计划固定点数 N > 0、维度 D 为 2 或 3、正边容量 C、截断半径与筛选选项。
+使用互不重叠的紧凑标量 ndarray，单个数组字节数须在有符号 32 位范围内。执行期间保持资源存活，外部不得改写。
+
+| 绑定 | 布局与含义 |
+| --- | --- |
+| positions | f32 (N,D)，坐标为有限正规数或零 |
+| groups、sources | 各 i32 (N,)，有符号源 ID 在组内唯一，跨组可复用 |
+| radii | 可选 f32 (N,)，在 [0, radius/2] 内的正规数或零 |
+| workspace | i32，长度为 `ti.geometry.device_radius_workspace_size(N, D)`，即 (3+D)N |
+| offsets、neighbors | i32 (N+1,) 和 (C,)，使用原输入行号 |
+| extent、status | `ti.DeviceExtent(C)` 和 i32 (1,) |
+
+f32 截断半径在 [2⁻³⁰, 2³⁰] 内。格宽 W 取不小于截断半径的最小二次幂，逐轴要求 |floor(x/W)| < 2²⁹。
+默认同组、有向、闭界、去自身，重合异点仍可相邻。传入 radii 后改用两球当前半径之和。
+`closed=False` 排除等距端点，`unordered=True` 只保留较小有符号源 ID 指向较大 ID 的边。
+每行按邻格偏移 −1 至 +1 遍历，x 轴变化最快，同格按输入行号升序。
+第 i 行只读 `neighbors[offsets[i]:offsets[i+1]]`。
+
+CPU、CUDA、Vulkan 均要求 f64 和 i64。平方距离在阈值平方的 10⁻¹³ 相对临界带内时，改用 W/2²⁹ 格点上的整数平方比较。
+此时若不同的坐标分量或阈值不在格点上，或两半径求和不精确，整次查询失败。
+成功时状态为 0，extent 为 [边数, 0]，允许 [0, 0]。输入非法为 1，临界值无法判定为 2，容量不足为 3。
+失败时 extent 为 [0, 1]，偏移全部归零。无效邻居槽统一置 −1。修复后可复用绑定。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_radius import buffers, build_graph
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, extent = buffers()
+a["weights"].fill(1)
+graph = build_graph(a, extent)
+bound = graph.bind({})
+```
+
+每帧更新坐标、组、源 ID、半径和两列特征后，执行 `graph.submit(bound).wait()`。
+[示例](../../python/taichi_forge/examples/graph/device_radius.py) 将同一 extent 和上游状态直接交给
+`device_csr_matmul`。先查 `a["consumer"][0]` 再读 `a["sums"]`，上游失败时消费状态为 5，两列清零。
+最后一次等待结束后关闭图。AOT 用 `source_bindings=a`，其中 `state` 对应 `extent.state`。
+Vulkan 导出须声明 `spirv_has_float64` 和 `spirv_has_int64`。建表和前缀在设备端串行执行，
+密集或哈希冲突时工作量最坏为 O(N²)，详见[空间索引开销](../../benchmarks/geometry_radius.md#rebuild-and-consume-on-device)。
+
 ### 可变 CSR 的多列正向与转置乘法
 
 `ti.linalg.device_csr_matmul` 计算 Y = JX，设置 `transpose=True` 则计算 JᵀX。

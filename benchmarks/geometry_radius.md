@@ -92,6 +92,35 @@ print(m.cache())          # 6 directed neighbors
   Longer buckets are traversed again without truncation. CPU, 2D and
   smaller block limits retain the serial traversal per center.
 
+## Rebuild and consume on device
+
+For a fixed number of moving points, use [device_radius](../python/taichi_forge/examples/graph/device_radius.py)
+to rebuild from compact device arrays on every call or replay. Keep the
+same bindings while changing point order, positions, groups, IDs or radii.
+Reordering also requires reordering the feature rows. A unit weight per
+edge slot makes the following CSR block product a neighbor sum. In the
+example, moving one point from 0.75 to 0.8125 leaves every cell unchanged
+but removes one closed sphere pair. The sum at source 4 changes from
+(6, 8) to (6, 7). No host count separates search from consumption.
+
+The single writer checks group-local ID uniqueness in a chained hash table,
+then reuses its 2N heads and N links to index the current cells. The other
+D×N integers store exact cell coordinates. Each row counts matches over
+9 or 27 cells. A serial device prefix checks each addition against remaining
+capacity before the parallel fill repeats the same predicate. The final pass
+clears unused slots. Storage is O(N + C) for edge capacity C, independent of
+coordinate span. Dense cells or long collision chains can still cost O(N²)
+work. The directed maximum is N(N−1), halved for unique pairs. Use small
+bounded problems until build and prefix costs have been measured at scale.
+
+When testing subnormal rejection, check the actual input bits. In one
+process with fast math enabled, assigning `2.0**-140` to a NumPy f32 element
+already produced zero before upload. Setting `x.view(np.uint32)[0, 0] = 512`
+instead preserved those bits through upload and produced status 1 on CPU,
+CUDA and Vulkan. The origin of the host rounding mode is unconfirmed.
+Recheck at the conversion boundary if floating-point environment handling
+changes. A zero received by the kernel is a legal coordinate.
+
 ## Consume and confirm the count together
 
 If the consumer can use preallocated output, pass a zero-argument callable
