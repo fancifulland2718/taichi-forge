@@ -27,8 +27,11 @@ class SolveOptions:
     slots: int = 0
 
 
-def _check_method(method, preconditioner):
-    if not isinstance(method, str) or method not in ("cg", "bicgstab"):
+def _check_method(method, preconditioner, *, allow_minres=False):
+    methods = ("cg", "bicgstab", "minres") if allow_minres else ("cg", "bicgstab")
+    if not isinstance(method, str) or method not in methods:
+        if allow_minres:
+            raise ValueError("method must be 'cg', 'bicgstab' or 'minres'")
         raise ValueError("method must be 'cg' or 'bicgstab'")
     if preconditioner is not None and (
         not isinstance(preconditioner, str) or preconditioner != "jacobi" or method != "cg"
@@ -63,7 +66,7 @@ def prepare_solve(
         raise TaichiRuntimeError("Device CSR solve requires CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("extent must be a DeviceExtent")
-    _check_method(method, preconditioner)
+    _check_method(method, preconditioner, allow_minres=True)
     arrays = dict(
         row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
         residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations,
@@ -108,7 +111,9 @@ def device_csr_solve(
     Use CG only for a fully stored symmetric positive definite operator.
     Optional 'jacobi' uses the sum of each row's diagonal contributions.
     Use method='bicgstab' without preconditioning for nonsymmetric systems.
-    Both allow unsorted repeated columns. Start at zero or a separate initial.
+    Use method='minres' for real symmetric nonsingular systems, including
+    indefinite matrices, without preconditioning. Symmetry is not tested.
+    All allow unsorted repeated columns. Start at zero or a separate initial.
 
     Supply disjoint rank-one scalar ndarrays. CSR indices, limit, status,
     iterations and optional upstream_status use i32. The latter four each
@@ -119,7 +124,8 @@ def device_csr_solve(
     Status 0 requires ||b - A x||_2 <= max(atol, rtol * ||b||_2) for the
     stored x. Status 1 retains x and its true residual on budget exhaustion.
     Codes 2 (bad input), 3 (numerical breakdown), 4 (invalid or overflowing
-    extent) and 5 (upstream failure) clear both outputs. iterations counts
+    extent), 5 (upstream failure) and 6 (MINRES cannot continue) clear
+    both outputs. A zero MINRES update can be valid. iterations counts
     finished updates, including a converged BiCGSTAB alpha step. Pass status
     to device_csr_matvec as upstream_status to accept only converged results.
     """

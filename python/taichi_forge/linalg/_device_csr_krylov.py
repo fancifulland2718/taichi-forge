@@ -5,6 +5,7 @@ from functools import lru_cache
 import taichi_forge as ti
 from taichi_forge.algorithms._operations._device_sparse import sparse_float_checks
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
+from taichi_forge.linalg._device_csr_minres import minres_iteration
 
 
 def _batch_index_check(rows, capacity, cols):
@@ -143,7 +144,9 @@ def solve_kernel(options):
     jacobi = options.preconditioner == "jacobi"
     index_error = _csr_index_check(order, order, capacity)
     check_slot = _batch_index_check(order, capacity, order)
-    nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = _arithmetic(dtype, order, capacity)
+    arithmetic = _arithmetic(dtype, order, capacity)
+    nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
+    minres = minres_iteration(dtype, order, arithmetic) if options.method == "minres" else None
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
 
@@ -382,10 +385,21 @@ def solve_kernel(options):
         w: vector, limit: index, status: index, iterations: index, state: index, initial: vector, upstream: index,
     ):
         for slot in range(1):
-            iterate(
-                offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                state, initial, upstream, slot, order,
-            )
+            if ti.static(options.method == "minres"):
+                code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, order)
+                steps = 0
+                if code == 0:
+                    steps, code = minres(offsets, columns, values, b, x, residual, w, limit[0], tol)
+                if code >= 2:
+                    for i in range(order):
+                        x[i] = dtype(0.0)
+                        residual[i] = dtype(0.0)
+                status[0], iterations[0] = code, steps
+            else:
+                iterate(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, slot, order,
+                )
 
     @ti.kernel
     def solve_batch(
