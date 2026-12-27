@@ -44,11 +44,9 @@ def _fit_parameters(arrays, upstream_status, mu, atol):
     return rows, cols, capacity, dtype, slots, mu, atol, upstream_status is not None
 
 
-def _fit_operations(options):
-    """Validate a local CSR problem and rebuild the half-objective gradient from stored values."""
-    rows, cols, capacity, dtype = options.rows, options.cols, options.capacity, options.dtype
-    arithmetic = _arithmetic(dtype, rows, capacity)
-    nonfinite, invalid, product, add, _, _, accumulate, row, _ = arithmetic
+def _fit_validation(options, arithmetic):
+    rows, cols, capacity = options.rows, options.cols, options.capacity
+    nonfinite, invalid = arithmetic[:2]
     check = _batch_index_check(rows, capacity, cols)
 
     @ti.func
@@ -74,6 +72,16 @@ def _fit_operations(options):
                 elif (invalid(w) or invalid(b[k])) and code == 0:
                     code = 3
         return code
+
+    return validate
+
+
+def _fit_operations(options):
+    """Validate a local CSR problem and rebuild the half-objective gradient from stored values."""
+    rows, cols, capacity, dtype = options.rows, options.cols, options.capacity, options.dtype
+    arithmetic = _arithmetic(dtype, rows, capacity)
+    _, _, product, add, _, _, accumulate, row, _ = arithmetic
+    validate = _fit_validation(options, arithmetic)
 
     @ti.func
     def evaluate(

@@ -801,6 +801,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_min_norm(
+        self, row_offsets, column_indices, values, b, weights, x, scratch, metrics, limit, status, iterations,
+        *, shapes, states, rtol=None, upstream_status=None,
+    ):
+        """Record undamped weighted minimum-norm fits over dynamic rectangular slots."""
+        from taichi_forge.graph._operators._device_csr_min_norm import DeviceCSRMinNormNode
+
+        return self._append_native(
+            DeviceCSRMinNormNode(
+                row_offsets, column_indices, values, b, weights, x, scratch, metrics, limit, status, iterations,
+                shapes, states, rtol, upstream_status,
+            )
+        )
+
     def device_csr_batch_least_squares(
         self, row_offsets, column_indices, values, b, weights, x, gradient, direction, limit, status, iterations,
         *, shapes, states, mu, atol=1e-5, upstream_status=None,
