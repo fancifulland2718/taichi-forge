@@ -571,6 +571,18 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_cholesky_factor(self, a, factor, factor_status):
+        """Record linalg.device_cholesky_factor on retained arrays."""
+        from taichi_forge.graph._operators._device_cholesky import DeviceCholeskyFactorNode
+
+        return self._append_native(DeviceCholeskyFactorNode(a, factor, factor_status))
+
+    def device_cholesky_solve(self, factor, factor_status, rhs, out, status):
+        """Record linalg.device_cholesky_solve without refactoring the matrix."""
+        from taichi_forge.graph._operators._device_cholesky import DeviceCholeskySolveNode
+
+        return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
+
     def device_matmul(self, a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0):
         """Record linalg.device_matmul with fixed storage and coefficients."""
         from taichi_forge.graph._operators._device_matmul import DeviceMatmulNode
