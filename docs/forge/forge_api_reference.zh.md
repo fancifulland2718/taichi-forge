@@ -4624,6 +4624,68 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 可变 CSR 的多列正向与转置乘法
+
+`ti.linalg.device_csr_matmul` 计算 Y = JX，设置 `transpose=True` 则计算 JᵀX。
+矩形 J 有 M 行 N 列，稠密输入和输出分别用 (N,K) 与 (M,K)，转置时交换。
+单列仍保留 K=1。使用分离的紧凑标量 ndarray，按行存储。所有列共用 CSR。
+每次提交重新读取设备上的系数、列号、偏移、载荷和有效计数。
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+
+def put(data, dtype):
+    host = np.array(data, np.int32 if dtype == ti.i32 else np.float64)
+    buf = ti.ndarray(dtype, host.shape)
+    buf.from_numpy(host)
+    return buf
+
+csr = (put([0, 2, 2, 4, 4], ti.i32), put([0, 2, 1, 2], ti.i32),
+       put([2, -1, 3, 1], ti.f64))
+nnz = ti.DeviceExtent(4)
+nnz.set(4)
+x = put([[1, 2], [-2, 1], [3, -1]], ti.f64)
+y, z = ti.ndarray(ti.f64, (4, 2)), ti.ndarray(ti.f64, (3, 2))
+sy, sz = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_matmul(*csr, x, y, sy, extent=nnz)
+ti.linalg.device_csr_matmul(*csr, y, z, sz, extent=nnz, transpose=True, upstream_status=sy)
+ti.sync()
+assert sz[0] == 0
+np.testing.assert_array_equal(z.to_numpy(), [[-2, 10], [-9, 6], [-2, -3]])
+```
+
+单矩阵沿用 `device_csr_matvec` 的检查。传入 i32 行偏移 (M+1 个)、同容量的 i32 列号和实数值、
+长度 1 的 i32 状态以及容量匹配的 `DeviceExtent`。只读有效前缀和实际参与乘法的载荷。
+状态 0 成功，1 表示计数或溢出标志异常，2 表示行偏移错误，3 表示列号越界，
+4 表示操作数、乘积或累加出现非有限值，5 表示上游状态非零。
+
+`ti.linalg.device_csr_batch_matmul(*csr, x, out, status, shapes=shapes, states=states,
+transpose=False, upstream_status=None)` 使用 `device_csr_batch_matvec` 的分槽协议。
+P 个槽各有本地行偏移 (M+1 个) 和等容量的列号与值，按槽平铺。稠密块为 (P,N,K) 和
+(P,M,K)，转置时交换。每槽存一对 i32 有效行列数和一对 i32 计数与溢出标志。
+方阵也可改传 `orders`，每槽一个阶数。状态及可选上游状态各为 P 个 i32。
+
+- (0,0) 或阶数 0 停用该槽，返回 6。活动槽先检查上游状态，非零返回 5。
+  计数或溢出标志错误返回 4，维度、偏移、列号错误或活动输入非有限返回 2。
+  分槽模式检查全部活动稠密输入，包括没有关联条目的坐标。次正规输入或乘加异常返回 3。
+- 两个入口都先验证索引再间接寻址。行偏移从 0 单调非降至有效计数，列号从 0 开始。
+  每项都贡献一次，含重复项和显式零。转置时按 CSR 行及存储顺序累加指向同一列的贡献。
+  允许有效计数为零。空行、转置中的空列以及所有输出尾部写零。输入尾部忽略。
+  非零状态清零所在系统的全部输出列。修复输入后可沿用绑定。
+- `GraphBuilder` 提供同名方法。用 `upstream_status` 串联装配及两次乘法。
+  导出时在 `source_bindings` 中命名使用的数组，包括单矩阵的 `extent.state`。
+  保持数组存活直到提交完成，依赖同一存储的更新按序执行。
+
+CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan f64 需要
+`shaderFloat64` 和 `shaderInt64`。每个数组最多 2³¹−1 字节，还须满足设备限制。
+固定维度上界、列数和每槽容量均为正。每次乘法一次派发，每槽一个线程，无额外外部工作区。
+每槽工作量上界为 O((M+N+nnz)K)，适合有界的小系统。无自动微分。
+运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
+可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
+
 ### 将乱序 COO 贡献装配为动态 CSR
 
 CPU、CUDA 和 Vulkan 支持从设备上的行号、列号和数值直接装配。输入无需排序或提供

@@ -301,6 +301,23 @@ Dense Field 专属编译扩展、prewarm 与静态 binding 权衡见
 optimizer 配置不是应用级同步机制。异步仿真/渲染仍需 snapshot、slot、fence 或其他明确
 的 producer-consumer ownership 协议。
 
+### 测试次正规数运算前先核对存储位型
+
+初始化所测后端后，用 NumPy（`np`）比较两条输入路径。
+
+```python
+x = ti.ndarray(ti.f32, 1)
+x[0] = 2.0**-130
+print(x.to_numpy().view(np.uint32)[0])
+x.from_numpy(np.array([1 << 19], np.uint32).view(np.float32))
+print(x.to_numpy().view(np.uint32)[0])
+```
+
+在 CPU、CUDA 和 Vulkan 的小例中，标量赋值后读到 0，按位型上传后读到 524288。
+差异在输入准备或传输阶段已出现。具体转换环节未定位，不能推断所有配置都会如此。
+验证求解器的数值保护时先核实输入位型。共享标量转换涉及其他调用的兼容性，
+暂保留现有语义。当转换路径或浮点环境改变时复查此例。
+
 ## 测量协议
 
 冷编译使用 fresh process；稳态运行使用独立 warm process 或 warm iterations。记录源码

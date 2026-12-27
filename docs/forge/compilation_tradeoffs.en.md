@@ -395,6 +395,25 @@ An optimizer setting is not an application-level synchronization mechanism.
 Async simulation/rendering still needs snapshot, slot, fence, or another clear
 producer-consumer ownership protocol.
 
+### Check the stored bits before testing subnormal arithmetic
+
+After initializing the target backend, compare the two input paths using NumPy as `np`.
+
+```python
+x = ti.ndarray(ti.f32, 1)
+x[0] = 2.0**-130
+print(x.to_numpy().view(np.uint32)[0])
+x.from_numpy(np.array([1 << 19], np.uint32).view(np.float32))
+print(x.to_numpy().view(np.uint32)[0])
+```
+
+A small input check on CPU, CUDA and Vulkan read back 0 after scalar assignment
+and 524288 after the bit-preserving upload. This isolates the difference to input
+preparation or transfer. It does not identify the conversion step or establish a
+general backend rule. Use verified input bits to test solver guards. Changes to
+shared scalar conversion need separate compatibility checks. Repeat this probe
+when that path or the floating-point environment changes.
+
 ## Measurement protocol
 
 Use fresh processes for cold samples and separate warm processes or iterations

@@ -5621,6 +5621,77 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Multi-column products with mutable CSR rows
+
+`ti.linalg.device_csr_matmul` computes Y = JX. Set `transpose=True` for JᵀX.
+For J of size M by N, use row-major (N,K) input and (M,K) output and swap these
+shapes for transpose. Keep K=1 for one column. Use disjoint compact scalar ndarrays.
+All columns share one CSR structure. Each submission reads current device values,
+column indices, row offsets, loads and active counts.
+
+```python
+import numpy as np
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+
+def put(data, dtype):
+    host = np.array(data, np.int32 if dtype == ti.i32 else np.float64)
+    buf = ti.ndarray(dtype, host.shape)
+    buf.from_numpy(host)
+    return buf
+
+csr = (put([0, 2, 2, 4, 4], ti.i32), put([0, 2, 1, 2], ti.i32),
+       put([2, -1, 3, 1], ti.f64))
+nnz = ti.DeviceExtent(4)
+nnz.set(4)
+x = put([[1, 2], [-2, 1], [3, -1]], ti.f64)
+y, z = ti.ndarray(ti.f64, (4, 2)), ti.ndarray(ti.f64, (3, 2))
+sy, sz = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+ti.linalg.device_csr_matmul(*csr, x, y, sy, extent=nnz)
+ti.linalg.device_csr_matmul(*csr, y, z, sz, extent=nnz, transpose=True, upstream_status=sy)
+ti.sync()
+assert sz[0] == 0
+np.testing.assert_array_equal(z.to_numpy(), [[-2, 10], [-9, 6], [-2, -3]])
+```
+
+Single matrices use the checks of `device_csr_matvec`. Supply M+1 i32 offsets, equal-capacity
+i32 column indices and real values, a one-element i32 status and a matching `DeviceExtent`.
+Only the active prefix and participating loads are read. Status 0 means success, 1 indicates
+a bad count or overflow flag, 2 invalid offsets, 3 a column out of range, 4 a nonfinite
+operand, product or sum, and 5 a nonzero upstream status.
+
+`ti.linalg.device_csr_batch_matmul(*csr, x, out, status, shapes=shapes, states=states,
+transpose=False, upstream_status=None)` uses the slot layout of `device_csr_batch_matvec`.
+Each of P slots owns M+1 local offsets and equal capacity for columns and values in flat buffers.
+Dense bounds are (P,N,K) and (P,M,K), swapped for transpose. Supply interleaved i32 pairs
+for active (rows, cols) and (count, overflow) per slot. For square bounds you can replace
+`shapes` with `orders`, one active order per slot. Status and optional upstream status
+each contain P i32 entries.
+
+- Shape (0,0) or order 0 disables a slot with code 6. Active slots first reject nonzero
+  upstream status with 5. Invalid count or overflow gives 4. Invalid dimensions, offsets,
+  columns or nonfinite active inputs give 2. Batch mode checks the entire active load block,
+  even coordinates without entries. Subnormal inputs or arithmetic failure give 3.
+- Both operations validate indices before indirect access. Offsets start at zero and increase
+  monotonically, allowing ties, to the active count. Columns are zero-based. Each stored entry
+  contributes once, including repeats and explicit zeros. Transpose accumulates contributions
+  to a common column in CSR row and storage order. The active count may be zero.
+  Empty rows, empty transpose destinations and output tails are zeroed. Input tails are ignored.
+  Failure clears all output columns of that system. Repair inputs and submit the same binding.
+- Use matching methods on `GraphBuilder` and pass `upstream_status` between assembly, forward
+  and transpose products. Name the arrays used by each plan in `source_bindings`, including
+  `extent.state` for single matrices. Keep arrays alive until completion and sequence updates.
+
+CPU, CUDA and Vulkan use a common f32 or f64 for data and arithmetic. Vulkan f64 requires
+`shaderFloat64` and `shaderInt64`. Each array must fit in 2³¹−1 bytes and within device limits.
+Use positive dimension bounds, column count and slot capacity. Each product uses one dispatch,
+one worker per slot and no extra external workspace. Per-slot work is bounded by O((M+N+nnz)K).
+Use small bounded systems. Automatic differentiation is unsupported.
+Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
+to export COO assembly, dense projection and both products. Export separately for each backend.
+Use `--eager` in place of the archive option for direct calls.
+
 ### Assemble unordered COO contributions into mutable CSR
 
 On CPU, CUDA and Vulkan, supply device arrays of row indices, column indices
