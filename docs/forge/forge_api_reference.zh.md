@@ -1259,9 +1259,9 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 
 ### 一维批量 FFT 与实信号周期滤波
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None)`
 和 `ti.graph.GraphBuilder.device_fft` 使用相同参数。在当前 CPU、CUDA 或 Vulkan
-设备上执行混合基快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
+设备上执行快速傅里叶变换，不需要 cuFFT 或 VkFFT。原有 `record_fft`、
 `CufftPlan1D` 和 `VulkanFftPlan` 仍按各自的约定工作。
 
 ```python
@@ -1293,12 +1293,12 @@ print(bins.to_numpy()[-1], y.to_numpy())
 | `r2c` | 仅 `forward` | (N,) | (N//2+1, 2) |
 | `c2r` | 仅 `inverse` | (N//2+1, 2) | (N,) |
 
-* N 须不小于 2，质因子只能是 2、3、5、7，允许重复。其他长度报错。
+* N 须不小于 2。若含 2、3、5、7 以外的质因子，按下节说明提供辅助数组。
   workspace 为 (N, 2)。批量处理时三个数组都加上
   相同的正批次维 B，例如实数输入 (B, N)，全谱工作区 (B, N, 2)。各批独立。
   使用互不重叠的紧凑标量 ndarray，三者均用 f32 或均用 f64。复数对先实部后虚部。
   工作区占 8BN（f32）或 16BN（f64）字节，限制在有符号 32 位字节范围内。
-  不会自动补齐或截断。
+  外部变换保持原周期。
 * 输入须有限。实信号的负频率由正频率共轭得到。DC 自共轭。
   只有偶数 N 才有自共轭的 Nyquist 频点 N/2。这些点的虚部须为零，否则
   C2R 对应批次的输出全为 NaN。奇数长度最后一个频点可以有非零虚部。
@@ -1319,12 +1319,44 @@ Vulkan 的执行统计可能显示 `ordinary_fallback`，此时用户内核仍�
 执行。若改变分段或单次派发录制策略，可用上面的示例重新检查 paths。
 本接口无需改变全局录制策略。
 
+### 含大质因子轴长的周期 FFT
+
+一至三维的 C2C、R2C 和 C2R 可在存储上限内使用任意不小于 2 的整数轴长。
+先把全尺寸复数工作区的形状传给 `ti.linalg.device_fft_aux_shape`，包括批次轴（若有）和末尾的 2。
+只含质因子 2、3、5、7 的空间轴继续用混合基算法。全部轴都适用时返回 `None`，原调用无需改动。
+否则按返回形状额外分配同精度、独立的 `auxiliary`。普通调用与 GraphBuilder 的参数相同。
+
+```python
+shape = (2, 17, 19, 2)
+work = ti.ndarray(ti.f64, shape)
+extra = ti.linalg.device_fft_aux_shape(shape, spatial_rank=2, dtype=ti.f64)
+aux = ti.ndarray(ti.f64, extra)  # (2496, 2)
+x, y = (ti.ndarray(ti.f64, shape[:-1]) for _ in range(2))
+bins = ti.ndarray(ti.f64, (2, 17, 10, 2))
+options = dict(workspace=work, auxiliary=aux, spatial_rank=2)
+ti.linalg.device_fft(x, bins, transform="r2c", **options)
+ti.linalg.device_fft(bins, y, transform="c2r", output_scale=1 / 323, **options)
+```
+
+含其他质因子的轴使用 Bluestein 算法。对长度 N 的这种轴，令 M 为不小于 2N−1 的最小二次幂，
+L 为包含批次在内的总点数除以 N。每轴用 (L+1)M 个复数，含一行共享的卷积核。
+多个轴顺序复用最大容量，辅助数组形状为 (max((L+1)M), 2)，每个复数占 8 或 16 字节。
+形状查询的 dtype 默认 f32，请传入实际精度。每个数组分别受 2³¹−1 字节和设备资源限制。
+准备阶段拒绝缺失、多余、错形、混用精度或重叠的存储。导出时也要在 `source_bindings` 中命名辅助数组。
+按依赖顺序复用工作区，并发执行时各备一套。
+
+每个这样的轴在设备上构造相位并做 O((L+1)M log M) 的蝶形运算，按级生成 O(log M) 个并行循环。
+内部卷积独立归一化，频点和半谱边界仍按 N 定义。两批 17×19 实数信号往返仅乘一次 1/323。
+运行 `python -m taichi_forge.examples.graph.device_fft_general --arch vulkan --archive periodic.tcm`
+可导出并执行计划 `periodic`。示例将 (16,18) 的脉冲沿两轴各平移一格后加回原信号，
+原点的值等于增益。默认 f64，可加 `--dtype f32` 或用 `--eager` 替换归档选项。
+
 ### 平面与体网格的多维 FFT
 
 `ti.linalg.device_fft` 和 `GraphBuilder.device_fft` 都接受 `spatial_rank`。
 默认 1 沿用上述一维布局。对同一个 (4, 8) 实数数组，默认执行四次长度为 8
 的变换，指定 2 才执行一次二维变换。用 3 选择三维变换。各空间轴独立分解，
-每轴长度均须不小于 2，质因子限于 2、3、5、7。仍可在全部数组前加一个批次轴。
+每轴长度均须不小于 2。可在输入、输出和全谱工作区前加一个批次轴，辅助容量按整批计算。
 
 ```python
 import numpy as np

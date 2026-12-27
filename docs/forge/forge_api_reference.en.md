@@ -1562,9 +1562,9 @@ Measure the complete rendering/query-consumer window rather than assuming a spee
 
 ### Batched 1D FFT and circular filtering
 
-`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1)`
+`ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None)`
 and `ti.graph.GraphBuilder.device_fft` take the same arguments. They run a
-mixed-radix FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
+portable FFT on the current CPU, CUDA or Vulkan device without requiring cuFFT
 or VkFFT. The existing `record_fft`, `CufftPlan1D` and `VulkanFftPlan` APIs keep
 their own contracts and provider selection.
 
@@ -1600,13 +1600,13 @@ For a round trip, scale one direction by 1/N.
 | `r2c` | `forward` only | (N,) | (N//2+1, 2) |
 | `c2r` | `inverse` only | (N//2+1, 2) | (N,) |
 
-* Use N >= 2 with prime factors drawn from 2, 3, 5 and 7, including repeats.
-  Other lengths raise an error. Use workspace of shape (N, 2). For independent
+* Use N >= 2. For factors beyond 2, 3, 5 and 7 provide the auxiliary array described below.
+  Use workspace of shape (N, 2). For independent
   batches, prepend the same positive B to all three shapes, e.g. real input
   (B, N) and workspace (B, N, 2). Supply disjoint compact scalar ndarrays,
   all f32 or all f64. Pairs store the real component first. Workspace occupies
   8BN (f32) or 16BN (f64) bytes within the signed 32-bit byte range.
-  The transform never pads or truncates.
+  The external period stays unchanged.
 * Use finite inputs. For real signals, negative frequencies are the conjugates
   of positive frequencies. DC is self-conjugate. Only even N has a
   self-conjugate Nyquist bin at N/2. A nonzero imaginary part at either
@@ -1631,14 +1631,51 @@ statistics can show `ordinary_fallback` for these segments. The kernels still
 execute on Vulkan, so the example needs no global recording policy change.
 Recheck the printed paths if segmentation or single-dispatch recording changes.
 
+### Periodic FFTs with large prime factors
+
+For C2C, R2C and C2R in one to three dimensions, each spatial axis may have any integer length
+of at least two within the storage limits. Pass the full complex workspace shape to
+`ti.linalg.device_fft_aux_shape`, including the optional batch and trailing pair.
+Axes with only the prime factors 2, 3, 5 and 7 keep their mixed-radix stages. If this covers
+all axes the query returns `None` and existing calls are unchanged. Otherwise allocate a disjoint
+`auxiliary` array of the returned shape in the same precision. GraphBuilder takes the same arguments.
+
+```python
+shape = (2, 17, 19, 2)
+work = ti.ndarray(ti.f64, shape)
+extra = ti.linalg.device_fft_aux_shape(shape, spatial_rank=2, dtype=ti.f64)
+aux = ti.ndarray(ti.f64, extra)  # (2496, 2)
+x, y = (ti.ndarray(ti.f64, shape[:-1]) for _ in range(2))
+bins = ti.ndarray(ti.f64, (2, 17, 10, 2))
+options = dict(workspace=work, auxiliary=aux, spatial_rank=2)
+ti.linalg.device_fft(x, bins, transform="r2c", **options)
+ti.linalg.device_fft(bins, y, transform="c2r", output_scale=1 / 323, **options)
+```
+
+Other axes use Bluestein's algorithm. For each such axis of length N, let M be the smallest power
+of two at least 2N−1 and L the total point count including batches divided by N. The axis uses
+(L+1)M complex pairs, including one shared convolution kernel row. Sequential axes reuse the same
+allocation of shape (max((L+1)M), 2). Each pair takes 8 or 16 bytes. Pass the actual dtype to
+the shape query (default f32). Each array must fit within 2³¹−1 bytes and device limits.
+Missing, unnecessary, mismatched or aliased storage fails preparation. Include the extra array
+in AOT `source_bindings`. Use separate scratch for concurrent runs.
+
+Each such axis generates its phases on the device and uses O((L+1)M log M) work in O(log M)
+parallel loops. Internal convolution normalization leaves the original N frequency grid and
+half-spectrum boundaries intact. A round trip for two 17 by 19 planes needs just one factor of 1/323.
+Run `python -m taichi_forge.examples.graph.device_fft_general --arch vulkan --archive periodic.tcm`
+to export and execute plan `periodic`. Adding a scaled one-cell shift along both axes to a pulse
+at (16,18) yields the gain at the origin. The example defaults to f64. Add `--dtype f32` or
+replace the archive option with `--eager`.
+
 ### Multidimensional FFTs for planes and volumes
 
 Both `ti.linalg.device_fft` and `GraphBuilder.device_fft` accept `spatial_rank`.
 The default 1 preserves the 1D layouts above. For a real array of shape (4, 8)
 it computes four independent length-8 transforms. Select 2 for a single 2D
 transform, or 3 for volume data. Each spatial axis has its own butterfly stages.
-Its length must be >= 2 with prime factors drawn from 2, 3, 5 and 7. A leading
-batch axis is allowed on all arrays.
+Its length must be >= 2. An optional batch axis precedes the signal and full
+workspace dimensions. Size auxiliary storage for the whole batch.
 
 ```python
 import numpy as np
