@@ -1560,6 +1560,60 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Symmetric eigensystems and modal projection
+
+Solve A Q = Q Λ or K Q = M Q Λ for small real dense matrices. The complete
+column basis includes zero modes. Eigenvalues are signed and sorted in ascending
+order. The generalized call below overwrites the standard result. GraphBuilder
+offers the same methods.
+
+```python
+modes = values, q, dual, eig_status
+ti.linalg.device_eigh(a, *modes)  # M = I
+ti.linalg.device_cholesky_factor(m, L, metric_status)
+ti.linalg.device_eigh(k, *modes, metric_factor=L, metric_status=metric_status)
+ti.linalg.device_modal_project(*modes, x, y, status, lower=1.5)
+```
+
+- Use disjoint compact scalar ndarrays. All square matrices including L, Q and
+  dual have shape (N,N), values has shape (N,), and X and Y have shape (N,R).
+  Add a common leading batch dimension P if needed. Use positive dimensions and
+  at most 2³¹−1 bytes per array. Each i32 status has shape (1,) or (P,) in a batch.
+  Use one precision, f32 or f64, on CPU, CUDA or Vulkan. Vulkan doubles need
+  shaderFloat64 and shaderInt64, including both capabilities at export.
+  No autodiff. Keep bindings alive and free of concurrent writes until completion.
+- Only the lower triangles of A, K and M define the symmetric inputs. K may be
+  indefinite or singular. Factor the positive definite M = L Lᵀ whenever it changes.
+  Reuse L and its status for new K. Two triangular solves form C = L⁻¹ K L⁻ᵀ.
+  For its orthogonal eigenbasis U, solve Lᵀ Q = U and return dual = M Q = L U.
+  For a standard problem C = A and dual = Q.
+- One work item runs cyclic Jacobi per system for up to `max_sweeps` passes
+  (positive i32, default 32). Rotate entries larger in magnitude than twice
+  machine epsilon times the initial maximum absolute entry of C. Stop after a
+  rotation-free sweep. Any off-diagonal still above threshold after the last
+  pass fails convergence. Also require entrywise error in Qᵀ dual against
+  identity at most min(0.01, 64Nε). The 2N²+N output scalars include dual as
+  scratch. A retained metric factor takes N² more. Projection writes directly to Y.
+- For new X read just the four matched mode outputs and X. Return Y = Qᵣ dualᵣᵀ X
+  for eigenvalues in `[lower, upper)`. Each optional bound defaults to None
+  (unbounded). Use zero or a finite normal value with lower strictly below upper
+  after rounding. Bounds and sweep limit are fixed in their respective plans.
+  Place bounds in spectral gaps. Compare subspaces for repeated eigenvalues,
+  allowing arbitrary signs and rotations.
+- Check all relevant statuses per system for zero before consumption. Eigensystem
+  errors clear values and both bases. Codes are 1 for nonconvergence, −1 for
+  numerical failure and −2 for unusable metric. Projection errors clear Y, with
+  −1 for numerical failure or −2 for unusable modes. Checks cannot establish
+  provenance of supplied factors, modes and statuses. Ill-conditioned metrics
+  and extreme scales can lose accuracy or overflow. Subnormal arithmetic and
+  resolution of tiny spectral gaps are not guaranteed.
+
+The [example](../../python/taichi_forge/examples/graph/device_eigh.py) combines
+metric factorization, modes and projection in `refresh`. Use `stiffness` for the
+last two and `project` for just the last. Export all three with
+`python -m taichi_forge.examples.graph.device_eigh --arch cpu --archive eigh.tcm`
+or replace `--archive eigh.tcm` with `--eager` to run ordinary calls.
+
 ### Batched SVD and minimum-norm least squares
 
 Factor small real dense matrices of any aspect ratio as A = U diag(s) Vᵀ on CPU,

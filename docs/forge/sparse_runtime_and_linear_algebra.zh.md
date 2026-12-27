@@ -160,6 +160,18 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 有符号谱与重根子空间
+
+对角块为 [[0,2],[2,0]]、[[1,−1],[−1,1]] 的四阶实对称矩阵在 CPU f32 下给出近似奇异值
+(2,2,2,0)。绝对值相同的正负方向混在同一奇异子空间，薄 SVD 的零列也不能直接作为零模态。
+[对称分解](../../python/taichi_forge/linalg/_device_eigh.py)在这个例子中得到 (−2,0,2,2)。
+[重放用例](../../tests/python/aot/libraries/aot_device_eigh_probe.py)对重根比较两列外积之和，
+并在 (−0.5, 0.5) 之间选择零模态，避免依赖某个基的方向或精确等零。
+
+旋转的绝对停止阈值随矩阵最大元素调整。若两个小特征值间隔接近全局舍入误差，
+残差小也不保证能分别识别两列。当前以完整子空间消费为主，未引入逐根相对精度估计。
+若需要在紧密谱簇内放置端点，应以高精度参考重查谱间隙与投影误差。
+
 ### 相关列与数值秩
 
 [小矩阵 SVD](../../python/taichi_forge/linalg/_device_svd.py)分开处理旋转时的消去和解算时的相对截断。

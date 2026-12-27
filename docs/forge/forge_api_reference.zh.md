@@ -1257,6 +1257,46 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 实对称特征分解与模态投影
+
+小型实稠密标准问题 A Q = Q Λ 与广义问题 K Q = M Q Λ 使用同一入口。
+按升序输出带符号的特征值和完整列基 Q，保留负值和零模态。下例依次演示标准和广义分解，
+第二次会覆盖第一次的结果。也可调用 GraphBuilder 的同名方法。
+
+```python
+modes = values, q, dual, eig_status
+ti.linalg.device_eigh(a, *modes)  # M = I
+ti.linalg.device_cholesky_factor(m, L, metric_status)
+ti.linalg.device_eigh(k, *modes, metric_factor=L, metric_status=metric_status)
+ti.linalg.device_modal_project(*modes, x, y, status, lower=1.5)
+```
+
+- 使用互不重叠的紧凑标量 ndarray。矩阵、L、Q 和 dual 均为 (N,N)，values 为 (N,)，
+  X 与 Y 为 (N,R)，均可统一加批前缀 (P,)。各维为正，单数组字节数不超过 2³¹−1。
+  每份状态为 i32 (1,) 或批量 (P,)。其余数组统一为 f32 或 f64。
+  支持 CPU、CUDA 和 Vulkan，Vulkan 双精度还需 shaderFloat64 与 shaderInt64，导出时声明两项能力。
+  不支持自动微分。提交完成前保持绑定存活，不并发改写。
+- A、K、M 只读下三角并按对称解释。M 必须正定，K 可以不定或奇异。M 改变时重新计算
+  M = L Lᵀ。只换 K 时复用 L 及其状态。两次三角求解得到 C = L⁻¹ K L⁻ᵀ，
+  对 C 求正交基 U，再解 Lᵀ Q = U。dual 为 M Q = L U，标准问题为 Q。
+- 每组一个设备工作项，循环 Jacobi 扫描，最多 `max_sweeps` 轮（正 i32，默认 32）。
+  非对角元绝对值超过初始 C 最大绝对元素的 2ε 倍时旋转，标准问题取 C = A，ε 是工作精度的机器精度。
+  整轮无旋转即停，末轮后仍超阈值则报未收敛。还检查 Qᵀ dual 与单位阵的逐项误差不超过 min(0.01, 64Nε)。
+  每组输出 2N²+N 个浮点数，dual 兼作工作区，另存的度量因子占 N²。投影直接写 Y。
+- 仅换 X 时只读四份配套分解结果和 X，计算 Y = Qᵣ dualᵣᵀ X。
+  选取有符号区间 `[lower, upper)`，端点默认 None 表示无界，指定时须为工作精度有限正规数或零，
+  舍入后下界严格小于上界。端点和迭代上限是各自计划的固定参数。请在谱间隙放置端点。
+  重根的列方向与符号可变，比较整个子空间。
+- 按组检查状态。特征分解 0 成功，1 未收敛，−1 数值失败，−2 度量因子不可用，失败清空该组谱和两组基。
+  投影 0 成功，−1 数值失败，−2 模态不可用，失败清零该组 Y。仅当相关状态全部为 0 时消费结果。
+  避免混用不同来源的因子、谱、基和状态。数值检查无法判断来源。病态度量和极端尺度仍可导致精度损失或溢出，
+  不保证次正规数或极小谱间隙的精度。
+
+[示例](../../python/taichi_forge/examples/graph/device_eigh.py)中 `refresh` 同图分解 M、求谱、投影，
+`stiffness` 只更新谱并投影，`project` 仅投影。
+运行 `python -m taichi_forge.examples.graph.device_eigh --arch cpu --archive eigh.tcm` 导出三份计划，
+将 `--archive eigh.tcm` 换为 `--eager` 可试普通调用。
+
 ### 批量 SVD 与最小范数最小二乘
 
 在 CPU、CUDA 和具备相应能力的 Vulkan 上，对实稠密小矩阵（高、方、宽均可）计算
