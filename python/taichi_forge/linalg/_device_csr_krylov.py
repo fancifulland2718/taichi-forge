@@ -307,6 +307,18 @@ def solve_kernel(options):
         return omega, bad
 
     @ti.func
+    def publish(x: ti.template(), residual: ti.template(), status: ti.template(), iterations: ti.template(),
+                slot, n, steps, code):
+        start = slot * order
+        # Never leave a previous component live after a successful shrink.
+        for i in range(order):
+            if code >= 2 or i >= n:
+                x[start + i] = dtype(0.0)
+                residual[start + i] = dtype(0.0)
+        status[slot] = code
+        iterations[slot] = steps
+
+    @ti.func
     def iterate(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
@@ -370,14 +382,27 @@ def solve_kernel(options):
                     changed = True
             if not changed:
                 code = 3
+        publish(x, residual, status, iterations, slot, n, steps, code)
 
-        # Never leave a previous component live after a successful shrink.
-        for i in range(order):
-            if code >= 2 or i >= n:
-                x[start + i] = dtype(0.0)
-                residual[start + i] = dtype(0.0)
-        status[slot] = code
-        iterations[slot] = steps
+    @ti.func
+    def iterate_minres(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
+        x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
+        status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
+        upstream: ti.template(), slot, n,
+    ):
+        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
+        steps = 0
+        if code == 0:
+            steps, code = minres(offsets, columns, values, b, x, residual, w, limit[slot], tol, slot, n)
+            # Only remap an actual Lanczos breakdown. setup returns 6 for
+            # a disabled batch slot before MINRES has run.
+            if ti.static(batched):
+                if code == 6:
+                    code = 7
+        publish(x, residual, status, iterations, slot, n, steps, code)
+
+    run = iterate_minres if options.method == "minres" else iterate
 
     @ti.kernel
     def solve(
@@ -385,21 +410,10 @@ def solve_kernel(options):
         w: vector, limit: index, status: index, iterations: index, state: index, initial: vector, upstream: index,
     ):
         for slot in range(1):
-            if ti.static(options.method == "minres"):
-                code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, order)
-                steps = 0
-                if code == 0:
-                    steps, code = minres(offsets, columns, values, b, x, residual, w, limit[0], tol)
-                if code >= 2:
-                    for i in range(order):
-                        x[i] = dtype(0.0)
-                        residual[i] = dtype(0.0)
-                status[0], iterations[0] = code, steps
-            else:
-                iterate(
-                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                    state, initial, upstream, slot, order,
-                )
+            run(
+                offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                state, initial, upstream, slot, order,
+            )
 
     @ti.kernel
     def solve_batch(
@@ -408,7 +422,7 @@ def solve_kernel(options):
         orders: index,
     ):
         for slot in range(options.slots):
-            iterate(
+            run(
                 offsets, columns, values, b, x, residual, w, limit, status, iterations,
                 state, initial, upstream, slot, orders[slot],
             )

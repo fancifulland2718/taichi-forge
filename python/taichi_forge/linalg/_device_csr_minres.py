@@ -1,9 +1,9 @@
-"""Unpreconditioned MINRES for a single real symmetric device CSR system."""
+"""Unpreconditioned MINRES for real symmetric device CSR slots."""
 
 import taichi_forge as ti
 
 
-def minres_iteration(dtype, n, arithmetic):
+def minres_iteration(dtype, order, arithmetic):
     _, _, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
 
     @ti.func
@@ -26,55 +26,57 @@ def minres_iteration(dtype, n, arithmetic):
 
     @ti.func
     def lanczos(offsets: ti.template(), columns: ti.template(), values: ti.template(),
-                w: ti.template(), beta):
+                w: ti.template(), beta, slot, n, work):
         # Normalize only after the true residual and budget checks. The second
         # vector can be overwritten one component at a time after its last use.
         bad = False
         for i in range(n):
-            v, failed = ratio(w[i], beta)
-            w[i] = v
+            v, failed = ratio(w[work + i], beta)
+            w[work + i] = v
             bad = bad or failed
         alpha = dtype(0.0)
         for i in range(n):
-            av, failed = row(offsets, columns, values, w, i, 0, 0)
-            y, lost = accumulate(av, -beta, w[n + i])
-            w[n + i] = y
-            alpha, overflow = accumulate(alpha, w[i], y)
+            av, failed = row(offsets, columns, values, w, i, slot, work)
+            y, lost = accumulate(av, -beta, w[work + n + i])
+            w[work + n + i] = y
+            alpha, overflow = accumulate(alpha, w[work + i], y)
             bad = bad or failed or lost or overflow
         for i in range(n):
-            y, failed = accumulate(w[n + i], -alpha, w[i])
-            w[n + i] = y
+            y, failed = accumulate(w[work + n + i], -alpha, w[work + i])
+            w[work + n + i] = y
             bad = bad or failed
-        next_beta, failed = norm(w, n, n)
+        next_beta, failed = norm(w, work + n, n)
         return alpha, next_beta, bad or failed
 
     @ti.func
-    def update(w: ti.template(), x: ti.template(), eps, delta, gamma, phi):
+    def update(w: ti.template(), x: ti.template(), eps, delta, gamma, phi, start, n, work):
         bad = False
         for i in range(n):
             # The other two vectors are the two preceding solution directions.
-            z, lost = accumulate(w[i], -eps, w[2 * n + i])
-            y, failed = accumulate(z, -delta, w[3 * n + i])
+            z, lost = accumulate(w[work + i], -eps, w[work + 2 * n + i])
+            y, failed = accumulate(z, -delta, w[work + 3 * n + i])
             d, bad_d = ratio(y, gamma)
-            value, bad_x = accumulate(x[i], phi, d)
+            value, bad_x = accumulate(x[start + i], phi, d)
             bad = bad or lost or failed or bad_d or bad_x
-            x[i] = value
-            w[2 * n + i] = w[3 * n + i]
-            w[3 * n + i] = d
-            current = w[i]
-            w[i] = w[n + i]
-            w[n + i] = current
+            x[start + i] = value
+            w[work + 2 * n + i] = w[work + 3 * n + i]
+            w[work + 3 * n + i] = d
+            current = w[work + i]
+            w[work + i] = w[work + n + i]
+            w[work + n + i] = current
         return bad
 
     @ti.func
     def run(offsets: ti.template(), columns: ti.template(), values: ti.template(),
-            b: ti.template(), x: ti.template(), residual: ti.template(), w: ti.template(), limit, tol):
+            b: ti.template(), x: ti.template(), residual: ti.template(), w: ti.template(), limit, tol, slot, n):
+        start = slot * order
+        work = 4 * start
         steps, code = 0, 0
         beta = dtype(0.0)
         c, s = dtype(-1.0), dtype(0.0)
         dbar, eps, tail = dtype(0.0), dtype(0.0), dtype(0.0)
         while code == 0:
-            size, bad = evaluate(offsets, columns, values, b, x, residual, 0, n)
+            size, bad = evaluate(offsets, columns, values, b, x, residual, slot, n)
             if bad:
                 code = 3
                 break
@@ -87,15 +89,15 @@ def minres_iteration(dtype, n, arithmetic):
                 beta = size
                 tail = size
                 for i in range(n):
-                    w[i] = residual[i]
-                    w[n + i] = dtype(0.0)
-                    w[2 * n + i] = dtype(0.0)
-                    w[3 * n + i] = dtype(0.0)
+                    w[work + i] = residual[start + i]
+                    w[work + n + i] = dtype(0.0)
+                    w[work + 2 * n + i] = dtype(0.0)
+                    w[work + 3 * n + i] = dtype(0.0)
             elif beta == 0 or tail == 0:
                 code = 6
                 break
 
-            alpha, next_beta, failed = lanczos(offsets, columns, values, w, beta)
+            alpha, next_beta, failed = lanczos(offsets, columns, values, w, beta, slot, n, work)
             if failed:
                 code = 3
                 break
@@ -118,7 +120,7 @@ def minres_iteration(dtype, n, arithmetic):
                 code = 3
                 break
             # A zero phi is a legitimate step. Keep the direction and continue.
-            if update(w, x, eps, delta, gamma, phi):
+            if update(w, x, eps, delta, gamma, phi, start, n, work):
                 code = 3
                 break
             eps = next_eps

@@ -8,7 +8,7 @@ from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
-from taichi_forge.linalg._device_csr_assembly import check_storage, csr_tuple, publisher, row_inserter
+from taichi_forge.linalg._device_csr_assembly import check_storage, csr_tuple, publisher, slot_row_inserter
 from taichi_forge.linalg._device_csr_krylov import _arithmetic
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
@@ -63,6 +63,72 @@ def prepare_block(a, j, h, out, status, a_extent, j_extent, h_extent, extent, a_
     return _block_kernel(layout), ports, arrays, layout
 
 
+def block_rows(o):
+    """Shared row assembly after validating the three local CSR prefixes."""
+    _, invalid, _, add, _, _, _, _, _ = _arithmetic(o.dtype, o.n + o.m, o.capacity)
+    insert = slot_row_inserter(o.capacity, add)
+
+    @ti.func
+    def append_row(src: ti.template(), js: ti.template(), vs: ti.template(), r, first, shift,
+                   cols: ti.template(), vals: ti.template(), base, start, end):
+        code = 0
+        for k in range(first + src[r], first + src[r + 1]):
+            if invalid(vs[k]):
+                code = 4
+            else:
+                end, code = insert(cols, vals, start, end, shift + js[k], vs[k], base)
+            if code != 0:
+                break
+        return end, code
+
+    @ti.func
+    def emit(ao: ti.template(), aj: ti.template(), av: ti.template(),
+             jo: ti.template(), jj: ti.template(), jv: ti.template(), count,
+             ho: ti.template(), hj: ti.template(), hv: ti.template(),
+             offsets: ti.template(), cols: ti.template(), vals: ti.template(), slot, n, m):
+        ra = slot * (o.n + 1)
+        rj = slot * (o.m + 1)
+        dst = slot * (o.n + o.m + 1)
+        base = slot * o.capacity
+        first = slot * o.cj
+        end = base
+        code = 0
+        for r in range(n):
+            start = end
+            offsets[dst + r] = start - base
+            end, code = append_row(ao, aj, av, ra + r, slot * o.ca, 0, cols, vals, base, start, end)
+            if code != 0:
+                break
+            # Visit J in storage order on both sides so repeated entries
+            # are summed in the same order. Place multipliers after active n.
+            source_row = 0
+            for k in range(count):
+                if jj[first + k] == r:
+                    while k >= jo[rj + source_row + 1]:
+                        source_row += 1
+                    value = jv[first + k]
+                    if invalid(value):
+                        code = 4
+                    else:
+                        end, code = insert(cols, vals, start, end, n + source_row, value, base)
+                    if code != 0:
+                        break
+            if code != 0:
+                break
+        if code == 0:
+            for r in range(m):
+                start = end
+                offsets[dst + n + r] = start - base
+                end, code = append_row(jo, jj, jv, rj + r, first, 0, cols, vals, base, start, end)
+                if code == 0:
+                    end, code = append_row(ho, hj, hv, rj + r, slot * o.ch, n, cols, vals, base, start, end)
+                if code != 0:
+                    break
+        return end - base, code
+
+    return emit
+
+
 @lru_cache(maxsize=128)
 def _block_kernel(o):
     index = ti.types.ndarray(ti.i32, 1)
@@ -70,22 +136,8 @@ def _block_kernel(o):
     check_a = _csr_index_check(o.n, o.n, o.ca)
     check_j = _csr_index_check(o.m, o.n, o.cj)
     check_h = _csr_index_check(o.m, o.m, o.ch)
-    _, invalid, _, add, _, _, _, _, _ = _arithmetic(o.dtype, o.n + o.m, o.capacity)
-    insert = row_inserter(o.capacity, add)
+    emit = block_rows(o)
     finish = publisher(o.n + o.m, o.capacity)
-
-    @ti.func
-    def append_row(src: ti.template(), js: ti.template(), vs: ti.template(), r, shift,
-                   cols: ti.template(), vals: ti.template(), start, end):
-        code = 0
-        for k in range(src[r], src[r + 1]):
-            if invalid(vs[k]):
-                code = 4
-            else:
-                end, code = insert(cols, vals, start, end, shift + js[k], vs[k])
-            if code != 0:
-                break
-        return end, code
 
     @ti.kernel
     def assemble(ao: index, aj: index, av: vector, sa: index, jo: index, jj: index, jv: vector, sj: index,
@@ -109,36 +161,7 @@ def _block_kernel(o):
                 code = check_h(ho, hj, sh, 0)
             total = 0
             if code == 0:
-                for r in range(o.n):
-                    start = total
-                    offsets[r] = start
-                    total, code = append_row(ao, aj, av, r, 0, cols, vals, start, total)
-                    if code != 0:
-                        break
-                    # Stream J in storage order in both halves, so duplicate
-                    # entries at a given coordinate have identical summation order.
-                    source_row = 0
-                    for k in range(sj[0]):
-                        if jj[k] == r:
-                            while k >= jo[source_row + 1]:
-                                source_row += 1
-                            if invalid(jv[k]):
-                                code = 4
-                            else:
-                                total, code = insert(cols, vals, start, total, o.n + source_row, jv[k])
-                            if code != 0:
-                                break
-                    if code != 0:
-                        break
-            if code == 0:
-                for r in range(o.m):
-                    start = total
-                    offsets[o.n + r] = start
-                    total, code = append_row(jo, jj, jv, r, 0, cols, vals, start, total)
-                    if code == 0:
-                        total, code = append_row(ho, hj, hv, r, o.n, cols, vals, start, total)
-                    if code != 0:
-                        break
+                total, code = emit(ao, aj, av, jo, jj, jv, sj[0], ho, hj, hv, offsets, cols, vals, 0, o.n, o.m)
             finish(offsets, cols, vals, state, status, total, code)
 
     return assemble

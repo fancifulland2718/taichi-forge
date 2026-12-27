@@ -28,8 +28,18 @@ def check_storage(arrays, prefix, count, dtype):
 
 
 def row_inserter(capacity, add):
+    insert_at = slot_row_inserter(capacity, add)
+
     @ti.func
     def insert(cols: ti.template(), vals: ti.template(), start, end, col, value):
+        return insert_at(cols, vals, start, end, col, value, 0)
+
+    return insert
+
+
+def slot_row_inserter(capacity, add):
+    @ti.func
+    def insert(cols: ti.template(), vals: ti.template(), start, end, col, value, base):
         # Search the sorted part of the current row before testing capacity.
         # Even a full output may still receive duplicate contributions.
         lo, hi = start, end
@@ -49,7 +59,7 @@ def row_inserter(capacity, add):
                 code = 4
             else:
                 vals[lo] = updated
-        elif end >= capacity:
+        elif end >= base + capacity:
             code = 6
         else:
             j = end

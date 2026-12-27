@@ -188,9 +188,11 @@ def device_csr_batch_solve(
     except states). All floating arrays must share f32 or f64.
 
     Use CG or Jacobi CG for SPD systems and unpreconditioned BiCGSTAB
-    for general systems. Each slot follows device_csr_solve, including
-    the true residual test and status codes. Order zero disables a slot
-    (code 6). Output vectors have zero tails. Only the first orders[s]
+    for general systems. Unpreconditioned MINRES requires fully stored
+    symmetric nonsingular matrices. Use the device_csr_solve tolerances
+    and true residual test. Status 6 disables a zero-order slot and 7
+    indicates MINRES cannot continue (single-system code 6).
+    Output vectors have zero tails. Only the first orders[s]
     seed elements are used. Reset or remap initial on identity change.
     """
     kernel, ports, arrays, _ = prepare_batch_solve(

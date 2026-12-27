@@ -27,12 +27,9 @@ class SolveOptions:
     slots: int = 0
 
 
-def _check_method(method, preconditioner, *, allow_minres=False):
-    methods = ("cg", "bicgstab", "minres") if allow_minres else ("cg", "bicgstab")
-    if not isinstance(method, str) or method not in methods:
-        if allow_minres:
-            raise ValueError("method must be 'cg', 'bicgstab' or 'minres'")
-        raise ValueError("method must be 'cg' or 'bicgstab'")
+def _check_method(method, preconditioner):
+    if not isinstance(method, str) or method not in ("cg", "bicgstab", "minres"):
+        raise ValueError("method must be 'cg', 'bicgstab' or 'minres'")
     if preconditioner is not None and (
         not isinstance(preconditioner, str) or preconditioner != "jacobi" or method != "cg"
     ):
@@ -66,7 +63,7 @@ def prepare_solve(
         raise TaichiRuntimeError("Device CSR solve requires CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("extent must be a DeviceExtent")
-    _check_method(method, preconditioner, allow_minres=True)
+    _check_method(method, preconditioner)
     arrays = dict(
         row_offsets=row_offsets, column_indices=column_indices, values=values, b=b, x=x,
         residual=residual, workspace=workspace, limit=limit, status=status, iterations=iterations,

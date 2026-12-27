@@ -883,6 +883,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_batch_symmetric_block(
+        self, a, j, h, out, status, *, shapes, a_states, j_states, h_states, states, orders,
+        a_status=None, j_status=None, h_status=None,
+    ):
+        """Record linalg.device_csr_batch_symmetric_block with live per-slot shapes."""
+        from taichi_forge.graph._operators._device_csr_batch_block import DeviceCSRBatchBlockNode
+
+        return self._append_native(
+            DeviceCSRBatchBlockNode(
+                a, j, h, out, status, shapes, a_states, j_states, h_states, states, orders,
+                a_status, j_status, h_status,
+            )
+        )
+
     def device_csr_combine(
         self, left, right, coefficients, out, status, *, left_extent, right_extent, extent, cols,
         left_status=None, right_status=None,

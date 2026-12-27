@@ -2,6 +2,7 @@
 
 from taichi_forge.linalg._decomposition import eig, polar_decompose, svd, sym_eig
 from taichi_forge.linalg._device_cholesky import device_cholesky_factor, device_cholesky_solve
+from taichi_forge.linalg._device_csr_batch_block import device_csr_batch_symmetric_block
 from taichi_forge.linalg._device_csr_block import device_csr_symmetric_block
 from taichi_forge.linalg._device_csr_box_least_squares import device_csr_box_least_squares
 from taichi_forge.linalg._device_csr_least_squares import device_csr_least_squares
