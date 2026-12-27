@@ -9,7 +9,7 @@ from taichi_forge.linalg._device_csr_batch import device_csr_batch_matvec, devic
 from taichi_forge.linalg._device_csr_batch_box_least_squares import device_csr_batch_box_least_squares
 from taichi_forge.linalg._device_csr_batch_least_squares import device_csr_batch_least_squares
 from taichi_forge.linalg._device_csr_solve import device_csr_solve
-from taichi_forge.linalg._device_fft import device_fft
+from taichi_forge.linalg._device_fft import device_fft, device_fft_aux_shape
 from taichi_forge.linalg._dense_solve import solve
 from taichi_forge.linalg import experimental
 from taichi_forge.linalg import small as small

@@ -571,11 +571,15 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
-    def device_fft(self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1):
+    def device_fft(
+        self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=1, auxiliary=None,
+    ):
         """Record linalg.device_fft with one to three spatial axes and an optional batch axis."""
         from taichi_forge.graph._operators._device_fft import DeviceFftNode
 
-        return self._append_native(DeviceFftNode(src, dst, workspace, transform, direction, output_scale, spatial_rank))
+        return self._append_native(
+            DeviceFftNode(src, dst, workspace, transform, direction, output_scale, spatial_rank, auxiliary)
+        )
 
     def device_csr_box_least_squares(
         self, row_offsets, column_indices, values, b, weights, lower, upper, x, gradient, scale,
