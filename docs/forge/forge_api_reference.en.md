@@ -5968,6 +5968,58 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Undirected components of device CSR
+
+Use `ti.algorithms.device_csr_components` or the same method on GraphBuilder.
+Each entry of a square CSR prefix connects its two endpoints in both directions.
+Reversing or repeating an edge and adding a self-loop leave the partition unchanged.
+An explicit zero is an edge, even if duplicate contributions cancelled. Isolates form singletons.
+
+Here op is ti.algorithms or a GraphBuilder. Pass the output offsets, columns, extent and status of
+device_coo_to_csr directly as rows, cols, edges and assembled.
+
+```python
+op.device_csr_components(
+    rows, cols, labels, ids, leaders, status, extent=edges,
+    component_extent=groups, vertex_extent=vertices, upstream_status=assembled,
+)
+op.device_scatter_sum(
+    (ones, loads), ids, (sizes, sums), totals, reduced,
+    contribution_extent=vertices, target_extent=groups,
+)
+op.device_gather(
+    (sizes, sums), ids, (counts, samples), result, gathered,
+    source_extent=totals, index_extent=vertices,
+)
+```
+
+* Use disjoint flat i32 arrays and separate DeviceExtents. N=vertices.capacity fixes a positive
+  number of vertices numbered from 0 through N−1. The N+1 offsets start at 0, never decrease,
+  and end at the current edge count M. Supply edges.capacity column indices. Only the first M
+  participate. Use positive edge and group capacities. Zero edges are valid.
+  Keep each allocation within 2³¹−1 bytes.
+* Both labels and ids have length N. Each vertex receives its component minimum in labels and
+  a dense ID in ids. groups publishes the component count. leaders has groups.capacity entries,
+  with component minima in increasing order and −1 padding. On success labels[i] = leaders[ids[i]]
+  and vertices publishes N. Each submission starts over. Dense IDs may change across frames.
+* Inputs are read only. Outputs are labels, ids, leaders, groups, vertices and one status.
+  Keep bindings live and free of external writes until completion. Status 0 means success,
+  1 invalid edge count or overflow, 2 invalid offsets, 3 invalid endpoint, 4 insufficient group
+  capacity and 5 nonzero optional upstream status. Failure sets all three output arrays to −1
+  and both output states to [0,1]. Both downstream operations report failure and zero outputs.
+  Repair the input and resubmit on the same bindings.
+* Use N i32 ones and N f32 or native f64 loads. Give sizes, sums and totals the group capacity,
+  counts, samples and result the vertex capacity. Add in vertex order in each column's type.
+  Counts are exact. Keep partial sums representable and allow for floating-point rounding.
+  This f32 path requires no 64-bit Vulkan capabilities. The f64 path requires shaderFloat64
+  and shaderInt64. Check any additional producer's requirements separately.
+* A single device worker performs union by size with outputs doubling as the forest and ID map.
+  Work is bounded by O((N+M) log(N+1)+G) for group capacity G. No auxiliary arrays or host
+  convergence checks are needed. The [example](../../python/taichi_forge/examples/graph/device_csr_components.py)
+  divides the gathered sums by the counts at each vertex on device. Export with
+  `python -m taichi_forge.examples.graph.device_csr_components --arch cpu --archive components.tcm`.
+  Pass `cpu components.tcm` to the [Runtime probe](../../tests/python/aot/algorithms/aot_device_csr_components_probe.py).
+
 ### Stable grouping of integer rows on device
 
 Use `ti.algorithms.device_group_rows` or its GraphBuilder counterpart.

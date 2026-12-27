@@ -4904,6 +4904,54 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 设备端 CSR 无向连通分量
+
+用 `ti.algorithms.device_csr_components` 或 GraphBuilder 同名方法在每帧重新分组。
+输入为方形 CSR 的结构。每条边双向连通，列出一个方向即可。重复边、反向边和自环不影响分区。
+只要位置存在就算边，包括显式零和重复项相消的位置。孤点单独成组。
+
+下例中 op 为 ti.algorithms 或 GraphBuilder。可将 device_coo_to_csr 的行偏移、列号、
+输出 extent 和装配状态直接作为 rows、cols、edges、assembled。
+
+```python
+op.device_csr_components(
+    rows, cols, labels, ids, leaders, status, extent=edges,
+    component_extent=groups, vertex_extent=vertices, upstream_status=assembled,
+)
+op.device_scatter_sum(
+    (ones, loads), ids, (sizes, sums), totals, reduced,
+    contribution_extent=vertices, target_extent=groups,
+)
+op.device_gather(
+    (sizes, sums), ids, (counts, samples), result, gathered,
+    source_extent=totals, index_extent=vertices,
+)
+```
+
+* 使用互不重叠的一维 i32 数组和独立 DeviceExtent。N=vertices.capacity 固定且为正，
+  顶点为 0 到 N−1。rows 有 N+1 项，首项 0，非降，末项为 edges 中的有效边数 M。
+  cols 长度为 edges.capacity，仅前 M 项有效。边和组表的容量须为正。M=0 合法。
+  每个数组至多 2³¹−1 字节。
+* labels 与 ids 各 N 项。labels[i] 为同分量最小顶点，ids[i] 为该组紧凑编号。
+  groups 发布分量数，leaders 长度等于 groups.capacity，按升序存放各组最小顶点，
+  其余置 −1。成功时 labels[i] = leaders[ids[i]]，vertices 发布 N。每次提交均从头分组，
+  紧凑编号不保证跨帧稳定。
+* 输入只读，写 labels、ids、leaders、groups、vertices 和单项 status。所有绑定须存活到提交完成，
+  外部在此期间不得改写。status 为 0 表示成功，1 边数非法或溢出，2 偏移非法，
+  3 端点越界，4 组容量不足，5 可选上游状态非零。失败时三个输出数组全为 −1，
+  两个输出 extent 都为 [0,1]，下游两步报错并清零。修复后可重用原绑定。
+* ones 为 N 个 i32 的 1，loads 为 N 个 f32 或原生 f64。sizes、sums、totals 使用组容量，
+  counts、samples、result 使用顶点容量。按顶点号递增以列类型相加，人数精确，
+  实数须保持各部分和可表示，保留该精度的舍入误差。Vulkan 上此 f32 路径无需
+  64 位能力，f64 需 shaderFloat64 和 shaderInt64。若另接其他生产者，还须满足其要求。
+* 分组只用一个设备工作项，按大小合并集合，重用输出作森林与编号表。
+  组容量 G 时工作量上界 O((N+M) log(N+1)+G)，无额外数组或宿主逐轮同步。
+  [完整示例](../../python/taichi_forge/examples/graph/device_csr_components.py)
+  在设备上将每个顶点取回的和除以人数。用
+  `python -m taichi_forge.examples.graph.device_csr_components --arch cpu --archive components.tcm`
+  导出，再用[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_csr_components_probe.py)
+  重放，参数为 `cpu components.tcm`。
+
 ### 设备端多列整数键分组
 
 普通调用用 `ti.algorithms.device_group_rows`，图中用同参数的 `GraphBuilder.device_group_rows`。
