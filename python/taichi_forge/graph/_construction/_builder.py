@@ -625,6 +625,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceSVDSolveNode(u, s, v, factor_status, rhs, out, rank, status, rcond))
 
+    def device_eigh(self, a, values, vectors, dual, status, *, metric_factor=None, metric_status=None, max_sweeps=32):
+        """Record a symmetric eigensystem, optionally using a retained Cholesky metric."""
+        from taichi_forge.graph._operators._device_eigh import DeviceEighNode
+
+        return self._append_native(DeviceEighNode(a, values, vectors, dual, status, metric_factor, metric_status,
+                                                 max_sweeps))
+
+    def device_modal_project(self, values, vectors, dual, eig_status, rhs, out, status, *, lower=None, upper=None):
+        """Record a projection using the retained eigensystem and a half-open spectral interval."""
+        from taichi_forge.graph._operators._device_eigh import DeviceModalProjectNode
+
+        return self._append_native(DeviceModalProjectNode(values, vectors, dual, eig_status, rhs, out, status,
+                                                         lower, upper))
+
     def device_grid_interpolation(
         self, cells, fractions, nodes, offsets, columns, weights, status, workspace,
         *, point_extent, node_extent, extent, basis="linear", upstream_status=None, gradient_spacing=None,
