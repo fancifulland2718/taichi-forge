@@ -4904,6 +4904,53 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 设备端无锚图拉普拉斯求解
+
+`ti.linalg.device_laplacian_solve` 和 GraphBuilder 同名方法求逐帧变化的非负加权无向图。
+边容量 M、顶点数 N 固定且为正，`extent` 给出本帧有效边数 m。每条记录各计一次，
+向两端累加 `q = w*(x[src]-x[dst])` 和 `-q`。反向和重复记录叠加。零权和自环不传递通量。
+所有正的正规权重均连接端点。与结构 CSR 分组不同，显式零不能跨组传递载荷。允许零边。
+
+```python
+op = ti.linalg  # 记录时改用 GraphBuilder 实例
+op.device_laplacian_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    extent=edges, project=False, upstream_status=produced, atol=0.0, rtol=1e-5,
+    flux=flux, balance=balance,
+)
+```
+
+全部使用互不重叠的一维标量 ndarray。i32 输入为 src[M]、dst[M]、limit[1]（非负步数）和可选
+upstream_status[1]，另有 DeviceExtent(M) 的两项状态。i32 输出为 labels[N]、status[1]、info[2]，
+另需 forest[N] 作临时区。其余统一为 f32 或原生 f64。输入 weights[M] 和 b[N]，
+输出 x[N]、removed[N] 和 residual[N]，临时区 workspace[10N]。可选 flux[M]、balance[N]
+须同时提供，第二个设备核只读取成功的势，写有向边通量和逐点净流出量，尾部清零。
+每个数组的字节数不超过 2³¹−1（包括 10N 乘元素宽度）。绑定保留到完成，执行中不改输入，
+并发提交使用独立写区。重绑时维持类型、形状、互斥和寿命。CPU、CUDA、Vulkan 同设备执行，
+Vulkan f64 需要 shaderFloat64 和 shaderInt64。不可自动微分。
+
+分量以最小顶点为标签。默认逐组要求 `abs(sum(b)) <= atol + rtol*max(abs(b))`。
+`project=True` 才将各组算术均值写到组内每个顶点的 removed，否则全零。保持 b 不变。
+目标 t=b−removed。孤点势为零，孤点载荷按同一规则处理。每组临时固定最小号点，
+在正定主子矩阵上独立做无矩阵 CG，随后减去势的组均值。没有物理支承或额外正则项。
+每步和初值都用已写回的 x 重算所有行 residual=t−Lx，含参考点。各组要求
+`max(abs(residual)) <= atol + rtol*max(abs(t))` 且 `abs(mean(x)) <= 32*eps*max(abs(x))`。
+原问题残差可用 residual+removed 还原到舍入精度。计算和有序求和使用存储精度，
+大数相消可能掩盖同组的小失衡。绝对和相对容差均须为零或正的有限正规数。
+建议关闭 fast_math。拒绝次正规输入，检测到的溢出、下溢、非法除法或非正曲率均按数值失败处理。
+
+仅 status[0]=0 可消费。1 为用尽步数，2 为非法端点、负权、非有限输入或负步数，
+3 为数值或零均值检查失败，4 为边计数越界或溢出，5 为上游失败，6 为载荷不相容。
+info 为尝试步数和首个不相容的最小顶点号（其他情况 −1）。失败时 labels 全 −1，
+x、removed、residual 和可选通量结果清零，修复后可复用原绑定。临时区内容无约定。
+单工作项按大小合并并查集，最多 K 步的工作量为 O((N+m) log(N+1) + (K+1)(N+m))，
+可选通量核再用 O(M+N)。无需逐轮宿主同步，适合小图。
+
+运行 `python -m taichi_forge.examples.graph.device_laplacian_solve --arch vulkan`
+可从设备 gather 连到求解和通量。加 `--project` 演示直接输入并投影，`--eager` 走普通调用，
+`--archive laplacian.tcm` 导出当前模式。独立重放见
+`tests/python/aot/solvers/aot_device_laplacian_solve_probe.py`。
+
 ### 设备端 CSR 无向连通分量
 
 用 `ti.algorithms.device_csr_components` 或 GraphBuilder 同名方法在每帧重新分组。

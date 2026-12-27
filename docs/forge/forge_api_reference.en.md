@@ -5968,6 +5968,63 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Unanchored weighted graph Laplacian
+
+Use `ti.linalg.device_laplacian_solve` or the same GraphBuilder method.
+Each active (src, dst, w) adds q = w*(x[src]−x[dst]) at src and −q at dst.
+Reverse and duplicate records contribute independently. Loops and zero weights
+carry no flux. Only positive weights join components, unlike structural CSR.
+N vertices and M slots are fixed and positive. Zero active edges are valid.
+
+```python
+op.device_laplacian_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    extent=edges, project=False, upstream_status=produced, atol=0.0, rtol=1e-5,
+    flux=flux, balance=balance,
+)
+```
+
+Use disjoint 1D scalar ndarrays. Supply i32 src[M], dst[M], limit[1] (nonnegative),
+optional upstream_status[1], labels[N], forest[N] scratch, status[1], info[2]
+and DeviceExtent(M) with its own i32 state. All remaining arrays share f32 or
+native f64. Supply weights[M], b[N], x[N], removed[N], residual[N] and workspace[10N].
+Optional flux[M] and balance[N] go together. A second dispatch consumes a successful
+potential to produce oriented edge flux and net outward vertex flux, clearing the tail.
+Each array including scratch must fit within 2³¹−1 bytes. Keep all buffers alive and
+inputs stable through completion. Preserve layouts and disjoint storage on rebind
+and give concurrent executions independent writes. CPU, CUDA and Vulkan stay on
+device. Vulkan f64 needs shaderFloat64 and shaderInt64. No autodiff.
+
+The default requires abs(sum(b)) ≤ atol + rtol*max(abs(b)) in each component.
+Only project=True subtracts its mean, recorded per vertex in removed (otherwise zero).
+The input b stays intact. Solve for t = b−removed. An isolated vertex has zero
+potential and follows the same load policy. Use independent matrix-free CG on
+each SPD principal minor obtained by grounding the smallest vertex numerically,
+then subtract each group's potential mean. No physical support or regularization.
+At initialization and every step, evaluate residual = t−Lx from stored x on
+all original rows, including the omitted ones. Require max(abs(residual)) ≤
+atol + rtol*max(abs(t)) and abs(mean(x)) ≤ 32*eps*max(abs(x)) per group.
+Add removed to residual to recover b−Lx up to roundoff. Arithmetic and ordered
+sums use storage precision. Cancellation can mask small imbalances within a
+group. Use zero or positive finite normal tolerances. Prefer fast_math=False.
+Subnormal operands, detected overflow or underflow, invalid division and
+nonpositive curvature can fail numerically.
+
+Only status 0 permits consumption. Code 1 means step limit, 2 invalid endpoint,
+negative weight, nonfinite input or negative limit, 3 numerical or gauge failure,
+4 invalid edge extent, 5 upstream error, 6 incompatible load. info holds attempted
+steps and the first incompatible minimum vertex (otherwise −1). Failure sets labels
+to −1 and clears x, removed, residual and optional flux outputs. Repair the inputs
+and reuse the same bindings. Scratch has no output contract.
+
+A single worker performs union by size and at most K steps for m active edges in
+O((N+m) log(N+1) + (K+1)(N+m)) work, plus O(M+N) for optional flux.
+No per-step host synchronization. Intended for small graphs.
+See `python -m taichi_forge.examples.graph.device_laplacian_solve --arch vulkan`
+for gather, solve and flux. Use `--project` for direct input with projection,
+`--eager` for ordinary calls or `--archive laplacian.tcm` for a standalone plan.
+Replay with `tests/python/aot/solvers/aot_device_laplacian_solve_probe.py`.
+
 ### Undirected components of device CSR
 
 Use `ti.algorithms.device_csr_components` or the same method on GraphBuilder.
