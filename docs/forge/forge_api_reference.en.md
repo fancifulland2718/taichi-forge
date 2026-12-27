@@ -6496,7 +6496,7 @@ ti.linalg.device_csr_batch_matvec(
 | i32 | orders, limit, status, iterations, optional upstream_status, product status | 1 each |
 | i32 | states | 2, count followed by overflow |
 | i32 | row_offsets, column_indices | N+1, M |
-| Common f32 or f64 | values, workspace | M, 4N |
+| Common f32 or f64 | values, workspace | M, 4N (see below for GMRES) |
 | Common f32 or f64 | b, x, residual, optional initial, product | N each |
 
 A plan fixes method, precision, layout, optional ports and tolerances. The single
@@ -6507,7 +6507,7 @@ MINRES for real symmetric nonsingular systems. Each slot uses its
 own right hand side and stored iterate for the norm test, even at zero budget and
 on the last step. Status 0 (converged) and 1 (budget exhausted) retain x and
 residual. Codes 2 (invalid input), 3 (breakdown), 4 (count or overflow),
-5 (upstream failure), 6 (disabled) and 7 (MINRES cannot continue, single-system
+5 (upstream failure), 6 (disabled) and 7 (MINRES or GMRES cannot continue, single-system
 code 6) clear both. Disable takes precedence,
 followed by upstream failure. Products validate each slot independently and
 clear failed output. Passing the solver status downstream gives product status
@@ -6537,6 +6537,46 @@ did not change this sample. Counts may vary. The result is consistent with
 rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
+
+### Restarted GMRES on dynamic CSR
+
+Use unpreconditioned GMRES for real nonsingular square systems. Here `op` is
+`ti.linalg` or a GraphBuilder. For a batch, call `device_csr_batch_solve`
+with `orders=orders, states=states` in place of `extent=extent`.
+
+```python
+op.device_csr_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    extent=extent, method="gmres", restart=2, transpose=True,
+    initial=seed, upstream_status=assembled,
+)
+op.device_csr_transpose_matvec(
+    rows, cols, values, x, product, verified, extent=extent, upstream_status=status,
+)
+```
+
+* The default solves Ax=b. Set `transpose=True` to solve Aᵀx=b by accumulating
+  into destination columns directly from CSR rows. Pass the same direction to
+  `device_csr_batch_matvec` for a batch. Consume the product only where verified
+  is zero. Clear or remap the separate seed on slot reassignment. Keep bindings
+  alive through completion.
+* Plans fix direction and requested restart, an integer from 1 to 32 (default 16).
+  For order or slot bound N and r=min(restart,N), pack exactly
+  `(r+2)*N + r*r + 4*r + 1` floating elements per slot in workspace.
+  Each array is limited to 2³¹−1 bytes. Active order n caps cycles at min(r,n).
+  One device worker per slot performs two modified Gram-Schmidt passes, Givens
+  rotations, a triangular solve and two sparse actions per step. Step j (from 1)
+  costs O(nnz + n·j + j²).
+* The Arnoldi step budget spans all cycles. Check ‖b−op(A)x‖₂ ≤ max(atol, rtol ‖b‖₂)
+  at the seed and every stored iterate, including restarts and partial cycles.
+  A zero update can be valid. Status 1 retains the last solution and true residual.
+  If unconverged with budget left, an exhausted recurrence or unchanged full cycle
+  clears both and returns 6 (single) or 7 (batch). Arithmetic failure returns 3.
+  Restarting can stagnate. Convergence is not guaranteed.
+* Run `python -m taichi_forge.examples.graph.device_csr_gmres --arch cuda --archive gmres.tcm`.
+  With only the matching Runtime installed, run
+  `python tests/python/aot/solvers/aot_device_csr_gmres_probe.py cuda gmres.tcm`
+  for assembly, solve and product in both directions. Match precision on both sides.
 
 ### Variable-size symmetric block batches and MINRES
 
@@ -6666,9 +6706,9 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   indices and values match the positive capacity. Use i32 for indices, extent
   state and the one-element limit, status, iterations and optional upstream_status.
   Each array is limited to 2³¹−1 bytes. Use one floating dtype (f32 or f64),
-  n entries per vector and 4n entries of disposable workspace. Omit initial
+  n entries per vector and 4n scratch entries (GMRES uses the formula above). Omit initial
   for a zero start. The step budget must be nonnegative.
-* Recompute `residual = b - Ax` from the stored iterate. Success requires the
+* Recompute `residual = b - op(A)x` from the stored iterate. Success requires the
   Euclidean norm `||residual|| ≤ max(atol, rtol * ||b||)`. Defaults are 1e−5
   and 0 respectively. Each tolerance must be zero or round to a finite positive
   normal value in the selected dtype. Check the initial guess, the last allowed
@@ -6684,7 +6724,7 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 * The Euclidean norm uses scaling. Subnormal inputs or intermediates, detected
   underflow of nonzero products or quotients and nonfinite arithmetic can
   conservatively fail a solve. Extreme problems may require rescaling. Rounding
-  and fused operations can change the step count. One device writer does work
+  and fused operations can change the step count. Except for GMRES above, one device writer does work
   proportional to n plus the active entries per step. No automatic differentiation.
 * For AOT name all arrays and extent states in `source_bindings`. Prepare once,
   update contents and submit. Keep bindings alive until completion and wait

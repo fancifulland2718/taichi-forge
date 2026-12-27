@@ -5337,14 +5337,14 @@ ti.linalg.device_csr_batch_matvec(
 | i32 | orders、limit、status、iterations、可选 upstream_status、回代状态 | 各 1 |
 | i32 | states | 2，按条目数和上溢位排列 |
 | i32 | row_offsets、column_indices | N+1、M |
-| 同一种 f32 或 f64 | values、workspace | M、4N |
+| 同一种 f32 或 f64 | values、workspace | M、4N（GMRES 见下文） |
 | 同一种 f32 或 f64 | b、x、residual、可选 initial、回代结果 | 各 N |
 
 每份计划固定方法、精度、布局、可选端口和容差。沿用下节单系统的方法前提、容差、
 真实残差和计步规则。对称正定用 CG 或按帧累加对角的 Jacobi PCG，非对称可用无预条件
 BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己的右端项和实存解核对二范数，包括零步和最后一步。
 状态 0 收敛，1 限步，两者保留解和残差。2 输入非法，3 数值失效，4 计数或上溢错误，
-5 上游失败，6 停用，7 为 MINRES 无法继续（单组为 6），均清零该槽的解和残差。停用优先，其次检查上游。
+5 上游失败，6 停用，7 为 MINRES 或 GMRES 无法继续（单组为 6），均清零该槽的解和残差。停用优先，其次检查上游。
 回代另做局部检查，仅状态 0 输出乘积。将求解状态作为回代上游时，活动槽求解未通过则
 回代状态为 5。整份绑定的形状、类型、存储或能力错误在使用前拒绝。
 
@@ -5363,6 +5363,38 @@ BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己�
 预算为 3 时均收敛。切换 `fast_math` 未改变这组结果。具体数量不属于接口保证。
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
+
+### 动态 CSR 的重启 GMRES
+
+实非奇异方阵可用无预条件 GMRES。下例中 `op` 为 `ti.linalg` 或 GraphBuilder。
+单组保留 `extent`，批量改用 `device_csr_batch_solve` 和 `orders=orders, states=states`。
+
+```python
+op.device_csr_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    extent=extent, method="gmres", restart=2, transpose=True,
+    initial=seed, upstream_status=assembled,
+)
+op.device_csr_transpose_matvec(
+    rows, cols, values, x, product, verified, extent=extent, upstream_status=status,
+)
+```
+
+* 默认解 Ax=b。`transpose=True` 直接按原 CSR 行向目标列累加，解 Aᵀx=b。
+  批量乘法给 `device_csr_batch_matvec` 传同一方向。乘积仅在 verified 为 0 时可用。
+  每次换槽或更换系统身份都应清零或重映射独立初值。绑定保活到提交完成。
+* 方向和请求的 restart 固定在计划中。restart 取 1 至 32 的整数，默认 16。
+  设 N 为固定阶数或每槽最大阶数，r=min(restart,N)，每槽工作区精确为
+  `(r+2)*N + r*r + 4*r + 1` 个同精度元素，按槽连续排列，每个数组至多 2³¹−1 字节。
+  周期最多 min(r,活动阶数) 步。每槽一名设备工作者，第 j 步从 1 计，两遍修正 Gram-Schmidt、
+  Givens 旋转、回代及两次稀疏作用共需 O(nnz + n·j + j²) 工作量，n 为活动阶数。
+* limit 是跨周期的 Arnoldi 总步数。初值和每步存回解都用原方向核对
+  ‖b−op(A)x‖₂ ≤ max(atol, rtol ‖b‖₂)，包括重启前和周期中途。零更新可以继续。
+  限步返回 1 并保留解与真实残差。尚有预算且递推耗尽或整周期解未变时，单组返回 6、
+  批量返回 7 并清零解与残差。数值失效仍为 3。重启可能停滞，不保证收敛。
+* 运行 `python -m taichi_forge.examples.graph.device_csr_gmres --arch cuda --archive gmres.tcm`。
+  仅安装配套 Runtime 的环境可用 `python tests/python/aot/solvers/aot_device_csr_gmres_probe.py cuda gmres.tcm`
+  重放两个方向的装配、求解和乘法。两端精度须相同。
 
 ### 变长批量对称分块装配与 MINRES
 
@@ -5467,9 +5499,9 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 * 所有数组均为独占存储的一维标量 ndarray。行边界长 n+1，列号和系数长度
   等于正容量。索引、DeviceExtent 状态和长度为 1 的 `limit`、`status`、
   `iterations`、可选 `upstream_status` 使用 i32。每个数组最多 2³¹−1 字节。
-  浮点数组统一为 f32 或 f64。向量长 n，工作区长 4n，内容可覆盖。
+  浮点数组统一为 f32 或 f64。向量长 n，除上述 GMRES 外工作区长 4n，内容可覆盖。
   `initial=None` 表示从零开始。步数预算非负。
-* 每次用实际写入的 x 重算 `residual = b - Ax`。成功要求二范数
+* 每次用实际写入的 x 重算 `residual = b - op(A)x`。成功要求二范数
   `||residual|| ≤ max(atol, rtol * ||b||)`。默认绝对容差 1e−5、相对容差 0。
   两者均可为零，非零时须舍入为当前精度的有限正正规数。初值、最后允许的一步和
   BiCGSTAB 的中间解都检查。一次完整更新计一步，中间解达标也计一步。
@@ -5480,7 +5512,7 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   后接乘法时将状态传给 `upstream_status`，只在回代成功时保存下一帧初值。
 * 使用缩放二范数。次正规输入或中间量、检测到的非零乘积或商下溢以及非有限
   运算会保守拒绝。极端尺度下可能需要先缩放问题。舍入和融合乘加可能影响步数。
-  一个设备写入者执行迭代，每步工作量与 n 加有效条目数成正比。无自动微分。
+  一个设备写入者执行迭代，除上述 GMRES 外每步工作量与 n 加有效条目数成正比。无自动微分。
 * AOT 用 `source_bindings` 命名全部数组和长度状态，准备一次后更新内容并提交。
   绑定保活到完成，主机读取或复用前等待。Vulkan f64 声明 `spirv_has_float64` 和
   `spirv_has_int64`，f32 无需这两项。
