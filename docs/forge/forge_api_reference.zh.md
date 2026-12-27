@@ -4903,6 +4903,52 @@ builder.device_csr_matmul(*csr, y, z, adjoint, extent=edges, transpose=True, ups
 所有缓冲区保持独立，等待完成后检查末级状态。[完整示例](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
 在设备端发布两组数量，同一张表连续计算 JX 和 Jᵀ(JX)，导出时把三个 extent 的状态数组都纳入绑定。
 
+### 动态 CSR 线性组合与给定值消元
+
+普通调用用 `ti.linalg`，GraphBuilder 有同名方法。以下两步也可独立使用。
+每张表是 (行偏移, 列号, 值) 三元组，各自使用一个 DeviceExtent。
+
+```python
+builder.device_csr_combine(
+    A, B, coefficients, C, combined, left_extent=sa, right_extent=sb,
+    extent=sc, cols=n, left_status=prior_a, right_status=prior_b,
+)
+builder.device_csr_eliminate(
+    C, rhs, fixed, prescribed, E, corrected, eliminated,
+    source_extent=sc, extent=se, upstream_status=combined,
+)
+```
+
+组合适用于同形矩形表，列数为 n。设备数组 `coefficients` 长度为 2，
+每次提交时读取 α 和 β，得到 C = αA + βB。各行先按 A 的存储顺序、
+再按 B 的存储顺序逐项缩放并累加。输出容量按坐标并集计算。
+未排序、重复列、显式零、空行与空表均可用。零系数和抵消零不删除结构。
+两个系数和两表的有效值都须合法，即使系数为零。
+
+消元单独接受方阵，阶数由行偏移长度减一得到。掩码 `fixed` 的 1 表示固定，
+0 表示自由。掩码、给定值、原右端和新右端都与阶数等长。令 P 投影到自由分量，
+g 在固定处取 `prescribed`，其余为零。新矩阵 E = PCP + (I − P)，
+新右端为 P(rhs − Cg) + g。固定行各占一个单位对角，即使原来缺该项。
+自由行只保留自由列的不同结构位置，固定列贡献按原存储顺序逐项从右端减去。
+无约束时得到合并重复项后的原矩阵和原右端。全约束时得到单位阵和给定值。
+检查整个有效矩阵，但不使用固定行的原右端或自由位置的给定值。
+输入不变，原方程中自由行的残差衡量求解误差，固定行的 Cx − rhs 是反力。
+消元保持对称性，调用方应确认求解器要求的正定性。
+
+两步均逐行严格递增输出列号，保留结构零。重排可能改变舍入。
+存储、精度、上游状态、独立端口和在途寿命沿用下节稀疏乘积的约定。
+同精度 f32 或 f64，Vulkan f64 要求 Float64 和 Int64。索引、掩码和状态为 i32。
+单数组不超过 2³¹−1 字节。有效前缀以外的输入不读取。状态 0 为成功，
+1 至 6 依次为计数、偏移、列号、数值、上游、容量失败，7 为非法掩码。
+非有限、次正规和非零运算结果丢失成零都按数值失败处理。
+失败清空输出，偏移和值置零，列号置 −1，计数为 [0,1]，消元还将新右端清零。
+成功空表的计数为 [0,0]。向下游同时传递计数与状态。
+
+两步均直接在输出行内有序插入，无额外工作区。长行逆序插入可能产生二次移动成本。
+[示例](../../python/taichi_forge/examples/graph/sparse_system.py)将加权装配、组合、消元与 CG 接成一次提交。
+运行 `python -m taichi_forge.examples.graph.sparse_system --arch cpu`，
+可加 `--eager` 普通调用或 `--archive system.tcm` 导出。
+
 ### 两张动态 CSR 的稀疏乘积
 
 用 `ti.linalg.device_csr_product` 或 GraphBuilder 同名方法。三元组依次为

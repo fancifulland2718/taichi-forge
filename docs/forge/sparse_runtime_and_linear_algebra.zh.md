@@ -160,6 +160,18 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 组合与消元的输出容量
+
+[线性组合与消元](../../python/taichi_forge/linalg/_device_csr_system.py)复用逐行有序插入。
+[单槽用例](../../tests/python/sparse/test_device_csr_system.py)将两张各有四条重复项的表合并成一项。
+[消元用例](../../tests/python/aot/solvers/aot_device_csr_system_probe.py)中，一张三阶空表在全约束时需要三个对角位。
+因此原表有效长度不能充当消元容量上限。一般可按原表容量加阶数预留，仍需满足字节上限。
+已知结构时直接按自由子块不同位置数加固定行数预留。
+
+对每行 p 条参与插入的输入和 z 个不同输出列，查找与移动上界为 O(p log(1+z) + z²)，
+另计前缀核验、固定列修正及清尾。两步没有额外工作表。若实测长行移动主导成本，
+可再评估为已排序输入采用双路归并。本例只验证通用乱序输入的语义，未评估大规模吞吐。
+
 ### 动态 CSR 的显式乘积
 
 [设备乘积](../../python/taichi_forge/linalg/_device_csr_product.py)逐行插入不同列。

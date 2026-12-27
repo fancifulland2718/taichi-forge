@@ -5978,6 +5978,55 @@ example](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
 publishes two counts on device, reuses one CSR for JX and Jᵀ(JX) and
 exports the graph with all three extent states bound as arrays.
 
+### Dynamic CSR linear combinations and prescribed values
+
+Both operations are available through `ti.linalg` and GraphBuilder and can be used independently.
+Each matrix is a triple of row offsets, column indices and values with its own DeviceExtent.
+
+```python
+builder.device_csr_combine(
+    A, B, coefficients, C, combined, left_extent=sa, right_extent=sb,
+    extent=sc, cols=n, left_status=prior_a, right_status=prior_b,
+)
+builder.device_csr_eliminate(
+    C, rhs, fixed, prescribed, E, corrected, eliminated,
+    source_extent=sc, extent=se, upstream_status=combined,
+)
+```
+
+For equal rectangular shapes with n columns, the two device coefficients give C = αA + βB.
+Each row processes scaled entries in storage order, first A then B. Size the output for the union
+of coordinates. Unsorted and duplicate columns, explicit zeros, empty rows and empty tables are
+valid. A zero coefficient or cancellation preserves structural entries. Both coefficients and all
+active entries must be valid even when a coefficient is zero.
+
+Elimination accepts a square matrix of order len(offsets) − 1. The mask `fixed` uses 1 for fixed
+and 0 for free components. The mask, prescribed values and both RHS vectors have one entry per row.
+Let P project onto free components and let g contain prescribed values at fixed components and
+zero elsewhere. The outputs are E = PCP + (I − P) and P(rhs − Cg) + g. Allow one unit diagonal
+per fixed row, even for missing diagonals, plus the distinct free-free coordinates. Subtract fixed
+column contributions in storage order. No constraints leave the coalesced matrix and RHS unchanged.
+Fixing all components gives the identity and prescribed values. All active matrix entries are checked.
+The original RHS at fixed rows and prescribed values at free rows are ignored. The inputs remain
+available to evaluate Cx − rhs. Free rows measure solution error while fixed rows give reactions.
+Elimination preserves symmetry. Callers must ensure positive definiteness when required.
+
+Both operations emit strictly increasing columns within each row and keep structural zeros.
+Reordering may affect rounding. Follow the storage, upstream status, separate binding and lifetime
+rules of the sparse product below. Use one precision, f32 or f64. Vulkan f64 requires Float64 and
+Int64. Indices, masks and statuses use i32. Each array is limited to 2³¹−1 bytes. Unused tails are
+ignored. Status 0 means success. Codes 1 through 6 indicate count, offset, column, arithmetic,
+upstream or capacity failure respectively. Code 7 indicates an invalid mask. Nonfinite or subnormal
+values and nonzero results lost to zero are arithmetic failures. Failure clears offsets, values and
+the corrected RHS, sets columns to −1 and publishes [0,1]. Successful empty output publishes [0,0].
+Pass both extent and status downstream.
+
+Both operations insert into the output row without extra workspace. Reverse order may require
+quadratic movement in a long row. The [example](../../python/taichi_forge/examples/graph/sparse_system.py)
+runs weighted assembly, combination, elimination and CG in one submission.
+Run `python -m taichi_forge.examples.graph.sparse_system --arch cpu` with optional
+`--eager` for direct calls or `--archive system.tcm` for export.
+
 ### Sparse products of two mutable CSR matrices
 
 Use `ti.linalg.device_csr_product` or the matching GraphBuilder method.
