@@ -5968,6 +5968,59 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Mixed boundaries for device graph Laplacians
+
+`ti.linalg.device_laplacian_solve` and its GraphBuilder counterpart accept an optional
+`boundary` keyword. Omit it to retain the unanchored interface below. Components
+are rebuilt from positive weights on each frame. Zero weights and loops carry no flux.
+
+```python
+op.device_laplacian_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    extent=edges, upstream_status=produced, project=False, flux=flux, balance=balance,
+    boundary=(fixed, prescribed, conductance, external, exchange, reaction),
+)
+```
+
+The tuple contains six independent length-N vectors. The first four are inputs.
+Use i32 zeros and ones for fixed and the same f32 or native f64 as b elsewhere.
+Supply finite values even in inactive slots. Prescribed vertices take x=g exactly.
+Nonnegative conductance d to external potential u gives outward exchange e=d(x−u).
+A zero coefficient closes the port. No threshold drops small positive coefficients
+or weights. Return exchange and reaction on every frame. The latter is extra
+injection r=Lx+e−b at prescribed vertices, zero elsewhere. It includes the
+vertex's own load and exchange. Flux and balance still describe edges only.
+Use device_scatter_sum on reaction with labels to obtain totals by component.
+
+Any prescribed vertex or positive d anchors its component. Such components retain
+their loads and absolute potentials even with project=True. Initialize free vertices
+to zero and prescribed vertices to g. Update only free vertices with L+diag(d),
+holding search directions at zero on prescribed vertices. An isolated free exchange
+vertex solves x=u+b/d. An entirely prescribed group needs no iterations.
+Only floating components use the compatibility check, optional projection and
+zero-mean gauge below. The numerical reference remains a free row. The same binding
+can change edges, masks, given potentials and exchange parameters between frames.
+
+Let t=b−removed. Check prescribed values and every free equation using stored x.
+Return residual=t−Lx−e on free rows and zero on prescribed rows. In anchored groups
+the scale is the maximum of |t| and the initial absolute residual over free rows.
+Floating groups retain max|t|. Independently check |Σ(t+r)−Σe| in each group
+using max(max|t|, max|r|, max|e|, |Σe|). Each bound is atol + rtol times its scale.
+Sum in vertex order in storage precision. Invalid masks, negative conductances
+and nonfinite inputs give status 2. Arithmetic or final conservation failure gives
+3. Only consume a successful frame. Failure also clears exchange and reaction.
+
+Keep arrays disjoint, each within 2³¹−1 bytes. Preserve types, shapes and disjointness
+on rebind. Keep storage alive and inputs stable through completion. Scratch size and
+dispatch count are unchanged. Extra work is O(N) per step and final accounting reuses
+CG storage. The backend requirements below apply, including shaderFloat64 and
+shaderInt64 for Vulkan f64.
+
+Run `python -m taichi_forge.examples.graph.device_laplacian_boundary --arch cuda`
+for device gather, solve, edge flux and reaction sums. Use `--project` for direct
+input with projection, `--eager` for ordinary calls or `--archive boundary.tcm`
+for a standalone plan. Replay with `tests/python/aot/solvers/aot_device_laplacian_boundary_probe.py`.
+
 ### Unanchored weighted graph Laplacian
 
 Use `ti.linalg.device_laplacian_solve` or the same GraphBuilder method.

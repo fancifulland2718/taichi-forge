@@ -4904,6 +4904,49 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 设备端图拉普拉斯混合边界
+
+`ti.linalg.device_laplacian_solve` 和 GraphBuilder 的同名方法接受可选关键字 `boundary`。
+不传时沿用下节的无锚接口。仍按正权边每帧分组，零权和自环不传递通量。
+
+```python
+op.device_laplacian_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    extent=edges, upstream_status=produced, project=False, flux=flux, balance=balance,
+    boundary=(fixed, prescribed, conductance, external, exchange, reaction),
+)
+```
+
+元组内六个一维数组各有 N 个元素。前四项只读，后两项每帧覆盖。fixed 是 i32 的 0/1 掩码，
+其余与 b 同为 f32 或原生 f64。即使某项边界未启用也传有限值。给定点直接取 x=g=prescribed。
+非负系数 d=conductance 和外界势 u=external 产生向外流量 e=d(x−u)，写入 exchange。
+d=0 关闭交换。不给小正权或小正系数设阈值。给定点的 reaction 为另需注入的
+r=Lx+e−b，计入该点自己的载荷、交换和全部边，自由点 r 恒为零。
+flux 和 balance 仍仅描述边通量及其净流出。可直接按 labels 对 reaction 作 device_scatter_sum。
+
+含给定点或正 d 的分量保持绝对势和载荷，即使 project=True 也不做投影。
+初始势在给定点取 g，自由点取零。仅自由点参加更新，方向向量在给定点为零，
+算子为 L+diag(d)。孤立交换点满足 x=u+b/d，全给定组无需迭代。
+没有上述两种约束的分量才使用下节的相容性检查、可选投影和零均值规则。
+数值参考点仍为自由点。掩码、给定值、交换参数和有效边均可在原绑定上换帧。
+
+令 t=b−removed。用写回的 x 检查规定值及所有自由行，residual 自由行写 t−Lx−e，
+给定行写零。有约束组用自由行上 |t| 和初值绝对残差的最大值作尺度，浮动组用组内 max|t|。
+每组另核 |Σ(t+r)−Σe|，尺度为 max(max|t|, max|r|, max|e|, |Σe|)。
+两项各以 atol + rtol·尺度为界，使用存储精度按顶点顺序求和。
+掩码非法、负系数或非有限输入报 2，算术或最终收支失败报 3。
+只消费 status=0 的结果。失败也清空 exchange、reaction，原有状态码与清理规则不变。
+
+边界数组和其余数组各自独立，不得别名，每个数组总字节数不超过 2³¹−1。
+保持绑定存活和输入稳定到提交完成，重绑保持类型、形状及互斥约束。
+沿用下节的工作区与派发次数。每步仅增加 O(N) 工作量，组收支复用迭代后的临时区。
+三端支持要求同下节，Vulkan f64 需要 shaderFloat64 和 shaderInt64。
+
+`python -m taichi_forge.examples.graph.device_laplacian_boundary --arch cuda` 演示设备选边、
+求解、通量及分组反力。加 `--project` 演示直接输入和显式投影，`--eager` 用普通调用，
+`--archive boundary.tcm` 导出当前模式。独立消费脚本为
+`tests/python/aot/solvers/aot_device_laplacian_boundary_probe.py`。
+
 ### 设备端无锚图拉普拉斯求解
 
 `ti.linalg.device_laplacian_solve` 和 GraphBuilder 同名方法求逐帧变化的非负加权无向图。
