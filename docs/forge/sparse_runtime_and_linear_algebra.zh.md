@@ -160,6 +160,21 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 相关列与数值秩
+
+[小矩阵 SVD](../../python/taichi_forge/linalg/_device_svd.py)分开处理旋转时的消去和解算时的相对截断。
+用全 1 的 4×6 矩阵与四项全为 6 的单列右端，最小范数解的六项均为 1。
+开发中曾在 CPU f32 上观察到精确相关列旋转后留下的微小残量反复参与旋转，最终报告数值失败。
+现在仅当旋转中较小列的范数降至旋转前该列范数的 ε 倍或以下，才把这一列清零。
+三端在此例均得到秩 1。另用对角元 2⁻⁹⁰ 和 −2⁹⁰ 验证，独立的小方向仍能保留。
+[边界测试](../../tests/python/linear_algebra/test_device_svd.py)还覆盖大除数和同一右端内的不同尺度。
+
+[重放用例](../../tests/python/aot/libraries/aot_device_svd_probe.py)的谱为 (1,1,2⁻¹⁰) 时，
+默认阈值保留三项，rcond = 2⁻¹⁰ 时按严格大于只保留两项，原分解不变。
+极近的相关列可能与舍入误差无法区分，rcond = 0 也不能恢复已消去的有效数字。
+未为小矩阵路径增加高精度累加或误差估计。若需要区分接近工作精度的奇异值，
+应以更高精度的独立参考重查保留子空间及解误差，避免只看重构残差。
+
 ### 高矩阵拟合的精度边界
 
 [设备 QR 示例](../../python/taichi_forge/examples/graph/device_qr.py)可直接复用正交因子。

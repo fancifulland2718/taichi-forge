@@ -1560,6 +1560,58 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Batched SVD and minimum-norm least squares
+
+Factor small real dense matrices of any aspect ratio as A = U diag(s) Vᵀ on CPU,
+CUDA and capable Vulkan devices. GraphBuilder exposes the same two operations.
+
+```python
+svd = u, s, v, factor_status
+ti.linalg.device_svd_factor(a, *svd)
+ti.linalg.device_svd_solve(*svd, b, x, rank, status)
+# Reuse the same read-only factors with a different cutoff.
+ti.linalg.device_svd_solve(*svd, b, x, rank, status, rcond=1e-3)
+```
+
+Let K = min(M,N) and L = max(M,N). Use A (M,N), U (M,K), s (K,), V (N,K),
+B (M,R) and X (N,R). Use R = 1 for a single column. Prepend a common P for batches.
+The two status arrays and rank are i32 of shape (1,) or (P,). Use f32 throughout
+or f64 throughout. Vulkan f64 requires both Float64 and Int64, including at export.
+Dimensions must be positive. Each array is limited to 2³¹−1 bytes. Use disjoint
+compact scalar ndarrays, kept alive and externally unchanged in flight.
+Both A and B are preserved. Refactor after changing A.
+
+One-sided Jacobi rotates the columns of A or Aᵀ without forming normal equations.
+Singular values are nonnegative and sorted in descending order. Corresponding
+positive directions are orthonormal columns of U and V. Both columns are zero
+for a zero singular value, with no null-space completion. Signs and bases within
+repeated subspaces may vary. A pair rotates if the absolute normalized inner
+product exceeds min(0.001, 2Lε), where ε is machine epsilon. Stop after a sweep
+without rotations or at the positive signed i32 limit `max_sweeps` (default 32).
+Both sets of directions must pass a final orthogonality check. Each system uses
+one device work item. Factorization uses the (M+N+1)K floating output elements
+as scratch. Solves accumulate directly into X without extra workspace arrays.
+
+Rank counts sⱼ > rcond × s₀. The keyword `rcond` defaults to min(1, Lε).
+Supply a real in [0,1], at least the smallest positive normal of the working
+dtype if nonzero. Each keyword is fixed in its respective plan. Solves accumulate
+Vᵣ Σᵣ⁻¹ Uᵣᵀ B directly without damping or an explicit pseudoinverse. Discarding
+positive singular values solves the truncated model. Zero matrices succeed with
+zero rank and solution. During a rotation, a smaller column reduced to at most
+ε times its previous norm is treated as cancellation. Very large dynamic ranges
+can still lose small components or overflow. Subnormal singular values are unsupported.
+
+Check both statuses per system before consuming X or its fit. Factor status is
+0 for success, 1 for failed orthogonality and −1 for numerical failure. Failure
+clears the factors. Solve status is 0 for success, −1 for numerical failure and
+−2 for unusable factors. Failure clears X and sets rank to −1. Solves check
+spectrum and directions. The caller must keep outputs of one factorization together.
+
+The [example](../../python/taichi_forge/examples/graph/device_svd.py) exports
+`refresh` (factor, solve, compute AX) and `solve` (replace B only).
+Run `python -m taichi_forge.examples.graph.device_svd --arch cpu --archive svd.tcm`
+or replace `--archive svd.tcm` with `--eager` for ordinary calls.
+
 ### Batched QR and undamped least squares
 
 For a real full-column-rank matrix A (M ≥ N), minimize ‖AX − B‖²_F using compact Householder QR.

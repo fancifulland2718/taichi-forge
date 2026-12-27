@@ -1257,6 +1257,46 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 批量 SVD 与最小范数最小二乘
+
+在 CPU、CUDA 和具备相应能力的 Vulkan 上，对实稠密小矩阵（高、方、宽均可）计算
+A = U diag(s) Vᵀ。分解和求解可直接调用，也可用 GraphBuilder 同名方法。
+
+```python
+svd = u, s, v, factor_status
+ti.linalg.device_svd_factor(a, *svd)
+ti.linalg.device_svd_solve(*svd, b, x, rank, status)
+# Reuse the same read-only factors with a different cutoff.
+ti.linalg.device_svd_solve(*svd, b, x, rank, status, rcond=1e-3)
+```
+
+设 K = min(M,N)、L = max(M,N)。A 为 (M,N)，U 为 (M,K)，s 为 (K,)，V 为 (N,K)，
+左右方向均按列存储。B 为 (M,R)，X 为 (N,R)，单列用 R = 1。批量时以上形状统一加前导维 P。
+各状态及 rank 是 i32 数组，单组形状 (1,)，批量为 (P,)。其他数组统一使用 f32 或 f64。
+Vulkan f64 需 Float64 和 Int64，导出时显式声明两项。各维为正，单数组最多 2³¹−1 字节。
+各端口用独立紧凑标量 ndarray，保持存活且在途不外改。A 或 B 均保留。A 改变后重新分解。
+
+单边 Jacobi 旋转 A 或 Aᵀ 的列，不形成法方程。奇异值非负、降序。正奇异值对应的列分别正交归一。
+零奇异值对应的 U、V 列均填零，不补零空间基。重根的基和方向符号可变。
+每对列按归一化内积判断是否旋转，停止阈值为 min(0.001, 2Lε)，ε 为当前精度的机器精度。
+每次扫描遍历所有列对，整轮无旋转则提前停止。关键字 `max_sweeps` 默认 32，可用正 i32 整数。
+最终检查两侧方向的正交性。每组一个设备工作项，原地使用分解输出，共 (M+N+1)K 个浮点数。
+求解直接写 X，无额外数组工作区。
+
+求解只保留 sⱼ > rcond × s₀，rank 返回保留个数。关键字 `rcond` 默认为 min(1, Lε)，
+可取 [0,1] 中的实数，非零时至少为当前精度的最小正规数。两项关键字均为各自计划的固定参数。
+直接累加 Vᵣ Σᵣ⁻¹ Uᵣᵀ B，不生成伪逆或加阻尼。主动舍去正奇异值时得到截断模型的最小范数解。
+零矩阵成功且秩和解均为零。极端尺度仍可能发生下溢、消去或中间值溢出，次正规奇异值不受支持。
+[数值边界](sparse_runtime_and_linear_algebra.zh.md#相关列与数值秩)说明了旋转中的舍入和截断的区别。
+
+逐系统检查状态。分解 0 成功，1 未通过最终正交检查，−1 数值失败，失败清空该组因子。
+求解 0 成功，−1 数值失败，−2 因子不可用，失败清零该组解并置 rank 为 −1。
+求解检查谱和方向，但调用方仍须保证同一次分解的输出配套。只有两状态均为 0 才消费解及其拟合值。
+
+[示例](../../python/taichi_forge/examples/graph/device_svd.py)的 `refresh` 同图分解、求解并计算 AX，
+`solve` 仅换 B。运行 `python -m taichi_forge.examples.graph.device_svd --arch cpu --archive svd.tcm`
+导出两份计划，将 `--archive svd.tcm` 换为 `--eager` 可试普通调用。
+
 ### 批量 QR 分解与无阻尼最小二乘
 
 对实满列秩矩阵 A（M ≥ N），用紧凑 Householder 分解最小化 ‖AX − B‖²_F。
