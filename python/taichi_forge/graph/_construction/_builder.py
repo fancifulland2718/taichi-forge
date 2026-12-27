@@ -800,6 +800,32 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_combine(
+        self, left, right, coefficients, out, status, *, left_extent, right_extent, extent, cols,
+        left_status=None, right_status=None,
+    ):
+        """Record linalg.device_csr_combine with two device coefficients."""
+        from taichi_forge.graph._operators._device_csr_system import DeviceCSRCombineNode
+
+        return self._append_native(
+            DeviceCSRCombineNode(
+                left, right, coefficients, out, status, left_extent, right_extent, extent, cols,
+                left_status, right_status,
+            )
+        )
+
+    def device_csr_eliminate(
+        self, source, rhs, fixed, prescribed, out, out_rhs, status, *, source_extent, extent, upstream_status=None,
+    ):
+        """Record linalg.device_csr_eliminate with mutable boundary values and mask."""
+        from taichi_forge.graph._operators._device_csr_system import DeviceCSREliminateNode
+
+        return self._append_native(
+            DeviceCSREliminateNode(
+                source, rhs, fixed, prescribed, out, out_rhs, status, source_extent, extent, upstream_status,
+            )
+        )
+
     def device_csr_product(
         self, left, right, out, status, *, left_extent, right_extent, extent, left_cols, right_cols,
         transpose_left=False, transpose_right=False, left_status=None, right_status=None,

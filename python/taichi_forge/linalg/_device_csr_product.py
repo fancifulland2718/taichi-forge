@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
-from numbers import Integral
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.linalg._device_csr_assembly import check_storage, column_count, csr_tuple, publisher, row_inserter
 from taichi_forge.linalg._device_csr_krylov import _arithmetic
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
@@ -30,18 +30,6 @@ class _Layout:
     gram: bool
 
 
-def _csr(buffers):
-    if not isinstance(buffers, tuple) or len(buffers) != 3:
-        raise TypeError("Each CSR must be a tuple of offsets, columns and values")
-    return buffers
-
-
-def _columns(n):
-    if isinstance(n, bool) or not isinstance(n, Integral) or not 0 < n <= 0x7FFFFFFF:
-        raise ValueError("Column counts must be positive i32 dimensions")
-    return int(n)
-
-
 def prepare_product(left, right, out, status, left_extent, right_extent, extent, left_cols, right_cols,
                     transpose_left, transpose_right, left_status, right_status, diagonal, gram):
     if is_tape_active() or is_fwd_mode_active():
@@ -52,17 +40,17 @@ def prepare_product(left, right, out, status, left_extent, right_extent, extent,
         raise TypeError("Expected DeviceExtent objects for inputs and output")
     if not isinstance(transpose_left, bool) or not isinstance(transpose_right, bool):
         raise TypeError("Transpose flags must be boolean")
-    ac = _columns(left_cols)
-    bc = ac if gram else _columns(right_cols)
+    ac = column_count(left_cols)
+    bc = ac if gram else column_count(right_cols)
     arrays = {}
-    arrays["a_offsets"], arrays["a_columns"], arrays["a_values"] = _csr(left)
+    arrays["a_offsets"], arrays["a_columns"], arrays["a_values"] = csr_tuple(left)
     arrays["a_state"] = left_extent.state
     if gram:
         arrays["diagonal"] = diagonal
     else:
-        arrays["b_offsets"], arrays["b_columns"], arrays["b_values"] = _csr(right)
+        arrays["b_offsets"], arrays["b_columns"], arrays["b_values"] = csr_tuple(right)
         arrays["b_state"] = right_extent.state
-    arrays["offsets"], arrays["columns"], arrays["values"] = _csr(out)
+    arrays["offsets"], arrays["columns"], arrays["values"] = csr_tuple(out)
     arrays.update(state=extent.state, status=status)
     for name, buf in (("left_status", left_status), ("right_status", right_status)):
         if buf is not None:
@@ -82,13 +70,7 @@ def prepare_product(left, right, out, status, left_extent, right_extent, extent,
     for prefix, count in (("a_", left_extent), ("b_", right_extent), ("", extent)):
         if gram and prefix == "b_":
             continue
-        cap = count.capacity
-        if cap <= 0 or cap * (8 if dtype == ti.f64 else 4) > 0x7FFFFFFF:
-            raise ValueError("Expected positive capacities within signed 32-bit byte range")
-        if arrays[prefix + "columns"].shape != (cap,) or arrays[prefix + "values"].shape != (cap,):
-            raise ValueError("Column and value storage must match the corresponding capacity")
-        if count.state.shape != (2,):
-            raise ValueError("Each extent requires two state entries")
+        check_storage(arrays, prefix, count, dtype)
     for key in ("left_status", "right_status", "status"):
         if key in arrays and arrays[key].shape != (1,):
             raise ValueError("Each status must have length one")
@@ -119,37 +101,8 @@ def _kernel(o):
     check_b = _csr_index_check(o.br, o.bc, o.cb)
     _, invalid, product, add, _, _, _, _, _ = _arithmetic(dtype, rows, o.capacity)
 
-    @ti.func
-    def insert(cols: ti.template(), vals: ti.template(), start, end, col, value):
-        # Search the sorted part of the current row before testing capacity.
-        # Even a full output may still receive duplicate contributions.
-        lo, hi = start, end
-        while lo < hi:
-            mid = lo + (hi - lo) // 2
-            if cols[mid] < col:
-                lo = mid + 1
-            else:
-                hi = mid
-        found = False
-        if lo < end:
-            found = cols[lo] == col
-        code = 0
-        if found:
-            updated, bad = add(vals[lo], value)
-            if bad:
-                code = 4
-            else:
-                vals[lo] = updated
-        elif end >= o.capacity:
-            code = 6
-        else:
-            j = end
-            while j > lo:
-                cols[j], vals[j] = cols[j - 1], vals[j - 1]
-                j -= 1
-            cols[lo], vals[lo] = col, value
-            end += 1
-        return end, code
+    insert = row_inserter(o.capacity, add)
+    finish = publisher(rows, o.capacity)
 
     @ti.func
     def contribute(cols: ti.template(), vals: ti.template(), start, end, col, x, y, weight):
@@ -239,15 +192,7 @@ def _kernel(o):
                                 break
                     if code != 0:
                         break
-            if code != 0:
-                total = 0
-                for r in range(rows):
-                    offsets[r] = 0
-            offsets[rows] = total
-            for e in range(total, o.capacity):
-                cols[e], vals[e] = -1, dtype(0.0)
-            state[0], state[1] = total, ti.cast(code != 0, ti.i32)
-            status[0] = code
+            finish(offsets, cols, vals, state, status, total, code)
 
     return multiply
 
