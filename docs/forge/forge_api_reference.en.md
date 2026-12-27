@@ -6538,6 +6538,55 @@ rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
 
+### Multiple right-hand sides on dynamic CSR
+
+Place loads in columns. The example uses CG with `ti.linalg` or a GraphBuilder as op.
+Assembly status selects matrices. Solve status selects individual columns.
+Run `python -m taichi_forge.examples.graph.device_csr_multi_solve --arch cpu` for a complete example.
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_multi_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, initial=seed, upstream_status=assembled, atol=0, rtol=1e-5,
+)
+op.device_csr_batch_matmul(
+    rows, cols, values, x, product, verified, **active,
+    column_status=True, upstream_status=status,
+)
+```
+
+* For one fixed order N use `extent=extent` in place of orders and states, S=1 and
+  `device_csr_matmul`. For S slots use S orders n bounded by N and S (count, overflow)
+  state pairs. Store one full square CSR per slot with N+1 local row offsets,
+  C local column indices and C values. Unsorted duplicates accumulate in storage order.
+  The optional assembly status has length S.
+* Fix K≥1 at plan creation. Use compact scalar arrays of shape (N,K) or (S,N,K)
+  for b, optional seed, x, residual and product. Use S·K entries indexed by s·K+j
+  for each of limit, status, steps and verified. Each column starts at zero or its seed,
+  checked even at zero budget. Only the first n rows participate.
+* CG assumes a real SPD matrix. Use `method="gmres"` for general nonsingular matrices,
+  with restart from 1 to 32 (default 16). To solve the transpose set `transpose=True`
+  on both solve and multiply. Each cycle uses up to min(n,restart) Arnoldi steps.
+  Counts and limits span cycles. Both methods run independent unpreconditioned iterations
+  in one solve dispatch without replicating CSR or forming a transpose.
+* Allocate S·K·W flat workspace entries. CG needs W=4N. GMRES needs W=(r+2)N+r²+4r+1
+  for r=min(N,restart). Use i32 for indices, metadata, limits and counts, one of f32
+  or native f64 throughout the other arrays, and at most 2³¹−1 bytes per array.
+  Vulkan f64 requires shaderFloat64 and shaderInt64. Keep bindings disjoint, live
+  and free of external writes through completion. Solve writes x, residual, scratch
+  (contents unspecified), status and steps. Multiply writes product and verified.
+  Change coefficients, prefixes, loads, seeds and limits between submissions.
+  Reset seeds when identities change.
+* Status 0 requires ‖residual‖₂ ≤ max(atol,rtol·‖b‖₂) per column with residual=b−op(A)x
+  recomputed from stored x. Status 1 preserves the last candidate and true residual.
+  Codes 2 through 5 indicate invalid input, numerical failure, invalid extent or overflow,
+  and upstream rejection respectively. GMRES breakdown is 6 for one matrix or 7 in
+  a batch. Batch code 6 disables a zero-order slot. Codes ≥2 clear that column's x
+  and residual. Steps count completed updates. Output tails are zero. With
+  `column_status=True` an active column with nonzero upstream status returns product
+  code 5 and zero output. Disabled slots return 6. Whole-block gating remains the default.
+
 ### Box-constrained SPD quadratics on dynamic CSR
 
 Use `device_csr_box_qp` to minimize ½xᵀHx − bᵀx subject to lower ≤ x ≤ upper.

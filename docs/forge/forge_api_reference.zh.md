@@ -5364,6 +5364,48 @@ BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己�
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
 
+### 动态 CSR 的多右端求解
+
+同一矩阵的多个载荷可以直接排成列。下例用 CG，op 可为 `ti.linalg` 或 GraphBuilder。
+装配结果按槽传给求解器，求解状态按列传给乘法。完整示例见
+`python -m taichi_forge.examples.graph.device_csr_multi_solve --arch cpu`。
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_multi_solve(
+    rows, cols, values, b, x, residual, work, limit, status, steps,
+    **active, initial=seed, upstream_status=assembled, atol=0, rtol=1e-5,
+)
+op.device_csr_batch_matmul(
+    rows, cols, values, x, product, verified, **active,
+    column_status=True, upstream_status=status,
+)
+```
+
+* 单组用 `extent=extent` 替换 orders 和 states，乘回改用 `device_csr_matmul`。
+  单组 S=1、固定阶数 N。批量每槽最大阶数 N，orders 为 S 项，states 为 S 对
+  (count, overflow)。共享 S 份完整方阵 CSR，每槽有 N+1 项本地行偏移、C 项本地列号与 C 项值。
+  允许未排序的重复项，按存储顺序累加。可选 assembled 长度 S。
+* K≥1 在建计划时固定。b、可选 seed、x、residual、product 是紧凑标量数组，
+  单组形状 (N,K)，批量 (S,N,K)。limit、status、steps、verified 各有 S·K 项，
+  下标 s·K+j。每列从零或对应 seed 开始，零预算也先检查初值。仅使用前 n 行。
+* 默认 CG 要求实对称正定。一般非奇异方阵用 `method="gmres"`，可取
+  `restart=1..32`（默认 16）。解转置系统时求解和乘回均传 `transpose=True`。
+  每周期最多 min(n,restart) 个 Arnoldi 步，预算和计数跨周期。两种方法都无预条件，
+  每列独立迭代，每个求解节点一次设备调度，不复制 CSR 或显式转置。
+* 一维 work 共 S·K·W 项。CG 的 W=4N。GMRES 取 r=min(N,restart)，
+  W=(r+2)N+r²+4r+1。索引、状态、步数和预算用 i32，其余统一用 f32 或原生 f64。
+  每个数组总字节数不超过 2³¹−1。Vulkan f64 同时需要 shaderFloat64 和 shaderInt64。
+  绑定的数组须互不重叠，每次提交至完成保持有效、不由外部改写。
+  求解器只写 x、residual、work、status 和 steps，乘法只写 product 和 verified。
+  工作区内容无输出约定。换帧可改系数、有效前缀、右端、初值与预算，身份改变时重置初值。
+* 每列用实际存回的 x 重算 residual=b−op(A)x。仅当其二范数 ≤ max(atol,rtol·‖b‖₂)
+  才返回 0。1 保留限步候选与真实残差。2 输入非法，3 算术失败，4 范围或溢出状态无效，
+  5 上游失败。单组 GMRES 无法继续为 6，批量为 7，批量 6 表示零阶停用。
+  2 及以上清零该列解和残差，steps 记录已完成步数。输出尾部清零。
+  `column_status=True` 下，活动列上游非零时乘回状态为 5、输出清零，停用槽为 6。
+  不传该选项时沿用整块验收。
+
 ### 动态 CSR 的有界正定二次规划
 
 用 `device_csr_box_qp` 在 lower ≤ x ≤ upper 下最小化 ½xᵀHx − bᵀx。
