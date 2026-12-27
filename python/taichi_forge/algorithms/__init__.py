@@ -3,6 +3,7 @@ from ._group import warp_sum as warp_sum
 from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._height_bounds import height_bounds as height_bounds
 from ._operations._reduce import argmin as argmin, argmax as argmax
+from ._operations._device_csr_components import device_csr_components as device_csr_components
 from ._operations._device_gather import device_gather as device_gather
 from ._operations._device_group_rows import device_group_rows as device_group_rows
 from ._operations._device_scatter_sum import device_scatter_sum as device_scatter_sum

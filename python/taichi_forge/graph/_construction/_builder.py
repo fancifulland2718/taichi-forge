@@ -1035,6 +1035,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_components(
+        self, row_offsets, column_indices, labels, component_ids, representatives, status,
+        *, extent, component_extent, vertex_extent, upstream_status=None,
+    ):
+        """Record algorithms.device_csr_components for a mutable CSR edge prefix."""
+        from taichi_forge.graph._operators._device_csr_components import DeviceCSRComponentsNode
+
+        return self._append_native(
+            DeviceCSRComponentsNode(
+                row_offsets, column_indices, labels, component_ids, representatives, status,
+                extent, component_extent, vertex_extent, upstream_status,
+            )
+        )
+
     def device_group_rows(
         self, keys, unique, offsets, members, inverse, status,
         *, extent, group_extent, member_extent, upstream_status=None,
