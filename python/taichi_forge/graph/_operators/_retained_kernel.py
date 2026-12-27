@@ -1,4 +1,4 @@
-"""Retained kernel dispatches with fixed, pairwise disjoint scalar arrays."""
+"""Retained kernel dispatches with fixed scalar arrays and explicit access modes."""
 
 from itertools import combinations
 
@@ -10,16 +10,19 @@ from taichi_forge.graph._native import BackendCommandPlan, NativeGraphExecutable
 class RetainedDispatchExecutable(NativeGraphExecutable):
     exclusive_graph_submission = True
 
-    def __init__(self, source, arrays, dispatches, *, read_only, resource_prefix, reason):
+    def __init__(self, source, arrays, dispatches, *, read_only, resource_prefix, reason, read_write=()):
         from taichi_forge.graph._graph import Arg, ArgKind, GraphBuilder
 
         self._source = source
         self._arrays = arrays
         self._backend = "cpu" if ti.cfg.arch in (ti.x64, ti.arm64) else ti.cfg.arch.name
-        self._effects = tuple(
-            ResourceEffect(resource_prefix + name, GraphAccess.READ if name in read_only else GraphAccess.WRITE)
-            for name in arrays
-        )
+
+        def access(name):
+            if name in read_write:
+                return GraphAccess.READ_WRITE
+            return GraphAccess.READ if name in read_only else GraphAccess.WRITE
+
+        self._effects = tuple(ResourceEffect(resource_prefix + name, access(name)) for name in arrays)
         self._reason = reason
         builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
         ports = {
@@ -52,9 +55,11 @@ class RetainedDispatchExecutable(NativeGraphExecutable):
             fragmentation_reason=self._reason,
         )
 
-    def _export_retained_kernel(self, context):
+    def _export_retained_kernel(self, context, *, allow_shared_reads=False):
         names = [context.retained_arrays.require(array) for array in self._arrays.values()]
-        for left, right in combinations(names, 2):
+        for (left, a), (right, b) in combinations(zip(names, self._effects), 2):
+            if allow_shared_reads and a.access == b.access == GraphAccess.READ:
+                continue
             context.binding_constraints.append(dict(kind="disjoint", left=left, right=right))
         context.bound_graph(self._graph, self._bindings)
 
@@ -62,8 +67,8 @@ class RetainedDispatchExecutable(NativeGraphExecutable):
 class RetainedKernelExecutable(RetainedDispatchExecutable):
     """A single kernel consuming the arrays in binding order."""
 
-    def __init__(self, source, arrays, kernel, *, read_only, resource_prefix, reason):
+    def __init__(self, source, arrays, kernel, *, read_only, resource_prefix, reason, read_write=()):
         super().__init__(
             source, arrays, ((kernel, tuple(arrays)),),
-            read_only=read_only, resource_prefix=resource_prefix, reason=reason,
+            read_only=read_only, read_write=read_write, resource_prefix=resource_prefix, reason=reason,
         )

@@ -571,6 +571,12 @@ class _GraphAssembly:
         self._graph_reduction_sources.append(source)
         return self
 
+    def device_matmul(self, a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0):
+        """Record linalg.device_matmul with fixed storage and coefficients."""
+        from taichi_forge.graph._operators._device_matmul import DeviceMatmulNode
+
+        return self._append_native(DeviceMatmulNode(a, b, out, transpose_a, transpose_b, alpha, beta))
+
     def device_fft(
         self, src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None,
         axes=None,
