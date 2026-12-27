@@ -41,6 +41,27 @@ def prepare_components(
     return _kernel(n, edges, groups, upstream_status is not None), ports, arrays
 
 
+def _forest():
+    @ti.func
+    def root(parent: ti.template(), vertex):
+        node = vertex
+        while parent[node] >= 0:
+            node = parent[node]
+        return node
+
+    @ti.func
+    def join(parent: ti.template(), u, v):
+        a = root(parent, u)
+        b = root(parent, v)
+        if a != b:
+            if parent[a] > parent[b]:
+                a, b = b, a
+            parent[a] = parent[a] + parent[b]
+            parent[b] = a
+
+    return root, join
+
+
 @lru_cache(maxsize=128)
 def _kernel(n, edges, groups, chained):
     from taichi_forge.linalg._device_csr_matvec import _csr_index_check
@@ -48,12 +69,7 @@ def _kernel(n, edges, groups, chained):
     check = _csr_index_check(n, n, edges)
     index = ti.types.ndarray(ti.i32, 1)
 
-    @ti.func
-    def root(parent: ti.template(), vertex):
-        node = vertex
-        while parent[node] >= 0:
-            node = parent[node]
-        return node
+    root, join = _forest()
 
     @ti.kernel
     def components(
@@ -74,13 +90,7 @@ def _kernel(n, edges, groups, chained):
                     ids[i] = -1
                 for i in range(n):
                     for j in range(offsets[i], offsets[i + 1]):
-                        a = root(labels, i)
-                        b = root(labels, columns[j])
-                        if a != b:
-                            if labels[a] > labels[b]:
-                                a, b = b, a
-                            labels[a] = labels[a] + labels[b]
-                            labels[b] = a
+                        join(labels, i, columns[j])
 
                 # After all unions, the first vertex of a tree in this
                 # traversal is its minimum. The root's own ID is also the

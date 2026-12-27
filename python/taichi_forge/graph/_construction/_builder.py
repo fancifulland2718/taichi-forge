@@ -871,6 +871,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_laplacian_solve(
+        self, src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+        *, extent, project=False, upstream_status=None, atol=0.0, rtol=1e-5, flux=None, balance=None,
+    ):
+        """Record linalg.device_laplacian_solve on a changing undirected edge prefix."""
+        from taichi_forge.graph._operators._device_laplacian_solve import DeviceLaplacianSolveNode
+
+        return self._append_native(
+            DeviceLaplacianSolveNode(
+                src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+                extent, project, upstream_status, atol, rtol, flux, balance,
+            )
+        )
+
     def device_csr_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
