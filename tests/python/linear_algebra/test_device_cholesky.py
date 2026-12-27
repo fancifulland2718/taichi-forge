@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 from taichi_forge.graph._ir import GraphAccess
-from taichi_forge.linalg._device_cholesky import _layout
+from taichi_forge.linalg._device_dense_factor import _layout
 from tests import test_utils
 
 

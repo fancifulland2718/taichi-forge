@@ -583,6 +583,18 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_lu_factor(self, a, factor, perm, factor_status):
+        """Record linalg.device_lu_factor on retained arrays."""
+        from taichi_forge.graph._operators._device_lu import DeviceLUFactorNode
+
+        return self._append_native(DeviceLUFactorNode(a, factor, perm, factor_status))
+
+    def device_lu_solve(self, factor, perm, factor_status, rhs, out, status, *, transpose=False):
+        """Record a normal or transposed solve using retained LU factors."""
+        from taichi_forge.graph._operators._device_lu import DeviceLUSolveNode
+
+        return self._append_native(DeviceLUSolveNode(factor, perm, factor_status, rhs, out, status, transpose))
+
     def device_grid_interpolation(
         self, cells, fractions, nodes, offsets, columns, weights, status, workspace,
         *, point_extent, node_extent, extent, basis="linear", upstream_status=None, gradient_spacing=None,

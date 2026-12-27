@@ -15,6 +15,7 @@ from taichi_forge.linalg._device_csr_batch_least_squares import device_csr_batch
 from taichi_forge.linalg._device_csr_solve import device_csr_solve
 from taichi_forge.linalg._device_csr_system import device_csr_combine, device_csr_eliminate
 from taichi_forge.linalg._device_fft import device_fft, device_fft_aux_shape
+from taichi_forge.linalg._device_lu import device_lu_factor, device_lu_solve
 from taichi_forge.linalg._device_matmul import device_matmul
 from taichi_forge.linalg._dense_solve import solve
 from taichi_forge.linalg import experimental
