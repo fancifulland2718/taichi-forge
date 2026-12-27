@@ -6538,6 +6538,61 @@ rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
 
+### Box-constrained SPD quadratics on dynamic CSR
+
+Use `device_csr_box_qp` to minimize ½xᵀHx − bᵀx subject to lower ≤ x ≤ upper.
+Supply the full real symmetric positive definite H directly. Callers guarantee
+symmetry, definiteness and resolvable scales. Here op is `ti.linalg` or a
+GraphBuilder and assembled holds the device assembly status.
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_box_qp(
+    rows, cols, values, b, lower, upper, x, gradient, limit, status, steps, error,
+    **active, initial=seed, upstream_status=assembled, atol=1e-5,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, upstream_status=status,
+)
+```
+
+* For one system use `extent=extent` and `device_csr_matvec`. For a batch use
+  orders and states. Use the square solver layout with S slots of maximum
+  order N and capacity C. One system has S=1 and n=N. Pack N+1 row offsets,
+  C column indices and C values per slot. Indices are local. Only the active
+  prefix of n rows is read. Entries may be unsorted and duplicates add.
+  Supply one order n (zero disables) and a count/overflow pair per batch slot.
+* Pack N entries each for b, lower, upper, x, gradient and optional initial
+  per slot. Use −∞ for no lower bound, +∞ for no upper, both for free, and
+  equal finite bounds for locks. Supply one limit, status, steps, error and
+  optional upstream_status per slot. Indices, counts and statuses use i32.
+  All other buffers including error share one dtype (f32 or f64). Bind
+  disjoint rank-one scalar arrays of at most 2³¹−1 bytes each. No additional
+  workspace. Vulkan f64 requires shaderFloat64 and shaderInt64. No new
+  64-bit requirements for f32.
+* Project initial or zero, check optimality, then check the budget. One worker
+  per slot sweeps rows in order. Minimize in each coordinate with the newest
+  other components and project the result. Every sweep allows release from a
+  bound. Count completed sweeps in steps, each taking O(n+nnz) work.
+  Only positivity of the summed diagonal is checked for definiteness.
+* Recompute gradient=Hx−b from the stored x including locks. Use |gᵢ| in
+  the interior, max(−gᵢ,0) at a lower bound, max(gᵢ,0) at an upper bound,
+  and zero at a lock. Store the largest violation in error. Only a feasible
+  candidate with error ≤ atol gets 0. Use zero or a finite positive normal
+  atol (default 1e−5). Budget exhaustion (1) retains the feasible candidate,
+  gradient and error. Gate downstream use on success and check verified.
+* Input errors (2) include inverted bounds, wrong-signed infinities and
+  nonpositive diagonal sums. Detected subnormals, arithmetic failure and
+  stagnation above tolerance give 3. Bad counts give 4, upstream failure 5,
+  disabled slots 6. Codes 2 through 6 clear x and gradient and set error to
+  −1. Output vector tails are always zero. Keep bindings alive and inputs
+  fixed through completion. Update entries, prefixes, bounds, seeds and
+  budgets between submissions. Copy only successful seeds and clear or remap
+  them on reassignment. Replan for capacity, dtype, port or tolerance changes.
+* Export with `python -m taichi_forge.examples.graph.device_csr_box_qp --arch cuda --archive qp.tcm`.
+  Run `python tests/python/aot/solvers/aot_device_csr_box_qp_probe.py cuda qp.tcm`
+  with the matching Runtime.
+
 ### Block Cholesky preconditioning for dynamic CSR
 
 Pass `block_cholesky=(factor, factor_status)` to `device_csr_solve` or

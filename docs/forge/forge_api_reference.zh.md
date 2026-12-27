@@ -5364,6 +5364,47 @@ BiCGSTAB。实对称非奇异系统可用无预条件 MINRES。每槽用自己�
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
 
+### 动态 CSR 的有界正定二次规划
+
+用 `device_csr_box_qp` 在 lower ≤ x ≤ upper 下最小化 ½xᵀHx − bᵀx。
+直接传完整存储的实对称正定 H。调用方保证对称、正定和可分辨的数值尺度。
+下例中 op 为 `ti.linalg` 或 GraphBuilder，assembled 为设备装配状态。
+
+```python
+active = dict(orders=orders, states=states)
+op.device_csr_box_qp(
+    rows, cols, values, b, lower, upper, x, gradient, limit, status, steps, error,
+    **active, initial=seed, upstream_status=assembled, atol=1e-5,
+)
+op.device_csr_batch_matvec(
+    rows, cols, values, x, product, verified, **active, upstream_status=status,
+)
+```
+
+* 单组传 `extent=extent`，乘回用 `device_csr_matvec`。批量传 orders 和 states。
+  沿用方阵求解的槽布局，S 槽，每槽最大阶数 N、容量 C，单组 S=1 且 n=N。
+  每槽行偏移 N+1，列号和系数各 C，均用槽内下标，只读 n 行的有效前缀。
+  允许乱序和重复项，重复项累加。orders 每槽一个 n，0 停用。states 每槽为计数、溢出标志。
+* b、lower、upper、x、gradient、可选 initial 每槽各 N 项。下界缺省填 −∞，
+  上界缺省填 +∞，两侧都缺省为自由分量。有限且相等时锁定。逐槽给出 limit、status、
+  steps、error 和可选 upstream_status，各一项。索引、计数、状态用 i32，其余含 error
+  统一用 f32 或 f64。所有端口均为独占的一维标量数组，每个最多 2³¹−1 字节，无额外工作区。
+  Vulkan f64 需要 shaderFloat64 和 shaderInt64，f32 无新增 64 位要求。
+* 从 initial 或零向量投影到边界内，先检验再看预算。每槽一个设备线程按行循环，
+  每次固定其他分量，使用最新值精确最小化该坐标的一维二次型再投影。每轮都允许离开边界。
+  steps 计完整扫描轮数，单轮工作量 O(n+nnz)。只检查对角和为正，不验证全局正定性。
+* 每次以实际存回解重算完整 gradient=Hx−b，含锁定分量。自由或内点违例 |gᵢ|，
+  仅在下界取 max(−gᵢ,0)，仅在上界取 max(gᵢ,0)，锁定取零。error 为最大违例。
+  只有可行且 error ≤ atol 才报 0，atol 默认为 1e−5，允许零或本精度有限正正规数。
+  限步 1 保留可行解、梯度和误差。只向下游传成功槽，乘回后再核 verified。
+* 输入错误 2 包括边界冲突、错误方向的无穷和非正对角和。检测到次正规数、运算溢出或
+  未达标且整轮无变化报 3。计数错误 4，上游失败 5，停用 6。以上 2 到 6 清零解与梯度，
+  error 置 −1。输出向量尾部始终清零。所有数组保活到执行结束，迭代期间保持输入不变。
+  同一绑定可逐帧更新值、结构前缀、边界、种子和预算。仅从成功槽复制热启，换槽应清除或重映射。
+  改容量、精度、端口组合或容差须重建计划。
+* 导出批量示例 `python -m taichi_forge.examples.graph.device_csr_box_qp --arch cuda --archive qp.tcm`，
+  用同版 Runtime 执行 `python tests/python/aot/solvers/aot_device_csr_box_qp_probe.py cuda qp.tcm`。
+
 ### 动态 CSR 的块 Cholesky 预条件
 
 `device_csr_solve` 和 `device_csr_batch_solve` 接受 `block_cholesky=(factor, factor_status)`。
