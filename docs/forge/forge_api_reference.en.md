@@ -5438,6 +5438,90 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Assemble unordered COO contributions into mutable CSR
+
+On CPU, CUDA and Vulkan, supply device arrays of row indices, column indices
+and contributions in any order. No input row boundaries are required. Direct
+calls and GraphBuilder methods take the same arguments. Keep the bindings
+alive through completion. Feed batches of small square systems directly into
+the solve, product and conditional save operations in the next section.
+
+```python
+# Each tuple holds three flat buffers.
+raw = row_indices, column_indices, values
+csr = row_offsets, csr_columns, csr_values
+ti.linalg.device_coo_batch_to_csr(
+    *raw, *csr, assembly, orders=orders, states=source, output_states=matrix,
+    upstream_status=prior,
+)
+ti.linalg.device_csr_batch_solve(
+    *csr, b, x, residual, work, limit, status, steps, orders=orders, states=matrix,
+    upstream_status=assembly, preconditioner="jacobi", initial=saved,
+)
+```
+
+For a single rectangular matrix, use two separate DeviceExtent objects. The
+fixed row count is the output offset length minus one. Pass a positive i32
+`ncols` for the column count. This example uses four columns and omits vector
+allocation.
+
+```python
+source, matrix = ti.DeviceExtent(len_in), ti.DeviceExtent(len_out)
+# The producer writes source.state and the active prefix of raw.
+ti.linalg.device_coo_to_csr(*raw, *csr, assembly, extent=source, output_extent=matrix, ncols=4)
+ti.linalg.device_csr_matvec(*csr, v, jv, forward, extent=matrix, upstream_status=assembly)
+ti.linalg.device_csr_transpose_matvec(*csr, jv, normal, transpose, extent=matrix, upstream_status=forward)
+```
+
+* Supply disjoint flat scalar ndarrays of at most 2³¹−1 bytes each. Both
+  coefficient arrays share f32 or f64. All other assembly buffers use i32.
+  Each slot has K entries per input array, M output columns and coefficients,
+  R+1 offsets, one assembly status and an optional upstream status. K, M and R
+  are independent positive bounds.
+* The batch operation divides each array into `len(orders)` contiguous slots
+  of equal length. Each order n can vary from 1 to R. Both coordinates must
+  be in [0,n). Input states and output_states store one (count, overflow)
+  pair per slot. For rectangular input, each pair is the state of its
+  DeviceExtent with matching capacity K or M. Only the active input prefix
+  is read. Even zero contributions must have valid coordinates.
+* Columns strictly increase within each row. Duplicate coordinates accumulate
+  sequentially in input order at the chosen precision. Changing order may
+  change rounding. Cancellation to zero preserves the structural entry.
+  Duplicates can still merge at capacity. Nonfinite or subnormal inputs and
+  intermediate sums, and detected flushing of nonzero sums to zero, fail the
+  slot. Preserve the input bits or scale before upload. Information lost
+  before the kernel sees the input cannot be detected.
+* Success publishes (unique count, 0). Equal neighboring offsets denote empty
+  rows. Unused offsets repeat the terminal count. Unused columns are −1 and
+  values are zero. Failure or disable clears the entire slot, zeros offsets
+  and publishes (0, 1). Even an extent-only consumer can distinguish failure
+  from a valid empty input (0, 0).
+
+| Assembly status | Meaning |
+| --- | --- |
+| 0 | Success, including empty input |
+| 1 | More unique positions than output capacity |
+| 2 | Invalid order or coordinate |
+| 3 | Invalid coefficient or intermediate sum |
+| 4 | Invalid input count or overflow |
+| 5 | Nonzero upstream status |
+| 6 | Order zero disables a batch slot and takes precedence |
+
+One device dispatch assembles all slots, which can run in parallel. The output
+column buffer temporarily stores validated source positions for binary search
+and ordered insertion. Finalization builds offsets and replaces positions with
+local column numbers. With k active inputs and u inserted unique positions,
+worst-case work per slot is O(k log(u+2) + u² + R + M) with O(1) extra scalar
+space. Use this for small bounded workloads. No floating atomics or dense
+matrix are required. No autodiff. Invalid shapes, overlaps, unsupported
+precision or missing capabilities reject the binding before use. Vulkan f64
+requires shaderFloat64 and shaderInt64.
+
+Run `python -m taichi_forge.examples.graph.device_coo_to_csr --arch vulkan --archive coo.tcm`.
+The archive contains the `batch` and `rectangular` plans. Try `--dtype f32`
+or replace the archive option with `--eager` for direct calls. For AOT, name
+all arrays in `source_bindings`, prepare once and update their contents.
+
 ### Batch mutable CSR systems of different orders
 
 On CPU, CUDA and Vulkan, submit independent small square systems together. The

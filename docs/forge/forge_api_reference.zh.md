@@ -4467,6 +4467,72 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 将乱序 COO 贡献装配为动态 CSR
+
+CPU、CUDA 和 Vulkan 支持从设备上的行号、列号和数值直接装配。输入无需排序或提供
+行边界。普通调用和 GraphBuilder 使用同名入口。各操作的参数均须保活到提交完成。
+小型方阵批量装配后可直接交给下一节的求解、回代和按成功槽保存。
+
+```python
+# Each tuple holds three flat buffers.
+raw = row_indices, column_indices, values
+csr = row_offsets, csr_columns, csr_values
+ti.linalg.device_coo_batch_to_csr(
+    *raw, *csr, assembly, orders=orders, states=source, output_states=matrix,
+    upstream_status=prior,
+)
+ti.linalg.device_csr_batch_solve(
+    *csr, b, x, residual, work, limit, status, steps, orders=orders, states=matrix,
+    upstream_status=assembly, preconditioner="jacobi", initial=saved,
+)
+```
+
+单个固定行列数的矩形矩阵用两个独立的 DeviceExtent，行数由输出行边界长度减一确定，
+列数由正 i32 参数 `ncols` 给出。以下示例取四列，省略各向量的分配。
+
+```python
+source, matrix = ti.DeviceExtent(len_in), ti.DeviceExtent(len_out)
+# The producer writes source.state and the active prefix of raw.
+ti.linalg.device_coo_to_csr(*raw, *csr, assembly, extent=source, output_extent=matrix, ncols=4)
+ti.linalg.device_csr_matvec(*csr, v, jv, forward, extent=matrix, upstream_status=assembly)
+ti.linalg.device_csr_transpose_matvec(*csr, jv, normal, transpose, extent=matrix, upstream_status=forward)
+```
+
+* 数组为相互独立的一维标量 ndarray，每个最多 2³¹−1 字节。输入、输出系数统一为
+  f32 或 f64，其余装配参数数组均为 i32。每槽输入三列各长 K，输出列号、系数各长 M，
+  行边界长 R+1。K、M、R 独立且为正。每槽一个装配状态和可选的一个上游状态。
+* 批量入口按 `len(orders)` 等分各数组为连续槽。每槽实际阶数 n 可从 1 变到 R，
+  行列号均为局部零基索引，必须小于 n。输入 states 和输出 output_states 各按槽存放
+  (计数, 上溢位)。矩形入口也采用这一对数值，存放在对应的 extent.state，容量须分别匹配
+  K、M。每帧仅处理计数内的贡献，零系数也校验坐标。未用输入尾部不检查。
+* 每行按列严格递增。相同坐标按原输入顺序逐项相加，每次加法使用所选精度。
+  输入换序可能改变舍入结果。相消为零仍占一项，已满时仍能合并重复项。
+  非有限或次正规输入和中间和、可检测的非零和冲零均返回数值失败。
+  上传前已丢失的信息无法检出，调用方须保留原始精度或先缩放。
+* 成功发布 (唯一位置数, 0)。相邻相等的行边界表示空行。行边界尾部重复最终计数。
+  未用列号为 −1，系数为零。失败或停用清空整槽，行边界全零，发布 (0, 1)，
+  与合法空输入的 (0, 0) 区分。即使下游仅检查长度状态，也能拒绝失效矩阵。
+
+| 装配状态 | 含义 |
+| --- | --- |
+| 0 | 成功，包括空输入 |
+| 1 | 唯一位置数超过输出容量 |
+| 2 | 阶数或局部行列越界 |
+| 3 | 输入或累加数值失效 |
+| 4 | 输入计数非法或已上溢 |
+| 5 | 上游状态非零 |
+| 6 | 批量槽阶数为零，优先停用 |
+
+每次装配仅一次设备派发，槽间可并行。每槽用输出列号暂存已验证的源位置，
+二分查找并顺序插入，最后生成行边界并替换为局部列号。有效贡献 k、已插入的
+唯一位置 u，每槽最坏工作量为 O(k log(u+2) + u² + R + M)，额外标量空间 O(1)。
+适合有界小系统。无需浮点原子或稠密矩阵，不支持自动微分。整批形状、存储重叠、
+能力或精度不匹配时在使用前拒绝。Vulkan f64 需 shaderFloat64 和 shaderInt64。
+
+运行 `python -m taichi_forge.examples.graph.device_coo_to_csr --arch vulkan --archive coo.tcm`。
+归档含 `batch` 和 `rectangular` 两个计划。可用 `--dtype f32`，或把归档选项换成
+`--eager` 执行普通调用。AOT 以 `source_bindings` 命名所有数组，准备一次后更新内容。
+
 ### 批量求解不同阶数的动态 CSR 方程
 
 CPU、CUDA 和 Vulkan 可一次提交多个独立的小型方阵系统。示例有三个槽，首帧阶数
