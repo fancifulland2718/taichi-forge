@@ -33,8 +33,8 @@ def snapshot(arrays):
     return {k: v.to_numpy().tobytes() for k, v in arrays.items()}
 
 
-def run_frames(a, dtype, graphs, group):
-    frames = list(cases(dtype, group, extended=True))
+def run_frames(a, dtype, graphs, group, *, extended=True):
+    frames = list(cases(dtype, group, extended=extended))
     for label, name, changes, codes in frames:
         for key, values in changes.items():
             if isinstance(values, dict):
@@ -117,3 +117,18 @@ def test_device_svd_double_capabilities():
                 ti.aot.Module(caps=[cap]).add_execution_plan("missing", graph, source_bindings=ports)
         assert snapshot(arrays) == before
         ti.aot.Module(caps=list(CAPS)).add_execution_plan("valid", graph, source_bindings=ports)
+
+
+@pytest.mark.parametrize("dtype", ["f32", "f64"])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], default_fp=ti.f32, fast_math=True, offline_cache=False)
+def test_svd_fast_math_scaling(dtype):
+    if dtype == "f64":
+        require_double()
+    a = example.buffers(getattr(ti, dtype))
+    with ExitStack() as stack:
+        graphs = {}
+        for name in ("refresh", "solve"):
+            graph = stack.enter_context(closing(example.build_graph(a, name)))
+            graphs[name] = graph, graph.bind({})
+        for plans in (None, graphs):
+            run_frames(a, dtype, plans, "batch", extended=False)

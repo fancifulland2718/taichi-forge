@@ -127,6 +127,8 @@ def _factor_kernel(dtype, count, m, n, batched, max_sweeps):
     state = ti.types.ndarray(ti.i32, 1)
     at, pos, invalid, bad_size, scale_for, divide, orthogonal = _helpers(dtype, batched)
     rows, k = max(m, n), min(m, n)
+    ceiling = 0x7FC0000000000000 if dtype == ti.f64 else 0x7E000000
+    bits = ti.i64 if dtype == ti.f64 else ti.i32
     eps = _epsilon(dtype)
     tolerance = min(0.001, 2 * rows * eps)
 
@@ -141,7 +143,12 @@ def _factor_kernel(dtype, count, m, n, batched, max_sweeps):
             for r in range(rows):
                 z = x[at(p, r, j)] / scale
                 value += z * z
-            value = scale * ti.sqrt(value)
+            # At the scale ceiling a scaled norm of eight already exceeds
+            # the dtype. Detect that boundary before a rounded square root.
+            if scale == ti.bit_cast(bits(ceiling), dtype) and value >= 64:
+                value = dtype(-1.0)
+            else:
+                value = scale * ti.sqrt(value)
         return value
 
     @ti.func
@@ -160,6 +167,13 @@ def _factor_kernel(dtype, count, m, n, batched, max_sweeps):
         return bad
 
     @ti.func
+    def normalized(value, length):
+        # A component of a unit column is in [-1, 1]. Enforce that bound
+        # before multiplying so fast math cannot move both divisions
+        # outside the dot product and overflow the unscaled products.
+        return ti.max(dtype(-1.0), ti.min(dtype(1.0), divide(value, length)))
+
+    @ti.func
     def sweep(x: ti.template(), y: ti.template(), p):
         code = 0
         changed = False
@@ -172,7 +186,7 @@ def _factor_kernel(dtype, count, m, n, batched, max_sweeps):
                 if alpha != 0 and beta != 0:
                     corr = dtype(0.0)
                     for r in range(rows):
-                        corr += divide(x[at(p, r, i)], alpha) * divide(x[at(p, r, j)], beta)
+                        corr += normalized(x[at(p, r, i)], alpha) * normalized(x[at(p, r, j)], beta)
                     if invalid(corr):
                         code = -1
                         break
@@ -199,7 +213,11 @@ def _factor_kernel(dtype, count, m, n, batched, max_sweeps):
                         # Only deflate cancellation relative to the smaller input of
                         # this rotation, never a small independent column by size.
                         small = i if alpha <= beta else j
-                        if norm(x, p, small) <= dtype(eps) * ti.min(alpha, beta):
+                        residual = norm(x, p, small)
+                        if invalid(residual) or residual < 0:
+                            code = -1
+                            break
+                        if residual <= dtype(eps) * ti.min(alpha, beta):
                             for r in range(rows):
                                 x[at(p, r, small)] = dtype(0.0)
                         changed = True
