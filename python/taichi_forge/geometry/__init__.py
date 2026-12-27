@@ -63,6 +63,7 @@ __all__ = [
     "closest_segments",
     "curve",
     "cylinder_path",
+    "device_grid_interpolation",
     "device_grid_lookup",
     "device_knn",
     "device_knn_workspace_size",

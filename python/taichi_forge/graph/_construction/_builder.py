@@ -583,6 +583,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_grid_interpolation(
+        self, cells, fractions, nodes, offsets, columns, weights, status, workspace,
+        *, point_extent, node_extent, extent, basis="linear", upstream_status=None,
+    ):
+        """Record geometry.device_grid_interpolation from split coordinates."""
+        from taichi_forge.graph._operators._device_grid_interpolation import DeviceGridInterpolationNode
+
+        return self._append_native(
+            DeviceGridInterpolationNode(
+                cells, fractions, nodes, offsets, columns, weights, status, workspace,
+                point_extent, node_extent, extent, basis, upstream_status,
+            )
+        )
+
     def device_grid_lookup(
         self, sources, queries, shifts, offsets, columns, slots, status, workspace,
         *, source_extent, query_extent, extent, upstream_status=None,
