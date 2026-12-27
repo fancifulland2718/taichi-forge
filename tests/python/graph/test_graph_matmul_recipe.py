@@ -322,8 +322,11 @@ def test_matmul_rejects_drift_and_public_alias_before_replay(monkeypatch):
     for recipe, _ in _recipes(definition):
         with definition.materialization_context(providers=_providers()) as context:
             with context.materialize(recipe) as materialized:
-                with pytest.raises(RuntimeError, match="alias"):
-                    materialized.executor.bind({**bindings, "output": bindings["a"]})
+                # Packed recipes still validate the public inputs at bind time.
+                materialized.executor.bind(bindings)
+                for operand in ("a", "b"):
+                    with pytest.raises(RuntimeError, match="alias"):
+                        materialized.executor.bind({**bindings, "output": bindings[operand]})
                 with pytest.raises(RuntimeError):
                     materialized.executor.bind(
                         {**bindings, "a": ti.ndarray(ti.f32, shape=(4, 16))}

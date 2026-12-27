@@ -302,10 +302,14 @@ class _MatmulRecording(CublasLtCaptureRecording):
         )
         object.__setattr__(self, "_public_semantics", source.semantics)
 
+    @property
+    def _graph_validation_binding_names(self):
+        return tuple(self._public_semantics[key] for key in ("a", "b", "output"))
+
     def validate_graph_bindings(self, bindings):
         # Original public operands matter even when the physical plan reads
         # packed private arrays. Immutable Graph.bind versions discharge this.
-        names = tuple(self._public_semantics[key] for key in ("a", "b", "output"))
+        names = self._graph_validation_binding_names
         values = tuple(bindings[name] for name in names)
         for name, value, shape in zip(names, values, _shapes(self._public_semantics)):
             CublasLtMatmulPlan._validate_array(value, name, shape)

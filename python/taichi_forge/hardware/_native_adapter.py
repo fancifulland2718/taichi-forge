@@ -36,10 +36,11 @@ def validate_exact_bindings(recording, bindings, operation):
 
 
 def validate_recording_bindings(recording, runtime_args):
-    """Use the same binding scope as dispatch after graph-level name checks."""
+    """Scope validation to the recording's operands after graph-level name checks."""
     validate = getattr(recording, "validate_graph_bindings", None)
     if validate is not None:
-        names = recording.binding_names
+        # Packed dispatches can validate the original public operands.
+        names = getattr(recording, "_graph_validation_binding_names", recording.binding_names)
         if len(runtime_args) > len(names):
             runtime_args = {name: runtime_args[name] for name in names if name in runtime_args}
         validate(runtime_args)
