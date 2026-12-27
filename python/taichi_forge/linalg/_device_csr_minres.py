@@ -3,7 +3,8 @@
 import taichi_forge as ti
 
 
-def minres_iteration(dtype, order, arithmetic, scaled):
+def minres_iteration(dtype, order, arithmetic, scaled, blocked, triangular):
+    stride = 5 if blocked else 4
     _, _, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
 
     @ti.func
@@ -36,7 +37,17 @@ def minres_iteration(dtype, order, arithmetic, scaled):
             bad = bad or failed
         # Reuse the checked residual until the next original-system test.
         start = slot * order
-        if ti.static(scaled):
+        if ti.static(blocked):
+            # Apply L^-1 K L^-T. K needs all of the right solve at once.
+            lost = triangular(p, w, scratch, work, start, slot, n, True)
+            bad = bad or lost
+            for i in range(n):
+                kv, error = row(offsets, columns, values, scratch, i, slot, start)
+                w[work + 4 * order + i] = kv
+                bad = bad or error
+            lost = triangular(p, w, w, work + 4 * order, work + 4 * order, slot, n, False)
+            bad = bad or lost
+        elif ti.static(scaled):
             for i in range(n):
                 v, lost = product(ti.sqrt(p[start + i]), w[work + i])
                 scratch[start + i] = v
@@ -44,7 +55,9 @@ def minres_iteration(dtype, order, arithmetic, scaled):
         alpha = dtype(0.0)
         for i in range(n):
             av, failed = dtype(0.0), False
-            if ti.static(scaled):
+            if ti.static(blocked):
+                av = w[work + 4 * order + i]
+            elif ti.static(scaled):
                 kv, error = row(offsets, columns, values, scratch, i, slot, start)
                 av, failed = product(ti.sqrt(p[start + i]), kv)
                 bad = bad or error
@@ -74,14 +87,24 @@ def minres_iteration(dtype, order, arithmetic, scaled):
             if ti.static(scaled):
                 direction, lost_scale = product(ti.sqrt(p[start + i]), d)
                 bad = bad or lost_scale
-            value, bad_x = accumulate(x[start + i], phi, direction)
-            bad = bad or lost or failed or bad_d or bad_x
-            x[start + i] = value
+            bad = bad or lost or failed or bad_d
+            if ti.static(not blocked):
+                value, bad_x = accumulate(x[start + i], phi, direction)
+                bad = bad or bad_x
+                x[start + i] = value
             w[work + 2 * n + i] = w[work + 3 * n + i]
             w[work + 3 * n + i] = d
             current = w[work + i]
             w[work + i] = w[work + n + i]
             w[work + n + i] = current
+        if ti.static(blocked):
+            # Only transform the increment. The seed and stored x stay in original coordinates.
+            lost = triangular(p, w, w, work + 3 * n, work + 4 * order, start // order, n, True)
+            bad = bad or lost
+            for i in range(n):
+                value, bad_x = accumulate(x[start + i], phi, w[work + 4 * order + i])
+                x[start + i] = value
+                bad = bad or bad_x
         return bad
 
     @ti.func
@@ -89,7 +112,7 @@ def minres_iteration(dtype, order, arithmetic, scaled):
             b: ti.template(), x: ti.template(), residual: ti.template(), w: ti.template(), limit, tol, slot, n,
             p: ti.template()):
         start = slot * order
-        work = 4 * start
+        work = stride * start
         steps, code = 0, 0
         beta = dtype(0.0)
         c, s = dtype(-1.0), dtype(0.0)
@@ -115,7 +138,9 @@ def minres_iteration(dtype, order, arithmetic, scaled):
                     w[work + n + i] = dtype(0.0)
                     w[work + 2 * n + i] = dtype(0.0)
                     w[work + 3 * n + i] = dtype(0.0)
-                if ti.static(scaled):
+                if ti.static(blocked):
+                    bad = triangular(p, w, w, work, work, slot, n, False)
+                if ti.static(scaled or blocked):
                     beta, failed = norm(w, work, n)
                     if bad or failed or beta == 0:
                         code = 3

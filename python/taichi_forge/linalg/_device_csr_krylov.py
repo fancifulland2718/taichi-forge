@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import taichi_forge as ti
 from taichi_forge.algorithms._operations._device_sparse import sparse_float_checks
+from taichi_forge.linalg._device_csr_block_preconditioner import block_actions
 from taichi_forge.linalg._device_csr_gmres import gmres_iteration
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 from taichi_forge.linalg._device_csr_minres import minres_iteration
@@ -148,11 +149,13 @@ def solve_kernel(options):
     check_slot = _batch_index_check(order, capacity, order)
     arithmetic = _arithmetic(dtype, order, capacity)
     nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
+    blocked = options.block_width > 0
+    check_blocks, triangular, inverse = block_actions(options.block_width or 1, order, arithmetic)
     subspace = None
     if options.method == "minres":
-        subspace = minres_iteration(dtype, order, arithmetic, scaled)
+        subspace = minres_iteration(dtype, order, arithmetic, scaled, blocked, triangular)
     elif options.method == "gmres":
-        subspace = gmres_iteration(options, arithmetic)
+        subspace = gmres_iteration(options, arithmetic, inverse)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
 
@@ -160,7 +163,7 @@ def solve_kernel(options):
     def setup(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), w: ti.template(), limit: ti.template(), state: ti.template(),
-        initial: ti.template(), upstream: ti.template(), slot, n,
+        initial: ti.template(), upstream: ti.template(), slot, n, p: ti.template(), block_status: ti.template(),
     ):
         start = slot * order
         work = 4 * start
@@ -183,6 +186,10 @@ def solve_kernel(options):
             elif error != 0:
                 code = 2
             count = ti.device_extent_count(state)
+        if ti.static(blocked):
+            # Check active factor states before accepting even an exact seed.
+            if code == 0:
+                code = check_blocks(p, block_status, slot, n)
         if code == 0 and limit[slot] < 0:
             code = 2
         if code == 0:
@@ -225,12 +232,16 @@ def solve_kernel(options):
     # w holds p, A*p, the diagonal or fixed BiCGSTAB shadow, and the
     # previous iterate. No row is read until the complete prefix passes.
     @ti.func
-    def direction(r: ti.template(), w: ti.template(), steps, previous, alpha, omega, start, n):
+    def direction(r: ti.template(), w: ti.template(), blocks: ti.template(), steps, previous, alpha, omega, start, n):
         work = 4 * start
         rho = dtype(0.0)
         bad = False
+        if ti.static(blocked):
+            bad = inverse(blocks, r, w, start, work + n, start // order, n)
         for i in range(n):
             z = r[start + i]
+            if ti.static(blocked):
+                z = w[work + n + i]
             if ti.static(jacobi):
                 z, lost = ratio(r[start + i], w[work + 2 * n + i])
                 bad = bad or lost
@@ -329,11 +340,11 @@ def solve_kernel(options):
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
-        upstream: ti.template(), slot, n, unused_p: ti.template(),
+        upstream: ti.template(), slot, n, p: ti.template(), block_status: ti.template(),
     ):
         start = slot * order
         work = 4 * start
-        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
+        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n, p, block_status)
         steps = 0
         previous = dtype(0.0)
         alpha = dtype(0.0)
@@ -349,7 +360,7 @@ def solve_kernel(options):
                 code = 1
                 break
 
-            rho, bad_direction = direction(residual, w, steps, previous, alpha, omega, start, n)
+            rho, bad_direction = direction(residual, w, p, steps, previous, alpha, omega, start, n)
             if bad_direction:
                 code = 3
                 break
@@ -395,9 +406,9 @@ def solve_kernel(options):
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
-        upstream: ti.template(), slot, n, p: ti.template(),
+        upstream: ti.template(), slot, n, p: ti.template(), block_status: ti.template(),
     ):
-        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
+        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n, p, block_status)
         steps = 0
         if ti.static(scaled):
             # Check before accepting even an exact seed. Ignore inactive tails.
@@ -416,6 +427,36 @@ def solve_kernel(options):
         publish(x, residual, status, iterations, slot, n, steps, code)
 
     # Keep the original signatures and binding lists for existing plans.
+    run = iterate_subspace if subspace is not None else iterate
+    if blocked:
+        matrix = ti.types.ndarray(dtype, 3)
+
+        @ti.kernel
+        def blocked_single(
+            offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
+            w: vector, limit: index, status: index, iterations: index, state: index, initial: vector,
+            upstream: index, p: matrix, block_status: index,
+        ):
+            for slot in range(1):
+                run(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, slot, order, p, block_status,
+                )
+
+        @ti.kernel
+        def blocked_batch(
+            offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
+            w: vector, limit: index, status: index, iterations: index, state: index, initial: vector,
+            upstream: index, orders: index, p: matrix, block_status: index,
+        ):
+            for slot in range(options.slots):
+                run(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, slot, orders[slot], p, block_status,
+                )
+
+        return blocked_batch if batched else blocked_single
+
     if scaled:
         @ti.kernel
         def scaled_single(
@@ -426,7 +467,7 @@ def solve_kernel(options):
             for slot in range(1):
                 iterate_subspace(
                     offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                    state, initial, upstream, slot, order, p,
+                    state, initial, upstream, slot, order, p, state,
                 )
 
         @ti.kernel
@@ -438,12 +479,10 @@ def solve_kernel(options):
             for slot in range(options.slots):
                 iterate_subspace(
                     offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                    state, initial, upstream, slot, orders[slot], p,
+                    state, initial, upstream, slot, orders[slot], p, state,
                 )
 
         return scaled_batch if batched else scaled_single
-
-    run = iterate_subspace if subspace is not None else iterate
 
     @ti.kernel
     def solve(
@@ -453,7 +492,7 @@ def solve_kernel(options):
         for slot in range(1):
             run(
                 offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                state, initial, upstream, slot, order, b,
+                state, initial, upstream, slot, order, b, state,
             )
 
     @ti.kernel
@@ -465,7 +504,7 @@ def solve_kernel(options):
         for slot in range(options.slots):
             run(
                 offsets, columns, values, b, x, residual, w, limit, status, iterations,
-                state, initial, upstream, slot, orders[slot], b,
+                state, initial, upstream, slot, orders[slot], b, state,
             )
 
     return solve_batch if batched else solve

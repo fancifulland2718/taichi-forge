@@ -12,7 +12,8 @@ def workspace_size(order, restart):
     return (r + 2) * order + r * r + 4 * r + 1
 
 
-def gmres_iteration(options, arithmetic):
+def gmres_iteration(options, arithmetic, inverse):
+    blocked = options.block_width > 0
     dtype, order, capacity = options.dtype, options.order, options.capacity
     scaled = options.preconditioner == "inverse_diagonal"
     width = min(order, options.restart)
@@ -112,7 +113,7 @@ def gmres_iteration(options, arithmetic):
             bad = bad or failed
         changed = False
         for i in range(n):
-            value = w[seed + i]
+            value = dtype(0.0) if ti.static(blocked) else w[seed + i]
             for k in range(j + 1):
                 v = w[base + k * order + i]
                 if ti.static(scaled):
@@ -121,7 +122,17 @@ def gmres_iteration(options, arithmetic):
                 value, lost = accumulate(value, w[y + k], v)
                 bad = bad or lost
             x[start + i] = value
-            changed = changed or value != w[seed + i]
+            if ti.static(not blocked):
+                changed = changed or value != w[seed + i]
+        if ti.static(blocked):
+            # x temporarily holds V y. Apply P once to the whole increment.
+            lost = inverse(p, x, x, start, start, start // order, n)
+            bad = bad or lost
+            for i in range(n):
+                value, failed = add(w[seed + i], x[start + i])
+                x[start + i] = value
+                changed = changed or value != w[seed + i]
+                bad = bad or failed
         return bad, changed
 
     @ti.func
@@ -175,7 +186,10 @@ def gmres_iteration(options, arithmetic):
             if bad:
                 code = 3
                 break
-            if ti.static(scaled):
+            if ti.static(blocked):
+                bad = inverse(p, w, residual, first, start, slot, n)
+                failed = apply(offsets, columns, values, residual, w, start, first + order, slot, n)
+            elif ti.static(scaled):
                 # Right preconditioning in both directions. Reuse residual
                 # for P v only after checking the original equation.
                 for i in range(n):
