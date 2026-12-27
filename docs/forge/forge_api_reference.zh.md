@@ -1257,6 +1257,45 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 可移植稠密矩阵乘法
+
+`ti.linalg.device_matmul(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0)`
+和 `GraphBuilder.device_matmul` 都计算 D ← α op(A) op(B) + β D，D 为 `out`。
+两侧布尔开关独立决定是否交换最后两维的索引。转置后矩阵须为 (M,K) 与 (K,N)。
+两个二维输入产生 (M,N)。任一输入为三维时，输出为 (P,M,N)，所有三维输入的首维必须等于 P。
+二维输入由 P 批共用，首维为 1 的三维输入仍表示一批。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_matmul as gram
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a = gram.buffers(ti.f64)
+a["j"].fill(1)
+a["weight"].fill(1)
+a["out"].fill(2)
+ti.linalg.device_matmul(a["j"], a["weight"], a["tmp"])
+ti.linalg.device_matmul(a["tmp"], a["j"], a["out"], transpose_b=True, beta=0.5)
+ti.sync()
+assert a["out"][0, 0, 0] == 26
+```
+
+示例用两张 3×5 的 J 共用一张 5×5 的 W。中间量 T = JW 与输出 D 分别为 (2,3,5) 和 (2,3,3)。
+运行 `python -m taichi_forge.examples.graph.device_matmul --arch cpu --archive gram.tcm`
+可用非对角权重连续计算两帧，导出计划 `gram`。换用 `cuda` 或 `vulkan` 时分别导出。
+用 `--eager` 替换归档选项可直接运行，加 `--dtype f32` 切到单精度。
+
+* 使用同精度的紧凑实数标量 ndarray。每维为正，各数组实际字节数至多 2³¹−1。
+  只读输入可为同一数组，输出须与两者分离。每次乘法无需外部工作区，按输出元素并行，工作量 O(PMNK)。
+* 支持 CPU、CUDA 和 Vulkan。输入、系数、点积累加和写回均按 f32 或均按 f64。
+  Vulkan 双精度需 shaderFloat64 和 shaderInt64。系数在准备时按数组精度舍入，须为零或舍入为有限正规数。
+  β 为零时完全忽略旧输出，即使其为 NaN。否则每个元素读取一次原值并累加一次。
+  调用方保证参与运算的数据有限且中间量可表示，执行时不扫描。设备可使用融合乘加，
+  误差随数据尺度、内积长度和消去程度变化。核对双精度时建议 `fast_math=False`。
+* 图固定形状、精度、转置和系数，绑定不变时可以更新内容。导出时在 `source_bindings` 中命名全部数组，
+  包括中间量。保留数组直至提交完成。复用输出时按顺序提交，等待完成再由主机更新或读取。
+  本入口不提供自动微分。`ti.hardware.linalg.gemm_f32` 与 `ti.linalg.record_matmul` 保留各自的厂商路径。
+
 ### 一维批量 FFT 与实信号周期滤波
 
 `ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None, axes=None)`

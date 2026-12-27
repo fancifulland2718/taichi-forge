@@ -1560,6 +1560,52 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Portable dense matrix products
+
+`ti.linalg.device_matmul(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0)`
+and `GraphBuilder.device_matmul` compute D ← α op(A) op(B) + β D, where D is `out`.
+Each boolean flag swaps the final two indices of its input. After these choices use (M,K) and (K,N)
+matrices. Two 2D inputs produce (M,N). If either input has a batch dimension, the output is (P,M,N)
+and every 3D input must have exactly P batches. A 2D input is shared. A 3D input of leading size
+one represents exactly one batch.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_matmul as gram
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a = gram.buffers(ti.f64)
+a["j"].fill(1)
+a["weight"].fill(1)
+a["out"].fill(2)
+ti.linalg.device_matmul(a["j"], a["weight"], a["tmp"])
+ti.linalg.device_matmul(a["tmp"], a["j"], a["out"], transpose_b=True, beta=0.5)
+ti.sync()
+assert a["out"][0, 0, 0] == 26
+```
+
+Two 3×5 matrices J share one 5×5 weight W. The intermediate T = JW and output D have shapes
+(2,3,5) and (2,3,3). Run `python -m taichi_forge.examples.graph.device_matmul --arch cpu --archive gram.tcm`
+to export plan `gram` and run two frames with a non-diagonal weight matrix. Export separately for
+`cuda` or `vulkan`. Replace the archive option with `--eager` for direct calls. Add `--dtype f32`
+for single precision.
+
+* Use compact real scalar ndarrays with positive extents and at most 2³¹−1 bytes per array.
+  Both inputs may reference one read-only array. The output must be separate from both inputs.
+  The operator needs no external scratch. Output cells run in parallel with O(PMNK) total work.
+* CPU, CUDA and Vulkan use one dtype (f32 or f64) for inputs, coefficients, dot accumulation and
+  output. Vulkan f64 requires shaderFloat64 and shaderInt64. Coefficients are fixed at preparation
+  and must be zero or round to finite normal values in the array dtype. Zero beta ignores the old
+  output even if it contains NaNs. Otherwise each cell incorporates its prior value once.
+  Supply finite operands and representable intermediates. There is no per-frame scan. A backend
+  may fuse multiply-adds. Error depends on scale, dot length and cancellation. Use `fast_math=False`
+  for double precision checks.
+* Graphs fix shapes, precision, transpose flags and coefficients. Contents may change between
+  submissions. Name every array, including intermediates, in AOT `source_bindings`. Keep arrays
+  alive through completion. Order submissions using the same output and wait before host updates
+  or reads. Automatic differentiation is unavailable. `ti.hardware.linalg.gemm_f32` and
+  `ti.linalg.record_matmul` keep their vendor-specific contracts.
+
 ### Batched 1D FFT and circular filtering
 
 `ti.linalg.device_fft(src, dst, workspace, *, transform="c2c", direction=None, output_scale=1.0, spatial_rank=..., auxiliary=None, axes=None)`
