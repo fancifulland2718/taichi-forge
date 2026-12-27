@@ -800,6 +800,19 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_symmetric_block(
+        self, a, j, h, out, status, *, a_extent, j_extent, h_extent, extent,
+        a_status=None, j_status=None, h_status=None,
+    ):
+        """Record linalg.device_csr_symmetric_block with three independent CSR inputs."""
+        from taichi_forge.graph._operators._device_csr_block import DeviceCSRBlockNode
+
+        return self._append_native(
+            DeviceCSRBlockNode(
+                a, j, h, out, status, a_extent, j_extent, h_extent, extent, a_status, j_status, h_status,
+            )
+        )
+
     def device_csr_combine(
         self, left, right, coefficients, out, status, *, left_extent, right_extent, extent, cols,
         left_status=None, right_status=None,

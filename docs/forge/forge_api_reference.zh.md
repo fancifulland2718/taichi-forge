@@ -5205,6 +5205,40 @@ BiCGSTAB。每槽用自己的右端项和实存解核对二范数，包括零步
 这与浮点舍入相符，尚未定位到单条指令。真实残差能判别这些情况，因此保留统一判据。
 修改除法或范数实现时，可用 `test_one_dispatch_per_operation` 复查。
 
+### 动态 CSR 对称分块装配
+
+用 `ti.linalg.device_csr_symmetric_block` 或 GraphBuilder 同名方法，
+从独立的 n 阶 A、m×n 的 J、m 阶 H 生成完整矩阵 S = [[A, Jᵀ], [J, H]]。
+各表均为 (行偏移, 列号, 值) 三元组，分别绑定 DeviceExtent。调用方提供完整对称的
+A 和 H。硬约束可给 H 正容量和空前缀。装配和求解可单用，也可以与下游乘法串接。
+
+```python
+builder.device_csr_symmetric_block(
+    A, J, H, S, assembled, a_extent=sa, j_extent=sj, h_extent=sh, extent=ss,
+    a_status=prior_a, j_status=prior_j, h_status=prior_h,
+)
+builder.device_csr_solve(
+    *S, rhs, x, residual, work, limit, solved, steps, extent=ss,
+    method="minres", initial=seed, upstream_status=assembled, atol=2e-5,
+)
+builder.device_csr_matvec(*S, x, action, applied, extent=ss, upstream_status=solved)
+```
+
+阶数由偏移长度减一推得，须为正。行偏移长度为行数加一，列号和值长度均为各自的正容量。
+只读取有效前缀。按每行列号严格递增输出，重复项按输入存储顺序相加，J 与 Jᵀ 次序相同。
+设 z 表示不同结构坐标数，至少需要 z(A)+2z(J)+z(H) 个输出位，含显式零与抵消零。
+索引、状态为 i32，所有值统一用 f32 或 f64。Vulkan f64 要求 Float64 和 Int64。
+单数组不超过 2³¹−1 字节，含拼接后的 n+m+1 个偏移。
+独立端口、计数和状态须分开分配，在途保持存活且不外改。
+
+三个单元素上游状态均可省略。装配状态 0 为成功，1 至 6 分别表示计数、偏移、
+列号、数值、上游、容量失败。失败清空偏移和值、列号置 −1，输出计数 [0,1]，
+成功空表为 [0,0]。每次提交可改变前缀、结构和值。单写者在输出行内有序插入，
+无需额外装配工作区，转置每个上块行会重扫 J。长行插入最坏移动成本为二次。
+[示例](../../python/taichi_forge/examples/graph/sparse_block.py)还在同图中先组合 A。
+运行 `python -m taichi_forge.examples.graph.sparse_block --arch cpu`，
+可加 `--eager` 普通调用或 `--archive block.tcm` 导出。
+
 ### 逐帧求解动态 CSR 方程
 
 在 CPU、CUDA 或 Vulkan 上，用 `ti.linalg.device_csr_solve` 或 GraphBuilder 的同名方法
@@ -5228,7 +5262,12 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
 * 默认 `method="cg"`、`preconditioner=None`。CG 和 Jacobi PCG 均要求调用方保证
   整个算子对称正定。Jacobi 每帧累加各行全部对角贡献并要求结果为正。
   正对角不能证明正定，遇到非正曲率会停止。非对称系统可选
-  `method="bicgstab"`，保持无预条件，允许零对角。两条路径都直接求原方程。
+  `method="bicgstab"`，保持无预条件，允许零对角。各方法均直接求原方程。
+* 单系统还可选无预条件 `method="minres"`。由调用方保证实对称、非奇异，
+  允许不定和零对角。使用 Lanczos 递推及正交变换，工作区长 4n。
+  暂时零更新计一步并继续核对真实残差。若尚未达标且仍有预算，
+  遇到零旋转分母或无法继续生成方向时返回 6 并清零解和残差。
+  数值异常仍返回 3。未提供奇异系统最小范数解。
 * 所有数组均为独占存储的一维标量 ndarray。行边界长 n+1，列号和系数长度
   等于正容量。索引、DeviceExtent 状态和长度为 1 的 `limit`、`status`、
   `iterations`、可选 `upstream_status` 使用 i32。每个数组最多 2³¹−1 字节。

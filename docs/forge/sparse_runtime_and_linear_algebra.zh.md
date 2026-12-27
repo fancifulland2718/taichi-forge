@@ -160,6 +160,21 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 动态 CSR 的对称不定系统
+
+[分块示例](../../python/taichi_forge/examples/graph/sparse_block.py)中的硬约束允许 H 为空。
+对 J 的同一行，贡献按原存储次序合并到上、下两块。无需存储独立的转置。
+每个上块行重扫 J 的有效前缀，另有向前定位源行的成本。
+若重复扫描在实际负载中占主导，再比较显式转置索引与当前无额外工作区的实现。
+
+[交换矩阵用例](../../tests/python/aot/solvers/aot_device_csr_block_probe.py)中，
+矩阵两行分别为 (0,1)、(1,0)，右端 (1,0)，零初值。首个搜索方向与其像正交，
+BiCGSTAB 首步投影分母为零。MINRES 第一步的最小残差解仍是零，第二步得到 (0,1)。
+因此不能沿用 CG 的单步停滞判断。[设备实现](../../python/taichi_forge/linalg/_device_csr_minres.py)
+用 Lanczos 三项递推与逐列正交变换，工作区为两段基向量存储和两段解方向存储。
+每步计算一次矩阵作用并用存储精度另算真实残差，时间与阶数加有效条目数成正比。
+有限精度下不保证在阶数步内收敛。未做重正交、预条件或奇异最小范数扩展。
+
 ### 组合与消元的输出容量
 
 [线性组合与消元](../../python/taichi_forge/linalg/_device_csr_system.py)复用逐行有序插入。

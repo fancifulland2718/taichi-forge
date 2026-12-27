@@ -6338,6 +6338,45 @@ rounding, though the responsible instruction was not isolated. The stored
 residual check already distinguishes these cases. Recheck with
 `test_one_dispatch_per_operation` when changing division or norms.
 
+### Symmetric block assembly with dynamic CSR
+
+Use `ti.linalg.device_csr_symmetric_block` or the matching GraphBuilder method
+to form S = [[A, Jᵀ], [J, H]] from independent n×n A, m×n J and m×m H.
+Each matrix is a triple of row offsets, column indices and values with its own DeviceExtent.
+Supply full symmetric A and H. For hard constraints use a positive capacity and an empty H prefix.
+Assembly and solve can be used independently or chained with a downstream product.
+
+```python
+builder.device_csr_symmetric_block(
+    A, J, H, S, assembled, a_extent=sa, j_extent=sj, h_extent=sh, extent=ss,
+    a_status=prior_a, j_status=prior_j, h_status=prior_h,
+)
+builder.device_csr_solve(
+    *S, rhs, x, residual, work, limit, solved, steps, extent=ss,
+    method="minres", initial=seed, upstream_status=assembled, atol=2e-5,
+)
+builder.device_csr_matvec(*S, x, action, applied, extent=ss, upstream_status=solved)
+```
+
+Positive orders are inferred from the offset lengths minus one. Column indices and values
+have the corresponding positive capacity. Only active entries are read. Output columns
+increase strictly per row. Duplicates sum in storage order, identical for J and Jᵀ.
+Allow z(A)+2z(J)+z(H) entries where z counts distinct structural positions, including
+explicit zeros and cancellations. Indices and statuses use i32. Use f32 or f64 throughout.
+Vulkan f64 needs Float64 and Int64. Each array, including the n+m+1 output offsets,
+is limited to 2³¹−1 bytes. Keep independent buffers, counts and statuses disjoint,
+alive and unmodified until completion.
+
+The three single-element upstream statuses are optional. Assembly returns 0 on success.
+Codes 1 through 6 indicate count, offset, column, arithmetic, upstream and capacity errors.
+Failure clears offsets and values, sets columns to −1 and publishes [0,1]. A valid empty
+result publishes [0,0]. Prefixes, structure and values can change between submissions.
+A single writer inserts directly into sorted output rows without extra assembly workspace.
+The transpose rescans J per upper row. Movement can be quadratic for a long row.
+The [example](../../python/taichi_forge/examples/graph/sparse_block.py) also forms A inside the graph.
+Run `python -m taichi_forge.examples.graph.sparse_block --arch cpu` with optional
+`--eager` for direct calls or `--archive block.tcm` for export.
+
 ### Solve mutable CSR equations across frames
 
 Use `ti.linalg.device_csr_solve` or the GraphBuilder method with the same arguments
@@ -6365,7 +6404,14 @@ ti.linalg.device_csr_matvec(rows, columns, values, x, product, verified,
   every diagonal contribution on each replay and requires a positive sum per
   row. Positive diagonals alone cannot establish definiteness. Nonpositive
   curvature stops the solve. For nonsymmetric operators use unpreconditioned
-  `method="bicgstab"`, which permits zero diagonals. Both solve the original equation.
+  `method="bicgstab"`, which permits zero diagonals. All methods solve the original equation.
+* The single-system API also accepts unpreconditioned `method="minres"`.
+  Supply a real symmetric nonsingular matrix. Indefinite matrices and zero diagonals
+  are allowed. Lanczos recurrences and orthogonal transformations use 4n workspace
+  entries. A transient zero update counts as a step and triggers a true residual check.
+  If unconverged with budget remaining, a zero rotation denominator or exhausted
+  recurrence returns 6 and clears the solution and residual. Arithmetic failure
+  returns 3. Minimum-norm solutions of singular systems are outside this contract.
 * Bind disjoint rank-one scalar ndarrays. Row offsets have length n+1. Column
   indices and values match the positive capacity. Use i32 for indices, extent
   state and the one-element limit, status, iterations and optional upstream_status.
