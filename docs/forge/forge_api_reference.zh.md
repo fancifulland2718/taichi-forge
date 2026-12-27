@@ -4624,6 +4624,46 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 稀疏网格的物理梯度
+
+给 `ti.geometry.device_grid_interpolation` 或 GraphBuilder 同名方法传入
+`gradient_spacing`，同时生成值与空间导数。省略时沿用下节仅求值的布局。
+[示例](../../python/taichi_forge/examples/graph/sparse_grid_gradient.py)
+可用 `python -m taichi_forge.examples.graph.sparse_grid_gradient --arch cpu`
+运行。加 `--eager` 直接调用，或加 `--archive grid.tcm` 导出线性计划。
+
+```python
+builder.device_grid_interpolation(
+    cells, fractions, nodes, offsets, columns, weights, status, workspace,
+    point_extent=points, node_extent=active_nodes, extent=edges,
+    gradient_spacing=spacing, basis="linear", upstream_status=prior,
+)
+```
+
+间距使用独立的 (D,) f32 数组，按空间列顺序给出各轴的有限正正规数，
+可在两次提交间改值。点容量 N 对应 R = N(D+1) 行，需 R+1 个偏移。
+点 i 的第 i(D+1) 行为值 J，接下来 D 行为梯度 G，轴序为 x、y、z，
+导数系数的单位为物理长度的倒数。逐行按支撑顺序仅存非零项，
+按组和完整坐标共享节点。每轴宽度 S 为 2 或 3，NSᴰ 个节点和 RSᴰ 个条目
+足以容纳完整支撑。节点共享或存在零项时，实际所需容量可以更小。
+
+对第 d 轴只求该轴基函数的导数，再除以 spacing[d]，其余轴保留值因子。
+线性两项导数为 −1、+1，整数处取正向单侧导数。二次样条沿用下节中心约定，
+从左至右的导数为 t−0.5、−2t、t+0.5。解析零按行独立省略。
+**每个发布节点都需要有定义的场值**，包括仅参与导数的节点。
+这是给定节点场的空间导数，未对离散拓扑求导。
+
+用 `device_csr_matmul` 将 (V,K) 节点场映射为 (R,K) 采样。
+求 Gᵀb 时把 (R,K) 载荷中的值行置零，导数行填 b，原表设
+`transpose=True`。示例取 b = −体积 × 通量，得到散度弱形式的内部项，
+同时处理原点附近的仿射场、常量场和末轴平面指示场。
+符号、体积因子和边界项由调用方决定。
+
+下节的保护也适用于有符号导数。间距无效或为次正规数时返回 6，
+合法空前缀也检查间距。导数乘积单独处理二进制指数。必要非零系数超出
+f32 正规数范围或必要邻点越出 i32 时整表返回 2。浮点运算仍有舍入，
+大场值相消时应留意误差。独立端口跨算子也须使用互不重叠的存储。
+
 ### 稀疏网格插值
 
 普通调用使用 `ti.geometry.device_grid_interpolation`，图中使用 GraphBuilder 同名方法。

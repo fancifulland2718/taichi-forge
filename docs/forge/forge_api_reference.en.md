@@ -5621,6 +5621,56 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Physical gradients on sparse grids
+
+Pass `gradient_spacing` to `ti.geometry.device_grid_interpolation` or its
+GraphBuilder method to request both values and spatial derivatives. Omit
+it for the value-only layout below. The
+[example](../../python/taichi_forge/examples/graph/sparse_grid_gradient.py)
+runs with `python -m taichi_forge.examples.graph.sparse_grid_gradient --arch cpu`.
+Use `--eager` for direct calls or `--archive grid.tcm` for the linear plan.
+
+```python
+builder.device_grid_interpolation(
+    cells, fractions, nodes, offsets, columns, weights, status, workspace,
+    point_extent=points, node_extent=active_nodes, extent=edges,
+    gradient_spacing=spacing, basis="linear", upstream_status=prior,
+)
+```
+
+Supply a disjoint f32 array of shape (D,) containing positive normal
+grid steps in spatial column order. The array can change between
+submissions. For point capacity N, use R = N(D+1) rows and R+1 offsets.
+Block i starts at row i(D+1) with the value J. Its next D rows contain
+G in x, y, then z order, in inverse physical length units. Each row
+stores its own nonzero coefficients in stencil order. Distinct nodes
+are shared across rows by the complete key. For width S = 2 or 3,
+at most NSᴰ nodes and RSᴰ entries suffice. Capacities may be smaller
+when support overlaps or coefficients vanish.
+
+For derivative d, differentiate only that axis factor and divide by
+spacing[d]. Linear uses −1 and +1, including the forward cell at an
+integer knot. The quadratic derivatives from left to right are
+t−0.5, −2t and t+0.5 with the center convention below. Omit exact
+zeros independently per row. Supply a field at **every** published
+node, including nodes only used by derivatives. The result describes
+the field at fixed node values and does not differentiate the topology.
+
+Use `device_csr_matmul` on a (V,K) field for (R,K) samples. For Gᵀb,
+set each value row of the (R,K) load to zero, put b in the derivative
+rows and use `transpose=True` on the same table. The example chooses
+b = −volume × flux for the interior weak divergence term. Its nodal
+fields are affine near the origin, constant, and a last-axis plane
+indicator. The operator adds no signs, volume factors or boundary terms.
+
+The checks below also apply to signed derivatives. Invalid spacing
+(including subnormal steps) gives 6, even for an empty valid prefix.
+Power-of-two scaling protects intermediate derivative products. A
+required coefficient outside normal f32 range or a required node
+outside signed i32 fails the whole table with 2. Allow f32 rounding,
+including cancellation with large field offsets. Keep independent
+ports disjoint across nodes as well as within each operation.
+
 ### Sparse grid interpolation
 
 Use `ti.geometry.device_grid_interpolation` or the matching GraphBuilder

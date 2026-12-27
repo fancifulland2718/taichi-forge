@@ -412,6 +412,31 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Physical derivative rows on sparse grids
+
+The [gradient example](../python/taichi_forge/examples/graph/sparse_grid_gradient.py)
+shares nodes and emits one CSR row per value or partial derivative.
+At the origin, linear interpolation uses one node. The two forward
+derivatives in 2D add two distinct neighbors and four entries. A
+value-only query at INT_MAX remains valid while a forward derivative
+there cannot be represented. With D fixed, storage remains O(N+V+C).
+Row traversal now makes D+1 stencil visits per active point.
+
+The [scale test](../tests/python/geometry/test_device_grid_gradient.py)
+uses quadratic fractions (2⁻¹²⁰, 0.5−2⁻¹⁰). The local center derivative
+times the lower y weight is −2⁻¹⁴⁰. The physical coefficient is −2⁻²⁰
+when the x step is 2⁻¹²⁰. Splitting the powers of two avoids an intermediate
+flush. With unit spacing the coefficient itself is subnormal and the
+table is rejected.
+
+In a binding check on the example archive, replacing the grid with the
+same-shaped residual passed preparation. They belong to different
+multiplications. The individual retained operations only require
+disjointness within their own port sets. This observation covers
+preparation only. Keep independent allocations when both results are
+needed. Revisit cross-operation constraints if shared storage becomes
+part of the public contract.
+
 ### Interpolation on moving sparse grids
 
 [Grid interpolation](../python/taichi_forge/geometry/_index/device_grid_interpolation.py)
