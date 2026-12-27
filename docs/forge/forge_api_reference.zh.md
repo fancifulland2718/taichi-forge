@@ -1257,6 +1257,41 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 批量 LU 分解与转置求解
+
+在 CPU、CUDA 或具备相应能力的 Vulkan 上，对一般实非奇异方阵做部分行选主元分解。
+下面用同一份设备因子解 AX = B 和 AᵀY = C。各变量使用独立的紧凑标量 ndarray。
+
+```python
+lu = factor, perm, factor_status
+ti.linalg.device_lu_factor(a, *lu)
+ti.linalg.device_lu_solve(*lu, b, x, status)
+ti.linalg.device_lu_solve(*lu, c, y, t_status, transpose=True)
+```
+
+- `a`、`factor` 为 (N,N) 或 (P,N,N)。`perm` 为 i32 的 (N,) 或 (P,N)。
+  各组右端和解为 (N,R) 或 (P,N,R)，单列取 R = 1。状态各为长度 P 的 i32，单系统取 1。
+  所有维度为正，单数组最多 2³¹−1 字节。浮点数组统一用 f32 或 f64。
+  Vulkan f64 需要 Float64 和 Int64，AOT 导出时也须声明这两项能力。
+- `a` 保持不变。按当前列剩余元素绝对值最大者选主元，并列取当前行号最小者。
+  `perm[i]` 是分解后第 i 行对应的原始行号，从 0 起。按这个顺序取 A 得到 PA = LU。
+  严格下三角存 L 的非对角项，L 对角隐含为 1。上三角含对角存 U。
+- 逐系统检查状态。分解成功为 0，正值是首个零主元的步号（从 1 起），−1 为数值失败。
+  失败将因子清零、置换置 −1。求解成功为 0，−2 表示分解失败或因子、置换不可用，
+  −1 表示右端或运算数值失败。失败只清空该系统本次求解的全部列。另一组求解仍可复用因子。
+- 不加正则项，不使用固定绝对阈值。非有限值、检测到的非零输入冲零和次正规主元不受支持。
+  极小中间值仍可能下溢。零状态不保证病态系统的精度。外部因子检查数值、U 对角和置换的范围与唯一性，
+  调用方保证因子、置换、状态属于同一次分解且与当前 A 对应。A 改变后须显式重新分解。
+
+GraphBuilder 提供同名方法。在途期间保持所有资源存活且不外改。可在求解计划中只读因子、
+置换与分解状态，仅更新右端。[示例](../../python/taichi_forge/examples/graph/device_lu.py)
+在首次提交中再计算 XᵀY，该乘积只在两个求解状态均为 0 时有效。
+运行 `python -m taichi_forge.examples.graph.device_lu --arch cpu --archive lu.tcm` 导出
+`refresh` 和 `solve` 两个计划。将 `--archive lu.tcm` 换成 `--eager` 使用普通入口。
+
+每个系统由一个设备工作项处理，适用于许多小型方阵。每份因子需 N² 个浮点数及 N 个置换索引，
+分解代价 O(N³)，含置换检查的求解代价 O(N²R)。代入阶段直接使用输出空间，不需要额外工作区。
+
 ### 批量 Cholesky 分解与多右端求解
 
 在 CPU、CUDA 或支持相应精度的 Vulkan 上，`ti.linalg.device_cholesky_factor(a, factor, factor_status)`

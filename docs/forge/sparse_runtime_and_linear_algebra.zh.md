@@ -160,6 +160,18 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 小型稠密系统的置换复用
+
+[批量 LU 示例](../../python/taichi_forge/examples/graph/device_lu.py)的矩阵三行为
+(0,2,1)、(1,1,0)、(3,0,1)，分解后原行顺序为 (2,0,1)。第二次换行须带上第一列
+已写入的 L。该置换与其逆不同，适合同时检查两种求解方向。实测普通与转置求解
+可以共用同一份因子，换右端的计划只有两次求解，见[独立核对](../../tests/python/aot/libraries/aot_device_lu_probe.py)。
+
+由 PA = LU 得 Aᵀ = UᵀLᵀP。转置路径先解 Uᵀ，再解 Lᵀ，按原行号直接存放两步中间量，
+省去末尾原地逆置换。当前实现用两两比较检查外部置换的唯一性，最坏 O(N²)，
+无需额外设备数组。对大批单列、频繁复用的负载，这项检查可能占明显时间，尚未测量。
+若实测占主导，再比较带独立工作区的线性检查，保留每次重放对可变置换的越界和重复检查。
+
 ### 动态 CSR 的对称不定系统
 
 [分块示例](../../python/taichi_forge/examples/graph/sparse_block.py)中的硬约束允许 H 为空。

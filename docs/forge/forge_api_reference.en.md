@@ -1560,6 +1560,49 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Batched LU factorization and transposed solves
+
+On CPU, CUDA or capable Vulkan devices, factor a real nonsingular square matrix with partial row
+pivoting. Reuse the same factors for AX = B and AᵀY = C. Use disjoint compact scalar ndarrays.
+
+```python
+lu = factor, perm, factor_status
+ti.linalg.device_lu_factor(a, *lu)
+ti.linalg.device_lu_solve(*lu, b, x, status)
+ti.linalg.device_lu_solve(*lu, c, y, t_status, transpose=True)
+```
+
+- Use (N,N) or (P,N,N) for `a` and `factor`, (N,) or (P,N) for i32 `perm`, and (N,R) or
+  (P,N,R) for each RHS and its solution. Use R = 1 for a single column. Status arrays are i32
+  of length P (one for a single system). Dimensions must be positive. Each array is limited to
+  2³¹−1 bytes. Use f32 or f64 throughout. Vulkan f64 requires Float64 and Int64, including
+  both capability declarations at AOT export.
+- The input matrix stays intact. In each column choose the largest remaining absolute value,
+  breaking ties by the first current row. Each zero-based `perm[i]` gives the original row now at i.
+  Gathering A in this order gives PA = LU. Store L below the diagonal with implicit unit diagonal,
+  and U on and above the diagonal.
+- Check status per system. Factorization returns 0 on success, a positive one-based step for the
+  first zero pivot or −1 on numerical failure. Failure zeros the factor and fills the permutation
+  with −1. Solve returns 0 on success, −2 for failed or invalid factors or permutation, and −1
+  for invalid RHS or arithmetic failure. Failure clears all output columns of that solve for that
+  system. The factors remain available for another solve.
+- There is no regularization or absolute cutoff. Nonfinite values, detected flushing of nonzero
+  inputs and subnormal pivots are unsupported. Tiny intermediates can still underflow. Success
+  does not guarantee accuracy on ill-conditioned inputs. For external factors the solver checks
+  values, U diagonal and permutation range and uniqueness. Keep the factors, permutation and
+  status together and refactor explicitly whenever A changes.
+
+GraphBuilder supports the same methods. Keep resources live and unchanged externally until completion.
+A solve-only plan can read the same factor, permutation and factor status while the RHS changes.
+The [example](../../python/taichi_forge/examples/graph/device_lu.py) computes XᵀY in the first
+submission. Use this product only when both solves succeed. Run
+`python -m taichi_forge.examples.graph.device_lu --arch cpu --archive lu.tcm` to export
+`refresh` and `solve`. Replace `--archive lu.tcm` with `--eager` for ordinary calls.
+
+One device worker handles each system. This targets batches of small matrices. Each factor takes
+N² floats and N permutation indices. Factorization costs O(N³), substitution including validation
+costs O(N²R). Substitution uses the output as workspace.
+
 ### Batched Cholesky factorization and multiple right-hand sides
 
 On CPU, CUDA or capable Vulkan devices, `ti.linalg.device_cholesky_factor(a, factor, factor_status)`
