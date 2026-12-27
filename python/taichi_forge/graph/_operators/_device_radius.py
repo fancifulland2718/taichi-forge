@@ -24,6 +24,11 @@ class DeviceRadiusNode(NativeGraphNode, FrozenNativeRecipeSource):
     radii: ScalarNdarray | None
     closed: bool
     unordered: bool
+    source_extent: DeviceExtent | None
+    query: tuple[ScalarNdarray, ScalarNdarray, ScalarNdarray] | None
+    query_extent: DeviceExtent | None
+    query_radii: ScalarNdarray | None
+    upstream_status: ScalarNdarray | None
 
     def materialize(self):
         return self.compile()
@@ -37,7 +42,10 @@ class _Radius(RetainedDispatchExecutable):
     def __init__(self, source, arrays, dispatches, options):
         super().__init__(
             source, arrays, dispatches,
-            read_only=("positions", "groups", "sources", "radii"),
+            read_only=(
+                "positions", "groups", "sources", "radii", "query_positions", "query_groups", "query_sources",
+                "query_radii", "source_state", "query_state", "upstream_status",
+            ),
             resource_prefix="fixed_device_radius_", reason="retained_device_radius",
         )
         self._options = options
@@ -49,8 +57,8 @@ class _Radius(RetainedDispatchExecutable):
     def graph_physical_plan_id(self):
         o = self._options
         return (
-            f"device-radius:v1:{self._backend}:f32:i32:{o.n}:{o.dim}:{o.capacity}:{o.radius.hex()}:"
-            f"{o.spheres}:{o.closed}:{o.unordered}"
+            f"device-radius:v2:{self._backend}:f32:i32:{o.n}:{o.dim}:{o.capacity}:{o.radius.hex()}:"
+            f"{o.spheres}:{o.closed}:{o.unordered}:{o.rows}:{o.cross}:{o.source_prefix}:{o.query_prefix}:{o.chained}"
         )
 
     @property
