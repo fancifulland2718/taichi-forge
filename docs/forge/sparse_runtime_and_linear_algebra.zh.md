@@ -160,6 +160,22 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 高矩阵拟合的精度边界
+
+[设备 QR 示例](../../python/taichi_forge/examples/graph/device_qr.py)可直接复用正交因子。
+[独立验证](../../tests/python/aot/libraries/aot_device_qr_probe.py)的单列用例取 ε = 2⁻¹³，
+A 第一列全为 1，第二列为 (1, 1+ε, 1−ε, 1)ᵀ，右端为两列之差。Gram 矩阵右下项
+4+2ε² 舍入为 f32 后为 4。实测 CPU f32 设备乘法得到的四项均为 4，Cholesky 在第二步
+判退化。直接 QR 保留了第二列在第一列正交补中的分量。精确解为 (−1,1)ᵀ。
+A 的二范数条件数约为 2.32×10⁴，解对舍入敏感，核对残差时也要核对解本身。
+
+另将四行 (1,0)、(1,1)、(1,2)、(1,3) 同乘 2⁻⁹⁰，右端取 (2¹²⁷,−1,1,−1)ᵀ。
+开发中在 CUDA 和 Vulkan 的 f32 路径观察到，按最大值直接除时变换结果全零，求解误报成功。
+这一现象与 2⁻¹²⁷ 为次正规倒数一致。限制归一化除数并在回代中同比缩放大除数及分子后，
+同例的正交变换保留大分量，解溢出报数值失败。未逐设备确认编译器具体指令。
+当前实现面向小矩阵，极端动态范围仍可能损失小分量。若需要对接近秩亏的数据作可靠秩判断，
+再评估带列选主元的分解及独立误差估计。
+
 ### 小型稠密系统的置换复用
 
 [批量 LU 示例](../../python/taichi_forge/examples/graph/device_lu.py)的矩阵三行为

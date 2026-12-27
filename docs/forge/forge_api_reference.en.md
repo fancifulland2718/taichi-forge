@@ -1560,6 +1560,55 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Batched QR and undamped least squares
+
+For a real full-column-rank matrix A (M ≥ N), minimize ‖AX − B‖²_F using compact Householder QR.
+On CPU, CUDA or capable Vulkan devices use the calls below or the same methods on GraphBuilder.
+
+```python
+qr = factor, tau, factor_status
+ti.linalg.device_qr_factor(a, *qr)
+ti.linalg.device_qr_solve(*qr, b, x, work, status)
+ti.linalg.device_qr_apply(*qr, b, qt_b, qt_status, transpose=True)
+ti.linalg.device_qr_apply(*qr, qt_b, restored, q_status)
+```
+
+Use disjoint compact scalar ndarrays. The table shows one system. For a batch prepend the same
+dimension P to each non-status shape and use length P for each status. Dimensions must be positive.
+Each array is limited to 2³¹−1 bytes. Use f32 or f64 throughout. Vulkan f64 requires Float64 and
+Int64 including both declarations at AOT export.
+
+| Arrays | Shape | Role |
+| --- | --- | --- |
+| `a`, `factor` | (M,N) | Original matrix and separate factor output |
+| `tau` | (N,) | Reflector coefficients |
+| `b`, `qt_b`, `restored`, `work` | (M,R) | RHS, transform outputs and solve workspace. Use R = 1 for a single column |
+| `x` | (N,R) | Least-squares solution |
+| Each status | (1,) | i32, check per system |
+
+A = Q [R; 0]. Store R on and above the diagonal. Column k stores the tail of vₖ below the diagonal,
+with k leading zeros and an implicit one at index k (zero-based). Hₖ = I − τₖvₖvₖᵀ.
+A zero tail uses τₖ = 0. Q = H₀ … H_{N−1}. Apply Qᵀ on the left starting at column zero and Q in
+reverse order. Solve applies Qᵀ to B and back-substitutes with the first N rows. This preserves
+A and B without forming a full Q, normal equations or an inverse. Keep factor, coefficients and
+factor status together. Refactor whenever A changes. Keep resources live and unchanged externally
+until completion.
+
+Status 0 means success and −1 indicates numerical failure. A positive factor status gives the first
+deficient column (one-based). The test is |Rₖₖ| ≤ min(0.5, M ε) max(i ≤ k) |Rᵢₖ| with machine epsilon ε.
+Solve and apply return −2 for failed or unusable factors. Checks cover finite values, diagonals and
+consistency of reflector tails and coefficients. The caller owns the correspondence to A.
+Failure clears that operation's floating outputs for the affected system. A bad RHS leaves the
+factors intact. Use chained outputs only when all relevant statuses succeed. Unpivoted QR does
+not reliably reveal arbitrary rank loss or ensure accuracy on ill-conditioned inputs. Subnormal
+diagonals are unsupported. Extreme dynamic range can still lose small components.
+
+One worker handles each small system. Factorization costs O(MN²). Application and solve cost
+O(MNR). Solve needs MR extra floats and apply needs no workspace. The [example](../../python/taichi_forge/examples/graph/device_qr.py)
+factors, solves and computes AX in `refresh`, changes only the RHS in `solve` and checks a round
+trip in `transform`. Run `python -m taichi_forge.examples.graph.device_qr --arch cpu --archive qr.tcm`
+to export the three plans. Replace `--archive qr.tcm` with `--eager` for ordinary calls.
+
 ### Batched LU factorization and transposed solves
 
 On CPU, CUDA or capable Vulkan devices, factor a real nonsingular square matrix with partial row

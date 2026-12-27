@@ -1257,6 +1257,50 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 批量 QR 分解与无阻尼最小二乘
+
+对实满列秩矩阵 A（M ≥ N），用紧凑 Householder 分解最小化 ‖AX − B‖²_F。
+在 CPU、CUDA 和具备相应能力的 Vulkan 上可使用以下普通入口或 GraphBuilder 同名方法。
+
+```python
+qr = factor, tau, factor_status
+ti.linalg.device_qr_factor(a, *qr)
+ti.linalg.device_qr_solve(*qr, b, x, work, status)
+ti.linalg.device_qr_apply(*qr, b, qt_b, qt_status, transpose=True)
+ti.linalg.device_qr_apply(*qr, qt_b, restored, q_status)
+```
+
+每个端口使用独立的紧凑标量 ndarray。单系统的形状如下。批量时给除状态外的每个形状加上
+相同的前导维 P，状态由长度 1 变为长度 P。所有维度为正，单数组至多 2³¹−1 字节。
+浮点数组统一用 f32 或 f64，Vulkan f64 需要 Float64 和 Int64，导出时也须声明这两项能力。
+
+| 数组 | 形状 | 用途 |
+| --- | --- | --- |
+| `a`, `factor` | (M,N) | 原矩阵和独立分解输出 |
+| `tau` | (N,) | 每列反射系数 |
+| `b`, `qt_b`, `restored`, `work` | (M,R) | 右端、变换输出、求解工作区，单列取 R = 1 |
+| `x` | (N,R) | 最小二乘解 |
+| 各状态 | (1,) | i32，按系统检查 |
+
+A = Q [R; 0]。上三角存 R，第 k 列对角线下存 vₖ 的尾部，前 k 项为零，第 k 项隐含为 1（从 0 起）。
+Hₖ = I − τₖvₖvₖᵀ，零尾部取 τₖ = 0。Q = H₀ … H_{N−1}。
+左乘 Qᵀ 时从第 0 列开始，左乘 Q 时反序。求解先对 B 应用 Qᵀ，再用前 N 行回代。
+不形成完整 Q、法方程或逆矩阵。保留 A 和 B。保持因子、系数和分解状态配套，A 变动后重新分解。
+在途保持端口存活且不外改。
+
+逐系统状态 0 表示成功，−1 表示数值失败。分解正值是首个退化列的序号（从 1 起）。
+当 |Rₖₖ| ≤ min(0.5, M ε) max(i ≤ k) |Rᵢₖ| 时判退化，ε 为当前精度的机器精度。
+求解和变换遇分解失败或不可用因子返回 −2。检查有限值、对角、反射尾项和系数的一致性，
+无法确认外部因子来自给定 A。失败清空该系统本次写入的浮点数组，坏右端不修改因子。
+只有相关状态均成功时才消费串接结果。无列选主元，不保证识别所有秩亏或保证病态问题精度。
+不支持次正规对角，极端动态范围仍可能损失小分量。
+
+一个设备工作项负责一个小系统，分解 O(MN²)，应用或求解 O(MNR)。除输出外求解需 MR 个浮点数，
+变换无需额外工作区。[示例](../../python/taichi_forge/examples/graph/device_qr.py)中
+`refresh` 同图分解、求解和计算 AX，`solve` 只换右端，`transform` 做正交往返。
+运行 `python -m taichi_forge.examples.graph.device_qr --arch cpu --archive qr.tcm` 导出三份计划，
+将 `--archive qr.tcm` 改为 `--eager` 即使用普通入口。
+
 ### 批量 LU 分解与转置求解
 
 在 CPU、CUDA 或具备相应能力的 Vulkan 上，对一般实非奇异方阵做部分行选主元分解。
