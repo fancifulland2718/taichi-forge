@@ -24,6 +24,7 @@ class DeviceCSRMatmulNode(NativeGraphNode, FrozenNativeRecipeSource):
     batched: bool
     orders: ScalarNdarray | None = None
     shapes: ScalarNdarray | None = None
+    column_status: bool = False
 
     def materialize(self):
         return self.compile()
@@ -32,6 +33,7 @@ class DeviceCSRMatmulNode(NativeGraphNode, FrozenNativeRecipeSource):
         kernel, ports, arrays, options = prepare_csr_matmul(
             self.row_offsets, self.column_indices, self.values, self.x, self.out, self.status, self.source,
             self.upstream_status, batched=self.batched, transpose=self.transpose, orders=self.orders, shapes=self.shapes,
+            column_status=self.column_status,
         )
         return _CSRMatmul(self, arrays, ((kernel, ports),), options)
 
@@ -55,6 +57,7 @@ class _CSRMatmul(RetainedDispatchExecutable):
         return (
             f"device-csr-matmul:v1:{self._backend}:{o.dtype}:i32:{o.rows}:{o.cols}:{o.width}:{o.capacity}:"
             f"{o.slots}:{o.batched}:{o.rectangular}:{o.transpose}:{o.chained}"
+            + (":columns" if o.column_status else "")
         )
 
     @property

@@ -966,8 +966,24 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_multi_solve(
+        self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        *, extent=None, orders=None, states=None, method="cg", restart=None, transpose=False,
+        initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    ):
+        """Record linalg.device_csr_multi_solve with one CSR per slot and independent columns."""
+        from taichi_forge.graph._operators._device_csr_multi_solve import DeviceCSRMultiSolveNode
+
+        return self._append_native(
+            DeviceCSRMultiSolveNode(
+                row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+                extent, orders, states, method, restart, transpose, atol, rtol, initial, upstream_status,
+            )
+        )
+
     def device_csr_matmul(
         self, row_offsets, column_indices, values, x, out, status, *, extent, transpose=False, upstream_status=None,
+        column_status=False,
     ):
         """Record linalg.device_csr_matmul with a mutable CSR prefix."""
         from taichi_forge.graph._operators._device_csr_matmul import DeviceCSRMatmulNode
@@ -975,12 +991,13 @@ class _GraphAssembly:
         return self._append_native(
             DeviceCSRMatmulNode(
                 row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose, False,
+                column_status=column_status,
             )
         )
 
     def device_csr_batch_matmul(
         self, row_offsets, column_indices, values, x, out, status,
-        *, orders=None, states, upstream_status=None, shapes=None, transpose=False,
+        *, orders=None, states, upstream_status=None, shapes=None, transpose=False, column_status=False,
     ):
         """Record linalg.device_csr_batch_matmul with independent CSR slots."""
         from taichi_forge.graph._operators._device_csr_matmul import DeviceCSRMatmulNode
@@ -988,7 +1005,7 @@ class _GraphAssembly:
         return self._append_native(
             DeviceCSRMatmulNode(
                 row_offsets, column_indices, values, x, out, status, states, upstream_status, transpose, True,
-                orders, shapes,
+                orders, shapes, column_status,
             )
         )
 

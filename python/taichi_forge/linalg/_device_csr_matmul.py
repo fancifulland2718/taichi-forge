@@ -27,6 +27,7 @@ class _Options:
     rectangular: bool
     transpose: bool
     chained: bool
+    column_status: bool
 
 
 def _dense_layout(x, out, dtype, batched, transpose):
@@ -44,7 +45,7 @@ def _dense_layout(x, out, dtype, batched, transpose):
 
 def prepare_csr_matmul(
     row_offsets, column_indices, values, x, out, status, source, upstream_status,
-    *, batched, transpose, orders=None, shapes=None,
+    *, batched, transpose, orders=None, shapes=None, column_status=False,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR products do not support automatic differentiation")
@@ -52,6 +53,8 @@ def prepare_csr_matmul(
         raise TaichiRuntimeError("Device CSR products require CPU, CUDA or Vulkan")
     if not isinstance(transpose, bool):
         raise TypeError("transpose must be a bool")
+    if not isinstance(column_status, bool):
+        raise TypeError("column_status must be a bool")
     if batched and (orders is None) == (shapes is None):
         raise ValueError("Specify exactly one of orders or shapes")
     if not batched and not isinstance(source, DeviceExtent):
@@ -79,14 +82,16 @@ def prepare_csr_matmul(
         raise ValueError("extent capacity must match the CSR storage")
     if orders is not None and rows != cols:
         raise ValueError("orders requires square storage bounds")
+    codes = width if column_status else 1
     for name, size in (
         ("row_offsets", rows + 1), ("orders", 1), ("shapes", 2),
-        ("states", 2), ("status", 1), ("upstream_status", 1),
+        ("states", 2), ("status", codes), ("upstream_status", codes),
     ):
         if name in arrays and arrays[name].shape != (slots * size,):
             raise ValueError(f"{name} must have length {slots * size}")
     options = _Options(
         rows, cols, width, capacity, slots, dtype, batched, shapes is not None, transpose, upstream_status is not None,
+        column_status,
     )
     # Optional read-only ports use state as an unused placeholder, as in batch matvec.
     dims = ("shapes" if shapes is not None else "orders") if batched else "states"
@@ -98,6 +103,8 @@ def prepare_csr_matmul(
 @lru_cache(maxsize=128)
 def _kernel(o):
     dtype = o.dtype
+    groups = o.width if o.column_status else 1
+    span = 1 if o.column_status else o.width
     outputs = o.cols if o.transpose else o.rows
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
@@ -114,9 +121,9 @@ def _kernel(o):
             return ti.Vector([i, c])
 
     @ti.func
-    def clear(out: ti.template(), slot):
+    def clear(out: ti.template(), slot, first):
         for j in range(outputs):
-            for c in range(o.width):
+            for c in range(first, first + span):
                 out[at(slot, j, c)] = dtype(0.0)
 
     @ti.kernel
@@ -124,15 +131,17 @@ def _kernel(o):
         offsets: index, columns: index, values: vector, x: block, out: block,
         status: index, states: index, dimensions: index, upstream: index,
     ):
-        # One owner per slot gives every column the CSR storage order, even
-        # for repeated entries and transpose destinations shared across rows.
-        for slot in range(o.slots):
+        # Each worker owns either a block or a single column, including
+        # all repeated entries and transpose destinations for that range.
+        for group in range(o.slots * groups):
+            slot = group // groups
+            first = group % groups
             m, n = o.rows, o.cols
             rb = slot * (o.rows + 1)
             eb = slot * o.capacity
             prior = 0
             if ti.static(o.chained):
-                prior = upstream[slot]
+                prior = upstream[group]
             code = 0
             if ti.static(o.batched):
                 if ti.static(o.rectangular):
@@ -150,7 +159,7 @@ def _kernel(o):
                         elif invalid(v) and code == 0:
                             code = 3
                     for i in range(m if ti.static(o.transpose) else n):
-                        for c in range(o.width):
+                        for c in range(first, first + span):
                             v = x[at(slot, i, c)]
                             if nonfinite(v):
                                 code = 2
@@ -159,7 +168,7 @@ def _kernel(o):
             else:
                 code = single_check(offsets, columns, states, prior)
 
-            clear(out, slot)
+            clear(out, slot, first)
             if code == 0:
                 for i in range(m):
                     for j in range(offsets[rb + i], offsets[rb + i + 1]):
@@ -168,7 +177,7 @@ def _kernel(o):
                         if ti.static(o.transpose):
                             src, dst = i, columns[k]
                         a = values[k]
-                        for c in range(o.width):
+                        for c in range(first, first + span):
                             b = x[at(slot, src, c)]
                             old = out[at(slot, dst, c)]
                             if ti.static(o.batched):
@@ -183,32 +192,35 @@ def _kernel(o):
                                     code = 4
                                 out[at(slot, dst, c)] = value
                 if code != 0:
-                    clear(out, slot)
-            status[slot] = code
+                    clear(out, slot, first)
+            status[group] = code
 
     return multiply
 
 
 def device_csr_matmul(
     row_offsets, column_indices, values, x, out, status, *, extent, transpose=False, upstream_status=None,
+    column_status=False,
 ):
     """Write J X or J.T X for one mutable M by N CSR prefix.
 
     X and out are compact (N,K) and (M,K) arrays, swapped for transpose.
     Keep K >= 1. Use disjoint storage, including the DeviceExtent state.
     The same status codes and participating-value checks as device_csr_matvec
-    apply to the entire block. Failure zeros every column.
+    apply to the entire block by default. With column_status=True, status
+    and optional upstream_status have K entries. Failure zeros only the
+    affected column.
     """
     kernel, ports, arrays, _ = prepare_csr_matmul(
         row_offsets, column_indices, values, x, out, status, extent, upstream_status,
-        batched=False, transpose=transpose,
+        batched=False, transpose=transpose, column_status=column_status,
     )
     kernel(*(arrays[name] for name in ports))
 
 
 def device_csr_batch_matmul(
     row_offsets, column_indices, values, x, out, status,
-    *, orders=None, states, upstream_status=None, shapes=None, transpose=False,
+    *, orders=None, states, upstream_status=None, shapes=None, transpose=False, column_status=False,
 ):
     """Write independent J X or J.T X products for equal-capacity CSR slots.
 
@@ -216,9 +228,11 @@ def device_csr_batch_matmul(
     Dense bounds are (P,N,K) and (P,M,K), swapped for transpose. Supply
     square orders or interleaved (rows, cols) shapes. All active dense inputs
     are checked. Inactive tails, disabled slots and failed slots produce zeros.
+    With column_status=True, status and optional upstream_status use P*K
+    entries indexed by slot*K + column. Failures are local to a column.
     """
     kernel, ports, arrays, _ = prepare_csr_matmul(
         row_offsets, column_indices, values, x, out, status, states, upstream_status,
-        batched=True, transpose=transpose, orders=orders, shapes=shapes,
+        batched=True, transpose=transpose, orders=orders, shapes=shapes, column_status=column_status,
     )
     kernel(*(arrays[name] for name in ports))

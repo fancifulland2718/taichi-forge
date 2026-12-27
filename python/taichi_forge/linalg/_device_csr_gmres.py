@@ -12,7 +12,8 @@ def workspace_size(order, restart):
     return (r + 2) * order + r * r + 4 * r + 1
 
 
-def gmres_iteration(options, arithmetic, inverse):
+def gmres_iteration(options, arithmetic, inverse, at):
+    lanes = options.rhs_columns or 1
     blocked = options.block_width > 0
     dtype, order, capacity = options.dtype, options.order, options.capacity
     scaled = options.preconditioner == "inverse_diagonal"
@@ -27,19 +28,19 @@ def gmres_iteration(options, arithmetic, inverse):
         bad = False
         if ti.static(options.transpose):
             for i in range(n):
-                dst[target + i] = dtype(0.0)
+                dst[at(dst, target + i)] = dtype(0.0)
             for i in range(n):
-                r = slot * (order + 1) + i
+                r = (slot // lanes) * (order + 1) + i
                 for k in range(offsets[r], offsets[r + 1]):
-                    e = slot * capacity + k
+                    e = (slot // lanes) * capacity + k
                     j = target + columns[e]
-                    value, lost = accumulate(dst[j], values[e], src[first + i])
-                    dst[j] = value
+                    value, lost = accumulate(dst[at(dst, j)], values[e], src[at(src, first + i)])
+                    dst[at(dst, j)] = value
                     bad = bad or lost
         else:
             for i in range(n):
                 value, lost = row(offsets, columns, values, src, i, slot, first)
-                dst[target + i] = value
+                dst[at(dst, target + i)] = value
                 bad = bad or lost
         return bad
 
@@ -121,7 +122,7 @@ def gmres_iteration(options, arithmetic, inverse):
                     bad = bad or failed
                 value, lost = accumulate(value, w[y + k], v)
                 bad = bad or lost
-            x[start + i] = value
+            x[at(x, start + i)] = value
             if ti.static(not blocked):
                 changed = changed or value != w[seed + i]
         if ti.static(blocked):
@@ -129,8 +130,8 @@ def gmres_iteration(options, arithmetic, inverse):
             lost = inverse(p, x, x, start, start, start // order, n)
             bad = bad or lost
             for i in range(n):
-                value, failed = add(w[seed + i], x[start + i])
-                x[start + i] = value
+                value, failed = add(w[seed + i], x[at(x, start + i)])
+                x[at(x, start + i)] = value
                 changed = changed or value != w[seed + i]
                 bad = bad or failed
         return bad, changed
@@ -156,8 +157,8 @@ def gmres_iteration(options, arithmetic, inverse):
             # before a zero budget and the last iterate of a partial cycle.
             bad = apply(offsets, columns, values, x, residual, start, start, slot, n)
             for i in range(n):
-                v, lost = add(b[start + i], -residual[start + i])
-                residual[start + i] = v
+                v, lost = add(b[at(b, start + i)], -residual[at(residual, start + i)])
+                residual[at(residual, start + i)] = v
                 bad = bad or lost
             beta, failed = norm(residual, start, n)
             if bad or failed:
@@ -176,8 +177,8 @@ def gmres_iteration(options, arithmetic, inverse):
             first = base + j * order
             for i in range(n):
                 if j == 0:
-                    w[seed + i] = x[start + i]
-                    w[first + i] = residual[start + i]
+                    w[seed + i] = x[at(x, start + i)]
+                    w[first + i] = residual[at(residual, start + i)]
                 v, lost = ratio(w[first + i], beta if j == 0 else length)
                 w[first + i] = v
                 bad = bad or lost
@@ -194,7 +195,7 @@ def gmres_iteration(options, arithmetic, inverse):
                 # for P v only after checking the original equation.
                 for i in range(n):
                     v, lost = product(p[start + i], w[first + i])
-                    residual[start + i] = v
+                    residual[at(residual, start + i)] = v
                     bad = bad or lost
                 failed = apply(offsets, columns, values, residual, w, start, first + order, slot, n)
             else:

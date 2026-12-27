@@ -31,6 +31,7 @@ class SolveOptions:
     restart: int = 0
     transpose: bool = False
     block_width: int = 0
+    rhs_columns: int = 0
 
 
 def _check_method(method, preconditioner, restart, transpose, inverse_diagonal):

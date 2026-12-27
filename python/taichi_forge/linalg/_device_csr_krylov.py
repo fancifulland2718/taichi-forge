@@ -48,7 +48,26 @@ def _batch_index_check(rows, capacity, cols):
     return check
 
 
-def _arithmetic(dtype, order, capacity):
+def _column_index(order, width, batched):
+    # Krylov vectors are addressed logically as lane*N+i. Map only dense
+    # operands to (s,i,c) or (i,c). Scratch always stays contiguous per lane.
+    @ti.func
+    def at(a: ti.template(), index):
+        if ti.static(width == 0):
+            return index
+        elif ti.static(len(a.shape) == 1):
+            return index
+        elif ti.static(batched):
+            return ti.Vector([index // (order * width), index % order, (index // order) % width])
+        else:
+            return ti.Vector([index % order, index // order])
+
+    return at
+
+
+def _arithmetic(dtype, order, capacity, width=0, batched=False):
+    at = _column_index(order, width, batched)
+    lanes = width or 1
     nonfinite, _ = sparse_float_checks(dtype)
     bits = ti.i64 if dtype == ti.f64 else ti.i32
     mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
@@ -86,13 +105,13 @@ def _arithmetic(dtype, order, capacity):
         scale = dtype(0.0)
         bad = False
         for j in range(n):
-            bad = bad or invalid(v[start + j])
-            scale = ti.max(scale, ti.abs(v[start + j]))
+            bad = bad or invalid(v[at(v, start + j)])
+            scale = ti.max(scale, ti.abs(v[at(v, start + j)]))
         result = dtype(0.0)
         if scale > 0 and not bad:
             total = dtype(0.0)
             for j in range(n):
-                z, failed = ratio(v[start + j], scale)
+                z, failed = ratio(v[at(v, start + j)], scale)
                 squared, lost = product(z, z)
                 total += squared
                 bad = bad or failed or lost
@@ -113,10 +132,10 @@ def _arithmetic(dtype, order, capacity):
     ):
         acc = dtype(0.0)
         bad = False
-        r = slot * (order + 1) + i
-        eb = slot * capacity
+        r = (slot // lanes) * (order + 1) + i
+        eb = (slot // lanes) * capacity
         for j in range(offsets[r], offsets[r + 1]):
-            acc, failed = accumulate(acc, values[eb + j], v[start + columns[eb + j]])
+            acc, failed = accumulate(acc, values[eb + j], v[at(v, start + columns[eb + j])])
             bad = bad or failed
         return acc, bad
 
@@ -129,8 +148,8 @@ def _arithmetic(dtype, order, capacity):
         bad = False
         for i in range(n):
             ax, failed = row(offsets, columns, values, x, i, slot, start)
-            r, lost = add(b[start + i], -ax)
-            residual[start + i] = r
+            r, lost = add(b[at(b, start + i)], -ax)
+            residual[at(residual, start + i)] = r
             bad = bad or failed or lost
         size, failed = norm(residual, start, n)
         return size, bad or failed
@@ -140,6 +159,10 @@ def _arithmetic(dtype, order, capacity):
 
 @lru_cache(maxsize=128)
 def solve_kernel(options):
+    # In the vector recurrences 'slot' is the independent solve index.
+    # Only CSR data, orders, states and assembly status are shared.
+    width = options.rhs_columns
+    lanes = width or 1
     order, capacity, dtype = options.order, options.capacity, options.dtype
     batched = options.slots > 0
     bicg = options.method == "bicgstab"
@@ -147,7 +170,8 @@ def solve_kernel(options):
     scaled = options.preconditioner == "inverse_diagonal"
     index_error = _csr_index_check(order, order, capacity)
     check_slot = _batch_index_check(order, capacity, order)
-    arithmetic = _arithmetic(dtype, order, capacity)
+    at = _column_index(order, width, batched)
+    arithmetic = _arithmetic(dtype, order, capacity, width, batched)
     nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = arithmetic
     blocked = options.block_width > 0
     check_blocks, triangular, inverse = block_actions(options.block_width or 1, order, arithmetic)
@@ -155,7 +179,7 @@ def solve_kernel(options):
     if options.method == "minres":
         subspace = minres_iteration(dtype, order, arithmetic, scaled, blocked, triangular)
     elif options.method == "gmres":
-        subspace = gmres_iteration(options, arithmetic, inverse)
+        subspace = gmres_iteration(options, arithmetic, inverse, at)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
 
@@ -167,16 +191,17 @@ def solve_kernel(options):
     ):
         start = slot * order
         work = 4 * start
-        eb = slot * capacity
-        rb = slot * (order + 1)
+        matrix_slot = slot // lanes
+        eb = matrix_slot * capacity
+        rb = matrix_slot * (order + 1)
         prior = 0
         if ti.static(options.chained):
-            prior = upstream[slot]
+            prior = upstream[matrix_slot]
         code = 0
         count = 0
         if ti.static(batched):
-            code = check_slot(offsets, columns, state, prior, slot, n, n)
-            count = state[2 * slot]
+            code = check_slot(offsets, columns, state, prior, matrix_slot, n, n)
+            count = state[2 * matrix_slot]
         else:
             error = index_error(offsets, columns, state, prior)
             if error == 5:
@@ -201,11 +226,11 @@ def solve_kernel(options):
             for i in range(n):
                 seed = dtype(0.0)
                 if ti.static(options.warm):
-                    seed = initial[start + i]
-                x[start + i] = seed
-                if nonfinite(b[start + i]) or nonfinite(seed):
+                    seed = initial[at(initial, start + i)]
+                x[at(x, start + i)] = seed
+                if nonfinite(b[at(b, start + i)]) or nonfinite(seed):
                     code = 2
-                elif (invalid(b[start + i]) or invalid(seed)) and code == 0:
+                elif (invalid(b[at(b, start + i)]) or invalid(seed)) and code == 0:
                     code = 3
         if ti.static(jacobi):
             if code == 0:
@@ -239,19 +264,19 @@ def solve_kernel(options):
         if ti.static(blocked):
             bad = inverse(blocks, r, w, start, work + n, start // order, n)
         for i in range(n):
-            z = r[start + i]
+            z = r[at(r, start + i)]
             if ti.static(blocked):
                 z = w[work + n + i]
             if ti.static(jacobi):
-                z, lost = ratio(r[start + i], w[work + 2 * n + i])
+                z, lost = ratio(r[at(r, start + i)], w[work + 2 * n + i])
                 bad = bad or lost
             if ti.static(bicg):
                 if steps == 0:
-                    w[work + 2 * n + i] = r[start + i]
+                    w[work + 2 * n + i] = r[at(r, start + i)]
                 z = w[work + 2 * n + i]
             else:
                 w[work + n + i] = z
-            rho, failed = accumulate(rho, r[start + i], z)
+            rho, failed = accumulate(rho, r[at(r, start + i)], z)
             bad = bad or failed
         bad = bad or rho == 0
         if ti.static(not bicg):
@@ -265,7 +290,7 @@ def solve_kernel(options):
                 beta, failed = product(beta, factor)
                 bad = bad or lost or failed
         for i in range(n):
-            p = r[start + i]
+            p = r[at(r, start + i)]
             if ti.static(not bicg):
                 p = w[work + n + i]
             if steps > 0:
@@ -318,8 +343,8 @@ def solve_kernel(options):
         bad = bad or failed or omega == 0
         if not bad:
             for i in range(n):
-                value, lost = accumulate(x[start + i], omega, s[start + i])
-                x[start + i] = value
+                value, lost = accumulate(x[at(x, start + i)], omega, s[start + i])
+                x[at(x, start + i)] = value
                 bad = bad or lost
         return omega, bad
 
@@ -330,8 +355,8 @@ def solve_kernel(options):
         # Never leave a previous component live after a successful shrink.
         for i in range(order):
             if code >= 2 or i >= n:
-                x[start + i] = dtype(0.0)
-                residual[start + i] = dtype(0.0)
+                x[at(x, start + i)] = dtype(0.0)
+                residual[at(residual, start + i)] = dtype(0.0)
         status[slot] = code
         iterations[slot] = steps
 
@@ -369,9 +394,9 @@ def solve_kernel(options):
                 code = 3
                 break
             for i in range(n):
-                w[work + 3 * n + i] = x[start + i]
-                value, lost = accumulate(x[start + i], alpha, w[work + i])
-                x[start + i] = value
+                w[work + 3 * n + i] = x[at(x, start + i)]
+                value, lost = accumulate(x[at(x, start + i)], alpha, w[work + i])
+                x[at(x, start + i)] = value
                 if lost:
                     code = 3
             if code != 0:
@@ -395,7 +420,7 @@ def solve_kernel(options):
             steps += 1
             changed = False
             for i in range(n):
-                if x[start + i] != w[work + 3 * n + i]:
+                if x[at(x, start + i)] != w[work + 3 * n + i]:
                     changed = True
             if not changed:
                 code = 3
@@ -428,6 +453,27 @@ def solve_kernel(options):
 
     # Keep the original signatures and binding lists for existing plans.
     run = iterate_subspace if subspace is not None else iterate
+    if width:
+        dense = ti.types.ndarray(dtype, 3 if batched else 2)
+        count = (options.slots or 1) * width
+
+        @ti.kernel
+        def solve_columns(
+            offsets: index, columns: index, values: vector, b: dense, x: dense, residual: dense,
+            w: vector, limit: index, status: index, iterations: index, state: index, initial: dense,
+            upstream: index, orders: index,
+        ):
+            for lane in range(count):
+                n = order
+                if ti.static(batched):
+                    n = orders[lane // width]
+                run(
+                    offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                    state, initial, upstream, lane, n, b, state,
+                )
+
+        return solve_columns
+
     if blocked:
         matrix = ti.types.ndarray(dtype, 3)
 
