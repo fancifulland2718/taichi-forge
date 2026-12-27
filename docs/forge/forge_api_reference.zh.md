@@ -1257,6 +1257,60 @@ wheel 只增加 Forge 的 driver-backed 导入代码，不打入 baker、vendor 
 应用提供 baked 数据和所需外部 baker。构建成本与额外显存需摊销，unknown 比例高可能变慢；应测完整
 渲染/查询消费窗口，不预设一定加速。
 
+### 批量 Cholesky 分解与多右端求解
+
+在 CPU、CUDA 或支持相应精度的 Vulkan 上，`ti.linalg.device_cholesky_factor(a, factor, factor_status)`
+只读 A 的下三角，把对称正定系统 A = LLᵀ 的 L 写入 `factor`，上三角清零。
+`ti.linalg.device_cholesky_solve(factor, factor_status, rhs, out, status)` 先解 LY = B，
+再解 LᵀX = Y，将 X 写入 `out`。不求逆，不检查上下三角是否一致，不自动加正则项。
+
+```python
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, l = (ti.ndarray(ti.f64, (3, 3)) for _ in range(2))
+b, x = (ti.ndarray(ti.f64, (3, 2)) for _ in range(2))
+fs, status = (ti.ndarray(ti.i32, (1,)) for _ in range(2))
+a.fill(0)
+for i in range(3):
+    a[i, i] = 4
+ti.linalg.device_cholesky_factor(a, l, fs)
+for value in (8, 12):
+    b.fill(value)
+    ti.linalg.device_cholesky_solve(l, fs, b, x, status)
+    ti.sync()
+    assert status[0] == 0 and abs(x[0, 0] - value / 4) < 1e-12
+```
+
+| 数据 | 单系统 | 独立批次 |
+| --- | --- | --- |
+| A 和 L | (N,N) | (P,N,N) |
+| B 和 X | (N,R) | (P,N,R) |
+| 两个独立的 i32 状态数组 | (1,) | (P,) |
+
+维度均为正。每列一个右端，单列保留 R=1。各参数使用分离的紧凑标量 ndarray。
+矩阵、右端、结果和中间运算统一为 f32 或 f64。Vulkan f64 需要 `shaderFloat64` 和 `shaderInt64`。
+每个数组最多 2³¹−1 字节，还须满足设备资源限制。每个系统由一个线程顺序处理，
+分解 O(PN³)，求解 O(PN²R)。前代复用输出存储，无额外工作区。适合小系统，
+大阶数或很多列可能超过设备执行时限。未支持自动微分。
+
+- 每个系统单独检查状态。0 表示成功。分解要求计算出的每个主元为正的有限正规数。
+  非正或次正规主元返回从 1 开始的首个失败位置，遇非有限值返回 −1。失败时整个 L 清零。
+- 求解只读 L、分解状态和 B。分解状态非零、L 下三角含非有限值或对角不是正的有限正规数时返回 −2，
+  右端或求解运算出现非有限值时返回 −1。任一列失败会清零该系统的所有解，其他系统独立。
+- 使用尺度适当、条件良好的正定矩阵，保证中间量可表示，避免依赖次正规数。
+  舍入可能改变临界主元判定。状态不保证条件数或精度，必要时检查残差。
+
+`GraphBuilder` 的同名方法参数相同。L 与分解状态作为一对，对应最近一次分解读取的 A。
+保持二者不变即可更换 B 单独求解。修改 A 不会自动更新因子，必须重新分解才能求解新系统。
+结构检查无法识别数值合法但过期的因子。数组须存活至提交完成，交替提交时按序等待，
+导出用 `source_bindings` 显式命名所有使用的数组。
+
+运行 `python -m taichi_forge.examples.graph.device_cholesky --arch cpu --archive fit.tcm`。
+示例把正则系数 0.5 显式放入权重，在设备装配两批 JWJᵀ + 0.5I。
+`refresh` 计划完成装配、分解和求解，`solve` 计划仅绑定 L、分解状态、B、X 和求解状态。
+两条计划共用设备因子。更换后端须分别导出。用 `--eager` 替代归档选项可运行普通调用。
+
 ### 可移植稠密矩阵乘法
 
 `ti.linalg.device_matmul(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0)`

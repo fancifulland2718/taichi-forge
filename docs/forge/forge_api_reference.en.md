@@ -1560,6 +1560,69 @@ Vulkan SDK dependency. The application supplies baked data and any external bake
 Build cost and extra memory must be amortized; unknown-heavy maps can lose performance.
 Measure the complete rendering/query-consumer window rather than assuming a speedup.
 
+### Batched Cholesky factorization and multiple right-hand sides
+
+On CPU, CUDA or capable Vulkan devices, `ti.linalg.device_cholesky_factor(a, factor, factor_status)`
+reads the lower triangle of a symmetric positive definite A and writes L such that A = LLᵀ.
+It clears the upper triangle of L. `ti.linalg.device_cholesky_solve(factor, factor_status, rhs, out, status)`
+solves LY = B and then LᵀX = Y, writing X to `out`. Neither operation forms an inverse,
+checks symmetry or adds regularization.
+
+```python
+import taichi_forge as ti
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, l = (ti.ndarray(ti.f64, (3, 3)) for _ in range(2))
+b, x = (ti.ndarray(ti.f64, (3, 2)) for _ in range(2))
+fs, status = (ti.ndarray(ti.i32, (1,)) for _ in range(2))
+a.fill(0)
+for i in range(3):
+    a[i, i] = 4
+ti.linalg.device_cholesky_factor(a, l, fs)
+for value in (8, 12):
+    b.fill(value)
+    ti.linalg.device_cholesky_solve(l, fs, b, x, status)
+    ti.sync()
+    assert status[0] == 0 and abs(x[0, 0] - value / 4) < 1e-12
+```
+
+| Storage | Single system | Independent batch |
+| --- | --- | --- |
+| A and L | (N,N) | (P,N,N) |
+| B and X | (N,R) | (P,N,R) |
+| Two distinct i32 status arrays | (1,) | (P,) |
+
+Use positive dimensions and one column per right-hand side. Keep R=1 for one column.
+Use separate compact scalar ndarrays for every argument. Choose one dtype, f32 or f64,
+for all matrices, right-hand sides, results and arithmetic. Vulkan f64 requires both
+`shaderFloat64` and `shaderInt64`. Each array must fit in 2³¹−1 bytes and within device limits.
+One worker processes a system sequentially. Work is O(PN³) for factorization and O(PN²R)
+for substitution. The forward pass uses X as scratch. No extra workspace is required.
+Use small systems as large orders or many columns can exceed device execution time limits.
+Automatic differentiation is unsupported.
+
+- Check each system separately. Zero means success. Each computed pivot must be positive,
+  finite and normal. A nonpositive or subnormal pivot gives the first failing one-based
+  index. A nonfinite value gives −1. A failed system gets an all-zero L.
+- The solve reads L, factor status and B. A nonzero factor status, a nonfinite lower triangle
+  or a diagonal entry that is not positive, finite and normal gives −2. A nonfinite RHS
+  or solve result gives −1. Failure in any column clears all of X for that system only.
+- Use well-scaled, well-conditioned systems with representable intermediates. Avoid reliance
+  on subnormal arithmetic. Rounding may change a marginal pivot decision. Check the residual
+  when accuracy matters. Success does not certify conditioning.
+
+The matching `GraphBuilder` methods take the same arguments. L and factor status belong together
+and describe A as read at the last factorization. Preserve both to change B and run only the solve.
+Changes to A require explicit refactorization. Structural checks cannot detect stale but plausible factors.
+Keep arrays alive through completion, wait between dependent submissions and name the arrays used
+by each exported plan in `source_bindings`.
+
+Run `python -m taichi_forge.examples.graph.device_cholesky --arch cpu --archive fit.tcm`.
+The example supplies a shift of 0.5 in the weights and assembles two JWJᵀ + 0.5I systems on device.
+The `refresh` plan assembles, factors and solves. The `solve` plan binds just L, factor status, B, X
+and solve status. Both use the same device factors. Export separately for each backend.
+Use `--eager` in place of the archive option for direct calls.
+
 ### Portable dense matrix products
 
 `ti.linalg.device_matmul(a, b, out, *, transpose_a=False, transpose_b=False, alpha=1.0, beta=0.0)`
