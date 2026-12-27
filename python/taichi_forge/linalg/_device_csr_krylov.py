@@ -1,4 +1,4 @@
-"""Sequential device Krylov iterations for bounded, fully stored CSR systems."""
+"""Krylov iterations within one bounded CSR system per device worker."""
 
 from functools import lru_cache
 
@@ -7,7 +7,45 @@ from taichi_forge.algorithms._operations._device_sparse import sparse_float_chec
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
 
-def _arithmetic(dtype, n):
+def _batch_index_check(order, capacity):
+    """All offsets and column numbers are local. Only read a validated prefix."""
+
+    @ti.func
+    def check(
+        offsets: ti.template(), columns: ti.template(), state: ti.template(),
+        upstream: ti.i32, slot: ti.i32, n: ti.i32,
+    ):
+        code = 0
+        rb = slot * (order + 1)
+        eb = slot * capacity
+        if n == 0:
+            code = 6
+        elif upstream != 0:
+            code = 5
+        elif n < 0 or n > order:
+            code = 2
+        else:
+            count = state[2 * slot]
+            if count < 0 or count > capacity or state[2 * slot + 1] != 0:
+                code = 4
+            elif offsets[rb] != 0 or offsets[rb + n] != count:
+                code = 2
+            else:
+                for i in range(n):
+                    lo = offsets[rb + i]
+                    hi = offsets[rb + i + 1]
+                    if lo < 0 or hi < lo or hi > count:
+                        code = 2
+                if code == 0:
+                    for j in range(count):
+                        if columns[eb + j] < 0 or columns[eb + j] >= n:
+                            code = 2
+        return code
+
+    return check
+
+
+def _arithmetic(dtype, order, capacity):
     nonfinite, _ = sparse_float_checks(dtype)
     bits = ti.i64 if dtype == ti.f64 else ti.i32
     mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
@@ -39,19 +77,19 @@ def _arithmetic(dtype, n):
         return q, bad
 
     @ti.func
-    def norm(v: ti.template()):
+    def norm(v: ti.template(), start, n):
         # Rescale before squaring. A nonzero vector must never acquire a
         # zero norm by squaring small entries in the storage precision.
         scale = dtype(0.0)
         bad = False
         for j in range(n):
-            bad = bad or invalid(v[j])
-            scale = ti.max(scale, ti.abs(v[j]))
+            bad = bad or invalid(v[start + j])
+            scale = ti.max(scale, ti.abs(v[start + j]))
         result = dtype(0.0)
         if scale > 0 and not bad:
             total = dtype(0.0)
             for j in range(n):
-                z, failed = ratio(v[j], scale)
+                z, failed = ratio(v[start + j], scale)
                 squared, lost = product(z, z)
                 total += squared
                 bad = bad or failed or lost
@@ -68,27 +106,30 @@ def _arithmetic(dtype, n):
     @ti.func
     def row(
         offsets: ti.template(), columns: ti.template(), values: ti.template(),
-        v: ti.template(), i: ti.i32,
+        v: ti.template(), i: ti.i32, slot: ti.i32, start: ti.i32,
     ):
         acc = dtype(0.0)
         bad = False
-        for j in range(offsets[i], offsets[i + 1]):
-            acc, failed = accumulate(acc, values[j], v[columns[j]])
+        r = slot * (order + 1) + i
+        eb = slot * capacity
+        for j in range(offsets[r], offsets[r + 1]):
+            acc, failed = accumulate(acc, values[eb + j], v[start + columns[eb + j]])
             bad = bad or failed
         return acc, bad
 
     @ti.func
     def evaluate(
         offsets: ti.template(), columns: ti.template(), values: ti.template(),
-        b: ti.template(), x: ti.template(), residual: ti.template(),
+        b: ti.template(), x: ti.template(), residual: ti.template(), slot, n,
     ):
+        start = slot * order
         bad = False
         for i in range(n):
-            ax, failed = row(offsets, columns, values, x, i)
-            r, lost = add(b[i], -ax)
-            residual[i] = r
+            ax, failed = row(offsets, columns, values, x, i, slot, start)
+            r, lost = add(b[start + i], -ax)
+            residual[start + i] = r
             bad = bad or failed or lost
-        size, failed = norm(residual)
+        size, failed = norm(residual, start, n)
         return size, bad or failed
 
     return nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate
@@ -96,11 +137,13 @@ def _arithmetic(dtype, n):
 
 @lru_cache(maxsize=128)
 def solve_kernel(options):
-    n, dtype = options.order, options.dtype
+    order, capacity, dtype = options.order, options.capacity, options.dtype
+    batched = options.slots > 0
     bicg = options.method == "bicgstab"
     jacobi = options.preconditioner == "jacobi"
-    index_error = _csr_index_check(n, n, options.capacity)
-    nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = _arithmetic(dtype, n)
+    index_error = _csr_index_check(order, order, capacity)
+    check_slot = _batch_index_check(order, capacity)
+    nonfinite, invalid, product, add, ratio, norm, accumulate, row, evaluate = _arithmetic(dtype, order, capacity)
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
 
@@ -108,50 +151,62 @@ def solve_kernel(options):
     def setup(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), w: ti.template(), limit: ti.template(), state: ti.template(),
-        initial: ti.template(), upstream: ti.template(),
+        initial: ti.template(), upstream: ti.template(), slot, n,
     ):
+        start = slot * order
+        work = 4 * start
+        eb = slot * capacity
+        rb = slot * (order + 1)
         prior = 0
         if ti.static(options.chained):
-            prior = upstream[0]
-        error = index_error(offsets, columns, state, prior)
+            prior = upstream[slot]
         code = 0
-        if error == 5:
-            code = 5
-        elif error == 1:
-            code = 4
-        elif error != 0 or limit[0] < 0:
-            code = 2
+        count = 0
+        if ti.static(batched):
+            code = check_slot(offsets, columns, state, prior, slot, n)
+            count = state[2 * slot]
         else:
-            for j in range(ti.device_extent_count(state)):
-                if nonfinite(values[j]):
+            error = index_error(offsets, columns, state, prior)
+            if error == 5:
+                code = 5
+            elif error == 1:
+                code = 4
+            elif error != 0:
+                code = 2
+            count = ti.device_extent_count(state)
+        if code == 0 and limit[slot] < 0:
+            code = 2
+        if code == 0:
+            for j in range(count):
+                if nonfinite(values[eb + j]):
                     code = 2
-                elif invalid(values[j]) and code == 0:
+                elif invalid(values[eb + j]) and code == 0:
                     code = 3
             for i in range(n):
                 seed = dtype(0.0)
                 if ti.static(options.warm):
-                    seed = initial[i]
-                x[i] = seed
-                if nonfinite(b[i]) or nonfinite(seed):
+                    seed = initial[start + i]
+                x[start + i] = seed
+                if nonfinite(b[start + i]) or nonfinite(seed):
                     code = 2
-                elif (invalid(b[i]) or invalid(seed)) and code == 0:
+                elif (invalid(b[start + i]) or invalid(seed)) and code == 0:
                     code = 3
         if ti.static(jacobi):
             if code == 0:
                 for i in range(n):
                     diagonal = dtype(0.0)
-                    for j in range(offsets[i], offsets[i + 1]):
-                        if columns[j] == i:
-                            diagonal, failed = add(diagonal, values[j])
+                    for j in range(offsets[rb + i], offsets[rb + i + 1]):
+                        if columns[eb + j] == i:
+                            diagonal, failed = add(diagonal, values[eb + j])
                             if failed:
                                 code = 3
                     if diagonal <= 0:
                         code = 3
-                    w[2 * n + i] = diagonal
+                    w[work + 2 * n + i] = diagonal
         tol = dtype(options.atol)
         if ti.static(options.rtol > 0):
             if code == 0:
-                size, bad = norm(b)
+                size, bad = norm(b, start, n)
                 relative, lost = product(dtype(options.rtol), size)
                 if bad or lost:
                     code = 3
@@ -161,21 +216,22 @@ def solve_kernel(options):
     # w holds p, A*p, the diagonal or fixed BiCGSTAB shadow, and the
     # previous iterate. No row is read until the complete prefix passes.
     @ti.func
-    def direction(r: ti.template(), w: ti.template(), steps, previous, alpha, omega):
+    def direction(r: ti.template(), w: ti.template(), steps, previous, alpha, omega, start, n):
+        work = 4 * start
         rho = dtype(0.0)
         bad = False
         for i in range(n):
-            z = r[i]
+            z = r[start + i]
             if ti.static(jacobi):
-                z, lost = ratio(r[i], w[2 * n + i])
+                z, lost = ratio(r[start + i], w[work + 2 * n + i])
                 bad = bad or lost
             if ti.static(bicg):
                 if steps == 0:
-                    w[2 * n + i] = r[i]
-                z = w[2 * n + i]
+                    w[work + 2 * n + i] = r[start + i]
+                z = w[work + 2 * n + i]
             else:
-                w[n + i] = z
-            rho, failed = accumulate(rho, r[i], z)
+                w[work + n + i] = z
+            rho, failed = accumulate(rho, r[start + i], z)
             bad = bad or failed
         bad = bad or rho == 0
         if ti.static(not bicg):
@@ -189,29 +245,33 @@ def solve_kernel(options):
                 beta, failed = product(beta, factor)
                 bad = bad or lost or failed
         for i in range(n):
-            p = r[i]
+            p = r[start + i]
             if ti.static(not bicg):
-                p = w[n + i]
+                p = w[work + n + i]
             if steps > 0:
-                old = w[i]
+                old = w[work + i]
                 if ti.static(bicg):
-                    old, lost = accumulate(old, -omega, w[n + i])
+                    old, lost = accumulate(old, -omega, w[work + n + i])
                     bad = bad or lost
                 p, failed = accumulate(p, beta, old)
                 bad = bad or failed
-            w[i] = p
+            w[work + i] = p
         return rho, bad
 
     @ti.func
-    def project(offsets: ti.template(), columns: ti.template(), values: ti.template(), w: ti.template(), rho):
+    def project(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(),
+        w: ti.template(), rho, slot, n,
+    ):
+        work = 4 * slot * order
         denom = dtype(0.0)
         bad = False
         for i in range(n):
-            v, failed = row(offsets, columns, values, w, i)
-            w[n + i] = v
-            left = w[i]
+            v, failed = row(offsets, columns, values, w, i, slot, work)
+            w[work + n + i] = v
+            left = w[work + i]
             if ti.static(bicg):
-                left = w[2 * n + i]
+                left = w[work + 2 * n + i]
             denom, lost = accumulate(denom, left, v)
             bad = bad or failed or lost
         if ti.static(not bicg):
@@ -222,93 +282,121 @@ def solve_kernel(options):
     @ti.func
     def stabilize(
         offsets: ti.template(), columns: ti.template(), values: ti.template(),
-        s: ti.template(), x: ti.template(),
+        s: ti.template(), x: ti.template(), slot, n,
     ):
+        start = slot * order
         # t = A*s is consumed row by row. Keep the direction and A*p for beta.
         ts = dtype(0.0)
         tt = dtype(0.0)
         bad = False
         for i in range(n):
-            t, failed = row(offsets, columns, values, s, i)
-            ts, lost_s = accumulate(ts, t, s[i])
+            t, failed = row(offsets, columns, values, s, i, slot, start)
+            ts, lost_s = accumulate(ts, t, s[start + i])
             tt, lost_t = accumulate(tt, t, t)
             bad = bad or failed or lost_s or lost_t
         omega, failed = ratio(ts, tt)
         bad = bad or failed or omega == 0
         if not bad:
             for i in range(n):
-                value, lost = accumulate(x[i], omega, s[i])
-                x[i] = value
+                value, lost = accumulate(x[start + i], omega, s[start + i])
+                x[start + i] = value
                 bad = bad or lost
         return omega, bad
+
+    @ti.func
+    def iterate(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
+        x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
+        status: ti.template(), iterations: ti.template(), state: ti.template(), initial: ti.template(),
+        upstream: ti.template(), slot, n,
+    ):
+        start = slot * order
+        work = 4 * start
+        code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream, slot, n)
+        steps = 0
+        previous = dtype(0.0)
+        alpha = dtype(0.0)
+        omega = dtype(0.0)
+        while code == 0:
+            size, bad = evaluate(offsets, columns, values, b, x, residual, slot, n)
+            if bad:
+                code = 3
+                break
+            if size <= tol:
+                break
+            if steps >= limit[slot]:
+                code = 1
+                break
+
+            rho, bad_direction = direction(residual, w, steps, previous, alpha, omega, start, n)
+            if bad_direction:
+                code = 3
+                break
+            alpha, failed = project(offsets, columns, values, w, rho, slot, n)
+            if failed:
+                code = 3
+                break
+            for i in range(n):
+                w[work + 3 * n + i] = x[start + i]
+                value, lost = accumulate(x[start + i], alpha, w[work + i])
+                x[start + i] = value
+                if lost:
+                    code = 3
+            if code != 0:
+                break
+
+            if ti.static(bicg):
+                # The alpha update can solve the system. Check the stored
+                # intermediate before attempting omega with a zero divisor.
+                middle, invalid_s = evaluate(offsets, columns, values, b, x, residual, slot, n)
+                if invalid_s:
+                    code = 3
+                    break
+                if middle <= tol:
+                    steps += 1
+                    break
+                omega, broken = stabilize(offsets, columns, values, residual, x, slot, n)
+                if broken:
+                    code = 3
+                    break
+            previous = rho
+            steps += 1
+            changed = False
+            for i in range(n):
+                if x[start + i] != w[work + 3 * n + i]:
+                    changed = True
+            if not changed:
+                code = 3
+
+        # Never leave a previous component live after a successful shrink.
+        for i in range(order):
+            if code >= 2 or i >= n:
+                x[start + i] = dtype(0.0)
+                residual[start + i] = dtype(0.0)
+        status[slot] = code
+        iterations[slot] = steps
 
     @ti.kernel
     def solve(
         offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
         w: vector, limit: index, status: index, iterations: index, state: index, initial: vector, upstream: index,
     ):
-        for writer in range(1):
-            code, tol = setup(offsets, columns, values, b, x, w, limit, state, initial, upstream)
-            steps = 0
-            previous = dtype(0.0)
-            alpha = dtype(0.0)
-            omega = dtype(0.0)
-            while code == 0:
-                size, bad = evaluate(offsets, columns, values, b, x, residual)
-                if bad:
-                    code = 3
-                    break
-                if size <= tol:
-                    break
-                if steps >= limit[0]:
-                    code = 1
-                    break
+        for slot in range(1):
+            iterate(
+                offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                state, initial, upstream, slot, order,
+            )
 
-                rho, bad_direction = direction(residual, w, steps, previous, alpha, omega)
-                if bad_direction:
-                    code = 3
-                    break
-                alpha, failed = project(offsets, columns, values, w, rho)
-                if failed:
-                    code = 3
-                    break
-                for i in range(n):
-                    w[3 * n + i] = x[i]
-                    value, lost = accumulate(x[i], alpha, w[i])
-                    x[i] = value
-                    if lost:
-                        code = 3
-                if code != 0:
-                    break
+    @ti.kernel
+    def solve_batch(
+        offsets: index, columns: index, values: vector, b: vector, x: vector, residual: vector,
+        w: vector, limit: index, status: index, iterations: index, state: index, initial: vector, upstream: index,
+        orders: index,
+    ):
+        for slot in range(options.slots):
+            iterate(
+                offsets, columns, values, b, x, residual, w, limit, status, iterations,
+                state, initial, upstream, slot, orders[slot],
+            )
 
-                if ti.static(bicg):
-                    # The alpha update can solve the system. Check the stored
-                    # intermediate before attempting omega with a zero divisor.
-                    middle, invalid_s = evaluate(offsets, columns, values, b, x, residual)
-                    if invalid_s:
-                        code = 3
-                        break
-                    if middle <= tol:
-                        steps += 1
-                        break
-                    omega, broken = stabilize(offsets, columns, values, residual, x)
-                    if broken:
-                        code = 3
-                        break
-                previous = rho
-                steps += 1
-                changed = False
-                for i in range(n):
-                    if x[i] != w[3 * n + i]:
-                        changed = True
-                if not changed:
-                    code = 3
-
-            if code >= 2:
-                for i in range(n):
-                    x[i] = dtype(0.0)
-                    residual[i] = dtype(0.0)
-            status[0] = code
-            iterations[0] = steps
-
-    return solve
+    return solve_batch if batched else solve

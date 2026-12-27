@@ -605,6 +605,29 @@ class _GraphAssembly:
             )
         )
 
+    def device_csr_batch_solve(
+        self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        *, orders, states, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    ):
+        """Record a single device dispatch for the entire batch of independent systems."""
+        from taichi_forge.graph._operators._device_csr_batch import DeviceCSRBatchSolveNode
+
+        return self._append_native(
+            DeviceCSRBatchSolveNode(
+                row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+                orders, states, method, preconditioner, initial, upstream_status, atol, rtol,
+            )
+        )
+
+    def device_csr_batch_matvec(self, row_offsets, column_indices, values, x, out, status, *, orders, states,
+                                upstream_status=None):
+        """Record batched CSR products with optional per-slot upstream status."""
+        from taichi_forge.graph._operators._device_csr_batch import DeviceCSRBatchMatvecNode
+
+        return self._append_native(
+            DeviceCSRBatchMatvecNode(row_offsets, column_indices, values, x, out, status, orders, states, upstream_status)
+        )
+
     def device_csr_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0
