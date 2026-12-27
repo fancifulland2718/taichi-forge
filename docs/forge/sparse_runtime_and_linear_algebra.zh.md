@@ -160,6 +160,21 @@ Taichi ndarray，并返回 Taichi ndarray。direct solve 在 CPU 上接受 NumPy
 ndarray RHS；CUDA 文档路径要求 Taichi ndarray。shape 与 dtype 必须与 matrix 精确
 匹配，不执行隐式 host fallback。
 
+### 动态 CSR 的显式乘积
+
+[设备乘积](../../python/taichi_forge/linalg/_device_csr_product.py)逐行插入不同列。
+设输出行 r 有 pᵣ 条乘积路径和 zᵣ 个不同列，按二分查找和最坏移动估计，
+行内工作为 O(pᵣ log(1+zᵣ) + zᵣ²)。另计输入校验、遍历和输出清尾。
+转置左表会对每个输出行重扫左表，转置右表会对每个参与的左项重扫右表。
+存储由三张 CSR 的行数、条目容量和可选对角权决定，无稠密中间矩阵。
+小规模验证不提供吞吐结论。若实测重复扫描或移动占主导，再考虑转置索引或分行累加器。
+
+[单槽用例](../../tests/python/sparse/test_device_csr_product.py)中，
+左右各四项都落在同一个坐标，16 条路径只需一个槽。相反，一个有三个不同列的源行
+就可能在加权乘积中生成九个位置。显式零权仍保留结构，不能据非零数值个数估计容量。
+仅需一次作用时可连续使用稀疏乘稠密块。最小二乘场景仍可直接使用原有矩阵作用路径，
+避免显式形成正规矩阵。
+
 ## Solver 选择与用法
 
 ### 能力总表

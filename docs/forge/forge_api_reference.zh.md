@@ -4903,6 +4903,59 @@ builder.device_csr_matmul(*csr, y, z, adjoint, extent=edges, transpose=True, ups
 所有缓冲区保持独立，等待完成后检查末级状态。[完整示例](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
 在设备端发布两组数量，同一张表连续计算 JX 和 Jᵀ(JX)，导出时把三个 extent 的状态数组都纳入绑定。
 
+### 两张动态 CSR 的稀疏乘积
+
+用 `ti.linalg.device_csr_product` 或 GraphBuilder 同名方法。三元组依次为
+行偏移、列号和值。列数按**转置前的存储形状**填写，行数由偏移长度减一得到。
+设 `transpose_left=True` 计算 AᵀB，设 `transpose_right=True` 计算 ABᵀ。
+转置后内维必须一致。
+
+```python
+builder.device_csr_product(
+    (ar, aj, av), (br, bj, bv), (cr, cj, cv), status,
+    left_extent=sa, right_extent=sb, extent=sc, left_cols=k, right_cols=n,
+    left_status=prior_a, right_status=prior_b,
+)
+```
+
+同一张表参与两侧运算时，用 `device_csr_gram((ar, aj, av), diagonal,
+(cr, cj, cv), status, source_extent=sa, extent=sc, cols=k, upstream_status=prior_a)`
+将源表只绑定一次，得到 Aᵀ diag(diagonal) A。每个源行一个权重，空行不使用该权重。
+一般乘积的两个输入必须分开。整次提交的独立数组、状态和计数互不重叠，
+执行结束前保持存活且不外改。
+
+使用紧密一维标量数组。索引和单元素状态为 i32，所有值和对角权统一用 f32 或 f64。
+Vulkan 上 f64 需要 Float64 和 Int64，f32 路径只用 32 位算术。
+各矩阵维度与 DeviceExtent 容量固定且为正，单数组最多 2³¹−1 字节。
+每张表的偏移长度为行数加一，列号和值长度均为容量。
+两次提交之间可更新数组内容和输入计数。每个计数状态为有效条目数及溢出标志。
+两路上游状态都可省略。
+
+允许空行、乱序、重复列和显式零。输出每行列号严格递增，按不同结构位置占位，
+即使对角权为零或所有贡献抵消也保留该位置。每个输出行内，依次按左表存储顺序、
+匹配的右表存储顺序累加，使用所选精度。加权装配先乘两项再乘权重，
+含零因子的路径直接记零。重排可能改变浮点舍入。
+
+| 状态 | 含义 |
+| --- | --- |
+| 0 | 成功，含合法空表 |
+| 1 / 2 / 3 | 计数或标志无效 / 行偏移错误 / 列号越界 |
+| 4 | 有效操作数或中间值非有限、次正规，或应为非零的积或和丢失成零 |
+| 5 | 任一路上游失败，优先检查 |
+| 6 | 输出容量不足 |
+
+失败时偏移清零、列号全 −1、值清零，输出计数为 [0,1]。
+成功时未用列号和值也分别填 −1 和零。下游同时接收输出计数和状态。
+设备单写者直接在输出行内有序累加，无额外工作区或路径清单。
+转置需要重扫前缀，插入可能移动整行。适合需要显式装配的有界场景。
+正规矩阵可能增加填充并恶化条件数。
+
+运行[示例](../../python/taichi_forge/examples/graph/sparse_product.py)
+`python -m taichi_forge.examples.graph.sparse_product --arch cpu`。
+加 `--eager` 直接调用，或加 `--archive product.tcm` 导出。
+示例对两种权重都计算矩阵作用，只在加入锚点后对已知正定的系统请求 CG。
+正定性由调用方保证。
+
 ### 可变 CSR 的多列正向与转置乘法
 
 `ti.linalg.device_csr_matmul` 计算 Y = JX，设置 `transpose=True` 则计算 JᵀX。

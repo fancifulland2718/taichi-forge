@@ -5978,6 +5978,68 @@ example](../../python/taichi_forge/examples/graph/device_radius_transfer.py)
 publishes two counts on device, reuses one CSR for JX and Jᵀ(JX) and
 exports the graph with all three extent states bound as arrays.
 
+### Sparse products of two mutable CSR matrices
+
+Use `ti.linalg.device_csr_product` or the matching GraphBuilder method.
+Each triple contains row offsets, column indices and values. Pass the
+column counts of the **stored** inputs. Rows are the offset length minus
+one. Set `transpose_left=True` for AᵀB or `transpose_right=True` for ABᵀ.
+The inner dimensions after transposition must agree.
+
+```python
+builder.device_csr_product(
+    (ar, aj, av), (br, bj, bv), (cr, cj, cv), status,
+    left_extent=sa, right_extent=sb, extent=sc, left_cols=k, right_cols=n,
+    left_status=prior_a, right_status=prior_b,
+)
+```
+
+Use `device_csr_gram((ar, aj, av), diagonal, (cr, cj, cv), status,
+source_extent=sa, extent=sc, cols=k, upstream_status=prior_a)` to form
+Aᵀ diag(diagonal) A from a single source binding. Supply one weight per
+stored row. Empty rows do not use their weight. General products require
+two disjoint inputs. Keep independent arrays, states and statuses disjoint
+across the submission and alive without external writes until completion.
+
+Use compact rank-one scalar arrays. Indices and one-element statuses are
+i32. Use the same f32 or f64 for all values and weights. Vulkan f64 needs
+both Float64 and Int64 support. The f32 path uses only 32-bit arithmetic.
+All matrix dimensions and DeviceExtent capacities are positive and fixed.
+Each array is limited to 2³¹−1 bytes. For each matrix, allocate rows+1
+offsets, with columns and values sized to its capacity. Update contents
+and input extent states between submissions. Each extent state holds
+the active entry count and overflow flag. Both input statuses are optional.
+
+Rows may be empty, unsorted or contain duplicates and explicit zeros.
+The result has strictly increasing columns within each row. Each distinct
+structural position consumes one slot even when all contributions cancel
+or a diagonal weight is zero. In each output row, visit left entries in
+storage order and matching right entries in storage order. Accumulate
+in the selected precision. Gram multiplies the entry pair before the
+weight, skipping arithmetic on zero paths. Reordering can change rounding.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Valid result, including zero entries |
+| 1 / 2 / 3 | Invalid extent / offsets / column index |
+| 4 | Nonfinite or subnormal active operand or intermediate, or loss of a nonzero product or sum to zero |
+| 5 | Nonzero upstream status, checked first |
+| 6 | Output capacity exhausted |
+
+Failure clears offsets, sets columns to −1 and values to zero, and publishes
+[0,1]. Success clears unused column and value tails the same way. Pass
+both the output extent and status to the next operation. One writer uses
+the result as its sorted accumulator. No separate workspace or path list
+is needed. Transposes rescan input prefixes and insertions can shift a
+whole row. Use this path for bounded problems where explicit assembly is
+useful. Fill and conditioning can worsen with normal equations.
+
+Run the [example](../../python/taichi_forge/examples/graph/sparse_product.py)
+with `python -m taichi_forge.examples.graph.sparse_product --arch cpu`.
+Add `--eager` for ordinary calls or `--archive product.tcm` to export.
+It applies both weighted matrices and only requests CG for the anchored
+positive definite system. The caller is responsible for this condition.
+
 ### Multi-column products with mutable CSR rows
 
 `ti.linalg.device_csr_matmul` computes Y = JX. Set `transpose=True` for JᵀX.
