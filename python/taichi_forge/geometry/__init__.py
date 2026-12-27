@@ -63,6 +63,8 @@ __all__ = [
     "closest_segments",
     "curve",
     "cylinder_path",
+    "device_knn",
+    "device_knn_workspace_size",
     "device_radius",
     "device_radius_workspace_size",
     "dihedral_angle",

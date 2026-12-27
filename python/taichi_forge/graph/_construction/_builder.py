@@ -583,6 +583,20 @@ class _GraphAssembly:
 
         return self._append_native(DeviceCholeskySolveNode(factor, factor_status, rhs, out, status))
 
+    def device_knn(
+        self, positions, groups, sources, offsets, neighbors, squared_distances, status, workspace,
+        *, extent, k, source_extent=None, query=None, query_extent=None, upstream_status=None,
+    ):
+        """Record geometry.device_knn on the current grouped point prefixes."""
+        from taichi_forge.graph._operators._device_knn import DeviceKnnNode
+
+        return self._append_native(
+            DeviceKnnNode(
+                positions, groups, sources, offsets, neighbors, squared_distances, status, workspace,
+                extent, k, source_extent, query, query_extent, upstream_status,
+            )
+        )
+
     def device_radius(
         self, positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius,
         radii=None, closed=True, unordered=False, source_extent=None, query=None, query_extent=None,
