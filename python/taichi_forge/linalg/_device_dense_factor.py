@@ -15,15 +15,21 @@ def _layout(shape, width, rhs_shape=None):
         raise ValueError("factor must have shape (N,N) or (P,N,N)")
     if rhs_shape is not None and rhs_shape[:-1] != shape[:-1]:
         raise ValueError("rhs must have shape (N,R) or (P,N,R) matching the factor")
-    for dims in (shape,) if rhs_shape is None else (shape, rhs_shape):
+    check_matrix_sizes(width, shape, rhs_shape)
+    return shape[0] if len(shape) == 3 else 1
+
+
+def check_matrix_sizes(width, *shapes):
+    for dims in shapes:
+        if dims is None:
+            continue
         if min(dims) <= 0:
             raise ValueError("Dense matrix dimensions must be positive")
         if math.prod(map(int, dims)) * width > 0x7FFFFFFF:
             raise ValueError("Dense matrix array exceeds the signed 32-bit byte range")
-    return shape[0] if len(shape) == 3 else 1
 
 
-def check_factor_arrays(arrays, method):
+def check_factor_storage(arrays, method):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError(f"Device {method} does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -44,6 +50,12 @@ def check_factor_arrays(arrays, method):
         caps = ti.lang.impl.get_runtime().prog.get_device_caps()
         if not (caps.get("spirv_has_float64") and caps.get("spirv_has_int64")):
             raise TaichiRuntimeError(f"Vulkan f64 {method} requires shaderFloat64 and shaderInt64")
+    return dtype
+
+
+def check_factor_arrays(arrays, method):
+    dtype = check_factor_storage(arrays, method)
+    factor = arrays["factor"]
     rhs_shape = arrays["rhs"].shape if "rhs" in arrays else None
     count = _layout(factor.shape, 8 if dtype == ti.f64 else 4, rhs_shape)
     for name in ("factor_status", "status"):

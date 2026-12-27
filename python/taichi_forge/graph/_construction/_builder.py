@@ -595,6 +595,24 @@ class _GraphAssembly:
 
         return self._append_native(DeviceLUSolveNode(factor, perm, factor_status, rhs, out, status, transpose))
 
+    def device_qr_factor(self, a, factor, tau, factor_status):
+        """Record compact Householder QR on retained arrays."""
+        from taichi_forge.graph._operators._device_qr import DeviceQRFactorNode
+
+        return self._append_native(DeviceQRFactorNode(a, factor, tau, factor_status))
+
+    def device_qr_apply(self, factor, tau, factor_status, rhs, out, status, *, transpose=False):
+        """Record left application of Q or its transpose."""
+        from taichi_forge.graph._operators._device_qr import DeviceQRApplyNode
+
+        return self._append_native(DeviceQRApplyNode(factor, tau, factor_status, rhs, out, status, transpose))
+
+    def device_qr_solve(self, factor, tau, factor_status, rhs, out, workspace, status):
+        """Record undamped least squares with a reusable QR factorization."""
+        from taichi_forge.graph._operators._device_qr import DeviceQRSolveNode
+
+        return self._append_native(DeviceQRSolveNode(factor, tau, factor_status, rhs, out, workspace, status))
+
     def device_grid_interpolation(
         self, cells, fractions, nodes, offsets, columns, weights, status, workspace,
         *, point_extent, node_extent, extent, basis="linear", upstream_status=None, gradient_spacing=None,
