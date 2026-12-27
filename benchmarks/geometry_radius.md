@@ -412,6 +412,28 @@ all-row search still examines a quadratic number of pairs. Use small k and
 query subsets to bound the work. Complete radius queries still use
 `RadiusIndex`.
 
+### Interpolation on moving sparse grids
+
+[Grid interpolation](../python/taichi_forge/geometry/_index/device_grid_interpolation.py)
+visits at most 4 or 8 candidates per linear row and 9 or 27 per quadratic
+row. The node directory has 2V heads and V links for V slots. One device
+writer assigns first-use IDs and bounds each append, then a parallel
+pass clears the unused tails. For n active points, support size S, point
+capacity N and entry capacity C, storage is O(N+V+C). Expected work
+with short chains is O(N+V+C+nS). A single long chain can cost O(nSV)
+for the probes. Revisit insertion or parallelization if profiling identifies
+a bottleneck. Small correctness cases give no throughput estimate.
+
+Two different boundary effects can be reproduced with the
+[standalone reference](../tests/python/aot/algorithms/aot_device_grid_interpolation_probe.py).
+A linear fraction pair (2⁻⁸⁰, 2⁻⁸⁰) needs a positive corner of weight
+2⁻¹⁶⁰, outside f32. The operator rejects this row even on devices that
+flush the product to zero. In contrast, a quadratic fraction of exactly
+0.5 has only two positive nodes on that axis. A cell at INT_MAX−1
+can use that tie without needing INT_MAX+1. The next f32 above the tie
+needs the extra node. Compute local moments from integer differences
+to keep this check meaningful at large cell indices.
+
 ### Integer offset lookup
 
 [Grid lookup](../python/taichi_forge/geometry/_index/device_grid_lookup.py)

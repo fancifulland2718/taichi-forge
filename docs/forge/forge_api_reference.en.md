@@ -5621,6 +5621,59 @@ to see coalescing, both products, inner products and guarded updates over
 seven frames. Choose `cuda` or `vulkan` for a GPU. Replace the archive
 option with `--eager` for ordinary calls.
 
+### Sparse grid interpolation
+
+Use `ti.geometry.device_grid_interpolation` or the matching GraphBuilder
+method. The [example](../../python/taichi_forge/examples/graph/sparse_grid_transfer.py)
+uses the same table J for Jᵀ times point mass and momentum, then J times
+node velocity and an independent field. Run
+`python -m taichi_forge.examples.graph.sparse_grid_transfer --arch cpu`.
+Use `--eager` for direct calls or `--archive grid.tcm` to export the
+linear plan. Change inputs and the device point count between submissions.
+
+```python
+builder.device_grid_interpolation(
+    cells, fractions, nodes, offsets, columns, weights, status, workspace,
+    point_extent=points, node_extent=active_nodes, extent=edges,
+    basis="quadratic", upstream_status=prior,
+)
+```
+
+| Binding | Compact scalar ndarrays and device counts |
+| --- | --- |
+| cells, fractions | i32 (N,D+1) group and lower cell, f32 (N,D) local fractions. D = 2 or 3 |
+| point_extent, node_extent, extent | DeviceExtent capacities N, V, C. Read points, publish distinct nodes and entries |
+| nodes | i32 (V,D+1) group and integer coordinates |
+| offsets, columns, weights | i32 (N+1,), i32 (C,), f32 (C,). Row i uses [offsets[i], offsets[i+1]) |
+| workspace | i32 (3V,) for the directory |
+| status, optional upstream_status | Separate i32 (1,) arrays |
+
+Use positive capacities, at most 2³¹−1 bytes per array, and disjoint
+storage for independent bindings across the whole submission. Keep them
+alive without external writes until completion. Use f32 and disable fast
+math for the tested CPU, CUDA and Vulkan path. No 64-bit coordinate
+conversion or world-space quantization is needed.
+
+For each fraction f in [0,1), `linear` (default) assigns 1−f and f to
+offsets 0 and 1. For `quadratic`, let h be 0 below 0.5 and 1 otherwise,
+and t = f−h. The centered B-spline weights at h−1, h, h+1 are
+(0.5−t)²/2, 0.75−t² and (0.5+t)²/2. Take tensor products with the first
+axis varying fastest. Omit exact zeros. Visit points in order, assigning
+zero-based node IDs at first use of each complete key. Compare by key
+after reordering. A row has at most 2ᴰ or 3ᴰ entries. No truncation or
+renormalization is applied. Unit sums and first moments hold up to f32
+rounding. Measure moments relative to the lower cell. Downstream products
+and sums must also fit their own arithmetic range.
+
+Status 0 includes empty success. Invalid fractions including subnormals
+give 1. A required node outside signed i32 or a positive weight rounded
+to zero, subnormal or nonfinite gives 2. Insufficient node or entry space
+gives 3, invalid point count or flag 4, and nonzero upstream status takes
+precedence with 5. Failure publishes [0,1] for both outputs. Inactive rows
+are empty. All unused keys and weights are zero and unused columns are −1.
+Chain status through both matrix products. Only divide momentum by positive
+mass. Conservation of totals does not imply point velocities round-trip.
+
 ### Integer offset lookup on sparse grids
 
 Call `ti.geometry.device_grid_lookup` directly or use the matching

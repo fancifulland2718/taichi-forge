@@ -4624,6 +4624,51 @@ print(y.to_numpy(), z.to_numpy())
 查看合并、两次乘法、内积和条件写回的七帧示例。可选 `cuda` 或 `vulkan`，
 将归档选项换为 `--eager` 可走普通调用。
 
+### 稀疏网格插值
+
+普通调用使用 `ti.geometry.device_grid_interpolation`，图中使用 GraphBuilder 同名方法。
+[示例](../../python/taichi_forge/examples/graph/sparse_grid_transfer.py)用同一张表 J，
+先用 Jᵀ 散射点质量和动量，再用 J 采回节点速度和独立场。
+运行 `python -m taichi_forge.examples.graph.sparse_grid_transfer --arch cpu`，
+加 `--eager` 直接调用，或加 `--archive grid.tcm` 导出 linear 计划。
+两次提交之间可改写输入和设备上的点数。
+
+```python
+builder.device_grid_interpolation(
+    cells, fractions, nodes, offsets, columns, weights, status, workspace,
+    point_extent=points, node_extent=active_nodes, extent=edges,
+    basis="quadratic", upstream_status=prior,
+)
+```
+
+| 参数 | 紧密标量数组与设备计数 |
+| --- | --- |
+| cells, fractions | i32 (N,D+1) 存组号及下格点，f32 (N,D) 存格内分数。D 取 2 或 3 |
+| point_extent, node_extent, extent | 容量 N、V、C 的 DeviceExtent。读入活动点数，发布唯一节点数和条目数 |
+| nodes | i32 (V,D+1) 存组号和整数节点坐标 |
+| offsets, columns, weights | i32 (N+1,)、i32 (C,)、f32 (C,)。第 i 行范围为 [offsets[i], offsets[i+1]) |
+| workspace | i32 (3V,) 存查找目录 |
+| status, 可选 upstream_status | 独立的 i32 (1,) 数组 |
+
+容量为正，每个数组最多 2³¹−1 字节。整次提交中独立端口使用互不重叠的存储，
+保持存活至执行结束，期间避免外部写入。在 CPU、CUDA、Vulkan 上验证时使用 f32
+并关闭 fast math。无需 64 位坐标转换或世界坐标量化。
+
+各轴分数 f 属于 [0,1)。默认 `linear` 在偏移 0、1 处的权重为 1−f、f。
+`quadratic` 在 f 小于 0.5 时取 h = 0，其余取 h = 1。令 t = f−h，
+以整数节点为中心的二次 B 样条在 h−1、h、h+1 处的权重分别是
+(0.5−t)²/2、0.75−t²、(0.5+t)²/2。各轴取张量积，第一轴变化最快，
+跳过数学上为零的项。按点的输入顺序遍历，同组完整键首次出现时从 0 起编号，
+重排后按键比较。每行至多 2ᴰ 或 3ᴰ 项。保留全部正权重，无截断和再归一化。
+单位分解和一阶矩受 f32 舍入影响，建议相对下格点计算一阶矩。
+下游乘积与累加也须在各自可表示的范围内。
+
+状态 0 含空集成功。非法分数或次正规分数返回 1。必要节点越出 i32，
+或正权重算成零、次正规数或非有限值返回 2。节点或条目容量不足返回 3，
+点计数或标志无效返回 4，上游非零优先返回 5。失败时两个输出计数均为 [0,1]。
+失活行为空，未用键和权重为零，未用列号为 −1。两次矩阵乘法都需串接状态。
+仅在节点质量为正时计算速度。守恒针对总质量和总动量，点速度往返后可以改变。
+
 ### 稀疏格点的整数偏移查找
 
 普通调用用 `ti.geometry.device_grid_lookup`。GraphBuilder 接受相同参数。
