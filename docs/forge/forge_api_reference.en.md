@@ -5968,6 +5968,56 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Independent batches of device graph Laplacians
+
+Use `ti.linalg` or a GraphBuilder instance as `op`. Each independent graph has one scalar RHS.
+The next two sections define the boundary, floating gauge, tolerance and stored-solution checks.
+Apply them per positive-weight component within each slot. The batch policy `project=True` subtracts
+a mean only in floating components. Never pool scales, convergence or cleanup across slots.
+
+```python
+op.device_laplacian_batch_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    counts=counts, upstream_status=prior, project=False, flux=flux, balance=balance,
+    boundary=(fixed, prescribed, conductance, external, exchange, reaction),
+)
+```
+
+Use disjoint live flat scalar ndarrays. S = len(limit), N = len(b)/S and M = len(weights)/S
+must be positive integers. Pack each array slot by slot with these lengths per slot.
+
+| Arrays | Length each | Contents |
+| --- | ---: | --- |
+| counts | 2 | i32 active vertices n and active edges m. Only prefixes are read |
+| src, dst, weights, optional flux | M | Local i32 endpoints in [0,n), floating weights and oriented flux |
+| b, x, removed, residual, optional balance | N | Floating load, potential, correction, residual and net outward edge flux |
+| labels, forest | N | i32 minimum local vertex and scratch |
+| Optional boundary tuple | N | i32 fixed mask and five floating arrays as below |
+| limit, status, optional upstream_status | 1 | i32 step budget, result and producer status |
+| info | 2 | i32 steps attempted and first incompatible local label or −1 |
+
+Provide workspace as ten consecutive floating vectors of S×N entries each. Scratch contents are unspecified.
+Use a common f32 or native f64 on CPU, CUDA or Vulkan with device fallback disabled.
+Vulkan doubles require shaderFloat64 and shaderInt64. Each full allocation including workspace must
+fit in 2³¹−1 bytes. Check layout, lifetime and aliasing before dispatch. Keep bindings and inputs stable
+through completion and give overlapping executions independent scratch.
+
+(0,0) disables a slot with status 7. Otherwise nonzero upstream status gives 5, then counts outside
+1≤n≤N or 0≤m≤M give 4. Positive n with zero edges solves isolated vertices. Negative budgets and
+invalid active inputs give 2, numerical failure 3, incompatibility 6 and exhausted budget 1.
+Consume only status 0. Failed and disabled slots and all unused tails have zero floating results and
+labels −1. Group by (slot,label), e.g. index s×N+label after checking validity. Parallel edges contribute
+separately. Zero weights and loops carry no flux. Change counts, topology, boundaries and budgets in place.
+Single graphs keep DeviceExtent and CSR batches retain disabled code 6.
+
+One parallel loop assigns one serial solve per slot. Request flux and balance together for one additional dispatch.
+With union by size and k attempted iterations, work per valid slot is bounded by
+O((n+m)log(n+1)+(k+1)(n+m)+N), plus O(N+M) for optional flux. No dense expansion.
+Slow slots can delay completion. See `python -m taichi_forge.examples.graph.device_laplacian_batch --arch cuda`
+for device counts and downstream per-slot reactions. Use `--project` for direct counts and explicit projection,
+`--eager` for ordinary execution or `--archive batch.tcm` to export the selected plan for the current backend.
+Re-export new plans with this version and use the matching Runtime.
+
 ### Mixed boundaries for device graph Laplacians
 
 `ti.linalg.device_laplacian_solve` and its GraphBuilder counterpart accept an optional

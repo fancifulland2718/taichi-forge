@@ -4904,6 +4904,51 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 设备端独立小图批量求解
+
+`op` 可取 `ti.linalg` 或 GraphBuilder 实例。每槽一个标量右端。下两节的物理边界、无锚、
+容差和实存势检查逐槽逐正权分量生效。图之间不共享连通性、载荷尺度、步数或失败清理。
+`project=True` 对整批选用同一策略，只有浮动组减去本组平均载荷。
+
+```python
+op.device_laplacian_batch_solve(
+    src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+    counts=counts, upstream_status=prior, project=False, flux=flux, balance=balance,
+    boundary=(fixed, prescribed, conductance, external, exchange, reaction),
+)
+```
+
+所有参数数组均为当前 Runtime 的互不重叠的一维标量 ndarray，按槽连续排布。
+S=len(limit)，N=len(b)/S，M=len(weights)/S，三者均须为正整数。每槽的布局如下。
+
+| 数组 | 元素数 | 类型及语义 |
+| --- | ---: | --- |
+| counts | 2 | i32，活动顶点数 n、有效边数 m。只读各自前缀 |
+| src、dst、weights、可选 flux | 各 M | 前两项为 i32 局部端点 [0,n)，其余为浮点 |
+| b、x、removed、residual、可选 balance | 各 N | 浮点，分别为载荷、势、扣除量、残差、净边流出 |
+| labels、forest | 各 N | i32，局部最小顶点号及私有工作区 |
+| 可选 boundary 六项 | 各 N | fixed 为 i32，其余为浮点，含义见下节 |
+| limit、status、可选 upstream_status | 各 1 | i32，步数上限、结果码、上游状态 |
+| info | 2 | i32，尝试步数、首个不相容分量的局部标签（否则 −1） |
+
+另备浮点 workspace，布局为十段各 S×N，段内按槽排列。两类工作区内容不作结果。
+统一使用 f32 或原生 f64，Vulkan 双精度须同时具备 shaderFloat64 和 shaderInt64。
+CPU、CUDA、Vulkan 均需关闭设备回退并选用支持的精度。所有完整数组及工作区的字节数分别不得超过
+2³¹−1。先验整批类型、形状、资源寿命和别名，再派发。提交完成前保持输入与绑定稳定，禁止并用同一工作区。
+
+(0,0) 停用并返回 7。其他槽先检查上游，非零返回 5，再检查 1≤n≤N、0≤m≤M，越界返回 4。
+(n,0) 会解 n 个孤点。负步数和非法有效数据返回 2，数值失败为 3，浮动组不相容为 6，步数耗尽为 1。
+只有 status[s]=0 才能使用该图结果。所有失败槽、停用槽和成功槽尾部的浮点结果清零，标签置 −1。
+跨图汇总须以 (s,label) 为键，例如用 s×N+label 寻址。图内重复边各自计入，零权边和自环不传递通量。
+计数、拓扑、边界和预算可原位变化。单图入口仍使用 DeviceExtent，CSR 批量的停用码仍为 6。
+
+一个并行循环按槽分工，槽内串行。求解派发一次，成对传入 flux 和 balance 时再派发一次。
+每个有效槽以按大小合并的森林分组，工作量上界 O((n+m)log(n+1)+(k+1)(n+m)+N)，k 为尝试步数。
+可选通量再用 O(N+M)，无稠密矩阵。长尾迭代可能拖慢同批提交，不承诺吞吐。
+示例 `python -m taichi_forge.examples.graph.device_laplacian_batch --arch cuda` 先在设备上产生计数，
+再求解并按槽汇总反力。加 `--project` 改用直接计数与显式投影，`--eager` 走普通调用，
+`--archive batch.tcm` 导出当前设备和策略的独立计划。新增计划请用本版重新导出并配对 Runtime。
+
 ### 设备端图拉普拉斯混合边界
 
 `ti.linalg.device_laplacian_solve` 和 GraphBuilder 的同名方法接受可选关键字 `boundary`。
