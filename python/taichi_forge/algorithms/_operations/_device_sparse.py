@@ -1,6 +1,7 @@
 """Shared storage and precision checks for bounded sparse array operations."""
 
 from itertools import combinations
+import math
 
 import taichi_forge as ti
 from taichi_forge.algorithms._planning._views import _same_ndarray_storage
@@ -26,18 +27,22 @@ def record_id_type(ids):
     return ids.dtype
 
 
-def check_record_arrays(arrays, columns, *, payloads=()):
+def check_record_arrays(arrays, columns, *, payloads=(), record_types=None):
     """Check typed columns and i32 metadata before retaining or launching a kernel."""
     for name, array in arrays.items():
         expected = columns.get(name, ti.i32)
-        if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
-            raise TypeError(f"{name} must be a one-dimensional scalar {expected} ndarray")
+        kind = record_types.get(name, ScalarNdarray) if record_types else ScalarNdarray
+        if not isinstance(array, kind) or len(array.shape) != 1:
+            if kind is ScalarNdarray:
+                raise TypeError(f"{name} must be a one-dimensional scalar {expected} ndarray")
+            raise TypeError(f"{name} must be a one-dimensional {kind.__name__} of dtype {expected}")
         if array.dtype != expected:
             hint = " Use the same dtype as values." if name in payloads else ""
             raise TypeError(f"{name} must be a one-dimensional ndarray of dtype {expected}, got {array.dtype}.{hint}")
         array._check_runtime()
         width = 8 if expected in (ti.f64, ti.i64, ti.u64) else 4
-        if int(array.shape[0]) * width > 0x7FFFFFFF:
+        components = 1 if kind is ScalarNdarray else math.prod(map(int, array.element_type.shape()))
+        if int(array.shape[0]) * components * width > 0x7FFFFFFF:
             raise ValueError(f"{name} exceeds the signed 32-bit byte range")
     for left, right in combinations(arrays, 2):
         if _same_ndarray_storage(arrays[left], arrays[right]):

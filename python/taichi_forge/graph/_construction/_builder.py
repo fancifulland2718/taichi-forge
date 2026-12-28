@@ -1065,6 +1065,32 @@ class _GraphAssembly:
             )
         )
 
+    def device_bsr_matvec(
+        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
+    ):
+        """Record linalg.device_bsr_matvec with retained arrays and device status."""
+        from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
+
+        return self._append_native(
+            DeviceCSRMatvecNode(
+                row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+                transpose=False, blocked=True,
+            )
+        )
+
+    def device_bsr_transpose_matvec(
+        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
+    ):
+        """Record linalg.device_bsr_transpose_matvec with retained arrays and device status."""
+        from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
+
+        return self._append_native(
+            DeviceCSRMatvecNode(
+                row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+                transpose=True, blocked=True,
+            )
+        )
+
     def device_csr_components(
         self, row_offsets, column_indices, labels, component_ids, representatives, status,
         *, extent, component_extent, vertex_extent, upstream_status=None,

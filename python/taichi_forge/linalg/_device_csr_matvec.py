@@ -1,15 +1,18 @@
-"""Multiply a mutable, bounded CSR prefix by a dense vector on the current device."""
+"""Multiply a mutable, bounded scalar or block CSR prefix by a dense vector on the current device."""
 
 from functools import lru_cache
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
+from taichi_forge.algorithms._operations._device_sparse import check_record_arrays, check_sparse_arrays, sparse_float_checks
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
 
 
-def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, extent, upstream_status, *, transpose):
+def prepare_csr_matvec(
+    row_offsets, column_indices, values, x, out, status, extent, upstream_status, *, transpose, blocked=False
+):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR products do not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -27,7 +30,18 @@ def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, exte
     )
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
-    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "x", "out"})
+    block_shape = ()
+    if blocked:
+        if not isinstance(values, MatrixNdarray) or values.dtype not in (ti.f32, ti.f64):
+            raise TypeError("values must be a one-dimensional f32 or f64 MatrixNdarray")
+        dtype = values.dtype
+        kinds = {"values": MatrixNdarray, "x": VectorNdarray, "out": VectorNdarray}
+        check_record_arrays(arrays, dict.fromkeys(kinds, dtype), payloads=kinds, record_types=kinds)
+        block_shape = (values.n, values.m)
+        if min(block_shape) <= 0 or ((x.n, out.n) if transpose else (out.n, x.n)) != block_shape:
+            raise ValueError("Vector widths must match the positive block shape and product direction")
+    else:
+        dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "x", "out"})
     capacity = extent.capacity
     if capacity <= 0 or values.shape != (capacity,) or column_indices.shape != (capacity,):
         raise ValueError("column_indices and values must match the positive extent capacity")
@@ -40,7 +54,7 @@ def prepare_csr_matvec(row_offsets, column_indices, values, x, out, status, exte
         raise ValueError("The column dimension must be positive and fit in i32")
     if status.shape != (1,) or (upstream_status is not None and upstream_status.shape != (1,)):
         raise ValueError("Each status must have length one")
-    kernel = _product_kernel(rows, cols, capacity, dtype, transpose, upstream_status is not None)
+    kernel = _product_kernel(rows, cols, capacity, dtype, transpose, upstream_status is not None, block_shape)
     return kernel, arrays
 
 
@@ -71,13 +85,29 @@ def _csr_index_check(rows, cols, capacity):
 
 
 @lru_cache(maxsize=128)
-def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
+def _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape):
     index_error = _csr_index_check(rows, cols, capacity)
     index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(dtype, 1)
+    if block_shape:
+        output_width, input_width = block_shape[::-1] if transpose else block_shape
+        coefficients = ti.types.ndarray(ti.types.matrix(*block_shape, dtype), 1)
+        inputs = ti.types.ndarray(ti.types.vector(input_width, dtype), 1)
+        outputs = ti.types.ndarray(ti.types.vector(output_width, dtype), 1)
+    else:
+        output_width = input_width = 1
+        coefficients = inputs = outputs = ti.types.ndarray(dtype, 1)
     output_size = cols if transpose else rows
 
     nonfinite, _ = sparse_float_checks(dtype)
+    blocked = bool(block_shape)
+
+    @ti.func
+    def clear(out: ti.template()):
+        for j in range(output_size):
+            if ti.static(blocked):
+                out[j] = ti.Vector.zero(dtype, output_width)
+            else:
+                out[j] = dtype(0.0)
 
     @ti.func
     def apply(
@@ -92,8 +122,7 @@ def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
     ):
         error = index_error(offsets, columns, state, upstream)
 
-        for j in range(output_size):
-            out[j] = dtype(0.0)
+        clear(out)
         if error == 0:
             # One writer visits entries in storage order. In transpose mode
             # this also serializes contributions to a column shared by rows.
@@ -104,19 +133,41 @@ def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
                     if ti.static(transpose):
                         src = r
                         dst = columns[i]
-                    a = values[i]
-                    b = x[src]
-                    product = a * b
-                    acc = out[dst] + product
-                    if nonfinite(a) or nonfinite(b) or nonfinite(product) or nonfinite(acc):
-                        error = 4
-                        break
-                    out[dst] = acc
+                    if ti.static(blocked):
+                        # Finish each dot before adding its contribution to the destination.
+                        acc = out[dst]
+                        for d in ti.static(range(output_width)):
+                            dot = dtype(0.0)
+                            for j in ti.static(range(input_width)):
+                                a = dtype(0.0)
+                                if ti.static(transpose):
+                                    a = values[i][j, d]
+                                else:
+                                    a = values[i][d, j]
+                                b = x[src][j]
+                                product = a * b
+                                dot = dot + product
+                                if nonfinite(a) or nonfinite(b) or nonfinite(product) or nonfinite(dot):
+                                    error = 4
+                            acc[d] = acc[d] + dot
+                            if nonfinite(acc[d]):
+                                error = 4
+                        if error != 0:
+                            break
+                        out[dst] = acc
+                    else:
+                        a = values[i]
+                        b = x[src]
+                        product = a * b
+                        acc = out[dst] + product
+                        if nonfinite(a) or nonfinite(b) or nonfinite(product) or nonfinite(acc):
+                            error = 4
+                            break
+                        out[dst] = acc
                 if error != 0:
                     break
             if error != 0:
-                for j in range(output_size):
-                    out[j] = dtype(0.0)
+                clear(out)
         status[0] = error
 
     if chained:
@@ -125,9 +176,9 @@ def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
         def after(
             offsets: index,
             columns: index,
-            values: vector,
-            x: vector,
-            out: vector,
+            values: coefficients,
+            x: inputs,
+            out: outputs,
             status: index,
             state: index,
             upstream: index,
@@ -141,9 +192,9 @@ def _product_kernel(rows, cols, capacity, dtype, transpose, chained):
     def standalone(
         offsets: index,
         columns: index,
-        values: vector,
-        x: vector,
-        out: vector,
+        values: coefficients,
+        x: inputs,
+        out: outputs,
         status: index,
         state: index,
     ):
@@ -183,5 +234,35 @@ def device_csr_transpose_matvec(row_offsets, column_indices, values, x, out, sta
     """
     kernel, arrays = prepare_csr_matvec(
         row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=True
+    )
+    kernel(*arrays.values())
+
+
+def device_bsr_matvec(row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None):
+    """Overwrite out with A x for a mutable prefix of p-by-q blocks.
+
+    Use disjoint rank-one arrays. Each stored block is a matrix in values.
+    x and out hold q- and p-vectors respectively, all in the same f32 or f64
+    precision. The i32 offsets count blocks, including repeated or unsorted
+    columns. extent counts active blocks, not scalar coefficients.
+    Each dot product visits input components in increasing order. Add the
+    resulting vectors in storage order. Failures clear all of out and use
+    the same status codes as device_csr_matvec. Keep inputs stable until done.
+    """
+    kernel, arrays = prepare_csr_matvec(
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=False, blocked=True
+    )
+    kernel(*arrays.values())
+
+
+def device_bsr_transpose_matvec(row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None):
+    """Overwrite out with A^T x from the original block rows and matrices.
+
+    For p-by-q blocks, x holds a p-vector per block row and out a q-vector
+    per block column. Use device_bsr_matvec ordering and failure semantics.
+    Pass the preceding operation's status as upstream_status for chaining.
+    """
+    kernel, arrays = prepare_csr_matvec(
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=True, blocked=True
     )
     kernel(*arrays.values())

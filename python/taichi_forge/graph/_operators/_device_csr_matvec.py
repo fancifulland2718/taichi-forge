@@ -1,13 +1,14 @@
 """Retain a mutable CSR prefix and optional input status for one product."""
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 
 from taichi_forge.graph._native import NativeGraphNode
 from taichi_forge.graph._operators._retained_kernel import RetainedKernelExecutable
 from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
+from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
 from taichi_forge.linalg._device_csr_matvec import prepare_csr_matvec
 
 
@@ -15,13 +16,14 @@ from taichi_forge.linalg._device_csr_matvec import prepare_csr_matvec
 class DeviceCSRMatvecNode(NativeGraphNode, FrozenNativeRecipeSource):
     row_offsets: ScalarNdarray
     column_indices: ScalarNdarray
-    values: ScalarNdarray
-    x: ScalarNdarray
-    out: ScalarNdarray
+    values: Union[ScalarNdarray, MatrixNdarray]
+    x: Union[ScalarNdarray, VectorNdarray]
+    out: Union[ScalarNdarray, VectorNdarray]
     status: ScalarNdarray
     extent: DeviceExtent
     upstream_status: Optional[ScalarNdarray]
     transpose: bool
+    blocked: bool = False
 
     def materialize(self):
         return self.compile()
@@ -37,14 +39,16 @@ class DeviceCSRMatvecNode(NativeGraphNode, FrozenNativeRecipeSource):
             self.extent,
             self.upstream_status,
             transpose=self.transpose,
+            blocked=self.blocked,
         )
+        layout = "bsr" if self.blocked else "csr"
         return _CSRProduct(
             self,
             arrays,
             kernel,
             read_only=("row_offsets", "column_indices", "values", "x", "state", "upstream_status"),
-            resource_prefix="fixed_device_csr_",
-            reason="retained_device_csr_matvec",
+            resource_prefix=f"fixed_device_{layout}_",
+            reason=f"retained_device_{layout}_matvec",
         )
 
 
@@ -55,19 +59,24 @@ class _CSRProduct(RetainedKernelExecutable):
     @property
     def graph_physical_plan_id(self):
         s = self._source
+        layout = f"bsr-matvec:v1:{s.values.n}x{s.values.m}" if s.blocked else "csr-matvec:v1"
         return (
-            f"device-csr-matvec:v1:{self._backend}:{s.values.dtype}:i32:{s.extent.capacity}:"
+            f"device-{layout}:{self._backend}:{s.values.dtype}:i32:{s.extent.capacity}:"
             f"{s.x.shape[0]}:{s.out.shape[0]}:{int(s.transpose)}:{int(s.upstream_status is not None)}"
         )
 
     @property
     def debug_info(self):
         s = self._source
-        return dict(
-            kind="device_csr_transpose_matvec" if s.transpose else "device_csr_matvec",
+        layout = "bsr" if s.blocked else "csr"
+        info = dict(
+            kind=f"device_{layout}_transpose_matvec" if s.transpose else f"device_{layout}_matvec",
             dtype=str(s.values.dtype),
             capacity=s.extent.capacity,
             rows=s.row_offsets.shape[0] - 1,
             cols=s.out.shape[0] if s.transpose else s.x.shape[0],
             chained=s.upstream_status is not None,
         )
+        if s.blocked:
+            info["block_shape"] = (s.values.n, s.values.m)
+        return info

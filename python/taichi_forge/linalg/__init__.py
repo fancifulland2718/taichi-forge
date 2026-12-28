@@ -11,7 +11,12 @@ from taichi_forge.linalg._device_csr_min_norm import device_csr_min_norm
 from taichi_forge.linalg._device_csr_matmul import device_csr_batch_matmul, device_csr_matmul
 from taichi_forge.linalg._device_csr_multi_solve import device_csr_multi_solve
 from taichi_forge.linalg._device_csr_product import device_csr_gram, device_csr_product
-from taichi_forge.linalg._device_csr_matvec import device_csr_matvec, device_csr_transpose_matvec
+from taichi_forge.linalg._device_csr_matvec import (
+    device_bsr_matvec,
+    device_bsr_transpose_matvec,
+    device_csr_matvec,
+    device_csr_transpose_matvec,
+)
 from taichi_forge.linalg._device_coo_to_csr import device_coo_batch_to_csr, device_coo_to_csr
 from taichi_forge.linalg._device_csr_batch import device_csr_batch_matvec, device_csr_batch_solve
 from taichi_forge.linalg._device_csr_batch_box_least_squares import device_csr_batch_box_least_squares
