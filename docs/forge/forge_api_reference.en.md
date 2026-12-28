@@ -6740,6 +6740,76 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Solve BSR systems on device
+
+On CPU, CUDA and Vulkan, `ti.linalg.device_bsr_solve` and the matching
+`GraphBuilder` method read a fully stored real SPD block matrix directly.
+The default is CG from zero. Here a single COO pattern serves two refills
+at the same addresses. Each solve factors the current full diagonal blocks
+by Cholesky and holds that block Jacobi preconditioner fixed throughout PCG.
+Only the demonstration assertion needs a host read.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_solve as ex
+
+ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
+a, (src, nnzb) = ex.buffers(2)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_coo_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+    )
+    ti.linalg.device_bsr_solve(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, upstream_status=a["updated"],
+        preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb, upstream_status=a["status"],
+    )
+    assert a["checked"][0] == 0 and a["iterations"][0] == 1
+```
+
+- Use R positive block rows, square blocks of width d (2 or 3) and a positive
+  block capacity U. Pass a DeviceExtent of capacity U as `extent`. The R+1 i32
+  row offsets start at zero and increase monotonically to the active block
+  count, allowing equal offsets. Only the active prefix of the U i32 columns
+  and U d×d matrix records is read. Each row needs strictly increasing
+  zero-based columns below R and a diagonal block. Combine duplicates during
+  assembly. An empty prefix is valid for assembly but cannot solve an SPD
+  system of positive order.
+- b, x, residual and the optional separate `initial` each contain R vectors
+  of width d. Use the same f32 or f64 for blocks, vectors and scalar workspace.
+  Vulkan f64 needs shaderFloat64 and shaderInt64. CG uses 2Rd scratch scalars.
+  Block Jacobi adds R·d(d+1)/2 scalars for packed lower triangles. No scalar
+  CSR or full operator copy is needed. Bind disjoint compact one-dimensional
+  arrays, each within the signed i32 byte limit. Keep bindings alive, inputs
+  fixed and writable storage exclusive until completion.
+- limit, status, iterations and optional upstream_status are i32[1]. The
+  device takes at most limit[0] steps and visits the active blocks each step.
+  It recomputes r=b−Ax from the stored x, including the seed. Status 0 requires
+  ‖r‖₂ ≤ max(atol, rtol·‖b‖₂), with defaults 1e-5 and 0. Status 1 retains x
+  and the true residual at the limit. Codes 2 (invalid input, structure or
+  diagonal), 3 (breakdown including subnormals, overflow, nonpositive curvature
+  or stagnation), 4 (bad count or overflow flag) and 5 (upstream error) clear
+  x and residual. iterations counts completed steps. Forward status to block
+  downstream use of any nonzero result.
+- The caller guarantees global SPD. Block Jacobi checks finite, exactly
+  symmetric diagonal blocks and positive pivots even for an exact seed.
+  There is no regularization or fallback to CG. Single system only, without AD.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_solve --arch cuda --archive bsr.tcm`.
+Use the [standalone probe](../../tests/python/aot/solvers/aot_device_bsr_solve_probe.py)
+with only the matching Runtime via `python aot_device_bsr_solve_probe.py cuda bsr.tcm`.
+Export separately for each backend. For each d submit `bsr{d}_build` once
+and reuse its structure across `bsr{d}_solve` submissions. The 2×2 example
+also runs one step of plain CG. The 3×3 example uses a nonzero seed.
+
 ### Refill a fixed COO pattern on device
 
 On CPU, CUDA and Vulkan, build a pattern with `ti.linalg.device_coo_pattern` and refill

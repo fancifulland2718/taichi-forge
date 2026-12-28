@@ -5551,6 +5551,63 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 设备端 BSR 原格式求解
+
+在 CPU、CUDA、Vulkan 上，`ti.linalg.device_bsr_solve` 和同名的
+`GraphBuilder` 方法直接读取全存储的实对称正定块矩阵。默认从零开始做 CG。
+示例只建一次 COO 映射，两次在原地址换值，每次先用当前完整对角块做 Cholesky
+分解，再用固定的块 Jacobi 预条件做 PCG。最后一个断言只用来展示结果。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_solve as ex
+
+ti.init(arch=ti.cpu, fast_math=False, enable_fallback=False)
+a, (src, nnzb) = ex.buffers(2)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_coo_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+    )
+    ti.linalg.device_bsr_solve(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, upstream_status=a["updated"],
+        preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb, upstream_status=a["status"],
+    )
+    assert a["checked"][0] == 0 and a["iterations"][0] == 1
+```
+
+- 设块行数为 R，方块边长 d 为 2 或 3。容量 U 与 R 均为正。
+  `extent` 是容量 U 的 DeviceExtent，按块计数。i32 行指针长 R+1，从 0 单调不减到有效块数。
+  i32 块列和 d×d 矩阵数组均长 U，只读有效前缀。行内列号从 0 计，须小于 R 且严格递增，
+  每行含对角块。装配时先合并重复项。空前缀可表示空装配，但无法求解正阶 SPD 系统。
+- b、x、residual 和可选的独立 `initial` 都是长 R 的 d 维向量数组。
+  矩阵、向量和一维标量 workspace 使用同一种 f32 或 f64，Vulkan 双精度要求
+  shaderFloat64 及 shaderInt64。普通 CG 用 2Rd 个标量，块 Jacobi 另用 R·d(d+1)/2 个
+  标量保存下三角因子。无标量 CSR 或完整算子副本。所有参数用独立、紧凑的一维数组，
+  各数组字节数不超过有符号 i32 上界。保持绑定存活，执行完成前不可更改输入或复用写区。
+- limit、status、iterations 和可选的 upstream_status 各为 i32[1]。设备端迭代次数至多
+  limit[0]，每步遍历有效块，按实际存储的 x 重算 r=b−Ax，初值也检查。
+  仅当 ‖r‖₂ ≤ max(atol, rtol·‖b‖₂) 时返回 0，默认容差分别为 1e-5 与 0。
+  触限返回 1，保留 x 和真残差。2 表示输入、结构或对角块非法，3 表示数值崩溃
+  （含次正规数、溢出、非正曲率和停滞），4 表示长度非法或溢出，5 表示上游失败。
+  2 至 5 清零 x 和残差。iterations 记录已完成步数。将 status 传给下游可阻断所有非零结果。
+- 全局 SPD 由调用方保证。块 Jacobi 即使在精确初值下也要求当前对角块有限、逐项对称、
+  分解主元为正。失败时不加正则项，也不改用 CG。仅支持单系统，未提供自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_bsr_solve --arch cuda --archive bsr.tcm`。
+在仅装同版 Runtime 的环境中运行[独立脚本](../../tests/python/aot/solvers/aot_device_bsr_solve_probe.py)
+`python aot_device_bsr_solve_probe.py cuda bsr.tcm`。按目标后端分别导出。
+对每个 d，先提交一次 `bsr{d}_build`，再共用结构反复提交 `bsr{d}_solve`。
+2×2 还对照一步普通 CG，3×3 使用非零初值。
+
 ### 固定拓扑的设备端 COO 装配
 
 在 CPU、CUDA 和 Vulkan 上，连接不变时可使用 `ti.linalg.device_coo_pattern` 建表，
