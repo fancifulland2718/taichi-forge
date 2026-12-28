@@ -2886,6 +2886,37 @@ or select `cuda` or `vulkan`. On the second frame, four active keys yield
 three valid indices [3, 0, 2], point IDs [502, 101, 208] and group weight sums
 [0, 0, −2, 3].
 
+### Indexing whole vector and matrix records on device
+
+`device_scatter_sum` and `device_gather` accept a single packed 1D ndarray or a mix of
+scalar, vector and matrix columns. Match the scalar type and ordered element dimensions
+within each pair. Four mat2 records have capacity four. A vec4 cannot replace a mat2.
+Use disjoint, program-owned arrays within each operation. Index and state arrays stay scalar.
+
+```python
+ops = ti.algorithms  # Use the builder here to record the operations.
+ops.device_scatter_sum(
+    (mass, momentum, matrix), indices, (total_mass, total_momentum, total_matrix),
+    summed, status, contribution_extent=records, target_extent=targets,
+)
+ops.device_gather(
+    total_matrix, indices, matrices, sampled, gather_status,
+    source_extent=summed, index_extent=records,
+)
+```
+
+Both operations validate the active index prefix before processing any column. Sums follow
+contribution order for every component. An invalid frame clears all output columns and
+publishes [0,1]. Publish valid inputs to recover. Static type, capacity and storage conflicts
+raise before any device state changes.
+
+The [mixed example](../../python/taichi_forge/examples/graph/device_indexed_tensors.py)
+computes velocity between these steps and samples mass, velocity and matrix together.
+Run `python -m taichi_forge.examples.graph.device_indexed_tensors --arch cuda --archive records.tcm`.
+Pass `cuda records.tcm` to the [standalone consumer](../../tests/python/aot/algorithms/aot_device_indexed_tensors_probe.py)
+with the matching Runtime. Allocate four matrix records with
+`runtime.ndarray("i32", 4, element_shape=(2, 2))`. Export each backend separately.
+
 ### Gather columns from a variable device index prefix
 
 Use `ti.algorithms.device_gather` or `builder.device_gather` with the same
@@ -2911,8 +2942,8 @@ builder.device_gather(
 The source and index extents have independent positive capacities and live
 counts n and m. Each source column has the source capacity. The i32 index table,
 each output column and the output extent all have the index capacity. Use
-disjoint 1D scalar ndarrays, including the three extent states and a one-element
-i32 status. Each column pair shares an i32, u32, f32, i64, u64 or f64 dtype.
+disjoint packed 1D ndarrays, including the three extent states and a one-element
+i32 status. Match element shape and scalar type (i32, u32, f32, i64, u64 or f64) per pair.
 CPU, CUDA and Vulkan are supported. On Vulkan, 64-bit integers require
 shaderInt64 and f64 arrays also require shaderFloat64. Declare the corresponding
 capabilities in `ti.aot.Module(caps=...)` at export.
@@ -2966,7 +2997,7 @@ builder.device_scatter_sum(
 
 Each contribution column and the index table have positive capacity M.
 Each output column and its extent have positive capacity N. M and N can
-differ. Use disjoint one-dimensional scalar ndarrays, including all three
+differ. Use disjoint packed one-dimensional ndarrays, including all three
 extent states and the single i32 status element. Keep inputs and bindings
 stable until completion. Each submission validates the frame before summing
 from zero. Only the first m records contribute. Indices may repeat in any
@@ -2980,8 +3011,8 @@ are zero. Existing `experimental_scatter_add` accumulation is unchanged.
 | 2 | Any active index outside `0 <= indices[j] < n` | [0, 1] | All zeros |
 
 Zero targets require zero contributions. Failure preserves upstream state.
-Publish valid inputs to recover on the same binding. Each column pair uses
-a matching i32, u32, i64, u64, f32 or f64 dtype. One device thread per column
+Publish valid inputs to recover on the same binding. Match the element shape and scalar type
+(i32, u32, i64, u64, f32 or f64) within each pair. One device thread per column
 adds contributions in input order without atomics. All integer partial sums
 must fit the dtype. Status does not detect arithmetic overflow. Validation
 and per-column sums are serial. Large-batch throughput is unmeasured. Floating

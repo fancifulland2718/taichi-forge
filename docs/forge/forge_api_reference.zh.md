@@ -2381,6 +2381,34 @@ CPU、CUDA、Vulkan 上使用单个设备写入者，复用边界数组作游标
 也可选 `cuda` 或 `vulkan`。第二帧有四个活跃键，实际入桶三个，原下标 [3, 0, 2]，
 点 ID [502, 101, 208]，逐组权重和 [0, 0, −2, 3]。
 
+### 按设备下标处理整条向量和矩阵
+
+`device_scatter_sum` 和 `device_gather` 直接接受一维紧凑的标量、向量和矩阵 ndarray。
+可以只传一个数组，或用元组混合多列。每列的输入与输出须有相同标量类型和元素维度，矩阵行列顺序也须一致。
+例如四项 mat2 仍是四条记录。不要把它当成十六个标量或四项 vec4。
+下标与状态仍是标量数组。每个算子内部的绑定须相互分离，数组由当前程序持有。
+
+```python
+ops = ti.algorithms  # 录入图时改用 builder
+ops.device_scatter_sum(
+    (mass, momentum, matrix), indices, (total_mass, total_momentum, total_matrix),
+    summed, status, contribution_extent=records, target_extent=targets,
+)
+ops.device_gather(
+    total_matrix, indices, matrices, sampled, gather_status,
+    source_extent=summed, index_extent=records,
+)
+```
+
+上游发布长度后，整批先校验索引。求和按贡献顺序逐分量进行。无效帧清空每一列并发布 [0,1]。
+下一次发布有效输入即可恢复。准备时的类型、容量或存储冲突直接报错，不写设备状态。
+
+[混合列示例](../../python/taichi_forge/examples/graph/device_indexed_tensors.py)在两步之间计算速度，
+一并取回质量、速度和矩阵。运行 `python -m taichi_forge.examples.graph.device_indexed_tensors --arch cuda --archive records.tcm`。
+把对应后端归档交给仅安装配套 Runtime 的环境，运行
+[验证脚本](../../tests/python/aot/algorithms/aot_device_indexed_tensors_probe.py)，参数为 `cuda records.tcm`。
+独立端用 `runtime.ndarray("i32", 4, element_shape=(2, 2))` 分配四条矩阵记录。
+
 ### 按设备端变长下标收集属性
 
 `ti.algorithms.device_gather` 和 `builder.device_gather` 参数相同。可传单个源数组和
@@ -2404,8 +2432,8 @@ builder.device_gather(
 
 源和下标各自具有固定正容量和当前有效长度 n、m。每个源列长度等于源容量，
 i32 下标表、各输出列长度及输出容量都等于下标容量。所有数组均为存储互不重叠的
-一维标量 ndarray，包括三份独立的长度状态和长度为 1 的 i32 状态码。
-每对输入输出列使用相同的 i32、u32、f32、i64、u64 或 f64 类型。
+一维紧凑 ndarray，包括三份独立的长度状态和长度为 1 的 i32 状态码。
+每对输入输出列的元素形状相同，标量类型同为 i32、u32、f32、i64、u64 或 f64。
 CPU、CUDA 和 Vulkan 均支持。Vulkan 的 64 位整数需要 shaderInt64，f64 数组还需要
 shaderFloat64，导出时通过 `ti.aot.Module(caps=...)` 声明对应能力。
 
@@ -2449,7 +2477,7 @@ builder.device_scatter_sum(
 ```
 
 每个贡献列与下标表的正容量均为 M，每个输出列与结果长度的正容量均为 N。
-M 和 N 可以不同。各数组都是存储互不重叠的一维标量 ndarray，包括三个长度状态和单元素
+M 和 N 可以不同。各数组都是存储互不重叠的一维紧凑 ndarray，包括三个长度状态和单元素
 i32 状态码。提交完成前保持绑定和输入内容稳定。每次提交先校验整批，再按列从零累加。
 仅前 m 项参与，允许乱序、重复及 m 大于 n。未命中目标与输出尾部都补零。原有
 `experimental_scatter_add` 的累加语义保持不变。
@@ -2461,7 +2489,7 @@ i32 状态码。提交完成前保持绑定和输入内容稳定。每次提交�
 | 2 | 前 m 项中有下标不满足 `0 <= indices[j] < n` | [0, 1] | 所有列全零 |
 
 当 n 为零时只有 m 也为零才合法。失败保留上游状态，重新发布合法输入即可恢复。
-每对输入输出列使用相同的 i32、u32、i64、u64、f32 或 f64 类型。每列由一个设备线程
+每对列的元素形状相同，标量类型同为 i32、u32、i64、u64、f32 或 f64。每列由一个设备线程
 按记录顺序累加，无需原子加法。所有整数中间和都必须在对应类型范围内，状态码不检测数值溢出。
 校验和每列累加均为串行，尚未评估大批量吞吐。浮点使用原列精度，长序列或相消时应按累计绝对值与项数评估误差。Vulkan 的 64 位
 存储要求 shaderInt64，f64 还要求 shaderFloat64，导出时声明相应能力。

@@ -766,6 +766,19 @@ device range，并可在 12.4+ 上选择 device update 进一步缩小物理 gri
 `ti.graph.dynamic_work_capabilities()["worklist"]`，不能从通用 API 反推
 exact launch 行为。
 
+## 设备端变长索引与整条记录
+
+`device_gather` 与 `device_scatter_sum` 的有效长度以记录计，所有列共用一次下标校验。
+`examples/graph/device_indexed_tensors.py` 用 [3, 0, 3, 4] 汇总质量、三分量动量和 2×2 矩阵。
+贡献数为 3、目标数为 4 时，尾项 4 不参与校验。仅将贡献数改为 4 会整批失败。
+将目标数也增到 5 后，同一张图恢复。CPU、CUDA 和 Vulkan 的该例均保持此行为。
+
+向量和矩阵的 `dtype` 只描述标量。仅用它或每项字节数作为计划标识，会混淆 vec4 与 mat2，
+也无法区分 2×3 和 3×2。记录、缓存与导出需保留完整 `element_type`。
+当前重复目标按贡献顺序逐分量累加。用 f32 顺次加入 2²⁴、1、−2²⁴ 得到 0，
+改成先相消再加 1 则会得到 1。若考虑并行归约，须先重查顺序和精度要求，并以实际批量测量收益。
+此处未评估吞吐量。
+
 ## 固定拓扑确定性 scatter reduction
 
 `DeterministicScatterReducePlan(indices, num_groups)` 是 immutable connectivity 下浮点 atomic
