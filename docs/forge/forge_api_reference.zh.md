@@ -5551,6 +5551,76 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 共享拓扑的批量 BSR 求解
+
+多个小系统具有相同的块坐标、贡献次序和有效长度时，可共享一次
+`device_coo_pattern` 的结果。每槽的刚度、右端、初值及步数预算可以不同。
+下面对三槽连续换值两次。仅示例断言读回结果。CPU、CUDA、Vulkan 上
+`GraphBuilder` 有同名方法，每项操作一次派发处理整批。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_batch as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, nnzb) = ex.buffers(2, 3)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_bsr_batch_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+        active=a["active"], upstream_status=a["prior"],
+    )
+    ti.linalg.device_bsr_batch_solve(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, active=a["active"],
+        upstream_status=a["updated"], preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_batch_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb,
+        active=a["active"], upstream_status=a["status"],
+    )
+    assert a["checked"].to_numpy().tolist() == [0, 0, 0]
+    assert a["iterations"].to_numpy().tolist() == [1, 1, 1]
+```
+
+设 S 为槽数，R 为块行数，d 为 2 或 3，C、U 分别为贡献和压缩块的容量。
+这些维度均为正。使用紧凑、互不重叠的一维记录数组，每个数组的总字节数
+（含所有槽和分量）不超过有符号 i32 上界。数值统一为 f32 或支持的 f64。
+Vulkan 双精度要求 shaderFloat64 及 shaderInt64。按槽连续存放，槽 s 从
+s 乘以下表中的步幅处开始。
+
+| 存储 | 长度或每槽步幅 |
+|---|---|
+| 只存一份的 i32 结构 | R+1 个行指针、U 个列、C 个目标、两个 DeviceExtent 共 4 个整数、建表状态 1 个整数 |
+| 输入贡献与压缩块 | 每槽 C 与 U 个 d×d 矩阵 |
+| 右端、初值、解、残差、复乘结果 | 每项每槽 R 个 d 维向量 |
+| 求解工作区 | 每槽 2Rd 个标量，块 Jacobi 另用 R·d(d+1)/2 个 |
+| 掩码、上游状态、预算、各步状态和完成步数 | 每项每槽 1 个 i32 |
+
+- 使用全存储方阵，ncols=R。行内块列严格递增。只用有效数值前缀，
+  贡献按原序逐分量累加，抵消为零仍保留位置。映射保留建表写入的边界标记
+  （未满时首个空位为 −1）。坐标、贡献顺序或数量变化必须重建。
+  执行完成前保持绑定存活、结构和输入不变、写区独占。
+- CG 和可选的 `block_jacobi` PCG 都要求调用方保证全局 SPD。每槽独立计算
+  步长与方向，不复制结构或展开标量 CSR。每次 PCG 按槽重新分解当前完整对角块。
+  与单系统一样，默认零初值，可另传 `initial`，换系统或重排时由调用方清零或重映射。
+  仅当实存解的真残差二范数不超过 max(atol, rtol·‖b‖₂) 时收敛，默认 1e-5、0。
+- `active[s]` 为 0 时优先停用，返回 6。改回 1 即可恢复。零预算仍检查初值，
+  零右端也要检查预条件。0 成功，1 触限保留解、真残差和步数，
+  2 输入或结构错误，3 数值失效，4 长度或溢出标记错误，5 上游失败。
+  失败与停用清零该槽对应输出，工作区内容未定义。共享结构错误阻断所有依赖它的
+  活动槽。传给复乘的非零求解状态会阻断相应槽，其他槽可继续。
+
+运行 `python -m taichi_forge.examples.graph.device_bsr_batch --arch cuda --archive batch.tcm`。
+在仅装同版 Runtime 的环境运行[独立脚本](../../tests/python/aot/solvers/aot_device_bsr_batch_probe.py)
+`python aot_device_bsr_batch_probe.py cuda batch.tcm`。各后端单独导出。
+先提交 `batch{d}_{S}_build`，保留结构，反复提交 `batch{d}_{S}_solve`。
+三槽与五槽二维块示例都额外记录普通 CG 和复乘作对照。限同拓扑小系统，不支持自动微分。
+
 ### 设备端 BSR 原格式求解
 
 在 CPU、CUDA、Vulkan 上，`ti.linalg.device_bsr_solve` 和同名的

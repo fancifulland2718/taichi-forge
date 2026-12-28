@@ -6740,6 +6740,87 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Batch BSR solves with a shared pattern
+
+Reuse one `device_coo_pattern` result for small systems with the same block
+coordinates, contribution order and active counts. Each slot may have its
+own coefficients, right-hand side, seed and iteration budget. Here three
+slots share two refills. Only the assertions read back results. On CPU,
+CUDA and Vulkan the matching `GraphBuilder` methods each dispatch once
+for the entire batch.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_batch as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, nnzb) = ex.buffers(2, 3)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_bsr_batch_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+        active=a["active"], upstream_status=a["prior"],
+    )
+    ti.linalg.device_bsr_batch_solve(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, active=a["active"],
+        upstream_status=a["updated"], preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_batch_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb,
+        active=a["active"], upstream_status=a["status"],
+    )
+    assert a["checked"].to_numpy().tolist() == [0, 0, 0]
+    assert a["iterations"].to_numpy().tolist() == [1, 1, 1]
+```
+
+Use S slots, R block rows, block width d of 2 or 3, contribution capacity
+C and compressed block capacity U. All dimensions must be positive. Bind
+disjoint compact one-dimensional record arrays. Each array must fit the
+signed i32 byte range including all slots and components. Use one precision,
+f32 or supported f64. Vulkan f64 needs shaderFloat64 and shaderInt64.
+Each slot starts at its index times the corresponding stride.
+
+| Storage | Length or per-slot stride |
+|---|---|
+| One shared i32 pattern | R+1 row offsets, U columns, C targets, four integers for two DeviceExtents and one build status |
+| Contributions and compressed blocks | C and U matrices of shape d×d per slot |
+| RHS, optional seed, solution, residual and product | R vectors of width d per slot for each array |
+| Solver scratch | 2Rd scalars per slot plus R·d(d+1)/2 for block Jacobi |
+| Mask, upstream status, budget, operation statuses and completed steps | One i32 per slot for each array |
+
+- Store the full square matrix with ncols=R and strictly increasing block
+  columns per row. Only active numerical prefixes contribute. Each refill
+  sums components in source order and retains cancelled entries. Preserve
+  the end marker in the mapping (−1 at the first unused position if any).
+  Rebuild on any coordinate, contribution order or count change. Keep all
+  bindings alive, inputs fixed and writable storage exclusive until completion.
+- The caller guarantees global SPD. CG and optional `block_jacobi` PCG use
+  independent directions and step lengths without copying indices or expanding
+  scalar CSR. PCG factors the current full diagonal blocks in each slot on
+  every solve. The default seed is zero. Clear or remap any separate `initial`
+  when changing a slot's identity or ordering. Convergence requires the stored
+  iterate's true residual norm to meet max(atol, rtol·‖b‖₂), with defaults 1e-5 and 0.
+- Set `active[s]` to 0 to disable a slot (status 6 takes precedence) and 1
+  to enable it again. A zero budget still tests the seed. A zero RHS still
+  requires a valid preconditioner. Status 0 succeeds and 1 retains the
+  solution, true residual and completed steps at the limit. Codes 2 (input
+  or structure), 3 (numerical failure), 4 (extent or overflow flag), 5
+  (upstream) and 6 clear the affected slot's outputs. Scratch is unspecified.
+  Invalid shared structure blocks all dependent active slots. Forward solver
+  status to prevent multiplication of unsuccessful slots.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_batch --arch cuda --archive batch.tcm`.
+Use the [standalone probe](../../tests/python/aot/solvers/aot_device_bsr_batch_probe.py)
+with only the matching Runtime via `python aot_device_bsr_batch_probe.py cuda batch.tcm`.
+Export per backend. Submit `batch{d}_{S}_build` once and reuse its pattern
+for `batch{d}_{S}_solve`. Both 2×2 cases add a plain CG solve and product
+for comparison. Shared small systems only, without automatic differentiation.
+
 ### Solve BSR systems on device
 
 On CPU, CUDA and Vulkan, `ti.linalg.device_bsr_solve` and the matching
