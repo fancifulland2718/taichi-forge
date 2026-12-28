@@ -41,6 +41,20 @@ def prepare_batch_solve(
     return kernel, ports, arrays
 
 
+def prepare_batch_dirichlet(
+    row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+    extent, active, preconditioner, initial, upstream_status, atol, rtol, fixed, prescribed, reaction,
+):
+    if active is None or fixed is None or prescribed is None or reaction is None:
+        raise TypeError("active, fixed, prescribed and reaction are required")
+    kernel, ports, arrays, _ = prepare_bsr_solve(
+        row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        extent=extent, active=active, preconditioner=preconditioner, initial=initial,
+        upstream_status=upstream_status, atol=atol, rtol=rtol, fixed=fixed, prescribed=prescribed, reaction=reaction,
+    )
+    return kernel, ports, arrays
+
+
 def prepare_batch_matvec(row_offsets, column_indices, values, x, out, status, extent, active, upstream_status):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Batch BSR matvec does not support automatic differentiation")
@@ -163,6 +177,30 @@ def device_bsr_batch_solve(
     _dispatch(prepare_batch_solve(
         row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         extent, active, preconditioner, initial, upstream_status, atol, rtol,
+    ))
+
+
+def device_bsr_batch_dirichlet(
+    row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+    *, extent, active, fixed, prescribed, reaction, preconditioner=None, initial=None, upstream_status=None,
+    atol=1e-5, rtol=0.0,
+):
+    """Solve a shared BSR batch with component-wise prescribed values.
+
+    Use the device_bsr_batch_solve layout and scratch size. The i32 vector
+    mask fixed and the floating vectors prescribed and reaction match x in
+    shape. A one selects prescribed, a zero selects initial (default zero).
+    The caller guarantees symmetry and positive definiteness on free DOFs.
+    'block_jacobi' factors only the free part of each current diagonal.
+
+    Return b-Ax on free components of residual and Ax-b on fixed components
+    of reaction, zero elsewhere. Scale rtol by the free RHS after elimination.
+    Status 1 keeps this candidate and both outputs. Errors and disabled slots
+    clear all three. Keep all arrays disjoint and inputs fixed until completion.
+    """
+    _dispatch(prepare_batch_dirichlet(
+        row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        extent, active, preconditioner, initial, upstream_status, atol, rtol, fixed, prescribed, reaction,
     ))
 
 

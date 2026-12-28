@@ -981,6 +981,19 @@ class _GraphAssembly:
             extent, active, preconditioner, initial, upstream_status, atol, rtol,
         ))
 
+    def device_bsr_batch_dirichlet(
+        self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        *, extent, active, fixed, prescribed, reaction, preconditioner=None, initial=None, upstream_status=None,
+        atol=1e-5, rtol=0.0,
+    ):
+        """Record a shared BSR solve with device-side boundary data and original-equation reactions."""
+        from taichi_forge.graph._operators._device_bsr_batch import BatchDirichletNode
+
+        return self._append_native(BatchDirichletNode(
+            row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+            extent, active, preconditioner, initial, upstream_status, atol, rtol, fixed, prescribed, reaction,
+        ))
+
     def device_bsr_batch_matvec(
         self, row_offsets, column_indices, values, x, out, status, *, extent, active, upstream_status=None,
     ):

@@ -8,7 +8,12 @@ from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
-from taichi_forge.linalg._device_bsr_batch import prepare_batch_matvec, prepare_batch_solve, prepare_batch_update
+from taichi_forge.linalg._device_bsr_batch import (
+    prepare_batch_dirichlet,
+    prepare_batch_matvec,
+    prepare_batch_solve,
+    prepare_batch_update,
+)
 from taichi_forge.linalg._device_csr_solve import _tolerance
 
 
@@ -59,6 +64,17 @@ class BatchSolveNode(_BatchNode):
     def compile(self):
         writes = ("x", "residual", "workspace", "status", "iterations")
         return _BatchDispatch(self, "solve", prepare_batch_solve(**vars(self)), writes)
+
+
+@dataclass(frozen=True)
+class BatchDirichletNode(BatchSolveNode):
+    fixed: VectorNdarray
+    prescribed: VectorNdarray
+    reaction: VectorNdarray
+
+    def compile(self):
+        writes = ("x", "residual", "workspace", "status", "iterations", "reaction")
+        return _BatchDispatch(self, "dirichlet", prepare_batch_dirichlet(**vars(self)), writes)
 
 
 @dataclass(frozen=True)

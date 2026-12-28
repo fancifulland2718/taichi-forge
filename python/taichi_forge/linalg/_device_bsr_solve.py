@@ -27,11 +27,13 @@ class _Options:
     warm: bool
     chained: bool
     slots: int
+    constrained: bool
 
 
 def prepare_bsr_solve(
     row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
     *, extent, preconditioner, initial, upstream_status, atol, rtol, active=None,
+    fixed=None, prescribed=None, reaction=None,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device BSR solve does not support automatic differentiation")
@@ -56,10 +58,16 @@ def prepare_bsr_solve(
         arrays["active"] = active
     dtype, d = values.dtype, values.n
     vectors = ("b", "x", "residual") if initial is None else ("b", "x", "residual", "initial")
+    constrained = fixed is not None
+    if constrained:
+        arrays.update(fixed=fixed, prescribed=prescribed, reaction=reaction)
+        vectors += ("fixed", "prescribed", "reaction")
     kinds = dict.fromkeys(vectors, VectorNdarray)
     kinds["values"] = MatrixNdarray
     payloads = dict.fromkeys((*kinds, "workspace"), dtype)
-    check_record_arrays(arrays, payloads, payloads=payloads, record_types=kinds)
+    if constrained:
+        payloads["fixed"] = ti.i32
+    check_record_arrays(arrays, payloads, payloads=payloads.keys() - {"fixed"}, record_types=kinds)
     slots = int(active.shape[0]) if active is not None else 1
     rows, capacity = int(row_offsets.shape[0]) - 1, extent.capacity
     if slots <= 0:
@@ -81,11 +89,14 @@ def prepare_bsr_solve(
         raise ValueError(f"workspace must have length {size} and fit the signed i32 byte range")
     options = _Options(
         rows, capacity, d, dtype, preconditioner, _tolerance(atol, "atol", dtype),
-        _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None, slots if active is not None else 0,
+        _tolerance(rtol, "rtol", dtype), initial is not None, upstream_status is not None,
+        slots if active is not None else 0, constrained,
     )
     ports += ("initial" if options.warm else "b", "upstream_status" if options.chained else "state")
     if active is not None:
         ports += ("active",)
+    if constrained:
+        ports += ("fixed", "prescribed", "reaction")
     return _solve_kernel(options), ports, arrays, options
 
 
@@ -128,6 +139,7 @@ def _solve_kernel(options):
     rows, d, dtype = options.rows, options.width, options.dtype
     capacity, slots = options.capacity, options.slots
     n = rows * d
+    constrained = options.constrained
     jacobi = options.preconditioner == "block_jacobi"
     check = _csr_index_check(rows, rows, options.capacity)
     nonfinite, _ = sparse_float_checks(dtype)
@@ -147,13 +159,18 @@ def _solve_kernel(options):
         return base + 2*n + row*(d*(d+1)//2) + i*(i+1)//2 + j
 
     @ti.func
-    def factor(values: ti.template(), w: ti.template(), base, row, diag):
+    def factor(values: ti.template(), w: ti.template(), fixed: ti.template(), base, vb, row, diag):
         code = 0
         for i in range(d):
             for j in range(i + 1):
                 v = values[diag][i, j]
                 if v != values[diag][j, i]:
                     code = 2
+                if ti.static(constrained):
+                    # Factor the free principal submatrix. Identity on the
+                    # complementary coordinates keeps the packed stride fixed.
+                    if fixed[vb+row][i] or fixed[vb+row][j]:
+                        v = ti.cast(i == j, dtype)
                 for k in range(j):
                     v, bad = accumulate(v, -w[entry(base, row, i, k)], w[entry(base, row, j, k)])
                     if bad:
@@ -181,7 +198,8 @@ def _solve_kernel(options):
     @ti.func
     def setup(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
-        x: ti.template(), w: ti.template(), state: ti.template(), seed: ti.template(), prior, budget, base, vb, mb,
+        x: ti.template(), w: ti.template(), state: ti.template(), seed: ti.template(),
+        fixed: ti.template(), prescribed: ti.template(), prior, budget, base, vb, mb,
     ):
         error = check(offsets, columns, state, prior)
         code = 0
@@ -211,14 +229,25 @@ def _solve_kernel(options):
                     code = 2
                 if ti.static(jacobi):
                     if code == 0:
-                        code = factor(values, w, base, row, mb + diag)
+                        code = factor(values, w, fixed, base, vb, row, mb + diag)
                 if code != 0:
                     break
         if code == 0:
             for k in range(n):
                 i, j = k // d, k % d
                 v = dtype(0.0)
-                if ti.static(options.warm):
+                if ti.static(constrained):
+                    flag = fixed[vb+i][j]
+                    if flag == 1:
+                        v = prescribed[vb+i][j]
+                    elif flag == 0:
+                        if ti.static(options.warm):
+                            v = seed[vb+i][j]
+                    else:
+                        code = 2
+                    if ti.static(options.rtol > 0):
+                        w[base+k] = v if flag == 1 else dtype(0.0)
+                elif ti.static(options.warm):
                     v = seed[vb+i][j]
                 rhs = b[vb+i][j]
                 if nonfinite(v) or nonfinite(rhs):
@@ -230,6 +259,19 @@ def _solve_kernel(options):
         tol = dtype(options.atol)
         if ti.static(options.rtol > 0):
             if code == 0:
+                if ti.static(constrained):
+                    # Before p is needed, its storage holds g extended by
+                    # zero on F. Scale the test by b_F - A_FC g, not by b.
+                    for k in range(n):
+                        i, j = k // d, k % d
+                        if fixed[vb+i][j]:
+                            w[base+n+k] = dtype(0.0)
+                        else:
+                            ag, bad = apply(offsets, columns, values, w, k, mb, base, True)
+                            h, lost = add(b[vb+i][j], -ag)
+                            if bad or lost:
+                                code = 3
+                            w[base+n+k] = h
                 length, failed = norm(w, base+n, n)
                 relative, lost = product(dtype(options.rtol), length)
                 if failed or lost:
@@ -258,7 +300,7 @@ def _solve_kernel(options):
     @ti.func
     def advance(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), x: ti.template(),
-        residual: ti.template(), w: ti.template(), steps, previous, base, vb, mb,
+        residual: ti.template(), w: ti.template(), fixed: ti.template(), steps, previous, base, vb, mb,
     ):
         bad = False
         if ti.static(jacobi):
@@ -283,6 +325,9 @@ def _solve_kernel(options):
         if not bad:
             curvature = dtype(0.0)
             for k in range(n):
+                if ti.static(constrained):
+                    if fixed[vb + k // d][k % d]:
+                        continue
                 ap, failed = apply(offsets, columns, values, w, k, mb, base, True)
                 curvature, lost = accumulate(curvature, w[base+k], ap)
                 bad = bad or failed or lost
@@ -292,6 +337,9 @@ def _solve_kernel(options):
                 changed = False
                 for k in range(n):
                     i, j = k // d, k % d
+                    if ti.static(constrained):
+                        if fixed[vb+i][j]:
+                            continue
                     old = x[vb+i][j]
                     value, lost = accumulate(old, alpha, w[base+k])
                     changed = changed or value != old
@@ -305,7 +353,8 @@ def _solve_kernel(options):
         offsets: ti.template(), columns: ti.template(), values: ti.template(), b: ti.template(),
         x: ti.template(), residual: ti.template(), w: ti.template(), limit: ti.template(),
         status: ti.template(), iterations: ti.template(), state: ti.template(), seed: ti.template(),
-        upstream: ti.template(), slot, enabled,
+        upstream: ti.template(), fixed: ti.template(), prescribed: ti.template(), reaction: ti.template(),
+        slot, enabled,
     ):
         prior = 0
         if ti.static(options.chained):
@@ -315,7 +364,8 @@ def _solve_kernel(options):
         code = 6
         tol = dtype(0.0)
         if enabled == 1:
-            code, tol = setup(offsets, columns, values, b, x, w, state, seed, prior, budget, base, vb, mb)
+            code, tol = setup(offsets, columns, values, b, x, w, state, seed, fixed, prescribed,
+                              prior, budget, base, vb, mb)
         elif enabled != 0:
             code = 2
         steps = 0
@@ -328,6 +378,13 @@ def _solve_kernel(options):
                 i, j = k // d, k % d
                 ax, failed = apply(offsets, columns, values, x, k, mb, vb, False)
                 r, lost = add(b[vb+i][j], -ax)
+                if ti.static(constrained):
+                    # The stored iterate already has x_C=g. Use the original
+                    # equations for both the reaction and the stopping test.
+                    reaction[vb+i][j] = dtype(0.0)
+                    if fixed[vb+i][j]:
+                        reaction[vb+i][j] = -r
+                        r = dtype(0.0)
                 residual[vb+i][j] = r
                 w[base+n+k] = r
                 bad = bad or failed or lost
@@ -340,7 +397,8 @@ def _solve_kernel(options):
             if steps >= budget:
                 code = 1
                 break
-            previous, broken = advance(offsets, columns, values, x, residual, w, steps, previous, base, vb, mb)
+            previous, broken = advance(offsets, columns, values, x, residual, w, fixed,
+                                       steps, previous, base, vb, mb)
             if broken:
                 code = 3
                 break
@@ -349,8 +407,25 @@ def _solve_kernel(options):
             for row in range(rows):
                 x[vb+row] = ti.Vector.zero(dtype, d)
                 residual[vb+row] = ti.Vector.zero(dtype, d)
+                if ti.static(constrained):
+                    reaction[vb+row] = ti.Vector.zero(dtype, d)
         status[slot] = code
         iterations[slot] = steps
+
+    if constrained:
+        masks = ti.types.ndarray(ti.types.vector(d, ti.i32), 1)
+
+        @ti.kernel
+        def dirichlet(
+            offsets: index, columns: index, values: blocks, b: vectors, x: vectors, residual: vectors,
+            w: scratch, limit: index, status: index, iterations: index, state: index, seed: vectors,
+            upstream: index, active: index, fixed: masks, prescribed: vectors, reaction: vectors,
+        ):
+            for slot in range(slots):
+                solve_one(offsets, columns, values, b, x, residual, w, limit, status, iterations, state,
+                          seed, upstream, fixed, prescribed, reaction, slot, active[slot])
+
+        return dirichlet
 
     if options.slots:
         @ti.kernel
@@ -361,7 +436,7 @@ def _solve_kernel(options):
         ):
             for slot in range(slots):
                 solve_one(offsets, columns, values, b, x, residual, w, limit, status, iterations, state, seed, upstream,
-                          slot, active[slot])
+                          None, None, None, slot, active[slot])
 
         return batch
 
@@ -371,7 +446,8 @@ def _solve_kernel(options):
         w: scratch, limit: index, status: index, iterations: index, state: index, seed: vectors, upstream: index,
     ):
         for _ in range(1):
-            solve_one(offsets, columns, values, b, x, residual, w, limit, status, iterations, state, seed, upstream, 0, 1)
+            solve_one(offsets, columns, values, b, x, residual, w, limit, status, iterations, state, seed, upstream,
+                      None, None, None, 0, 1)
 
     return solve
 
