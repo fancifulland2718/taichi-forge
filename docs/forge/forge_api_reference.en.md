@@ -6740,6 +6740,65 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Assemble sparse blocks and expand to scalar CSR
+
+On CPU, CUDA and Vulkan, `ti.linalg.device_coo_to_bsr` takes zero-based block coordinates and
+p×q matrix records. Feed sorted block rows directly to either block product. Call
+`device_bsr_to_csr` only when a scalar consumer needs it. Both operations have matching
+`GraphBuilder` methods. The [example](../../python/taichi_forge/examples/graph/device_bsr_assembly.py)
+publishes the input count on device and also feeds a separate system of 2×2 blocks to CG.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_bsr_assembly import buffers, load_frame
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, unique, scalar) = buffers()
+load_frame(a, "base")
+src.set(5)
+bsr = a["offsets"], a["columns"], a["blocks"]
+csr = a["ptr"], a["indices"], a["entries"]
+ti.linalg.device_coo_to_bsr(
+    a["rows"], a["cols"], a["values"], *bsr, a["assembly"],
+    extent=src, output_extent=unique, ncols=3,
+)
+ti.linalg.device_bsr_matvec(*bsr, a["x"], a["y"], a["forward"], extent=unique, upstream_status=a["assembly"])
+ti.linalg.device_bsr_to_csr(
+    *bsr, *csr, a["expansion"], extent=unique, output_extent=scalar, ncols=3, upstream_status=a["assembly"],
+)
+ti.linalg.device_csr_matvec(
+    *csr, a["flat_x"], a["flat_y"], a["checked"], extent=scalar, upstream_status=a["expansion"],
+)
+ti.sync()
+assert a["forward"][0] == a["checked"][0] == 0
+assert a["flat_y"].to_numpy().tolist() == [5, 7, 0, 0, 5, 8]
+```
+
+* Block rows number one less than the block offset length. Supply `ncols` in blocks.
+  Three independent positive-capacity `DeviceExtent` objects count contributions, unique blocks
+  and scalar entries respectively. Each capacity matches its own buffers. Add duplicates
+  componentwise in input order, including at capacity. Exact cancellation retains a position.
+* Expansion also accepts unmerged rows. Entry (a,b) of block (i,j) maps to (p·i+a,q·j+b).
+  Each scalar row visits blocks in storage order and components by increasing column, preserving
+  explicit zeros, duplicates and unsorted columns. Each active block produces p·q entries.
+  Offsets start at zero, never decrease and end at the active count. Merging coefficients before
+  multiplication, accumulating block dot products and summing individual scalar products can round differently.
+* Each status is one i32. Zero means success including empty input. Errors are insufficient
+  output space (1), invalid coordinates or offsets (2), numerical failure (3), invalid count
+  or overflow flag (4), and upstream failure (5). Only the active prefix participates. Nonfinite
+  values, nonzero subnormals and unrepresentable partial sums are rejected. Failure publishes [0,1]
+  and clears all output offsets and values, filling columns with −1. Unused entries also get −1
+  and zero on success. Pass status as `upstream_status` to each consumer. Expansion failure
+  leaves the independent block product intact.
+* Use disjoint, compact, program-owned 1D arrays within each call. Use i32 indices and statuses
+  and matching f32 or f64 values. Vulkan f64 needs shaderFloat64 and shaderInt64. Every buffer,
+  including components, must fit in the signed 32-bit byte range. Name all retained arrays and
+  extent states for export. Keep them alive until completion and rebind after reset. No autodiff.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_assembly --arch cuda --archive assembly.tcm`.
+Run the [probe](../../tests/python/aot/solvers/aot_device_bsr_assembly_probe.py) with
+`cuda assembly.tcm` in an environment with only the matching Runtime. Export separately for cpu or vulkan.
+
 ### Assemble unordered COO contributions into mutable CSR
 
 On CPU, CUDA and Vulkan, supply device arrays of row indices, column indices

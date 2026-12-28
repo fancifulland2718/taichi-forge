@@ -5551,6 +5551,56 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 设备端块稀疏装配与标量展开
+
+在 CPU、CUDA、Vulkan 上，`ti.linalg.device_coo_to_bsr` 将零基块坐标和 p×q 矩阵记录装配为有序块行。
+可直接传给块乘及转置乘。需要标量算子时才调用 `device_bsr_to_csr`。
+`GraphBuilder` 提供同名方法。[完整示例](../../python/taichi_forge/examples/graph/device_bsr_assembly.py)
+在图中发布贡献数，并演示如何把另一组 2×2 块交给现有 CG 求解。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_bsr_assembly import buffers, load_frame
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, unique, scalar) = buffers()
+load_frame(a, "base")
+src.set(5)
+bsr = a["offsets"], a["columns"], a["blocks"]
+csr = a["ptr"], a["indices"], a["entries"]
+ti.linalg.device_coo_to_bsr(
+    a["rows"], a["cols"], a["values"], *bsr, a["assembly"],
+    extent=src, output_extent=unique, ncols=3,
+)
+ti.linalg.device_bsr_matvec(*bsr, a["x"], a["y"], a["forward"], extent=unique, upstream_status=a["assembly"])
+ti.linalg.device_bsr_to_csr(
+    *bsr, *csr, a["expansion"], extent=unique, output_extent=scalar, ncols=3, upstream_status=a["assembly"],
+)
+ti.linalg.device_csr_matvec(
+    *csr, a["flat_x"], a["flat_y"], a["checked"], extent=scalar, upstream_status=a["expansion"],
+)
+ti.sync()
+assert a["forward"][0] == a["checked"][0] == 0
+assert a["flat_y"].to_numpy().tolist() == [5, 7, 0, 0, 5, 8]
+```
+
+* 块行数为块行指针长度减一，`ncols` 始终以块为单位。三份独立的 `DeviceExtent` 分别计贡献、唯一块和标量条目。
+  正容量分别与相应存储一致。重复坐标按输入顺序逐分量相加，抵消仍占位。满容量仍能合并已有坐标。
+* 展开也接受未归并的块行。块 (i,j) 的 (a,b) 分量写到 (p·i+a,q·j+b)。每条标量行依次访问原存储顺序的块，
+  再按块内列递增写入，保留显式零、重复和无序列。每个有效块写 p·q 项。行指针须由零开始、非递减且以有效块数结束。
+  归并先加系数再乘，直接块乘先做块内点积再累加，标量乘逐项累加。浮点舍入可能不同。
+* 状态为单个 i32。0 成功，包括合法空批。1 输出容量不足，2 坐标、行界或列号错误，3 数值错误，
+  4 输入计数或溢出标志异常，5 上游非零。只读取有效前缀，拒绝非有限、非零次正规值和不可表示的归并部分和。
+  失败把该级输出状态置为 [0,1] 并清零全部行指针、值，列号置为 −1。成功时尾部也填 −1 和零。
+  将本级状态作为下游的 `upstream_status`。展开失败不改变独立的块乘结果。
+* 同一次调用的程序自有一维紧凑数组须互不重叠。索引和状态为 i32，系数同为 f32 或同为 f64。
+  Vulkan f64 要求 shaderFloat64 和 shaderInt64。各缓冲区含分量须满足有符号 32 位字节范围。
+  命名导出全部保留数组及长度状态。完成前保活，重置后重新绑定。不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_bsr_assembly --arch cuda --archive assembly.tcm`。
+仅装同版 Runtime 的环境使用[重放脚本](../../tests/python/aot/solvers/aot_device_bsr_assembly_probe.py)
+和参数 `cuda assembly.tcm`。换用 cpu 或 vulkan 时分别重新导出。
+
 ### 将乱序 COO 贡献装配为动态 CSR
 
 CPU、CUDA 和 Vulkan 支持从设备上的行号、列号和数值直接装配。输入无需排序或提供
