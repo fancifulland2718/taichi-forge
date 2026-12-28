@@ -13,7 +13,7 @@ from taichi_forge.linalg._device_coo_to_csr import check_block_records, coo_posi
 from taichi_forge.linalg._device_csr_matvec import _csr_index_check
 
 
-def _validate(arrays, extent, pattern_extent, ncols, upstream_status):
+def _validate(arrays, extent, pattern_extent, ncols, upstream_status, active=None):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("COO patterns do not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -25,6 +25,8 @@ def _validate(arrays, extent, pattern_extent, ncols, upstream_status):
     arrays.update(state=extent.state, pattern_state=pattern_extent.state)
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
+    if active is not None:
+        arrays["active"] = active
     dtype, shape = None, ()
     if "values" not in arrays:
         check_record_arrays(arrays, {})
@@ -36,15 +38,22 @@ def _validate(arrays, extent, pattern_extent, ncols, upstream_status):
     inputs, outputs = extent.capacity, pattern_extent.capacity
     if min(rows, inputs, outputs) <= 0:
         raise ValueError("Row count and extent capacities must be positive")
+    slots = int(active.shape[0]) if active is not None else 1
+    if active is not None and (slots <= 0 or rows != ncols or shape not in ((2, 2), (3, 3))):
+        raise ValueError("Batch update requires positive slots and a square BSR pattern of 2x2 or 3x3 blocks")
     sizes = dict(
         row_indices=inputs, column_indices=inputs, targets=inputs, columns=outputs,
-        values=inputs, output_values=outputs, status=1, pattern_status=1, upstream_status=1,
+        values=slots*inputs, output_values=slots*outputs, status=slots, pattern_status=1, upstream_status=slots,
         state=2, pattern_state=2,
     )
     for name, size in sizes.items():
         if name in arrays and arrays[name].shape != (size,):
             raise ValueError(f"{name} must have length {size}")
-    ports = tuple(arrays) if upstream_status is not None else (*arrays, "state")
+    ports = tuple(k for k in arrays if k != "active")
+    if upstream_status is None:
+        ports += ("state",)
+    if active is not None:
+        ports += ("active",)
     return ports, (rows, int(ncols), inputs, outputs, upstream_status is not None), dtype, shape
 
 
@@ -61,14 +70,15 @@ def prepare_pattern(
 
 def prepare_update(
     values, row_offsets, columns, targets, pattern_status, output_values, status,
-    extent, pattern_extent, ncols, upstream_status,
+    extent, pattern_extent, ncols, upstream_status, active=None,
 ):
     arrays = dict(
         values=values, row_offsets=row_offsets, columns=columns, targets=targets,
         pattern_status=pattern_status, output_values=output_values, status=status,
     )
-    ports, options, dtype, shape = _validate(arrays, extent, pattern_extent, ncols, upstream_status)
-    return _update_kernel(*options, dtype, shape), ports, arrays
+    ports, options, dtype, shape = _validate(arrays, extent, pattern_extent, ncols, upstream_status, active)
+    slots = int(active.shape[0]) if active is not None else 0
+    return _update_kernel(*options, dtype, shape, slots), ports, arrays
 
 
 @lru_cache(maxsize=128)
@@ -135,7 +145,7 @@ def _pattern_kernel(rows, cols, inputs, outputs, chained):
 
 
 @lru_cache(maxsize=128)
-def _update_kernel(rows, cols, inputs, outputs, chained, dtype, shape):
+def _update_kernel(rows, cols, inputs, outputs, chained, dtype, shape, slots):
     index = ti.types.ndarray(ti.i32, 1)
     blocked = bool(shape)
     p, q = shape or (1, 1)
@@ -144,12 +154,96 @@ def _update_kernel(rows, cols, inputs, outputs, chained, dtype, shape):
     invalid, invalid_sum = coo_record_checks(dtype, shape)
 
     @ti.func
-    def clear(sums: ti.template()):
+    def clear(sums: ti.template(), base):
         for k in range(outputs):
             if ti.static(blocked):
-                sums[k] = ti.Matrix.zero(dtype, p, q)
+                sums[base + k] = ti.Matrix.zero(dtype, p, q)
             else:
-                sums[k] = dtype(0.0)
+                sums[base + k] = dtype(0.0)
+
+    @ti.func
+    def refill(
+        values: ti.template(), offsets: ti.template(), columns: ti.template(), targets: ti.template(),
+        built: ti.template(), sums: ti.template(), status: ti.template(), state: ti.template(),
+        pattern: ti.template(), upstream: ti.template(), slot, enabled,
+    ):
+        base = slot * outputs
+        size, used = state[0], pattern[0]
+        prior = built[0] != 0
+        if ti.static(chained):
+            prior = prior or upstream[slot] != 0
+        code = 0
+        if enabled == 0:
+            code = 6
+        elif enabled != 1:
+            code = 2
+        elif prior:
+            code = 5
+        elif size < 0 or size > inputs or state[1] != 0 or used < 0 or used > outputs or pattern[1] != 0:
+            code = 4
+        elif used > size or check(offsets, columns, pattern, 0) != 0:
+            code = 2
+        if code == 0:
+            for r in range(rows):
+                previous_col = -1
+                for j in range(offsets[r], offsets[r + 1]):
+                    if previous_col >= columns[j]:
+                        code = 2
+                    previous_col = columns[j]
+            for i in range(size):
+                if targets[i] < 0 or targets[i] >= used:
+                    code = 2
+            # The first unused map entry is the pattern's end marker. A
+            # shortened count can otherwise silently discard a duplicate.
+            if size < inputs:
+                if targets[size] != -1:
+                    code = 2
+
+        clear(sums, base)
+        if code == 0:
+            # Every unique position must still have a contributor. Use the
+            # private output as temporary marks only after checking all IDs.
+            for i in range(size):
+                if ti.static(blocked):
+                    sums[base + targets[i]][0, 0] = dtype(1.0)
+                else:
+                    sums[base + targets[i]] = dtype(1.0)
+            for k in range(used):
+                if ti.static(blocked):
+                    if sums[base + k][0, 0] == 0:
+                        code = 2
+                else:
+                    if sums[base + k] == 0:
+                        code = 2
+            clear(sums, base)
+        if code == 0:
+            for i in range(size):
+                value = values[slot * inputs + i]
+                if invalid(value):
+                    code = 3
+                    break
+                k = targets[i]
+                previous = sums[base + k]
+                total = previous + value
+                if invalid_sum(previous, value, total):
+                    code = 3
+                    break
+                sums[base + k] = total
+            if code != 0:
+                clear(sums, base)
+        status[slot] = code
+
+    if slots:
+        @ti.kernel
+        def batch(
+            values: payload, offsets: index, columns: index, targets: index, built: index,
+            sums: payload, status: index, state: index, pattern: index, upstream: index, active: index,
+        ):
+            for slot in range(slots):
+                refill(values, offsets, columns, targets, built, sums, status, state, pattern, upstream,
+                       slot, active[slot])
+
+        return batch
 
     @ti.kernel
     def update(
@@ -157,64 +251,7 @@ def _update_kernel(rows, cols, inputs, outputs, chained, dtype, shape):
         sums: payload, status: index, state: index, pattern: index, upstream: index,
     ):
         for _ in range(1):
-            size, used = state[0], pattern[0]
-            prior = built[0] != 0
-            if ti.static(chained):
-                prior = prior or upstream[0] != 0
-            code = 0
-            if prior:
-                code = 5
-            elif size < 0 or size > inputs or state[1] != 0 or used < 0 or used > outputs or pattern[1] != 0:
-                code = 4
-            elif used > size or check(offsets, columns, pattern, 0) != 0:
-                code = 2
-            if code == 0:
-                for r in range(rows):
-                    previous_col = -1
-                    for j in range(offsets[r], offsets[r + 1]):
-                        if previous_col >= columns[j]:
-                            code = 2
-                        previous_col = columns[j]
-                for i in range(size):
-                    if targets[i] < 0 or targets[i] >= used:
-                        code = 2
-                if size < inputs:
-                    if targets[size] != -1:
-                        code = 2
-
-            clear(sums)
-            if code == 0:
-                # Every unique position must still have a contributor. Use the
-                # private output as temporary marks only after checking all IDs.
-                for i in range(size):
-                    if ti.static(blocked):
-                        sums[targets[i]][0, 0] = dtype(1.0)
-                    else:
-                        sums[targets[i]] = dtype(1.0)
-                for k in range(used):
-                    if ti.static(blocked):
-                        if sums[k][0, 0] == 0:
-                            code = 2
-                    else:
-                        if sums[k] == 0:
-                            code = 2
-                clear(sums)
-            if code == 0:
-                for i in range(size):
-                    value = values[i]
-                    if invalid(value):
-                        code = 3
-                        break
-                    k = targets[i]
-                    previous = sums[k]
-                    total = previous + value
-                    if invalid_sum(previous, value, total):
-                        code = 3
-                        break
-                    sums[k] = total
-                if code != 0:
-                    clear(sums)
-            status[0] = code
+            refill(values, offsets, columns, targets, built, sums, status, state, pattern, upstream, 0, 1)
 
     return update
 

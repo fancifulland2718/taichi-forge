@@ -957,6 +957,40 @@ class _GraphAssembly:
             )
         )
 
+    def device_bsr_batch_update(
+        self, values, row_offsets, columns, targets, pattern_status, output_values, status,
+        *, extent, pattern_extent, ncols, active, upstream_status=None,
+    ):
+        """Record a shared-pattern refill with one set of contributions per slot."""
+        from taichi_forge.graph._operators._device_bsr_batch import BatchUpdateNode
+
+        return self._append_native(BatchUpdateNode(
+            values, row_offsets, columns, targets, pattern_status, output_values, status,
+            extent, pattern_extent, ncols, active, upstream_status,
+        ))
+
+    def device_bsr_batch_solve(
+        self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        *, extent, active, preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    ):
+        """Record independent CG or block Jacobi PCG on one shared BSR structure."""
+        from taichi_forge.graph._operators._device_bsr_batch import BatchSolveNode
+
+        return self._append_native(BatchSolveNode(
+            row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+            extent, active, preconditioner, initial, upstream_status, atol, rtol,
+        ))
+
+    def device_bsr_batch_matvec(
+        self, row_offsets, column_indices, values, x, out, status, *, extent, active, upstream_status=None,
+    ):
+        """Record a forward BSR product gated by each slot's mask and status."""
+        from taichi_forge.graph._operators._device_bsr_batch import BatchMatvecNode
+
+        return self._append_native(BatchMatvecNode(
+            row_offsets, column_indices, values, x, out, status, extent, active, upstream_status,
+        ))
+
     def device_bsr_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, extent, preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,

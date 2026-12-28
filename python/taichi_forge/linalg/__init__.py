@@ -23,6 +23,7 @@ from taichi_forge.linalg._device_coo_to_csr import device_coo_batch_to_csr, devi
 from taichi_forge.linalg._device_csr_batch import device_csr_batch_matvec, device_csr_batch_solve
 from taichi_forge.linalg._device_csr_batch_box_least_squares import device_csr_batch_box_least_squares
 from taichi_forge.linalg._device_csr_batch_least_squares import device_csr_batch_least_squares
+from taichi_forge.linalg._device_bsr_batch import device_bsr_batch_matvec, device_bsr_batch_solve, device_bsr_batch_update
 from taichi_forge.linalg._device_bsr_solve import device_bsr_solve
 from taichi_forge.linalg._device_csr_solve import device_csr_solve
 from taichi_forge.linalg._device_csr_system import device_csr_combine, device_csr_eliminate
