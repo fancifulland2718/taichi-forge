@@ -368,9 +368,9 @@ void validate_native_array_layout(
       }
       return result + "]";
     };
-    throw std::invalid_argument("Array requires element_shape=" +
-                                format(required.element_shape) + ", got " +
-                                format(array.element_shape));
+    throw std::invalid_argument(
+        "Array layout does not match its required shape: element_shape=" +
+        format(required.element_shape) + ", got " + format(array.element_shape));
   }
   if (!required.record_bytes || !required.alignment ||
       array.shape.size() != required.minimum_shape.size())
