@@ -2,13 +2,11 @@
 
 from dataclasses import dataclass
 
-from taichi_forge._lib import core
 from taichi_forge.lang._ndarray import ScalarNdarray
-from taichi_forge.lang._storage_view import DenseNdarrayView, analyze_storage_alias
+from taichi_forge.lang._storage_view import analyze_storage_alias
 from taichi_forge.lang.exception import TaichiRuntimeError
-from taichi_forge.types._argument_descriptor import describe_element_type
 
-from ._requirements import _parallel_storage_description
+from ._array_shape import describe_array, resolve_symbol
 
 
 @dataclass(frozen=True)
@@ -27,20 +25,12 @@ class _Port:
         return context.retained_arrays.require(self.owner)
 
 
-def _signature(arg):
-    if (arg.tag != core.ArgKind.NDARRAY or arg.element_shape
-            or describe_element_type(arg.element_dtype()).category != "scalar"):
-        raise TypeError(f"require_disjoint expects a scalar ndarray port, got {arg.name!r}")
-    return str(arg.dtype()), arg.field_dim
-
-
-def freeze_pairs(nodes, requests):
+def freeze_pairs(nodes, requests, symbols):
     """Resolve only actual ports. Recording a declaration must never create a binding."""
     if not requests:
         return ()
     from taichi_forge.graph._operators._retained_kernel import RetainedDispatchExecutable
 
-    symbols = {}
     fixed = {}
 
     def retain(owner, position):
@@ -56,8 +46,6 @@ def freeze_pairs(nodes, requests):
             for arg_index, arg in enumerate(dispatch.args):
                 if arg.name in node.fixed_runtime_args:
                     retain(node.fixed_runtime_args[arg.name], f"node {index}/dispatch {step}/arg {arg_index}")
-                else:
-                    symbols.setdefault(arg.name, []).append(arg)
 
     def resolve(value):
         if type(value) is ScalarNdarray:
@@ -65,12 +53,7 @@ def freeze_pairs(nodes, requests):
             if port is None:
                 raise ValueError("require_disjoint array is not a recorded dispatch or retained array")
             return port
-        if not isinstance(value, core.Arg):
-            raise TypeError("require_disjoint expects a Graph ndarray Arg or a live scalar ndarray")
-        signature = _signature(value)
-        matches = symbols.get(value.name)
-        if not matches or any(_signature(arg) != signature for arg in matches):
-            raise ValueError(f"Unresolved or inconsistent require_disjoint port {value.name!r}")
+        signature = resolve_symbol(value, symbols, "require_disjoint")
         return _Port(("argument", value.name), signature=signature)
 
     pairs = {}
@@ -91,14 +74,7 @@ def validate_pairs(pairs, arguments):
     def storage(port):
         if port.key not in descriptions:
             value = port.value(arguments)
-            source = value._source if type(value) is DenseNdarrayView else value
-            if type(source) is not ScalarNdarray:
-                raise TypeError("expected program-owned scalar ndarray storage")
-            fact, description = _parallel_storage_description(port.key[1], value)
-            if not fact.supported or fact.owner_status != "kNone" or not fact.compact_contiguous or fact.element_shape:
-                raise ValueError("expected live contiguous scalar ndarray storage")
-            if port.signature and port.signature != (str(source.dtype), len(fact.index_shape)):
-                raise ValueError(f"wrong dtype or rank for {port.key[1]!r}")
+            _, description = describe_array(port.key[1], value, port.signature)
             descriptions[port.key] = description
         return descriptions[port.key]
 

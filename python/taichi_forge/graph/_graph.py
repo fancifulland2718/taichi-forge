@@ -243,6 +243,7 @@ from taichi_forge.graph._reporting._reports import (
     _empty_backend_stats,
     _execution_report,
 )
+from taichi_forge.graph._construction._array_shape import freeze_shapes, recorded_symbols, shape_request
 from taichi_forge.graph._construction._disjoint import freeze_pairs, validate_pairs
 from taichi_forge.graph._construction._requirements import (
     _certify_graph_invocation_pair,
@@ -471,6 +472,7 @@ class _GraphSpec:
         return _GraphSpec(
             nodes,
             declared_disjoint=self.declared_disjoint,
+            declared_shapes=self.declared_shapes,
             graph_memory_sources=self._graph_memory_sources,
             graph_offload_fusion_sources=self._graph_offload_fusion_sources,
             graph_sparse_traversal_sources=self._graph_sparse_traversal_sources,
@@ -600,8 +602,10 @@ class _GraphSpec:
         graph_reduction_sources=(),
         graph_native_algorithm_sources=(),
         declared_disjoint=(),
+        declared_shapes=(),
     ):
         self.declared_disjoint = declared_disjoint
+        self.declared_shapes = declared_shapes
         source_nodes = tuple(nodes)
         structured_control_nodes = _prepare_structured_definition_tree(source_nodes)
         resource_requirements, self._image_aliases = _graph_resource_binding_requirements(source_nodes)
@@ -869,6 +873,9 @@ class _GraphSpec:
                 *self.derived_runtime_arg_names,
             )
         )
+        for shape in self.declared_shapes:
+            if shape.name not in self.runtime_arg_names:
+                raise ValueError(f"require_shape needs a public ndarray port, got {shape.name!r}")
         self.snode_tree_dependencies = frozenset().union(
             *(n.snode_tree_dependencies for n in self.nodes)
         )
@@ -1978,6 +1985,8 @@ class _GraphSpec:
         validate_control_bindings=True,
         validate_observation_bindings=True,
     ):
+        for shape in self.declared_shapes:
+            shape.validate(validation_args)
         if self.declared_disjoint:
             validate_pairs(self.declared_disjoint, validation_args)
         if self._texture_binding_requirements:
@@ -2462,6 +2471,8 @@ class _GraphSpec:
         return (impl.runtime_generation(), impl.current_cfg().arch, id(runtime.prog))
 
     def compiled_graph(self):
+        if self.declared_shapes:
+            raise TaichiRuntimeError("Declared array shapes require Module.add_execution_plan()")
         if self.declared_disjoint:
             raise TaichiRuntimeError("Declared disjoint pairs require Module.add_execution_plan()")
         if self.native_count or self.structured_control_count or self.observation_count:
@@ -2594,6 +2605,18 @@ class GraphBuilder(_GraphAssembly):
 
         return graph_builder_for_owners(owners, cls)
 
+    def require_shape(self, port, *, exact=None, minimum=None):
+        """Require an exact index shape or a per-axis minimum on a scalar ndarray Arg.
+
+        Declare before freezing the top-level builder. Each axis must be a
+        nonnegative integer. Multiple declarations apply together. Neither
+        the active count nor the actual size of a binding is changed.
+        """
+        if self._component_capture is not None:
+            raise TaichiRuntimeError("require_shape needs a top-level GraphBuilder")
+        self._shape_requests.append(shape_request(port, exact, minimum))
+        return self
+
     def require_disjoint(self, left, right):
         """Require two recorded scalar ndarray ports to use disjoint storage.
 
@@ -2611,7 +2634,9 @@ class GraphBuilder(_GraphAssembly):
         """Freeze this builder into an immutable semantic Graph definition."""
 
         self._flush_graph_builder()
-        declared_disjoint = freeze_pairs(self._nodes, self._disjoint_requests)
+        symbols = recorded_symbols(self._nodes) if self._shape_requests or self._disjoint_requests else {}
+        declared_disjoint = freeze_pairs(self._nodes, self._disjoint_requests, symbols)
+        declared_shapes = freeze_shapes(symbols, self._shape_requests)
         if not self._nodes:
             compiled_graph = self._ensure_runtime_graph_builder().compile()
             spec = _GraphSpec(
@@ -2629,6 +2654,7 @@ class GraphBuilder(_GraphAssembly):
             spec = _GraphSpec(
                 self._nodes,
                 declared_disjoint=declared_disjoint,
+                declared_shapes=declared_shapes,
                 aot_graph_builder=self._aot_graph_plan.snapshot(),
                 graph_memory_sources=tuple(self._graph_memory_sources),
                 graph_offload_fusion_sources=tuple(self._graph_offload_fusion_sources),
@@ -3151,6 +3177,7 @@ class Graph:
         variant_spec = _GraphSpec(
             [variant_node],
             declared_disjoint=self._spec.declared_disjoint,
+            declared_shapes=self._spec.declared_shapes,
             aot_graph_builder=self._spec._aot_graph_builder,
         )
         variant_space = variant_spec.executable_optimization_space

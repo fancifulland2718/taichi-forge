@@ -920,8 +920,15 @@ class ExecutionPlan:
                 except (ValueError, RuntimeError, TypeError) as exc:
                     # Closed owners fail before native range validation. Identify
                     # the affected port without changing native error codes.
-                    if name in self._disjoint_names and type(exc) in (ValueError, RuntimeError, TypeError):
-                        raise type(exc)(f"Invalid disjoint binding {name!r}: {exc}") from exc
+                    if type(exc) in (ValueError, RuntimeError, TypeError):
+                        # Only decode on failure. Layout rules otherwise stay
+                        # native, including when a prepared plan is rebound.
+                        for rule in json.loads(self._json).get("constraints", ()):
+                            if rule["kind"] == "array_layout" and rule["array"] == name:
+                                key = "exact_shape" if "exact_shape" in rule else "minimum_shape"
+                                raise type(exc)(f"Array {name!r} requires {key}={rule[key]}: {exc}") from exc
+                        if name in self._disjoint_names:
+                            raise type(exc)(f"Invalid disjoint binding {name!r}: {exc}") from exc
                     raise
                 if name in self._retained_argument_names:
                     owners.extend(retained)

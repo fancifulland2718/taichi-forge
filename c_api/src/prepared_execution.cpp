@@ -2331,6 +2331,18 @@ static TiPreparedExecution prepare_execution_plan_impl(
         validate_native_disjoint_writes(reads, writes);
       }
     } catch (const std::invalid_argument &error) {
+      if (const auto *layout =
+              std::get_if<aot::ExecutionPlan::ArrayLayout>(&constraint)) {
+        const auto &required = layout->required;
+        std::string message = "Array '" + layout->array + "' requires ";
+        message += required.exact_shape ? "exact_shape=[" : "minimum_shape=[";
+        for (std::size_t i = 0; i < required.minimum_shape.size(); ++i) {
+          if (i)
+            message += ", ";
+          message += std::to_string(required.minimum_shape[i]);
+        }
+        throw MemoryBindingError(message + "]: " + error.what());
+      }
       throw MemoryBindingError(error.what());
     }
   }

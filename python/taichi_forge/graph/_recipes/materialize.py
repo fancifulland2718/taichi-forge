@@ -788,6 +788,13 @@ class GraphMaterializationContext:
             scope.own_executor(product.executor, release=product.release)
             # A provider can substitute a separately compiled whole Graph. Do
             # not publish it under the original contract if a guard was lost.
+            shapes = getattr(self.definition._runtime_spec, "declared_shapes", ())
+            if shapes and shapes != getattr(getattr(product.executor, "_spec", None), "declared_shapes", ()):
+                raise GraphMaterializationError(
+                    "Graph replacement must preserve declared array shapes",
+                    recipe_id=recipe.recipe_id,
+                    phase="observe",
+                )
             required = getattr(self.definition._runtime_spec, "declared_disjoint", ())
             if required:
                 actual = getattr(getattr(product.executor, "_spec", None), "declared_disjoint", ())

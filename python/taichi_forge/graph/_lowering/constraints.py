@@ -13,6 +13,11 @@ def export_constraints(spec, binding, *, additional=()):
         # binding. Keep distinct requirements, but store exact duplicates once.
         constraints.setdefault(json.dumps(value, sort_keys=True), value)
 
+    declared = set()
+    for shape in getattr(spec, "declared_shapes", ()):
+        name = binding(shape.name)
+        declared.add(name)
+        add(shape.layout(name))
     for requirement in spec.memory_layout_requirements:
         if len(requirement) == 4:
             name, minimum, record_bytes, alignment = requirement
@@ -46,4 +51,8 @@ def export_constraints(spec, binding, *, additional=()):
         add(dict(kind="disjoint", left=left, right=right))
     for requirement in additional:
         add(requirement)
+    if declared:
+        from taichi_forge.graph._construction._array_shape import check_export_shapes
+
+        check_export_shapes(declared, constraints.values())
     return list(constraints.values())
