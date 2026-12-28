@@ -5,6 +5,7 @@
 #include <map>
 #include <numeric>
 #include <set>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include "taichi/ir/type_utils.h"
@@ -355,10 +356,24 @@ void validate_native_array_layout(
   if (!required.dtype.empty() &&
       array.scalar_type->to_string() != required.dtype)
     throw std::invalid_argument(
-        "Array does not have the required scalar dtype");
+        "Array does not have the required scalar dtype " + required.dtype +
+        ", got " + array.scalar_type->to_string());
+  if (array.element_shape != required.element_shape) {
+    const auto format = [](const auto &axes) {
+      std::string result = "[";
+      for (std::size_t i = 0; i < axes.size(); ++i) {
+        if (i)
+          result += ", ";
+        result += std::to_string(axes[i]);
+      }
+      return result + "]";
+    };
+    throw std::invalid_argument("Array requires element_shape=" +
+                                format(required.element_shape) + ", got " +
+                                format(array.element_shape));
+  }
   if (!required.record_bytes || !required.alignment ||
-      array.shape.size() != required.minimum_shape.size() ||
-      array.element_shape != required.element_shape)
+      array.shape.size() != required.minimum_shape.size())
     throw std::invalid_argument(
         "Array layout does not match its required shape");
   if (required.exact_shape && array.shape != required.minimum_shape)

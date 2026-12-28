@@ -1,14 +1,38 @@
 """Logical array requirements that belong to a Graph, independent of its physical plan."""
 
 from dataclasses import dataclass
+from math import prod
 
 from taichi_forge._lib import core
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang._storage_view import DenseNdarrayView
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
 from taichi_forge.types._argument_descriptor import describe_element_type
 
 from ._requirements import _parallel_storage_description
+
+
+ARRAY_OWNERS = (ScalarNdarray, VectorNdarray, MatrixNdarray)
+
+
+@dataclass(frozen=True)
+class ArraySignature:
+    dtype: str
+    rank: int
+    element_shape: tuple
+    scalar_bytes: int
+
+    @property
+    def record_bytes(self):
+        return self.scalar_bytes * prod(self.element_shape)
+
+    def layout(self, name, axes, exact):
+        return dict(
+            kind="array_layout", array=name, dtype=self.dtype,
+            element_shape=list(self.element_shape), record_bytes=self.record_bytes, alignment=self.scalar_bytes,
+            **{"exact_shape" if exact else "minimum_shape": list(axes)},
+        )
 
 
 def recorded_symbols(nodes):
@@ -23,10 +47,23 @@ def recorded_symbols(nodes):
 
 def resolve_symbol(value, symbols, api):
     def signature(arg):
-        if (arg.tag != core.ArgKind.NDARRAY or arg.element_shape
-                or describe_element_type(arg.element_dtype()).category != "scalar"):
-            raise TypeError(f"{api} expects a scalar ndarray port, got {arg.name!r}")
-        return str(arg.dtype()), arg.field_dim
+        if arg.tag != core.ArgKind.NDARRAY:
+            raise TypeError(f"{api} expects an ndarray port, got {arg.name!r}")
+        element = describe_element_type(arg.element_dtype())
+        axes = tuple(arg.element_shape)
+        if (element.category not in ("scalar", "tensor") or element.shape != axes
+                or len(axes) > 2 or any(n <= 0 for n in axes)):
+            raise TypeError(f"{api} expects scalar, vector or matrix elements for {arg.name!r}")
+        dtype = str(element.scalar_type)
+        # Scalar disjoint pairs need no explicit layout in legacy plans.
+        if (axes or api == "require_shape") and dtype not in (
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64"
+        ):
+            raise TypeError(f"Unsupported {api} dtype {dtype} for {arg.name!r}")
+        result = ArraySignature(dtype, arg.field_dim, axes, core.data_type_size(element.scalar_type))
+        if result.record_bytes > 0xffffffffffffffff:
+            raise ValueError(f"Array {arg.name!r} element shape {axes} overflows native storage size")
+        return result
 
     if not isinstance(value, core.Arg):
         raise TypeError(f"{api} expects a Graph ndarray Arg")
@@ -39,41 +76,40 @@ def resolve_symbol(value, symbols, api):
 
 def describe_array(name, value, signature):
     source = value._source if type(value) is DenseNdarrayView else value
-    if type(source) is not ScalarNdarray:
-        raise TypeError("expected program-owned scalar ndarray storage")
+    if type(source) not in ARRAY_OWNERS:
+        raise TypeError("expected program-owned ndarray storage")
     fact, description = _parallel_storage_description(name, value)
-    if not fact.supported or fact.owner_status != "kNone" or not fact.compact_contiguous or fact.element_shape:
-        raise ValueError("expected live contiguous scalar ndarray storage")
-    if signature and signature != (str(source.dtype), len(fact.index_shape)):
-        raise ValueError(f"wrong dtype or rank for {name!r}")
+    if (not fact.supported or fact.owner_status != "kNone" or not fact.compact_contiguous
+            or not description.properties["aligned"] or not description.properties["ndarray_abi_compatible"]):
+        raise ValueError("expected live aligned compact ndarray storage")
+    if signature:
+        actual = str(description.descriptor.scalar_type), len(fact.index_shape), fact.element_shape
+        expected = signature.dtype, signature.rank, signature.element_shape
+        if actual != expected:
+            raise ValueError(f"wrong dtype, rank or element shape for {name!r}: expected {expected}, got {actual}")
     return fact, description
 
 
 @dataclass(frozen=True)
 class ArrayShape:
     name: str
-    dtype: str
-    record_bytes: int
+    signature: ArraySignature
     axes: tuple
     exact: bool
 
     def layout(self, name):
-        return dict(
-            kind="array_layout", array=name, dtype=self.dtype,
-            element_shape=[], record_bytes=self.record_bytes, alignment=self.record_bytes,
-            **{"exact_shape" if self.exact else "minimum_shape": list(self.axes)},
-        )
+        return self.signature.layout(name, self.axes, self.exact)
 
     def validate(self, arguments):
         try:
-            fact, _ = describe_array(self.name, arguments[self.name], (self.dtype, len(self.axes)))
+            fact, _ = describe_array(self.name, arguments[self.name], self.signature)
             actual = fact.index_shape
             if actual != self.axes and (self.exact or any(x < n for x, n in zip(actual, self.axes))):
                 raise ValueError(f"got {actual}")
         except Exception as exc:
             mode = "exact" if self.exact else "minimum"
             raise TaichiRuntimeError(
-                f"Graph array {self.name!r} requires {self.dtype} {mode} shape {self.axes}: {exc}"
+                f"Graph array {self.name!r} requires {self.signature.dtype} {mode} shape {self.axes}: {exc}"
             ) from exc
 
 
@@ -108,16 +144,14 @@ def _merge(name, first, second, record_bytes):
 def freeze_shapes(symbols, requests):
     shapes = {}
     for port, axes, exact in requests:
-        dtype, rank = resolve_symbol(port, symbols, "require_shape")
+        signature = resolve_symbol(port, symbols, "require_shape")
+        rank = signature.rank
         if rank != len(axes):
             raise ValueError(f"Array {port.name!r} has rank {rank}, incompatible with shape {axes}")
-        if dtype not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64"):
-            raise TypeError(f"Unsupported require_shape dtype {dtype} for {port.name!r}")
-        size = core.data_type_size(port.dtype())
         prior = shapes.get(port.name)
         previous = (prior.axes, prior.exact) if prior else ((0,) * rank, False)
-        axes, exact = _merge(port.name, previous, (axes, exact), size)
-        shapes[port.name] = ArrayShape(port.name, dtype, size, axes, exact)
+        axes, exact = _merge(port.name, previous, (axes, exact), signature.record_bytes)
+        shapes[port.name] = ArrayShape(port.name, signature, axes, exact)
     return tuple(shapes[name] for name in sorted(shapes))
 
 

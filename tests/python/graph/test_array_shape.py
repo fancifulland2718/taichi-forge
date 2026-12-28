@@ -27,7 +27,7 @@ def test_require_shape_resolution():
         ("source", (2, 3), TypeError),
         (ti.ndarray(ti.i32, (2, 3)), (2, 3), TypeError),
         (ti.graph.Arg(ti.graph.ArgKind.SCALAR, "source", ti.i32), (1,), TypeError),
-        (source(ti.types.vector(2, ti.i32)), (2, 3), TypeError),
+        (source(ti.types.vector(2, ti.i32)), (2, 3), ValueError),
     ):
         with pytest.raises(error, match="rank|require_shape"):
             ex.tile().require_shape(port, minimum=axes).freeze()

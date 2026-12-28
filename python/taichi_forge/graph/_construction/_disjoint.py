@@ -2,11 +2,10 @@
 
 from dataclasses import dataclass
 
-from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang._storage_view import analyze_storage_alias
 from taichi_forge.lang.exception import TaichiRuntimeError
 
-from ._array_shape import describe_array, resolve_symbol
+from ._array_shape import ARRAY_OWNERS, ArraySignature, describe_array, resolve_symbol
 
 
 @dataclass(frozen=True)
@@ -14,7 +13,7 @@ class _Port:
     # Stable recording coordinates, never Python addresses, define fixed ports.
     key: tuple
     owner: object = None
-    signature: tuple = ()
+    signature: ArraySignature = None
 
     def value(self, arguments):
         return self.owner if self.owner is not None else arguments[self.key[1]]
@@ -34,7 +33,7 @@ def freeze_pairs(nodes, requests, symbols):
     fixed = {}
 
     def retain(owner, position):
-        if type(owner) is ScalarNdarray:
+        if type(owner) in ARRAY_OWNERS:
             fixed.setdefault(id(owner), _Port(("fixed", position), owner))
 
     for index, node in enumerate(nodes):
@@ -48,7 +47,7 @@ def freeze_pairs(nodes, requests, symbols):
                     retain(node.fixed_runtime_args[arg.name], f"node {index}/dispatch {step}/arg {arg_index}")
 
     def resolve(value):
-        if type(value) is ScalarNdarray:
+        if type(value) in ARRAY_OWNERS:
             port = fixed.get(id(value))
             if port is None:
                 raise ValueError("require_disjoint array is not a recorded dispatch or retained array")
@@ -90,7 +89,15 @@ def validate_pairs(pairs, arguments):
 
 def export_pairs(spec, context):
     """Resolve retained arrays after lowering has assigned their actual Plan names."""
+    covered = {shape.name for shape in spec.declared_shapes}
     for a, b in spec.declared_disjoint:
+        # Even without a size request, diagnose tensor mismatches by public
+        # name at preparation. Retained sources already carry an exact layout.
+        for port in (a, b):
+            signature = port.signature
+            if signature and signature.element_shape and port.key[1] not in covered:
+                context.binding_constraints.append(signature.layout(port.binding(context), (0,) * signature.rank, False))
+                covered.add(port.key[1])
         left, right = sorted((a.binding(context), b.binding(context)))
         if left == right:
             raise TaichiRuntimeError(f"Disjoint ports {a.key[1]!r} and {b.key[1]!r} resolve to {left!r}")

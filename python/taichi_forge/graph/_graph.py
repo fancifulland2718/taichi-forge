@@ -2606,8 +2606,10 @@ class GraphBuilder(_GraphAssembly):
         return graph_builder_for_owners(owners, cls)
 
     def require_shape(self, port, *, exact=None, minimum=None):
-        """Require an exact index shape or a per-axis minimum on a scalar ndarray Arg.
+        """Require an exact index shape or a per-axis minimum on an ndarray Arg.
 
+        Only outer axes count. Scalar type and vector or matrix dimensions
+        must match the recorded element type independently of capacity.
         Declare before freezing the top-level builder. Each axis must be a
         nonnegative integer. Multiple declarations apply together. Neither
         the active count nor the actual size of a binding is changed.
@@ -2618,7 +2620,7 @@ class GraphBuilder(_GraphAssembly):
         return self
 
     def require_disjoint(self, left, right):
-        """Require two recorded scalar ndarray ports to use disjoint storage.
+        """Require disjoint storage for two scalar, vector or matrix ndarray ports.
 
         Pass public ndarray Args or concrete arrays from dispatches or
         retained kernels. Declare pairs independently before freeze/compile.
