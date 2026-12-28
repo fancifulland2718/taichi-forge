@@ -4904,6 +4904,32 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 逐对要求 Graph 数组存储分离
+
+在顶层 `GraphBuilder` 上用 `require_disjoint(left, right)` 声明一对端口。端口可为普通派发中的
+`ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=1)`，或传给派发和保留式 kernel 算子的
+实际标量 ndarray。可以跨节点声明。以下代码接在同一图的求解与汇总派发之后，两个符号参数或实数组
+分别指向反力与汇总结果。
+
+```python
+builder.require_disjoint(reaction, injections)
+graph = builder.compile()
+```
+
+在 freeze 前声明。未记录的端口、同一端口与自身配对、不支持的参数会失败。重复与倒置声明等价。
+仅约束指定的对和已有算子必需的对。A 和 B、B 和 C 分别互斥时，若读取 A 后才写 C，且没有其他
+限制，A 和 C 仍可共享。读写顺序由调用者保证。无声明时保持原行为。
+
+对连续标量数组检查实际存储范围，JIT 还支持程序所拥有的连续标量数组切片。绑定、更新或直接运行时
+无法证明两端存储分离就拒绝整图。计划替换须保留声明。用 `Module.add_execution_plan` 导出，
+将实数组列入 `source_bindings={公开名: 数组}`。Runtime 的 `plan.prepare` 按导出后的名字检查，
+不需要消费方重写规则。按后端重导新计划，使用配套 Runtime。旧式 `add_graph` 不能表达该要求。
+不包括任意外部视图、纹理和跨设备存储。
+
+运行 `python -m taichi_forge.examples.graph.array_disjoint --arch cuda --archive pairs.tcm`。
+`rotate` 展示重排和安全复用，`reactions` 把反力命名为 `support`，用独立 `injections` 汇总。
+第一个和第三个槽的和分别约为 −5、−1，原反力保留。
+
 ### 设备端独立小图批量求解
 
 `op` 可取 `ti.linalg` 或 GraphBuilder 实例。每槽一个标量右端。下两节的物理边界、无锚、

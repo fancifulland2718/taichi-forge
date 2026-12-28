@@ -5968,6 +5968,36 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Requiring disjoint array storage in a Graph
+
+Call `require_disjoint(left, right)` on the top-level `GraphBuilder` before freezing it. Each port can
+be an ndarray Arg used by an ordinary dispatch, or an actual scalar ndarray used by a dispatch or
+retained kernel operator. The ports may occur in different nodes. For example, after recording the
+solver and a kernel summing its reactions into a separate array, declare the pair before compiling.
+
+```python
+builder.require_disjoint(reaction, injections)
+graph = builder.compile()
+```
+
+Unknown, unsupported and self-paired ports fail. Reversed and repeated pairs are equivalent. Declaring
+A/B and B/C still allows A and C to share storage when A is read before C is written and no other
+constraint applies. The caller is responsible for ordering. Operator requirements remain in force.
+Graphs without declarations keep their existing behavior.
+
+Use contiguous scalar ndarrays. JIT also accepts compact slices of program-owned scalar ndarrays.
+Binding, updating or running a raw mapping fails before execution if the storage ranges cannot be
+proved disjoint. Replacement plans must preserve the declarations. Export with
+`Module.add_execution_plan` and name concrete arrays via `source_bindings={public_name: array}`.
+Runtime checks the exported names at `plan.prepare` without requiring new rules from the consumer.
+Re-export per backend and use the matching Runtime. Legacy `add_graph` cannot encode this requirement.
+Arbitrary external views, textures and cross-device storage are outside this contract.
+
+Run `python -m taichi_forge.examples.graph.array_disjoint --arch cuda --archive pairs.tcm`.
+The `rotate` plan shows a permutation with safe reuse. The `reactions` plan exposes reactions as
+`support` and writes the sums into `injections`. The first and third slots sum to about −5 and −1
+while the original reactions remain available.
+
 ### Independent batches of device graph Laplacians
 
 Use `ti.linalg` or a GraphBuilder instance as `op`. Each independent graph has one scalar RHS.
