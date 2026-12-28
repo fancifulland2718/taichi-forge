@@ -124,6 +124,19 @@ Every matrix created from a pattern shares immutable index storage and owns an
 independent numeric value buffer. `update_values()` requires the same
 stored scalar count and compressed order. It does not change topology.
 
+### Fixed device coordinates and input classification
+
+When only coefficients change, retain the [contribution map](forge_api_reference.en.md#refill-a-fixed-coo-pattern-on-device)
+and refill in original input order. Values already in compressed order can use a compressed-value interface.
+
+For a CUDA f32 reproducer, write the smallest subnormal as raw bits `0x00000001` in the first
+component of a 2×3 block. Verify the bits on device because host conversion can also flush the input.
+In one refill kernel, clearing the sign bit to inspect magnitude lowered to `abs.ftz.f32` in PTX.
+The update returned 0 instead of 3. Testing the predicate alone did not reproduce this result.
+Checking raw exponent and fraction fields separately rejected the input correctly. This observation
+is specific to that lowering. Recheck the [split-plan regression](../../tests/python/aot/solvers/test_aot_device_coo_pattern.py)
+when the compiler or FTZ settings change before considering broader backend changes.
+
 ### Fixed BSR
 
 Use `SparsePattern.bsr()` for natural small dense blocks such as

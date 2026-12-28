@@ -113,6 +113,18 @@ host/device transfer 保持可见。
 value buffer。`update_values()` 要求 stored scalar 数量与 compressed
 order 不变，它不会改变拓扑。
 
+### 设备端固定坐标与浮点输入检查
+
+坐标固定而系数变化时可在设备上保留[贡献到位置的映射](forge_api_reference.zh.md#固定拓扑的设备端-coo-装配)。
+更新的输入仍是原贡献序列。已按压缩位置排列的系数则可直接使用相应压缩值接口。
+
+一个 CUDA f32 复现是在 2×3 块的首分量用原始位型 `0x00000001` 写入最小次正规数。
+先确认设备回读的位型，主机浮点转换也可能冲零。实测在一次数值更新的 PTX 中，
+清除符号位再检查幅值被优化为 `abs.ftz.f32`，使本应返回 3 的更新返回 0。
+单独测试同一判断函数时未复现。按原始指数位和尾数位分别检查后，该更新正确拒绝输入。
+这只说明该生成路径，不能据此推断所有 CUDA 位转换均如此。编译器或 FTZ 设置变化时用
+[分次更新回归](../../tests/python/aot/solvers/test_aot_device_coo_pattern.py)复查，再决定是否需要更广的后端改动。
+
 ### Fixed BSR
 
 2D/3D nodal DOF 或 6-DOF rigid body 等天然小型 dense block 应使用

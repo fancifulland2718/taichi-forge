@@ -5551,6 +5551,65 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 固定拓扑的设备端 COO 装配
+
+在 CPU、CUDA 和 Vulkan 上，连接不变时可使用 `ti.linalg.device_coo_pattern` 建表，
+然后用 `device_coo_update` 直接按原贡献顺序反复更新数值。两个入口也可在
+`ti.graph.GraphBuilder` 上调用。标量得到 CSR，p×q 矩阵记录得到 BSR。
+只装配一次或经常更换连接时可直接用 `device_coo_to_csr` 或 `device_coo_to_bsr`。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_coo_pattern import buffers, coefficients, coordinates, publish
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (source, unique) = buffers("block")
+coordinates(a, "block")
+publish(a["request"], a["source"])
+pattern = a["offsets"], a["columns"], a["targets"], a["built"]
+ti.linalg.device_coo_pattern(
+    a["rows"], a["cols"], *pattern, extent=source, output_extent=unique, ncols=3,
+)
+for second in (False, True):
+    coefficients(a, "block", second)
+    ti.linalg.device_coo_update(
+        a["values"], *pattern, a["compressed"], a["updated"],
+        extent=source, pattern_extent=unique, ncols=3,
+    )
+    ti.linalg.device_bsr_matvec(
+        a["offsets"], a["columns"], a["compressed"], a["x"], a["y"], a["checked"],
+        extent=unique, upstream_status=a["updated"],
+    )
+    assert a["checked"][0] == 0
+    assert a["y"].to_numpy().ravel().tolist() == ([3, 5, 0, 0, 5, 8] if second else [5, 7, 0, 0, 5, 8])
+```
+
+- 结构阶段只读坐标有效前缀。行数 R 为 `len(row_offsets)-1`，`ncols` 是列数，块格式按块计。
+  坐标从零起，输出按行列有序且唯一，空行重复前一个偏移。`extent` 和 `output_extent`
+  分别计贡献和唯一位置，具有独立正容量 C、U。C 个 i32 的 `targets` 将原贡献序号映射到
+  压缩位置，恰满仍可归并。结构存储为 R+1 个行偏移、U 个列号、C 个目标及两组长度和状态。
+  建表最坏需要二次搬移，更新只线性检查和按目标累加，无坐标查找。
+- 更新传入原 `extent`，以 `pattern_extent` 传入建表输出长度。建表状态 `pattern_status`
+  必传，两阶段均可另接 `upstream_status`。更新每次覆盖输出，按输入次序逐分量求和，
+  抵消为零仍占位。下游用 `pattern_extent` 和本次数值状态。另备独立的压缩值、状态和
+  消费输出即可保留两组结果。重建后旧值需重新计算。
+- 保持结构、映射、两组长度与建表状态不变。更新检查行指针、行内严格递增列、目标范围、
+  位置覆盖和长度边界。仅传值时，调用方必须保证贡献顺序正确。无法识别未传入的坐标变化或
+  仍然合法的映射篡改。坐标、顺序或数量变化必须显式重建，不能靠地址和形状判断。
+- 成功为 0，合法空批为 `[0,0]`。1 为唯一容量不足，2 为结构或映射错误，3 为非有限、
+  非零次正规或不可表示的累加，4 为长度错误或溢出，5 为上游失败。建表失败将行指针清零、
+  列与目标置 −1，发布 `[0,1]`。更新失败仅清零本次数值并写状态，下一次可复用合法结构。
+  成功尾列和尾目标为 −1，尾值为零。
+- 同一调用中用互不重叠、紧凑、同程序的一维数组。索引与状态为 i32，数值同型 f32 或 f64，
+  Vulkan 双精度要求 shaderFloat64 和 shaderInt64。每个数组含分量在内须能用有符号 i32
+  字节索引。绑定保持到完成，重置后重新创建。导出时命名各计划保留的数组和长度状态。
+  不支持自动微分。
+
+运行 `python -m taichi_forge.examples.graph.device_coo_pattern --arch cuda --archive pattern.tcm`。
+仅装同版 Runtime 的环境用[独立脚本](../../tests/python/aot/solvers/aot_device_coo_pattern_probe.py)
+和参数 `cuda pattern.tcm` 消费。cpu、vulkan 分别导出。两份计划在同一设备实例上共享结构数组，
+跨进程重新建表。
+
 ### 设备端块稀疏装配与标量展开
 
 在 CPU、CUDA、Vulkan 上，`ti.linalg.device_coo_to_bsr` 将零基块坐标和 p×q 矩阵记录装配为有序块行。

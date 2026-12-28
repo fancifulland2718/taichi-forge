@@ -6740,6 +6740,73 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Refill a fixed COO pattern on device
+
+On CPU, CUDA and Vulkan, build a pattern with `ti.linalg.device_coo_pattern` and refill
+it with `device_coo_update` in the original contribution order. Both are also methods of
+`ti.graph.GraphBuilder`. Scalars produce CSR and p×q matrix records produce BSR. For a
+single assembly or frequently changing connectivity use `device_coo_to_csr` or `device_coo_to_bsr`.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_coo_pattern import buffers, coefficients, coordinates, publish
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (source, unique) = buffers("block")
+coordinates(a, "block")
+publish(a["request"], a["source"])
+pattern = a["offsets"], a["columns"], a["targets"], a["built"]
+ti.linalg.device_coo_pattern(
+    a["rows"], a["cols"], *pattern, extent=source, output_extent=unique, ncols=3,
+)
+for second in (False, True):
+    coefficients(a, "block", second)
+    ti.linalg.device_coo_update(
+        a["values"], *pattern, a["compressed"], a["updated"],
+        extent=source, pattern_extent=unique, ncols=3,
+    )
+    ti.linalg.device_bsr_matvec(
+        a["offsets"], a["columns"], a["compressed"], a["x"], a["y"], a["checked"],
+        extent=unique, upstream_status=a["updated"],
+    )
+    assert a["checked"][0] == 0
+    assert a["y"].to_numpy().ravel().tolist() == ([3, 5, 0, 0, 5, 8] if second else [5, 7, 0, 0, 5, 8])
+```
+
+- Build reads only active zero-based coordinates. R is `len(row_offsets)-1`. Supply the
+  column count as `ncols`. Both count blocks for BSR. Rows have sorted unique columns,
+  empty rows repeat offsets, and duplicates still merge at capacity. The two extents count
+  contributions and unique positions with independent positive capacities C and U.
+  Store R+1 offsets, U columns, C i32 `targets` mapping contributions to compressed positions,
+  both extent states and a build status. Insertion may move a quadratic number of entries
+  once. Refills validate and accumulate in linear passes without coordinate searches.
+- Reuse the input `extent`, pass the build output extent as `pattern_extent`, and always
+  supply `pattern_status`. Both stages accept an optional `upstream_status`. A refill
+  overwrites output, adding duplicates componentwise in order and retaining zero sums.
+  Pass the unique extent and **update** status downstream. Separate compressed values,
+  statuses and consumer outputs keep two independent results. Refill again after rebuilding.
+- Keep offsets, columns, targets, both extent states and build status intact. Refills check
+  offsets, strictly increasing in-range columns, target bounds, coverage and count boundaries.
+  Callers own value order. Refills cannot see omitted coordinate changes or a modified map
+  that is still valid. Explicitly rebuild after any change of coordinates, order or count,
+  even if addresses and shapes match.
+- Status 0 includes a valid empty extent `[0,0]`. Codes 1–5 indicate capacity, structure or
+  mapping, numerical error (nonfinite, nonzero subnormal or unrepresentable sum), invalid
+  count or overflow, and upstream failure, respectively. A failed build clears offsets,
+  sets columns and targets to −1 and publishes `[0,1]`. A failed refill zeros only its
+  output and sets its own status. A valid pattern remains reusable. Unused columns and
+  targets are −1 and unused values are zero.
+- Use disjoint compact 1D arrays from one program per call. Indices and statuses are i32.
+  Match f32 or f64 values. Vulkan f64 requires shaderFloat64 and shaderInt64. Each array
+  including all components must fit the signed i32 byte range. Keep bindings alive through
+  completion, recreate them after reset and name all retained arrays and extent states per
+  exported plan. No autodiff.
+
+Run `python -m taichi_forge.examples.graph.device_coo_pattern --arch cuda --archive pattern.tcm`.
+Run the [standalone probe](../../tests/python/aot/solvers/aot_device_coo_pattern_probe.py)
+with `cuda pattern.tcm` using only the matching Runtime. Export separately for cpu and vulkan.
+Share structure buffers between plans on the same device instance and rebuild in a new process.
+
 ### Assemble sparse blocks and expand to scalar CSR
 
 On CPU, CUDA and Vulkan, `ti.linalg.device_coo_to_bsr` takes zero-based block coordinates and
