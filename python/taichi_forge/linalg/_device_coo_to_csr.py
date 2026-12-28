@@ -6,9 +6,14 @@ from numbers import Integral
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
-from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
+from taichi_forge.algorithms._operations._device_sparse import (
+    check_record_arrays,
+    check_sparse_arrays,
+    sparse_float_checks,
+)
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.lang.matrix import MatrixNdarray
 
 
 @dataclass(frozen=True)
@@ -22,11 +27,12 @@ class AssemblyOptions:
     batched: bool
     chained: bool
     rectangular: bool
+    block_shape: tuple = ()
 
 
 def prepare_coo(
     row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
-    source, target, orders, ncols, upstream_status, *, batched, shapes=None,
+    source, target, orders, ncols, upstream_status, *, batched, shapes=None, blocked=False,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device COO assembly does not support automatic differentiation")
@@ -55,7 +61,13 @@ def prepare_coo(
         arrays["orders"] = orders
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
-    dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "csr_values"})
+    block_shape = ()
+    if blocked:
+        if batched:
+            raise ValueError("Block assembly requires a single coordinate list")
+        dtype, block_shape = check_block_records(arrays, "csr_values", block_output=True)
+    else:
+        dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "csr_values"})
     if rectangular:
         slots, odd = divmod(int(shapes.shape[0]), 2)
         if odd:
@@ -88,7 +100,7 @@ def prepare_coo(
             raise ValueError(f"{name} must have length {slots * size}")
     options = AssemblyOptions(
         slots, rows, rows if ncols is None else int(ncols), inputs, outputs, dtype,
-        batched, upstream_status is not None, rectangular,
+        batched, upstream_status is not None, rectangular, block_shape,
     )
     # Static branches eliminate unused read-only ports.
     dimensions = "shapes" if rectangular else "orders"
@@ -96,11 +108,24 @@ def prepare_coo(
     return _assembly_kernel(options), ports, arrays, options
 
 
-@lru_cache(maxsize=128)
-def _assembly_kernel(options):
-    index = ti.types.ndarray(ti.i32, 1)
-    dtype = options.dtype
-    payload = ti.types.ndarray(dtype, 1)
+def check_block_records(arrays, output, *, block_output):
+    values = arrays["values"]
+    if not isinstance(values, MatrixNdarray) or values.dtype not in (ti.f32, ti.f64):
+        raise TypeError("values must be a one-dimensional f32 or f64 MatrixNdarray")
+    kinds = {"values": MatrixNdarray}
+    if block_output:
+        kinds[output] = MatrixNdarray
+    columns = dict.fromkeys(("values", output), values.dtype)
+    check_record_arrays(arrays, columns, payloads=columns, record_types=kinds)
+    shape = tuple(map(int, values.element_type.shape()))
+    if len(shape) != 2 or min(shape) <= 0:
+        raise ValueError("Block dimensions must be positive")
+    if block_output and arrays[output].element_type != values.element_type:
+        raise TypeError("Input and output block shapes must match")
+    return values.dtype, shape
+
+
+def invalid_sparse_value(dtype):
     nonfinite, _ = sparse_float_checks(dtype)
     bits = ti.i64 if dtype == ti.f64 else ti.i32
     mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
@@ -110,6 +135,29 @@ def _assembly_kernel(options):
     def invalid(value):
         magnitude = ti.bit_cast(value, bits) & bits(mask)
         return nonfinite(value) or (magnitude != bits(0) and magnitude < bits(normal))
+
+    return invalid
+
+
+@lru_cache(maxsize=128)
+def _assembly_kernel(options):
+    index = ti.types.ndarray(ti.i32, 1)
+    dtype = options.dtype
+    blocked = bool(options.block_shape)
+    p, q = options.block_shape or (1, 1)
+    payload = ti.types.ndarray(ti.types.matrix(p, q, dtype) if blocked else dtype, 1)
+    invalid = invalid_sparse_value(dtype)
+
+    @ti.func
+    def invalid_record(value):
+        bad = False
+        if ti.static(blocked):
+            for u, v in ti.static(ti.ndrange(p, q)):
+                if invalid(value[u, v]):
+                    bad = True
+        else:
+            bad = invalid(value)
+        return bad
 
     @ti.func
     def insert(
@@ -140,8 +188,16 @@ def _assembly_kernel(options):
             # Sequential read/modify/write in input order, even at capacity.
             previous = sums[base + lo]
             total = previous + values[i]
-            if invalid(total) or (total == 0 and previous != -values[i]):
+            if invalid_record(total):
                 code = 3
+            # A zero result is valid only for exact cancellation, even with FTZ.
+            if ti.static(blocked):
+                for u, v in ti.static(ti.ndrange(p, q)):
+                    if total[u, v] == 0 and previous[u, v] != -values[i][u, v]:
+                        code = 3
+            else:
+                if total == 0 and previous != -values[i]:
+                    code = 3
             sums[base + lo] = total
         elif count == options.outputs:
             code = 1
@@ -191,7 +247,7 @@ def _assembly_kernel(options):
                     if rows[i] < 0 or rows[i] >= nrows or cols[i] < 0 or cols[i] >= ncols:
                         code = 2
                         break
-                    if invalid(values[i]):
+                    if invalid_record(values[i]):
                         code = 3
                         break
 
@@ -217,7 +273,10 @@ def _assembly_kernel(options):
                 offsets[rb + r + 1] = offsets[rb + r] + offsets[rb + r + 1]
             for k in range(used, options.outputs):
                 keys[dst + k] = -1
-                sums[dst + k] = dtype(0.0)
+                if ti.static(blocked):
+                    sums[dst + k] = ti.Matrix.zero(dtype, p, q)
+                else:
+                    sums[dst + k] = dtype(0.0)
             status[slot] = code
             result[2 * slot] = used
             result[2 * slot + 1] = ti.cast(code != 0, ti.i32)
@@ -245,6 +304,25 @@ def device_coo_to_csr(
     kernel, ports, arrays, _ = prepare_coo(
         row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
         extent, output_extent, None, ncols, upstream_status, batched=False,
+    )
+    kernel(*(arrays[name] for name in ports))
+
+
+def device_coo_to_bsr(
+    row_indices, column_indices, values, row_offsets, bsr_columns, bsr_values, status,
+    *, extent, output_extent, ncols, upstream_status=None,
+):
+    """Sum an active prefix of matrix records into sorted, unique block rows.
+
+    Count contributions and output positions in blocks. The number of block
+    rows is len(row_offsets)-1 and ncols counts block columns. Use disjoint
+    compact 1D arrays, i32 indices and status, and matching f32 or f64 matrices.
+    Add duplicates componentwise in input order, even at capacity. Keep zero
+    sums. Use device_coo_to_csr status codes and pass status downstream.
+    """
+    kernel, ports, arrays, _ = prepare_coo(
+        row_indices, column_indices, values, row_offsets, bsr_columns, bsr_values, status,
+        extent, output_extent, None, ncols, upstream_status, batched=False, blocked=True,
     )
     kernel(*(arrays[name] for name in ports))
 

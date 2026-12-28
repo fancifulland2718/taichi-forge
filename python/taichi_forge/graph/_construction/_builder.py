@@ -789,6 +789,34 @@ class _GraphAssembly:
             )
         )
 
+    def device_coo_to_bsr(
+        self, row_indices, column_indices, values, row_offsets, bsr_columns, bsr_values, status,
+        *, extent, output_extent, ncols, upstream_status=None,
+    ):
+        """Record linalg.device_coo_to_bsr with retained matrix records."""
+        from taichi_forge.graph._operators._device_coo_to_csr import DeviceCOOToCSRNode
+
+        return self._append_native(
+            DeviceCOOToCSRNode(
+                row_indices, column_indices, values, row_offsets, bsr_columns, bsr_values, status,
+                extent, output_extent, None, ncols, upstream_status, batched=False, blocked=True,
+            )
+        )
+
+    def device_bsr_to_csr(
+        self, row_offsets, column_indices, values, csr_offsets, csr_columns, csr_values, status,
+        *, extent, output_extent, ncols, upstream_status=None,
+    ):
+        """Record linalg.device_bsr_to_csr for a mutable block prefix."""
+        from taichi_forge.graph._operators._device_bsr_to_csr import DeviceBSRToCSRNode
+
+        return self._append_native(
+            DeviceBSRToCSRNode(
+                row_offsets, column_indices, values, csr_offsets, csr_columns, csr_values, status,
+                extent, output_extent, ncols, upstream_status,
+            )
+        )
+
     def device_coo_batch_to_csr(
         self, row_indices, column_indices, values, row_offsets, csr_columns, csr_values, status,
         *, orders=None, states, output_states, upstream_status=None, shapes=None, ncols=None,
