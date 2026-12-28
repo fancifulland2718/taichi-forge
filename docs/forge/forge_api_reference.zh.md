@@ -5551,6 +5551,44 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 从单元连接装配共享 BSR 和载荷
+
+`ti.linalg` 和 `GraphBuilder` 都提供 `device_bsr_element_pattern` 和 `device_bsr_batch_assemble`。下面用两条边 (2,0)、(0,1) 一次建表。示例的 solve 阶段依次装配、按分量施加给定值并求解、用原矩阵复乘。两槽共用一张表，第二帧更换系数、载荷和支承。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_elements as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, extents = ex.buffers(*ex.CASES[0])
+ex.coordinates(a)
+ex.record(a, extents, "build")
+assert a["built"][0] == 0
+for second in (False, True):
+    ex.coefficients(a, second)
+    ex.record(a, extents, "solve")
+    assert a["checked"].to_numpy().tolist() == [0, 0]
+    print(a["rhs"].to_numpy()[:3], a["x"].to_numpy()[:3], a["reaction"].to_numpy()[:3])
+```
+
+首帧首槽有 7 个块。右端为 (9,3,−6,4,11,−4)，固定第 0、5 分量后解约为 (1,0,−1,1,2,−1)，反力约为 (2,0,0,0,0,−3)。按下列顺序传参可接入自己的数据。
+
+```python
+table = connectivity, row_offsets, columns, targets, pattern_status
+ops.device_bsr_element_pattern(*table, extent=source, pattern_extent=unique)
+ops.device_bsr_batch_assemble(
+    *table, local_blocks, local_loads, diagonal, loads, values, rhs, status,
+    extent=source, pattern_extent=unique, active=active, upstream_status=prior,
+)
+```
+
+- 令 `ops` 为 ti.linalg 或图构造器。R = len(row_offsets)−1 为节点数，两个 DeviceExtent 的正容量 E、U 分别限制单元数和输出块数，S = len(active) 为正槽数。所有数组均为一维连续记录，索引和状态为 i32，含记录宽度的字节数不超过有符号 i32 上限。各数组和长度状态须互不重叠，执行完成前保持存活，输入不可改写。
+- `connectivity` 是 E 个宽 m（2 或 4）的 i32 向量，仅访问有效前缀。每个单元局部顺序任意，节点编号从零开始，单元内不允许重复。共享 offsets、columns、targets、pattern_status 分别有 R+1、U、R+E×m²、1 项。建表按行输出有序唯一列号和有效块数。映射前 R 项指向节点对角，随后是逐单元局部行优先的全部有向位置。未用列和映射为 −1。空前缀及孤立节点均保留对角。连接、局部顺序或有效个数改变要重新建表。仅改变数值、激活位或边界时沿用表和绑定。
+- 数值按槽连续排布，按容量分隔，统一为 f32 或受支持的 f64。每槽 `local_blocks` 有 E×m(m+1)/2 个 d×d 块（d 为 2 或 3），每单元按局部行存 i≤j 的上块三角。非对角块可不对称，另一侧取转置。所有对角块必须完整且精确对称。`local_loads` 有 E×m 个宽 d 的向量。每槽先写入 R 个节点块 `diagonal` 与 R 个节点向量 `loads`，再按单元输入顺序累加，每个局部载荷只加一次。输出为 U 个块 `values` 和 R 个向量 `rhs`。抵消为零的块仍保留。建表借用列数组，装配借用本槽输出检查映射，无额外工作区。
+- 状态 0 成功，1 建表块容量不足，2 连接、表、映射或活动位错误，3 数值故障（含非对称对角、非有限值、次正规数和溢出），4 长度错误，5 上游失败，6 停用。可选 upstream_status 在建表时长 1，装配时与 active、status 同为 S 项。建表失败清表并置输出长度异常，阻断活动槽。装配失败或停用清该槽全部块和右端。将装配状态传给下节求解的 upstream_status，再把求解状态传给复乘。调用方保证约束后正定。
+
+运行 `python -m taichi_forge.examples.graph.device_bsr_elements --arch cuda --archive elements.tcm` 导出二维边和三维四节点例。用同版 Runtime 运行 `python tests/python/aot/solvers/aot_device_bsr_elements_probe.py cuda elements.tcm`。也可在两端同时改用 cpu 或 vulkan，按后端分别导出。示例采用 f32，Vulkan 的 f64 路径还需 Float64 和 Int64。
+
 ### 共享 BSR 的逐分量 Dirichlet 条件
 
 `ti.linalg.device_bsr_batch_dirichlet` 和同名 `GraphBuilder` 方法沿用下节批量求解的参数，额外要求三个关键字数组。用 `fixed`（i32 向量）逐分量选择固定值 `prescribed`（1）或自由初值 `initial`（0，省略初值时从零开始）。`reaction` 输出支承反力。三者均为一维、每项 d 个分量、共 S×R 项，与 `x` 同序。给定值和反力与矩阵同精度。下例用示例模块分配三个槽，建表一次。第二帧改变首槽的固定方向、位移、刚度及载荷，末槽从全固定变为自由。

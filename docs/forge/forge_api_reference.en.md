@@ -6740,6 +6740,44 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Assemble shared BSR and loads from element connectivity
+
+Both `ti.linalg` and `GraphBuilder` provide `device_bsr_element_pattern` and `device_bsr_batch_assemble`. Build once for edges (2,0) and (0,1). The example's solve stage assembles, solves with component-wise prescribed values and multiplies by the original matrix. The two slots share one pattern. The second frame changes coefficients, loads and supports.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_elements as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, extents = ex.buffers(*ex.CASES[0])
+ex.coordinates(a)
+ex.record(a, extents, "build")
+assert a["built"][0] == 0
+for second in (False, True):
+    ex.coefficients(a, second)
+    ex.record(a, extents, "solve")
+    assert a["checked"].to_numpy().tolist() == [0, 0]
+    print(a["rhs"].to_numpy()[:3], a["x"].to_numpy()[:3], a["reaction"].to_numpy()[:3])
+```
+
+The first slot starts with seven blocks and RHS (9,3,−6,4,11,−4). Prescribing components 0 and 5 gives a solution near (1,0,−1,1,2,−1) and reactions near (2,0,0,0,0,−3). To use your own arrays, pass them in this order.
+
+```python
+table = connectivity, row_offsets, columns, targets, pattern_status
+ops.device_bsr_element_pattern(*table, extent=source, pattern_extent=unique)
+ops.device_bsr_batch_assemble(
+    *table, local_blocks, local_loads, diagonal, loads, values, rhs, status,
+    extent=source, pattern_extent=unique, active=active, upstream_status=prior,
+)
+```
+
+- Set `ops` to ti.linalg or a graph builder. R = len(row_offsets)−1 counts nodes. DeviceExtent capacities E and U bound the element and output block counts. S = len(active) counts slots. Use positive dimensions and 1D contiguous arrays with i32 metadata. Total bytes per array including record width must fit signed i32. Keep arrays and extent states disjoint and alive until completion. Keep inputs read-only in flight.
+- Supply E i32 vectors of width m (2 or 4) in `connectivity`. Only the active prefix matters. Local order is arbitrary. Use distinct zero-based node IDs within each element. The shared offsets, columns, targets and pattern_status have R+1, U, R+E×m² and 1 entries respectively. Build publishes sorted unique columns per row and the live block count. The first R targets identify node diagonals, followed by all directed positions in local row order per element. Unused columns and targets are −1. Empty prefixes and isolated nodes keep their diagonals. Rebuild for changes in connectivity, order or count. Reuse bindings for numerical data, activity and support changes.
+- Store each slot at full capacity in f32 or supported f64. Per slot, supply E×m(m+1)/2 blocks of size d×d (d = 2 or 3) in `local_blocks`. Store the upper block triangle i≤j of each element in local row order. Off-diagonal blocks can be nonsymmetric. Their transposes fill the reverse positions. All diagonal blocks must be fully stored and exactly symmetric. Supply E×m vectors of width d in `local_loads`. Each call starts from R nodal blocks `diagonal` and R nodal vectors `loads`, then accumulates in element order, adding each local load once. The U output blocks `values` retain structural zeros. The output `rhs` has R vectors. Build uses the column buffer as scratch. Assembly checks coverage in its own output. Neither needs separate workspace.
+- Codes are 0 success, 1 insufficient pattern capacity, 2 invalid connectivity, table, map or activity, 3 numerical fault (including asymmetric diagonals, nonfinite values, subnormals and overflow), 4 bad extent, 5 upstream error and 6 disabled. Optional upstream_status has length 1 during build and S during assembly, where active and status also have length S. Failed builds clear the table, flag the output extent and block active slots. Failed or disabled slots clear both outputs. Chain status to the solver below and solver status to the product. Ensure positive definiteness after constraints.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_elements --arch cuda --archive elements.tcm` to export the edge and four-node examples. Run `python tests/python/aot/solvers/aot_device_bsr_elements_probe.py cuda elements.tcm` with the matching Runtime. Both commands also accept cpu or vulkan. Export separately for each backend. The example uses f32. Vulkan f64 needs Float64 and Int64.
+
 ### Component-wise Dirichlet conditions on shared BSR
 
 `ti.linalg.device_bsr_batch_dirichlet` and its `GraphBuilder` counterpart extend the batch solve below with three required keyword arrays. Each component of the i32 vector mask `fixed` selects either `prescribed` (1) or the free seed `initial` (0, zero seed if omitted). `reaction` receives the support forces. All three are 1D arrays of S×R vectors of width d in the order of `x`. Use the matrix precision for prescribed values and reactions. The example allocates three slots and builds one pattern. The second frame changes the support directions, displacement, stiffness and load of the first slot and releases the last slot.
