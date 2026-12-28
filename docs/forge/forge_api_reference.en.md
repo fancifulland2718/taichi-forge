@@ -5968,6 +5968,38 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Declaring array shapes in a Graph
+
+Call `require_shape` on the top-level `GraphBuilder` before freezing it. Use either `exact` or
+`minimum` per declaration. Here x, y and state are one-dimensional scalar ndarray Args used
+by ordinary dispatches in the graph.
+
+```python
+builder.require_shape(x, minimum=(65,))
+builder.require_shape(y, minimum=(65,))
+builder.require_shape(state, exact=(4,))
+graph = builder.compile()
+```
+
+An x of length 65 and a y of length 80 work together. State must have exactly four entries.
+A two-dimensional `minimum=(2, 3)` accepts (2, 4) and rejects both (3, 2) and (1, 6).
+Each logical index axis is checked separately. Rank and scalar type must match the Arg.
+Pass a nonempty tuple or list of nonnegative i32 integers with a representable byte span.
+Repeated lower bounds combine by axis-wise maximum. An exact shape must satisfy every rule.
+Unresolved ports, incompatible requirements and unsupported declarations fail explicitly.
+
+Use contiguous scalar ndarrays. Direct execution, binding, updating and standalone Runtime
+preparation reject invalid sizes before the first write. A failed update leaves the previous
+binding usable. Capacity does not set the work count or restrict kernel writes. Even for zero
+active entries, this batch requires full capacity and its clear dispatch writes the entire y.
+Declare storage separation separately with `require_disjoint`. Operator and named array
+requirements still apply. Graphs without new declarations retain their original behavior.
+
+Re-export once per backend using `Module.add_execution_plan`. Prepare multiple qualifying sets
+of buffers with that plan and the matching Runtime. Legacy `add_graph` cannot carry these rules.
+Run `python -m taichi_forge.examples.graph.array_shape --arch cuda --archive shapes.tcm`.
+The reaction kernel writes only the first 18 entries, preserving the final five in a buffer of length 23.
+
 ### Requiring disjoint array storage in a Graph
 
 Call `require_disjoint(left, right)` on the top-level `GraphBuilder` before freezing it. Each port can

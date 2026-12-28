@@ -4904,6 +4904,32 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 在 Graph 中声明数组形状
+
+在顶层 `GraphBuilder` 冻结前用 `require_shape` 指定普通派发所用标量 ndarray 符号参数的索引形状。
+每次在 `exact` 和 `minimum` 中选一个。以下端口均为图中已使用的一维 ndarray Arg。
+
+```python
+builder.require_shape(x, minimum=(65,))
+builder.require_shape(y, minimum=(65,))
+builder.require_shape(state, exact=(4,))
+graph = builder.compile()
+```
+
+x 可用 65 项，y 可用 80 项。state 只能有 4 项。二维下界 `minimum=(2, 3)` 接受 (2, 4)，
+拒绝 (3, 2) 和 (1, 6)。按每个逻辑索引轴分别比较，元素类型和秩也必须匹配。使用非空元组或列表，
+各轴为非负 i32 整数，字节跨度须能表示。多次声明的下界逐轴取最大值，精确形状必须满足全部要求。
+未知端口、冲突要求和不支持的声明会失败。
+
+使用连续的标量 ndarray。直接运行、绑定、更新及独立 Runtime 准备会在整图写前拒绝不合格的尺寸。
+失败的更新保留原绑定。容量不改变工作量，也不保护未被 kernel 排除的尾部。例如计数上限 65 的图
+在计数为零时也要求完整容量，清理派发仍可写整个 y。需要分离存储时另用 `require_disjoint`。
+具名实数组和算子的原有要求仍生效。没有新声明的旧图保持原行为。
+
+按后端用 `Module.add_execution_plan` 重导一次，配套 Runtime 可用同一份计划准备多组合格数组。
+旧式 `add_graph` 无法承载声明。参见 `python -m taichi_forge.examples.graph.array_shape --arch cuda --archive shapes.tcm`。
+其中反力汇总只写 18 项，换用 23 项输出后多出的 5 项保持原值。
+
 ### 逐对要求 Graph 数组存储分离
 
 在顶层 `GraphBuilder` 上用 `require_disjoint(left, right)` 声明一对端口。端口可为普通派发中的
