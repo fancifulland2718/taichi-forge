@@ -1,0 +1,253 @@
+"""Prepare a bounded coordinate pattern once and refill its values on device."""
+
+from functools import lru_cache
+from numbers import Integral
+
+import taichi_forge as ti
+from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
+from taichi_forge.algorithms._operations._device_sparse import check_record_arrays, check_sparse_arrays
+from taichi_forge.lang.device_extent import DeviceExtent
+from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.lang.matrix import MatrixNdarray
+from taichi_forge.linalg._device_coo_to_csr import check_block_records, coo_position, coo_record_checks
+from taichi_forge.linalg._device_csr_matvec import _csr_index_check
+
+
+def _validate(arrays, extent, pattern_extent, ncols, upstream_status):
+    if is_tape_active() or is_fwd_mode_active():
+        raise TaichiRuntimeError("COO patterns do not support automatic differentiation")
+    if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
+        raise TaichiRuntimeError("COO patterns require CPU, CUDA or Vulkan")
+    if not isinstance(extent, DeviceExtent) or not isinstance(pattern_extent, DeviceExtent):
+        raise TypeError("Both extents must be DeviceExtent objects")
+    if isinstance(ncols, bool) or not isinstance(ncols, Integral) or not 0 < ncols <= 0x7FFFFFFF:
+        raise ValueError("ncols must be a positive i32 dimension")
+    arrays.update(state=extent.state, pattern_state=pattern_extent.state)
+    if upstream_status is not None:
+        arrays["upstream_status"] = upstream_status
+    dtype, shape = None, ()
+    if "values" not in arrays:
+        check_record_arrays(arrays, {})
+    elif isinstance(arrays["values"], MatrixNdarray):
+        dtype, shape = check_block_records(arrays, "output_values", block_output=True)
+    else:
+        dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "output_values"})
+    rows = int(arrays["row_offsets"].shape[0]) - 1
+    inputs, outputs = extent.capacity, pattern_extent.capacity
+    if min(rows, inputs, outputs) <= 0:
+        raise ValueError("Row count and extent capacities must be positive")
+    sizes = dict(
+        row_indices=inputs, column_indices=inputs, targets=inputs, columns=outputs,
+        values=inputs, output_values=outputs, status=1, pattern_status=1, upstream_status=1,
+        state=2, pattern_state=2,
+    )
+    for name, size in sizes.items():
+        if name in arrays and arrays[name].shape != (size,):
+            raise ValueError(f"{name} must have length {size}")
+    ports = tuple(arrays) if upstream_status is not None else (*arrays, "state")
+    return ports, (rows, int(ncols), inputs, outputs, upstream_status is not None), dtype, shape
+
+
+def prepare_pattern(
+    row_indices, column_indices, row_offsets, columns, targets, status, extent, output_extent, ncols, upstream_status,
+):
+    arrays = dict(
+        row_indices=row_indices, column_indices=column_indices, row_offsets=row_offsets,
+        columns=columns, targets=targets, status=status,
+    )
+    ports, options, _, _ = _validate(arrays, extent, output_extent, ncols, upstream_status)
+    return _pattern_kernel(*options), ports, arrays
+
+
+def prepare_update(
+    values, row_offsets, columns, targets, pattern_status, output_values, status,
+    extent, pattern_extent, ncols, upstream_status,
+):
+    arrays = dict(
+        values=values, row_offsets=row_offsets, columns=columns, targets=targets,
+        pattern_status=pattern_status, output_values=output_values, status=status,
+    )
+    ports, options, dtype, shape = _validate(arrays, extent, pattern_extent, ncols, upstream_status)
+    return _update_kernel(*options, dtype, shape), ports, arrays
+
+
+@lru_cache(maxsize=128)
+def _pattern_kernel(rows, cols, inputs, outputs, chained):
+    index = ti.types.ndarray(ti.i32, 1)
+
+    @ti.kernel
+    def build(
+        rr: index, cc: index, offsets: index, keys: index, targets: index, status: index,
+        state: index, result: index, upstream: index,
+    ):
+        for _ in range(1):
+            size = state[0]
+            code = 0
+            if ti.static(chained):
+                if upstream[0] != 0:
+                    code = 5
+            if code == 0:
+                if size < 0 or size > inputs or state[1] != 0:
+                    code = 4
+                else:
+                    for i in range(size):
+                        if rr[i] < 0 or rr[i] >= rows or cc[i] < 0 or cc[i] >= cols:
+                            code = 2
+                            break
+
+            used = 0
+            if code == 0:
+                # Keep source indices in keys until all insertions have settled.
+                for i in range(size):
+                    pos, found = coo_position(rr, cc, keys, 0, used, i)
+                    if not found:
+                        if used == outputs:
+                            code = 1
+                            break
+                        for k in range(used - pos):
+                            keys[used - k] = keys[used - k - 1]
+                        keys[pos] = i
+                        used += 1
+            if code != 0:
+                used = 0
+                size = 0
+            for i in range(size):
+                pos, _found = coo_position(rr, cc, keys, 0, used, i)
+                targets[i] = pos
+            for i in range(size, inputs):
+                targets[i] = -1
+            for r in range(rows + 1):
+                offsets[r] = 0
+            for k in range(used):
+                i = keys[k]
+                r = rr[i] + 1
+                offsets[r] = offsets[r] + 1
+                keys[k] = cc[i]
+            for r in range(rows):
+                offsets[r + 1] = offsets[r + 1] + offsets[r]
+            for k in range(used, outputs):
+                keys[k] = -1
+            result[0] = used
+            result[1] = ti.cast(code != 0, ti.i32)
+            status[0] = code
+
+    return build
+
+
+@lru_cache(maxsize=128)
+def _update_kernel(rows, cols, inputs, outputs, chained, dtype, shape):
+    index = ti.types.ndarray(ti.i32, 1)
+    blocked = bool(shape)
+    p, q = shape or (1, 1)
+    payload = ti.types.ndarray(ti.types.matrix(p, q, dtype) if blocked else dtype, 1)
+    check = _csr_index_check(rows, cols, outputs)
+    invalid, invalid_sum = coo_record_checks(dtype, shape)
+
+    @ti.func
+    def clear(sums: ti.template()):
+        for k in range(outputs):
+            if ti.static(blocked):
+                sums[k] = ti.Matrix.zero(dtype, p, q)
+            else:
+                sums[k] = dtype(0.0)
+
+    @ti.kernel
+    def update(
+        values: payload, offsets: index, columns: index, targets: index, built: index,
+        sums: payload, status: index, state: index, pattern: index, upstream: index,
+    ):
+        for _ in range(1):
+            size, used = state[0], pattern[0]
+            prior = built[0] != 0
+            if ti.static(chained):
+                prior = prior or upstream[0] != 0
+            code = 0
+            if prior:
+                code = 5
+            elif size < 0 or size > inputs or state[1] != 0 or used < 0 or used > outputs or pattern[1] != 0:
+                code = 4
+            elif used > size or check(offsets, columns, pattern, 0) != 0:
+                code = 2
+            if code == 0:
+                for r in range(rows):
+                    previous_col = -1
+                    for j in range(offsets[r], offsets[r + 1]):
+                        if previous_col >= columns[j]:
+                            code = 2
+                        previous_col = columns[j]
+                for i in range(size):
+                    if targets[i] < 0 or targets[i] >= used:
+                        code = 2
+                if size < inputs:
+                    if targets[size] != -1:
+                        code = 2
+
+            clear(sums)
+            if code == 0:
+                # Every unique position must still have a contributor. Use the
+                # private output as temporary marks only after checking all IDs.
+                for i in range(size):
+                    if ti.static(blocked):
+                        sums[targets[i]][0, 0] = dtype(1.0)
+                    else:
+                        sums[targets[i]] = dtype(1.0)
+                for k in range(used):
+                    if ti.static(blocked):
+                        if sums[k][0, 0] == 0:
+                            code = 2
+                    else:
+                        if sums[k] == 0:
+                            code = 2
+                clear(sums)
+            if code == 0:
+                for i in range(size):
+                    value = values[i]
+                    if invalid(value):
+                        code = 3
+                        break
+                    k = targets[i]
+                    previous = sums[k]
+                    total = previous + value
+                    if invalid_sum(previous, value, total):
+                        code = 3
+                        break
+                    sums[k] = total
+                if code != 0:
+                    clear(sums)
+            status[0] = code
+
+    return update
+
+
+def device_coo_pattern(
+    row_indices, column_indices, row_offsets, columns, targets, status,
+    *, extent, output_extent, ncols, upstream_status=None,
+):
+    """Build sorted unique CSR or BSR coordinates and one target per input.
+
+    All arrays are disjoint, compact 1D i32. The row count is len(row_offsets)-1.
+    Keep both extents, offsets, columns, targets and status intact for updates.
+    Rebuild explicitly if coordinates, order or count change.
+    """
+    kernel, ports, arrays = prepare_pattern(
+        row_indices, column_indices, row_offsets, columns, targets, status,
+        extent, output_extent, ncols, upstream_status,
+    )
+    kernel(*(arrays[name] for name in ports))
+
+
+def device_coo_update(
+    values, row_offsets, columns, targets, pattern_status, output_values, status,
+    *, extent, pattern_extent, ncols, upstream_status=None,
+):
+    """Overwrite compressed scalars or matrices in original contribution order.
+
+    Pass the pattern's input extent, output extent and status. Positions come
+    from targets, not coordinates. The caller owns the contribution order.
+    On failure only this output is zeroed. Pass status to the next consumer.
+    """
+    kernel, ports, arrays = prepare_update(
+        values, row_offsets, columns, targets, pattern_status, output_values, status,
+        extent, pattern_extent, ncols, upstream_status,
+    )
+    kernel(*(arrays[name] for name in ports))

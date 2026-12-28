@@ -9,7 +9,6 @@ from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import (
     check_record_arrays,
     check_sparse_arrays,
-    sparse_float_checks,
 )
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
@@ -126,26 +125,46 @@ def check_block_records(arrays, output, *, block_output):
 
 
 def invalid_sparse_value(dtype):
-    nonfinite, _ = sparse_float_checks(dtype)
     bits = ti.i64 if dtype == ti.f64 else ti.i32
-    mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
-    normal = 0x0010000000000000 if dtype == ti.f64 else 0x00800000
+    exponent = 0x7FF0000000000000 if dtype == ti.f64 else 0x7F800000
+    fraction = 0x000FFFFFFFFFFFFF if dtype == ti.f64 else 0x007FFFFF
 
     @ti.func
     def invalid(value):
-        magnitude = ti.bit_cast(value, bits) & bits(mask)
-        return nonfinite(value) or (magnitude != bits(0) and magnitude < bits(normal))
+        # Test the raw fields separately. Clearing the sign bit can lower
+        # to abs.ftz.f32 on CUDA and erase a subnormal before the check.
+        raw = ti.bit_cast(value, bits)
+        field = raw & bits(exponent)
+        return field == bits(exponent) or (field == 0 and (raw & bits(fraction)) != 0)
 
     return invalid
 
 
-@lru_cache(maxsize=128)
-def _assembly_kernel(options):
-    index = ti.types.ndarray(ti.i32, 1)
-    dtype = options.dtype
-    blocked = bool(options.block_shape)
-    p, q = options.block_shape or (1, 1)
-    payload = ti.types.ndarray(ti.types.matrix(p, q, dtype) if blocked else dtype, 1)
+@ti.func
+def coo_position(rows: ti.template(), cols: ti.template(), keys: ti.template(), base, count, i):
+    # Until publication, keys holds the source index of the first
+    # contribution at each coordinate. Never pack two i32 coordinates.
+    r = rows[i]
+    c = cols[i]
+    lo = 0
+    hi = count
+    while lo < hi:
+        mid = lo + (hi - lo) // 2
+        j = keys[base + mid]
+        if rows[j] < r or (rows[j] == r and cols[j] < c):
+            lo = mid + 1
+        else:
+            hi = mid
+    found = False
+    if lo < count:
+        j = keys[base + lo]
+        found = rows[j] == r and cols[j] == c
+    return lo, found
+
+
+def coo_record_checks(dtype, block_shape):
+    blocked = bool(block_shape)
+    p, q = block_shape or (1, 1)
     invalid = invalid_sparse_value(dtype)
 
     @ti.func
@@ -160,27 +179,36 @@ def _assembly_kernel(options):
         return bad
 
     @ti.func
+    def invalid_sum(previous, value, total):
+        bad = invalid_record(total)
+        # A zero result is valid only for exact cancellation, even with FTZ.
+        if ti.static(blocked):
+            for u, v in ti.static(ti.ndrange(p, q)):
+                if total[u, v] == 0 and previous[u, v] != -value[u, v]:
+                    bad = True
+        else:
+            if total == 0 and previous != -value:
+                bad = True
+        return bad
+
+    return invalid_record, invalid_sum
+
+
+@lru_cache(maxsize=128)
+def _assembly_kernel(options):
+    index = ti.types.ndarray(ti.i32, 1)
+    dtype = options.dtype
+    blocked = bool(options.block_shape)
+    p, q = options.block_shape or (1, 1)
+    payload = ti.types.ndarray(ti.types.matrix(p, q, dtype) if blocked else dtype, 1)
+    invalid_record, invalid_sum = coo_record_checks(dtype, options.block_shape)
+
+    @ti.func
     def insert(
         rows: ti.template(), cols: ti.template(), values: ti.template(),
         keys: ti.template(), sums: ti.template(), base, count, i,
     ):
-        # Until publication, keys holds the source index of the first
-        # contribution at each coordinate. Never pack two i32 coordinates.
-        r = rows[i]
-        c = cols[i]
-        lo = 0
-        hi = count
-        while lo < hi:
-            mid = lo + (hi - lo) // 2
-            j = keys[base + mid]
-            if rows[j] < r or (rows[j] == r and cols[j] < c):
-                lo = mid + 1
-            else:
-                hi = mid
-        found = False
-        if lo < count:
-            j = keys[base + lo]
-            found = rows[j] == r and cols[j] == c
+        lo, found = coo_position(rows, cols, keys, base, count, i)
 
         code = 0
         used = count
@@ -188,16 +216,8 @@ def _assembly_kernel(options):
             # Sequential read/modify/write in input order, even at capacity.
             previous = sums[base + lo]
             total = previous + values[i]
-            if invalid_record(total):
+            if invalid_sum(previous, values[i], total):
                 code = 3
-            # A zero result is valid only for exact cancellation, even with FTZ.
-            if ti.static(blocked):
-                for u, v in ti.static(ti.ndrange(p, q)):
-                    if total[u, v] == 0 and previous[u, v] != -values[i][u, v]:
-                        code = 3
-            else:
-                if total == 0 and previous != -values[i]:
-                    code = 3
             sums[base + lo] = total
         elif count == options.outputs:
             code = 1

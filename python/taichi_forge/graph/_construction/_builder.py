@@ -789,6 +789,34 @@ class _GraphAssembly:
             )
         )
 
+    def device_coo_pattern(
+        self, row_indices, column_indices, row_offsets, columns, targets, status,
+        *, extent, output_extent, ncols, upstream_status=None,
+    ):
+        """Record a device COO pattern build without any coefficient inputs."""
+        from taichi_forge.graph._operators._device_coo_pattern import DeviceCOOPatternNode
+
+        return self._append_native(
+            DeviceCOOPatternNode(
+                row_indices, column_indices, row_offsets, columns, targets, status,
+                extent, output_extent, ncols, upstream_status,
+            )
+        )
+
+    def device_coo_update(
+        self, values, row_offsets, columns, targets, pattern_status, output_values, status,
+        *, extent, pattern_extent, ncols, upstream_status=None,
+    ):
+        """Record a value-only refill for a previously built device pattern."""
+        from taichi_forge.graph._operators._device_coo_pattern import DeviceCOOUpdateNode
+
+        return self._append_native(
+            DeviceCOOUpdateNode(
+                values, row_offsets, columns, targets, pattern_status, output_values, status,
+                extent, pattern_extent, ncols, upstream_status,
+            )
+        )
+
     def device_coo_to_bsr(
         self, row_indices, column_indices, values, row_offsets, bsr_columns, bsr_values, status,
         *, extent, output_extent, ncols, upstream_status=None,
