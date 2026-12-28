@@ -4752,6 +4752,46 @@ driver 对象、RHS/output/initial guess 以及 operator/preconditioner 资源�
 必须重新执行 `factorize()`。pattern、matrix、ndarray 和 solver 都属于
 Program generation，执行 `ti.reset()` 后全部失效。
 
+### 可变拓扑的块稀疏矩阵向量乘
+
+CPU、CUDA、Vulkan 的 `ti.linalg.device_bsr_matvec` 和 `device_bsr_transpose_matvec`
+读取相同的块行指针、列号和矩阵数组，分别计算 Ax 和 Aᵀx。`GraphBuilder` 的同名方法参数相同。
+例如，用 [2×3 块示例](../../python/taichi_forge/examples/graph/device_bsr_matvec.py) 的数组计算 AᵀAx。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_bsr_matvec import buffers, load_frame
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+a, extent = buffers()
+load_frame(a, "base")
+extent.set(5)
+matrix = (a["rows"], a["cols"], a["blocks"])
+ti.linalg.device_bsr_matvec(*matrix, a["x"], a["y"], a["forward"], extent=extent)
+ti.linalg.device_bsr_transpose_matvec(
+    *matrix, a["y"], a["z"], a["normal"], extent=extent, upstream_status=a["forward"]
+)
+ti.sync()
+assert a["normal"][0] == 0
+print(a["z"].to_numpy())
+```
+
+* 每个 p×q 块占 `values` 中一条矩阵记录。M 个块行、N 个块列时，正向从 N 条 q 维向量得到 M 条 p 维向量，
+  转置方向交换输入输出规格。三个数组同为 f32 或同为 f64。Vulkan 的 f64 需要 shaderFloat64 和 shaderInt64。
+* 行指针为 M+1 个 i32，从零开始、非递减，以当前有效块数结束。列号为零基 i32，允许空行、无序列和重复列。
+  `column_indices` 和 `values` 的长度等于 `extent` 的正容量。设备上按块发布有效长度。
+  每次从零开始，按存储顺序加入各块的贡献。块内先按输入分量递增次序完成每个点积。尾部与未引用的输入向量不参与运算。
+* 查看长度为 1 的 i32 `status`。0 表示成功。非零 `upstream_status` 优先返回 5，
+  然后依次检查长度或溢出标志 (1)、行界 (2)、列号 (3)，最后检查参与运算的非有限值及乘加溢出 (4)。
+  失败清零整个输出。有效块数为零且行指针全零时正常输出零。恢复合法数据即可再次执行。
+* 一次调用内使用互不重叠、程序持有的紧凑一维数组。含元素分量的每个缓冲区须在有符号 32 位字节范围内。
+  保持绑定和输入有效直至执行完成，重置后重新绑定。不支持自动微分。固定拓扑的 `SparsePattern.bsr` 用法不变。
+
+运行 `python -m taichi_forge.examples.graph.device_bsr_matvec --arch cuda --archive blocks.tcm`，
+可在一张图内发布长度、改变连接并检查两侧内积。用仅安装匹配 Runtime 的独立环境执行
+[重放脚本](../../tests/python/aot/solvers/aot_device_bsr_matvec_probe.py)，参数为 `cuda blocks.tcm`。
+改用 cpu 或 vulkan 时请按端重新导出，使用 `source_bindings` 为全部保留数组及长度状态命名。
+
 ### 动态稀疏行的正向与转置乘法
 
 CPU、CUDA 和 Vulkan 上用 `ti.linalg.device_csr_matvec` 计算 Jv，

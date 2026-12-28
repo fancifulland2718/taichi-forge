@@ -5778,6 +5778,54 @@ until `factorize()` runs again. All patterns, matrices, ndarrays, and
 solvers are Program-generation objects and become invalid after
 `ti.reset()`.
 
+### Block sparse products with mutable topology
+
+On CPU, CUDA and Vulkan, `ti.linalg.device_bsr_matvec` and `device_bsr_transpose_matvec`
+compute Ax and Aᵀx from the same block rows, column indices and matrices.
+The corresponding `GraphBuilder` methods take the same arguments.
+Compute AᵀAx with the arrays from the [2×3 example](../../python/taichi_forge/examples/graph/device_bsr_matvec.py).
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph.device_bsr_matvec import buffers, load_frame
+
+ti.init(arch=ti.cpu, enable_fallback=False)
+a, extent = buffers()
+load_frame(a, "base")
+extent.set(5)
+matrix = (a["rows"], a["cols"], a["blocks"])
+ti.linalg.device_bsr_matvec(*matrix, a["x"], a["y"], a["forward"], extent=extent)
+ti.linalg.device_bsr_transpose_matvec(
+    *matrix, a["y"], a["z"], a["normal"], extent=extent, upstream_status=a["forward"]
+)
+ti.sync()
+assert a["normal"][0] == 0
+print(a["z"].to_numpy())
+```
+
+* Each p×q block occupies one matrix record in `values`. For M block rows and N block columns,
+  the forward operation maps N q-vectors to M p-vectors. The transpose reverses those roles.
+  All three arrays share f32 or f64 precision. Vulkan f64 requires shaderFloat64 and shaderInt64.
+* Supply M+1 nondecreasing i32 offsets from zero to the active block count and zero-based i32 columns.
+  Empty rows, unordered columns and duplicates are valid. Both `column_indices` and `values` have
+  the positive capacity of `extent`. Publish the count in blocks. Each call starts from zero and
+  adds block contributions in storage order. Within a block, finish each dot product in increasing
+  input component order. Inactive blocks and unreferenced vectors do not participate.
+* Read the single i32 in `status`. Zero means success. A nonzero `upstream_status` takes priority (5).
+  Subsequent checks cover count or overflow flag (1), offsets (2), columns (3), then nonfinite
+  operands, products or sums (4). Failure clears the entire output. Zero blocks with all offsets
+  zero succeed. Correct the data and resubmit the same binding to recover.
+* Use disjoint compact one-dimensional program-owned arrays within each operation.
+  Each buffer including component storage must fit in the signed 32-bit byte range.
+  Keep inputs and bindings valid until completion and rebind after reset. Automatic
+  differentiation is unsupported. Fixed `SparsePattern.bsr` usage stays unchanged.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_matvec --arch cuda --archive blocks.tcm`.
+The graph publishes counts on device and reuses bindings across changes to connectivity.
+Run the [standalone probe](../../tests/python/aot/solvers/aot_device_bsr_matvec_probe.py)
+with `cuda blocks.tcm` in an environment with only the matching Runtime installed.
+Export separately for cpu or vulkan. Name every retained array and extent state in `source_bindings`.
+
 ### Products with mutable CSR rows
 
 Use `ti.linalg.device_csr_matvec` for Jv and
