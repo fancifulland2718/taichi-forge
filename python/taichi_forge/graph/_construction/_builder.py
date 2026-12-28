@@ -957,6 +957,29 @@ class _GraphAssembly:
             )
         )
 
+    def device_bsr_element_pattern(
+        self, connectivity, row_offsets, columns, targets, pattern_status,
+        *, extent, pattern_extent, upstream_status=None,
+    ):
+        """Record a shared BSR table including isolated node diagonals."""
+        from taichi_forge.graph._operators._device_bsr_elements import ElementPatternNode
+
+        return self._append_native(ElementPatternNode(
+            connectivity, row_offsets, columns, targets, pattern_status, extent, pattern_extent, upstream_status,
+        ))
+
+    def device_bsr_batch_assemble(
+        self, connectivity, row_offsets, columns, targets, pattern_status, local_blocks, local_loads, diagonal,
+        loads, values, rhs, status, *, extent, pattern_extent, active, upstream_status=None,
+    ):
+        """Record batched BSR and load assembly from upper block triangles."""
+        from taichi_forge.graph._operators._device_bsr_elements import ElementAssemblyNode
+
+        return self._append_native(ElementAssemblyNode(
+            connectivity, row_offsets, columns, targets, pattern_status, extent, pattern_extent, upstream_status,
+            local_blocks, local_loads, diagonal, loads, values, rhs, status, active,
+        ))
+
     def device_bsr_batch_update(
         self, values, row_offsets, columns, targets, pattern_status, output_values, status,
         *, extent, pattern_extent, ncols, active, upstream_status=None,
