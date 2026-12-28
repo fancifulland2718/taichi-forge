@@ -957,6 +957,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_bsr_solve(
+        self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+        *, extent, preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,
+    ):
+        """Record linalg.device_bsr_solve, refreshing block Jacobi on every submission."""
+        from taichi_forge.graph._operators._device_bsr_solve import DeviceBSRSolveNode
+
+        return self._append_native(
+            DeviceBSRSolveNode(
+                row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
+                extent, preconditioner, initial, upstream_status, atol, rtol,
+            )
+        )
+
     def device_csr_solve(
         self, row_offsets, column_indices, values, b, x, residual, workspace, limit, status, iterations,
         *, extent, method="cg", preconditioner=None, initial=None, upstream_status=None, atol=1e-5, rtol=0.0,

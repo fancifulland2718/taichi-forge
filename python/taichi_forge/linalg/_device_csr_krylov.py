@@ -65,20 +65,8 @@ def _column_index(order, width, batched):
     return at
 
 
-def _arithmetic(dtype, order, capacity, width=0, batched=False):
-    at = _column_index(order, width, batched)
-    lanes = width or 1
-    nonfinite, _ = sparse_float_checks(dtype)
-    bits = ti.i64 if dtype == ti.f64 else ti.i32
-    mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
-    normal = 0x0010000000000000 if dtype == ti.f64 else 0x00800000
-
-    @ti.func
-    def invalid(a):
-        # Reject subnormal operands consistently, including on FTZ devices.
-        magnitude = ti.bit_cast(a, bits) & bits(mask)
-        return nonfinite(a) or (magnitude != bits(0) and magnitude < bits(normal))
-
+def _checked_arithmetic(dtype, at, invalid):
+    """Checked scalar operations and scaled norm for device Krylov solvers."""
     @ti.func
     def product(a, b):
         p = a * b
@@ -124,6 +112,25 @@ def _arithmetic(dtype, order, capacity, width=0, batched=False):
         p, lost = product(a, b)
         value, failed = add(acc, p)
         return value, lost or failed
+
+    return product, add, ratio, norm, accumulate
+
+
+def _arithmetic(dtype, order, capacity, width=0, batched=False):
+    at = _column_index(order, width, batched)
+    lanes = width or 1
+    nonfinite, _ = sparse_float_checks(dtype)
+    bits = ti.i64 if dtype == ti.f64 else ti.i32
+    mask = 0x7FFFFFFFFFFFFFFF if dtype == ti.f64 else 0x7FFFFFFF
+    normal = 0x0010000000000000 if dtype == ti.f64 else 0x00800000
+
+    @ti.func
+    def invalid(a):
+        # Reject subnormal operands consistently, including on FTZ devices.
+        magnitude = ti.bit_cast(a, bits) & bits(mask)
+        return nonfinite(a) or (magnitude != bits(0) and magnitude < bits(normal))
+
+    product, add, ratio, norm, accumulate = _checked_arithmetic(dtype, at, invalid)
 
     @ti.func
     def row(
