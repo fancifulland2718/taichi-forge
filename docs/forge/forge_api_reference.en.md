@@ -6740,6 +6740,46 @@ Run `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archiv
 to export COO assembly, dense projection and both products. Export separately for each backend.
 Use `--eager` in place of the archive option for direct calls.
 
+### Component-wise Dirichlet conditions on shared BSR
+
+`ti.linalg.device_bsr_batch_dirichlet` and its `GraphBuilder` counterpart extend the batch solve below with three required keyword arrays. Each component of the i32 vector mask `fixed` selects either `prescribed` (1) or the free seed `initial` (0, zero seed if omitted). `reaction` receives the support forces. All three are 1D arrays of S×R vectors of width d in the order of `x`. Use the matrix precision for prescribed values and reactions. The example allocates three slots and builds one pattern. The second frame changes the support directions, displacement, stiffness and load of the first slot and releases the last slot.
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_dirichlet as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, nnzb) = ex.buffers(2, 3)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_bsr_batch_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+        active=a["active"], upstream_status=a["prior"],
+    )
+    ti.linalg.device_bsr_batch_dirichlet(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, active=a["active"],
+        initial=a["initial"], fixed=a["fixed"], prescribed=a["prescribed"], reaction=a["reaction"],
+        upstream_status=a["updated"], preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_batch_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb,
+        active=a["active"], upstream_status=a["status"],
+    )
+    assert a["checked"].to_numpy().tolist() == [0, 0, 0]
+    print(a["x"].to_numpy()[:2], a["reaction"].to_numpy()[:2])
+```
+
+In frame one the first matrix has translation modes. Fixing components 0 and 3 gives `x ≈ (1,2,-1,-1)` and reactions near `(11,0,0,-14)`. Let C and F denote the fixed and free components. Supply full symmetric storage including diagonal blocks and guarantee that A_FF is positive definite. CG operates on F. Block Jacobi PCG factors the current free principal submatrix of each diagonal block by Cholesky on every call. Fixed components take the current values g. From the stored x, the solver computes `residual` as b−Ax on F and `reaction` as Ax−b on C, zero elsewhere. Thus `Ax ≈ b - residual + reaction` in the original equations. With h = b_F − A_FC g, the seed and each iterate must satisfy `||residual||₂ ≤ max(atol, rtol·||h||₂)` to report convergence.
+
+A valid fully fixed slot returns its reactions in zero steps. The unconstrained solver below remains available. Status 1 preserves the feasible candidate, free residual and reaction at the iteration limit and blocks a chained product. The step count records completed updates. Codes 2–6 clear all three vector outputs, including invalid flags (2), arithmetic failure (3), length or capacity errors (4), upstream failure (5) and disabled slots (6). Scratch size is unchanged and contents are unspecified. Keep all contiguous, disjoint arrays alive until completion. Treat the pattern, matrix, load, seed and boundary arrays as read-only in flight. Change data between completed runs and rebuild the pattern if connectivity changes.
+
+Run `python -m taichi_forge.examples.graph.device_bsr_dirichlet --arch cuda --archive support.tcm` for bound replay and 2×2 and 3×3 plan export. Run `python tests/python/aot/solvers/aot_device_bsr_dirichlet_probe.py cuda support.tcm` with the matching Runtime and backend. Both commands also accept cpu or vulkan. The example uses f32. For f64, the device and export target must support double precision, including Int64 and Float64 capabilities on Vulkan.
+
 ### Batch BSR solves with a shared pattern
 
 Reuse one `device_coo_pattern` result for small systems with the same block

@@ -5551,6 +5551,46 @@ CPU、CUDA 和 Vulkan 使用一致的 f32 或 f64 数据和运算精度。Vulkan
 运行 `python -m taichi_forge.examples.graph.device_csr_matmul --arch cpu --archive observe.tcm`
 可导出从 COO 装配及稠密投影到两次乘法的计算链。按后端分别导出。用 `--eager` 替换归档选项可直接调用。
 
+### 共享 BSR 的逐分量 Dirichlet 条件
+
+`ti.linalg.device_bsr_batch_dirichlet` 和同名 `GraphBuilder` 方法沿用下节批量求解的参数，额外要求三个关键字数组。用 `fixed`（i32 向量）逐分量选择固定值 `prescribed`（1）或自由初值 `initial`（0，省略初值时从零开始）。`reaction` 输出支承反力。三者均为一维、每项 d 个分量、共 S×R 项，与 `x` 同序。给定值和反力与矩阵同精度。下例用示例模块分配三个槽，建表一次。第二帧改变首槽的固定方向、位移、刚度及载荷，末槽从全固定变为自由。
+
+```python
+import taichi_forge as ti
+from taichi_forge.examples.graph import device_bsr_dirichlet as ex
+
+ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
+a, (src, nnzb) = ex.buffers(2, 3)
+ex.coordinates(a)
+ex.record(a, (src, nnzb), "build")
+matrix = a["offsets"], a["columns"], a["blocks"]
+for second in (False, True):
+    ex.coefficients(a, second)
+    ti.linalg.device_bsr_batch_update(
+        a["values"], a["offsets"], a["columns"], a["targets"], a["built"],
+        a["blocks"], a["updated"], extent=src, pattern_extent=nnzb, ncols=2,
+        active=a["active"], upstream_status=a["prior"],
+    )
+    ti.linalg.device_bsr_batch_dirichlet(
+        *matrix, a["rhs"], a["x"], a["residual"], a["work"], a["limit"],
+        a["status"], a["iterations"], extent=nnzb, active=a["active"],
+        initial=a["initial"], fixed=a["fixed"], prescribed=a["prescribed"], reaction=a["reaction"],
+        upstream_status=a["updated"], preconditioner="block_jacobi",
+    )
+    ti.linalg.device_bsr_batch_matvec(
+        *matrix, a["x"], a["ax"], a["checked"], extent=nnzb,
+        active=a["active"], upstream_status=a["status"],
+    )
+    assert a["checked"].to_numpy().tolist() == [0, 0, 0]
+    print(a["x"].to_numpy()[:2], a["reaction"].to_numpy()[:2])
+```
+
+第一帧首槽的原矩阵有平移零模。固定第 0、3 分量后得到 `x ≈ (1,2,-1,-1)`，反力约为 `(11,0,0,-14)`。设 C 为固定集，F 为自由集。调用方须完整对称存储、包含对角块且保证 A_FF 正定。仅在 F 上运行 CG，或每次按当前自由对角主子块做 Cholesky 分解的块 Jacobi PCG。固定分量取本帧给定值 g。按实际存储的 x 重算，`residual` 只在 F 上写 b−Ax，`reaction` 只在 C 上写 Ax−b，其他位置清零。因此原方程满足 `Ax ≈ b - residual + reaction`。相对容差使用有效右端 h = b_F − A_FC g，初值和每步按 `||residual||₂ ≤ max(atol, rtol·||h||₂)` 判定。
+
+全固定的有效槽零步返回真实反力。无固定分量时可直接沿用下节求解器。状态 1 保留触限候选、自由残差和反力，传给乘法时该槽阻断。步数记录已完成的更新次数。状态 2–6 清这三项，含非法标记（2）、算术故障（3）、长度或容量错误（4）、上游失败（5）和停用（6）。工作区大小与下节相同，内容不保证保留。所有数组须连续且互不重叠，执行完成前保持存活且不得改写输入。只读共享表、矩阵、右端、初值和边界可在两次已完成的执行之间更新内容，改变坐标关系则须重新建表。
+
+`python -m taichi_forge.examples.graph.device_bsr_dirichlet --arch cuda --archive support.tcm` 重放同一绑定并导出 2×2 和 3×3 计划。用同源 Runtime 和同后端运行 `python tests/python/aot/solvers/aot_device_bsr_dirichlet_probe.py cuda support.tcm`。也可将两处后端同时改成 cpu 或 vulkan。示例采用 f32。f64 需要设备和导出目标支持相应精度，Vulkan 还要求 Int64 和 Float64 能力。
+
 ### 共享拓扑的批量 BSR 求解
 
 多个小系统具有相同的块坐标、贡献次序和有效长度时，可共享一次
