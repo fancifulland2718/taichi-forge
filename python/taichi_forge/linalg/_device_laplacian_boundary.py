@@ -7,15 +7,15 @@ BOUNDARY_PORTS = ("fixed", "prescribed", "conductance", "external", "exchange", 
 
 
 def boundary_actions(options, arithmetic, rhs, tmp, peak, total):
-    n, dtype = options.n, options.dtype
+    dtype = options.dtype
     nonfinite, invalid, product, add, _, _, accumulate, _, _ = arithmetic
 
     @ti.func
     def validate(
-        fixed: ti.template(), prescribed: ti.template(), conductance: ti.template(), external: ti.template(),
+        base, end, fixed: ti.template(), prescribed: ti.template(), conductance: ti.template(), external: ti.template(),
     ):
         code = 0
-        for i in range(n):
+        for i in range(base, end):
             if (fixed[i] != 0 and fixed[i] != 1) or conductance[i] < 0 or (
                 nonfinite(prescribed[i]) or nonfinite(conductance[i]) or nonfinite(external[i])
             ):
@@ -45,16 +45,16 @@ def boundary_actions(options, arithmetic, rhs, tmp, peak, total):
 
     @ti.func
     def conserve(
-        labels: ti.template(), w: ti.template(), exchange: ti.template(), reaction: ti.template(),
+        base, end, labels: ti.template(), w: ti.template(), exchange: ti.template(), reaction: ti.template(),
     ):
         # Postcondition after checking every free row, including each numerical pin.
         # Reuse reductions that CG no longer needs. Never combine different groups.
         bad = False
-        for i in range(n):
+        for i in range(base, end):
             w[tmp+i] = dtype(0.0)
             w[total+i] = dtype(0.0)
             w[peak+i] = dtype(0.0)
-        for i in range(n):
+        for i in range(base, end):
             g = labels[i]
             supply, lost = add(w[rhs+i], reaction[i])
             w[total+g], left = add(w[total+g], supply)
@@ -62,7 +62,7 @@ def boundary_actions(options, arithmetic, rhs, tmp, peak, total):
             scale = ti.max(ti.abs(w[rhs+i]), ti.abs(reaction[i]), ti.abs(exchange[i]))
             w[peak+g] = ti.max(w[peak+g], scale)
             bad = bad or lost or left or right
-        for g in range(n):
+        for g in range(base, end):
             if labels[g] == g:
                 scale = ti.max(w[peak+g], ti.abs(w[tmp+g]))
                 bound, lost = accumulate(dtype(options.atol), dtype(options.rtol), scale)

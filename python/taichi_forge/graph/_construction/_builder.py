@@ -871,6 +871,20 @@ class _GraphAssembly:
             )
         )
 
+    def device_laplacian_batch_solve(
+        self, src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+        *, counts, project=False, upstream_status=None, atol=0.0, rtol=1e-5, flux=None, balance=None, boundary=None,
+    ):
+        """Record linalg.device_laplacian_batch_solve with independent per-slot counts and status."""
+        from taichi_forge.graph._operators._device_laplacian_solve import DeviceLaplacianSolveNode
+
+        return self._append_native(
+            DeviceLaplacianSolveNode(
+                src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
+                counts, project, upstream_status, atol, rtol, flux, balance, boundary, batched=True,
+            )
+        )
+
     def device_laplacian_solve(
         self, src, dst, weights, b, x, removed, residual, labels, forest, workspace, limit, status, info,
         *, extent, project=False, upstream_status=None, atol=0.0, rtol=1e-5, flux=None, balance=None, boundary=None,

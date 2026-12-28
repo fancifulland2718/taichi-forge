@@ -25,7 +25,7 @@ class DeviceLaplacianSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     limit: ScalarNdarray
     status: ScalarNdarray
     info: ScalarNdarray
-    extent: DeviceExtent
+    extent: DeviceExtent | ScalarNdarray
     project: bool
     upstream_status: ScalarNdarray | None
     atol: float
@@ -33,6 +33,7 @@ class DeviceLaplacianSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
     flux: ScalarNdarray | None
     balance: ScalarNdarray | None
     boundary: tuple | None = None
+    batched: bool = False
 
     def materialize(self):
         return self.compile()
@@ -44,12 +45,13 @@ class DeviceLaplacianSolveNode(NativeGraphNode, FrozenNativeRecipeSource):
 
 class _Laplacian(RetainedDispatchExecutable):
     def __init__(self, source, arrays, dispatches, options):
+        self._kind = "device_laplacian_batch_solve" if options.slots else "device_laplacian_solve"
         super().__init__(
             source, arrays, dispatches,
             read_only=("src", "dst", "values", "b", "limit", "state", "upstream_status",
                        "fixed", "prescribed", "conductance", "external"),
-            resource_prefix="fixed_device_laplacian_solve_",
-            reason="retained_device_laplacian_solve",
+            resource_prefix=f"fixed_{self._kind}_",
+            reason=f"retained_{self._kind}",
         )
         self._options = options
 
@@ -63,8 +65,10 @@ class _Laplacian(RetainedDispatchExecutable):
             f"device-laplacian-solve:v1:{self._backend}:{o.dtype}:i32:{o.n}:{o.capacity}:"
             f"{o.project}:{o.atol.hex()}:{o.rtol.hex()}:{o.chained}:{o.flux}"
         )
+        if o.slots:
+            key += f":batch:{o.slots}"
         return key + ":mixed" if o.mixed else key
 
     @property
     def debug_info(self):
-        return {**vars(self._options), "kind": "device_laplacian_solve", "dtype": str(self._options.dtype)}
+        return {**vars(self._options), "kind": self._kind, "dtype": str(self._options.dtype)}
