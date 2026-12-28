@@ -243,6 +243,7 @@ from taichi_forge.graph._reporting._reports import (
     _empty_backend_stats,
     _execution_report,
 )
+from taichi_forge.graph._construction._disjoint import freeze_pairs, validate_pairs
 from taichi_forge.graph._construction._requirements import (
     _certify_graph_invocation_pair,
     _check_saved_graph_value,
@@ -469,6 +470,7 @@ class _GraphSpec:
         )
         return _GraphSpec(
             nodes,
+            declared_disjoint=self.declared_disjoint,
             graph_memory_sources=self._graph_memory_sources,
             graph_offload_fusion_sources=self._graph_offload_fusion_sources,
             graph_sparse_traversal_sources=self._graph_sparse_traversal_sources,
@@ -597,7 +599,9 @@ class _GraphSpec:
         graph_bounded_sources=(),
         graph_reduction_sources=(),
         graph_native_algorithm_sources=(),
+        declared_disjoint=(),
     ):
+        self.declared_disjoint = declared_disjoint
         source_nodes = tuple(nodes)
         structured_control_nodes = _prepare_structured_definition_tree(source_nodes)
         resource_requirements, self._image_aliases = _graph_resource_binding_requirements(source_nodes)
@@ -1974,6 +1978,8 @@ class _GraphSpec:
         validate_control_bindings=True,
         validate_observation_bindings=True,
     ):
+        if self.declared_disjoint:
+            validate_pairs(self.declared_disjoint, validation_args)
         if self._texture_binding_requirements:
             self._validate_texture_bindings(validation_args)
         if validate_observation_bindings:
@@ -2456,6 +2462,8 @@ class _GraphSpec:
         return (impl.runtime_generation(), impl.current_cfg().arch, id(runtime.prog))
 
     def compiled_graph(self):
+        if self.declared_disjoint:
+            raise TaichiRuntimeError("Declared disjoint pairs require Module.add_execution_plan()")
         if self.native_count or self.structured_control_count or self.observation_count:
             raise TaichiRuntimeError(
                 "Graphs containing native, observation, or structured-control nodes cannot "
@@ -2586,10 +2594,24 @@ class GraphBuilder(_GraphAssembly):
 
         return graph_builder_for_owners(owners, cls)
 
+    def require_disjoint(self, left, right):
+        """Require two recorded scalar ndarray ports to use disjoint storage.
+
+        Pass public ndarray Args or concrete arrays from dispatches or
+        retained kernels. Declare pairs independently before freeze/compile.
+        Rebinding checks actual storage before the graph runs. Export with
+        Module.add_execution_plan and name concrete arrays in source_bindings.
+        """
+        if self._component_capture is not None:
+            raise TaichiRuntimeError("require_disjoint needs a top-level GraphBuilder")
+        self._disjoint_requests.append((left, right))
+        return self
+
     def freeze(self):
         """Freeze this builder into an immutable semantic Graph definition."""
 
         self._flush_graph_builder()
+        declared_disjoint = freeze_pairs(self._nodes, self._disjoint_requests)
         if not self._nodes:
             compiled_graph = self._ensure_runtime_graph_builder().compile()
             spec = _GraphSpec(
@@ -2606,6 +2628,7 @@ class GraphBuilder(_GraphAssembly):
         else:
             spec = _GraphSpec(
                 self._nodes,
+                declared_disjoint=declared_disjoint,
                 aot_graph_builder=self._aot_graph_plan.snapshot(),
                 graph_memory_sources=tuple(self._graph_memory_sources),
                 graph_offload_fusion_sources=tuple(self._graph_offload_fusion_sources),
@@ -3127,6 +3150,7 @@ class Graph:
         )
         variant_spec = _GraphSpec(
             [variant_node],
+            declared_disjoint=self._spec.declared_disjoint,
             aot_graph_builder=self._spec._aot_graph_builder,
         )
         variant_space = variant_spec.executable_optimization_space

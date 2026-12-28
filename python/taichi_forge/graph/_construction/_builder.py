@@ -279,6 +279,7 @@ class _GraphAssembly:
         _component_capture=None,
     ):
         self._component_capture = _component_capture
+        self._disjoint_requests = []
         self._aot_graph_plan = _AOTGraphBuilderPlan()
         self._aot_plan_cursor = 0
         self._explicit_map_source_groups = _explicit_map_source_groups

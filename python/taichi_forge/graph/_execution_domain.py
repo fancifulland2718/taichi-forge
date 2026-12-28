@@ -314,6 +314,10 @@ def prepare_graph(graph, arguments, *, execution_domain, mutable_parameters=()):
         if any(isinstance(value, TorchVulkanView) for value in arguments.values()):
             raise ValueError("Torch Vulkan views cannot be prepared on an independent execution domain")
         spec._validate_runtime_arg_names(arguments, "Graph.prepare")
+        if spec.declared_disjoint:
+            from taichi_forge.graph._construction._disjoint import validate_pairs
+
+            validate_pairs(spec.declared_disjoint, arguments)
         context = _JitContext(graph, arguments)
         lower_frozen_graph(context, graph)
         plan = ExecutionPlan(

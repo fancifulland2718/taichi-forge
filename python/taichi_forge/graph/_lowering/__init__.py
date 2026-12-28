@@ -298,6 +298,12 @@ class GraphLoweringContext:
             self.private_bindings[name] = owner
         return captured
 
+    def declare_disjoint_pairs(self, spec):
+        if getattr(spec, "declared_disjoint", ()):
+            from taichi_forge.graph._construction._disjoint import export_pairs
+
+            export_pairs(spec, self)
+
     def declare_recipe_bindings(self, graph):
         """Resolve explicit reconstruction roles before generic state capture."""
         spec = graph._spec
@@ -516,6 +522,7 @@ class GraphLoweringContext:
                     for lease in spec.lifetime_leases
                 ):
                     raise TaichiRuntimeError("AOT retained subgraph has an unreconstructed binding validator")
+                self.declare_disjoint_pairs(spec)
                 self.binding_constraints.extend(export_constraints(spec, self.binding))
             finally:
                 self.reconstructed_derived_bindings = outer_derived
@@ -1105,6 +1112,7 @@ def lower_frozen_graph(context, graph, *, observations=None):
             observations.emit(context, node, _node)
         operation_ends.append(len(context.operations))
     context.source_arrays.validate_used(spec.runtime_arg_names)
+    context.declare_disjoint_pairs(spec)
     context.source_resources.validate_used()
     context.resource_inputs.validate_used()
     context.resolve_resource_aliases()

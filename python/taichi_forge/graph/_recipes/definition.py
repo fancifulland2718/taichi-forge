@@ -314,6 +314,9 @@ class GraphDefinition:
             "binding_abi": tuple(item.to_dict() for item in binding_abi),
             "provider_sources": provider_sources,
         }
+        if getattr(spec, "declared_disjoint", ()):
+            # Unlike optimizer-specific memory guards, these survive every recipe.
+            semantic_payload["declared_disjoint"] = tuple((a.key, b.key) for a, b in spec.declared_disjoint)
         semantic_payload_json = _canonical_json(semantic_payload)
         semantic_digest = hashlib.sha256(
             semantic_payload_json.encode("utf-8")
@@ -829,6 +832,7 @@ class GraphDefinition:
             "backend": self.backend,
             "compile_provenance": self.compile_provenance.to_dict(),
             "semantic_root": semantic["root"],
+            **({"declared_disjoint": semantic["declared_disjoint"]} if "declared_disjoint" in semantic else {}),
             "regions": tuple(region.to_dict() for region in self.regions),
             "sources": tuple(source.to_dict() for source in self.sources),
             "binding_abi": tuple(item.to_dict() for item in self.binding_abi),

@@ -786,6 +786,17 @@ class GraphMaterializationContext:
                     "GraphMaterializationProduct"
                 )
             scope.own_executor(product.executor, release=product.release)
+            # A provider can substitute a separately compiled whole Graph. Do
+            # not publish it under the original contract if a guard was lost.
+            required = getattr(self.definition._runtime_spec, "declared_disjoint", ())
+            if required:
+                actual = getattr(getattr(product.executor, "_spec", None), "declared_disjoint", ())
+                if actual != required:
+                    raise GraphMaterializationError(
+                        "Graph replacement must preserve declared disjoint pairs",
+                        recipe_id=recipe.recipe_id,
+                        phase="observe",
+                    )
             manifest = product.manifest
             if (
                 manifest.semantic_graph_id != self.definition.semantic_graph_id

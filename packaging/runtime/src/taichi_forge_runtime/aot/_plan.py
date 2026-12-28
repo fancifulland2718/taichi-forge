@@ -685,6 +685,9 @@ class ExecutionPlan:
 
         constraints = document.get("constraints", [])
         validate_constraints(constraints, self._retained_argument_names)
+        self._disjoint_names = frozenset(
+            name for rule in constraints if rule["kind"] == "disjoint" for name in (rule["left"], rule["right"])
+        )
         self._bounded_counts = frozenset(c["count"] for c in constraints if c["kind"] == "bounded_count")
         if self._bounded_counts and (
             resources or gradients
@@ -912,7 +915,14 @@ class ExecutionPlan:
                             raise TypeError("Bounded host count requires an i32 scalar")
                         value = value.value
                     value = host_count_i32(value)
-                argument = _argument(runtime, value, retained)
+                try:
+                    argument = _argument(runtime, value, retained)
+                except (ValueError, RuntimeError, TypeError) as exc:
+                    # Closed owners fail before native range validation. Identify
+                    # the affected port without changing native error codes.
+                    if name in self._disjoint_names and type(exc) in (ValueError, RuntimeError, TypeError):
+                        raise type(exc)(f"Invalid disjoint binding {name!r}: {exc}") from exc
+                    raise
                 if name in self._retained_argument_names:
                     owners.extend(retained)
                 if name in self._replay_argument_names:
