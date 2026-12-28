@@ -1,4 +1,4 @@
-"""Retained kernel dispatches with fixed scalar arrays and explicit access modes."""
+"""Retained kernel dispatches with fixed arrays and explicit access modes."""
 
 from itertools import combinations
 
@@ -26,7 +26,7 @@ class RetainedDispatchExecutable(NativeGraphExecutable):
         self._reason = reason
         builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
         ports = {
-            name: Arg(ArgKind.NDARRAY, name, array.dtype, ndim=len(array.shape))
+            name: Arg(ArgKind.NDARRAY, name, array.element_type, ndim=len(array.shape))
             for name, array in arrays.items()
         }
         self._command_count = len(dispatches)

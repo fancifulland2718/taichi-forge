@@ -6,15 +6,15 @@ from taichi_forge.algorithms._operations._device_gather import prepare_gather
 from taichi_forge.graph._native import NativeGraphNode
 from taichi_forge.graph._operators._retained_kernel import RetainedDispatchExecutable
 from taichi_forge.graph._recipes.deferred import FrozenNativeRecipeSource
-from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.lang._ndarray import Ndarray, ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 
 
 @dataclass(frozen=True)
 class DeviceGatherNode(NativeGraphNode, FrozenNativeRecipeSource):
-    sources: tuple[ScalarNdarray, ...]
+    sources: tuple[Ndarray, ...]
     indices: ScalarNdarray
-    outputs: tuple[ScalarNdarray, ...]
+    outputs: tuple[Ndarray, ...]
     output_extent: DeviceExtent
     status: ScalarNdarray
     source_extent: DeviceExtent
@@ -42,7 +42,7 @@ class _GatherExecutable(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         s = self._source
-        types = ",".join(str(column.dtype) for column in s.sources)
+        types = ",".join(str(column.element_type) for column in s.sources)
         return f"device-gather:v1:{self._backend}:{s.source_extent.capacity}:{s.index_extent.capacity}:{types}"
 
     @property
@@ -52,5 +52,5 @@ class _GatherExecutable(RetainedDispatchExecutable):
             kind="device_gather",
             source_capacity=s.source_extent.capacity,
             index_capacity=s.index_extent.capacity,
-            dtypes=tuple(str(column.dtype) for column in s.sources),
+            dtypes=tuple(str(column.element_type) for column in s.sources),
         )

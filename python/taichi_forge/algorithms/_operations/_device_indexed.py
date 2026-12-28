@@ -10,6 +10,22 @@ from taichi_forge.lang import impl
 from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
+from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
+
+
+def record_zero(dtype):
+    """Build a typed zero for an entire payload, including unsigned and wide components."""
+    axes = tuple(dtype.shape())
+    scalar = dtype.element_type() if axes else dtype
+
+    @ti.func
+    def zero():
+        if ti.static(len(axes) == 0):
+            return ti.cast(0, scalar)
+        else:
+            return ti.Matrix.zero(scalar, *axes)
+
+    return zero
 
 
 def columns(value):
@@ -48,14 +64,19 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
     dispatches = [(_validate_kernel(n, m, scatter_sum), tuple(arrays))]
     for i, (src, dst) in enumerate(zip(sources, outputs)):
         for name, array, size in ((f"src{i}", src, src_size), (f"dst{i}", dst, dst_size)):
-            if not isinstance(array, ScalarNdarray) or len(array.shape) != 1:
-                raise TypeError(f"{operation} {name} must be a one-dimensional scalar ndarray")
+            if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)) or len(array.shape) != 1:
+                raise TypeError(f"{operation} {name} must be a one-dimensional scalar, vector or matrix ndarray")
             array._check_runtime()
             if array.shape != (size,):
                 raise ValueError(f"{operation} {name} must have length {size}")
             arrays[name] = array
-        if src.dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64) or src.dtype != dst.dtype:
-            raise TypeError("Each column pair must share a 32- or 64-bit integer or floating dtype")
+        if src.dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64):
+            raise TypeError(f"{operation} src{i} requires a 32- or 64-bit integer or floating dtype")
+        if src.element_type != dst.element_type:
+            raise TypeError(
+                f"{operation} src{i} and dst{i} must have matching element types, "
+                f"got {src.element_type} and {dst.element_type}"
+            )
         if ti.cfg.arch == ti.vulkan and src.dtype in (ti.i64, ti.u64, ti.f64):
             caps = impl.get_runtime().prog.get_device_caps()
             if not caps.get("spirv_has_int64"):

@@ -1,9 +1,9 @@
-"""Gather scalar columns using two independently published device extents."""
+"""Gather records using two independently published device extents."""
 
 from functools import lru_cache
 
 import taichi_forge as ti
-from taichi_forge.algorithms._operations._device_indexed import columns, prepare_indexed
+from taichi_forge.algorithms._operations._device_indexed import columns, prepare_indexed, record_zero
 
 
 def prepare_gather(sources, indices, outputs, output_extent, status, source_extent, index_extent):
@@ -11,12 +11,14 @@ def prepare_gather(sources, indices, outputs, output_extent, status, source_exte
         sources, indices, outputs, output_extent, status, source_extent, index_extent, scatter_sum=False
     )
     for i, src in enumerate(sources):
-        dispatches.append((_copy_kernel(src.dtype), (f"src{i}", "indices", f"dst{i}", "output_state")))
+        dispatches.append((_copy_kernel(src.element_type), (f"src{i}", "indices", f"dst{i}", "output_state")))
     return dispatches, arrays
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=128)
 def _copy_kernel(dtype):
+    zero = record_zero(dtype)
+
     @ti.kernel
     def copy_column(
         source: ti.types.ndarray(dtype, 1),
@@ -28,17 +30,17 @@ def _copy_kernel(dtype):
             if j < ti.device_extent_count(output_state):
                 output[j] = source[indices[j]]
             else:
-                output[j] = ti.cast(0, dtype)
+                output[j] = zero()
 
     return copy_column
 
 
 def device_gather(values, indices, output, output_extent, status, *, source_extent, index_extent):
-    """Gather one column or matching sequences of scalar columns in index order.
+    """Gather one or more scalar, vector or matrix columns in index order.
 
-    Supply disjoint 1D ndarrays. All inputs have source_extent.capacity
-    elements. The i32 indices, each output and output_extent have the same
-    positive capacity as index_extent. The active indices may repeat and
+    Supply disjoint 1D ndarrays with matching element types per pair.
+    Source columns have source_extent.capacity records. The i32 indices,
+    outputs and output_extent have the same positive capacity as index_extent. The active indices may repeat and
     must each be below the current source count and nonnegative.
 
     status[0] is 0 for success, 1 for an invalid count or upstream overflow,
