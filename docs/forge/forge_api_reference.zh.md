@@ -4904,9 +4904,34 @@ CPU、CUDA、Vulkan 的查找只用 32 位整数。键使用完整有符号范�
 仅对命中条目按 `factors[slots[e]]` 赋权，再用同一张 CSR 和 edges 计算 JX 和独立载荷的 Jᵀy，
 逐级传入状态。权重可随提交改变，无需预读计数。详见[代价与边界](../../benchmarks/geometry_radius.md#integer-offset-lookup)。
 
+### 在 Graph 中重绑向量与矩阵数组
+
+程序持有的连续紧凑 ndarray 可以直接保留向量或矩阵元素。以两粒子计算为例，v、mid、dst 是
+一维 vec2 端口，C 是一维 mat2 端口，d 是已录入的两项 vec2 实数组。示例中两个 kernel
+都只处理前两项。下列代码省略了独立的帧计数器。
+
+```python
+builder.dispatch(affine, v, C, d, mid)
+builder.dispatch(consume, mid, dst)
+for arg in (v, C, mid, dst):
+    builder.require_shape(arg, minimum=(2,))
+builder.require_disjoint(v, mid).require_disjoint(mid, dst).require_disjoint(d, mid)
+graph = builder.compile()
+module.add_execution_plan("particles", graph, source_bindings={"offsets": d})
+```
+
+`minimum` 和 `exact` 只约束外层索引。元素的标量类型、向量长度和矩阵行列顺序必须匹配。
+独立 Runtime 用 `runtime.ndarray("f32", 5, element_shape=(2, 2))` 分配五项矩阵。
+同样大小的 vec4 无法替代 mat2。紧凑 vec3<i32> 每项占 12 字节，按 4 字节标量对齐。
+消费方用导出名 `offsets` 传入恰好两项的数组。mid 须与它分离。读完 v 才写 dst，两者可以共用。
+重绑用 `bound.update(args)`，独立端用同一计划再次 `prepare`，保留原调用即可切回。
+
+运行 `python -m taichi_forge.examples.graph.tensor_arrays --arch cuda --archive tensors.tcm`。
+其中二维网格读取左上角 2×3 个向量。行宽从 3 改为 4 时，第二行从第 5 项开始。
+
 ### 在 Graph 中声明数组形状
 
-在顶层 `GraphBuilder` 冻结前用 `require_shape` 指定普通派发所用标量 ndarray 符号参数的索引形状。
+在顶层 `GraphBuilder` 冻结前用 `require_shape` 指定普通派发所用 ndarray 符号参数的索引形状。
 每次在 `exact` 和 `minimum` 中选一个。以下端口均为图中已使用的一维 ndarray Arg。
 
 ```python
@@ -4921,7 +4946,7 @@ x 可用 65 项，y 可用 80 项。state 只能有 4 项。二维下界 `minimu
 各轴为非负 i32 整数，字节跨度须能表示。多次声明的下界逐轴取最大值，精确形状必须满足全部要求。
 未知端口、冲突要求和不支持的声明会失败。
 
-使用连续的标量 ndarray。直接运行、绑定、更新及独立 Runtime 准备会在整图写前拒绝不合格的尺寸。
+使用程序持有的连续紧凑 ndarray。直接运行、绑定、更新及独立 Runtime 准备会在整图写前拒绝不合格的尺寸。
 失败的更新保留原绑定。容量不改变工作量，也不保护未被 kernel 排除的尾部。例如计数上限 65 的图
 在计数为零时也要求完整容量，清理派发仍可写整个 y。需要分离存储时另用 `require_disjoint`。
 具名实数组和算子的原有要求仍生效。没有新声明的旧图保持原行为。
@@ -4934,7 +4959,7 @@ x 可用 65 项，y 可用 80 项。state 只能有 4 项。二维下界 `minimu
 
 在顶层 `GraphBuilder` 上用 `require_disjoint(left, right)` 声明一对端口。端口可为普通派发中的
 `ti.graph.Arg(ti.graph.ArgKind.NDARRAY, name, dtype, ndim=1)`，或传给派发和保留式 kernel 算子的
-实际标量 ndarray。可以跨节点声明。以下代码接在同一图的求解与汇总派发之后，两个符号参数或实数组
+实际标量、向量或矩阵 ndarray。可以跨节点声明。以下代码接在同一图的求解与汇总派发之后，两个符号参数或实数组
 分别指向反力与汇总结果。
 
 ```python
@@ -4946,7 +4971,7 @@ graph = builder.compile()
 仅约束指定的对和已有算子必需的对。A 和 B、B 和 C 分别互斥时，若读取 A 后才写 C，且没有其他
 限制，A 和 C 仍可共享。读写顺序由调用者保证。无声明时保持原行为。
 
-对连续标量数组检查实际存储范围，JIT 还支持程序所拥有的连续标量数组切片。绑定、更新或直接运行时
+对连续紧凑数组检查实际存储范围，JIT 还支持程序所拥有的连续标量数组切片。绑定、更新或直接运行时
 无法证明两端存储分离就拒绝整图。计划替换须保留声明。用 `Module.add_execution_plan` 导出，
 将实数组列入 `source_bindings={公开名: 数组}`。Runtime 的 `plan.prepare` 按导出后的名字检查，
 不需要消费方重写规则。按后端重导新计划，使用配套 Runtime。旧式 `add_graph` 不能表达该要求。

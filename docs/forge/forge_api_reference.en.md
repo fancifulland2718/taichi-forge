@@ -5968,6 +5968,35 @@ with independent query loads y. Chain statuses between operations.
 Change weights without reading the count or rebuilding the graph.
 See [cost and limits](../../benchmarks/geometry_radius.md#integer-offset-lookup).
 
+### Rebinding vector and matrix arrays in a Graph
+
+Program-owned, packed contiguous ndarrays can retain their vector and matrix element types.
+In this example v, mid and dst are one-dimensional vec2 ports, C holds mat2 elements and d is a
+concrete array of two offsets. Both kernels process two particles. The frame counter is omitted here.
+
+```python
+builder.dispatch(affine, v, C, d, mid)
+builder.dispatch(consume, mid, dst)
+for arg in (v, C, mid, dst):
+    builder.require_shape(arg, minimum=(2,))
+builder.require_disjoint(v, mid).require_disjoint(mid, dst).require_disjoint(d, mid)
+graph = builder.compile()
+module.add_execution_plan("particles", graph, source_bindings={"offsets": d})
+```
+
+`exact` and `minimum` constrain the outer axes only. Scalar type, vector length and matrix
+dimensions in order must agree with the recording. Use
+`runtime.ndarray("f32", 5, element_shape=(2, 2))` for five matrices in the standalone Runtime.
+A vec4 with the same byte count cannot replace a mat2. A packed three-component i32 element
+has a 12-byte stride and 4-byte scalar alignment. Supply exactly two entries under the exported
+name `offsets` and keep their storage separate from mid. The final output can reuse v after its
+last read. Use `bound.update(args)` for JIT. Prepare the same Runtime plan with new arrays and
+keep the original prepared call for reuse.
+
+Run `python -m taichi_forge.examples.graph.tensor_arrays --arch cuda --archive tensors.tcm`.
+The second graph reads the upper left 2×3 tile of vectors. With four columns the second row starts
+at the fifth element.
+
 ### Declaring array shapes in a Graph
 
 Call `require_shape` on the top-level `GraphBuilder` before freezing it. Use either `exact` or
@@ -5988,7 +6017,7 @@ Pass a nonempty tuple or list of nonnegative i32 integers with a representable b
 Repeated lower bounds combine by axis-wise maximum. An exact shape must satisfy every rule.
 Unresolved ports, incompatible requirements and unsupported declarations fail explicitly.
 
-Use contiguous scalar ndarrays. Direct execution, binding, updating and standalone Runtime
+Use program-owned packed contiguous ndarrays. Direct execution, binding, updating and standalone Runtime
 preparation reject invalid sizes before the first write. A failed update leaves the previous
 binding usable. Capacity does not set the work count or restrict kernel writes. Even for zero
 active entries, this batch requires full capacity and its clear dispatch writes the entire y.
@@ -6003,7 +6032,7 @@ The reaction kernel writes only the first 18 entries, preserving the final five 
 ### Requiring disjoint array storage in a Graph
 
 Call `require_disjoint(left, right)` on the top-level `GraphBuilder` before freezing it. Each port can
-be an ndarray Arg used by an ordinary dispatch, or an actual scalar ndarray used by a dispatch or
+be an ndarray Arg used by an ordinary dispatch, or a concrete scalar, vector or matrix ndarray used by a dispatch or
 retained kernel operator. The ports may occur in different nodes. For example, after recording the
 solver and a kernel summing its reactions into a separate array, declare the pair before compiling.
 
@@ -6017,7 +6046,7 @@ A/B and B/C still allows A and C to share storage when A is read before C is wri
 constraint applies. The caller is responsible for ordering. Operator requirements remain in force.
 Graphs without declarations keep their existing behavior.
 
-Use contiguous scalar ndarrays. JIT also accepts compact slices of program-owned scalar ndarrays.
+Use packed contiguous ndarrays. JIT also accepts compact slices of program-owned scalar ndarrays.
 Binding, updating or running a raw mapping fails before execution if the storage ranges cannot be
 proved disjoint. Replacement plans must preserve the declarations. Export with
 `Module.add_execution_plan` and name concrete arrays via `source_bindings={public_name: array}`.
