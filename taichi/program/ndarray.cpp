@@ -1,3 +1,4 @@
+#include <cmath>
 #include <numeric>
 
 #include "taichi/program/ndarray.h"
@@ -318,7 +319,20 @@ void Ndarray::write_uint(const std::vector<int> &i, uint64 val) {
 }
 
 void Ndarray::write_float(const std::vector<int> &i, float64 val) {
-  write(i, TypedConstant(get_element_data_type(), val));
+  const auto dtype = get_element_data_type();
+  if (dtype->is_primitive(PrimitiveTypeID::f32) && std::abs(val) < 0x1p-126) {
+    // Program enables flush-to-zero for arithmetic. A narrowing cast here
+    // would lose subnormal inputs before the device sees the stored bytes.
+    // Round in units of the f32 spacing below the normal range. A carry
+    // to 1 << 23 already encodes the smallest normal.
+    const auto units = std::nearbyint(val * 0x1p149);
+    TypedConstant stored(dtype);
+    stored.val_u32 = static_cast<uint32>(std::abs(units)) |
+                     (std::signbit(val) ? 0x80000000u : 0u);
+    write(i, stored);
+    return;
+  }
+  write(i, TypedConstant(dtype, val));
 }
 
 }  // namespace taichi::lang

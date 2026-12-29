@@ -54,6 +54,41 @@ def test_scalar_ndarray(dtype, shape):
     _test_scalar_ndarray(dtype, shape)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_f32_ndarray_scalar_storage_bits():
+    @ti.kernel
+    def stored_bits(x: ti.types.ndarray(ti.f32, 1)) -> ti.u32:
+        return ti.bit_cast(x[0], ti.u32)
+
+    x = ti.ndarray(ti.f32, 1)
+    step = 2.0**-149
+    for value, bits in (
+        (0.0, 0),
+        (step, 1),
+        (2.0**-130, 1 << 19),
+        (2.0**-126 - step, 0x007FFFFF),
+        (2.0**-126, 0x00800000),
+        (1.25, 0x3FA00000),
+        # Halfway cases round to even, including the carry into the normal range.
+        (0.5 * step, 0),
+        (1.5 * step, 2),
+        (2.5 * step, 2),
+        (2.0**-126 - 0.5 * step, 0x00800000),
+    ):
+        for sign in (0, 0x80000000):
+            expected = sign | bits
+            x.from_numpy(np.array([expected], np.uint32).view(np.float32))
+            assert stored_bits(x) == expected
+            rounded = bits * step if bits <= 0x00800000 else value
+            reference = -rounded if sign else rounded
+            assert x[0].hex() == reference.hex()
+            x[0] = 42.0
+            x[0] = -value if sign else value
+            assert stored_bits(x) == expected
+            assert x.to_numpy().view(np.uint32).item() == expected
+            assert x[0].hex() == reference.hex()
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_scalar_ndarray_f16_host_access():
     x = ti.ndarray(ti.f16, shape=(1,))

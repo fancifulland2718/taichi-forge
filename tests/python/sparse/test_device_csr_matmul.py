@@ -50,11 +50,12 @@ def test_csr_matmul_failures():
                 ("orders", 0, 0, 6), ("orders", 0, 3, 2), ("states", 0, -1, 4), ("states", 1, 1, 4),
                 ("row_offsets", 1, 3, 2), ("column_indices", 0, 2**31 - 1, 2),
                 ("x", (0, 1, 1), np.nan, 2), ("values", 0, np.inf, 2), ("values", 1, None, 3),
+                ("values", 1, 2.0**-130, 3),
                 ("x", (0, 0, 1), maximum, 3), ("values", 0, 1, 0),
             ):
                 old = args[key][index]
                 if value is None:
-                    # Scalar assignment can flush a subnormal before it reaches the kernel.
+                    # Keep the raw upload as an independent control for scalar assignment.
                     host = args[key].to_numpy()
                     host.view(np.uint32)[index] = 1 << 19  # f32 2**-130
                     args[key].from_numpy(host)

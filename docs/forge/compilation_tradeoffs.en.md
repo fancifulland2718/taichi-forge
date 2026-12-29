@@ -407,12 +407,16 @@ x.from_numpy(np.array([1 << 19], np.uint32).view(np.float32))
 print(x.to_numpy().view(np.uint32)[0])
 ```
 
-A small input check on CPU, CUDA and Vulkan read back 0 after scalar assignment
-and 524288 after the bit-preserving upload. This isolates the difference to input
-preparation or transfer. It does not identify the conversion step or establish a
-general backend rule. Use verified input bits to test solver guards. Changes to
-shared scalar conversion need separate compatibility checks. Repeat this probe
-when that path or the floating-point environment changes.
+Both lines should print 524288 (`0x00080000`) on the CPU, CUDA and Vulkan
+configurations tested. The first line used to print 0. With host flush-to-zero
+enabled, narrowing from `f64` to `f32` in `Ndarray::write_float` lost the value
+before transfer. For magnitudes below the smallest normal `f32`, scalar stores
+now round in units of `2**-149` and preserve the sign bit. They cannot recover
+a value already flushed to zero by the caller.
+
+Keep the raw upload as an independent control when testing numerical guards.
+Even with `fast_math` disabled, multiplication can still flush a subnormal
+to zero after a bit-preserving store.
 
 ## Measurement protocol
 
