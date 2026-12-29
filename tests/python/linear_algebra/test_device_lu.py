@@ -33,7 +33,9 @@ def test_device_lu_contract():
         with pytest.raises(TypeError, match="rhs"):
             solve(lu, perm, fs, ti.ndarray(ti.f64, (3, 3)), x, status)
         with pytest.raises(ValueError, match="rhs"):
-            solve(lu, perm, fs, ti.ndarray(ti.f32, 3), x, status)
+            solve(lu, perm, fs, ti.ndarray(ti.f32, 2), ti.ndarray(ti.f32, 2), status)
+        with pytest.raises(ValueError, match="same shape"):
+            solve(lu, perm, fs, ti.ndarray(ti.f32, 3), ti.ndarray(ti.f32, (3, 1)), status)
         for rhs, out in ((b, b), (lu, x), (b, lu)):
             with pytest.raises(ValueError, match="alias"):
                 solve(lu, perm, fs, rhs, out, status, transpose=True)
@@ -79,3 +81,34 @@ def test_device_lu_scalar_batch():
         ti.linalg.device_lu_solve(lu, perm, fs, rhs, out, status, transpose=transpose)
         assert status.to_numpy().tolist() == [0, -2, 0]
         np.testing.assert_allclose(out.to_numpy().ravel(), [-2, 0, 2], atol=1e-6)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_lu_vector_rhs():
+    # A row swap exercises the permutation on different sides for A and A.T.
+    matrix = np.array([[0, 2], [1, 3]], np.float32)
+    a, lu = (ti.ndarray(ti.f32, (2, 2)) for _ in range(2))
+    b, x = (ti.ndarray(ti.f32, 2) for _ in range(2))
+    perm = ti.ndarray(ti.i32, 2)
+    fs, status = (ti.ndarray(ti.i32, 1) for _ in range(2))
+    a.from_numpy(matrix)
+    b.from_numpy(np.array([4, 7], np.float32))
+    ti.linalg.device_lu_factor(a, lu, perm, fs)
+    for transpose, expected in ((False, [1, 2]), (True, [-2.5, 4])):
+        ti.linalg.device_lu_solve(lu, perm, fs, b, x, status, transpose=transpose)
+        assert status[0] == 0
+        np.testing.assert_allclose(x.to_numpy(), expected, atol=1e-6)
+
+    a, lu = (ti.ndarray(ti.f32, (3, 2, 2)) for _ in range(2))
+    b, x = (ti.ndarray(ti.f32, (3, 2)) for _ in range(2))
+    perm = ti.ndarray(ti.i32, (3, 2))
+    fs, status = (ti.ndarray(ti.i32, 3) for _ in range(2))
+    a.from_numpy(np.stack([matrix, np.zeros_like(matrix), matrix]))
+    b.from_numpy(np.array([[4, 7], [1, 1], [2, 5]], np.float32))
+    x.fill(42)
+    builder = ti.graph.GraphBuilder().device_lu_factor(a, lu, perm, fs)
+    builder.device_lu_solve(lu, perm, fs, b, x, status, transpose=True)
+    with closing(builder.compile()) as graph:
+        graph.run({})
+        np.testing.assert_array_equal(status.to_numpy(), [0, -2, 0])
+        np.testing.assert_allclose(x.to_numpy(), [[-2.5, 4], [0, 0], [-0.5, 2]], atol=1e-6)

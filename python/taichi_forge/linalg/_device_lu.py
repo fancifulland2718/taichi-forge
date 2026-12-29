@@ -4,7 +4,7 @@ from functools import lru_cache
 
 import taichi_forge as ti
 from taichi_forge.algorithms._operations._device_sparse import sparse_float_checks
-from taichi_forge.linalg._device_dense_factor import check_factor_arrays, matrix_index
+from taichi_forge.linalg._device_dense_factor import check_factor_arrays, matrix_index, rhs_layout
 
 
 def prepare_lu_factor(a, factor, perm, factor_status):
@@ -16,7 +16,7 @@ def prepare_lu_solve(factor, perm, factor_status, rhs, out, status, transpose):
     if not isinstance(transpose, bool):
         raise TypeError("transpose must be bool")
     arrays = dict(factor=factor, perm=perm, factor_status=factor_status, rhs=rhs, out=out, status=status)
-    return _solve_kernel(*check_factor_arrays(arrays, "LU"), rhs.shape[-1], transpose), arrays
+    return _solve_kernel(*check_factor_arrays(arrays, "LU"), rhs.shape, transpose), arrays
 
 
 def _helpers(dtype, batched):
@@ -108,9 +108,10 @@ def _factor_kernel(dtype, count, n, batched):
 
 
 @lru_cache(maxsize=128)
-def _solve_kernel(dtype, count, n, batched, columns, transpose):
+def _solve_kernel(dtype, count, n, batched, rhs_shape, transpose):
     matrix = ti.types.ndarray(dtype, 3 if batched else 2)
     permutation = ti.types.ndarray(ti.i32, 2 if batched else 1)
+    rhs_type, columns, rhs_at = rhs_layout(dtype, batched, rhs_shape)
     state = ti.types.ndarray(ti.i32, 1)
     at, pos, invalid, divisor = _helpers(dtype, batched)
 
@@ -130,7 +131,7 @@ def _solve_kernel(dtype, count, n, batched, columns, transpose):
             return factor[at(p, i, j)]
 
     @ti.kernel
-    def solve(factor: matrix, perm: permutation, factor_status: state, rhs: matrix, out: matrix, status: state):
+    def solve(factor: matrix, perm: permutation, factor_status: state, rhs: rhs_type, out: rhs_type, status: state):
         for p in range(count):
             code = 0
             if factor_status[p] != 0:
@@ -155,36 +156,36 @@ def _solve_kernel(dtype, count, n, batched, columns, transpose):
                     source = i
                     if ti.static(not transpose):
                         source = perm[pos(p, i)]
-                    x = rhs[at(p, source, c)]
+                    x = rhs[rhs_at(p, source, c)]
                     if invalid(x):
                         code = -1
                         break
                     for j in range(i):
-                        x = x - entry(factor, p, i, j) * out[at(p, row(perm, p, j), c)]
+                        x = x - entry(factor, p, i, j) * out[rhs_at(p, row(perm, p, j), c)]
                     if ti.static(transpose):
                         x = x / factor[at(p, i, i)]
                     if invalid(x):
                         code = -1
                         break
-                    out[at(p, row(perm, p, i), c)] = x
+                    out[rhs_at(p, row(perm, p, i), c)] = x
                 if code != 0:
                     break
                 for step in range(n):
                     i = n - 1 - step
                     dest = row(perm, p, i)
-                    x = out[at(p, dest, c)]
+                    x = out[rhs_at(p, dest, c)]
                     for j in range(i + 1, n):
-                        x = x - entry(factor, p, i, j) * out[at(p, row(perm, p, j), c)]
+                        x = x - entry(factor, p, i, j) * out[rhs_at(p, row(perm, p, j), c)]
                     if ti.static(not transpose):
                         x = x / factor[at(p, i, i)]
                     if invalid(x):
                         code = -1
                         break
-                    out[at(p, dest, c)] = x
+                    out[rhs_at(p, dest, c)] = x
             if code != 0:
                 for i in range(n):
                     for c in range(columns):
-                        out[at(p, i, c)] = dtype(0.0)
+                        out[rhs_at(p, i, c)] = dtype(0.0)
             status[p] = code
 
     return solve
@@ -208,7 +209,8 @@ def device_lu_factor(a, factor, perm, factor_status):
 def device_lu_solve(factor, perm, factor_status, rhs, out, status, *, transpose=False):
     """Solve A X = B or A.T X = B using the same read-only device LU result.
 
-    Use matching (N,R) or (P,N,R) float arrays with R >= 1 for rhs and out.
+    Supply matching rhs and out of the factor dtype. Use (N,) or (P,N) for
+    one vector per system, or (N,R) or (P,N,R) for R >= 1 columns.
     Keep all ports disjoint and alive until completion. Refactor if A changes.
     Each i32 status is 0 on success, -2 for unusable factors or permutation,
     -1 for invalid RHS or arithmetic failure. Failure clears all output columns

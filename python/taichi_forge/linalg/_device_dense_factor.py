@@ -13,8 +13,8 @@ from taichi_forge.lang.exception import TaichiRuntimeError
 def _layout(shape, width, rhs_shape=None):
     if len(shape) not in (2, 3) or shape[-1] != shape[-2]:
         raise ValueError("factor must have shape (N,N) or (P,N,N)")
-    if rhs_shape is not None and rhs_shape[:-1] != shape[:-1]:
-        raise ValueError("rhs must have shape (N,R) or (P,N,R) matching the factor")
+    if rhs_shape is not None and rhs_shape != shape[:-1] and rhs_shape[:-1] != shape[:-1]:
+        raise ValueError("rhs must have shape (N,), (N,R), (P,N) or (P,N,R) matching the factor")
     check_matrix_sizes(width, shape, rhs_shape)
     return shape[0] if len(shape) == 3 else 1
 
@@ -79,3 +79,19 @@ def matrix_index(batched):
             return ti.Vector([i, j])
 
     return at
+
+
+def rhs_layout(dtype, batched, shape):
+    """Use the original vector or matrix storage in the same substitution loop."""
+    array = ti.types.ndarray(dtype, len(shape))
+    if len(shape) == (3 if batched else 2):
+        return array, shape[-1], matrix_index(batched)
+
+    @ti.func
+    def at(p, i, c):
+        if ti.static(batched):
+            return ti.Vector([p, i])
+        else:
+            return ti.Vector([i])
+
+    return array, 1, at

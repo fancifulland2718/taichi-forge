@@ -22,6 +22,9 @@ def test_device_cholesky_contract():
     for shape in ((0, 0), (2,), (3, 2), (0, 1, 1), (1, 2, 2, 2)):
         with pytest.raises(ValueError):
             _layout(shape, 4)
+    for rhs_shape in ((3,), (2, 2), (1, 3), (2, 3, 0)):
+        with pytest.raises(ValueError):
+            _layout((2, 3, 3), 4, rhs_shape)
     a, l, b, x = (ti.ndarray(ti.f32, (3, 3)) for _ in range(4))
     fs, status = (ti.ndarray(ti.i32, (1,)) for _ in range(2))
     for buf in (a, l, b, x, fs, status):
@@ -92,3 +95,30 @@ def test_device_cholesky_bad_arithmetic():
     ti.linalg.device_cholesky_solve(l, fs, b, x, status)
     np.testing.assert_array_equal(status.to_numpy(), [0, -2, -2, -2, -2, -2, 0])
     np.testing.assert_array_equal(x.to_numpy().ravel(), [2, 0, 0, 0, 0, 0, 32])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_cholesky_vector_rhs():
+    matrix = np.array([[4, 2], [2, 5]], np.float32)
+    a, l = (ti.ndarray(ti.f32, (2, 2)) for _ in range(2))
+    b, x = (ti.ndarray(ti.f32, 2) for _ in range(2))
+    fs, status = (ti.ndarray(ti.i32, 1) for _ in range(2))
+    a.from_numpy(matrix)
+    ti.linalg.device_cholesky_factor(a, l, fs)
+    with closing(ti.graph.GraphBuilder().device_cholesky_solve(l, fs, b, x, status).compile()) as graph:
+        for rhs, expected in (([8, 12], [1, 2]), ([6, -1], [2, -1])):
+            b.from_numpy(np.array(rhs, np.float32))
+            graph.run({})
+            assert status[0] == 0
+            np.testing.assert_allclose(x.to_numpy(), expected, atol=1e-6)
+
+    a, l = (ti.ndarray(ti.f32, (3, 2, 2)) for _ in range(2))
+    b, x = (ti.ndarray(ti.f32, (3, 2)) for _ in range(2))
+    fs, status = (ti.ndarray(ti.i32, 3) for _ in range(2))
+    a.from_numpy(np.stack([matrix] * 3))
+    b.from_numpy(np.array([[8, 12], [1, np.inf], [6, -1]], np.float32))
+    x.fill(42)
+    ti.linalg.device_cholesky_factor(a, l, fs)
+    ti.linalg.device_cholesky_solve(l, fs, b, x, status)
+    np.testing.assert_array_equal(status.to_numpy(), [0, -1, 0])
+    np.testing.assert_allclose(x.to_numpy(), [[1, 2], [0, 0], [2, -1]], atol=1e-6)

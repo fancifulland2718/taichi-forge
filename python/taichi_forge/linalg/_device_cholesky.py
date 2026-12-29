@@ -4,7 +4,7 @@ from functools import lru_cache
 
 import taichi_forge as ti
 from taichi_forge.algorithms._operations._device_sparse import sparse_float_checks
-from taichi_forge.linalg._device_dense_factor import check_factor_arrays, matrix_index
+from taichi_forge.linalg._device_dense_factor import check_factor_arrays, matrix_index, rhs_layout
 
 
 def prepare_cholesky_factor(a, factor, factor_status):
@@ -14,7 +14,7 @@ def prepare_cholesky_factor(a, factor, factor_status):
 
 def prepare_cholesky_solve(factor, factor_status, rhs, out, status):
     arrays = dict(factor=factor, factor_status=factor_status, rhs=rhs, out=out, status=status)
-    return _solve_kernel(*check_factor_arrays(arrays, "Cholesky"), rhs.shape[-1]), arrays
+    return _solve_kernel(*check_factor_arrays(arrays, "Cholesky"), rhs.shape), arrays
 
 
 def _helpers(dtype, batched):
@@ -72,13 +72,14 @@ def _factor_kernel(dtype, count, n, batched):
 
 
 @lru_cache(maxsize=128)
-def _solve_kernel(dtype, count, n, batched, columns):
+def _solve_kernel(dtype, count, n, batched, rhs_shape):
     matrix = ti.types.ndarray(dtype, 3 if batched else 2)
+    rhs_type, columns, rhs_at = rhs_layout(dtype, batched, rhs_shape)
     state = ti.types.ndarray(ti.i32, 1)
     at, nonfinite, positive_normal = _helpers(dtype, batched)
 
     @ti.kernel
-    def solve(factor: matrix, factor_status: state, rhs: matrix, out: matrix, status: state):
+    def solve(factor: matrix, factor_status: state, rhs: rhs_type, out: rhs_type, status: state):
         for p in range(count):
             code = 0
             if factor_status[p] != 0:
@@ -97,22 +98,22 @@ def _solve_kernel(dtype, count, n, batched, columns):
                         i = step
                         x = dtype(0.0)
                         if step < n:
-                            x = rhs[at(p, i, c)]
+                            x = rhs[rhs_at(p, i, c)]
                             for k in range(i):
-                                x = x - factor[at(p, i, k)] * out[at(p, k, c)]
+                                x = x - factor[at(p, i, k)] * out[rhs_at(p, k, c)]
                         else:
                             i = 2 * n - step - 1
-                            x = out[at(p, i, c)]
+                            x = out[rhs_at(p, i, c)]
                             for k in range(i + 1, n):
-                                x = x - factor[at(p, k, i)] * out[at(p, k, c)]
+                                x = x - factor[at(p, k, i)] * out[rhs_at(p, k, c)]
                         x = x / factor[at(p, i, i)]
                         if nonfinite(x):
                             code = -1
-                        out[at(p, i, c)] = x
+                        out[rhs_at(p, i, c)] = x
             if code != 0:
                 for i in range(n):
                     for c in range(columns):
-                        out[at(p, i, c)] = dtype(0.0)
+                        out[rhs_at(p, i, c)] = dtype(0.0)
             status[p] = code
 
     return solve
@@ -134,7 +135,8 @@ def device_cholesky_factor(a, factor, factor_status):
 def device_cholesky_solve(factor, factor_status, rhs, out, status):
     """Solve A X = B using a completed device_cholesky_factor result.
 
-    Supply (N,R) or (P,N,R) RHS and output of the factor dtype, R >= 1.
+    Supply matching rhs and out of the factor dtype. Use (N,) or (P,N) for
+    one vector per system, or (N,R) or (P,N,R) for R >= 1 columns.
     Keep all arrays separate and alive until completion. Preserve the factor
     and factor_status together for new RHS values. Refactor after changing A.
     A separate i32 status per system reports 0 for success, -2 for a failed
