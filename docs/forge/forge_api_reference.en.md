@@ -1728,7 +1728,7 @@ ti.linalg.device_lu_solve(*lu, c, y, t_status, transpose=True)
 ```
 
 - Use (N,N) or (P,N,N) for `a` and `factor`, (N,) or (P,N) for i32 `perm`, and (N,R) or
-  (P,N,R) for each RHS and its solution. Use R = 1 for a single column. Status arrays are i32
+  (P,N,R) for each RHS and its solution. A single RHS and its output can also use (N,) or (P,N). Status arrays are i32
   of length P (one for a single system). Dimensions must be positive. Each array is limited to
   2³¹−1 bytes. Use f32 or f64 throughout. Vulkan f64 requires Float64 and Int64, including
   both capability declarations at AOT export.
@@ -1787,10 +1787,10 @@ for value in (8, 12):
 | Storage | Single system | Independent batch |
 | --- | --- | --- |
 | A and L | (N,N) | (P,N,N) |
-| B and X | (N,R) | (P,N,R) |
+| B and X (same shape) | (N,) or (N,R) | (P,N) or (P,N,R) |
 | Two distinct i32 status arrays | (1,) | (P,) |
 
-Use positive dimensions and one column per right-hand side. Keep R=1 for one column.
+Use positive dimensions and one column per right-hand side. A single vector may retain R=1.
 Use separate compact scalar ndarrays for every argument. Choose one dtype, f32 or f64,
 for all matrices, right-hand sides, results and arithmetic. Vulkan f64 requires both
 `shaderFloat64` and `shaderInt64`. Each array must fit in 2³¹−1 bytes and within device limits.
@@ -3032,10 +3032,16 @@ Name the fixed arrays and extent states in `source_bindings`. Run
 then pass `cpu transfer.tcm` to the [Runtime consumer](../../tests/python/aot/algorithms/aot_device_scatter_sum_probe.py).
 Export separate archives for CUDA and Vulkan.
 
+The ordinary `ti.algorithms.device_scatter_min` and `device_scatter_max` take the
+same arguments as `device_scatter_sum` for one or more scalar columns. Empty
+active targets receive NaN for floats or the integer upper bound for min and
+lower bound for max. Numbers precede NaNs and negative zero sorts below positive
+zero. Padding and failed frames receive zeros.
+
 ### Reduce mutable device segments and locate extrema
 
 Use `ti.algorithms.device_segmented_reduce` or `builder.device_segmented_reduce`
-with the same arguments on CPU, CUDA or Vulkan. Each invocation reads the
+for scalar sum, min and max on CPU, CUDA or Vulkan. Each invocation reads the
 current device length and boundaries. Output length fixes the number of groups.
 
 ```python
@@ -3049,7 +3055,13 @@ ti.algorithms.device_segmented_reduce(
 )
 ```
 
-Use disjoint 1D scalar arrays within each reduction. The input length equals the
+Ordinary calls also support `op="mean"` (f32/f64 ordered sum divided by length)
+and `op="sum_sq"` (square and accumulate in the input dtype with integer wrap).
+Empty or failed segments receive NaN for mean and zero for sum of squares.
+Neither accepts indices. Ordinary sum also accepts matching vector or matrix
+records. It adds components in input order and zeros empty or failed segments.
+
+Use disjoint 1D scalar arrays for scalar reductions. The input length equals the
 positive capacity. Input and output share an i32, u32, i64, u64, f32 or f64
 dtype. Capacity and the number of groups plus one must each fit i32. On Vulkan,
 64-bit integers need shaderInt64 and f64 arrays need both shaderInt64 and
@@ -5826,11 +5838,32 @@ Run the [standalone probe](../../tests/python/aot/solvers/aot_device_bsr_matvec_
 with `cuda blocks.tcm` in an environment with only the matching Runtime installed.
 Export separately for cpu or vulkan. Name every retained array and extent state in `source_bindings`.
 
+### Value transforms and residuals on mutable CSR rows
+
+The following extensions apply to ordinary calls. Forward `device_csr_matvec`
+accepts `alpha=1.0, beta=0.0` for `out = alpha * (J @ x) + beta * out`.
+Use zero or coefficients that round to finite normal values in the input dtype.
+Zero beta ignores old output. Zero alpha still checks the product.
+`device_csr_residual(*csr, x, rhs, out, status, extent=nnz)` writes `rhs - J @ x`
+directly, preserving the separate RHS without allocating a product array.
+
+Pass offsets, columns and values as `csr`. Use disjoint outputs. The following
+calls accept optional `upstream_status` and use the product status codes below.
+Failures clear all output. Updated values reuse the structure and have zero padding.
+
+- `device_csr_diagonal(*csr, out, status, extent=nnz)` extracts a square diagonal,
+  summing duplicates in storage order and writing zero for missing entries.
+- `device_csr_add_diagonal(*csr, delta, out, status, extent=nnz)` adds each increment to
+  the first stored diagonal of its row. Missing slots for nonzero increments give status 6.
+- `device_csr_scale(*csr, out, status, extent=nnz, row_scale=u, column_scale=v)` applies row
+  then column factors. Provide at least one. The column count defaults to the column scale
+  length or the row count. Pass `cols` for row-only scaling of a rectangular matrix.
+
 ### Products with mutable CSR rows
 
 Use `ti.linalg.device_csr_matvec` for Jv and
 `ti.linalg.device_csr_transpose_matvec` for Jᵀλ on CPU, CUDA and Vulkan.
-Both also accept the same arguments as methods of `ti.graph.GraphBuilder`.
+The basic products are also available as methods of `ti.graph.GraphBuilder`.
 They read the device arrays on every call or replay. Use the existing
 `SparsePattern.csr` path for fixed, sorted, unique patterns.
 
@@ -6461,7 +6494,11 @@ for the dense-group worst case.
 
 ### Grouped radius neighbors on device
 
-Use `ti.geometry.device_radius` or `GraphBuilder.device_radius` with
+Ordinary `ti.geometry.device_radius` accepts an optional disjoint f64 vector
+`squared_distances` of neighbor capacity. Each edge receives its squared center
+distance in CSR order. Unused slots and failed frames receive positive infinity.
+This preserves the original membership and ordering. Both the ordinary call and
+`GraphBuilder.device_radius` accept
 `(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`.
 Each call rebuilds the nonperiodic CSR. Keep disjoint compact scalar ndarrays
 alive and unchanged while in flight. The plan fixes N > 0, D = 2 or 3, positive

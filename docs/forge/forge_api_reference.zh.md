@@ -1394,7 +1394,7 @@ ti.linalg.device_lu_solve(*lu, c, y, t_status, transpose=True)
 ```
 
 - `a`、`factor` 为 (N,N) 或 (P,N,N)。`perm` 为 i32 的 (N,) 或 (P,N)。
-  各组右端和解为 (N,R) 或 (P,N,R)，单列取 R = 1。状态各为长度 P 的 i32，单系统取 1。
+  右端和解同形。单向量可用 (N,) 或 (P,N)，多列用 (N,R) 或 (P,N,R)，含 R = 1。状态各为长度 P 的 i32，单系统取 1。
   所有维度为正，单数组最多 2³¹−1 字节。浮点数组统一用 f32 或 f64。
   Vulkan f64 需要 Float64 和 Int64，AOT 导出时也须声明这两项能力。
 - `a` 保持不变。按当前列剩余元素绝对值最大者选主元，并列取当前行号最小者。
@@ -1444,10 +1444,10 @@ for value in (8, 12):
 | 数据 | 单系统 | 独立批次 |
 | --- | --- | --- |
 | A 和 L | (N,N) | (P,N,N) |
-| B 和 X | (N,R) | (P,N,R) |
+| B 和 X（同形） | (N,) 或 (N,R) | (P,N) 或 (P,N,R) |
 | 两个独立的 i32 状态数组 | (1,) | (P,) |
 
-维度均为正。每列一个右端，单列保留 R=1。各参数使用分离的紧凑标量 ndarray。
+维度均为正。每列一个右端，单向量也可保留 R=1。各参数使用分离的紧凑标量 ndarray。
 矩阵、右端、结果和中间运算统一为 f32 或 f64。Vulkan f64 需要 `shaderFloat64` 和 `shaderInt64`。
 每个数组最多 2³¹−1 字节，还须满足设备资源限制。每个系统由一个线程顺序处理，
 分解 O(PN³)，求解 O(PN²R)。前代复用输出存储，无额外工作区。适合小系统，
@@ -2503,10 +2503,15 @@ m 改为 4 时整批拒绝，n 增至 5 后第四条速度为 −3。
 再将 `cpu transfer.tcm` 传给[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_scatter_sum_probe.py)。
 CUDA 和 Vulkan 分别用对应后端导出与重放。
 
+普通调用 `ti.algorithms.device_scatter_min` 和 `device_scatter_max` 使用与
+`device_scatter_sum` 相同的参数，支持单列或多列标量。空目标的浮点结果为 NaN，
+整数最小值归约取类型上界，最大值归约取下界。有数值时忽略 NaN，负零小于正零。
+非活动尾部和失败帧全部清零。
+
 ### 用设备端可变边界归约并定位极值
 
 普通入口 `ti.algorithms.device_segmented_reduce` 与
-`builder.device_segmented_reduce` 接受相同参数。CPU、CUDA 和 Vulkan 都能直接
+`builder.device_segmented_reduce` 共享标量 sum、min、max。CPU、CUDA 和 Vulkan 都能直接
 使用上游写入的长度和分段边界。每次调用读取当前数据，组数由输出长度固定。
 
 ```python
@@ -2520,7 +2525,12 @@ ti.algorithms.device_segmented_reduce(
 )
 ```
 
-每次归约使用互不重叠的一维标量数组。输入长度与正容量一致，输入与输出同为
+普通调用还支持 `op="mean"`（f32/f64，按顺序求和后除以段长）和 `op="sum_sq"`
+（在输入精度下逐项平方并累加，整数按位宽回绕）。空段和失败帧的均值为 NaN，
+平方和为零。这两项不接收 `indices`。`op="sum"` 还接受元素类型和形状相同的向量或
+矩阵记录，逐分量相加，空段和失败帧清零。各段可独立执行，段内保持输入顺序。
+
+标量归约使用互不重叠的一维标量数组。输入长度与正容量一致，输入与输出同为
 i32、u32、i64、u64、f32 或 f64。容量、组数加一均须能用 i32 表示。
 Vulkan 的 64 位整数需要 shaderInt64，f64 数组还需要 shaderFloat64。
 导出 f64 图时在 `ti.aot.Module(caps=["spirv_has_int64", "spirv_has_float64"])`
@@ -4796,7 +4806,22 @@ print(a["z"].to_numpy())
 
 CPU、CUDA 和 Vulkan 上用 `ti.linalg.device_csr_matvec` 计算 Jv，
 用 `ti.linalg.device_csr_transpose_matvec` 计算 Jᵀλ。
-`ti.graph.GraphBuilder` 提供同名同参数方法，每次调用或重放读取设备上的当前内容。
+`ti.graph.GraphBuilder` 提供同名的基本乘法，每次调用或重放读取设备上的当前内容。
+
+以下扩展用于普通调用。正向 `device_csr_matvec` 还接受 `alpha=1.0, beta=0.0`，
+计算 `out = alpha * (J @ x) + beta * out`。系数须为零或可舍入到输入类型的有限正规数。
+beta 为零时不读旧输出。alpha 为零仍检查乘积。`device_csr_residual(*csr, x, rhs, out, status, extent=nnz)`
+直接计算 `rhs - J @ x`，保留独立的 rhs，不写中间乘积数组。
+
+`csr` 为行偏移、列号和值。以下普通入口使用相同的状态码和可选 `upstream_status`，
+输出与输入分离，失败时全输出清零。变换后的值复用原行偏移和列号，非活动尾部清零。
+
+- `device_csr_diagonal(*csr, out, status, extent=nnz)` 提取方阵对角。缺项为零，重复项按存储顺序相加。
+- `device_csr_add_diagonal(*csr, delta, out, status, extent=nnz)` 将每行增量加到第一个对角槽。
+  非零增量缺少对应槽时返回 6，不插入新列。
+- `device_csr_scale(*csr, out, status, extent=nnz, row_scale=u, column_scale=v)` 先乘行系数，再乘列系数。
+  至少传一侧。列数默认取列系数长度，只有行系数时默认方阵，矩形需传 `cols`。
+
 拓扑固定、行内列号有序且唯一时仍可用 `SparsePattern.csr`。
 
 ```python
@@ -5314,7 +5339,9 @@ CPU、CUDA 和 Vulkan 要求 f64 与 i64。Vulkan AOT 须声明 `spirv_has_float
 
 ### 设备端分组半径查邻
 
-`ti.geometry.device_radius` 和 `GraphBuilder.device_radius` 的参数均为
+普通调用 `ti.geometry.device_radius` 可传 `squared_distances`，使用独立的 f64 一维数组，
+长度为邻居容量。每条边按原邻接顺序写入中心距平方。未用槽位及失败帧填正无穷。
+半径判定和排序保持不变。普通入口与 `GraphBuilder.device_radius` 的共用参数为
 `(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`。
 每次执行都从当前数据重建非周期 CSR。计划固定点数 N > 0、维度 D 为 2 或 3、正边容量 C、截断半径与筛选选项。
 使用互不重叠的紧凑标量 ndarray，单个数组字节数须在有符号 32 位范围内。执行期间保持资源存活，外部不得改写。
