@@ -209,25 +209,32 @@ TypedConstant Ndarray::read(const std::vector<int> &I) const {
   prog_->synchronize();
   size_t index = flatten_index(total_shape_, I);
   size_t size = data_type_size(get_element_data_type());
-  taichi::lang::Device::AllocParams alloc_params;
-  alloc_params.host_write = false;
-  alloc_params.host_read = true;
-  alloc_params.size = size;
-  alloc_params.usage = AllocUsage::Storage;
-  auto [staging_buf_, res] =
-      this->ndarray_alloc_.device->allocate_memory_unique(alloc_params);
-  TI_ASSERT(res == RhiResult::success);
-  staging_buf_->device->memcpy_internal(
-      staging_buf_->get_ptr(),
-      this->ndarray_alloc_.get_ptr(/*offset=*/index * size), size);
-
-  char *device_arr_ptr{nullptr};
-  TI_ASSERT(staging_buf_->device->map(
-                *staging_buf_, (void **)&device_arr_ptr) == RhiResult::success);
-
   TypedConstant data(get_element_data_type());
-  std::memcpy(&data.value_bits, device_arr_ptr, size);
-  staging_buf_->device->unmap(*staging_buf_);
+  if (prog_->compile_config().arch == Arch::cuda) {
+    auto src = ndarray_alloc_.get_ptr(index * size);
+    void *dst = &data.value_bits;
+    const auto res = src.device->readback_data(&src, &dst, &size);
+    TI_ERROR_IF(res != RhiResult::success, "CUDA ndarray read failed: {}", res);
+  } else {
+    taichi::lang::Device::AllocParams alloc_params;
+    alloc_params.host_write = false;
+    alloc_params.host_read = true;
+    alloc_params.size = size;
+    alloc_params.usage = AllocUsage::Storage;
+    auto [staging_buf_, res] =
+        this->ndarray_alloc_.device->allocate_memory_unique(alloc_params);
+    TI_ASSERT(res == RhiResult::success);
+    staging_buf_->device->memcpy_internal(
+        staging_buf_->get_ptr(),
+        this->ndarray_alloc_.get_ptr(/*offset=*/index * size), size);
+
+    void *device_arr_ptr{nullptr};
+    TI_ASSERT(staging_buf_->device->map(*staging_buf_, &device_arr_ptr) ==
+              RhiResult::success);
+
+    std::memcpy(&data.value_bits, device_arr_ptr, size);
+    staging_buf_->device->unmap(*staging_buf_);
+  }
 
   if (get_element_data_type()->is_primitive(PrimitiveTypeID::f16)) {
     float float32 = fp16_ieee_to_fp32_value(data.val_u16);
@@ -263,6 +270,17 @@ void Ndarray::write_element(const std::vector<int> &indices,
 void Ndarray::write_bytes(std::size_t offset,
                           const void *data,
                           std::size_t bytes) const {
+  if (prog_->compile_config().arch == Arch::cuda) {
+    // Order the host overwrite after pending work on all execution domains.
+    // CUDA upload_data waits for its own copy, including pageable sources.
+    prog_->synchronize();
+    auto dst = ndarray_alloc_.get_ptr(offset);
+    const auto res = dst.device->upload_data(&dst, &data, &bytes);
+    TI_ERROR_IF(res != RhiResult::success, "CUDA ndarray write failed: {}",
+                res);
+    return;
+  }
+
   taichi::lang::Device::AllocParams alloc_params;
   alloc_params.host_write = true;
   alloc_params.host_read = false;

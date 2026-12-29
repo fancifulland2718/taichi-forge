@@ -89,6 +89,33 @@ def test_f32_ndarray_scalar_storage_bits():
             assert x[0].hex() == reference.hex()
 
 
+@test_utils.test(arch=ti.cuda)
+def test_cuda_ndarray_element_access_without_device_staging():
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.f32, 1)):
+        for i in x:
+            x[i] += 1.0
+
+    x = ti.ndarray(ti.f32, 4)
+    x.from_numpy(np.arange(4, dtype=np.float32))
+    increment(x)
+    assert x[2] == 3.0
+
+    # A host overwrite must follow the pending kernel and precede the next one.
+    increment(x)
+    x[1] = -3.5
+    increment(x)
+    assert x[1] == -2.5
+    np.testing.assert_array_equal(x.to_numpy(), [3.0, -2.5, 5.0, 6.0])
+
+    # Count allocations instead of imposing a device-specific timing limit.
+    before = _ti_core.get_device_memory_pool_stats()["allocate_count"]
+    for i in range(4):
+        x[i] = 0.25 * i
+        assert x[i] == 0.25 * i
+    assert _ti_core.get_device_memory_pool_stats()["allocate_count"] == before
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
 def test_scalar_ndarray_f16_host_access():
     x = ti.ndarray(ti.f16, shape=(1,))
