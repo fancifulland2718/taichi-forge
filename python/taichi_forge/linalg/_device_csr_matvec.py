@@ -8,10 +8,12 @@ from taichi_forge.algorithms._operations._device_sparse import check_record_arra
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
+from taichi_forge.linalg._device_matmul import _coefficient
 
 
 def prepare_csr_matvec(
-    row_offsets, column_indices, values, x, out, status, extent, upstream_status, *, transpose, blocked=False
+    row_offsets, column_indices, values, x, out, status, extent, upstream_status, *, transpose, blocked=False,
+    alpha=1.0, beta=0.0, rhs=None,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR products do not support automatic differentiation")
@@ -30,6 +32,8 @@ def prepare_csr_matvec(
     )
     if upstream_status is not None:
         arrays["upstream_status"] = upstream_status
+    if rhs is not None:
+        arrays["rhs"] = rhs
     block_shape = ()
     if blocked:
         if not isinstance(values, MatrixNdarray) or values.dtype not in (ti.f32, ti.f64):
@@ -41,7 +45,7 @@ def prepare_csr_matvec(
         if min(block_shape) <= 0 or ((x.n, out.n) if transpose else (out.n, x.n)) != block_shape:
             raise ValueError("Vector widths must match the positive block shape and product direction")
     else:
-        dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "x", "out"})
+        dtype = check_sparse_arrays(arrays, arrays.keys() - {"values", "x", "out", "rhs"})
     capacity = extent.capacity
     if capacity <= 0 or values.shape != (capacity,) or column_indices.shape != (capacity,):
         raise ValueError("column_indices and values must match the positive extent capacity")
@@ -54,34 +58,178 @@ def prepare_csr_matvec(
         raise ValueError("The column dimension must be positive and fit in i32")
     if status.shape != (1,) or (upstream_status is not None and upstream_status.shape != (1,)):
         raise ValueError("Each status must have length one")
-    kernel = _product_kernel(rows, cols, capacity, dtype, transpose, upstream_status is not None, block_shape)
+    if rhs is not None and rhs.shape != (rows,):
+        raise ValueError("rhs must have one entry per row")
+    chained = upstream_status is not None
+    # Amortize the extra device dispatch over enough independently owned rows.
+    parallel = rows >= 128 and ti.cfg.arch in (ti.cuda, ti.vulkan)
+    plain = type(alpha) is float and type(beta) is float and alpha == 1.0 and beta == 0.0
+    if blocked or transpose or (plain and rhs is None and not parallel):
+        kernel = _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape)
+    else:
+        kernel = _forward_kernel(dtype, chained, not plain, rhs is not None, parallel)
+        if not plain:
+            # Vary weights without compiling a new kernel for each step.
+            if not chained:
+                arrays["upstream_status"] = extent.state
+            arrays["alpha"] = _coefficient("alpha", alpha, dtype)
+            arrays["beta"] = _coefficient("beta", beta, dtype)
     return kernel, arrays
 
 
-def _csr_index_check(rows, cols, capacity):
+@ti.func
+def _check_csr_prefix(
+    offsets: ti.template(), columns: ti.template(), state: ti.template(),
+    upstream: ti.i32, rows: ti.i32, cols: ti.i32, capacity: ti.i32,
+):
     """Validate the full active prefix before any indirect vector access."""
+    size = ti.device_extent_count(state)
+    error = 0
+    if upstream != 0:
+        error = 5
+    elif size < 0 or size > capacity or ti.device_extent_overflowed(state):
+        error = 1
+    elif offsets[0] != 0 or offsets[rows] != size:
+        error = 2
+    else:
+        for r in range(rows):
+            if offsets[r] < 0 or offsets[r] > offsets[r + 1] or offsets[r + 1] > size:
+                error = 2
+        if error == 0:
+            for i in range(size):
+                if columns[i] < 0 or columns[i] >= cols:
+                    error = 3
+    return error
 
+
+def _csr_index_check(rows, cols, capacity):
     @ti.func
     def check(offsets: ti.template(), columns: ti.template(), state: ti.template(), upstream: ti.i32):
-        size = ti.device_extent_count(state)
-        error = 0
-        if upstream != 0:
-            error = 5
-        elif size < 0 or size > capacity or ti.device_extent_overflowed(state):
-            error = 1
-        elif offsets[0] != 0 or offsets[rows] != size:
-            error = 2
-        else:
-            for r in range(rows):
-                if offsets[r] < 0 or offsets[r] > offsets[r + 1] or offsets[r + 1] > size:
-                    error = 2
-            if error == 0:
-                for i in range(size):
-                    if columns[i] < 0 or columns[i] >= cols:
-                        error = 3
-        return error
+        return _check_csr_prefix(offsets, columns, state, upstream, rows, cols, capacity)
 
     return check
+
+
+@lru_cache(maxsize=128)
+def _forward_kernel(dtype, chained, weighted, residual, parallel):
+    index = ti.types.ndarray(ti.i32, 1)
+    vector = ti.types.ndarray(dtype, 1)
+    nonfinite, _ = sparse_float_checks(dtype)
+
+    @ti.func
+    def forward(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), x: ti.template(),
+        out: ti.template(), rhs: ti.template(), r, alpha, beta,
+    ):
+        # One store per row. Preserve the input order, including repeated columns.
+        dot = dtype(0.0)
+        bad = False
+        for i in range(offsets[r], offsets[r + 1]):
+            a, b = values[i], x[columns[i]]
+            product = a * b
+            dot = dot + product
+            if nonfinite(a) or nonfinite(b) or nonfinite(product) or nonfinite(dot):
+                bad = True
+                break
+        if ti.static(residual):
+            base = rhs[r]
+            dot = base - dot
+            bad = bad or nonfinite(base)
+        elif ti.static(weighted):
+            dot = alpha * dot
+            bad = bad or nonfinite(dot)
+            if beta != 0.0:
+                base = out[r]
+                scaled = beta * base
+                dot = dot + scaled
+                bad = bad or nonfinite(base) or nonfinite(scaled)
+        out[r] = dot
+        return bad or nonfinite(dot)
+
+    @ti.func
+    def run(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), x: ti.template(),
+        out: ti.template(), status: ti.template(), state: ti.template(), upstream: ti.template(), rhs: ti.template(),
+        alpha, beta,
+    ):
+        # Shape-independent specialization for changing systems and right-hand sides.
+        rows = out.shape[0]
+        for _ in range(1):
+            prior = 0
+            if ti.static(chained):
+                prior = upstream[0]
+            error = _check_csr_prefix(offsets, columns, state, prior, rows, x.shape[0], values.shape[0])
+            if ti.static(not parallel):
+                if error == 0:
+                    for r in range(rows):
+                        if forward(offsets, columns, values, x, out, rhs, r, alpha, beta):
+                            error = 4
+                            break
+                if error != 0:
+                    for r in range(rows):
+                        out[r] = dtype(0.0)
+            status[0] = error
+
+        if ti.static(parallel):
+            # Preserve validation before any indirect load. Only error reporting
+            # needs an atomic operation; each row owns its output.
+            valid = status[0] == 0
+            for r in range(rows):
+                if valid:
+                    if forward(offsets, columns, values, x, out, rhs, r, alpha, beta):
+                        ti.atomic_max(status[0], 4)
+            if status[0] != 0:
+                for r in range(rows):
+                    out[r] = dtype(0.0)
+
+    # The unused argument in each specialization reuses a bound array.
+    if weighted:
+        @ti.kernel
+        def affine(
+            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            status: index, state: index, upstream: index, alpha: dtype, beta: dtype,
+        ):
+            run(offsets, columns, values, x, out, status, state, upstream, out, alpha, beta)
+
+        return affine
+
+    if residual and chained:
+        @ti.kernel
+        def subtract_after(
+            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            status: index, state: index, upstream: index, rhs: vector,
+        ):
+            run(offsets, columns, values, x, out, status, state, upstream, rhs, 1.0, 0.0)
+
+        return subtract_after
+
+    if residual:
+        @ti.kernel
+        def subtract(
+            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            status: index, state: index, rhs: vector,
+        ):
+            run(offsets, columns, values, x, out, status, state, state, rhs, 1.0, 0.0)
+
+        return subtract
+
+    if chained:
+        @ti.kernel
+        def after(
+            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            status: index, state: index, upstream: index,
+        ):
+            run(offsets, columns, values, x, out, status, state, upstream, out, 1.0, 0.0)
+
+        return after
+
+    @ti.kernel
+    def multiply(
+        offsets: index, columns: index, values: vector, x: vector, out: vector, status: index, state: index,
+    ):
+        run(offsets, columns, values, x, out, status, state, state, out, 1.0, 0.0)
+
+    return multiply
 
 
 @lru_cache(maxsize=128)
@@ -204,8 +352,13 @@ def _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape
     return standalone
 
 
-def device_csr_matvec(row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None):
-    """Overwrite out with J x using the current device CSR prefix.
+def device_csr_matvec(
+    row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None, alpha=1.0, beta=0.0,
+):
+    """Compute out = alpha * (J x) + beta * out from the current CSR prefix.
+
+    Coefficients must be zero or round to finite normal values of the operand dtype.
+    A zero beta ignores previous output. A zero alpha still checks the product.
 
     Use disjoint rank-one arrays. Row offsets (including the terminal count),
     column indices and one-element statuses are i32. Coefficients, x and out
@@ -219,7 +372,22 @@ def device_csr_matvec(row_offsets, column_indices, values, x, out, status, *, ex
     product or sum, and 5 for a nonzero optional upstream_status[0].
     """
     kernel, arrays = prepare_csr_matvec(
-        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=False
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=False,
+        alpha=alpha, beta=beta,
+    )
+    kernel(*arrays.values())
+
+
+def device_csr_residual(row_offsets, column_indices, values, x, rhs, out, status, *, extent, upstream_status=None):
+    """Write rhs - J x without storing the intermediate product.
+
+    Use device_csr_matvec layouts and status codes. The disjoint, read-only
+    rhs must have the same length and dtype as out. Failures clear out.
+    """
+    if rhs is None:
+        raise TypeError("rhs must be a one-dimensional scalar ndarray")
+    kernel, arrays = prepare_csr_matvec(
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=False, rhs=rhs
     )
     kernel(*arrays.values())
 

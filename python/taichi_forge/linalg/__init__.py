@@ -15,8 +15,10 @@ from taichi_forge.linalg._device_csr_matvec import (
     device_bsr_matvec,
     device_bsr_transpose_matvec,
     device_csr_matvec,
+    device_csr_residual,
     device_csr_transpose_matvec,
 )
+from taichi_forge.linalg._device_csr_transform import device_csr_add_diagonal, device_csr_diagonal, device_csr_scale
 from taichi_forge.linalg._device_bsr_to_csr import device_bsr_to_csr
 from taichi_forge.linalg._device_coo_pattern import device_coo_pattern, device_coo_update
 from taichi_forge.linalg._device_coo_to_csr import device_coo_batch_to_csr, device_coo_to_csr, device_coo_to_bsr
