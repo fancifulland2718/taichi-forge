@@ -28,9 +28,12 @@ def test_device_radius_bounds_and_aliases():
         dict(radius=float("nan")), dict(radius=0), dict(closed=1), dict(workspace=ti.ndarray(ti.i32, 9)),
         dict(radii=ti.ndarray(ti.f64, 2)), dict(positions=ti.ndarray(ti.f32, (2, 4))),
         dict(extent=ti.DeviceExtent(2**29)),
+        dict(squared_distances=ti.ndarray(ti.f32, 2)), dict(squared_distances=ti.ndarray(ti.f64, 1)),
     ):
         with pytest.raises((ValueError, TypeError)):
             ti.geometry.device_radius(**dict(args, **replacement))
+    with pytest.raises(ValueError, match="byte range"):
+        ti.geometry.device_radius(**dict(args, extent=ti.DeviceExtent(2**28)), squared_distances=ti.ndarray(ti.f64, 2))
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)
@@ -122,3 +125,53 @@ def test_radius_prefix_layouts():
         assert args["status"][0] == 4 and args["extent"].state[1] == 1
         assert args["offsets"].to_numpy().tolist() == [0] * 4
         assert query.state.to_numpy().tolist() == list(bad)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_device_radius_squared_distances():
+    a = inputs()
+    a["groups"].fill(0)
+    a["sources"].from_numpy(np.array([1, -1], np.int32))
+    d2 = ti.ndarray(ti.f64, 2)
+    for x in (0.1, 0.0, 1.0, 1.5, np.inf, 0.5):
+        positions = np.array([[0, 0], [x, 0]], np.float32)
+        a["positions"].from_numpy(positions)
+        ti.geometry.device_radius(**a)
+        plain = {k: a[k].to_numpy() for k in ("offsets", "neighbors", "status")}
+        ti.geometry.device_radius(**a, squared_distances=d2)
+        for k, expected in plain.items():
+            np.testing.assert_array_equal(a[k].to_numpy(), expected)
+        expected = float(positions[1, 0]) ** 2 if x <= 1 else np.inf
+        np.testing.assert_array_equal(d2.to_numpy(), [expected, expected])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_device_radius_rectangular_distances():
+    a = inputs()
+    q = ti.ndarray(ti.f32, (2, 2)), ti.ndarray(ti.i32, 2), ti.ndarray(ti.i32, 2)
+    rows = ti.DeviceExtent(2)
+    workspace = ti.geometry.device_radius_workspace_size(2, 2, query_capacity=2)
+    d2 = ti.ndarray(ti.f64, 2)
+    a.update(query=q, query_extent=rows, workspace=ti.ndarray(ti.i32, workspace), squared_distances=d2,
+             radii=ti.ndarray(ti.f32, 2), query_radii=ti.ndarray(ti.f32, 2))
+    a["positions"].from_numpy(np.array([[0.25, 0.5], [0, 0]], np.float32))
+    a["groups"].fill(0)
+    a["sources"].from_numpy(np.array([1, -1], np.int32))
+    a["radii"].fill(0.5)
+    a["query_radii"].fill(0.5)
+    q[0].from_numpy(np.array([[0, 0], [0.75, 0.25]], np.float32))
+    q[1].fill(0)
+    q[2].from_numpy(np.array([0, 1], np.int32))
+
+    # The first row's farthest edge is first. Adding a second row overflows.
+    for count, code in ((1, 0), (2, 3), (1, 0)):
+        rows.set(count)
+        ti.geometry.device_radius(**a)
+        assert a["status"][0] == code
+        assert a["neighbors"].to_numpy().tolist() == ([-1, -1] if code else [0, 1])
+        np.testing.assert_array_equal(d2.to_numpy(), [np.inf, np.inf] if code else [0.3125, 0])
+    a["query_radii"].fill(0)
+    ti.geometry.device_radius(**a)
+    assert a["status"][0] == 0
+    assert a["neighbors"].to_numpy().tolist() == [1, -1]
+    np.testing.assert_array_equal(d2.to_numpy(), [0, np.inf])

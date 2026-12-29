@@ -43,7 +43,7 @@ def device_radius_workspace_size(n, dim, *, query_capacity=None):
 
 def prepare_radius(
     positions, groups, sources, offsets, neighbors, status, workspace, extent, radius, radii, closed, unordered,
-    source_extent, query, query_extent, query_radii, upstream_status,
+    source_extent, query, query_extent, query_radii, upstream_status, squared_distances=None,
 ):
     if not isinstance(closed, bool) or not isinstance(unordered, bool):
         raise TypeError("closed and unordered must be bools")
@@ -59,7 +59,10 @@ def prepare_radius(
     arrays, n, dim, rows = point_arrays(
         positions, groups, sources, offsets, neighbors, status, workspace, extent, source_extent,
         query, query_extent, upstream_status, device_radius_workspace_size,
+        edge_bytes=8 if squared_distances is not None else 4,
     )
+    if squared_distances is not None:
+        bind_array(arrays, "squared_distances", squared_distances, ti.f64, (extent.capacity,))
     if radii is not None:
         bind_array(arrays, "radii", radii, ti.f32, (n,))
     if query_radii is not None:
@@ -68,7 +71,8 @@ def prepare_radius(
         n, dim, extent.capacity, float(np.float32(radius)), radii is not None, closed, unordered,
         rows, query is not None, source_extent is not None, query_extent is not None, upstream_status is not None,
     )
-    return _dispatches(options), arrays, options
+    plain, with_distances = _dispatches(options)
+    return (plain if squared_distances is None else with_distances), arrays, options
 
 
 @lru_cache(maxsize=64)
@@ -80,6 +84,7 @@ def _dispatches(o):
     points = ti.types.ndarray(ti.f32, 2)
     sizes = ti.types.ndarray(ti.f32, 1) if o.spheres else points
     vector = ti.types.ndarray(ti.i32, 1)
+    distances = ti.types.ndarray(ti.f64, 1)
 
     bucket, register = point_directory(span)
     counts, input_status = point_counts(o)
@@ -129,10 +134,12 @@ def _dispatches(o):
                     w[h] = i
             status[0] = code
 
-    def make_visit(write):
-        @ti.kernel
-        def visit(x: points, g: vector, ids: vector, r: sizes, q: points, qg: vector, qr: sizes,
-                  ss: vector, qs: vector, w: vector, status: vector, offsets: vector, neighbors: vector):
+    def make_visit(write, emit_distances=False):
+        @ti.func
+        def visit_rows(x: ti.template(), g: ti.template(), ids: ti.template(), r: ti.template(),
+                       q: ti.template(), qg: ti.template(), qr: ti.template(), ss: ti.template(), qs: ti.template(),
+                       w: ti.template(), status: ti.template(), offsets: ti.template(), neighbors: ti.template(),
+                       d2: ti.template()):
             for i in range(o.rows):
                 ns, nq = counts(ss, qs)
                 if ti.static(not write):
@@ -154,19 +161,42 @@ def _dispatches(o):
                                 ri, rj = ti.f64(o.radius), ti.f64(0.0)
                                 if ti.static(o.spheres):
                                     ri, rj = ti.cast(qr[i], ti.f64), ti.cast(r[j], ti.f64)
-                                hit, bad = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / width), o.closed)
+                                hit, bad, distance2 = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / width), o.closed)
                                 unresolved |= bad
                                 if hit:
                                     if ti.static(write):
                                         start, end = offsets[i], offsets[i + 1]
                                         if 0 <= start <= end <= o.capacity and count < end - start:
                                             neighbors[start + count] = j
+                                            if ti.static(emit_distances):
+                                                d2[start + count] = distance2
                                     count += 1
                             j = w[2 * span + j]
                     if ti.static(not write):
                         offsets[i + 1] = -1 if unresolved else count
 
+        if emit_distances:
+            @ti.kernel
+            def visit_d2(x: points, g: vector, ids: vector, r: sizes, q: points, qg: vector, qr: sizes,
+                         ss: vector, qs: vector, w: vector, status: vector, offsets: vector, neighbors: vector,
+                         d2: distances):
+                visit_rows(x, g, ids, r, q, qg, qr, ss, qs, w, status, offsets, neighbors, d2)
+
+            return visit_d2
+
+        @ti.kernel
+        def visit(x: points, g: vector, ids: vector, r: sizes, q: points, qg: vector, qr: sizes,
+                  ss: vector, qs: vector, w: vector, status: vector, offsets: vector, neighbors: vector):
+            visit_rows(x, g, ids, r, q, qg, qr, ss, qs, w, status, offsets, neighbors, neighbors)
+
         return visit
+
+    @ti.kernel
+    def clear_tail_d2(neighbors: vector, d2: distances, state: vector):
+        for i in range(o.capacity):
+            if i >= state[0]:
+                neighbors[i] = -1
+                d2[i] = ti.cast(ti.math.inf, ti.f64)
 
     @ti.kernel
     def clear_tail(neighbors: vector, state: vector):
@@ -184,16 +214,20 @@ def _dispatches(o):
     scratch = ("workspace", "status")
     inputs = source + query + active + chain + scratch
     rows = source + (query[0], query[1], query[3]) + active + scratch + ("offsets", "neighbors")
-    return (
-        (build, inputs), (make_visit(False), rows), (prefix, ("offsets", "state", "status")),
-        (make_visit(True), rows), (clear_tail, ("neighbors", "state")),
+    # Both variants share the count pass and exact same acceptance predicate.
+    common = ((build, inputs), (make_visit(False), rows), (prefix, ("offsets", "state", "status")))
+    plain = common + ((make_visit(True), rows), (clear_tail, ("neighbors", "state")))
+    with_distances = common + (
+        (make_visit(True, emit_distances=True), rows + ("squared_distances",)),
+        (clear_tail_d2, ("neighbors", "squared_distances", "state")),
     )
+    return plain, with_distances
 
 
 def device_radius(
     positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius,
     radii=None, closed=True, unordered=False, source_extent=None, query=None, query_extent=None,
-    query_radii=None, upstream_status=None,
+    query_radii=None, upstream_status=None, squared_distances=None,
 ):
     """Replace a grouped, nonperiodic CSR in input row space on the current device.
 
@@ -203,13 +237,16 @@ def device_radius(
     source_extent restricts the source prefix. For a rectangular table pass
     query=(positions, groups, sources), optionally query_extent and query_radii.
     IDs are local to each group in each set. Cross-set edges include equal IDs.
+    Optional squared_distances is a disjoint f64 array of neighbor capacity.
+    It receives squared center distances in CSR order and +inf in unused
+    slots (all slots on failure). It does not change membership or ordering.
     Status 1 means invalid input, 2 unresolved boundary, 3 insufficient capacity,
     4 invalid point extent and 5 upstream failure.
     Any failure publishes an empty, flagged extent. A new call rebuilds from scratch.
     """
     dispatches, arrays, _ = prepare_radius(
         positions, groups, sources, offsets, neighbors, status, workspace, extent, radius, radii, closed, unordered,
-        source_extent, query, query_extent, query_radii, upstream_status,
+        source_extent, query, query_extent, query_radii, upstream_status, squared_distances,
     )
     for kernel, ports in dispatches:
         kernel(*(arrays[name] for name in ports))

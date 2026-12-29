@@ -52,7 +52,7 @@ def _compare_radius(a, b, ri, rj, scale, closed):
             unresolved = 1
         else:
             yes = ti.cast(total < limit * limit or (closed and total == limit * limit), ti.i32)
-    return yes, unresolved
+    return yes, unresolved, d
 
 
 @ti.data_oriented
@@ -271,7 +271,7 @@ class RadiusIndex:
             eligible = self.source[i] < self.source[j]
         if self.group[i] == self.group[j] and eligible:
             a, b = ti.cast(self.x[i], ti.f64), ti.cast(self.x[j], ti.f64)
-            yes, unresolved = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / self.width), self.closed)
+            yes, unresolved, _ = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / self.width), self.closed)
             if unresolved:
                 ti.atomic_max(self.status[None], 2)
         return yes
