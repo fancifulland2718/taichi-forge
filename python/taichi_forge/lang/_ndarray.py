@@ -536,6 +536,17 @@ class Ndarray:
         )
 
     @python_scope
+    def _copy_to_numpy(self, arr):
+        runtime = impl.get_runtime()
+        arch = impl.current_cfg().arch
+        if arch == _ti_core.Arch.vulkan and arr.nbytes:
+            runtime.sync(_readback=(self.arr, arr))
+            return
+        if arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan):
+            runtime.sync()
+        runtime.prog.copy_ndarray_to_host(self.arr, arr)
+
+    @python_scope
     def _ndarray_to_numpy(self):
         """Converts ndarray to a numpy array.
 
@@ -545,9 +556,7 @@ class Ndarray:
         self._check_runtime()
         arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
         if self._can_fast_host_copy(arr):
-            if _native_bulk_copy_needs_sync():
-                impl.get_runtime().sync()
-            impl.get_runtime().prog.copy_ndarray_to_host(self.arr, arr)
+            self._copy_to_numpy(arr)
             return arr
 
         from taichi_forge._kernels import ndarray_to_ext_arr  # pylint: disable=C0415
@@ -566,9 +575,7 @@ class Ndarray:
         self._check_runtime()
         arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
         if self._can_fast_host_copy(arr):
-            if _native_bulk_copy_needs_sync():
-                impl.get_runtime().sync()
-            impl.get_runtime().prog.copy_ndarray_to_host(self.arr, arr)
+            self._copy_to_numpy(arr)
             return arr
 
         from taichi_forge._kernels import ndarray_matrix_to_ext_arr  # pylint: disable=C0415

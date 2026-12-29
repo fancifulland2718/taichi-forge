@@ -1286,6 +1286,39 @@ def test_contiguous_fill_covers_uneven_chunks():
 
 
 @test_utils.test(arch=ti.vulkan)
+def test_ndarray_readback_shares_pending_submission():
+    @ti.kernel
+    def increment(x: ti.types.ndarray(ti.i32, 1)):
+        for i in x:
+            x[i] += i
+
+    x = ti.ndarray(ti.i32, 4096)
+    y = ti.ndarray(ti.i32, 4096)
+    v = ti.Vector.ndarray(2, ti.f32, 4096)
+    prog = impl.get_runtime().prog
+    stats = prog._debug_vulkan_queue_submission_stats
+    x.fill(0)
+    increment(x)
+    ti.sync()
+
+    def check(produce, array, expected):
+        before = stats()["queue_submit_calls"]
+        produce()
+        start = prog._runtime_statistics_snapshot()
+        result = array.to_numpy()
+        end = prog._runtime_statistics_snapshot()
+        assert stats()["queue_submit_calls"] - before == 1
+        assert end["synchronization"]["program_syncs"] - start["synchronization"]["program_syncs"] == 1
+        assert end["transfer"]["device_to_host_bytes"] - start["transfer"]["device_to_host_bytes"] == result.nbytes
+        np.testing.assert_array_equal(result, expected)
+
+    check(lambda: x.fill(7), x, 7)
+    check(lambda: increment(x), x, 7 + np.arange(4096))
+    check(lambda: y.copy_from(x), y, 7 + np.arange(4096))
+    check(lambda: v.fill(1.25), v, 1.25)
+
+
+@test_utils.test(arch=ti.vulkan)
 def test_ndarray_64bit_fill_partial_last_copy():
     for n in (1, 128, 129, 128 * 33 + 1, (1 << 20) + 1):
         arr = ti.ndarray(ti.u64, shape=n)

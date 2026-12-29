@@ -1160,20 +1160,22 @@ class PyTaichi:
         finally:
             lock.release()
 
-    def sync(self):
-        if not _sync_diagnostics_enabled:
-            self.materialize()
-            self.prog.synchronize()
-            self.clear_runtime_submission_owners()
-            return
-        start = time.perf_counter()
+    def sync(self, *, _readback=None):
+        start = time.perf_counter() if _sync_diagnostics_enabled else None
         try:
             self.materialize()
-            self.prog.synchronize()
+            if _readback is None:
+                self.prog.synchronize()
+            else:
+                # A nonempty snapshot synchronizes the Program inside the
+                # submission lock, allowing the producer and copy to share it.
+                src, dst = _readback
+                self.prog.copy_ndarrays_to_host([src], [dst], snapshot=True)
             self.clear_runtime_submission_owners()
         finally:
-            _sync_diagnostics["count"] += 1
-            _sync_diagnostics["total_ms"] += (time.perf_counter() - start) * 1000.0
+            if start is not None:
+                _sync_diagnostics["count"] += 1
+                _sync_diagnostics["total_ms"] += (time.perf_counter() - start) * 1000.0
 
 
 _runtime_generation = 0

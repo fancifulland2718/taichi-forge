@@ -219,6 +219,31 @@ void cpu_dense_field_copy_task(void *raw_ctx,
                 ctx->src + i * ctx->src_stride, ctx->item_bytes);
   }
 }
+
+void enqueue_vulkan_readback(
+    Program *program,
+    std::vector<std::pair<DevicePtr, std::size_t>> ranges,
+    DeviceAllocation target,
+    std::size_t bytes) {
+  program->enqueue_compute_op_lambda(
+      [ranges = std::move(ranges), target, bytes](Device *, CommandList *cmd) {
+        cmd->memory_barrier();
+        std::size_t offset = 0;
+        for (const auto &[source, size] : ranges) {
+          if (size)
+            cmd->buffer_copy(target.get_ptr(offset), source, size);
+          offset += size;
+        }
+        // Complete transfer reads before a later dispatch overwrites a source.
+        cmd->memory_barrier();
+        cmd->buffer_transition(
+            target.get_ptr(), bytes,
+            {BufferBarrierStage::Transfer, BufferBarrierAccess::TransferWrite,
+             BufferBarrierStage::Host, BufferBarrierAccess::HostRead});
+      },
+      {});
+}
+
 }  // namespace
 
 uint64 Program::fetch_result_uint64(int i) {
@@ -303,23 +328,7 @@ RuntimeCompletion Program::submit_vulkan_readback(
   TI_ERROR_IF(bytes != capacity || !bytes, "Readback staging size mismatch");
   const auto target = staging->ndarray_alloc_;
   pin_ndarray_launch_leases(leases);
-  enqueue_compute_op_lambda(
-      [ranges = std::move(ranges), target, bytes](Device *, CommandList *cmd) {
-        cmd->memory_barrier();
-        std::size_t offset = 0;
-        for (const auto &[source, size] : ranges) {
-          if (size)
-            cmd->buffer_copy(target.get_ptr(offset), source, size);
-          offset += size;
-        }
-        // Complete transfer reads before a later dispatch overwrites a source.
-        cmd->memory_barrier();
-        cmd->buffer_transition(
-            target.get_ptr(), bytes,
-            {BufferBarrierStage::Transfer, BufferBarrierAccess::TransferWrite,
-             BufferBarrierStage::Host, BufferBarrierAccess::HostRead});
-      },
-      {});
+  enqueue_vulkan_readback(this, std::move(ranges), target, bytes);
   mark_runtime_submission_pending();
   return record_runtime_completion();
 }
@@ -722,6 +731,40 @@ void Program::copy_ndarrays_to_host(const Ndarray *const *srcs,
   if (total_bytes == 0) {
     return;
   }
+#ifdef TI_WITH_VULKAN
+  // A synchronous single-array snapshot can end the producer's command
+  // list with the transfer. Never capture temporary staging in a replay or
+  // read across independent execution domains before they have drained.
+  if (snapshot && count == 1 && compile_config().arch == Arch::vulkan &&
+      !vulkan_execution_domains_ && !vulkan_native_command_recording_context &&
+      has_pending_gfx_command_list()) {
+    ensure_runtime_submission_allowed("Vulkan ndarray readback");
+    auto *device = program_impl_->get_compute_device();
+    auto [staging, result] = device->allocate_memory_unique(
+        {total_bytes, /*host_write=*/false, /*host_read=*/true,
+         /*export_sharing=*/false, AllocUsage::None});
+    // On allocation pressure, drain the producer and use the regular path.
+    TI_ERROR_IF(result != RhiResult::success &&
+                    result != RhiResult::out_of_memory,
+                "Vulkan ndarray readback allocation failed: {}", result);
+    if (result == RhiResult::success) {
+      ScopedRuntimeTransferStatistics transfer_statistics(
+          this, RuntimeTransferKind::kDeviceToHost, total_bytes);
+      enqueue_vulkan_readback(
+          this, {{srcs[0]->ndarray_alloc_.get_ptr(), total_bytes}}, *staging,
+          total_bytes);
+      mark_runtime_submission_pending();
+      synchronize();
+      void *mapped = nullptr;
+      const auto status = device->map(*staging, &mapped);
+      TI_ERROR_IF(status != RhiResult::success || !mapped,
+                  "Vulkan ndarray readback mapping failed: {}", status);
+      std::memcpy(dsts[0], mapped, total_bytes);
+      device->unmap(*staging);
+      return;
+    }
+  }
+#endif
   // Keep completion and every read in the same submission critical section.
   // A Python-side synchronize followed by separate copies permits another
   // thread to submit a state update between arrays in one exported snapshot.
