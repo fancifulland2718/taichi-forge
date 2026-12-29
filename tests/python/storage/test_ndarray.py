@@ -89,8 +89,8 @@ def test_f32_ndarray_scalar_storage_bits():
             assert x[0].hex() == reference.hex()
 
 
-@test_utils.test(arch=ti.cuda)
-def test_cuda_ndarray_element_access_without_device_staging():
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_ndarray_element_access_order_and_cost():
     @ti.kernel
     def increment(x: ti.types.ndarray(ti.f32, 1)):
         for i in x:
@@ -108,12 +108,22 @@ def test_cuda_ndarray_element_access_without_device_staging():
     assert x[1] == -2.5
     np.testing.assert_array_equal(x.to_numpy(), [3.0, -2.5, 5.0, 6.0])
 
-    # Count allocations instead of imposing a device-specific timing limit.
-    before = _ti_core.get_device_memory_pool_stats()["allocate_count"]
-    for i in range(4):
-        x[i] = 0.25 * i
-        assert x[i] == 0.25 * i
-    assert _ti_core.get_device_memory_pool_stats()["allocate_count"] == before
+    # Check work issued instead of imposing a machine-specific timing limit.
+    if ti.cfg.arch == ti.vulkan:
+        stats = impl.get_runtime().prog._debug_vulkan_queue_submission_stats
+        before = stats()["queue_submit_calls"]
+        ti.sync()
+        assert stats()["queue_submit_calls"] == before  # No sparse writer.
+        x[1] = 0.25
+        assert x[1] == 0.25
+        assert stats()["queue_submit_calls"] - before <= 2
+    else:
+        pool = "host" if ti.cfg.arch == ti.cpu else "device"
+        before = ti.tools.memory_pool_stats()[pool]["allocate_count"]
+        for i in range(4):
+            x[i] = 0.25 * i
+            assert x[i] == 0.25 * i
+        assert ti.tools.memory_pool_stats()[pool]["allocate_count"] == before
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])

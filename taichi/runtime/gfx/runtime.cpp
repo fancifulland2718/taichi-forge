@@ -1902,7 +1902,7 @@ void GfxRuntime::check_hash_overflow_counters() {
   std::vector<size_t> sizes;
   std::vector<HashOverflowWatch> live_watches;
   std::vector<const SparseDiagnosticDomain *> domains;
-  if (hash_overflow_buffer_)
+  if (hash_overflow_buffer_ && hash_overflow_buffer_bound_)
     domains.push_back(nullptr);
   for (const auto &[id, domain] : sparse_diagnostic_domains_)
     domains.push_back(&domain);
@@ -2049,6 +2049,12 @@ GfxRuntime::KernelHandle GfxRuntime::register_taichi_kernel_impl(
   std::unordered_set<int> bound_roots;
   for (const auto &task : reg_params.kernel_attribs.tasks_attribs) {
     for (const auto &bind : task.buffer_binds) {
+      // Only kernels bound to the global diagnostic buffer can write it.
+      // Keep checking after registration, even if a producer is later retired.
+      if (bind.buffer.type == BufferType::HashOverflow &&
+          reg_params.sparse_diagnostic_domain < 0) {
+        hash_overflow_buffer_bound_ = true;
+      }
       if (bind.buffer.type != BufferType::Root) continue;
       TI_ASSERT(bind.buffer.root_id.size() == 1);
       const int local = bind.buffer.root_id[0];

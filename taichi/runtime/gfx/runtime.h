@@ -1176,6 +1176,7 @@ class TI_DLL_EXPORT GfxRuntime {
   int64 sparse_list_global_dirty_epoch_{0};
   SNodeResourceId resident_sparse_list_snode_id_;
   std::vector<HashOverflowWatch> hash_overflow_watches_;
+  bool hash_overflow_buffer_bound_{false};
   bool hash_overflow_error_reported_{false};
   std::unordered_map<uint64_t, GraphReplayState> graph_replay_states_;
   // Intrusive retirement queue: registration destruction must not allocate or

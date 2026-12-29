@@ -210,11 +210,13 @@ TypedConstant Ndarray::read(const std::vector<int> &I) const {
   size_t index = flatten_index(total_shape_, I);
   size_t size = data_type_size(get_element_data_type());
   TypedConstant data(get_element_data_type());
-  if (prog_->compile_config().arch == Arch::cuda) {
+  const auto arch = prog_->compile_config().arch;
+  if (arch_is_cpu(arch) || arch == Arch::cuda) {
     auto src = ndarray_alloc_.get_ptr(index * size);
     void *dst = &data.value_bits;
     const auto res = src.device->readback_data(&src, &dst, &size);
-    TI_ERROR_IF(res != RhiResult::success, "CUDA ndarray read failed: {}", res);
+    TI_ERROR_IF(res != RhiResult::success, "{} ndarray read failed: {}",
+                arch == Arch::cuda ? "CUDA" : "CPU", res);
   } else {
     taichi::lang::Device::AllocParams alloc_params;
     alloc_params.host_write = false;
@@ -270,14 +272,31 @@ void Ndarray::write_element(const std::vector<int> &indices,
 void Ndarray::write_bytes(std::size_t offset,
                           const void *data,
                           std::size_t bytes) const {
-  if (prog_->compile_config().arch == Arch::cuda) {
+  const auto arch = prog_->compile_config().arch;
+  if (arch_is_cpu(arch) || arch == Arch::cuda) {
     // Order the host overwrite after pending work on all execution domains.
     // CUDA upload_data waits for its own copy, including pageable sources.
     prog_->synchronize();
     auto dst = ndarray_alloc_.get_ptr(offset);
     const auto res = dst.device->upload_data(&dst, &data, &bytes);
-    TI_ERROR_IF(res != RhiResult::success, "CUDA ndarray write failed: {}",
-                res);
+    TI_ERROR_IF(res != RhiResult::success, "{} ndarray write failed: {}",
+                arch == Arch::cuda ? "CUDA" : "CPU", res);
+    return;
+  }
+
+  if (arch == Arch::vulkan && bytes == sizeof(uint32_t) &&
+      offset % sizeof(uint32_t) == 0) {
+    // A single aligned word can be recorded inline, with no staging buffer.
+    uint32_t word;
+    std::memcpy(&word, data, sizeof(word));
+    const auto dst = ndarray_alloc_.get_ptr(offset);
+    prog_->enqueue_compute_op_lambda(
+        [dst, word](Device *, CommandList *cmd) {
+          cmd->buffer_fill(dst, sizeof(word), word);
+          cmd->buffer_barrier(dst, sizeof(word));
+        },
+        {});
+    prog_->synchronize();
     return;
   }
 
@@ -300,7 +319,7 @@ void Ndarray::write_bytes(std::size_t offset,
   staging_buf_->device->unmap(*staging_buf_);
   const DevicePtr dst = ndarray_alloc_.get_ptr(offset);
   const DevicePtr src = staging_buf_->get_ptr();
-  if (prog_->compile_config().arch == Arch::vulkan) {
+  if (arch == Arch::vulkan) {
     // Record after pending kernels and copies before making this host write
     // visible. An immediate RHI submission could overtake the open list.
     prog_->enqueue_compute_op_lambda(
