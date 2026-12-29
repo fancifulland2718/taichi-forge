@@ -104,13 +104,6 @@ namespace taichi::lang {
 using namespace primitive_detail;
 
 namespace {
-struct CpuFillU32TaskContext {
-  uint32_t *data{nullptr};
-  std::size_t words{0};
-  uint32_t value{0};
-  int num_threads{1};
-};
-
 struct CpuCopyTaskContext {
   uint8_t *dst{nullptr};
   const uint8_t *src{nullptr};
@@ -137,18 +130,6 @@ struct CpuDenseFieldFillTaskContext {
   int num_threads{1};
 };
 
-void cpu_fill_u32_task(void *raw_ctx, int /*thread_id*/, int task_id) {
-  auto *ctx = static_cast<CpuFillU32TaskContext *>(raw_ctx);
-  const int tid = task_id;
-  const std::size_t begin =
-      ctx->words * static_cast<std::size_t>(tid) /
-      static_cast<std::size_t>(ctx->num_threads);
-  const std::size_t end =
-      ctx->words * static_cast<std::size_t>(tid + 1) /
-      static_cast<std::size_t>(ctx->num_threads);
-  std::fill(ctx->data + begin, ctx->data + end, ctx->value);
-}
-
 template <typename T>
 void cpu_dense_field_fill_task(void *raw_ctx,
                                int /*thread_id*/,
@@ -168,6 +149,45 @@ void cpu_dense_field_fill_task(void *raw_ctx,
   }
   for (std::size_t i = begin; i < end; ++i) {
     *reinterpret_cast<T *>(ctx->data + i * ctx->stride) = ctx->value;
+  }
+}
+
+template <typename T>
+void cpu_fill_dense_field_typed(uint8_t *dst_ptr,
+                                std::size_t dst_stride,
+                                std::size_t n,
+                                uint64_t value_bits,
+                                int max_threads) {
+  T value{};
+  std::memcpy(&value, &value_bits, sizeof(T));
+  // Contiguous std::fill is bandwidth bound. Avoid waking the pool for
+  // cache-sized spans and give each worker at least 1 MiB of stores.
+  constexpr std::size_t items_per_mib = (1 << 20) / sizeof(T);
+  std::size_t chunks = (n + 32767) / 32768;
+  if (dst_stride == sizeof(T)) {
+    chunks = n <= 2 * items_per_mib ? 1 : n / items_per_mib;
+  }
+  const int target_threads = static_cast<int>(
+      std::min<std::size_t>(chunks, static_cast<std::size_t>(max_threads)));
+  if (cpu_use_parallel_simple_loop(n, target_threads)) {
+    CpuDenseFieldFillTaskContext<T> ctx;
+    ctx.data = dst_ptr;
+    ctx.stride = dst_stride;
+    ctx.value = value;
+    ctx.n = n;
+    ctx.num_threads = target_threads;
+    auto pool = get_cpu_primitive_thread_pool(max_threads);
+    pool->run(target_threads, target_threads, &ctx,
+             cpu_dense_field_fill_task<T>);
+    return;
+  }
+  if (dst_stride == sizeof(T)) {
+    auto *data = reinterpret_cast<T *>(dst_ptr);
+    std::fill(data, data + n, value);
+    return;
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    *reinterpret_cast<T *>(dst_ptr + i * dst_stride) = value;
   }
 }
 
@@ -246,26 +266,10 @@ void Program::fill_ndarray_fast_u32(Ndarray *ndarray, uint32_t val) {
       std::memset(raw_ptr, 0, bytes);
       return;
     }
-    const std::size_t words = bytes / sizeof(uint32_t);
-    auto *ptr = reinterpret_cast<uint32_t *>(raw_ptr);
-    TI_ERROR_IF(!ptr, "CPU ndarray fill received a null data pointer.");
-    const int max_threads =
-        std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
-    const int chunk_items = 32768;
-    const int target_threads = static_cast<int>(
-        std::min<std::size_t>((words + chunk_items - 1) / chunk_items,
-                              static_cast<std::size_t>(max_threads)));
-    if (words >= 65536 && target_threads > 1) {
-      CpuFillU32TaskContext ctx;
-      ctx.data = ptr;
-      ctx.words = words;
-      ctx.value = val;
-      ctx.num_threads = target_threads;
-      auto pool = get_cpu_primitive_thread_pool(max_threads);
-      pool->run(target_threads, target_threads, &ctx, cpu_fill_u32_task);
-      return;
-    }
-    std::fill(ptr, ptr + words, val);
+    cpu_fill_dense_field_typed<uint32_t>(
+        reinterpret_cast<uint8_t *>(raw_ptr), sizeof(uint32_t),
+        bytes / sizeof(uint32_t), val,
+        std::max(1, static_cast<int>(compile_config().cpu_max_num_threads)));
     return;
   }
   // This is a temporary solution to bypass device api on LLVM backends.
@@ -1228,40 +1232,6 @@ Program::graph_observation_staging_statistics() {
   result.completion_attached_bytes =
       graph_observation_staging_.completion_attached_bytes;
   return result;
-}
-
-template <typename T>
-void cpu_fill_dense_field_typed(uint8_t *dst_ptr,
-                                std::size_t dst_stride,
-                                std::size_t n,
-                                uint64_t value_bits,
-                                int max_threads) {
-  T value{};
-  std::memcpy(&value, &value_bits, sizeof(T));
-  const int chunk_items = 32768;
-  const int target_threads = static_cast<int>(
-      std::min<std::size_t>((n + chunk_items - 1) / chunk_items,
-                            static_cast<std::size_t>(max_threads)));
-  if (cpu_use_parallel_simple_loop(n, target_threads)) {
-    CpuDenseFieldFillTaskContext<T> ctx;
-    ctx.data = dst_ptr;
-    ctx.stride = dst_stride;
-    ctx.value = value;
-    ctx.n = n;
-    ctx.num_threads = target_threads;
-    auto pool = get_cpu_primitive_thread_pool(max_threads);
-    pool->run(target_threads, target_threads, &ctx,
-             cpu_dense_field_fill_task<T>);
-    return;
-  }
-  if (dst_stride == sizeof(T)) {
-    auto *data = reinterpret_cast<T *>(dst_ptr);
-    std::fill(data, data + n, value);
-    return;
-  }
-  for (std::size_t i = 0; i < n; ++i) {
-    *reinterpret_cast<T *>(dst_ptr + i * dst_stride) = value;
-  }
 }
 
 void Program::fill_ndarray_fast_u64(Ndarray *ndarray, uint64_t bits) {

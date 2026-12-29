@@ -1276,6 +1276,15 @@ def test_ndarray_64bit_scalar_fill_no_compile():
     assert prog._runtime_statistics_snapshot()["transfer"]["host_to_device_bytes"] == uploaded
 
 
+@test_utils.test(arch=ti.cpu, cpu_max_num_threads=4)
+def test_contiguous_fill_covers_uneven_chunks():
+    for dtype, value in ((ti.i32, -37), (ti.f64, -1.25)):
+        for size in (65536, (1 << 20) + 3):
+            x = ti.ndarray(dtype, size)
+            x.fill(value)
+            assert np.all(x.to_numpy() == value)
+
+
 @test_utils.test(arch=ti.vulkan)
 def test_ndarray_64bit_fill_partial_last_copy():
     for n in (1, 128, 129, 128 * 33 + 1, (1 << 20) + 1):
