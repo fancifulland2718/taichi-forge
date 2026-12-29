@@ -1,4 +1,4 @@
-"""Overwrite target columns with sums of device-indexed contributions."""
+"""Overwrite target columns by reducing device-indexed contributions."""
 
 from functools import lru_cache
 
@@ -7,33 +7,46 @@ from taichi_forge.algorithms._operations._device_indexed import columns, prepare
 
 
 def prepare_scatter_sum(sources, indices, outputs, output_extent, status, contribution_extent, target_extent):
+    return _prepare_scatter(sources, indices, outputs, output_extent, status, contribution_extent, target_extent, "sum")
+
+
+def _prepare_scatter(sources, indices, outputs, output_extent, status, contribution_extent, target_extent, op):
     dispatches, arrays = prepare_indexed(
-        sources, indices, outputs, output_extent, status, target_extent, contribution_extent, scatter_sum=True
+        sources, indices, outputs, output_extent, status, target_extent, contribution_extent, scatter_op=op
     )
     for i, src in enumerate(sources):
         args = (f"src{i}", "indices", f"dst{i}", "contribution_state", "output_state")
-        dispatches.append((_sum_kernel(src.element_type), args))
+        dispatches.append((_scatter_kernel(src.element_type, op), args))
     return dispatches, arrays
 
 
 @lru_cache(maxsize=128)
-def _sum_kernel(dtype):
+def _scatter_kernel(dtype, op):
+    from taichi_forge.graph._operators._reduction_ops import partition_identity, reduction_combiner
+
     zero = record_zero(dtype)
+    combine = reduction_combiner(dtype, op)
+    initial = zero if op == "sum" else partition_identity(dtype, op)
     payload = ti.types.ndarray(dtype, 1)
     vector = ti.types.ndarray(ti.i32, 1)
 
     @ti.kernel
-    def sum_column(values: payload, indices: vector, output: payload, records: vector, result: vector):
+    def scatter_column(values: payload, indices: vector, output: payload, records: vector, result: vector):
         # A single writer preserves contribution order without requiring atomics.
         for _ in range(1):
             for i in range(output.shape[0]):
-                output[i] = zero()
+                if ti.static(op == "sum"):
+                    output[i] = zero()
+                else:
+                    # Active empty targets receive the identity. Padding and
+                    # failed frames are always zero, as in scatter sum.
+                    output[i] = initial() if i < ti.device_extent_count(result) else zero()
             if not ti.device_extent_overflowed(result):
                 for j in range(ti.device_extent_count(records)):
                     target = indices[j]
-                    output[target] = output[target] + values[j]
+                    output[target] = combine(output[target], values[j])
 
-    return sum_column
+    return scatter_column
 
 
 def device_scatter_sum(values, indices, output, output_extent, status, *, contribution_extent, target_extent):
@@ -49,8 +62,31 @@ def device_scatter_sum(values, indices, output, output_extent, status, *, contri
     2 on an invalid active target. Success publishes the target count even
     without contributions. Failure zeroes all columns and publishes [0, 1].
     """
-    dispatches, arrays = prepare_scatter_sum(
-        columns(values), indices, columns(output), output_extent, status, contribution_extent, target_extent
+    _scatter(values, indices, output, output_extent, status, contribution_extent, target_extent, "sum")
+
+
+def device_scatter_min(values, indices, output, output_extent, status, *, contribution_extent, target_extent):
+    """Take the minimum of one or more scalar columns per active target.
+
+    Extents, layout, status and failure clearing follow device_scatter_sum.
+    Empty targets receive NaN or the largest representable integer. Ignore
+    NaNs when numbers are present and order negative zero below positive zero.
+    Inactive output slots are zero.
+    """
+    _scatter(values, indices, output, output_extent, status, contribution_extent, target_extent, "min")
+
+
+def device_scatter_max(values, indices, output, output_extent, status, *, contribution_extent, target_extent):
+    """Take per-target maxima with the layout and ordering of device_scatter_min.
+
+    The empty value is NaN or the smallest representable integer.
+    """
+    _scatter(values, indices, output, output_extent, status, contribution_extent, target_extent, "max")
+
+
+def _scatter(values, indices, output, output_extent, status, contribution_extent, target_extent, op):
+    dispatches, arrays = _prepare_scatter(
+        columns(values), indices, columns(output), output_extent, status, contribution_extent, target_extent, op
     )
     for kernel, arguments in dispatches:
         kernel(*(arrays[name] for name in arguments))

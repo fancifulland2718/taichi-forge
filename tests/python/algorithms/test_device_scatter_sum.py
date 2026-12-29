@@ -121,3 +121,47 @@ def test_scatter_sum_rejects_bad_layout_before_writes():
     with closing(ti.graph.GraphBuilder().device_scatter_sum(**args).compile()) as graph:
         with pytest.raises(RuntimeError, match="source_bindings"):
             ti.aot.Module().add_execution_plan("unnamed", graph)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_scatter_extrema_frames():
+    args = _args(7, 5)
+    labels, weights = args["values"]
+    labels.from_numpy(np.array([-4, 1, 2, -2, 0, 8, 9], np.int32))
+    weights.from_numpy(np.array([np.nan, 0, -0., 1, 3, np.nan, 8], np.float32))
+    args["indices"].from_numpy(np.array([0, 1, 1, 0, 0, 2, 5], np.int32))
+    args["target_extent"].set(4)
+    bounds = np.iinfo(np.int32)
+    for fn, empty, labels_expected, weights_expected in (
+        (ti.algorithms.device_scatter_min, bounds.max, [-4, 1, 8, bounds.max, 0], [1, -0., np.nan, np.nan, 0]),
+        (ti.algorithms.device_scatter_max, bounds.min, [0, 2, 8, bounds.min, 0], [3, 0., np.nan, np.nan, 0]),
+    ):
+        for n, flag, code in ((6, 0, 0), (7, 0, 2), (0, 0, 0), (6, 1, 1), (6, 0, 0)):
+            args["contribution_extent"].state.from_numpy(np.array([n, flag], np.int32))
+            fn(**args)
+            assert args["status"][0] == code
+            np.testing.assert_array_equal(args["output_extent"].state.to_numpy(), [0, 1] if code else [4, 0])
+            ints, floats = (x.to_numpy() for x in args["output"])
+            if code:
+                np.testing.assert_array_equal(ints, np.zeros(5))
+                np.testing.assert_array_equal(floats, np.zeros(5))
+            elif n == 0:
+                np.testing.assert_array_equal(ints, [empty] * 4 + [0])
+                np.testing.assert_array_equal(floats, [np.nan] * 4 + [0])
+            else:
+                np.testing.assert_array_equal(ints, labels_expected)
+                np.testing.assert_array_equal(floats, weights_expected)
+                assert np.signbit(floats[1]) == np.signbit(weights_expected[1])
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_scatter_extrema_validate_columns_before_writes():
+    args = _args()
+    dst = args["output"][0]
+    dst.fill(77)
+    args["values"] = (args["values"][0], ti.Vector.ndarray(2, ti.f32, 5))
+    args["output"] = (dst, ti.Vector.ndarray(2, ti.f32, 4))
+    for fn in (ti.algorithms.device_scatter_min, ti.algorithms.device_scatter_max):
+        with pytest.raises(TypeError, match="scalar"):
+            fn(**args)
+        np.testing.assert_array_equal(dst.to_numpy(), [77] * 4)

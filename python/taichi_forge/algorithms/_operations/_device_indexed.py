@@ -32,9 +32,10 @@ def columns(value):
     return tuple(value) if isinstance(value, (list, tuple)) else (value,)
 
 
-def prepare_indexed(sources, indices, outputs, output_extent, status, domain, records, *, scatter_sum):
+def prepare_indexed(sources, indices, outputs, output_extent, status, domain, records, *, scatter_op):
     """Validate M index records referencing a domain of N source or target slots."""
-    operation = "Device scatter sum" if scatter_sum else "Device gather"
+    scatter = scatter_op is not None
+    operation = f"Device scatter {scatter_op}" if scatter else "Device gather"
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError(f"{operation} does not support automatic differentiation")
     if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
@@ -42,13 +43,13 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
     if not all(isinstance(x, DeviceExtent) for x in (domain, records, output_extent)):
         raise TypeError(f"{operation} requires two input DeviceExtents and one output DeviceExtent")
     n, m = domain.capacity, records.capacity
-    src_size, dst_size = (m, n) if scatter_sum else (n, m)
+    src_size, dst_size = (m, n) if scatter else (n, m)
     if not n or not m or output_extent.capacity != dst_size:
         raise ValueError(f"{operation} requires positive capacities and a matching output extent")
     if not sources or len(sources) != len(outputs):
         raise ValueError(f"{operation} requires the same positive number of source and output columns")
 
-    domain_key, records_key = ("target_state", "contribution_state") if scatter_sum else ("source_state", "index_state")
+    domain_key, records_key = ("target_state", "contribution_state") if scatter else ("source_state", "index_state")
     arrays = {
         "indices": indices, domain_key: domain.state, records_key: records.state,
         "output_state": output_extent.state, "status": status,
@@ -61,7 +62,7 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
         if array.shape != (size,):
             raise ValueError(f"{operation} {name} must have length {size}")
 
-    dispatches = [(_validate_kernel(n, m, scatter_sum), tuple(arrays))]
+    dispatches = [(_validate_kernel(n, m, scatter), tuple(arrays))]
     for i, (src, dst) in enumerate(zip(sources, outputs)):
         for name, array, size in ((f"src{i}", src, src_size), (f"dst{i}", dst, dst_size)):
             if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)) or len(array.shape) != 1:
@@ -72,6 +73,8 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
             arrays[name] = array
         if src.dtype not in (ti.i32, ti.u32, ti.f32, ti.i64, ti.u64, ti.f64):
             raise TypeError(f"{operation} src{i} requires a 32- or 64-bit integer or floating dtype")
+        if scatter_op in ("min", "max") and not isinstance(src, ScalarNdarray):
+            raise TypeError(f"{operation} src{i} requires scalar elements")
         if src.element_type != dst.element_type:
             raise TypeError(
                 f"{operation} src{i} and dst{i} must have matching element types, "
@@ -90,8 +93,8 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
 
 
 @lru_cache(maxsize=128)
-def _validate_kernel(domain_capacity, index_capacity, scatter_sum):
-    capacity = domain_capacity if scatter_sum else index_capacity
+def _validate_kernel(domain_capacity, index_capacity, scatter):
+    capacity = domain_capacity if scatter else index_capacity
     vector = ti.types.ndarray(ti.i32, 1)
 
     @ti.kernel
@@ -108,7 +111,7 @@ def _validate_kernel(domain_capacity, index_capacity, scatter_sum):
                         error = 2
                         break
             # Publish once for all columns. A negative count produces [0, 1].
-            count = n if ti.static(scatter_sum) else m
+            count = n if ti.static(scatter) else m
             ti.device_extent_publish(output_state, capacity, count if error == 0 else -1)
             status[0] = error
 

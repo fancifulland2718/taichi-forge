@@ -131,3 +131,61 @@ def test_device_segmented_reduce_contracts():
     with closing(ti.graph.GraphBuilder().device_segmented_reduce(**args).compile()) as graph:
         with pytest.raises(RuntimeError, match="source_bindings"):
             ti.aot.Module().add_execution_plan("missing", graph)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+@pytest.mark.parametrize("dtype,host", [(ti.f32, np.float32), (ti.f64, np.float64)])
+def test_device_segmented_statistics(dtype, host):
+    _require_extrema_capabilities(dtype)
+    a = _arrays(dtype, 7, 4)
+    a["values"].from_numpy(np.array([3, -4, 1, 2, 6, np.nan, 99], host))
+    for op, expected, empty in (
+        ("mean", [-0.5, np.nan, 3, np.nan], np.nan),
+        ("sum_sq", [25, 0, 41, np.nan], 0),
+    ):
+        for error in (0, 1, 2, 0):
+            a["extent"].state.from_numpy(np.array([6, int(error == 1)], np.int32))
+            a["offsets"].from_numpy(np.array([0, 2, 7 if error == 2 else 2, 5, 6], np.int32))
+            ti.algorithms.device_segmented_reduce(**a, op=op)
+            assert a["status"][0] == error
+            np.testing.assert_array_equal(a["output"].to_numpy(), [empty] * 4 if error else expected)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_segmented_record_sum():
+    for shape in ((3,), (2, 3)):
+        element = ti.types.vector(3, ti.f32) if len(shape) == 1 else ti.types.matrix(2, 3, ti.f32)
+        a = _arrays(element, 7, 3)
+        x = np.arange(7 * np.prod(shape), dtype=np.float32).reshape(7, *shape)
+        x[:3, 0] = np.array([2**24, 1, -(2**24)], np.float32).reshape(3, *([1] * (len(shape) - 1)))
+        a["values"].from_numpy(x)
+        a["extent"].set(5)
+        expected = np.stack([x[0] + x[1] + x[2], np.zeros_like(x[0]), x[3] + x[4]])
+        for end in (3, 6, 3):
+            a["offsets"].from_numpy(np.array([0, end, end, 5], np.int32))
+            ti.algorithms.device_segmented_reduce(**a)
+            assert a["status"][0] == (0 if end == 3 else 2)
+            np.testing.assert_array_equal(a["output"].to_numpy(), expected if end == 3 else np.zeros_like(expected))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_device_segmented_integer_squares():
+    a = _arrays(ti.u32, 3, 2)
+    a["values"].from_numpy(np.array([2**16, 3, 2**32 - 1], np.uint32))
+    a["extent"].set(3)
+    a["offsets"].from_numpy(np.array([0, 2, 3], np.int32))
+    ti.algorithms.device_segmented_reduce(**a, op="sum_sq")
+    assert a["status"][0] == 0
+    np.testing.assert_array_equal(a["output"].to_numpy(), [9, 1])
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_device_segmented_statistics_contracts():
+    a = _arrays(ti.f32, 5, 2)
+    for op in ("mean", "sum_sq"):
+        with pytest.raises(ValueError, match="Indices"):
+            ti.algorithms.device_segmented_reduce(**a, op=op, indices=ti.ndarray(ti.i32, 2))
+    vector = _arrays(ti.types.vector(2, ti.f32), 5, 2)
+    for bad in (dict(output=a["output"]), dict(output=ti.Vector.ndarray(3, ti.f32, 2)), dict(op="mean")):
+        with pytest.raises(TypeError):
+            ti.algorithms.device_segmented_reduce(**dict(vector, **bad))

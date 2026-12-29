@@ -8,7 +8,7 @@ from taichi_forge.algorithms._operations._device_indexed import columns, prepare
 
 def prepare_gather(sources, indices, outputs, output_extent, status, source_extent, index_extent):
     dispatches, arrays = prepare_indexed(
-        sources, indices, outputs, output_extent, status, source_extent, index_extent, scatter_sum=False
+        sources, indices, outputs, output_extent, status, source_extent, index_extent, scatter_op=None
     )
     for i, src in enumerate(sources):
         dispatches.append((_copy_kernel(src.element_type), (f"src{i}", "indices", f"dst{i}", "output_state")))
