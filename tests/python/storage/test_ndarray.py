@@ -871,6 +871,36 @@ def test_ndarray_copy_from_ndarray():
     assert x[4][1, 0] == 6
 
 
+@test_utils.test(arch=ti.cpu, cpu_max_num_threads=4)
+def test_contiguous_copy_partition_boundaries():
+    # One serial copy and one uneven parallel copy, including the final lane.
+    for n in ((1 << 18) + 1, (1 << 20) + 3):
+        x, y = (ti.ndarray(ti.i32, n) for _ in range(2))
+        values = np.arange(n, dtype=np.int32)
+        x.from_numpy(values)
+        y.fill(-1)
+        y.copy_from(x)
+        np.testing.assert_array_equal(y.to_numpy(), values)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan])
+def test_ndarray_numpy_copy_layout_and_conversion():
+    for array, shape in (
+        (ti.ndarray(ti.f32, 12), (12,)),
+        (ti.Vector.ndarray(2, ti.f32, 6), (6, 2)),
+        (ti.Matrix.ndarray(2, 2, ti.f32, 3), (3, 2, 2)),
+    ):
+        for dtype in (np.float32, np.int32):
+            src = np.arange(24, dtype=dtype)[::2].reshape(shape)
+            array.from_numpy(src)
+            result = array.to_numpy()
+            assert result.dtype == np.float32
+            np.testing.assert_array_equal(result, src)
+        with pytest.raises(ValueError, match="Mismatch shape"):
+            array.from_numpy(src.reshape(2, 6))
+        np.testing.assert_array_equal(array.to_numpy(), src)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], exclude=[(ti.vulkan, "Darwin")])
 def test_ndarray_native_copy_from():
     n = 17

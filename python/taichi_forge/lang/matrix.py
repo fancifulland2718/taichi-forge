@@ -2036,7 +2036,7 @@ class MatrixNdarray(Ndarray):
              [[[0. 0.]
                [0. 0.]]]]
         """
-        return self._ndarray_matrix_to_numpy(as_vector=0)
+        return self._ndarray_to_numpy(as_vector=0)
 
     @python_scope
     def from_numpy(self, arr):
@@ -2048,7 +2048,7 @@ class MatrixNdarray(Ndarray):
             >>> arr = np.ones((2, 1, 2, 2))
             >>> m.from_numpy(arr)
         """
-        self._ndarray_matrix_from_numpy(arr, as_vector=0)
+        self._ndarray_from_numpy(arr, as_vector=0)
 
     @python_scope
     def __deepcopy__(self, memo=None):
@@ -2148,7 +2148,7 @@ class VectorNdarray(Ndarray):
                    [[0., 0., 0.],
                     [0., 0., 0.]]], dtype=float32)
         """
-        return self._ndarray_matrix_to_numpy(as_vector=1)
+        return self._ndarray_to_numpy(as_vector=1)
 
     @python_scope
     def from_numpy(self, arr):
@@ -2163,7 +2163,7 @@ class VectorNdarray(Ndarray):
             >>> b = np.ones((2, 2, 3), dtype=np.float32)
             >>> a.from_numpy(b)
         """
-        self._ndarray_matrix_from_numpy(arr, as_vector=1)
+        self._ndarray_from_numpy(arr, as_vector=1)
 
     @python_scope
     def __deepcopy__(self, memo=None):

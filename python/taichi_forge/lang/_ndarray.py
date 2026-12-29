@@ -515,130 +515,73 @@ class Ndarray:
             runtime.sync()
         return True
 
-    @python_scope
-    def _can_fast_host_copy(self, arr, is_from_host=False):
-        arch = impl.current_cfg().arch
-        fast_host_copy_archs = (
-            _ti_core.Arch.cuda,
-            _ti_core.Arch.vulkan,
-            _ti_core.Arch.x64,
-        )
-        if arch not in fast_host_copy_archs:
-            return False
-        if not isinstance(arr, np.ndarray) or not arr.flags.c_contiguous:
-            return False
-        if self.layout != Layout.AOS:
-            return False
+    def _can_fast_host_copy(self, arr, arch):
+        # Both paths already have a contiguous buffer of the native shape.
+        # Uploads also check dtype before copying without conversion.
         return (
-            arr.dtype == np.dtype(to_numpy_type(self.dtype))
-            and tuple(self.arr.total_shape()) == tuple(arr.shape)
-            and arr.nbytes == self._get_nelement() * self._get_element_size()
+            arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan, _ti_core.Arch.x64)
+            and self.layout == Layout.AOS
+            and arr.nbytes == self.arr.nelement() * self.arr.element_size()
         )
 
     @python_scope
-    def _copy_to_numpy(self, arr):
+    def _ndarray_to_numpy(self, as_vector=None):
+        """Copy a scalar, matrix or vector ndarray to a new NumPy array."""
+        self._check_runtime()
+        arr = np.empty(self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
         runtime = impl.get_runtime()
-        arch = impl.current_cfg().arch
-        if arch == _ti_core.Arch.vulkan and arr.nbytes:
-            runtime.sync(_readback=(self.arr, arr))
-            return
-        if arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan):
-            runtime.sync()
-        runtime.prog.copy_ndarray_to_host(self.arr, arr)
-
-    @python_scope
-    def _ndarray_to_numpy(self):
-        """Converts ndarray to a numpy array.
-
-        Returns:
-            numpy.ndarray: The result numpy array.
-        """
-        self._check_runtime()
-        arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
-        if self._can_fast_host_copy(arr):
-            self._copy_to_numpy(arr)
+        arch = runtime.prog.config().arch
+        if self._can_fast_host_copy(arr, arch):
+            if arch == _ti_core.Arch.vulkan and arr.nbytes:
+                runtime.sync(_readback=(self.arr, arr))
+            else:
+                if arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan):
+                    runtime.sync()
+                runtime.prog.copy_ndarray_to_host(self.arr, arr)
             return arr
 
-        from taichi_forge._kernels import ndarray_to_ext_arr  # pylint: disable=C0415
+        if as_vector is None:
+            from taichi_forge._kernels import ndarray_to_ext_arr  # pylint: disable=C0415
 
-        ndarray_to_ext_arr(self, arr)
-        impl.get_runtime().sync()
+            ndarray_to_ext_arr(self, arr)
+        else:
+            from taichi_forge._kernels import ndarray_matrix_to_ext_arr  # pylint: disable=C0415
+
+            layout_is_aos = 1
+            ndarray_matrix_to_ext_arr(self, arr, layout_is_aos, as_vector)
+        runtime.sync()
         return arr
 
     @python_scope
-    def _ndarray_matrix_to_numpy(self, as_vector):
-        """Converts matrix ndarray to a numpy array.
-
-        Returns:
-            numpy.ndarray: The result numpy array.
-        """
-        self._check_runtime()
-        arr = np.empty(shape=self.arr.total_shape(), dtype=to_numpy_type(self.dtype))
-        if self._can_fast_host_copy(arr):
-            self._copy_to_numpy(arr)
-            return arr
-
-        from taichi_forge._kernels import ndarray_matrix_to_ext_arr  # pylint: disable=C0415
-
-        layout_is_aos = 1
-        ndarray_matrix_to_ext_arr(self, arr, layout_is_aos, as_vector)
-        impl.get_runtime().sync()
-        return arr
-
-    @python_scope
-    def _ndarray_from_numpy(self, arr):
-        """Loads all values from a numpy array.
-
-        Args:
-            arr (numpy.ndarray): The source numpy array.
-        """
+    def _ndarray_from_numpy(self, arr, as_vector=None):
+        """Load a scalar, matrix or vector ndarray from a NumPy array."""
         self._check_runtime()
         _torch_saved.check_array(self)
         if not isinstance(arr, np.ndarray):
             raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
-        if tuple(self.arr.total_shape()) != tuple(arr.shape):
-            raise ValueError(f"Mismatch shape: {tuple(self.arr.shape)} expected, but {tuple(arr.shape)} provided")
+        shape = tuple(self.arr.total_shape())
+        if shape != tuple(arr.shape):
+            raise ValueError(f"Mismatch shape: {shape} expected, but {tuple(arr.shape)} provided")
         if not arr.flags.c_contiguous:
             arr = np.ascontiguousarray(arr)
-        if self._can_fast_host_copy(arr, is_from_host=True):
-            if _native_bulk_copy_needs_sync():
-                impl.get_runtime().sync()
-            impl.get_runtime().prog.copy_ndarray_from_host(self.arr, arr)
+        runtime = impl.get_runtime()
+        arch = runtime.prog.config().arch
+        if self._can_fast_host_copy(arr, arch) and arr.dtype == np.dtype(to_numpy_type(self.dtype)):
+            if arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan):
+                runtime.sync()
+            runtime.prog.copy_ndarray_from_host(self.arr, arr)
             return
 
-        from taichi_forge._kernels import ext_arr_to_ndarray  # pylint: disable=C0415
+        if as_vector is None:
+            from taichi_forge._kernels import ext_arr_to_ndarray  # pylint: disable=C0415
 
-        ext_arr_to_ndarray(arr, self)
-        impl.get_runtime().sync()
+            ext_arr_to_ndarray(arr, self)
+        else:
+            from taichi_forge._kernels import ext_arr_to_ndarray_matrix  # pylint: disable=C0415
 
-    @python_scope
-    def _ndarray_matrix_from_numpy(self, arr, as_vector):
-        """Loads all values from a numpy array.
-
-        Args:
-            arr (numpy.ndarray): The source numpy array.
-        """
-        self._check_runtime()
-        _torch_saved.check_array(self)
-        if not isinstance(arr, np.ndarray):
-            raise TypeError(f"{np.ndarray} expected, but {type(arr)} provided")
-        if tuple(self.arr.total_shape()) != tuple(arr.shape):
-            raise ValueError(
-                f"Mismatch shape: {tuple(self.arr.total_shape())} expected, but {tuple(arr.shape)} provided"
-            )
-        if not arr.flags.c_contiguous:
-            arr = np.ascontiguousarray(arr)
-        if self._can_fast_host_copy(arr, is_from_host=True):
-            if _native_bulk_copy_needs_sync():
-                impl.get_runtime().sync()
-            impl.get_runtime().prog.copy_ndarray_from_host(self.arr, arr)
-            return
-
-        from taichi_forge._kernels import ext_arr_to_ndarray_matrix  # pylint: disable=C0415
-
-        layout_is_aos = 1
-        ext_arr_to_ndarray_matrix(arr, self, layout_is_aos, as_vector)
-        impl.get_runtime().sync()
+            layout_is_aos = 1
+            ext_arr_to_ndarray_matrix(arr, self, layout_is_aos, as_vector)
+        runtime.sync()
 
     @python_scope
     def _get_element_size(self):
@@ -674,9 +617,9 @@ class Ndarray:
         _torch_saved.check_array(self)
         other._check_runtime()
         assert tuple(self.arr.shape) == tuple(other.arr.shape)
-        if self._can_fast_copy_from(other) and _native_copy_ad_supported(other, self):
-            runtime = impl.get_runtime()
-            arch = impl.current_cfg().arch
+        runtime = impl.get_runtime()
+        arch = runtime.prog.config().arch
+        if self._can_fast_copy_from(other, arch) and _native_copy_ad_supported(other, self):
             # A borrowed runtime can submit work on an independent queue.
             shared = arch == _ti_core.Arch.vulkan and runtime.prog._synchronize_execution_domains()
             runtime.prog.copy_ndarray(self.arr, other.arr)
@@ -694,9 +637,7 @@ class Ndarray:
         ndarray_to_ndarray(self, other)
         impl.get_runtime().sync()
 
-    @python_scope
-    def _can_fast_copy_from(self, other):
-        arch = impl.current_cfg().arch
+    def _can_fast_copy_from(self, other, arch):
         fast_copy_archs = (
             _ti_core.Arch.cuda,
             _ti_core.Arch.vulkan,
@@ -708,8 +649,8 @@ class Ndarray:
             self.dtype == other.dtype
             and self.element_shape == other.element_shape
             and self.layout == other.layout
-            and tuple(self.arr.total_shape()) == tuple(other.arr.total_shape())
-            and self._get_element_size() == other._get_element_size()
+            and self.arr.total_shape() == other.arr.total_shape()
+            and self.arr.element_size() == other.arr.element_size()
         )
 
     def _set_grad(self, grad):

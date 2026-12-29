@@ -203,6 +203,26 @@ void cpu_copy_task(void *raw_ctx, int /*thread_id*/, int task_id) {
   std::memcpy(ctx->dst + begin, ctx->src + begin, end - begin);
 }
 
+// Small contiguous copies can finish before a second worker wakes up.
+// Keep the existing streaming policy for large, rotating working sets.
+void copy_contiguous_cpu(uint8_t *dst,
+                         const uint8_t *src,
+                         std::size_t bytes,
+                         int max_threads) {
+  constexpr std::size_t mib = 1 << 20;
+  if (bytes < mib + mib / 2 || max_threads <= 1) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  const std::size_t grain = bytes <= 4 * mib ? mib : mib / 4;
+  const std::size_t chunks = 1 + (bytes - 1) / grain;
+  const int threads = static_cast<int>(
+      std::min(chunks, static_cast<std::size_t>(max_threads)));
+  CpuCopyTaskContext ctx{dst, src, bytes, threads};
+  auto pool = get_cpu_primitive_thread_pool(max_threads);
+  pool->run(threads, threads, &ctx, cpu_copy_task);
+}
+
 void cpu_dense_field_copy_task(void *raw_ctx,
                                int /*thread_id*/,
                                int task_id) {
@@ -375,22 +395,7 @@ void Program::copy_ndarray_fast(Ndarray *dst, Ndarray *src) {
                 "CPU ndarray copy received a null data pointer.");
     const int max_threads =
         std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
-    const std::size_t chunk_bytes =
-        dst_bytes <= (4 << 20) ? (1 << 20) : (256 << 10);
-    const int target_threads = static_cast<int>(
-        std::min<std::size_t>((dst_bytes + chunk_bytes - 1) / chunk_bytes,
-                              static_cast<std::size_t>(max_threads)));
-    if (dst_bytes >= (1 << 20) && target_threads > 1) {
-      CpuCopyTaskContext ctx;
-      ctx.dst = dst_ptr;
-      ctx.src = src_ptr;
-      ctx.bytes = dst_bytes;
-      ctx.num_threads = target_threads;
-      auto pool = get_cpu_primitive_thread_pool(max_threads);
-      pool->run(target_threads, target_threads, &ctx, cpu_copy_task);
-      return;
-    }
-    std::memcpy(dst_ptr, src_ptr, dst_bytes);
+    copy_contiguous_cpu(dst_ptr, src_ptr, dst_bytes, max_threads);
     return;
   }
 
@@ -1895,22 +1900,7 @@ void Program::copy_dense_field(SNode *dst,
   const int max_threads =
       std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
   if (dst_stride == item_bytes && src_stride == item_bytes) {
-    const std::size_t chunk_bytes =
-        bytes <= (4 << 20) ? (1 << 20) : (256 << 10);
-    const int target_threads = static_cast<int>(
-        std::min<std::size_t>((bytes + chunk_bytes - 1) / chunk_bytes,
-                              static_cast<std::size_t>(max_threads)));
-    if (bytes >= (1 << 20) && target_threads > 1) {
-      CpuCopyTaskContext ctx;
-      ctx.dst = dst_ptr;
-      ctx.src = src_ptr;
-      ctx.bytes = bytes;
-      ctx.num_threads = target_threads;
-      auto pool = get_cpu_primitive_thread_pool(max_threads);
-      pool->run(target_threads, target_threads, &ctx, cpu_copy_task);
-      return;
-    }
-    std::memcpy(dst_ptr, src_ptr, bytes);
+    copy_contiguous_cpu(dst_ptr, src_ptr, bytes, max_threads);
     return;
   }
 
@@ -1993,22 +1983,7 @@ void Program::copy_dense_field_packed(SNode *dst,
       this, src, value_type, n, lane_count, "Native packed dense field copy");
   const int max_threads =
       std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
-  const std::size_t chunk_bytes =
-      bytes <= (4 << 20) ? (1 << 20) : (256 << 10);
-  const int target_threads = static_cast<int>(
-      std::min<std::size_t>((bytes + chunk_bytes - 1) / chunk_bytes,
-                            static_cast<std::size_t>(max_threads)));
-  if (bytes >= (1 << 20) && target_threads > 1) {
-    CpuCopyTaskContext ctx;
-    ctx.dst = dst_ptr;
-    ctx.src = src_ptr;
-    ctx.bytes = bytes;
-    ctx.num_threads = target_threads;
-    auto pool = get_cpu_primitive_thread_pool(max_threads);
-    pool->run(target_threads, target_threads, &ctx, cpu_copy_task);
-    return;
-  }
-  std::memcpy(dst_ptr, src_ptr, bytes);
+  copy_contiguous_cpu(dst_ptr, src_ptr, bytes, max_threads);
 }
 
 void Program::copy_dense_field_to_ndarray(Ndarray *dst,
@@ -2076,22 +2051,7 @@ void Program::copy_dense_field_to_ndarray(Ndarray *dst,
               "storage.");
   const int max_threads =
       std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
-  const std::size_t chunk_bytes =
-      bytes <= (4 << 20) ? (1 << 20) : (256 << 10);
-  const int target_threads = static_cast<int>(
-      std::min<std::size_t>((bytes + chunk_bytes - 1) / chunk_bytes,
-                            static_cast<std::size_t>(max_threads)));
-  if (bytes >= (1 << 20) && target_threads > 1) {
-    CpuCopyTaskContext ctx;
-    ctx.dst = dst_ptr;
-    ctx.src = src_ptr;
-    ctx.bytes = bytes;
-    ctx.num_threads = target_threads;
-    auto pool = get_cpu_primitive_thread_pool(max_threads);
-    pool->run(target_threads, target_threads, &ctx, cpu_copy_task);
-    return;
-  }
-  std::memcpy(dst_ptr, src_ptr, bytes);
+  copy_contiguous_cpu(dst_ptr, src_ptr, bytes, max_threads);
 }
 
 void Program::copy_ndarray_to_dense_field(SNode *dst,
@@ -2159,22 +2119,7 @@ void Program::copy_ndarray_to_dense_field(SNode *dst,
               "storage.");
   const int max_threads =
       std::max(1, static_cast<int>(compile_config().cpu_max_num_threads));
-  const std::size_t chunk_bytes =
-      bytes <= (4 << 20) ? (1 << 20) : (256 << 10);
-  const int target_threads = static_cast<int>(
-      std::min<std::size_t>((bytes + chunk_bytes - 1) / chunk_bytes,
-                            static_cast<std::size_t>(max_threads)));
-  if (bytes >= (1 << 20) && target_threads > 1) {
-    CpuCopyTaskContext ctx;
-    ctx.dst = dst_ptr;
-    ctx.src = src_ptr;
-    ctx.bytes = bytes;
-    ctx.num_threads = target_threads;
-    auto pool = get_cpu_primitive_thread_pool(max_threads);
-    pool->run(target_threads, target_threads, &ctx, cpu_copy_task);
-    return;
-  }
-  std::memcpy(dst_ptr, src_ptr, bytes);
+  copy_contiguous_cpu(dst_ptr, src_ptr, bytes, max_threads);
 }
 void Program::copy_dense_field_from_host(SNode *dst,
                                          std::uintptr_t src,
