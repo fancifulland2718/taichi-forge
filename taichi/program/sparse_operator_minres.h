@@ -22,7 +22,8 @@ class OperatorMINRES {
                  DT relative_tolerance = static_cast<DT>(0),
                  SparseMatrix *matrix = nullptr,
                  SparseJacobiPreconditionerPlan *jacobi = nullptr,
-                 SparseBlockJacobiPreconditionerPlan *block_jacobi = nullptr)
+                 SparseBlockJacobiPreconditionerPlan *block_jacobi = nullptr,
+                 LinearOperatorHandle *preconditioner = nullptr)
       : program_(program),
         max_iterations_(max_iterations),
         absolute_tolerance_(absolute_tolerance),
@@ -59,10 +60,10 @@ class OperatorMINRES {
                 "Operator MINRES requires finite non-negative atol and rtol "
                 "with at least one positive tolerance.");
 
-    TI_ERROR_IF((jacobi && block_jacobi) ||
+    TI_ERROR_IF((jacobi && block_jacobi) || (matrix && preconditioner) ||
                     ((jacobi || block_jacobi) != (matrix != nullptr)),
-                "CPU MINRES requires exactly one matching preconditioner "
-                "for a stored matrix.");
+                "CPU MINRES accepts one stored or fixed-linear "
+                "preconditioner.");
     if (jacobi) {
       jacobi->require_positive_cpu_diagonal();
       preconditioner_plan_ = make_solver_preconditioner_plan(
@@ -70,6 +71,11 @@ class OperatorMINRES {
     } else if (block_jacobi) {
       preconditioner_plan_ = make_solver_preconditioner_plan(
           program_, *operator_plan_, *matrix, *block_jacobi, "block_jacobi");
+    } else if (preconditioner) {
+      preconditioner_plan_ = make_solver_preconditioner_plan(
+          program_, *operator_plan_, *preconditioner, "linear_operator");
+      stage_preconditioner_ =
+          preconditioner_plan_->action().provider_name() != "forge_cpu_native";
     }
     x_ = EigenT::Zero(rows_);
     b_ = EigenT::Zero(rows_);
@@ -82,7 +88,9 @@ class OperatorMINRES {
     p_ = EigenT::Zero(rows_);
     // Fixed CPU CSR/BSR accept raw host pointers. Compiled actions need
     // ndarrays or resolved dense storage, even for synchronous CPU kernels.
-    if (operator_plan_->provider_name() == "forge_cpu_native") {
+    // A and M are applied sequentially and can share one staging pair.
+    stage_operator_ = operator_plan_->provider_name() != "forge_cpu_native";
+    if (!stage_operator_ && !stage_preconditioner_) {
       return;
     }
     try {
@@ -322,7 +330,12 @@ class OperatorMINRES {
   DT apply_and_norm(const OperatorPinnedAction &generation,
                     const EigenT &input,
                     EigenT &output) {
-    submit_dense(preconditioner_plan_->action(), generation, input, output);
+    auto &action = preconditioner_plan_->action();
+    if (stage_preconditioner_) {
+      submit_staged(action, generation, input, output);
+    } else {
+      submit_dense(action, generation, input, output);
+    }
     preconditioner_apply_calls_.fetch_add(1, std::memory_order_relaxed);
     const double squared = dot(input, output);
     return squared >= 0.0 ? static_cast<DT>(std::sqrt(squared))
@@ -444,19 +457,26 @@ class OperatorMINRES {
   void apply_operator(const OperatorPinnedAction &generation,
                       const EigenT &input,
                       EigenT &output) {
-    if (!operator_input_) {
+    if (stage_operator_) {
+      submit_staged(*operator_plan_, generation, input, output);
+    } else {
       submit_dense(*operator_plan_, generation, input, output);
-      operator_apply_calls_.fetch_add(1, std::memory_order_relaxed);
-      return;
     }
-    const auto &descriptor = operator_plan_->descriptor();
+    operator_apply_calls_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void submit_staged(OperatorPlan &action,
+                     const OperatorPinnedAction &generation,
+                     const EigenT &input,
+                     EigenT &output) {
+    const auto &descriptor = action.descriptor();
     const auto input_address =
         program_->get_ndarray_data_ptr_as_int(operator_input_);
     const auto output_address =
         program_->get_ndarray_data_ptr_as_int(operator_output_);
     std::memcpy(reinterpret_cast<void *>(input_address), input.data(),
                 static_cast<std::size_t>(rows_) * sizeof(DT));
-    operator_plan_->submit(
+    action.submit(
         generation,
         {OperatorApplyMode::forward,
          OperatorVectorView::from_ndarray(
@@ -466,7 +486,6 @@ class OperatorMINRES {
              program_, *operator_output_, descriptor.range, true)});
     std::memcpy(output.data(), reinterpret_cast<const void *>(output_address),
                 static_cast<std::size_t>(rows_) * sizeof(DT));
-    operator_apply_calls_.fetch_add(1, std::memory_order_relaxed);
   }
 
   void release_workspace() {
@@ -497,6 +516,8 @@ class OperatorMINRES {
   std::unique_ptr<OperatorPlan> operator_plan_;
   std::unique_ptr<PreconditionerPlan> preconditioner_plan_;
   std::atomic<std::uint64_t> preconditioner_apply_calls_{0};
+  bool stage_operator_{false};
+  bool stage_preconditioner_{false};
   Ndarray *operator_input_{nullptr};
   Ndarray *operator_output_{nullptr};
   DataType dtype_{PrimitiveType::f32};

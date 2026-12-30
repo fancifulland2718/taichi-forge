@@ -5160,9 +5160,9 @@ class SolvePlan:
     device-convergent PCG requires recordable f32 A and M actions; qualified
     compiled-kernel, compiled-Graph, and composed providers share that
     capability contract.
-    MINRES supports identity, fixed CSR Jacobi and fixed BSR block Jacobi
-    on CPU (``f32``/``f64``) and CUDA/Vulkan (``f32``). Device plans also accept
-    trusted fixed-linear SPD actions. BiCGSTAB supports CPU ``f32``/``f64`` host actions and
+    MINRES supports identity, fixed CSR Jacobi, fixed BSR block Jacobi,
+    and trusted fixed-linear SPD actions on CPU (``f32``/``f64``) and
+    CUDA/Vulkan (``f32``). BiCGSTAB supports CPU ``f32``/``f64`` host actions and
     device-resident CUDA/Vulkan ``f32`` actions with an optional fixed-linear
     right preconditioner. Vulkan supports bounded masked
     execution or chunked host convergence checks, including relative tolerance.
@@ -5710,13 +5710,31 @@ class SolvePlan:
 
         if self.method == "minres":
             self._require_self_adjoint()
+            preconditioner_action = None
+            if isinstance(
+                self.preconditioner, (LinearOperator, PreconditionerPlan)
+            ):
+                if isinstance(self.preconditioner, PreconditionerPlan):
+                    self.preconditioner._require_target(self.operator)
+                    self.preconditioner._require_fixed_behavior("MINRES")
+                    preconditioner_scope = self.preconditioner.pin()
+                    preconditioner_action = (
+                        self.preconditioner._consumer_action
+                    )
+                else:
+                    preconditioner_action = self.preconditioner
+                self._require_fixed_linear_preconditioner(
+                    preconditioner_action
+                )
             if arch in cpu_arches:
                 options = {}
-                if self.preconditioner is not None:
+                if preconditioner_action is not None:
+                    options = {"preconditioner": preconditioner_action._handle}
+                elif self.preconditioner is not None:
                     if not isinstance(self.preconditioner, str):
                         raise TaichiRuntimeError(
-                            "CPU MINRES supports only identity, 'jacobi' "
-                            "or 'block_jacobi' preconditioning"
+                            "CPU MINRES requires a fixed LinearOperator, "
+                            "PreconditionerPlan, 'jacobi' or 'block_jacobi'"
                         )
                     method = self._build_minres_preconditioner()
                     options = {"matrix": core, method: self._native_preconditioner}
@@ -5753,21 +5771,7 @@ class SolvePlan:
                 arguments.extend([self.max_iterations, self.atol, self.rtol])
                 return configure(factory(*arguments))
 
-            if isinstance(
-                self.preconditioner, (LinearOperator, PreconditionerPlan)
-            ):
-                if isinstance(self.preconditioner, PreconditionerPlan):
-                    self.preconditioner._require_target(self.operator)
-                    self.preconditioner._require_fixed_behavior("MINRES")
-                    preconditioner_scope = self.preconditioner.pin()
-                    preconditioner_action = (
-                        self.preconditioner._consumer_action
-                    )
-                else:
-                    preconditioner_action = self.preconditioner
-                self._require_fixed_linear_preconditioner(
-                    preconditioner_action
-                )
+            if preconditioner_action is not None:
                 return configure(
                     _ti_core._make_device_operator_preconditioned_minres_solver(
                         self._program,

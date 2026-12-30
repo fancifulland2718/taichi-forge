@@ -683,14 +683,17 @@ result = plan.solve(rhs)
 CPU MINRES 支持所有兼容的 `f32/f64` operator provider，CUDA 与 Vulkan 支持 `f32`
 fixed CSR/BSR 和 compiled provider。`SolvePlan` 默认使用 identity。三个后端都可为
 fixed CSR 指定 `preconditioner="jacobi"`，为块大小 2 至 12 的 fixed BSR 指定
-`preconditioner="block_jacobi"`。CUDA 与 Vulkan 还接受可信的 device-native
-fixed-linear `LinearOperator` 或 `PreconditionerPlan`。
+`preconditioner="block_jacobi"`。三端还可接受兼容的固定线性 `LinearOperator`
+或已针对同一目标完成 `setup()` 的 `PreconditionerPlan`。该算子负责施加近似逆，精度须与
+目标相同，且须具备可信的 `self_adjoint=True` 和 `positive_definite=True` 声明，且不能
+声明为奇异。GPU 要求预条件算子原生在设备上执行。
 
 整个系统可以不定，但预条件器必须对称正定。CPU 在构建和刷新时检查 Jacobi
 逆对角元均为有限正数，或检查各对角块能通过对称正定分解。GPU 标量 Jacobi 的
-正定性由调用方保证。CPU 计划缓存预条件数据，`update_values()` 后在下次求解时
-刷新，单次求解期间固定版本。CPU fixed CSR/BSR 直接使用 9 个持久向量，
-无需额外的输入输出拷贝。逆对角元或块因子另占存储。
+正定性由调用方保证。CPU 内置预条件在 `update_values()` 后的下次求解时刷新。
+外部计划沿用显式 `update()` 与版本过期检查。单次求解期间固定目标与预条件版本。
+原生 fixed CSR/BSR 使用 9 个持久求解向量。若任一算子需要中转，两个算子共用
+一对额外的输入输出向量。逆对角元或块因子另占存储。
 
 MINRES 拒绝声明为 `singular=True` 的 operator，不提供 MINRES-QLP，也不提供兼容 singular
 系统的 minimum-length 语义。显式存储的对称 matrix 必须完整且一致地保存两个 half。
@@ -1331,7 +1334,7 @@ kernel/Graph provider 支持矩形 shape 和显式 adjoint。通用 `alpha/beta`
 | PCG + fixed-linear operator/plan | 受支持 provider，`f32/f64` | 可录制 compiled-kernel/Graph/composition A/M，`f32`；Graph/composition 自动使用 device-convergent | 可录制 compiled-kernel/Graph/composition A/M，`f32`；Graph/composition 自动使用 device-convergent |
 | MINRES + identity | 受支持 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，`f32` | fixed CSR/BSR 或 compiled provider，`f32` |
 | MINRES + Jacobi/block-Jacobi | 分别为 fixed CSR/BSR，`f32/f64` | 分别为 fixed CSR/BSR，`f32` | 分别为 fixed CSR/BSR，`f32` |
-| MINRES + fixed-linear operator/plan | 不支持 | 兼容的 device-native A/M，`f32` | 兼容的 device-native A/M，`f32` |
+| MINRES + fixed-linear operator/plan | 兼容的 A/M，`f32/f64` | 兼容的 device-native A/M，`f32` | 兼容的 device-native A/M，`f32` |
 | 独立批量 CG/PCG | fixed stored 或 compiled-kernel A/M，`f32` | fixed stored 或 recordable A/M，`f32` | fixed stored 或 recordable A/M，`f32` |
 | 批量异步 submission | 不支持 | fixed-budget stored/compiled-kernel 或 device-convergent recordable A/M，`f32` | fixed-budget stored/compiled-kernel 或 device-convergent recordable A/M，`f32` |
 | device-convergent 条件执行 | 不支持 | 上述单系统范围；独立批量 recordable A/M 仅显式 | 上述单系统范围；独立批量 recordable A/M 仅显式 |

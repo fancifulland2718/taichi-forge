@@ -453,7 +453,7 @@ BiCGSTAB 首步投影分母为零。MINRES 第一步的最小残差解仍是零�
 | `MatrixFreeBICGSTAB` | 非对称应用 operator | field/kernel 路径 | field/kernel 路径 | backend/dtype 支持该 operator 时可用 |
 | `ti.linalg.SolvePlan(method="cg")` | trait-qualified SPD stored/kernel/Graph operator | fixed CSR/BSR 与 composition，`f32/f64`；compiled provider 为 `f32` | fixed CSR、compiled provider 与 recordable composition，`f32` | fixed CSR/BSR、compiled provider 与 recordable composition，`f32` |
 | `ti.linalg.SolvePlan(method="pcg")` | trait-qualified SPD operator 与 preconditioner | CSR Jacobi、BSR block-Jacobi 或 fixed-linear operator，`f32/f64` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` |
-| `ti.linalg.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | 兼容 provider 支持 identity，fixed CSR/BSR 另支持 Jacobi/block-Jacobi，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
+| `ti.linalg.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | identity 或固定线性正定预条件，fixed CSR/BSR 另支持 Jacobi/block-Jacobi，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
 | `ti.linalg.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持的 CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
 | `ti.linalg.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持的 CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
 | `ti.linalg.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 1–32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
@@ -558,8 +558,8 @@ result = plan.solve(rhs)
 
 `SolvePlan` 支持 CPU `f32/f64` 与 CUDA/Vulkan `f32`，默认使用 identity。
 三端均可在 fixed CSR 上选择 `"jacobi"`，在 fixed BSR 上选择 `"block_jacobi"`。
-CPU 在构建和刷新时要求逆对角元为有限正数或对角块对称正定。CUDA/Vulkan 还可通过
-`LinearOperator` 或 `PreconditionerPlan` 提供兼容的 device-native fixed-linear action。
+CPU 在构建和刷新时要求逆对角元为有限正数或对角块对称正定。三端还可通过
+`LinearOperator` 或 `PreconditionerPlan` 提供兼容的固定线性预条件算子，GPU 要求原生在设备上执行。
 preconditioner 必须 SPD。该路径不提供 MINRES-QLP 或 minimum-length 语义，因此拒绝声明为
 singular 的 operator。两个对称 off-diagonal half 必须一致地存储。matrix 为 square 或
 diagonal 为正，都不足以满足

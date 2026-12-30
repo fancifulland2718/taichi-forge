@@ -47,7 +47,7 @@ mutable CSR/CSC 与 caller-owned fixed CSR/BSR，并使用 identity precondition
 `LinearOperator`。CPU 支持 `f32/f64`，CUDA/Vulkan 支持 `f32` fixed CSR/BSR 与
 compiled provider。默认使用 identity。三端均可选 fixed CSR 正对角 Jacobi 或
 fixed BSR 对称正定对角块的 block-Jacobi。对于零对角的约束行，不能直接使用
-标量 Jacobi。GPU 还可使用兼容的可信 fixed-linear preconditioner。显式 matrix
+标量 Jacobi。三端还支持兼容的固定线性对称正定预条件器，GPU 要求原生在设备上执行。显式 matrix
 必须完整且一致地存储两个对称 off-diagonal half。
 
 这是可复用的线性 runtime primitive，不是完整的 constraint 或 multiphysics solver。
@@ -110,7 +110,7 @@ padding成统一6-lane BSR。
 | `SparseSolver` direct solve | CSR/CSC providers | 文档列出的CSR provider | 不支持 |
 | `SparseCG` | mutable和fixed CSR/BSR capabilities | CSR和fixed BSR capabilities；受dtype/format限制 | 不支持 |
 | `SparseMINRES` | mutable和fixed CSR/BSR capabilities | 不支持 | 不支持 |
-| `ti.linalg.SolvePlan(method="minres")` | 兼容 operator 支持 identity，fixed CSR/BSR 另支持 Jacobi/block-Jacobi，`f32/f64` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` |
+| `ti.linalg.SolvePlan(method="minres")` | identity 或固定线性正定预条件，fixed CSR/BSR 另支持 Jacobi/block-Jacobi，`f32/f64` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` | fixed CSR/BSR 或 compiled operator，支持 identity/内置项/兼容 fixed-linear preconditioner，`f32` |
 | `SparseBiCGSTAB` | mutable和fixed CSR/BSR capabilities | 不支持 | 不支持 |
 | `ti.linalg.SolvePlan(method="bicgstab")` | 兼容 host action、identity/fixed-linear 右 preconditioner，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
 | `ti.linalg.SolvePlan(method="gmres")` | 兼容 host action、identity/fixed-linear 右 preconditioner，`f32/f64` | fixed CSR/BSR 或 compiled A/M、restart 1–32，`f32` | fixed CSR/BSR 或 compiled A/M、restart 1–32，`f32` |

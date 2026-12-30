@@ -811,17 +811,22 @@ CPU MINRES supports every compatible `f32/f64` operator provider. CUDA and
 Vulkan support `f32` fixed CSR/BSR and compiled providers. `SolvePlan` defaults
 to identity. On all three backends, use `preconditioner="jacobi"` for fixed
 CSR or `preconditioner="block_jacobi"` for fixed BSR with block size 2 through
-12. CUDA and Vulkan also accept a trusted device-native fixed-linear
-`LinearOperator` or `PreconditionerPlan`.
+12. All three also accept a compatible fixed-linear `LinearOperator` or a
+`PreconditionerPlan` set up for the same target. The action applies an
+approximate inverse in the same precision as the operator. It must have
+trusted `self_adjoint=True` and `positive_definite=True` traits and may not
+be declared singular. A GPU action must be device-native.
 
 The system may be indefinite, but the preconditioner must be symmetric
 positive definite. At setup and refresh, CPU MINRES requires finite positive
 Jacobi inverse entries or symmetric positive-definite diagonal blocks.
 Applications must ensure positivity for scalar Jacobi on GPUs. The CPU plan
-caches the preconditioner, refreshes it on the next solve after `update_values()`,
-and pins its generation throughout each solve. CPU fixed CSR/BSR uses nine
-persistent vectors without staging input and output copies. Inverse entries
-or block factors occupy separate storage.
+refreshes a cached built-in on the next solve after `update_values()`.
+External plans retain their explicit `update()` and stale-generation checks.
+Each solve pins the operator and preconditioner generations. Native fixed
+CSR/BSR actions use nine persistent solver vectors. If either action requires
+staging, both share one additional input/output pair. Inverse entries or
+block factors occupy separate storage.
 
 MINRES rejects an operator declared `singular=True`. It does not implement
 MINRES-QLP or minimum-length semantics for compatible singular systems. Both
@@ -1593,7 +1598,7 @@ unsupported.
 | PCG + fixed-linear operator/plan | Supported providers, `f32/f64` | Recordable compiled-kernel/Graph/composition A/M, `f32`; Graph/composition device-convergent automatically | Recordable compiled-kernel/Graph/composition A/M, `f32`; Graph/composition device-convergent automatically |
 | MINRES + identity | Supported providers, `f32/f64` | Fixed CSR/BSR or compiled provider, `f32` | Fixed CSR/BSR or compiled provider, `f32` |
 | MINRES + Jacobi/block-Jacobi | Fixed CSR/BSR respectively, `f32/f64` | Fixed CSR/BSR respectively, `f32` | Fixed CSR/BSR respectively, `f32` |
-| MINRES + fixed-linear operator/plan | Unsupported | Compatible device-native A/M, `f32` | Compatible device-native A/M, `f32` |
+| MINRES + fixed-linear operator/plan | Compatible A/M, `f32/f64` | Compatible device-native A/M, `f32` | Compatible device-native A/M, `f32` |
 | Independent batched CG/PCG | Fixed stored or compiled-kernel A/M, `f32` | Fixed stored or recordable A/M, `f32` | Fixed stored or recordable A/M, `f32` |
 | Batched asynchronous submission | Unsupported | Fixed-budget stored/compiled-kernel or device-convergent recordable A/M, `f32` | Fixed-budget stored/compiled-kernel or device-convergent recordable A/M, `f32` |
 | Device-convergent conditional execution | Unsupported | Single-system scopes listed above; independent batched recordable A/M explicit-only | Single-system scopes listed above; independent batched recordable A/M explicit-only |

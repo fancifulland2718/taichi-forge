@@ -127,6 +127,23 @@ def test_provider_neutral_minres_compiled_kernel_and_terminal_contracts():
     )
 
     assert plan.statistics()["resources"]["persistent_vector_count"] == 11
+    # Both compiled actions can share a single pair of staging ndarrays.
+    inverse = ti.linalg.LinearOperator.from_kernel(
+        symmetric_indefinite,
+        2,
+        topology,
+        numeric=_vector([0.5, 0.0, 0.0, 1.0]),
+        traits=ti.linalg.OperatorTraits.spd(),
+    )
+    custom = ti.linalg.SolvePlan(
+        operator, method="minres", preconditioner=inverse, max_iterations=8, atol=1e-6
+    )
+    del inverse
+    result = custom.solve(rhs)
+    assert result.converged
+    np.testing.assert_allclose(result.solution.to_numpy(), exact, atol=2e-5)
+    assert custom.statistics()["resources"]["persistent_vector_count"] == 11
+
     exact_initial = _vector(exact)
     initial = plan.solve(rhs, initial_guess=exact_initial)
     assert initial.converged and initial.iterations == 0
@@ -159,12 +176,12 @@ def test_provider_neutral_minres_trait_and_preconditioner_gates():
             self_adjoint=True, positive_definite=False, singular=False
         ),
     )
-    with pytest.raises(RuntimeError, match="CPU MINRES supports only identity"):
-        experimental.SolvePlan(
-            valid,
-            method="minres",
-            preconditioner=ti.linalg.identity(2),
-        )
+    with pytest.raises(RuntimeError, match="self_adjoint=True"):
+        experimental.SolvePlan(valid, method="minres", preconditioner=unknown)
+    explicit = experimental.SolvePlan(
+        valid, method="minres", preconditioner=ti.linalg.identity(2)
+    )
+    assert explicit.solve(_vector([1.0, -2.0])).converged
 
 
 def _indices(values):
@@ -296,3 +313,107 @@ def test_cpu_minres_scaled_system_checks_original_residual(method):
     result = plan.solve(rhs)
     assert result.converged
     assert np.linalg.norm(dense @ result.solution.to_numpy() - rhs.to_numpy()) <= 1e-10
+
+
+@pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_minres_fixed_spd_action_on_indefinite_system(dtype):
+    # A has negative diagonal entries. Apply the positive inverse of |A|.
+    diagonal = np.array([-1.0, 4.0, -16.0, 64.0])
+    matrix = _fixed_csr(np.diag(diagonal), dtype)
+    inverse = _fixed_csr(np.diag(1.0 / np.abs(diagonal)), dtype)
+    action = ti.linalg.aslinearoperator(inverse, traits=ti.linalg.OperatorTraits.spd())
+    tol = 2e-5 if dtype == ti.f32 else 1e-12
+    solver = _cpu_plan(matrix, action, max_iterations=2, atol=0.0, rtol=tol)
+    exact = np.array([1.0, -0.25, 0.5, 0.125])
+    guess = _vector([0.5, 0.5, 0.0, -0.25], dtype)
+    for scale in (1.0, 2.0):
+        if scale != 1:
+            matrix.update_values(_vector(scale * diagonal, dtype))
+            inverse.update_values(_vector(1 / np.abs(scale * diagonal), dtype))
+        rhs = _vector(scale * diagonal * exact, dtype)
+        result = solver.solve(rhs, initial_guess=guess)
+        assert result.converged and result.iterations == 2
+        residual = np.linalg.norm(scale * diagonal * result.solution.to_numpy() - rhs.to_numpy())
+        assert residual <= result.effective_tolerance
+        assert result.residual_norm == pytest.approx(residual, abs=tol)
+    stats = solver.statistics()
+    assert stats["identity"]["preconditioner_method"] == "linear_operator"
+    assert stats["operations"]["preconditioner_apply_calls"] == 6
+    assert stats["operations"]["preconditioner_numeric_generation_changes"] >= 1
+    assert stats["resources"]["persistent_vector_count"] == 9
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_minres_compiled_preconditioner_lifecycle():
+    @ti.kernel
+    def multiply(
+        count: ti.i32,
+        topology: ti.types.ndarray(dtype=ti.i32, ndim=1),
+        numeric: ti.types.ndarray(dtype=ti.f32, ndim=1),
+        x: ti.types.ndarray(dtype=ti.f32, ndim=1),
+        y: ti.types.ndarray(dtype=ti.f32, ndim=1),
+    ):
+        for i in range(count):
+            y[i] = numeric[i] * x[topology[i]]
+
+    action = ti.linalg.LinearOperator.from_kernel(
+        multiply, 2, _indices([0, 1]), numeric=_vector([0.25, 0.5]),
+        traits=ti.linalg.OperatorTraits.spd(),
+    )
+    target = ti.linalg.aslinearoperator(
+        _fixed_csr(np.diag([4.0, -2.0]), ti.f32),
+        traits=ti.linalg.OperatorTraits(self_adjoint=True, singular=False),
+    )
+    plan = ti.linalg.PreconditionerPlan(target, action).setup()
+    solver = ti.linalg.SolvePlan(target, method="minres", preconditioner=plan, atol=1e-5)
+    rhs = _vector([8.0, 2.0])
+    assert solver.solve(rhs).converged
+    pinned = plan.pin()
+    action.update_numeric(
+        _vector([0.125, 0.25]), expected_topology_version=1, expected_numeric_version=1,
+    )
+    with pytest.raises(RuntimeError, match="stale"):
+        solver.solve(rhs)
+    plan.update()
+    np.testing.assert_allclose(pinned.apply(rhs).to_numpy(), [2.0, 1.0])
+    np.testing.assert_allclose(plan.apply(rhs).to_numpy(), [1.0, 0.5])
+    result = solver.solve(rhs)
+    assert result.converged
+    np.testing.assert_allclose(result.solution.to_numpy(), [2.0, -1.0], atol=1e-5)
+    assert solver.statistics()["resources"]["persistent_vector_count"] == 11
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_minres_fixed_action_rejects_incompatible_plans():
+    target = ti.linalg.identity(2)
+    action = ti.linalg.identity(2)
+
+    def build(preconditioner):
+        return ti.linalg.SolvePlan(target, method="minres", preconditioner=preconditioner)
+
+    with pytest.raises(RuntimeError, match="same dtype"):
+        build(ti.linalg.identity(2, ti.f64))
+    with pytest.raises(RuntimeError, match="map the operator range"):
+        build(ti.linalg.identity(3))
+    with pytest.raises(RuntimeError, match="different target"):
+        build(ti.linalg.PreconditionerPlan(ti.linalg.identity(2), action).setup())
+    with pytest.raises(RuntimeError, match="fixed_linear"):
+        build(ti.linalg.PreconditionerPlan(target, action, behavior="variable_linear").setup())
+    with pytest.raises(RuntimeError, match="positive_definite=True"):
+        build(ti.linalg.aslinearoperator(
+            _fixed_csr(np.diag([1.0, -1.0]), ti.f32),
+            traits=ti.linalg.OperatorTraits(self_adjoint=True, positive_definite=False),
+        ))
+
+
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_minres_invalid_action_product_reports_breakdown():
+    # An incorrect SPD attestation must not turn a negative norm into success.
+    action = ti.linalg.aslinearoperator(
+        _fixed_csr(np.diag([-1.0, 1.0]), ti.f32), traits=ti.linalg.OperatorTraits.spd()
+    )
+    solver = ti.linalg.SolvePlan(ti.linalg.identity(2), method="minres", preconditioner=action)
+    result = solver.solve(_vector([1.0, 0.0]))
+    assert result.breakdown and not result.converged
+    assert result.residual_norm == 1.0
