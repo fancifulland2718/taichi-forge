@@ -189,3 +189,23 @@ def test_device_segmented_statistics_contracts():
     for bad in (dict(output=a["output"]), dict(output=ti.Vector.ndarray(3, ti.f32, 2)), dict(op="mean")):
         with pytest.raises(TypeError):
             ti.algorithms.device_segmented_reduce(**dict(vector, **bad))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_segmented_statistics_reuse_with_changing_layout():
+    runtime = ti.lang.impl.get_runtime()
+    # A large payload can select the parallel CPU loop even for a few groups.
+    for groups, capacity in ((3, 8), (129, 131), (5, 32769), (4097, 4097), (1, 1)):
+        args = _arrays(ti.f32, capacity, groups)
+        args["extent"].set(groups)
+        data = np.arange(1, capacity + 1, dtype=np.float32)
+        args["values"].from_numpy(data)
+        args["offsets"].from_numpy(np.arange(groups + 1, dtype=np.int32))
+        before = runtime.get_num_compiled_functions()
+        for op in ("mean", "sum_sq"):
+            ti.algorithms.device_segmented_reduce(**args, op=op)
+            assert args["status"][0] == 0
+            expected = data[:groups]
+            np.testing.assert_array_equal(args["output"].to_numpy(), expected if op == "mean" else expected**2)
+        if groups != 3 and not (ti.cfg.arch == ti.cpu and capacity == 32769):
+            assert runtime.get_num_compiled_functions() == before

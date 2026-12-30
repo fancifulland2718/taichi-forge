@@ -7,7 +7,7 @@ from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
 from taichi_forge.algorithms._operations._device_sparse import check_sparse_arrays, sparse_float_checks
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
-from taichi_forge.linalg._device_csr_matvec import _csr_index_check
+from taichi_forge.linalg._device_csr_matvec import _check_csr_prefix
 
 
 def _transform(
@@ -16,7 +16,8 @@ def _transform(
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR transforms do not support automatic differentiation")
-    if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
+    arch = ti.cfg.arch
+    if arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
         raise TaichiRuntimeError("Device CSR transforms require CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("extent must be a DeviceExtent")
@@ -48,36 +49,42 @@ def _transform(
         raise ValueError(f"Expected out of length {size}")
     if status.shape != (1,) or (upstream_status is not None and upstream_status.shape != (1,)):
         raise ValueError("Each status must have length one")
-    transform = _kernel(op, rows, cols, capacity, dtype, row_scale is not None, column_scale is not None,
-                        upstream_status is not None)
+    # Keep small CPU row and tail loops local instead of waking the worker
+    # pool for each dynamic range. Larger matrices still use parallel rows.
+    serial = arch in (ti.x64, ti.arm64) and rows <= 4096 and capacity <= 32768
+    transform = _kernel(
+        op, dtype, row_scale is not None, column_scale is not None, upstream_status is not None, serial
+    )
     # Unused read-only parameters disappear at specialization. No dummy allocations.
     transform(
         row_offsets, column_indices, values, out, status, extent.state,
         extent.state if upstream_status is None else upstream_status,
-        values if row_scale is None else row_scale, values if column_scale is None else column_scale,
+        values if row_scale is None else row_scale, values if column_scale is None else column_scale, cols,
     )
 
 
 @lru_cache(maxsize=128)
-def _kernel(op, rows, cols, capacity, dtype, left, right, chained):
+def _kernel(op, dtype, left, right, chained, serial):
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
-    check = _csr_index_check(rows, cols, capacity)
     nonfinite, flushed = sparse_float_checks(dtype)
-    size = rows if op == "diagonal" else capacity
 
     @ti.kernel
     def transform(
         offsets: index, columns: index, values: vector, out: vector, status: index,
-        state: index, upstream: index, row_values: vector, col_values: vector,
+        state: index, upstream: index, row_values: vector, col_values: vector, cols: ti.i32,
     ):
+        rows = offsets.shape[0] - 1
+        size = out.shape[0]
         for _ in range(1):
             prior = 0
             if ti.static(chained):
                 prior = upstream[0]
-            status[0] = check(offsets, columns, state, prior)
+            status[0] = _check_csr_prefix(offsets, columns, state, prior, rows, cols, values.shape[0])
         valid = status[0] == 0
         # A row owns its entire output range, including any repeated diagonal.
+        if ti.static(serial):
+            ti.loop_config(serialize=True)
         for r in range(rows):
             if valid:
                 accumulator = dtype(0.0)
@@ -123,6 +130,8 @@ def _kernel(op, rows, cols, capacity, dtype, left, right, chained):
         else:
             if ti.static(op != "diagonal"):
                 start = state[0]
+        if ti.static(serial):
+            ti.loop_config(serialize=True)
         for i in range(start, size):
             out[i] = dtype(0.0)
 

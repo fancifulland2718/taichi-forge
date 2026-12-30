@@ -62,7 +62,7 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
         if array.shape != (size,):
             raise ValueError(f"{operation} {name} must have length {size}")
 
-    dispatches = [(_validate_kernel(n, m, scatter), tuple(arrays))]
+    dispatches = [(_validate_kernel(n, scatter), tuple(arrays))]
     for i, (src, dst) in enumerate(zip(sources, outputs)):
         for name, array, size in ((f"src{i}", src, src_size), (f"dst{i}", dst, dst_size)):
             if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)) or len(array.shape) != 1:
@@ -93,12 +93,13 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
 
 
 @lru_cache(maxsize=128)
-def _validate_kernel(domain_capacity, index_capacity, scatter):
-    capacity = domain_capacity if scatter else index_capacity
+def _validate_kernel(domain_capacity, scatter):
     vector = ti.types.ndarray(ti.i32, 1)
 
     @ti.kernel
     def validate(indices: vector, domain_state: vector, index_state: vector, output_state: vector, status: vector):
+        index_capacity = indices.shape[0]
+        capacity = domain_capacity if ti.static(scatter) else index_capacity
         for _ in range(1):
             n, m = ti.device_extent_count(domain_state), ti.device_extent_count(index_state)
             error = 0

@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from itertools import combinations
+from math import prod
 
 import taichi_forge as ti
 from taichi_forge.algorithms._autodiff import is_fwd_mode_active, is_tape_active
@@ -63,11 +64,17 @@ def prepare_reduce(values, offsets, output, status, extent, op, indices, *, ordi
     backend = reduction_backend(dtype, op)
     if backend == "vulkan" and dtype == ti.f64 and not impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
         raise TaichiRuntimeError("Vulkan f64 reduction array storage requires shaderInt64")
-    return _reduce_kernel(values.element_type, capacity, groups, op, indices is not None), arrays
+    # Small CPU reductions cost less in the validation loop than in a second
+    # parallel dispatch. Bound both the number of rows and the scalar payload.
+    shape = values.element_type.shape()
+    parallel = (bool(shape) or op in ("mean", "sum_sq")) and not (
+        backend == "cpu" and groups <= 4096 and capacity * prod(shape) <= 32768
+    )
+    return _reduce_kernel(values.element_type, op, indices is not None, parallel), arrays
 
 
 @lru_cache(maxsize=128)
-def _reduce_kernel(dtype, capacity, groups, op, indexed):
+def _reduce_kernel(dtype, op, indexed, parallel):
     from taichi_forge.graph._operators._reduction_ops import indexed_combiner, partition_identity, reduction_combiner
 
     tensor = bool(dtype.shape())
@@ -109,26 +116,26 @@ def _reduce_kernel(dtype, capacity, groups, op, indexed):
         @ti.kernel
         def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector, indices: vector):
             for _ in range(1):
-                count, error = check_partition(state, offsets, capacity, groups)
-                for g in range(groups):
+                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
+                for g in range(output.shape[0]):
                     output[g], indices[g] = fold(values, offsets, g, error)
                 status[0] = error
-    elif tensor or op in ("mean", "sum_sq"):
+    elif parallel:
         @ti.kernel
         def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector):
             # Independent destinations can run in parallel after frame validation.
             for _ in range(1):
-                count, error = check_partition(state, offsets, capacity, groups)
+                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
                 status[0] = error
-            for g in range(groups):
+            for g in range(output.shape[0]):
                 result, origin = fold(values, offsets, g, status[0])
                 output[g] = result
     else:
         @ti.kernel
         def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector):
             for _ in range(1):
-                count, error = check_partition(state, offsets, capacity, groups)
-                for g in range(groups):
+                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
+                for g in range(output.shape[0]):
                     result, origin = fold(values, offsets, g, error)
                     output[g] = result
                 status[0] = error

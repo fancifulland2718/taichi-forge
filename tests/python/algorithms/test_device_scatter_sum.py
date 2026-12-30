@@ -165,3 +165,26 @@ def test_scatter_extrema_validate_columns_before_writes():
         with pytest.raises(TypeError, match="scalar"):
             fn(**args)
         np.testing.assert_array_equal(dst.to_numpy(), [77] * 4)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_scatter_extrema_reuse_with_changing_contributions():
+    runtime = ti.lang.impl.get_runtime()
+    for m in (4, 129, 2):
+        args = _args(m, 2)
+        args["contribution_extent"].set(m)
+        args["target_extent"].set(2)
+        args["indices"].from_numpy(np.arange(m, dtype=np.int32) % 2)
+        for column in args["values"]:
+            column.from_numpy(np.arange(m, dtype=np.int32 if column.dtype == ti.i32 else np.float32))
+        before = runtime.get_num_compiled_functions()
+        for fn, expected in (
+            (ti.algorithms.device_scatter_min, [0, 1]),
+            (ti.algorithms.device_scatter_max, [m - 2 + m % 2, m - 1 - m % 2]),
+        ):
+            fn(**args)
+            assert args["status"][0] == 0
+            for column in args["output"]:
+                np.testing.assert_array_equal(column.to_numpy(), expected)
+        if m != 4:
+            assert runtime.get_num_compiled_functions() == before

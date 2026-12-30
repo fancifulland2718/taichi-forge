@@ -169,3 +169,36 @@ def test_device_csr_parallel_row_failure_recovery():
             _check(status, out, np.zeros(n) if code else 2 * expected - 2, code)
             ti.linalg.device_csr_residual(*args, rhs, out, status, extent=extent, upstream_status=prior)
             _check(status, out, np.zeros(n) if code else 1 - expected, code)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_csr_transform_reuses_kernels_across_sizes():
+    # Rectangular scale and square transforms share validation, never a stale bound.
+    runtime = ti.lang.impl.get_runtime()
+    status = ti.ndarray(ti.i32, 1)
+    upstream = _array([0], ti.i32)
+    # Warm both scheduling modes and revisit the small size after a large one.
+    for n, tail in ((3, 2), (257, 1), (4097, 1), (8192, 3), (1, 5), (127, 0)):
+        extent = ti.DeviceExtent(n + tail)
+        extent.set(n)
+        offsets = _array(np.arange(n + 1), ti.i32)
+        columns = _array(np.r_[np.arange(n), np.full(tail, -1)], ti.i32)
+        values = _array(np.r_[np.arange(1, n + 1), np.full(tail, np.nan)])
+        matrix = offsets, columns, values
+        delta = _array(np.full(n, 2))
+        diag = ti.ndarray(ti.f32, n)
+        out = ti.ndarray(ti.f32, n + tail)
+        args = dict(extent=extent, upstream_status=upstream)
+        expected = np.arange(1, n + 1)
+        before = runtime.get_num_compiled_functions()
+        ti.linalg.device_csr_diagonal(*matrix, diag, status, **args)
+        _check(status, diag, expected)
+        ti.linalg.device_csr_add_diagonal(*matrix, delta, out, status, **args)
+        _check(status, out, np.pad(expected + 2, (0, tail)))
+        columns[n - 1] = n + 1
+        for width, prior, code in ((n + 2, 0, 0), (n, 0, 3), (n, 7, 5), (n + 2, 0, 0)):
+            upstream[0] = prior
+            ti.linalg.device_csr_scale(*matrix, out, status, row_scale=delta, cols=width, **args)
+            _check(status, out, np.zeros(n + tail) if code else np.pad(expected * 2, (0, tail)), code)
+        if n != 3 and not (ti.cfg.arch == ti.cpu and n == 4097):
+            assert runtime.get_num_compiled_functions() == before
