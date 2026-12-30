@@ -56,12 +56,33 @@ def field_read_coordinates(field: template(), indices: ndarray_type.ndarray(dtyp
 
 
 @kernel
+def snapshot_field_batch(fields: template(), spans: template(), extent: i32, output: ndarray_type.ndarray(ndim=1)):
+    # Each field owns a contiguous subrange in the same order as the host packet.
+    for i in range(extent):
+        for j in static(range(len(fields))):
+            if i < static(spans[j][0]):
+                if static(spans[j][1] == 0):
+                    output[static(spans[j][2]) + i] = fields[j][i]
+                else:
+                    value = fields[j][i]
+                    for k in static(range(spans[j][1])):
+                        output[static(spans[j][2] + k) + i * static(spans[j][1])] = value[k]
+
+
+@kernel
 def snapshot_field(field: template(), output: ndarray_type.ndarray(), offsets: template()):
     for I in grouped(output):
         if static(len(offsets) > 0):
             output[I] = field[I + Vector(offsets)]
         else:
             output[I] = field[I]
+
+
+@kernel
+def snapshot_short_field(field: template(), offset: i32, output: ndarray_type.ndarray(ndim=1)):
+    loop_config(serialize=True)
+    for i in range(output.shape[0]):
+        output[i] = field[i + offset]
 
 
 @kernel

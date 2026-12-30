@@ -1821,7 +1821,8 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 
 为 CPU、CUDA 或 Vulkan 创建有界读回流。接受紧凑 ndarray、标量、向量、矩阵 Field，
 也可用 `(source, rows)` 固定选择一维来源的部分位置。建议用 `with` 管理生命周期。
-`submit()` 在槽满时可以跳过采样，`poll()` 取走最新完成的 `ReadbackSnapshot(index, values)`
+`submit(before_capture=None)` 在槽满时可以跳过采样。可选的无参回调仅在准备采集时执行。
+`poll()` 取走最新完成的 `ReadbackSnapshot(index, values)`
 或返回 `None`。用 `stats()` 查看交付情况。每步都需要结果时请使用精确读回。
 详见[允许延迟的批量读回](zero_copy_interop.zh.md#允许延迟的批量读回)。
 

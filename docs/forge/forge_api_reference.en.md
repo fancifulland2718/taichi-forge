@@ -2225,7 +2225,8 @@ as the provider-specific compatibility spelling, and
 Create a bounded stream for sampled CPU, CUDA or Vulkan observations.
 Use compact ndarrays, scalar/vector/matrix Fields or `(source, rows)` pairs
 with fixed positions in a one-dimensional source. Use the stream as a
-context manager. `submit()` can skip a busy ring. `poll()` returns the
+context manager. `submit(before_capture=None)` can skip a busy ring. Its optional
+zero-argument callback runs only on admission. `poll()` returns the
 newest completed `ReadbackSnapshot(index, values)` once or `None`.
 Samples may be missed. Inspect `stats()` and use exact reads when every
 step matters. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).

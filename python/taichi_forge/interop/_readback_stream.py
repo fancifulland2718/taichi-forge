@@ -23,6 +23,43 @@ class ReadbackSnapshot(NamedTuple):
     values: tuple
 
 
+def _field_batch(specs):
+    """Pack a short, balanced set of complete columns in one DSL loop."""
+    if not 3 <= len(specs) <= 8 or not all(isinstance(f, (ScalarField, MatrixField)) for f in specs):
+        return None
+    for field in specs:
+        field._check_runtime()
+    impl.get_runtime().materialize()
+    dtype = specs[0].dtype
+    scalar = np.dtype(to_numpy_type(dtype))
+    spans = []
+    layouts = []
+    total = 0
+    for field in specs:
+        if field.dtype != dtype or len(field.shape) != 1 or any(field.snode.ptr.offset):
+            return None
+        if isinstance(field, MatrixField):
+            if field.ndim != 1 or field.n > 4:
+                return None
+            width = field.n
+        else:
+            width = 0
+        length = field.shape[0]
+        shape = (length, width) if width else (length,)
+        layouts.append((shape, scalar, total * scalar.itemsize))
+        spans.append((length, width, total))
+        total += length * max(width, 1)
+    extent = max(span[0] for span in spans)
+    if extent > 2 * min(span[0] for span in spans) or not 0 < total * scalar.itemsize <= 0x7fffffff:
+        return None
+
+    from taichi_forge._kernels import snapshot_field_batch
+
+    output = ScalarNdarray._private_scratch_storage(dtype, (total,))
+    spans = tuple(spans)
+    return output, lambda: snapshot_field_batch(specs, spans, extent, output), layouts
+
+
 def _source(spec, position, cpu_rows):
     """Prepare an optional projection. Its scratch is ordered before every D2H."""
     from taichi_forge import _kernels
@@ -40,14 +77,28 @@ def _source(spec, position, cpu_rows):
         impl.get_runtime().materialize()
     shape = tuple(source.shape)
     offsets = tuple(source.snode.ptr.offset) if field else ()
-    if rows is None:
+    cpu = impl.current_cfg().arch in (core.Arch.x64, core.Arch.arm64)
+
+    def complete():
+        if not field:
+            return source, None
         output = impl.ndarray(element_type(source), shape=shape)
+        if cpu and len(shape) == 1 and shape[0] <= 256:
+            # A short identity selection must not turn a serial gather into
+            # a parallel loop just because its index buffer was eliminated.
+            offset = offsets[0] if offsets else 0
+            return output, lambda: _kernels.snapshot_short_field(source, offset, output)
         return output, lambda: _kernels.snapshot_field(source, output, offsets)
 
+    if rows is None:
+        return complete()
     if len(shape) != 1:
         raise ValueError("Readback row selection requires a 1-D source")
     if isinstance(rows, slice):
-        rows = np.arange(*rows.indices(shape[0]), dtype=np.int64)
+        bounds = rows.indices(shape[0])
+        if shape[0] and bounds == (0, shape[0], 1):
+            return complete()
+        rows = np.arange(*bounds, dtype=np.int64)
     else:
         rows = np.asarray(rows)
     if rows.ndim != 1 or not rows.size or rows.dtype.kind not in "iu":
@@ -58,7 +109,9 @@ def _source(spec, position, cpu_rows):
     offset = offsets[0] if offsets else 0
     if high + offset > 2**31 - 1 or low + offset < -(2**31):
         raise ValueError("Readback row must fit signed i32")
-    cpu = impl.current_cfg().arch in (core.Arch.x64, core.Arch.arm64)
+    if len(rows) == shape[0] and low == 0 and high == len(rows) - 1:
+        if np.array_equal(rows, np.arange(len(rows), dtype=np.int64)):
+            return complete()
     if cpu and not field:
         dtype = np.dtype(to_numpy_type(source.dtype))
         full_shape = shape + tuple(source.element_shape)
@@ -107,7 +160,13 @@ class _ReadbackStream:
         self._failed = False
         self._closed = True
         self._cpu_rows = {}
-        prepared = tuple(_source(spec, i, self._cpu_rows) for i, spec in enumerate(sources))
+        self._preparing = False
+        sources = tuple(sources)
+        batch = _field_batch(sources)
+        if batch is not None:
+            prepared = (batch[:2],)
+        else:
+            prepared = tuple(_source(spec, i, self._cpu_rows) for i, spec in enumerate(sources))
         self._sources = tuple(src for src, _ in prepared)
         self._gathers = tuple(fn for _, fn in prepared if fn is not None)
         self._arrays = tuple(src.arr for src in self._sources)
@@ -115,6 +174,10 @@ class _ReadbackStream:
         self._layouts, self._size = _layout(self._sources, self._prog, counts)
         self._spans = tuple(slice(start, start + int(np.prod(shape)) * dtype.itemsize)
                             for shape, dtype, start in self._layouts)
+        if batch is not None:
+            # The transfer uses one physical span. The consumer sees the
+            # original per-field shapes and offsets within that span.
+            self._layouts = batch[2]
         self._closed = False
         try:
             for _ in range(slots):
@@ -156,30 +219,53 @@ class _ReadbackStream:
             np.take(scratch, rows, axis=0, out=out, mode="clip")
         return None
 
-    def submit(self):
-        """Offer one sample without waiting for a free slot or consumer acknowledgement."""
+    def submit(self, *, before_capture=None):
+        """Offer one sample without waiting for storage or a reader.
+
+        An optional zero-argument callback may prepare diagnostic fields.
+        It runs on the producer only after admission, never on a skipped
+        offer. Keep required work, errors and state changes outside it.
+        """
+        if before_capture is not None and not callable(before_capture):
+            raise TypeError("before_capture must be callable")
         with self._lock:
             self._check()
-            self._attempts += 1
+            if self._preparing:
+                raise RuntimeError("Cannot submit while preparing a readback")
             if not self._free:
-                # One ordered queue. Keep a completed sample when another
-                # slot exists, so submit-then-poll cannot starve the reader.
+                # On one ordered queue, leave a ready sample for submit-then-poll.
                 completion = self._pending[1 if len(self._pending) > 1 else 0][2]
                 if completion is not None and not completion.done():
+                    self._attempts += 1
                     self._skipped += 1
                     return False
-                _, slot, _ = self._pending.popleft()
-            else:
-                slot = self._free.pop()
-            try:
-                completion = self._enqueue(slot)
-            except BaseException:
-                # A prefix may already be in flight without a completion.
-                self._failed = True
-                self._free.append(slot)
-                raise
-            self._pending.append((self._attempts, slot, completion))
-            return True
+            if before_capture is None:
+                return self._capture()
+            self._preparing = True
+
+        # Do not call user code under the runtime lock. A poll can only
+        # free more slots. Keep the previous sample if preparation fails.
+        try:
+            before_capture()
+            with self._lock:
+                self._check()
+                return self._capture()
+        finally:
+            with self._lock:
+                self._preparing = False
+
+    def _capture(self):
+        slot = self._free.pop() if self._free else self._pending.popleft()[1]
+        try:
+            completion = self._enqueue(slot)
+        except BaseException:
+            # A prefix may already be in flight without a completion.
+            self._failed = True
+            self._free.append(slot)
+            raise
+        self._attempts += 1
+        self._pending.append((self._attempts, slot, completion))
+        return True
 
     def poll(self):
         """Take the newest completed snapshot once, or None. Never waits for a fence."""
