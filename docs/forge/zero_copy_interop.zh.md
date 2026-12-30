@@ -2702,6 +2702,33 @@ with ti.interop.prepare_readback([(position, [7, 2, 7]), status], slots=3) as st
 
 收敛、拒步、报警等不能漏掉中间结果的决策应继续使用精确读取或设备端判定。可用 `python benchmarks/latest_readback.py cuda --every 16` 比较准备、提交、消费和排空成本，检查有效样本数、跳过数及延迟。换用 `cpu` 或 `vulkan` 可测相应后端。
 
+### 每步都要检查时
+
+按结果影响哪一步来选读回方式。三槽限制了在途的包数，无法保证设备在某个时刻前完成。
+
+- 显示或趋势图可以用默认的 `delivery="latest"`。两次正常读数之间可能出现过异常。如果只需知道是否发生过，可在每次更新时把首个异常步号和原因保存在设备端，精确读回并处理后再清除。
+- CPU 需要逐步记录且允许晚几步处理时，用 `delivery="ordered"`。下面的记录器可以滞后，后续计算不依赖记录结果。把真实步号一起传回，便于与应用对照。
+- 下一步依赖 CPU 决策时，在提交本步后立即取到对应的精确结果再推进。若队列中有旧包，先按序处理，不能把队首当成当前步。Graph JIT 可用精确观测票据，独立 Runtime 用精确观测租约。
+- 同步点能移到设备端时，在每步内核中做判断或让 Graph 的条件序列写入谓词，通过 `if_then_else` 选择接受或拒绝。只有合格的设备分支才能省去主机选支。检查 `ti.graph.structured_control_capabilities()["device_control"]["if"]`，需要设备分支时用 `lowering_mode="native_required"`。显示采集放在决策之后。见[条件控制](graph_runtime_optimization.zh.md)和[三端回归](../../tests/python/graph/test_graph_readback_control.py)。
+
+```python
+with ti.interop.prepare_readback([step_id, status], delivery="ordered") as stream:
+    for _ in range(100):
+        advance(step_id, status)
+        try:
+            stream.submit()
+        except BufferError:
+            record(*stream.wait_next().values)
+            stream.submit()
+        sample = stream.poll()
+        if sample is not None:
+            record(*sample.values)
+    while (sample := stream.wait_next()) is not None:
+        record(*sample.values)
+```
+
+有序模式下，`poll()` 只检查队首，未完成就返回 `None`。`wait_next()` 等待队首，队列空时返回 `None`。槽满时 `submit()` 在执行回调前抛出 `BufferError`，不占序号。取走一个包后，在源数据改变之前重试本步。示例采用单个生产者和消费者。正常退出前应取完结果，仍有未读包时 `close()` 会报错。显式调用 `close(discard=True)` 或因异常退出上下文会放弃未读结果，`stats()["discarded"]` 记录放弃数。
+
 ## Vulkan 批量快照
 
 `ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。

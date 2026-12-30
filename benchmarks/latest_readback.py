@@ -1,4 +1,4 @@
-"""Compare exact and lossy observation with identical work and a final queue drain."""
+"""Compare exact, ordered and latest observation with identical work and a final queue drain."""
 
 import argparse
 from contextlib import nullcontext
@@ -19,16 +19,18 @@ def advance(x: ti.types.ndarray(ti.f32, ndim=1), flags: ti.types.ndarray(ti.i32,
 def measure(args, arrays, rows, mode):
     start = perf_counter_ns()
     x, flags = arrays
-    sources = [(a, rows) for a in arrays] if mode == "latest_rows" else arrays
-    context = (ti.interop.prepare_readback(sources, slots=args.slots)
-               if mode.startswith("latest") else nullcontext())
+    sources = [(a, rows) for a in arrays] if mode.endswith("_rows") else arrays
+    ordered = mode.startswith("ordered")
+    context = (ti.interop.prepare_readback(sources, slots=args.slots,
+                                           delivery="ordered" if ordered else "latest")
+               if ordered or mode.startswith("latest") else nullcontext())
     delays, checksum = [], 0
     last = 0
 
     def consume(step, index, values):
         nonlocal checksum, last
         a, b = values
-        if mode in ("exact", "latest_full"):
+        if mode == "exact" or mode.endswith("_full"):
             a, b = a[rows], b[rows]
         if index <= last or a[0] != rows[0] + index or b[-1] != index - rows[-1]:
             raise AssertionError((index, last, a, b))
@@ -44,6 +46,9 @@ def measure(args, arrays, rows, mode):
                 consume(step, step, (x.to_numpy(), flags.to_numpy()))
             elif stream is not None:
                 if step % args.every == 0:
+                    if ordered and step // args.every - len(delays) > args.slots:
+                        sample = stream.wait_next()
+                        consume(step, sample.index * args.every, sample.values)
                     stream.submit()
                 if step % args.poll_every == 0:
                     sample = stream.poll()
@@ -52,8 +57,7 @@ def measure(args, arrays, rows, mode):
         submitted = perf_counter_ns()
         ti.sync()
         if stream is not None:
-            sample = stream.poll()
-            if sample is not None:
+            while (sample := stream.poll()) is not None:
                 consume(args.steps, sample.index * args.every, sample.values)
             stats = stream.stats()
         else:
@@ -61,6 +65,8 @@ def measure(args, arrays, rows, mode):
     end = perf_counter_ns()
     if mode != "compute" and not delays:
         raise AssertionError("No sample was ever received")
+    if ordered and len(delays) != args.steps // args.every:
+        raise AssertionError("Missing ordered sample")
     if checksum != 0:
         raise AssertionError("Inconsistent snapshot checksum")
     return dict(mode=mode, prepare_us=(prepared - start) / 1e3, submit_and_consume_us=(submitted - prepared) / 1e3,
@@ -83,7 +89,7 @@ def main():
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, debug=False)
     arrays = ti.ndarray(ti.f32, args.size), ti.ndarray(ti.i32, args.size)
     rows = np.linspace(0, args.size - 1, args.rows, dtype=np.int32)
-    modes = ["compute", "exact", "latest_full", "latest_rows"]
+    modes = ["compute", "exact", "latest_full", "latest_rows", "ordered_full", "ordered_rows"]
     print(json.dumps(vars(args)))
     for iteration in range(args.rounds + 1):
         for mode in (reversed(modes) if iteration % 2 else modes):

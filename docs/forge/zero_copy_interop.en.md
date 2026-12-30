@@ -4388,6 +4388,33 @@ with ti.interop.prepare_readback([(position, [7, 2, 7]), status], slots=3) as st
 
 Keep exact reads or device-side decisions for convergence, rejection and alarms that require every intermediate value. Run `python benchmarks/latest_readback.py cuda --every 16` to compare preparation, submission, consumption and drain costs alongside sample counts, skips and lag. Substitute `cpu` or `vulkan` for other backends.
 
+### Checking every step
+
+Choose the delivery policy according to when the result affects computation. Three slots bound storage. They cannot guarantee a deadline.
+
+- Use the default `delivery="latest"` for display or trends. A fault can occur between two healthy samples. To retain the first fault, store its step and cause on the device on every update and clear them only after an exact read and handling.
+- Use `delivery="ordered"` when the CPU must log every result and can lag behind. The example below assumes that later computation is independent of the log. Include the application step in the packet.
+- If the next step depends on a CPU decision, obtain the exact result for this step before advancing. Process older packets first. The head may belong to an earlier step. Use exact observation tickets for Graph JIT and exact observation leases for standalone Runtime graphs.
+- For same-step device decisions, use a kernel guard or have a Graph condition write a predicate for `if_then_else`. Only qualified device branches avoid host selection. Check `ti.graph.structured_control_capabilities()["device_control"]["if"]` and use `lowering_mode="native_required"` when device execution is mandatory. Place display capture after the decision. See [control flow](graph_runtime_optimization.en.md) and the [three-backend test](../../tests/python/graph/test_graph_readback_control.py).
+
+```python
+with ti.interop.prepare_readback([step_id, status], delivery="ordered") as stream:
+    for _ in range(100):
+        advance(step_id, status)
+        try:
+            stream.submit()
+        except BufferError:
+            record(*stream.wait_next().values)
+            stream.submit()
+        sample = stream.poll()
+        if sample is not None:
+            record(*sample.values)
+    while (sample := stream.wait_next()) is not None:
+        record(*sample.values)
+```
+
+With ordered delivery, `poll()` checks only the oldest packet and returns `None` if it is not ready. `wait_next()` waits for that packet or returns `None` on an empty queue. A full stream raises `BufferError` before the callback and does not assign an index. Take one packet and retry the same step before modifying the sources. The example uses one producer and one consumer on the same thread. Drain the stream before normal exit. Unread packets cause `close()` to raise. Explicit `close(discard=True)` or exceptional context exit retires unread results and counts them in `stats()["discarded"]`.
+
 ## Vulkan snapshots and PyTorch CUDA storage
 
 Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)

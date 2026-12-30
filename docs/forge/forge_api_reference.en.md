@@ -2220,16 +2220,18 @@ Views share one Graph access epoch. `import_vulkan_cuda_allocation()` remains
 as the provider-specific compatibility spelling, and
 `current_cuda_device_uuid()` returns the active CUDA device's 16-byte UUID.
 
-### `ti.interop.prepare_readback(sources, *, slots=3)`
+### `ti.interop.prepare_readback(sources, *, slots=3, delivery="latest")`
 
 Create a bounded stream for sampled CPU, CUDA or Vulkan observations.
 Use compact ndarrays, scalar/vector/matrix Fields or `(source, rows)` pairs
 with fixed positions in a one-dimensional source. Use the stream as a
-context manager. `submit(before_capture=None)` can skip a busy ring. Its optional
-zero-argument callback runs only on admission. `poll()` returns the
-newest completed `ReadbackSnapshot(index, values)` once or `None`.
-Samples may be missed. Inspect `stats()` and use exact reads when every
-step matters. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).
+context manager. The optional zero-argument callback to `submit(before_capture=None)`
+runs only on admission. By default samples can be missed and `poll()` returns
+the newest completed `ReadbackSnapshot(index, values)` once or `None`.
+With `delivery="ordered"`, `poll()` only checks the oldest packet and `wait_next()`
+waits for it or returns `None` on an empty queue. A full stream raises `BufferError`.
+Consume a packet and retry the same step. Drain before closing or explicitly call
+`close(discard=True)`. Inspect `stats()` for delivery counts. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).
 
 ### `ti.interop.readback_batch(sources)`
 

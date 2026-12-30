@@ -1,4 +1,4 @@
-"""Bounded, latest-completed host snapshots on the ordinary Program queue."""
+"""Bounded host snapshots on the ordinary Program queue."""
 
 from collections import deque
 from typing import NamedTuple
@@ -17,7 +17,7 @@ from ._readback import _layout
 
 
 class ReadbackSnapshot(NamedTuple):
-    """One independently owned sample. Index counts all attempts, starting at one."""
+    """One independently owned sample. Index starts at one and includes latest-only skips."""
 
     index: int
     values: tuple
@@ -134,21 +134,25 @@ def _source(spec, position, cpu_rows):
     return output, lambda: gather(source, indices, output, serial)
 
 
-def prepare_readback(sources, *, slots=3):
-    """Prepare latest-only snapshots of ndarrays, Fields or (source, rows) pairs.
+def prepare_readback(sources, *, slots=3, delivery="latest"):
+    """Prepare snapshots of ndarrays, Fields or (source, rows) pairs.
 
     Rows are fixed zero-based 1-D positions or a slice. Submit on the producer
-    thread and poll at any cadence. Close explicitly to drain in-flight copies.
+    thread. The default "latest" allows skips. With "ordered", consume each
+    sample in order and handle BufferError before advancing the producer.
     """
     runtime = impl.get_runtime()
     with runtime._graph_execution_runtime_lock:
         if runtime.prog is None:
             raise RuntimeError("prepare_readback requires ti.init()")
-        return _ReadbackStream(runtime, sources, slots)
+        return _ReadbackStream(runtime, sources, slots, delivery)
 
 
 class _ReadbackStream:
-    def __init__(self, runtime, sources, slots):
+    def __init__(self, runtime, sources, slots, delivery):
+        if delivery not in ("latest", "ordered"):
+            raise ValueError('delivery must be "latest" or "ordered"')
+        self._ordered = delivery == "ordered"
         if isinstance(slots, bool) or not isinstance(slots, (int, np.integer)) or slots < 1:
             raise ValueError("slots must be a positive integer")
         self._lock = runtime._graph_execution_runtime_lock
@@ -225,6 +229,8 @@ class _ReadbackStream:
         An optional zero-argument callback may prepare diagnostic fields.
         It runs on the producer only after admission, never on a skipped
         offer. Keep required work, errors and state changes outside it.
+        A full ordered stream raises BufferError before admission. Consume
+        the oldest sample and retry with the same source state.
         """
         if before_capture is not None and not callable(before_capture):
             raise TypeError("before_capture must be callable")
@@ -233,6 +239,8 @@ class _ReadbackStream:
             if self._preparing:
                 raise RuntimeError("Cannot submit while preparing a readback")
             if not self._free:
+                if self._ordered:
+                    raise BufferError("Ordered readback full. Consume a snapshot and retry the same step.")
                 # On one ordered queue, leave a ready sample for submit-then-poll.
                 completion = self._pending[1 if len(self._pending) > 1 else 0][2]
                 if completion is not None and not completion.done():
@@ -268,12 +276,27 @@ class _ReadbackStream:
         return True
 
     def poll(self):
-        """Take the newest completed snapshot once, or None. Never waits for a fence."""
+        """Take the oldest ordered or newest latest snapshot if ready, without waiting."""
+        return self._take(wait=False)
+
+    def wait_next(self):
+        """Wait for just the oldest ordered snapshot. Return None if the queue is empty."""
+        if not self._ordered:
+            raise RuntimeError("wait_next requires ordered delivery")
+        return self._take(wait=True)
+
+    def _take(self, *, wait):
         with self._lock:
             self._check()
-            for index, slot, completion in reversed(self._pending):
-                if completion is not None and not completion.done():
-                    continue
+            candidates = self._pending if self._ordered else reversed(self._pending)
+            for index, slot, completion in candidates:
+                if completion is not None:
+                    if wait:
+                        completion.wait()
+                    elif not completion.done():
+                        if self._ordered:
+                            return None
+                        continue
                 fresh = np.empty(self._size, dtype=np.uint8)
                 host = fresh
                 if self._arch == core.Arch.cuda:
@@ -295,15 +318,21 @@ class _ReadbackStream:
     def stats(self):
         with self._lock:
             pending = len(self._pending)
-            return dict(submitted=self._attempts, skipped=self._skipped, delivered=self._delivered,
-                        superseded=self._attempts - self._skipped - self._delivered - pending,
-                        pending=pending, packet_bytes=self._size)
+            retired = self._attempts - self._skipped - self._delivered - pending
+            counts = dict(submitted=self._attempts, skipped=self._skipped, delivered=self._delivered,
+                          superseded=retired, pending=pending, packet_bytes=self._size)
+            if self._ordered:
+                counts.update(superseded=0, discarded=retired)
+            return counts
 
-    def close(self):
-        """Retire outstanding copies before returning pinned storage to the Program."""
+    def close(self, *, discard=False):
+        """Retire copies. Drain ordered results first or explicitly discard them."""
         with self._lock:
             if self._closed:
                 return
+            if self._ordered and self._pending and not discard and not self._failed:
+                if self._prog is impl.get_runtime().prog:
+                    raise BufferError("Unread ordered snapshots. Drain with wait_next() or close(discard=True).")
             self._closed = True
             if self._prog is impl.get_runtime().prog:
                 if self._failed:
@@ -325,13 +354,13 @@ class _ReadbackStream:
         self._check()
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, *_):
+        self.close(discard=exc_type is not None)
 
     def __del__(self):
         if not getattr(self, "_closed", True):
             try:
-                self.close()
+                self.close(discard=True)
             except Exception:
                 # Failed completions must not recycle pinned storage.
                 # The Program owns remaining allocations until reset.
