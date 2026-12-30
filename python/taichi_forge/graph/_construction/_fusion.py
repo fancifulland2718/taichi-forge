@@ -2,6 +2,7 @@
 
 import os
 import numpy as np
+from collections import Counter
 from collections.abc import Mapping
 from types import MappingProxyType
 from taichi_forge._lib import core as _ti_core
@@ -151,14 +152,23 @@ class _QualifiedFusionRuntimeSelector:
         self._cache = cache
         self._expected_replays = expected_replays
         self._space = space
-        self._runtime_scope = dict(runtime_scope)
-        self._source_commit = str(_ti_core.get_commit_hash()).lower()
+        source_commit = str(_ti_core.get_commit_hash()).lower()
         self._specs = {
             spec.spec_id: spec
             for spec in (self._space.baseline, *self._space.candidates)
         }
         self._variants = {}
-        self._failed_entries = set()
+        self._failures = {}
+        self._entries = tuple(
+            entry for entry in cache.entries
+            if entry.matches_static_scope(
+                semantic_plan_id=space.semantic_plan_id,
+                backend=space.baseline.backend,
+                source_commit=source_commit,
+                runtime_scope=runtime_scope,
+                expected_replays=expected_replays,
+            )
+        )
         self._attempts = 0
         self._qualified_selections = 0
         self._baseline_fallbacks = 0
@@ -197,49 +207,49 @@ class _QualifiedFusionRuntimeSelector:
             return None
         return cls(cache, expected_replays, space, runtime_scope)
 
-    def select(self, graph, args):
-        self._attempts += 1
-        entry, reason = self._cache.select(
-            semantic_plan_id=self._space.semantic_plan_id,
-            backend=self._space.baseline.backend,
-            source_commit=self._source_commit,
-            runtime_scope=self._runtime_scope,
-            bindings=_graph_fusion_binding_descriptors(args),
-            expected_replays=self._expected_replays,
-        )
-        if entry is None:
-            self._baseline_fallbacks += 1
-            self._last_reason = reason
-            self._last_entry_id = None
-            return graph._instance
-        self._last_entry_id = entry.identity
-        if entry.identity in self._failed_entries:
-            self._baseline_fallbacks += 1
-            self._last_reason = "materialization_previously_failed"
-            return graph._instance
-        spec = self._specs.get(entry.selected_spec_id)
-        if (
-            spec is None
-            or spec is self._space.baseline
-            or spec.execution_identity != entry.execution_identity
-            or self._space.baseline.execution_identity
-            != entry.baseline_execution_identity
-            or self._space.selected_spec_id != self._space.baseline.spec_id
-        ):
-            self._baseline_fallbacks += 1
-            self._last_reason = "executable_scope_mismatch"
-            return graph._instance
-        instance = self._variants.get(entry.identity)
-        if instance is None:
+    def prepare(self, graph):
+        # The cache is immutable. Only the bindings can vary between calls.
+        # Identical scopes can only ever be ambiguous. Keep them in the
+        # matcher so a conflicting qualification still falls back to baseline.
+        scopes = Counter(frozenset(entry.binding_scopes) for entry in self._entries)
+        for entry in self._entries:
+            if scopes[frozenset(entry.binding_scopes)] > 1:
+                continue
+            if entry.identity in self._variants or entry.identity in self._failures:
+                continue
+            spec = self._specs.get(entry.selected_spec_id)
+            if (
+                spec is None
+                or spec is self._space.baseline
+                or spec.execution_identity != entry.execution_identity
+                or self._space.baseline.execution_identity != entry.baseline_execution_identity
+                or self._space.selected_spec_id != self._space.baseline.spec_id
+            ):
+                self._failures[entry.identity] = "executable_scope_mismatch"
+                continue
             try:
                 instance = graph._materialize_qualified_fusion_instance(spec)
             except (RuntimeError, ValueError) as exc:
-                self._failed_entries.add(entry.identity)
-                self._baseline_fallbacks += 1
-                self._last_reason = f"materialization_failed:{type(exc).__name__}"
-                return graph._instance
+                self._failures[entry.identity] = f"materialization_failed:{type(exc).__name__}"
+                continue
             self._variants[entry.identity] = instance
             self._materializations += 1
+
+    def select(self, graph, args):
+        self._attempts += 1
+        bindings = _graph_fusion_binding_descriptors(args)
+        matches = tuple(entry for entry in self._entries if entry.matches_bindings(bindings))
+        if len(matches) != 1:
+            self._baseline_fallbacks += 1
+            self._last_reason = "ambiguous_qualification" if matches else "no_exact_qualification"
+            self._last_entry_id = None
+            return graph._instance
+        self._last_entry_id = matches[0].identity
+        instance = self._variants.get(self._last_entry_id)
+        if instance is None:
+            self._baseline_fallbacks += 1
+            self._last_reason = self._failures[self._last_entry_id]
+            return graph._instance
         self._qualified_selections += 1
         self._last_reason = "qualified"
         return instance

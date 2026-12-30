@@ -144,8 +144,12 @@ class _ReductionExecutable(NativeGraphExecutable):
                 builder.dispatch(fold, values, offsets, output, indices)
             else:
                 builder.dispatch(fold, values, offsets, output)
-        self._graph = builder.compile()
+        self._graph = builder.freeze()._compile_baseline(retained=True)
         self._bindings = self._graph.bind(bindings)
+
+    @property
+    def _retained_jit_graph(self):
+        return self._graph
 
     def run(self):
         self._graph.run(self._bindings)

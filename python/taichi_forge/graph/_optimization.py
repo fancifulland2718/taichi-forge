@@ -1852,24 +1852,19 @@ class _GraphFusionQualificationEntry:
     def identity(self):
         return self._identity
 
-    def matches(
-        self,
-        *,
-        semantic_plan_id,
-        backend,
-        source_commit,
-        runtime_scope,
-        bindings,
-        expected_replays,
-    ):
-        if (
-            semantic_plan_id != self.semantic_plan_id
-            or backend != self.backend
-            or source_commit != self.source_commit
-            or expected_replays < self.minimum_expected_replays
-            or tuple(sorted(runtime_scope.items())) != self.runtime_scope
-        ):
-            return False
+    def matches_static_scope(self, *, semantic_plan_id, backend, source_commit, runtime_scope, expected_replays):
+        return (
+            semantic_plan_id == self.semantic_plan_id
+            and backend == self.backend
+            and source_commit == self.source_commit
+            and expected_replays >= self.minimum_expected_replays
+            and tuple(sorted(runtime_scope.items())) == self.runtime_scope
+        )
+
+    def matches(self, *, bindings, **scope):
+        return self.matches_static_scope(**scope) and self.matches_bindings(bindings)
+
+    def matches_bindings(self, bindings):
         return len(self.binding_scopes) == len(bindings) and all(
             scope.name in bindings and scope.matches(bindings[scope.name])
             for scope in self.binding_scopes

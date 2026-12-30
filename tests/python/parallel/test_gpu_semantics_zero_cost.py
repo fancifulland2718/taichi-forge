@@ -32,12 +32,14 @@ def test_gpu_semantics_are_absent_from_python_launch_hot_paths():
         assert not any("gpu_semantics" in name for name in names | attributes)
 
     root = Path(__file__).resolve().parents[3]
-    program_source = (root / "taichi" / "program" / "program.cpp").read_text(encoding="utf-8")
+    source = root / "taichi" / "program" / "execution" / "program_launch.cpp"
+    program_source = source.read_text(encoding="utf-8")
     begin = program_source.index("void Program::RegisteredKernelExecutionPlan::launch(")
     end = program_source.index("Program::register_kernel_execution_plan(", begin)
     hot_path = program_source[begin:end]
     assert "gpu_semantics" not in hot_path
     assert "qualification" not in hot_path
+    assert "prepare_cuda_graph_kernels" not in hot_path
 
 
 @test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)

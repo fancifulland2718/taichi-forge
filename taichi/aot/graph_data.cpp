@@ -6566,6 +6566,48 @@ void CompiledGraph::run_aot_unchecked(
   }
 }
 
+void prepare_cuda_graph_kernels(const CompiledGraph &graph,
+                                Program &program,
+                                std::size_t gated_begin,
+                                std::size_t gated_end) {
+#if defined(TI_WITH_CUDA)
+  TI_ERROR_IF(program.compile_config().arch != Arch::cuda ||
+                  gated_begin > gated_end || gated_end > graph.dispatches.size(),
+              "Invalid CUDA Graph kernel preparation request");
+  program.ensure_runtime_submission_allowed("CUDA Graph kernel preparation");
+  auto trees = program.acquire_snode_tree_lifecycle_read_guard();
+  program.validate_snode_tree_dependencies(graph.snode_tree_dependencies);
+  // Check the whole plan before installing a registration. No raw frontend
+  // kernel pointer is needed, even after its definition has been retired.
+  for (const auto &dispatch : graph.dispatches) {
+    if (dispatch.cuda_capture_command)
+      continue;
+    const auto &handle = dispatch.jit_execution_handle();
+    TI_ERROR_IF(!dispatch.jit_belongs_to_program(program) || !handle ||
+                    !handle->active(),
+                "CUDA Graph build artifact has retired; rebuild the Graph.");
+  }
+  auto &launcher = dynamic_cast<cuda::KernelLauncher &>(
+      program.get_program_impl()->get_kernel_launcher());
+  auto submission = CUDAContext::get_instance().get_submission_lock_guard();
+  for (std::size_t i = 0; i < graph.dispatches.size(); ++i) {
+    const auto &dispatch = graph.dispatches[i];
+    if (dispatch.cuda_capture_command)
+      continue;
+    const auto &handle = dispatch.jit_execution_handle();
+    const auto &compiled =
+        dynamic_cast<const LLVM::CompiledKernelData &>(handle->compiled());
+    if (i >= gated_begin && i < gated_end) {
+      launcher.register_llvm_kernel_graph_gated(compiled, handle->registration());
+    } else {
+      launcher.register_llvm_kernel(compiled, handle->registration());
+    }
+  }
+#else
+  TI_ERROR("CUDA Graph preparation requires a CUDA build");
+#endif
+}
+
 void CompiledGraph::jit_run(
     const CompileConfig &compile_config,
     const std::unordered_map<std::string, IValue> &args) const try {

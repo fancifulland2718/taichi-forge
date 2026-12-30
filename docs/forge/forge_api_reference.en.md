@@ -5198,7 +5198,19 @@ For nested sequences, every inner definition has its own stop snapshot;
 ### `GraphBuilder.compile()`, `Graph.bind(arguments)`, `Graph.run(args, *, trace=False)`, and `Graph.submit(args)`
 
 `compile()` freezes the dispatch/sequential definition at the call and returns
-a runtime-bound `Graph`. `run(args)` submits one complete graph invocation and
+a runtime-bound `Graph`. On CUDA, JIT compilation registers kernels for the
+selected graph, including subgraphs retained by built-in operators.
+Enumeration and `freeze()` do not trigger registration. Statically excluded
+candidates and zero-budget loop bodies can be skipped. A runtime selector
+requires all reachable arms, including the default. A graph that can use
+both ordinary and masked entry points prepares both. Registration reuses
+kernel handles without executing user work or reading device predicates.
+This moves work into compilation and can increase memory use. Address-dependent
+CUDA Graph capture, workspace leases and optional diagnostics can still incur
+costs at binding or first use. Include construction, compilation, binding,
+submission, waits and teardown in end-to-end comparisons.
+
+`run(args)` submits one complete graph invocation and
 keeps the established fire-and-continue return contract. `submit(args)` uses
 the same execution path and returns a completion ticket. Both `run()` and
 `submit()` accept either an exact argument dictionary or a `GraphBindingSet`

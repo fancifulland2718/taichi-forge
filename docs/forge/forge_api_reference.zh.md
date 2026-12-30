@@ -4249,6 +4249,15 @@ measurement-path changed，不能当作正常执行 wall time 发布。
 ### `GraphBuilder.compile()`、`Graph.bind(arguments)`、`Graph.run(args, *, trace=False)` 与 `Graph.submit(args)`
 
 `compile()` 冻结调用时的 dispatch/sequential 定义并返回 runtime-bound `Graph`。
+CUDA JIT 在这一步注册选定执行图的内核，包括内置算子保留的子图。
+只枚举候选或调用 `freeze()` 不触发这一步。静态排除的候选和零次循环的
+循环体可跳过。运行时才能决定的分支会准备全部可达分支，含默认分支。
+若同一图可能使用普通入口和掩码入口，则两种入口都要注册。
+注册复用内核句柄，不执行用户计算，也不读取设备上的判断值。
+这会增加编译时间和可能用到的入口所占的内存。依赖实际地址的 CUDA Graph
+捕获、工作区租用及按需诊断仍可能在绑定或首次使用时产生开销。
+比较端到端耗时时，应计入构建、编译、绑定、提交、等待和资源释放。
+
 `run(args)` 提交一次完整 graph invocation，并保持既有的提交后继续执行返回合同；
 `submit(args)` 使用同一执行路径并返回完成票据。`run()` 与 `submit()` 都接受精确参数字典，
 或由同一个 Graph 的 `bind()` 发布的 `GraphBindingSet`。

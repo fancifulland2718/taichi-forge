@@ -2694,6 +2694,7 @@ class Graph:
         workspace_saturation="wait",
         definition=None,
         _cuda_concurrent_workspace_pair=False,
+        _retained=False,
     ) -> None:
         self._lifecycle_lock = threading.Lock()
         self._terminal_observation_token = object()
@@ -2908,9 +2909,18 @@ class Graph:
                 register = getattr(lease, "_register_graph_owner", None)
                 if register is not None:
                     register(self)
+            if self._execution_arch == "cuda" and not _retained:
+                self._prepare_cuda_kernels()
         except BaseException:
             self.close()
             raise
+
+    def _prepare_cuda_kernels(self):
+        from taichi_forge.graph._execution._cuda_preparation import prepare_cuda_kernels
+
+        prepare_cuda_kernels(self._spec.nodes, self._instance._executable)
+        if self._qualified_fusion_selector is not None:
+            self._qualified_fusion_selector.prepare(self)
 
     def prepare(self, arguments, *, execution_domain, mutable_parameters=()):
         """Prepare one immutable instance of a qualified CUDA/Vulkan Graph.
@@ -3195,6 +3205,8 @@ class Graph:
                 "Qualified fusion recipe did not materialize its exact "
                 "semantic and physical executable identity"
             )
+        if self._execution_arch == "cuda":
+            compiled_graph._prepare_cuda_kernels(impl.get_runtime().prog)
         return variant_spec.instantiate()
 
     def _qualified_execution_instance(self, args):

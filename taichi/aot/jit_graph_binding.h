@@ -1,8 +1,15 @@
 #pragma once
 
-#include "taichi/program/callable.h"
+#include "taichi/aot/graph_data.h"
 
 namespace taichi::lang::aot {
+
+// Prepare only immutable JIT kernels. Capture commands and launch packets
+// require actual bindings. A masked control region uses the gated launch ABI.
+TI_DLL_EXPORT void prepare_cuda_graph_kernels(const CompiledGraph &graph,
+                                               Program &program,
+                                               std::size_t gated_begin,
+                                               std::size_t gated_end);
 
 // Current JIT Graph bindings publish primal storage only. AOT's explicit
 // gradient binding extension is separate: never capture an adjoint with a null

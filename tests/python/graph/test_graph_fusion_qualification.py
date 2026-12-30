@@ -316,11 +316,25 @@ def test_qualified_fusion_materializes_once_and_falls_back_by_binding(
         encoding="utf-8",
     )
     monkeypatch.setenv(_CACHE_ENV, str(cache_path))
-    monkeypatch.setenv(_REPLAY_ENV, "10")
 
+    # A statically ineligible entry must not prepare its fused executable.
+    monkeypatch.setenv(_REPLAY_ENV, "9")
+    excluded = build()
+    assert excluded._qualified_fusion_stats["materializations"] == 0
+    excluded.close()
+    monkeypatch.setenv(_REPLAY_ENV, "10")
+    original = cache_path.read_text(encoding="utf-8")
+    duplicate = json.loads(original)
+    duplicate["entries"].append(dict(duplicate["entries"][0], evidence_id="ambiguous"))
+    cache_path.write_text(json.dumps(duplicate), encoding="utf-8")
+    ambiguous = build()
+    assert ambiguous._qualified_fusion_stats["materializations"] == 0
+    ambiguous.close()
+    cache_path.write_text(original, encoding="utf-8")
     graph = build()
     assert graph.physical_plan()["physical_dispatch_count"] == 4
-    assert graph._qualified_fusion_stats["materializations"] == 0
+    assert graph._qualified_fusion_stats["materializations"] == 1
+    assert graph._qualified_fusion_stats["attempts"] == 0
 
     def allocate(size):
         arrays = {name: ti.ndarray(ti.i32, shape=size) for name in array_names}
@@ -335,11 +349,14 @@ def test_qualified_fusion_materializes_once_and_falls_back_by_binding(
     with ti.ad.Tape(loss=loss):
         with pytest.raises(RuntimeError, match="primal-only"):
             graph.run(runtime_args)
-    assert graph._qualified_fusion_stats["materializations"] == 0
+    assert graph._qualified_fusion_stats["materializations"] == 1
 
+    program = ti.lang.impl.get_runtime().prog
+    registrations = program._debug_kernel_lifecycle_stats()["registered_executables"]
     graph.run(runtime_args)
     graph.run(runtime_args)
     graph.submit(runtime_args).wait()
+    assert program._debug_kernel_lifecycle_stats()["registered_executables"] == registrations
     np.testing.assert_array_equal(
         arrays["output"].to_numpy(), np.arange(257, dtype=np.int32) * 8 + 7
     )

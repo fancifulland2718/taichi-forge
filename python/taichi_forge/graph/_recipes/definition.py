@@ -387,6 +387,9 @@ class GraphDefinition:
     def compile(self, *, workspace_lanes=1, workspace_saturation="wait"):
         """Materialize the frozen baseline through the existing Graph runtime."""
 
+        return self._compile_baseline(workspace_lanes=workspace_lanes, workspace_saturation=workspace_saturation)
+
+    def _compile_baseline(self, *, workspace_lanes=1, workspace_saturation="wait", retained=False):
         from taichi_forge.graph._graph import Graph
 
         return Graph(
@@ -394,6 +397,7 @@ class GraphDefinition:
             workspace_lanes=workspace_lanes,
             workspace_saturation=workspace_saturation,
             definition=self,
+            _retained=retained,
         )
 
     def materialization_context(

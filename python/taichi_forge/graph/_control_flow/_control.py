@@ -2707,7 +2707,14 @@ def _branch_report_source(node, runtime_args, selector):
     # even through another argument. Only run() offers deferred reports.
     if node._cuda_decision is None:
         node._cuda_decision = ScalarNdarray(i32, (1,))
-    _save_cuda_branch_decision(runtime_args[selector], node._cuda_decision)
+    report = node._cuda_report_kernel
+    if report is None:
+        _save_cuda_branch_decision(runtime_args[selector], node._cuda_decision)
+    else:
+        report.jit_run(
+            impl.get_runtime().prog.config(),
+            {"selector": runtime_args[selector].arr, "decision": node._cuda_decision.arr},
+        )
     return node._cuda_decision
 
 
@@ -2948,6 +2955,7 @@ class _CompiledIfGraphNode:
         self._last_report = None
         self._pending_report = None
         self._cuda_decision = None
+        self._cuda_report_kernel = None
 
     @property
     def supports_native_submission(self):
@@ -3132,6 +3140,7 @@ class _CompiledIfGraphNode:
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
         self._cuda_decision = None
+        self._cuda_report_kernel = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         for cache in _branch_caches(self):
@@ -3399,6 +3408,7 @@ class _CompiledSwitchGraphNode:
         self._last_report = None
         self._pending_report = None
         self._cuda_decision = None
+        self._cuda_report_kernel = None
 
     @property
     def supports_native_submission(self):
@@ -3583,6 +3593,7 @@ class _CompiledSwitchGraphNode:
     def invalidate_runtime(self, preserve_executables=False):
         self._pending_report = None
         self._cuda_decision = None
+        self._cuda_report_kernel = None
         if self._vulkan_branch is not None:
             self._vulkan_branch.invalidate_runtime(preserve_executables=preserve_executables)
         for cache in _branch_caches(self):

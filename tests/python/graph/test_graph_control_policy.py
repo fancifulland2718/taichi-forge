@@ -1131,9 +1131,11 @@ def test_adaptive_routes_share_only_the_repeated_kernels(monkeypatch):
         return serial
 
     monkeypatch.setattr(policy, "begin", route)
-    ordinary, shared = (True, False), (False, True)
-    # Two initial condition actions, one body, then both checks again.
+    # A dictionary-first invocation can use the ordinary ABI. Bound
+    # adaptive submissions share the gated ABI for both control routes.
+    ordinary, shared = (True, False), (True, True)
     expected = [ordinary, shared, shared, shared, shared, shared, ordinary]
+    assert registrations(graph) == expected
     total = 0
     for i, (masked, limit) in enumerate(((False, 0), (True, 5), (False, 9), (True, 0), (False, 3)), 1):
         args["limit"].fill(limit)
@@ -1151,12 +1153,14 @@ def test_adaptive_routes_share_only_the_repeated_kernels(monkeypatch):
 
 @pytest.mark.parametrize("fixed", [False, True])
 @test_utils.test(arch=ti.cuda, offline_cache=False)
-def test_nonadaptive_first_capture_keeps_ordinary_registration(fixed):
+def test_compile_prunes_gated_registration_only_for_fixed_route(fixed):
     require_routes()
     graph, args = build(masked_execution=not fixed)
+    expected = [(True, False)] + [(True, not fixed)] * 3 + [(True, False)]
+    assert registrations(graph) == expected
     args["limit"].fill(2)
     graph.submit(graph.bind(args) if fixed else args, observations=False).wait()
-    assert registrations(graph) == [(True, False)] * 5
+    assert registrations(graph) == expected
     assert args["checks"][None] == 3
     graph.close()
 

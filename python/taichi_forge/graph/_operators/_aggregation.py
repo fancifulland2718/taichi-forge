@@ -363,7 +363,7 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
             builder = GraphBuilder(_capture_recipe_sources=False, _explicit_map_source_groups=())
             builder.dispatch(clear, *(symbols[name] for name in ("output", "indices") if name in symbols))
             builder.dispatch(aggregate, *symbols.values())
-            self._nested_graph = builder.compile()
+            self._nested_graph = builder.freeze()._compile_baseline(retained=True)
             self._nested_bindings = self._nested_graph.bind(source.arrays)
         self._plan = None
         self._program = None
@@ -379,6 +379,10 @@ class _GraphKeyedAggregationExecutable(NativeGraphExecutable):
         if "indices" in self._source.arrays or self._source.extent is not None:
             return self._source.manifests()[0].recipe_id
         return f"graph-keyed-aggregation:{self._strategy}"
+
+    @property
+    def _retained_jit_graph(self):
+        return self._nested_graph
 
     def run(self):
         if self._nested_graph is not None:

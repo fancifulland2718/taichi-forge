@@ -15,6 +15,7 @@
 #include "taichi/common/commit_hash.h"
 #include "taichi/common/runtime_contract.h"
 #include "taichi/aot/argpack_layout.h"
+#include "taichi/aot/jit_graph_binding.h"
 #include "taichi/rhi/cuda/cuda_capability.h"
 #ifdef TI_WITH_VULKAN
 #include "taichi/runtime/gfx/aot_module_builder_impl.h"
@@ -1102,6 +1103,9 @@ void bind_graph_execution(py::module &m) {
             }
             return dependencies;
           })
+      .def("_prepare_cuda_kernels", &aot::prepare_cuda_graph_kernels,
+           py::arg("program"), py::arg("gated_begin") = 0,
+           py::arg("gated_end") = 0, py::call_guard<py::gil_scoped_release>())
       .def("jit_run",
            [jit_run_graph](aot::CompiledGraph *self,
                            const CompileConfig &compile_config,

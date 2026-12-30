@@ -283,7 +283,7 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
                 output,
                 inclusive,
             )
-        self._nested_graph = builder.compile()
+        self._nested_graph = builder.freeze()._compile_baseline(retained=True)
         self._nested_bindings = self._nested_graph.bind(bindings)
 
     def _build_global_correction_graph(self):
@@ -309,7 +309,7 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
         builder.append_native(RetainedScanRecording(self._source.values.dtype, self._source.layout.num_items))
         builder.dispatch(gather, scanned, offsets, bases)
         builder.dispatch(correct, values, scanned, offsets, bases)
-        self._nested_graph = builder.compile()
+        self._nested_graph = builder.freeze()._compile_baseline(retained=True)
         self._nested_bindings = self._nested_graph.bind(
             {
                 "values": self._source.values,
@@ -336,6 +336,10 @@ class _GraphSegmentedScanExecutable(NativeGraphExecutable):
         from taichi_forge.graph._operators._segmented_scan_export import export_segmented_scan
 
         export_segmented_scan(self, context)
+
+    @property
+    def _retained_jit_graph(self):
+        return self._nested_graph
 
     def run(self):
         if self._strategy == _SERIAL_STRATEGY:
