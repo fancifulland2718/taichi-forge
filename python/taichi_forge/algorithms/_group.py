@@ -127,9 +127,51 @@ def workgroup_mask_map(
 
 
 @func
+def device_mask_map(
+    words: template(),
+    source: template(),
+    output: template(),
+    offsets: template(),
+    state: template(),
+    size: ti.i32,
+    capacity: ti.i32,
+    width: template(),
+    transform: template(),
+    word_offset: ti.i32 = 0,
+    output_offset: ti.i32 = 0,
+):
+    """Compact and transform a packed mask across multiple blocks.
+
+    Call once at kernel scope with disjoint arrays. Supply one i32 offset
+    per mask word and a DeviceExtent state. Use width=1 on CPU. The first
+    pass publishes the bounded count and overflow. Consume the result only
+    after both passes. Invalid spans publish [0, 1] and leave output intact.
+    """
+    ti.static_assert(transform is not None)
+    ti.loop_config(block_dim=width)
+    for lane in range(width):
+        count = _walk_mask(
+            words, output, size, capacity, width, word_offset, output_offset, source, transform, offsets
+        )
+        if lane == 0:
+            ti.device_extent_publish(state, capacity, count)
+
+    # The top-level loop boundary makes the word prefixes visible to all blocks.
+    # An empty extent also covers invalid spans and stale scratch from prior calls.
+    for index in range(ti.select(ti.device_extent_count(state) > 0, size, 0)):
+        group = index // 32
+        high = ti.cast(words[word_offset + group], ti.u32) >> (31 - index % 32)
+        if high & ti.u32(1):
+            rank = offsets[group] + (ti.cast(ti.math.popcnt(high), ti.i32) - 1)
+            if rank < capacity:
+                output[output_offset + rank] = transform(source[index], index, rank)
+
+
+@func
 def _walk_mask(
     words: template(), output: template(), size: ti.i32, capacity: ti.i32, width: template(),
     word_offset: ti.i32, output_offset: ti.i32, source: template() = None, transform: template() = None,
+    offsets: template() = None,
 ):
     ti.static_assert(width > 0 and (width & (width - 1)) == 0)
     lane = 0
@@ -150,6 +192,11 @@ def _walk_mask(
             groups = 0
             total = -1
 
+    if ti.static(offsets is not None):
+        if groups > offsets.shape[0]:
+            groups = 0
+            total = -1
+
     if ti.static(width == 1):
         ti.loop_config(serialize=True)
     for tile in range((groups + width - 1) // width):
@@ -165,16 +212,22 @@ def _walk_mask(
             prefix, count = workgroup_exclusive_sum(ti.cast(ti.math.popcnt(word), ti.i32), width)
             slot += prefix
             total += count
-        while word != 0 and slot < capacity:
-            bit = ti.cast(ti.math.clz(word), ti.i32)
-            index = 32 * group + bit
-            if ti.static(transform is not None):
-                output[output_offset + slot] = transform(source[index], index, slot)
-            else:
-                output[output_offset + slot] = index
-            slot += 1
-            word ^= ti.u32(1) << (31 - bit)
-        if ti.static(width == 1):
-            # Count remaining bits even when no more indices can be stored.
-            total = slot + ti.cast(ti.math.popcnt(word), ti.i32)
+        if ti.static(offsets is not None):
+            if group < groups:
+                offsets[group] = slot
+            if ti.static(width == 1):
+                total += ti.cast(ti.math.popcnt(word), ti.i32)
+        else:
+            while word != 0 and slot < capacity:
+                bit = ti.cast(ti.math.clz(word), ti.i32)
+                index = 32 * group + bit
+                if ti.static(transform is not None):
+                    output[output_offset + slot] = transform(source[index], index, slot)
+                else:
+                    output[output_offset + slot] = index
+                slot += 1
+                word ^= ti.u32(1) << (31 - bit)
+            if ti.static(width == 1):
+                # Count remaining bits even when no more indices can be stored.
+                total = slot + ti.cast(ti.math.popcnt(word), ti.i32)
     return total

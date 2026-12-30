@@ -8,13 +8,18 @@ from taichi_forge_runtime.aot import Runtime
 from tests import test_utils
 
 
-@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("method", ["indices", "mapped", "parallel", "short_scratch"])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False, offline_cache=False)
-def test_mask_indices_replay(tmp_path, mapped):
+def test_mask_indices_replay(tmp_path, method):
+    mapped = method != "indices"
+    parallel = method in ("parallel", "short_scratch")
     width = 1 if ti.cfg.arch == ti.cpu else 128
     n = 8195
     sizes = {"words": 1 + (n + 31) // 32, "indices": n + 2, "state": 2, "params": 4, "population": width}
     sizes["source"] = n
+    if parallel:
+        # The two-pass path needs word offsets in place of the per-lane count buffer.
+        sizes["population"] = (n + 31) // 32 - int(method == "short_scratch")
     source_values = np.arange(n, dtype=np.int32) * 11 + 7
     arr = ti.types.ndarray(ti.i32, 1)
 
@@ -24,20 +29,25 @@ def test_mask_indices_replay(tmp_path, mapped):
 
     @ti.kernel
     def build(words: arr, indices: arr, state: arr, params: arr, population: arr, source: arr):
-        ti.loop_config(block_dim=width)
-        for lane in range(width):
-            count = 0
-            if ti.static(mapped):
-                count = ti.algorithms.workgroup_mask_map(
-                    words, source, indices, params[0], params[1], width, transform, params[2], params[3]
-                )
-            else:
-                count = ti.algorithms.workgroup_mask_indices(
-                    words, indices, params[0], params[1], width, params[2], params[3]
-                )
-            population[lane] = count
-            if lane == 0:
-                ti.device_extent_publish(state, params[1], count)
+        if ti.static(parallel):
+            ti.algorithms.device_mask_map(
+                words, source, indices, population, state, params[0], params[1], width, transform, params[2], params[3]
+            )
+        else:
+            ti.loop_config(block_dim=width)
+            for lane in range(width):
+                count = 0
+                if ti.static(mapped):
+                    count = ti.algorithms.workgroup_mask_map(
+                        words, source, indices, params[0], params[1], width, transform, params[2], params[3]
+                    )
+                else:
+                    count = ti.algorithms.workgroup_mask_indices(
+                        words, indices, params[0], params[1], width, params[2], params[3]
+                    )
+                population[lane] = count
+                if lane == 0:
+                    ti.device_extent_publish(state, params[1], count)
 
     def exercise(args, write, run):
         write(args["source"], source_values)
@@ -66,11 +76,14 @@ def test_mask_indices_replay(tmp_path, mapped):
             write(args["indices"], expected)
             run()
             invalid = not (0 <= size <= (n if mapped else bits.size) and 0 <= capacity <= n + 1)
+            if parallel and size > sizes["population"] * 32:
+                invalid = True
             count = -1 if invalid else len(active)
             kept = 0 if invalid else min(capacity, count)
             rows = np.asarray(active[:kept], dtype=np.int32)
             expected[1:1 + kept] = source_values[rows] + 3 * rows - np.arange(kept) if mapped else rows
-            np.testing.assert_array_equal(args["population"].to_numpy(), np.full(width, count))
+            if not parallel:
+                np.testing.assert_array_equal(args["population"].to_numpy(), np.full(width, count))
             np.testing.assert_array_equal(args["state"].to_numpy(), [kept, int(invalid or count > capacity)])
             np.testing.assert_array_equal(args["indices"].to_numpy(), expected)
 

@@ -3,6 +3,7 @@ from ._group import warp_sum as warp_sum
 from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
 from ._group import workgroup_mask_indices as workgroup_mask_indices
 from ._group import workgroup_mask_map as workgroup_mask_map
+from ._group import device_mask_map as device_mask_map
 from ._failure import device_record_failure as device_record_failure
 from ._failure import device_acknowledge_failure as device_acknowledge_failure
 from ._height_bounds import height_bounds as height_bounds

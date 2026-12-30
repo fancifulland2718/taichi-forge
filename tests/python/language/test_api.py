@@ -461,6 +461,7 @@ user_api[ti.algorithms] = [
     "device_dense_conflict_winner_source",
     "device_gather",
     "device_group_rows",
+    "device_mask_map",
     "device_prefix",
     "device_record_failure",
     "device_scatter_max",

@@ -123,6 +123,46 @@ consumption, dependent updates or costly transforms, retain the index list
 and compare a subsequent `range(ti.device_extent_count(state))` against
 a capacity loop with an in-loop guard on the target backend.
 
+### Mapping a large packed set across blocks
+
+A dense mask can leave one block walking long lists of set bits. To spread
+the transform across blocks, call `device_mask_map` **once at kernel scope**.
+Its first loop stores one exclusive prefix per word. The second loop visits
+the source positions in parallel, using the population through each selected
+bit to recover its stable rank. It does not need an index array or a host
+count. Supply the same lane-local transform as above.
+
+```python
+vec = ti.types.ndarray(ti.i32, 1)
+
+@ti.kernel
+def map_rows(words: vec, source: vec, output: vec, offsets: vec, state: vec):
+    ti.algorithms.device_mask_map(
+        words, source, output, offsets, state, source.shape[0], output.shape[0], 128, transform
+    )
+```
+
+Use a supported power-of-two width on GPU and 1 on CPU. Keep all five
+arrays disjoint. Reuse an i32 scratch array of at least `ceil(size / 32)`
+elements for `offsets`, and pass `DeviceExtent.state` for `state`. Match the
+capacity to that extent. The two optional trailing arguments `word_offset`
+and `output_offset` retain the semantics above. Scratch starts at zero.
+The extent records the bounded population and overflow. Invalid spans,
+including short scratch, publish `[0, 1]` and leave the output unchanged.
+Read the result only after the map completes.
+
+The second loop costs an extra dispatch and visits all source positions for
+a nonempty result. Compare both maps and the index paths for your density
+and size. The benchmark below reports allocation and source upload separately.
+Each batch includes resetting the output, one flags upload, packing and mapping
+on every step, one final wait and a full result check. The first sample is
+a single warm-up step. The remaining samples give cumulative microseconds
+per step through submission, synchronization and verification.
+
+```sh
+python benchmarks/mask_map_bench.py --arch vulkan --sizes 4096 32769 131072
+```
+
 ## Retaining the first failure
 
 For checks that run every step, keep a zero-initialized signed integer
