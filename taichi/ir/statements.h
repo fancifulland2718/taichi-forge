@@ -1482,6 +1482,12 @@ class OffloadedStmt : public Stmt {
   bool const_end{false};
   int32 begin_value{0};
   int32 end_value{0};
+  // After CPU partitioning begin/end describe the worker loop. Keep
+  // logical constants separately; dynamic bounds still use the original
+  // global temporary offsets, evaluated once before the worker launch.
+  bool cpu_dynamic_chunks{false};
+  std::optional<int32> cpu_logical_begin;
+  std::optional<int32> cpu_logical_end;
   std::optional<HostRangeBounds> host_launch_range;
   std::optional<HostRangeBound> host_block_dim;
   int grid_dim{1};
@@ -1578,6 +1584,9 @@ class OffloadedStmt : public Stmt {
                      const_end,
                      begin_value,
                      end_value,
+                     cpu_dynamic_chunks,
+                     cpu_logical_begin,
+                     cpu_logical_end,
                      host_launch_range,
                      host_block_dim,
                      grid_dim,

@@ -1,4 +1,4 @@
-"""Static CPU partitions eliminate empty work without specializing call values."""
+"""CPU partitions eliminate empty work without specializing call values."""
 
 import numpy as np
 import pytest
@@ -134,3 +134,44 @@ def test_static_reduction_and_serial_side_effects(tmp_path):
         finally:
             target.close()
     graph.close()
+
+
+@test_utils.test(arch=ti.cpu, cpu_max_num_threads=8, offline_cache=False)
+def test_dynamic_chunks_track_device_bounds_and_empty_replay():
+    rows = ti.ndarray(ti.i32, 8192)
+    bounds = ti.ndarray(ti.i32, 2)
+
+    @ti.kernel
+    def write(a: ti.types.ndarray(ti.i32, 1), span: ti.types.ndarray(ti.i32, 1)):
+        for i in range(span[0], span[1]):
+            a[i + 17] = i
+
+    builder = ti.graph.GraphBuilder()
+    kind = ti.graph.ArgKind.NDARRAY
+    builder.dispatch(write, ti.graph.Arg(kind, "a", ti.i32, ndim=1), ti.graph.Arg(kind, "span", ti.i32, ndim=1))
+    graph = builder.compile()
+    try:
+        binding = graph.bind(dict(a=rows, span=bounds))
+        for run in (lambda: write(rows, bounds), lambda: graph.run(binding)):
+            for begin, length, tasks in (
+                (5, -1, 0), (-17, 0, 0), (3, 1, 1), (-4, 512, 1), (0, 513, 2),
+                (2, 1025, 3), (-17, 8192, 8), (11, 0, 0), (2**31 - 1, 0, 0),
+            ):
+                bounds.from_numpy(np.array([begin, begin + length], np.int32))
+                rows.fill(-100)
+                ti.sync()
+                ti.profiler.set_cpu_scheduler_telemetry(True, reset=True)
+                try:
+                    run()
+                    ti.sync()
+                    stats = ti.profiler.query_cpu_scheduler_telemetry()
+                finally:
+                    ti.profiler.set_cpu_scheduler_telemetry(False)
+                assert stats["jobs_submitted"] == int(tasks > 0)
+                assert stats["tasks_requested"] == stats["tasks_completed"] == tasks
+                expected = np.full(8192, -100, np.int32)
+                if length > 0:
+                    expected[begin + 17:begin + 17 + length] = np.arange(begin, begin + length)
+                np.testing.assert_array_equal(rows.to_numpy(), expected)
+    finally:
+        graph.close()

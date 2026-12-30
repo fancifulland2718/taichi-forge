@@ -211,7 +211,18 @@ class MakeCPUMultithreadedRangeFor : public BasicStmtVisitor {
 
     irpass::replace_all_usages_with(inner_loop, offloaded, inner_loop);
 
-    // Update the offloaded stmt.
+    // Keep the original range for dynamic scheduling. The body retains
+    // exactly the same chunk width, ownership and iteration order.
+    if ((!offloaded->const_begin || !offloaded->const_end) &&
+        !offloaded->begin_stmt && !offloaded->end_stmt && !offloaded->reversed &&
+        chunks.count > 0) {
+      offloaded->cpu_dynamic_chunks = true;
+      if (offloaded->const_begin)
+        offloaded->cpu_logical_begin = offloaded->begin_value;
+      if (offloaded->const_end)
+        offloaded->cpu_logical_end = offloaded->end_value;
+    }
+
     // Submit the productive chunks with the original worker request.
     offloaded->const_begin = true;
     offloaded->const_end = true;

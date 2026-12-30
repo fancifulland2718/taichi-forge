@@ -440,6 +440,9 @@ std::unique_ptr<Stmt> OffloadedStmt::clone() const {
   new_stmt->const_end = const_end;
   new_stmt->begin_value = begin_value;
   new_stmt->end_value = end_value;
+  new_stmt->cpu_dynamic_chunks = cpu_dynamic_chunks;
+  new_stmt->cpu_logical_begin = cpu_logical_begin;
+  new_stmt->cpu_logical_end = cpu_logical_end;
   new_stmt->host_launch_range = host_launch_range;
   new_stmt->host_block_dim = host_block_dim;
   new_stmt->grid_dim = grid_dim;

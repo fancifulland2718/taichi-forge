@@ -1,4 +1,7 @@
 #include "taichi/codegen/cpu/codegen_cpu.h"
+
+#include <limits>
+
 #include "taichi/codegen/llvm/promote_task_locals.h"
 #include "taichi/runtime/llvm/aot_cpu_range.h"
 
@@ -42,6 +45,43 @@ class TaskCodeGenCPU : public TaskCodeGenLLVM {
                  IRNode *ir)
       : TaskCodeGenLLVM(id, config, tlctx, kernel, ir, nullptr) {
     TI_AUTO_PROF
+  }
+
+  // Compute the active prefix at submission, from the same snapshots
+  // used by the chunk body. Never read live device arrays on the host.
+  llvm::Value *dynamic_chunk_count(OffloadedStmt *stmt) {
+    auto bound = [&](std::optional<int32> value, std::size_t offset)
+        -> llvm::Value * {
+      if (value)
+        return builder->getInt64(*value);
+      auto *ptr = call("RuntimeContext_get_temporary_pointer", get_context(),
+                       tlctx->get_constant(static_cast<int64>(offset)));
+      return builder->CreateSExt(builder->CreateLoad(builder->getInt32Ty(), ptr),
+                                 builder->getInt64Ty());
+    };
+    auto *lo = bound(stmt->cpu_logical_begin, stmt->begin_offset);
+    auto *hi = bound(stmt->cpu_logical_end, stmt->end_offset);
+    auto *length = builder->CreateSub(hi, lo);
+    auto *zero = builder->getInt64(0);
+    // Below workers * 512 the original partition has a constant
+    // 512-element stride. Above it, keep the original worker count.
+    auto *grain = builder->getInt64(kCpuMinChunkSize);
+    auto *needed = builder->CreateUDiv(
+        builder->CreateAdd(length, builder->getInt64(kCpuMinChunkSize - 1)),
+        grain);
+    auto *workers = builder->getInt64(stmt->end_value);
+    auto *active = builder->CreateSelect(
+        builder->CreateICmpULT(needed, workers), needed, workers);
+    // Mirror cpu_range_chunk_count's conservative fallback when an
+    // inactive trailing chunk could wrap its original i32 begin.
+    auto *last = builder->CreateAdd(lo, builder->CreateMul(workers, grain));
+    auto *safe = builder->CreateICmpSLE(
+        last, builder->getInt64(std::numeric_limits<int32>::max()));
+    auto *nonempty = builder->CreateSelect(safe, active, workers);
+    // An empty loop has no chunk arithmetic, even at the i32 limit.
+    auto *count = builder->CreateSelect(builder->CreateICmpSGT(hi, lo),
+                                        nonempty, zero);
+    return builder->CreateTrunc(count, builder->getInt32Ty());
   }
 
   void create_offload_range_for(OffloadedStmt *stmt) override {
@@ -230,15 +270,19 @@ class TaskCodeGenCPU : public TaskCodeGenLLVM {
     } else {
       // Only the ordinary CPU chunk transform owns this outer [0, workers)
       // range. TLS and block callbacks may have effects even in empty chunks.
-      if (compile_config.llvm_aot_relocatable_roots &&
-          compile_config.make_cpu_multithreading_loop &&
-          stmt->host_launch_range && !stmt->reversed && !stmt->tls_prologue &&
-          !stmt->tls_epilogue && !stmt->bls_prologue && !stmt->bls_epilogue &&
-          stmt->const_begin && stmt->begin_value == 0 && stmt->const_end &&
-          stmt->end_value == compile_config.cpu_max_num_threads &&
-          (stmt->host_launch_range->begin.has_inputs() ||
-           stmt->host_launch_range->end.has_inputs())) {
-        end = LLVM::emit_cpu_chunk_count(*builder, *func, stmt->end_value);
+      if (stmt->cpu_dynamic_chunks && !stmt->tls_prologue &&
+          !stmt->tls_epilogue && !stmt->bls_prologue && !stmt->bls_epilogue) {
+        end = dynamic_chunk_count(stmt);
+        if (compile_config.llvm_aot_relocatable_roots &&
+            stmt->host_launch_range &&
+            (stmt->host_launch_range->begin.has_inputs() ||
+             stmt->host_launch_range->end.has_inputs())) {
+          // A prepared binding can further restrict the same worker loop.
+          // A partially bound call still uses its current live arguments.
+          auto *cap =
+              LLVM::emit_cpu_chunk_count(*builder, *func, stmt->end_value);
+          end = builder->CreateSelect(builder->CreateICmpULT(end, cap), end, cap);
+        }
       }
       call(scheduler, get_arg(0), tlctx->get_constant(stmt->num_cpu_threads),
            begin, end, tlctx->get_constant(step),

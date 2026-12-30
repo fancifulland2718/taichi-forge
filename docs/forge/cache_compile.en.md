@@ -72,8 +72,14 @@ reads CompileIQ tuning records nor enables automatic search.
 CPU execution keeps the existing thread pool and contiguous inner loops. For
 static ranges with proven safe partition arithmetic, the compiler removes empty
 trailing chunks while preserving productive chunks, `parallelize` requests and
-`serialize` semantics. Dynamic bounds are not specialized to the first call.
-`parallelize` controls available workers; it does not guarantee work for each worker.
+`serialize` semantics. Ordinary dynamic ranges reuse the bounds evaluated
+for each launch, including graph replay and prepared AOT calls. With the
+512-element minimum chunk size, 513 elements need two chunks when at
+least two are available. An empty range skips the parallel job. Computing
+its bounds and running other tasks still cost time. The compiler keeps
+the original worker range for separate thread or block callbacks and
+when partition arithmetic could wrap. `parallelize` limits available
+workers without guaranteeing work for every worker.
 The legacy `loop_config(block_dim_adaptive=False)` option has no consumer. It now
 emits a compile-time deprecation warning instead of mutating unused global state.
 Use `parallelize/serialize` on CPU and `block_dim` on GPU.

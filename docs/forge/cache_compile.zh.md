@@ -56,7 +56,10 @@ CUDA/Vulkan 在编译期为常量范围或源码可证明上界的普通 range �
 
 CPU 仍使用原有线程池和连续内循环。对于分块算术可证明安全的静态范围，编译器裁掉
 尾部空 chunk，保留有工作 chunk 的原有划分、`parallelize` 请求和 `serialize` 语义。
-动态边界不按首次调用特化。`parallelize` 控制可用 worker 数，不保证每个 worker 都有工作。
+普通动态范围在每次执行时复用本次求出的边界，图回放和已准备的 AOT 调用也按当前值派发。
+采用最小块长 512 且允许至少两块时，513 个元素只需两块。空范围跳过并行作业，
+边界求值和其他任务仍有开销。存在独立的线程或块回调，或分块算术可能溢出时，
+保留原有派发范围。`parallelize` 限制可用工作线程数，不保证每个线程都有工作。
 旧参数 `loop_config(block_dim_adaptive=False)` 没有实际消费者，现于编译时提示已弃用，
 不再修改无效的全局状态；CPU 用 `parallelize/serialize`，GPU 用 `block_dim`。
 

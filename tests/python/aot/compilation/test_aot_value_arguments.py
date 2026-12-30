@@ -129,7 +129,7 @@ def test_jit_aot_function_contract_matches_values_effects_and_static_inputs(tmp_
 
 @test_utils.test(arch=ti.cpu, cpu_max_num_threads=8, offline_cache=False)
 @pytest.mark.parametrize("cleanup", [False, True])
-def test_cpu_prepare_specializes_only_fixed_range_chunks(tmp_path, cleanup):
+def test_cpu_prepare_combines_fixed_and_live_range_chunks(tmp_path, cleanup):
     from taichi_forge.profiler.cpu_scheduler import (
         query_cpu_scheduler_telemetry, set_cpu_scheduler_telemetry,
     )
@@ -160,7 +160,7 @@ def test_cpu_prepare_specializes_only_fixed_range_chunks(tmp_path, cleanup):
         for start, stop, fixed, chunks in (
             (11, 13, (1, 2), 1), (5, 518, (1, 2), 2),
             (3, 3, (1, 2), 0), (10, 9, (1, 2), 0),
-            (0, 2, (1,), 8), (0, 1025, (1,), 8),
+            (0, 2, (1,), 1), (0, 1025, (1,), 3),
         ):
             bound = entry.bind(data, Scalar("i32", start), Scalar("i32", stop), active)
             ready = stack.enter_context(closing(bound.prepare(specialize=True, constant_args=fixed)))
@@ -173,11 +173,22 @@ def test_cpu_prepare_specializes_only_fixed_range_chunks(tmp_path, cleanup):
                 query_cpu_scheduler_telemetry(reset=True)
                 ready.run()
                 runtime.wait()
-                # Shape takes three chunks; the live array load keeps all eight.
-                assert query_cpu_scheduler_telemetry()["tasks_requested"] == chunks + 3 + 8
+                # Shape takes three chunks. The live range follows its
+                # current value, including after this binding has been reused.
+                live = (stop + 511) // 512
+                assert query_cpu_scheduler_telemetry()["tasks_requested"] == chunks + 3 + live
                 expected = np.full(size, 2, dtype=np.int32)
                 expected[start:stop] += 1
                 expected[:stop] += 4
+                np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), expected)
+
+                active.write(np.zeros(1, np.int32))
+                query_cpu_scheduler_telemetry(reset=True)
+                ready.run()
+                runtime.wait()
+                assert query_cpu_scheduler_telemetry()["tasks_requested"] == chunks + 3
+                expected += 2
+                expected[start:stop] += 1
                 np.testing.assert_array_equal(np.frombuffer(data.read(), np.int32), expected)
         finally:
             set_cpu_scheduler_telemetry(False, reset=True)
