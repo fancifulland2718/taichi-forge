@@ -681,6 +681,57 @@ def _magnitude_and_infinity_bits(x):
 
 
 @func
+def isfinite(x):
+    """Classify floating-point values componentwise, including under fast math."""
+    magnitude, infinity = _magnitude_and_infinity_bits(x)
+    return magnitude < infinity
+
+
+@func
+def checked_update(previous, candidate, lower, upper):
+    """Return (value, accepted) for one independent scalar or vector update.
+
+    All components must be finite and inside the inclusive bounds. A failed
+    check preserves the complete previous value. The caller owns any global
+    rejection flag, checkpoint and rollback across rows.
+    """
+    valid = isfinite(candidate) & (candidate >= lower) & (candidate <= upper)
+    if static(candidate.is_tensor()):
+        accepted = valid.all()
+        return ops.select(accepted, candidate, previous), accepted
+    return ops.select(valid, candidate, previous), valid
+
+
+@func
+def _rounded_f32(x):
+    # Canonicalize signed zero through integer bits to keep reassociation
+    # from erasing the rounding error even with shader fast math enabled.
+    bits = ops.bit_cast(x, u32)
+    return ops.bit_cast(ops.select(bits == u32(0x80000000), u32(0), bits), f32)
+
+
+@func
+def compensated_add(value, increment, remainder):
+    """Advance an f32 scalar or vector and return its new additive remainder.
+
+    Start with a zero remainder. Save and restore both values together.
+    For finite increments with finite intermediate sums. Subnormal behavior
+    follows the device. No change to ordinary addition or field assignment.
+    """
+    impl.static_assert(
+        value.element_type() == f32 and increment.element_type() == f32 and remainder.element_type() == f32,
+        "compensated_add expects f32 inputs",
+    )
+    delta = _rounded_f32(increment + remainder)
+    rounded = _rounded_f32(value + delta)
+    # FastTwoSum needs the larger magnitude first, independently per lane.
+    large = abs(value) >= abs(delta)
+    hi = ops.select(large, value, delta)
+    lo = ops.select(large, delta, value)
+    return rounded, lo - _rounded_f32(rounded - hi)
+
+
+@func
 def isinf(x):
     """Determines whether the parameter is positive or negative infinity, element-wise.
 
@@ -754,7 +805,9 @@ __all__ = [
     "atan2",
     "ceil",
     "clamp",
+    "checked_update",
     "clz",
+    "compensated_add",
     "cos",
     "cross",
     "degrees",
@@ -768,6 +821,7 @@ __all__ = [
     "fract",
     "inf",
     "inverse",
+    "isfinite",
     "isinf",
     "isnan",
     "ivec2",
