@@ -102,16 +102,26 @@ class LoopScopeAttribute:
 
 
 class LoopScopeGuard:
-    def __init__(self, scopes, non_static_guard=None):
+    def __init__(self, scopes, non_static_guard=None, kernel=None):
+        self.kernel = kernel
         self.scopes = scopes
         self.non_static_guard = non_static_guard
 
     def __enter__(self):
+        if self.kernel is not None:
+            # An inlined function has its own AST context. Keep the outer
+            # workgroup width through nested loops and restore it on exit.
+            self.previous_dim = getattr(self.kernel, "_outer_block_dim", None)
+            if self.previous_dim is None:
+                self.kernel._outer_block_dim = getattr(self.kernel, "_pending_block_dim", None)
+            self.kernel._pending_block_dim = None
         self.scopes.append(LoopScopeAttribute(self.non_static_guard is None))
         if self.non_static_guard:
             self.non_static_guard.__enter__()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.kernel is not None:
+            self.kernel._outer_block_dim = self.previous_dim
         self.scopes.pop()
         if self.non_static_guard:
             self.non_static_guard.__exit__(exc_type, exc_val, exc_tb)
@@ -285,10 +295,13 @@ class ASTTransformerContext:
         return VariableScopeGuard(self.local_scopes)
 
     # e.g.: For, While
-    def loop_scope_guard(self, is_static=False):
+    def loop_scope_guard(self, is_static=False, *, for_loop=False):
         if is_static:
             return LoopScopeGuard(self.loop_scopes)
-        return LoopScopeGuard(self.loop_scopes, self.non_static_control_flow_guard())
+        kernel = impl.get_runtime().current_kernel if for_loop else None
+        if getattr(kernel, "_pending_block_dim", None) is None:
+            kernel = None
+        return LoopScopeGuard(self.loop_scopes, self.non_static_control_flow_guard(), kernel)
 
     def non_static_if_guard(self, if_node: ast.If):
         return NonStaticIfGuard(

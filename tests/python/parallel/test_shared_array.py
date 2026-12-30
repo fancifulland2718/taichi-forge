@@ -425,9 +425,10 @@ def test_shared_array_scope_rejected_by_aot_and_graph():
             ti.simt.block.sync()
 
     builder = ti.graph.GraphBuilder()
-    builder.dispatch(invalid_graph)
+    # Dispatch can already lower the kernel to inspect its task manifest.
     with pytest.raises(
         SyntaxError,
         match="SharedArray must be declared inside a parallel Taichi range-for loop",
     ):
+        builder.dispatch(invalid_graph)
         builder.compile()

@@ -6,6 +6,10 @@
   to widen accumulation. Keep integer intermediates in range. The reduction
   tree can round differently from a sequential sum.
   Use exactly the same power of two in `ti.loop_config(block_dim=...)`.
+  Forge rejects a mismatched explicit constant loop width when it is known
+  at compilation. The caller must still ensure the actual launch width matches.
+  CUDA can finish the i32 and f32 tree with a full warp of 32 lanes. Portable
+  capture uses shared memory and keeps the same pair order.
   Pad the range to full blocks and call uniformly. Pass a scalar mask for
   inactive lanes, including the padding. An empty block yields zero for sum,
   positive infinity for minimum and negative infinity for maximum (the

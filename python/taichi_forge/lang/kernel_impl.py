@@ -1950,6 +1950,7 @@ class Kernel:
             self.kernel_cpp = kernel_cxx
             self.runtime.inside_kernel = True
             self.runtime.current_kernel = self
+            self._pending_block_dim = self._outer_block_dim = None
             self._deployment_context = deployment
             assert self.runtime.compiling_callable is None
             self.runtime.compiling_callable = kernel_cxx

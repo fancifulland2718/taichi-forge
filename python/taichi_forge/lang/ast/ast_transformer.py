@@ -1897,7 +1897,7 @@ class ASTTransformer(Builder):
                 raise TaichiSyntaxError("'ti.static' cannot be nested")
             with ctx.loop_scope_guard(is_static=True):
                 return ASTTransformer.build_static_for(ctx, node, double_decorator == "grouped")
-        with ctx.loop_scope_guard():
+        with ctx.loop_scope_guard(for_loop=True):
             if decorator == "ndrange":
                 if double_decorator != "":
                     raise TaichiSyntaxError("No decorator is allowed inside 'ti.ndrange")

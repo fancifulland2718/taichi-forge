@@ -14,7 +14,7 @@ def inputs():
 
 def check(values):
     for i, step in enumerate(inputs()):
-        exact = 1. + 13 * step
+        exact = (0. if i % 8 == 0 else 1.) + 13 * step
         accepted = math.isfinite(exact) and abs(exact) <= 1.5
         target = exact if accepted else 1.
         value = array("f", [target])[0]

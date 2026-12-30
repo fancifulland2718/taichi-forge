@@ -750,7 +750,10 @@ def _block_dim(dim):
         deployment.model_blocks.add(extent(dim))
         get_runtime().compiling_callable.ast_builder().model_block_dim(dim.ptr)
         return
-    get_runtime().compiling_callable.ast_builder().block_dim(dim)
+    runtime = get_runtime()
+    runtime.compiling_callable.ast_builder().block_dim(dim)
+    if runtime.current_kernel is not None:
+        runtime.current_kernel._pending_block_dim = dim
 
 
 def _block_dim_adaptive(block_dim_adaptive):

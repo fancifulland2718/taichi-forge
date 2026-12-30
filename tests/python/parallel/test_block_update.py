@@ -23,6 +23,8 @@ def update(src: ti.types.ndarray(ti.f32, 1), dst: ti.types.ndarray(ti.f32, 2)):
         for k in range(13):
             v, carry = ti.math.compensated_add(v, ti.Vector([src[i], -src[i]]), carry)
         # Only the second component may fall outside the asymmetric domain.
+        if i % 8 == 0:
+            v, carry = ti.math.compensated_add(v, -old, carry)
         kept, valid = ti.math.checked_update(old, v, -1.5, 5.)
         for j in ti.static(range(2)):
             dst[i, j] = kept[j]
@@ -99,6 +101,28 @@ def test_block_extrema_and_accumulation_width():
     np.testing.assert_array_equal(dst.to_numpy(), np.repeat(expected, 128, axis=0))
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=True, offline_cache=False)
+def test_block_add_keeps_pair_order():
+    @ti.kernel
+    def reduce(x: ti.types.ndarray(), out: ti.types.ndarray(), size: ti.template()):
+        ti.loop_config(block_dim=size)
+        for i in range(x.shape[0]):
+            out[i] = ti.simt.block.reduce_add(x[i], size, i % size < size - 3)
+
+    data = np.random.default_rng(1234).standard_normal(4096).astype(np.float32)
+    x = ti.ndarray(ti.f32, data.shape)
+    out = ti.ndarray(ti.f32, data.shape)
+    x.from_numpy(data)
+    for size in (32, 128):
+        reduce(x, out, size)
+        ref = data.reshape(-1, size).copy()
+        ref[:, -3:] = 0
+        while ref.shape[1] > 1:
+            left, right = np.split(ref, 2, axis=1)
+            ref = left + right
+        np.testing.assert_array_equal(out.to_numpy(), np.repeat(ref[:, 0], size))
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_block_size_contract():
     @ti.kernel
@@ -109,3 +133,16 @@ def test_block_size_contract():
 
     with pytest.raises(ti.TaichiCompilationError, match="positive power of two"):
         invalid(ti.ndarray(ti.i32, 32))
+
+    @ti.func
+    def nested(i):
+        return ti.simt.block.reduce_max(i, 64)
+
+    @ti.kernel
+    def mismatch(out: ti.types.ndarray()):
+        ti.loop_config(block_dim=32)
+        for i in range(64):
+            out[i] = nested(i)
+
+    with pytest.raises(ti.TaichiCompilationError, match="match loop_config"):
+        mismatch(ti.ndarray(ti.i32, 64))
