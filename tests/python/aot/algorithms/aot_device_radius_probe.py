@@ -11,6 +11,7 @@ from taichi_forge_runtime.aot import AotError, Runtime
 
 # dimension, capacity, spheres, closed, unordered
 PLANS = {"neighbors": (3, 6, True, True, True), "strict": (2, 6, True, False, True), "fixed": (2, 12, False, True, False)}
+PLANS["distances"] = PLANS["neighbors"]
 
 
 def shapes(name):
@@ -19,12 +20,16 @@ def shapes(name):
         positions=(5, dim), groups=(5,), sources=(5,), offsets=(6,), neighbors=(cap,), state=(2,),
         workspace=(5 * (3 + dim),), status=(1,), features=(5, 2), weights=(cap,), consumer=(1,), sums=(5, 2),
     )
+    if name == "distances":
+        result["squared_distances"] = (cap,)
     if spheres:
         result["radii"] = (5,)
     return result
 
 
 def storage(key):
+    if key == "squared_distances":
+        return "f64", "d"
     return ("f32", "f") if key in ("features", "weights", "positions", "radii", "sums") else ("i32", "i")
 
 
@@ -95,6 +100,10 @@ def check(name, label, data, code):
     count = len(expected)
     assert data["state"] == [count, int(code != 0)], (label, data)
     assert data["neighbors"][count:] == [-1] * (cap - count)
+    if "squared_distances" in data:
+        distances = [float(sum((x - y)**2 for x, y in zip(coords[i], coords[j])))
+                     for i, row in enumerate(rows) for j in row]
+        assert data["squared_distances"] == distances + [math.inf] * (cap - count), label
     actual = []
     start = 0
     for i, row in enumerate(rows):

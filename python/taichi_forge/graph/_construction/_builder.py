@@ -700,7 +700,7 @@ class _GraphAssembly:
     def device_radius(
         self, positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius,
         radii=None, closed=True, unordered=False, source_extent=None, query=None, query_extent=None,
-        query_radii=None, upstream_status=None,
+        query_radii=None, upstream_status=None, squared_distances=None,
     ):
         """Record geometry.device_radius with a fresh spatial directory on every run."""
         from taichi_forge.graph._operators._device_radius import DeviceRadiusNode
@@ -709,7 +709,7 @@ class _GraphAssembly:
             DeviceRadiusNode(
                 positions, groups, sources, offsets, neighbors, status, workspace,
                 extent, radius, radii, closed, unordered, source_extent, query, query_extent,
-                query_radii, upstream_status,
+                query_radii, upstream_status, squared_distances,
             )
         )
 

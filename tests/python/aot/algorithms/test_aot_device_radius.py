@@ -40,6 +40,8 @@ def test_device_radius_replay(tmp_path):
     retained = []
     for name, (dim, cap, spheres, closed, unordered) in PLANS.items():
         a, extent = example.buffers(dim, cap, spheres=spheres)
+        if "squared_distances" in shapes(name):
+            a["squared_distances"] = ti.ndarray(ti.f64, cap)
         assert {k: v.shape for k, v in a.items()} == shapes(name)
         for buf in a.values():
             buf.fill(42)

@@ -40,17 +40,21 @@ def test_device_radius_bounds_and_aliases():
 def test_device_radius_identity_and_access():
     args = inputs()
     ids = set()
-    for change in ({}, dict(radius=0.75), dict(closed=False), dict(unordered=True), dict(radii=ti.ndarray(ti.f32, 2))):
+    for change in (
+        {}, dict(radius=0.75), dict(closed=False), dict(unordered=True),
+        dict(radii=ti.ndarray(ti.f32, 2)), dict(squared_distances=ti.ndarray(ti.f64, 2)),
+    ):
         builder = ti.graph.GraphBuilder()
         builder.device_radius(**dict(args, **change))
         with closing(builder.compile()) as graph:
             node = graph._spec.nodes[0].executable
             ids.add(node.graph_physical_plan_id)
+            assert node.debug_info["squared_distances"] == ("squared_distances" in change)
             for effect in node.resource_effects:
                 key = effect.resource.removeprefix("fixed_device_radius_")
                 read = key in ("positions", "groups", "sources", "radii")
                 assert effect.access == (GraphAccess.READ if read else GraphAccess.WRITE)
-    assert len(ids) == 5
+    assert len(ids) == 6
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=False)

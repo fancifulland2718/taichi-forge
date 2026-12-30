@@ -28,6 +28,7 @@ def apply(a, extent, builder=None, *, closed=True, unordered=True):
     search.device_radius(
         a["positions"], a["groups"], a["sources"], a["offsets"], a["neighbors"], a["status"], a["workspace"],
         extent=extent, radius=1.0, radii=a.get("radii"), closed=closed, unordered=unordered,
+        squared_distances=a.get("squared_distances"),
     )
     product.device_csr_matmul(
         a["offsets"], a["neighbors"], a["weights"], a["features"], a["sums"], a["consumer"],

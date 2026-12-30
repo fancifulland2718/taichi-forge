@@ -29,6 +29,7 @@ class DeviceRadiusNode(NativeGraphNode, FrozenNativeRecipeSource):
     query_extent: DeviceExtent | None
     query_radii: ScalarNdarray | None
     upstream_status: ScalarNdarray | None
+    squared_distances: ScalarNdarray | None = None
 
     def materialize(self):
         return self.compile()
@@ -56,11 +57,16 @@ class _Radius(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         o = self._options
+        suffix = ":d2" if self._source.squared_distances is not None else ""
         return (
             f"device-radius:v2:{self._backend}:f32:i32:{o.n}:{o.dim}:{o.capacity}:{o.radius.hex()}:"
-            f"{o.spheres}:{o.closed}:{o.unordered}:{o.rows}:{o.cross}:{o.source_prefix}:{o.query_prefix}:{o.chained}"
+            f"{o.spheres}:{o.closed}:{o.unordered}:{o.rows}:{o.cross}:{o.source_prefix}:{o.query_prefix}:{o.chained}{suffix}"
         )
 
     @property
     def debug_info(self):
-        return {**vars(self._options), "kind": "device_radius"}
+        return {
+            **vars(self._options),
+            "kind": "device_radius",
+            "squared_distances": self._source.squared_distances is not None,
+        }
