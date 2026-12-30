@@ -14,7 +14,7 @@ Choose from the topology lifetime and access pattern, not from the word
 | Most of the logical domain is active | Dense field or dense ndarray |
 | Mutable coordinate grid, inactive reads must be zero, struct-for is useful | `pointer -> dense/bitmasked brick` |
 | Truly online append whose count is unknown before insertion | `dynamic` SNode with an explicit logical bound |
-| Persistent one-state-per-key random lookup/update | Experimental bounded `hash` SNode |
+| Persistent one-state-per-key random lookup/update | Fixed-capacity `hash` SNode |
 | Rebuild duplicate item keys every step | Sort/RLE/scan primitives; use `bucket_builder` only when within-bucket order does not matter |
 | Counts are available before fill, such as contact or matrix rows | Device ndarray count-scan-fill |
 | Unique blocks are built once and sampled many times | Application-owned sorted arrays, or a mutable SNode when container semantics are required |
@@ -78,7 +78,7 @@ ignore policy.
 
 ### Do keys persist and update in place?
 
-Experimental `hash` SNode is appropriate when each key owns persistent state
+The `hash` SNode is appropriate when each key owns persistent state
 and random lookup/update matters:
 
 ```python
@@ -164,8 +164,8 @@ replay performance for that path.
 | Path | Current Forge status |
 |---|---|
 | Dense, pointer, bitmasked, dynamic SNode | Available |
-| Hash SNode | Experimental; default enabled with a first-use warning |
-| Sort/scan/RLE/compact/bucket primitives | Available under their documented stable or experimental names |
+| Hash SNode | Fixed capacity, enabled by default |
+| Sort/scan/RLE/compact/bucket primitives | Regular names and compatibility aliases are available |
 | CSR/BSR and matrix-free solver paths | Availability depends on backend, format, dtype, and solver capability |
 
 ## Avoid these mistakes

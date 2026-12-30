@@ -72,9 +72,12 @@ def test_hash_snode_can_be_disabled_by_flag():
     offline_cache=False,
 )
 def test_hash_snode_hash_dense_smoke_with_default_enabled():
-    x = ti.field(ti.i32)
-    h = ti.root.hash(ti.i, 16, capacity=8)
+    import warnings
 
+    x = ti.field(ti.i32)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="Hash SNode is experimental.*")
+        h = ti.root.hash(ti.i, 16, capacity=8)
     h.dense(ti.i, 2).place(x)
 
 
@@ -2073,3 +2076,20 @@ def test_hash_snode_vulkan_nonroot_overflow_raises_on_sync():
     write_too_many()
     with pytest.raises(Exception, match="Hash SNode table overflow"):
         ti.sync()
+
+
+@test_utils.test(arch=ti.cpu, require=ti.extension.sparse, hash_snode=False)
+def test_hash_snode_public_switch():
+    x = ti.field(ti.i32)
+    with pytest.raises(TaichiRuntimeError, match="disabled"):
+        ti.root.hash(ti.i, 16, capacity=4).place(x)
+
+
+@test_utils.test(arch=ti.cpu, vulkan_sparse=False)
+def test_sparse_switch_conflict_keeps_current_program():
+    assert not ti.cfg.vulkan_sparse_experimental
+    program = ti.lang.impl.get_runtime().prog
+    for name in ("vulkan_sparse", "hash_snode"):
+        with pytest.raises(KeyError, match="Specify only one"):
+            ti.init(arch=ti.cpu, **{name: True, name + "_experimental": False})
+        assert ti.lang.impl.get_runtime().prog is program

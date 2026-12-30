@@ -35,7 +35,7 @@
 |---|---|---|
 | `compile_tier` | `ti.init()` 中为 `"fast"` | 当前源码的 `"fast"` 在 CPU/CUDA/AMDGPU 使用 LLVM O1，Vulkan 跳过 `spirv-opt`；`"balanced"` 与 `"full"` 保留已配置的后端等级。`full` 还允许未显式限制的高级全局简化迭代到不动点。应用层优先使用该选项。 |
 | `inline_ir_cache` | `True` | 单次 JIT 编译内复用合格标量 `ti.func` 的前端 IR。用 `TI_INLINE_IR_CACHE=0` 可关闭。见[适用范围](cache_compile.zh.md#内联函数-ir-复用)。 |
-| `jit_function_library` | `False` | 实验性 CPU/CUDA/Vulkan JIT 类型化 `ti.func` 函数体复用，在 LLVM/SPIR-V 组合后内联。也可用 `TI_JIT_FUNCTION_LIBRARY=1` 开启；见[范围与取舍](compilation_tradeoffs.zh.md#实验性-jit-函数单元与后期内联)。 |
+| `jit_function_library` | `False` | 可选的 CPU/CUDA/Vulkan JIT 类型化 `ti.func` 函数体复用，在 LLVM/SPIR-V 组合后内联。也可用 `TI_JIT_FUNCTION_LIBRARY=1` 开启；见[范围与取舍](compilation_tradeoffs.zh.md#可选的-jit-函数单元与后期内联)。 |
 | `advanced_optimization` | `fast` 为 `False`；显式初始化为 `balanced/full` 时为 `True` | 选择高级 IR 优化管线。显式参数或 `TI_ADVANCED_OPTIMIZATION` 覆盖按 tier 推导的默认值，参数优先于环境变量；每 kernel 的 tier 覆盖仍继承 Program 级的此开关。 |
 | `llvm_opt_level` | `3` | 非 `fast` tier 下显式指定 LLVM `-O` 等级（`0`–`3`，GPU 保留 O1 下限）；当前源码的 CPU/CUDA/AMDGPU `fast` 使用 O1。除非代表性 benchmark 证明有必要，否则优先使用 `compile_tier`。 |
 
@@ -77,7 +77,7 @@ CPU `fast` 从 0.7.0 的 O0 调整为 0.7.1 的 O1，详见 [F070-3](pending_fix
 
 | 参数 | 默认 | 用途 |
 |---|---|---|
-| `auto_real_function` | `False` | 实验性地将昂贵 `@ti.func` 单向提升为 `is_real_function=True`（LLVM-only、非 autodiff、有独立 cache key）。不要全引擎启用，也不要用于 AD/跨后端路径；仅在具体 workload 的编译与运行测试都通过后使用。 |
+| `auto_real_function` | `False` | 将昂贵 `@ti.func` 单向提升为 `is_real_function=True`（LLVM-only、非 autodiff、有独立 cache key）。不要全引擎启用，也不要用于 AD/跨后端路径；仅在具体 workload 的编译与运行测试都通过后使用。 |
 | `auto_real_function_threshold_us` | `1000` | 提升阈值（微秒，估算编译耗时）。 |
 
 ### 2.5 Vulkan quantization
@@ -112,15 +112,15 @@ Forge 默认从已物化的 SNode 树推导 CUDA sparse SNode pool，并在同�
 
 ### 2.8 Hash SNode
 
-`hash` SNode 是实验功能，从 Taichi Forge 0.3.13 起默认开启。它可在 CPU、CUDA、Vulkan 上使用，第一次调用 `SNode.hash()` 会提示实验功能警告；如果需要复现 vanilla 兼容的拒绝行为，或隔离回归，可以传入 `hash_snode_experimental=False` 关闭。API 与迁移说明见 [hash_snode.zh.md](hash_snode.zh.md)。
+`hash` SNode 在 CPU、CUDA、Vulkan 上默认开启。容量与溢出行为见 [Hash SNode](hash_snode.zh.md)。
 
 | 参数 | 允许值 / 默认值 | 用途 | 风险与建议 |
 |---|---|---|---|
-| `hash_snode_experimental` | bool，默认 `True`；可设为 `False` | 启用 CPU / CUDA / Vulkan 上的 `SNode.hash()`。第一次使用会提示实验功能警告。 | 正常 Forge 使用保持 `True`。只在隔离回归、复现 vanilla 兼容拒绝行为、或避免生产代码误用时设为 `False`。环境变量别名：`TI_HASH_SNODE_EXPERIMENTAL=0/1`。 |
+| `hash_snode` | `True`，设为 `False` 可禁用 | CPU、CUDA、Vulkan 固定容量 hash。 | 兼容 `hash_snode_experimental`，两种名称只能传一个。环境变量仍为 `TI_HASH_SNODE_EXPERIMENTAL`。 |
 | `hash_snode_default_load_factor` | `(0, 1]` 内浮点数，默认 `0.5` | 使用 `SNode.hash(..., expected_active=N)` 或 `max_active=N` 且没有传 per-node `hash_load_factor` 时的默认负载因子。 | 较低值会保留更多内存并通常缩短 probe；较高值节省内存但增加碰撞、probe 成本和 overflow 风险。环境变量别名：`TI_HASH_SNODE_DEFAULT_LOAD_FACTOR`。 |
-| `hash_snode_active_list` | bool，默认 `False` | 实验性 active bucket list，用于 hash 遍历优化。 | 会改变生成布局/代码，对 churn-heavy workload 可能退步。只建议在 focused benchmark 证明收益后启用。环境变量别名：`TI_HASH_SNODE_ACTIVE_LIST=0/1`。 |
+| `hash_snode_active_list` | bool，默认 `False` | 可选 active bucket list，用于 hash 遍历优化。 | 会改变生成布局/代码，对 churn-heavy workload 可能退步。只建议在 focused benchmark 证明收益后启用。环境变量别名：`TI_HASH_SNODE_ACTIVE_LIST=0/1`。 |
 | `hash_snode_diagnostics` | bool，默认 `False` | 启用额外运行时计数器，用于调试 probe / tombstone 行为。 | 诊断模式，不是生产性能默认项；会增加计数器流量和少量内存/运行时开销。环境变量别名：`TI_HASH_SNODE_DIAGNOSTICS=0/1`。 |
-| `hash_snode_compact_child_pool` | bool，默认 `False` | `hash -> hash` / nested hash 的实验性内存模式。当 parent active count 远小于 parent capacity 时，可减少 child-container 预留内存。 | 会增加 parent bucket 到 child slot 的解析，可能以延迟换内存。只在 nested hash 内存占用主导且 benchmark 支持时启用。环境变量别名：`TI_HASH_SNODE_COMPACT_CHILD_POOL=0/1`。 |
+| `hash_snode_compact_child_pool` | bool，默认 `False` | `hash -> hash` / nested hash 的可选内存模式。当 parent active count 远小于 parent capacity 时，可减少 child-container 预留内存。 | 会增加 parent bucket 到 child slot 的解析，可能以延迟换内存。只在 nested hash 内存占用主导且 benchmark 支持时启用。环境变量别名：`TI_HASH_SNODE_COMPACT_CHILD_POOL=0/1`。 |
 
 ### 2.9 已删除、仅兼容保留与仅供验证的设置
 
@@ -180,7 +180,7 @@ Forge 默认从已物化的 SNode 树推导 CUDA sparse SNode pool，并在同�
 | `bitmasked` | ❌ | ✅ |
 | `pointer` | ❌ | ✅ |
 | `dynamic` | ❌ | ✅ |
-| `hash` | ❌ | ⚠️ 实验功能，默认开启，首次使用警告 |
+| `hash` | ❌ | ✅ 默认开启，固定容量 |
 
 Vulkan 稀疏 SNode 用法与语义见 [sparse_snode_on_vulkan.zh.md](sparse_snode_on_vulkan.zh.md)。Hash SNode API 见 [hash_snode.zh.md](hash_snode.zh.md)。
 

@@ -89,7 +89,7 @@ qualify tuning derivative kernels.
 
 For kernels containing multiple ordinary ranges, `ndrange` loops or dense Field
 loops lowered to ranges, workgroup candidates intersect the legal values of every
-physical task and retain serial prefixes/suffixes in order. Experimental complete
+physical task and retain serial prefixes/suffixes in order. Opt-in complete
 offload-plan search also supports per-task workgroups on CUDA/Vulkan: source-owned
 blocks stay fixed while other qualified tasks can vary independently. Vulkan
 candidates respect actual device workgroup limits; CUDA-specific register, TLS and

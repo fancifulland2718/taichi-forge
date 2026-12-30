@@ -8,8 +8,8 @@
 
 vanilla Taichi 1.7.4 将 `hash` SNode 保留在前端 gate 之后，并没有作为可用功能发布。Taichi Forge 将它恢复为一个受控的稀疏结构：
 
-- 默认开启。第一次调用 `SNode.hash()` 会发出警告，因为该功能仍然是实验性的。
-- 如果需要隔离回归，或复现 vanilla Taichi 中 hash 被禁用的行为，可以传入 `ti.init(hash_snode_experimental=False)` 显式关闭。
+- 默认开启。当前源码不再发出首次使用警告。
+- 如果需要隔离回归，或复现 vanilla Taichi 中 hash 被禁用的行为，可以传入 `ti.init(hash_snode=False)` 显式关闭。
 - 容量在 JIT 前固定。没有 device-side grow，也没有自动 rehash。
 - overflow 会被诊断出来，而不是静默丢写。
 - 当前支持 CPU、CUDA、Vulkan；其它后端会拒绝。
@@ -137,20 +137,20 @@ h.place(x)
 
 ## 5. 调参开关
 
-这些都是 `ti.init(...)` 关键字参数，也可按 `TI_<大写参数名>` 的环境变量形式设置，例如 `TI_HASH_SNODE_EXPERIMENTAL=0`。
+可以通过 `ti.init` 设置下列选项。环境变量保留原有拼写，例如 `TI_HASH_SNODE_EXPERIMENTAL=0`。
 
 | 参数 | 允许值 / 默认值 | 用途 | 风险与使用建议 |
 |---|---|---|---|
-| `hash_snode_experimental` | `True`，可设为 `False` | 启用 CPU / CUDA / Vulkan 上的公开 `SNode.hash()` 路径。第一次使用会提示实验功能警告。 | 正常 Forge 使用保持 `True`。只有在隔离回归、保留 vanilla 兼容禁用行为、或禁止生产代码误用时才设为 `False`。 |
+| `hash_snode` | `True`，设为 `False` 可禁用 | CPU、CUDA、Vulkan 固定容量 hash。 | 兼容 `hash_snode_experimental`，两种名称只能传一个。环境变量仍为 `TI_HASH_SNODE_EXPERIMENTAL`。 |
 | `hash_snode_default_load_factor` | `(0, 1]` 内的浮点数，默认 `0.5` | 使用 `expected_active` / `max_active` 且没有传 per-node `hash_load_factor` 时的默认负载因子。 | 较低值更占内存但通常降低 probe；较高值节省内存但增加碰撞、probe 和 overflow 风险。接近 `1.0` 前应先看 probe telemetry。 |
-| `hash_snode_active_list` | bool，默认 `False` | 实验性 active bucket list，用于 hash 遍历优化。 | 会改变生成布局/代码，对 churn-heavy workload 可能退步。只建议在 focused benchmark 证明收益后启用。 |
+| `hash_snode_active_list` | bool，默认 `False` | 可选 active bucket list，用于 hash 遍历优化。 | 会改变生成布局/代码，对 churn-heavy workload 可能退步。只建议在 focused benchmark 证明收益后启用。 |
 | `hash_snode_diagnostics` | bool，默认 `False` | 启用额外运行时计数器，用于调试 probe / tombstone 行为。 | 诊断模式，不是生产性能默认项；会增加计数器流量和少量内存/运行时开销。 |
-| `hash_snode_compact_child_pool` | bool，默认 `False` | `hash -> hash` / nested hash 的实验性内存模式。将 child hash container 放入紧凑 active-parent pool。 | 可降低 sparse nested hash 的预留内存，但会增加 parent bucket 到 child slot 的解析。仅在 nested-hash 内存占用主导且 benchmark 确认延迟可接受时启用。 |
+| `hash_snode_compact_child_pool` | bool，默认 `False` | `hash -> hash` / nested hash 的可选内存模式。将 child hash container 放入紧凑 active-parent pool。 | 可降低 sparse nested hash 的预留内存，但会增加 parent bucket 到 child slot 的解析。仅在 nested-hash 内存占用主导且 benchmark 确认延迟可接受时启用。 |
 
 推荐使用方式：
 
 - 优先使用 `expected_active` 和默认 load factor。
-- 实验性优化 flag 默认保持关闭，直到有针对当前 workload 的测试证据。
+- 可选优化 flag 默认保持关闭，直到有针对当前 workload 的测试证据。
 - 调容量或排查 overflow 时再打开 `hash_snode_diagnostics=True`。
 - 只有 nested hash 且 outer active count 明显小于 outer capacity 时，再考虑 `hash_snode_compact_child_pool=True`。
 
@@ -206,7 +206,7 @@ ti.root.hash(ti.i, 1024, capacity=2).place(x)
 | overflow 静默发生 | 不支持。overflow 会诊断出来。 |
 | 各后端 hash 行为分叉 | 避免。CPU、CUDA、Vulkan 共享同一容量与 overflow 合同。 |
 
-Forge 从 0.3.13 起默认允许 `hash` API；需要 vanilla 兼容的拒绝行为时，显式传入 `ti.init(hash_snode_experimental=False)`。
+Forge 从 0.3.13 起默认允许 `hash` API；需要 vanilla 兼容的拒绝行为时，显式传入 `ti.init(hash_snode=False)`。
 
 ---
 
@@ -223,7 +223,7 @@ Forge 从 0.3.13 起默认允许 `hash` API；需要 vanilla 兼容的拒绝行�
 - Collision handling 是算法本身的一部分，例如 instant-NGP 风格 hash-grid encoding。
 - 需要完全控制 bucket layout 和替换策略。
 
-Hash SNode 应被视为实验性的稀疏存储工具，而不是通用 GPU hash map。
+Hash SNode 为固定容量稀疏存储提供按键访问。
 
 ---
 

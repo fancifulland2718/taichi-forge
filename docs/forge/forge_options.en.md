@@ -32,7 +32,7 @@ All defaults match upstream 1.7.4 unless noted.
 |---|---|---|
 | `compile_tier` | `"fast"` in `ti.init()` | In current source, `"fast"` uses LLVM O1 on CPU/CUDA/AMDGPU and skips `spirv-opt` on Vulkan. `"balanced"` and `"full"` retain configured backend levels. `full` also lets advanced global simplification reach a fixed point unless explicitly capped. Prefer this application-facing control. |
 | `inline_ir_cache` | `True` | Reuse eligible scalar `ti.func` frontend IR within one JIT kernel compilation. Disable with `TI_INLINE_IR_CACHE=0`. See [scope](cache_compile.en.md#inline-function-ir-reuse). |
-| `jit_function_library` | `False` | Experimental CPU/CUDA/Vulkan JIT reuse of typed `ti.func` bodies, composed at LLVM/SPIR-V before backend inlining. Also accepts `TI_JIT_FUNCTION_LIBRARY=1`; see [scope and tradeoffs](compilation_tradeoffs.en.md#experimental-late-inlined-jit-function-units). |
+| `jit_function_library` | `False` | Optional CPU/CUDA/Vulkan JIT reuse of typed `ti.func` bodies, composed at LLVM/SPIR-V before backend inlining. Also accepts `TI_JIT_FUNCTION_LIBRARY=1`; see [scope and tradeoffs](compilation_tradeoffs.en.md#optional-late-inlined-jit-function-units). |
 | `advanced_optimization` | `False` for `fast`; `True` for explicit `balanced`/`full` initialization | Selects the advanced IR pipeline. An explicit keyword or `TI_ADVANCED_OPTIMIZATION` overrides the tier-derived default; keywords take precedence over environment values. Per-kernel tier overrides continue to inherit this Program-level flag. |
 | `llvm_opt_level` | `3` | Explicit LLVM `-O` level (`0`–`3`, with a GPU O1 floor) for non-`fast` tiers. Current CPU/CUDA/AMDGPU `fast` uses O1. Prefer `compile_tier` unless a representative benchmark justifies a backend-specific override. |
 
@@ -79,7 +79,7 @@ extension.
 
 | Kwarg | Default | Purpose |
 |---|---|---|
-| `auto_real_function` | `False` | Experimental one-way promotion of expensive `@ti.func` instances to `is_real_function=True` (LLVM-only, non-autodiff, cache-key isolated). Do not enable engine-wide or on AD/cross-backend paths; use only after workload-specific compile and runtime validation. |
+| `auto_real_function` | `False` | Optional one-way promotion of expensive `@ti.func` instances to `is_real_function=True` (LLVM-only, non-autodiff, cache-key isolated). Do not enable engine-wide or on AD/cross-backend paths; use only after workload-specific compile and runtime validation. |
 | `auto_real_function_threshold_us` | `1000` | Promotion threshold in microseconds of estimated compile cost. |
 
 ### 2.5 Vulkan quantization
@@ -114,15 +114,15 @@ Device validation in this round covers Windows CPU/CUDA/Vulkan. AMDGPU shares th
 
 ### 2.8 Hash SNode
 
-`hash` SNode is experimental and has been default ON since Taichi Forge 0.3.13. It is available on CPU, CUDA, and Vulkan, emits an experimental-feature warning on first `SNode.hash()` use, and can be disabled with `hash_snode_experimental=False`. See [hash_snode.en.md](hash_snode.en.md) for the API and migration notes.
+The fixed-capacity `hash` SNode is enabled by default on CPU, CUDA and Vulkan. See [Hash SNode](hash_snode.en.md) for capacity and overflow handling.
 
 | Kwarg | Values / default | Purpose | Risk / guidance |
 |---|---|---|---|
-| `hash_snode_experimental` | Bool, default `True`; set `False` to disable. | Enables `SNode.hash()` on CPU / CUDA / Vulkan. First use warns because the API is still experimental. | Keep `True` for normal Forge usage. Set `False` only to isolate regressions, reproduce vanilla-compatible rejection, or prevent accidental production use. Env alias: `TI_HASH_SNODE_EXPERIMENTAL=0/1`. |
+| `hash_snode` | `True` by default | Fixed-capacity hash on CPU, CUDA and Vulkan. | Use either this name or the 0.7.3 keyword `hash_snode_experimental`. The environment variable remains `TI_HASH_SNODE_EXPERIMENTAL`. |
 | `hash_snode_default_load_factor` | Float in `(0, 1]`, default `0.5`. | Default load factor used when `SNode.hash(..., expected_active=N)` or `max_active=N` is supplied without a per-node `hash_load_factor`. | Lower values reserve more memory and usually shorten probes; higher values save memory but increase collision cost and overflow risk. Env alias: `TI_HASH_SNODE_DEFAULT_LOAD_FACTOR`. |
-| `hash_snode_active_list` | Bool, default `False`. | Experimental active-bucket list for hash traversal. | Changes generated layout/code and may regress churn-heavy workloads. Enable only after focused benchmarks show a win. Env alias: `TI_HASH_SNODE_ACTIVE_LIST=0/1`. |
+| `hash_snode_active_list` | Bool, default `False`. | Optional active-bucket list for hash traversal. | Changes generated layout/code and may regress churn-heavy workloads. Enable only after focused benchmarks show a win. Env alias: `TI_HASH_SNODE_ACTIVE_LIST=0/1`. |
 | `hash_snode_diagnostics` | Bool, default `False`. | Extra runtime counters for probe/tombstone debugging. | Diagnostic-only; can add memory/counter traffic and should stay off for production performance. Env alias: `TI_HASH_SNODE_DIAGNOSTICS=0/1`. |
-| `hash_snode_compact_child_pool` | Bool, default `False`. | Experimental memory mode for `hash -> hash` / nested hash. Reduces reserved child-container memory when parent active count is much smaller than parent capacity. | Adds a parent-bucket to child-slot lookup, so it can trade latency for memory. Enable only when nested hash memory dominates and benchmark data supports it. Env alias: `TI_HASH_SNODE_COMPACT_CHILD_POOL=0/1`. |
+| `hash_snode_compact_child_pool` | Bool, default `False`. | Optional memory mode for `hash -> hash` / nested hash. Reduces reserved child-container memory when parent active count is much smaller than parent capacity. | Adds a parent-bucket to child-slot lookup, so it can trade latency for memory. Enable only when nested hash memory dominates and benchmark data supports it. Env alias: `TI_HASH_SNODE_COMPACT_CHILD_POOL=0/1`. |
 
 ### 2.9 Retired, compatibility-only, and validation-only settings
 
@@ -183,7 +183,7 @@ Release wheel builds enable all three flags.
 | `bitmasked` | ❌ | ✅ |
 | `pointer` | ❌ | ✅ |
 | `dynamic` | ❌ | ✅ |
-| `hash` | ❌ | ⚠️ experimental, default ON with first-use warning |
+| `hash` | ❌ | ✅ Enabled by default, fixed capacity |
 
 Full Vulkan sparse usage and semantics: [sparse_snode_on_vulkan.en.md](sparse_snode_on_vulkan.en.md). Hash SNode API: [hash_snode.en.md](hash_snode.en.md).
 

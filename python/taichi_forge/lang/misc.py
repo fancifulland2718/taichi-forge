@@ -293,7 +293,7 @@ class _SpecialConfig:
         # Counts nested non-real @ti.func calls; raises when the chain would
         # inline more than this many frames deep.
         self.func_inline_depth_limit = 0
-        # Experimental reuse of scalar ti.func IR within one kernel compilation.
+        # Reuse scalar ti.func IR within one kernel compilation.
         self.inline_ir_cache = True
         self.jit_function_library = False
         # R4.a — toggle the PyTaichi.materialize() fast path on the kernel
@@ -460,6 +460,14 @@ def init(
     default_fp = _deepcopy(default_fp)
     default_ip = _deepcopy(default_ip)
     kwargs = _deepcopy(kwargs)
+    # Keep native option IDs and environment variables compatible with older
+    # builds. Resolve public names before parsing or retiring a live program.
+    for name in ("hash_snode", "vulkan_sparse"):
+        if name in kwargs:
+            legacy = name + "_experimental"
+            if legacy in kwargs:
+                raise KeyError(f"Specify only one of {name} and {legacy}")
+            kwargs[legacy] = kwargs.pop(name)
     # Parse into an independent native configuration. Invalid options must
     # not retire the current Program, its resources or compiled kernels.
     cfg = _ti_core.CompileConfig()

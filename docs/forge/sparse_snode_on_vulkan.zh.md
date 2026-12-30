@@ -12,7 +12,7 @@
 | `bitmasked` | ❌ | ✅ | ✅ |
 | `pointer` | ❌ | ✅ | ✅ |
 | `dynamic` | ❌ | ✅ | ✅ |
-| `hash` | ❌ | ⚠️ 实验功能，默认开启，首次使用警告（详见 §6） | ⚠️ 实验功能，默认开启，首次使用警告 |
+| `hash` | ❌ | ✅ 默认开启，固定容量（详见 §6） | ✅ 默认开启，固定容量 |
 | `quant_array` / `bit_struct` | ❌ | ⚠️ 实验性（详见 §7） | ✅ |
 
 支持的 op：`activate` / `deactivate` / `is_active` / `length` / `append` / `ti.deactivate` / struct-for (`for I in field:`) / `ti.ndrange` 上的稀疏 listgen。
@@ -21,10 +21,10 @@
 
 ## 2. 启用方式
 
-`pointer`、`bitmasked`、`dynamic`、`hash` 不需要额外开关——只要 `ti.init(arch=ti.vulkan)` 即可使用。`hash` 仍是实验路径，第一次使用会发出警告；如需禁用，传入 `hash_snode_experimental=False`。`quant_array` / `bit_struct` 仍是独立实验路径，需要显式开启。
+`ti.init(arch=ti.vulkan)` 默认启用 `pointer`、`bitmasked`、`dynamic` 和 `hash`。可用 `hash_snode=False` 单独关闭 hash。量化存储仍需显式开启。
 
 0.7.0 不再在 Vulkan 初始化时输出通用的 sparse SNode 实验性警告。
-`vulkan_sparse_experimental` 保留为已有能力开关；具体结构、操作和设备的支持范围仍以本页说明为准。
+当前源码使用 `vulkan_sparse`。兼容参数 `vulkan_sparse_experimental` 与它不能同时传入。具体结构、操作和设备限制见下文。
 
 ```python
 import taichi_forge as ti
@@ -163,7 +163,7 @@ blk.dense(ti.ij, 8).place(x)
 |---|---|---|
 | `ti.sync()` 报告 pointer/dynamic capacity overflow | activate/append 超出配置的静态 capacity（§3.1 / §3.3）；越界地址已安全钳制 | 增大 `vk_max_active` / N，或减少并发 activate。不能把失败后的原位mutation当作已发布snapshot继续使用。 |
 | 设置 `TI_VULKAN_POOL_FRACTION=0.5` 后 `ti.sync()` 报告 pointer pool overflow | 缩减后 capacity 不够（§3.2） | 调高 fraction，或恢复默认 1.0。 |
-| `Hash SNode is experimental` 警告 | 第一次使用默认开启的实验性 `hash` API | 这是预期提示。阅读 §6 / [hash_snode.zh.md](hash_snode.zh.md)；如需禁用，传入 `ti.init(hash_snode_experimental=False)`。 |
+| `Hash SNode has been disabled` | 主动禁用了 hash | 检查 `hash_snode` 和 `TI_HASH_SNODE_EXPERIMENTAL`。 |
 | `ti.sync()` 附近报告 hash overflow | distinct hash key 超出固定 table 容量 | 增大 `expected_active` / `capacity`，或降低 `hash_load_factor`。 |
 | Vulkan 上首次启动很慢，第二次秒开 | offline cache 首次编译 | 正常行为；第二次起命中 cache。 |
 | `~/.cache/taichi/` 中 `ticache.tcb` 损坏 → 启动 | fallback 重编译路径已内建 | Forge 0.2.4+ 自动处理 `kVersionNotMatched` / `kCorrupted`，不抛异常。 |
@@ -173,7 +173,7 @@ blk.dense(ti.ij, 8).place(x)
 
 ## 6. 关于 `hash` SNode
 
-`hash` SNode 可在 Vulkan 上作为**实验性固定容量稀疏 SNode**使用。它默认开启，第一次使用会提示警告：
+Vulkan 支持固定容量的 `hash` SNode。以下示例显式指定容量。
 
 ```python
 ti.init(arch=ti.vulkan)

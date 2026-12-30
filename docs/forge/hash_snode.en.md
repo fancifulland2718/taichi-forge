@@ -8,8 +8,8 @@
 
 Vanilla Taichi 1.7.4 kept `hash` SNode behind a frontend gate and did not ship it as a usable feature. Taichi Forge revives it as a controlled sparse structure:
 
-- It has been **default on since Forge 0.3.13**. The first `SNode.hash()` call emits a warning because the feature is still experimental.
-- You can disable it with `ti.init(hash_snode_experimental=False)` when isolating regressions or reproducing vanilla Taichi's disabled-hash behavior.
+- Enabled by default since Forge 0.3.13. Current source no longer warns on first use.
+- You can disable it with `ti.init(hash_snode=False)` when isolating regressions or reproducing vanilla Taichi's disabled-hash behavior.
 - Capacity is fixed before JIT. There is no device-side grow or rehash.
 - Overflow is diagnosed instead of silently dropping writes.
 - The implementation supports CPU, CUDA, and Vulkan; other backends reject it.
@@ -137,20 +137,20 @@ Use this when the parent level is naturally chunked and each active parent owns 
 
 ## 5. Tuning knobs
 
-These are `ti.init(...)` keyword arguments. They can also be set through the matching `TI_<UPPERCASE_KWARG>` environment variable, for example `TI_HASH_SNODE_EXPERIMENTAL=0`.
+Configure these options with `ti.init`. Environment variables retain their original spelling, including `TI_HASH_SNODE_EXPERIMENTAL=0`.
 
 | Kwarg | Values / default | Purpose | Risk / when to change |
 |---|---|---|---|
-| `hash_snode_experimental` | `True` by default. Set `False` to disable. | Enables the public `SNode.hash()` path on CPU / CUDA / Vulkan. First use warns because the feature remains experimental. | Keep `True` for normal Forge usage. Set `False` only to isolate regressions, keep a test on vanilla-compatible disabled behavior, or prevent accidental use in production. |
+| `hash_snode` | `True` by default | Fixed-capacity hash on CPU, CUDA and Vulkan. | Use either this name or the 0.7.3 keyword `hash_snode_experimental`. The environment variable remains `TI_HASH_SNODE_EXPERIMENTAL`. |
 | `hash_snode_default_load_factor` | Float in `(0, 1]`, default `0.5`. | Default load factor used when `expected_active` / `max_active` is supplied without per-node `hash_load_factor`. | Lower values use more memory and usually reduce probes. Higher values save memory but increase collision cost and overflow risk. Do not set near `1.0` without probe telemetry. |
-| `hash_snode_active_list` | Bool, default `False`. | Experimental traversal optimization. Keeps an active bucket list when safe. | Changes generated layout/code and may regress churn-heavy workloads. Enable only after focused benchmarks show a runtime win. |
+| `hash_snode_active_list` | Bool, default `False`. | Optional traversal optimization. Keeps an active bucket list when safe. | Changes generated layout/code and may regress churn-heavy workloads. Enable only after focused benchmarks show a runtime win. |
 | `hash_snode_diagnostics` | Bool, default `False`. | Enables extra runtime counters for debugging probe and tombstone behavior. | Diagnostic-only. It can add memory/counter traffic and should not be a production-speed default. |
-| `hash_snode_compact_child_pool` | Bool, default `False`. | Experimental memory mode for `hash -> hash`: stores child hash containers in a compact active-parent pool. | Can reduce reserved memory for sparse nested hash but adds a parent-bucket to child-slot lookup. Enable only when nested-hash memory dominates and benchmarks confirm the latency tradeoff. |
+| `hash_snode_compact_child_pool` | Bool, default `False`. | Optional memory mode for `hash -> hash`: stores child hash containers in a compact active-parent pool. | Can reduce reserved memory for sparse nested hash but adds a parent-bucket to child-slot lookup. Enable only when nested-hash memory dominates and benchmarks confirm the latency tradeoff. |
 
 Recommended defaults:
 
 - Use `expected_active` and the default load factor first.
-- Leave the experimental optimization flags off until there is workload-specific evidence.
+- Leave the optional optimization flags off until there is workload-specific evidence.
 - Enable `hash_snode_diagnostics=True` when tuning capacity or investigating overflow.
 - Enable `hash_snode_compact_child_pool=True` only for nested hash layouts whose outer active count is much smaller than outer capacity.
 
@@ -209,7 +209,7 @@ The historical vanilla hash path was not a stable public feature. Forge intentio
 | Silent overflow | Not supported. Overflow is diagnosed. |
 | Backend-specific hash behavior | Avoided. CPU, CUDA, and Vulkan share the same capacity and overflow contract. |
 
-Forge now enables the API by default, so the compatibility path is explicit opt-out: pass `ti.init(hash_snode_experimental=False)` when you need vanilla-compatible rejection of `hash`.
+Forge now enables the API by default, so the compatibility path is explicit opt-out: pass `ti.init(hash_snode=False)` when you need vanilla-compatible rejection of `hash`.
 
 ---
 
@@ -226,7 +226,7 @@ Prefer user-level hashing into a dense table when:
 - Collision handling is part of the algorithm, such as instant-NGP-style hash-grid encodings.
 - You need exact control over bucket layout and replacement policy.
 
-Hash SNode is best treated as an experimental sparse storage tool, not as a general-purpose GPU hash map.
+Hash SNode provides keyed access to fixed-capacity sparse storage.
 
 ---
 

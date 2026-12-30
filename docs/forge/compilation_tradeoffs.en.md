@@ -246,12 +246,12 @@ replay with dependency retirement. Validate the actual argument forms and
 lifetime patterns before adopting this route.
 
 Leave `auto_real_function=False`. Its promotion is one-way and based on
-cumulative frontend expansion time, not a measured runtime benefit. Treat it
-as experimental, not an engine-wide compile-time optimization. Measure explicit
+cumulative frontend expansion time. Check the effect on the actual workload
+before enabling it. Measure explicit
 `real_func` changes with cold precompilation, first launch, and warm completed
 work separately; use `@ti.func` for small helpers unless evidence favors a change.
 
-### Experimental late-inlined JIT function units
+### Optional late-inlined JIT function units
 
 Further JIT/AOT work is limited to [protocol comparison and convergence](../design/jit_aot_protocol.en.md).
 Request, function, artifact and consumption semantics are aligned in meaning; caches,

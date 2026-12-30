@@ -9,9 +9,6 @@ from taichi_forge.lang.field import BitpackedFields, Field
 from taichi_forge.lang.util import get_traceback
 
 
-_hash_snode_warning_emitted = False
-
-
 def _hash_logical_elements(axes, dimensions):
     try:
         axis_count = len(axes)
@@ -198,7 +195,7 @@ class SNode:
         capacity=None,
         hash_load_factor=None,
     ):
-        """Adds an experimental hash SNode as a child component of `self`.
+        """Adds a fixed-capacity hash SNode as a child component of `self`.
 
         Args:
             axes (List[Axis]): Axes to activate.
@@ -218,12 +215,11 @@ class SNode:
         Returns:
             The added :class:`~taichi_forge.lang.SNode` instance.
         """
-        global _hash_snode_warning_emitted
         cfg = impl.current_cfg()
         if not getattr(cfg, "hash_snode_experimental", False):
             raise TaichiRuntimeError(
                 "Hash SNode has been disabled by "
-                "ti.init(hash_snode_experimental=False)."
+                "ti.init(hash_snode=False)."
             )
         if cfg.arch not in (_ti_core.x64, _ti_core.arm64, _ti_core.cuda, _ti_core.vulkan):
             raise TaichiRuntimeError(
@@ -240,17 +236,6 @@ class SNode:
                 "parents. Supported parents are root, dense, pointer, "
                 "bitmasked, dynamic, and hash."
             )
-        if not _hash_snode_warning_emitted:
-            _hash_snode_warning_emitted = True
-            warnings.warn(
-                "Hash SNode is experimental and enabled by default in "
-                "Taichi Forge. Its API is fixed-capacity: pass exactly one "
-                "of expected_active, max_active, or capacity, and expect "
-                "overflow diagnostics instead of runtime growth. Pass "
-                "ti.init(hash_snode_experimental=False) to disable it.",
-                stacklevel=2,
-            )
-
         axes, dimensions, logical_elements = _hash_logical_elements(axes, dimensions)
         table_capacity, _, active_hint = _select_hash_snode_capacity(
             logical_elements=logical_elements,

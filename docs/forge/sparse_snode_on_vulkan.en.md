@@ -12,7 +12,7 @@
 | `bitmasked` | ❌ | ✅ | ✅ |
 | `pointer` | ❌ | ✅ | ✅ |
 | `dynamic` | ❌ | ✅ | ✅ |
-| `hash` | ❌ | ⚠️ experimental, default ON with first-use warning (see §6) | ⚠️ experimental, default ON with first-use warning |
+| `hash` | ❌ | ✅ Enabled by default, fixed capacity (see §6) | ✅ Enabled by default, fixed capacity |
 | `quant_array` / `bit_struct` | ❌ | ⚠️ experimental (see §7) | ✅ |
 
 Supported ops on Vulkan: `activate`, `deactivate`, `is_active`, `length`, `append`, `ti.deactivate`, struct-for (`for I in field:`), and `ti.ndrange`-based sparse listgen.
@@ -21,10 +21,10 @@ Supported ops on Vulkan: `activate`, `deactivate`, `is_active`, `length`, `appen
 
 ## 2. Enabling
 
-No extra switch is required for `pointer`, `bitmasked`, `dynamic`, or `hash` — `ti.init(arch=ti.vulkan)` is enough. `hash` remains experimental and warns on first use; pass `hash_snode_experimental=False` to disable it. `quant_array` / `bit_struct` remains a separate experimental path and requires its own explicit gate.
+`ti.init(arch=ti.vulkan)` enables `pointer`, `bitmasked`, `dynamic` and `hash` by default. Use `hash_snode=False` to disable hash separately. Quantized storage still requires explicit opt-in.
 
 0.7.0 no longer emits the generic experimental sparse SNode warning during Vulkan initialization.
-`vulkan_sparse_experimental` remains the existing capability switch; the structure, operation and device limits described here still apply.
+Use `vulkan_sparse` in current source, or its 0.7.3 spelling `vulkan_sparse_experimental`. Supply only one. The structure, operation and device limits below still apply.
 
 ```python
 import taichi_forge as ti
@@ -167,7 +167,7 @@ incorrect results or device loss.
 |---|---|---|
 | `ti.sync()` reports pointer/dynamic capacity overflow | An activation or append exceeded the configured static capacity (§3.1 / §3.3); the attempted out-of-capacity address was safely clamped | Increase `vk_max_active` / `N`, or reduce concurrent activation. Do not continue as if the mutation were a published snapshot. |
 | `ti.sync()` reports pointer pool overflow after `TI_VULKAN_POOL_FRACTION=0.5` | The shrunk capacity is too small (§3.2) | Raise the fraction or restore the default `1.0`. |
-| `Hash SNode is experimental` warning | First use of the default-enabled experimental `hash` API | Expected. Review §6 / [hash_snode.en.md](hash_snode.en.md), or pass `ti.init(hash_snode_experimental=False)` to disable `hash`. |
+| `Hash SNode has been disabled` | Explicit opt-out | Check `hash_snode` and `TI_HASH_SNODE_EXPERIMENTAL`. |
 | Hash overflow error at `ti.sync()` | More distinct hash keys than the fixed table can hold | Increase `expected_active` / `capacity`, or lower `hash_load_factor`. |
 | Vulkan first launch slow, second launch fast | Offline cache cold compile | Expected; subsequent runs hit the cache. |
 | `~/.cache/taichi/` `ticache.tcb` corrupted on next launch | Built-in fallback recompile | Forge 0.2.4+ handles `kVersionNotMatched` / `kCorrupted` automatically; no exception. |
@@ -177,7 +177,7 @@ incorrect results or device loss.
 
 ## 6. About `hash` SNode
 
-`hash` SNode is available on Vulkan as an **experimental fixed-capacity sparse SNode**. It is enabled by default and warns on first use:
+Vulkan supports fixed-capacity `hash` SNodes. Specify a capacity or an active-count estimate.
 
 ```python
 ti.init(arch=ti.vulkan)

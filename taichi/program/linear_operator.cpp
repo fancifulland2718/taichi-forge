@@ -3076,7 +3076,7 @@ LinearOperatorHandle::LinearOperatorHandle(
       binding_(std::move(binding)),
       plan_(std::make_unique<OperatorPlan>(program_, binding_)) {
   TI_ERROR_IF(!program_,
-              "Experimental LinearOperator requires an active Program.");
+              "LinearOperator requires an active Program.");
   const auto stamp = plan_->resource_stamp();
   TI_ERROR_IF(stamp.program_identity !=
                   reinterpret_cast<std::uintptr_t>(program_),

@@ -454,8 +454,8 @@ BiCGSTAB 首步投影分母为零。MINRES 第一步的最小残差解仍是零�
 | `ti.linalg.SolvePlan(method="cg")` | trait-qualified SPD stored/kernel/Graph operator | fixed CSR/BSR 与 composition，`f32/f64`；compiled provider 为 `f32` | fixed CSR、compiled provider 与 recordable composition，`f32` | fixed CSR/BSR、compiled provider 与 recordable composition，`f32` |
 | `ti.linalg.SolvePlan(method="pcg")` | trait-qualified SPD operator 与 preconditioner | CSR Jacobi、BSR block-Jacobi 或 fixed-linear operator，`f32/f64` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` |
 | `ti.linalg.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | identity、任意兼容 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
-| `ti.linalg.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `ti.linalg.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
+| `ti.linalg.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持的 CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
+| `ti.linalg.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持的 CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
 | `ti.linalg.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 1–32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
 
 Taichi 不会从 CSR/BSR shape 推断 symmetry、definiteness、nullspace 或

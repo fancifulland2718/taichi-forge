@@ -13,7 +13,7 @@
 | 逻辑域大部分活跃 | dense field 或 dense ndarray |
 | 可变coordinate grid、inactive read必须为0、需要struct-for | `pointer -> dense/bitmasked brick` |
 | 插入必须在线完成，事前无法知道count | 有显式逻辑上界的`dynamic` SNode |
-| 持久one-state-per-key随机lookup/update | 实验性bounded `hash` SNode |
+| 持久one-state-per-key随机lookup/update | 固定容量 `hash` SNode |
 | 每步按重复item keys重建 | sort/RLE/scan primitives；只有不关心桶内顺序时才用`bucket_builder` |
 | fill前可得到contact/matrix row counts | device ndarray count-scan-fill |
 | unique blocks构建一次、反复采样 | 应用自有sorted arrays；需要mutable container语义时选择SNode |
@@ -68,7 +68,7 @@ Forge提供scan、sort、RLE、compact和segmented consumer primitives，可用�
 
 ### key是否持久并原位更新？
 
-每个key持有长期状态且随机lookup/update重要时，可以使用实验性`hash` SNode：
+每个key持有长期状态且随机lookup/update重要时，可以使用`hash` SNode：
 
 ```python
 state = ti.field(ti.f32)
@@ -143,8 +143,8 @@ CUDA/Vulkan sparse struct-for在native Graph capture不可用时使用ordinary e
 | 路径 | 当前 Forge 状态 |
 |---|---|
 | dense、pointer、bitmasked、dynamic SNode | 可用 |
-| Hash SNode | 实验性；默认开启并在首次使用时warning |
-| sort/scan/RLE/compact/bucket primitives | 按各自stable或experimental名称提供 |
+| Hash SNode | 固定容量，默认开启 |
+| sort/scan/RLE/compact/bucket primitives | 常规名称和旧名称均可用 |
 | CSR/BSR与matrix-free solver paths | 可用性取决于backend、format、dtype和solver capability |
 
 ## 避免这些错误

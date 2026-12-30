@@ -66,7 +66,7 @@ CUDA 还可试测已有的 launch-bounds 配置。捕获 Field 与显式 templat
 CPU 保持原候选和调度；梯度 dispatch 保持原编译产物，不据此宣称梯度 kernel 也可调优。
 
 一个 kernel 含多个普通 range、`ndrange` 或可降为 range 的 dense Field 循环时，
-workgroup 候选取每个物理 task 合法值的交集，串行前后段保持原序。实验性完整 offload-plan
+workgroup 候选取每个物理 task 合法值的交集，串行前后段保持原序。显式开启的完整 offload-plan
 搜索还支持 CUDA/Vulkan 逐 task workgroup：源码拥有 block 的 task 保留，其他合格 task 可单独选择。
 Vulkan 候选受实际设备 workgroup 限制；CUDA 专属寄存器、TLS、驻留等轴不用于 Vulkan。
 这些都是显式搜索能力，普通执行默认不试跑或搜索；增加候选会增加用户主动调优的编译和存储成本。
