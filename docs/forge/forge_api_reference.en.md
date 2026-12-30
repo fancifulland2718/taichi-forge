@@ -5915,6 +5915,12 @@ The basic products are also available as methods of `ti.graph.GraphBuilder`.
 They read the device arrays on every call or replay. Use the existing
 `SparsePattern.csr` path for fixed, sorted, unique patterns.
 
+The forward product chooses a schedule from the backend, row count and
+capacity without reading the live count on the host. Larger matrices can
+check row offsets and active columns in parallel. Only after all checks pass
+does each row accumulate in storage order. Parallel kernels can be reused
+across sizes within a schedule. Switching schedules may incur a new compilation.
+
 ```python
 import numpy as np
 import taichi_forge as ti

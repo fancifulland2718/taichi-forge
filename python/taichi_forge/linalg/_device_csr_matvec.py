@@ -61,13 +61,29 @@ def prepare_csr_matvec(
     if rhs is not None and rhs.shape != (rows,):
         raise ValueError("rhs must have one entry per row")
     chained = upstream_status is not None
-    # Amortize the extra device dispatch over enough independently owned rows.
-    parallel = rows >= 128 and ti.cfg.arch in (ti.cuda, ti.vulkan)
+    if blocked or transpose:
+        return _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape), arrays
+
+    # Choose from fixed schedules without reading the live device count.
+    # Validation adds a dispatch and needs more work to amortize on CUDA.
+    arch = ti.cfg.arch
+    schedule = "serial"
+    if arch == ti.vulkan:
+        if rows >= 128 or (rows >= 16 and capacity >= 1024):
+            schedule = "parallel_checks"
+    elif arch == ti.cuda:
+        if rows >= 2048 or (rows >= 16 and capacity >= 16384):
+            schedule = "parallel_checks"
+        elif rows >= 128 or (rows >= 16 and capacity >= 4096):
+            schedule = "parallel_rows"
+    elif rows >= 2048 and capacity >= 524288:
+        schedule = "cpu_team"
+
     plain = type(alpha) is float and type(beta) is float and alpha == 1.0 and beta == 0.0
-    if blocked or transpose or (plain and rhs is None and not parallel):
+    if plain and rhs is None and schedule == "serial":
         kernel = _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape)
     else:
-        kernel = _forward_kernel(dtype, chained, not plain, rhs is not None, parallel)
+        kernel = _forward_kernel(dtype, chained, not plain, rhs is not None, schedule)
         if not plain:
             # Vary weights without compiling a new kernel for each step.
             if not chained:
@@ -78,11 +94,8 @@ def prepare_csr_matvec(
 
 
 @ti.func
-def _check_csr_prefix(
-    offsets: ti.template(), columns: ti.template(), state: ti.template(),
-    upstream: ti.i32, rows: ti.i32, cols: ti.i32, capacity: ti.i32,
-):
-    """Validate the full active prefix before any indirect vector access."""
+def _csr_header(offsets: ti.template(), state: ti.template(), upstream: ti.i32, rows: ti.i32, capacity: ti.i32):
+    """Resolve upstream, length and endpoint failures in priority order."""
     size = ti.device_extent_count(state)
     error = 0
     if upstream != 0:
@@ -91,7 +104,17 @@ def _check_csr_prefix(
         error = 1
     elif offsets[0] != 0 or offsets[rows] != size:
         error = 2
-    else:
+    return size, error
+
+
+@ti.func
+def _check_csr_prefix(
+    offsets: ti.template(), columns: ti.template(), state: ti.template(),
+    upstream: ti.i32, rows: ti.i32, cols: ti.i32, capacity: ti.i32,
+):
+    """Validate the full active prefix before any indirect vector access."""
+    size, error = _csr_header(offsets, state, upstream, rows, capacity)
+    if error == 0:
         for r in range(rows):
             if offsets[r] < 0 or offsets[r] > offsets[r + 1] or offsets[r + 1] > size:
                 error = 2
@@ -111,7 +134,10 @@ def _csr_index_check(rows, cols, capacity):
 
 
 @lru_cache(maxsize=128)
-def _forward_kernel(dtype, chained, weighted, residual, parallel):
+def _forward_kernel(dtype, chained, weighted, residual, schedule):
+    parallel = schedule != "serial"
+    cpu_team = schedule == "cpu_team"
+    parallel_checks = cpu_team or schedule == "parallel_checks"
     index = ti.types.ndarray(ti.i32, 1)
     vector = ti.types.ndarray(dtype, 1)
     nonfinite, _ = sparse_float_checks(dtype)
@@ -154,26 +180,53 @@ def _forward_kernel(dtype, chained, weighted, residual, parallel):
     ):
         # Shape-independent specialization for changing systems and right-hand sides.
         rows = out.shape[0]
-        for _ in range(1):
+        if ti.static(parallel_checks):
             prior = 0
             if ti.static(chained):
                 prior = upstream[0]
-            error = _check_csr_prefix(offsets, columns, state, prior, rows, x.shape[0], values.shape[0])
-            if ti.static(not parallel):
-                if error == 0:
-                    for r in range(rows):
-                        if forward(offsets, columns, values, x, out, rhs, r, alpha, beta):
-                            error = 4
-                            break
-                if error != 0:
-                    for r in range(rows):
-                        out[r] = dtype(0.0)
-            status[0] = error
+            size, error = _csr_header(offsets, state, prior, rows, values.shape[0])
+            status[0] = 0
+            # Check the two bounded arrays independently. No offset or column
+            # becomes an address until this entire task has finished.
+            limit = ti.select(error == 0, ti.max(rows, size), 0)
+            if ti.static(cpu_team):
+                ti.loop_config(parallelize=8)
+            for i in range(limit):
+                if i < rows:
+                    # Given endpoints 0 and size, monotonicity implies bounds.
+                    if offsets[i] > offsets[i + 1]:
+                        ti.atomic_or(status[0], 2)
+                if i < size:
+                    if columns[i] < 0 or columns[i] >= x.shape[0]:
+                        ti.atomic_or(status[0], 1)
+            if error != 0:
+                status[0] = error
+            elif status[0] != 0:
+                # A malformed partition wins even if a column is also invalid.
+                status[0] = 2 if status[0] & 2 else 3
+        else:
+            for _ in range(1):
+                prior = 0
+                if ti.static(chained):
+                    prior = upstream[0]
+                error = _check_csr_prefix(offsets, columns, state, prior, rows, x.shape[0], values.shape[0])
+                if ti.static(not parallel):
+                    if error == 0:
+                        for r in range(rows):
+                            if forward(offsets, columns, values, x, out, rhs, r, alpha, beta):
+                                error = 4
+                                break
+                    if error != 0:
+                        for r in range(rows):
+                            out[r] = dtype(0.0)
+                status[0] = error
 
         if ti.static(parallel):
             # Preserve validation before any indirect load. Only error reporting
             # needs an atomic operation; each row owns its output.
             valid = status[0] == 0
+            if ti.static(cpu_team):
+                ti.loop_config(parallelize=8)
             for r in range(rows):
                 if valid:
                     if forward(offsets, columns, values, x, out, rhs, r, alpha, beta):

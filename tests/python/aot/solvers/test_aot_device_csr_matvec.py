@@ -1,4 +1,4 @@
-"""Replay changing CSR rows and an independent transpose in a separate Runtime process."""
+"""Replay changing CSR rows and standalone forward and transpose products in a separate Runtime process."""
 
 from contextlib import closing
 import os
@@ -6,11 +6,12 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import taichi_forge as ti
 import taichi_forge_runtime
 from taichi_forge.examples.graph.device_csr_matvec import run
 from tests import test_utils
-from tests.python.aot.solvers.aot_device_csr_matvec_probe import check_frame
+from tests.python.aot.solvers.aot_device_csr_matvec_probe import CAPACITY, FORWARD, check_frame, exercise_forward
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
@@ -22,7 +23,8 @@ def test_device_csr_matvec_products(tmp_path):
         for name, data, _ in frames:
             check_frame(name, data)
 
-    direct = tmp_path / "transpose.tcm"
+    direct = tmp_path / "products_direct.tcm"
+    module = ti.aot.Module()
     nnz = ti.DeviceExtent(5)
     fixed = dict(
         row_offsets=ti.ndarray(ti.i32, 3),
@@ -34,8 +36,24 @@ def test_device_csr_matvec_products(tmp_path):
     )
     builder = ti.graph.GraphBuilder().device_csr_transpose_matvec(**fixed, extent=nnz)
     with closing(builder.compile()) as graph:
-        module = ti.aot.Module()
         module.add_execution_plan("transpose", graph, source_bindings=dict(fixed, state=nnz.state))
+
+    extent = ti.DeviceExtent(CAPACITY)
+    arrays = {key: ti.ndarray(getattr(ti, dtype), n) for key, (dtype, n) in FORWARD.items() if key != "state"}
+    args = dict(arrays, extent=extent)
+    buffers = dict(arrays, state=extent.state)
+
+    def write(key, data):
+        buffers[key].from_numpy(np.asarray(data))
+
+    def read(key):
+        return buffers[key].to_numpy().tolist()
+
+    exercise_forward(write, lambda: ti.linalg.device_csr_matvec(**args), read)
+    with closing(ti.graph.GraphBuilder().device_csr_matvec(**args).compile()) as graph:
+        bound = graph.bind({})
+        exercise_forward(write, lambda: graph.submit(bound).wait(), read)
+        module.add_execution_plan("forward", graph, source_bindings=buffers)
         module.archive(str(direct))
     ti.reset()
     probe = Path(__file__).with_name("aot_device_csr_matvec_probe.py")

@@ -172,6 +172,31 @@ def test_device_csr_parallel_row_failure_recovery():
 
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_csr_forward_reuses_parallel_checks_across_sizes():
+    runtime = ti.lang.impl.get_runtime()
+    status = ti.ndarray(ti.i32, 1)
+    for rows, capacity in ((2048, 524288), (4097, 524289), (2049, 524291)):
+        # Vary all three dimensions, including the invalid inactive tail.
+        extent = ti.DeviceExtent(capacity).set(rows)
+        offsets = _array(np.arange(rows + 1), ti.i32)
+        columns = _array(np.pad(np.arange(rows), (0, capacity - rows), constant_values=-1), ti.i32)
+        values = _array(np.pad(np.full(rows, 2.0), (0, capacity - rows), constant_values=np.nan))
+        args = offsets, columns, values, _array(np.arange(rows))
+        rhs = _array(np.full(rows, 7))
+        out = _array(np.full(rows, 4))
+        expected = 2 * np.arange(rows)
+        before = runtime.get_num_compiled_functions()
+        ti.linalg.device_csr_matvec(*args, out, status, extent=extent, alpha=-2, beta=0.5)
+        _check(status, out, 2 - 2 * expected)
+        ti.linalg.device_csr_residual(*args, rhs, out, status, extent=extent)
+        _check(status, out, 7 - expected)
+        ti.linalg.device_csr_matvec(*args, out, status, extent=extent)
+        _check(status, out, expected)
+        if rows != 2048:
+            assert runtime.get_num_compiled_functions() == before
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_csr_transform_reuses_kernels_across_sizes():
     # Rectangular scale and square transforms share validation, never a stale bound.
     runtime = ti.lang.impl.get_runtime()

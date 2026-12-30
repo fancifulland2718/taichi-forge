@@ -4842,6 +4842,10 @@ CPU、CUDA 和 Vulkan 上用 `ti.linalg.device_csr_matvec` 计算 Jv，
 用 `ti.linalg.device_csr_transpose_matvec` 计算 Jᵀλ。
 `ti.graph.GraphBuilder` 提供同名的基本乘法，每次调用或重放读取设备上的当前内容。
 
+正向乘法依据后端、行数和容量选择调度，无需把有效长度读回宿主。
+较大的矩阵可并行检查行偏移和有效列号。全部检查通过后再按行计算，每行仍按存储顺序累加。
+同一调度可复用并行内核，首次切换调度时可能需要额外编译。
+
 以下扩展用于普通调用。正向 `device_csr_matvec` 还接受 `alpha=1.0, beta=0.0`，
 计算 `out = alpha * (J @ x) + beta * out`。系数须为零或可舍入到输入类型的有限正规数。
 beta 为零时不读旧输出。alpha 为零仍检查乘积。`device_csr_residual(*csr, x, rhs, out, status, extent=nnz)`

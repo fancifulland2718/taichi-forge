@@ -165,6 +165,53 @@ def _transpose(runtime, module):
         print("READ", "transpose", _read(args["out"]))
 
 
+# Use enough storage for the CPU team and an incomplete final GPU block.
+ROWS, CAPACITY = 4097, 524289
+FORWARD = {
+    "row_offsets": ("i32", ROWS + 1), "column_indices": ("i32", CAPACITY),
+    "values": ("f32", CAPACITY), "x": ("f32", 3), "out": ("f32", ROWS),
+    "state": ("i32", 2), "status": ("i32", 1), "upstream_status": ("i32", 1),
+}
+
+
+def exercise_forward(write, execute, read):
+    # Repeated columns and cancellation distinguish an ordered f32 fold.
+    size = 4 * ROWS
+    offsets = array.array("i", range(0, size + 1, 4))
+    columns = array.array("i", [1, 2, 1, 0]) * ROWS + array.array("i", [-1]) * (CAPACITY - size)
+    values = array.array("f", [2**24, 1, -(2**24), 3]) * ROWS + array.array("f", [float("nan")]) * (CAPACITY - size)
+    write("x", array.array("f", [2, 1, 1]))
+    broken = offsets[:]
+    broken[ROWS // 2] = 2**31 - 1
+    for error in (0, 3, 2, 1, 5, 4, 0):
+        # A bad value competes with a bad column, partition, length and producer.
+        values[size - 1] = float("inf") if error else 3
+        columns[size - 1] = -1 if error in (1, 2, 3, 5) else 0
+        write("upstream_status", array.array("i", [int(error == 5)]))
+        write("state", array.array("i", [CAPACITY + 1 if error in (1, 5) else size, 0]))
+        write("row_offsets", broken if error in (1, 2, 5) else offsets)
+        write("column_indices", columns)
+        write("values", values)
+        write("out", array.array("f", [19]) * ROWS)
+        execute()
+        assert read("status") == [error]
+        assert read("out") == [0 if error else 6] * ROWS
+
+    # Reuse all bindings with a shorter prefix and trailing empty rows.
+    offsets[-2:] = array.array("i", [size - 8] * 2)
+    write("row_offsets", offsets)
+    write("state", array.array("i", [size - 8, 0]))
+    execute()
+    assert read("status") == [0]
+    assert read("out") == [6] * (ROWS - 2) + [0, 0]
+
+
+def _forward(runtime, module):
+    args = {key: runtime.ndarray(dtype, n) for key, (dtype, n) in FORWARD.items()}
+    with module.prepare_execution("forward", args) as call:
+        exercise_forward(lambda key, data: args[key].write(data), call, lambda key: _read(args[key]))
+
+
 def main(arch, archive, direct=None):
     device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")) if arch == "vulkan" else 0
     with Runtime(arch, device_index=device) as runtime:
@@ -173,6 +220,7 @@ def main(arch, archive, direct=None):
         if direct:
             with runtime.load_module(direct) as module:
                 _transpose(runtime, module)
+                _forward(runtime, module)
     assert "taichi_forge" not in sys.modules
 
 
