@@ -6,6 +6,7 @@ kernel-argument APIs retain their historical copy fallbacks.
 """
 
 from ._readback import ReadbackTicket, capabilities as _readback_capabilities, readback_batch
+from ._readback_stream import ReadbackSnapshot, prepare_readback
 from ._torch_vulkan import (
     TorchVulkanBuffer, TorchVulkanView, capabilities as _torch_vulkan_capabilities,
     torch_access, torch_access_session, torch_vulkan_view, vulkan_access,
@@ -123,6 +124,8 @@ __all__ = [
     "torch_access",
     "torch_access_session",
     "readback_batch",
+    "prepare_readback",
+    "ReadbackSnapshot",
     "ExternalDenseView",
     "VulkanCudaExternalAllocation",
     "VulkanExternalAllocation",

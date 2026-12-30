@@ -2220,6 +2220,16 @@ Views share one Graph access epoch. `import_vulkan_cuda_allocation()` remains
 as the provider-specific compatibility spelling, and
 `current_cuda_device_uuid()` returns the active CUDA device's 16-byte UUID.
 
+### `ti.interop.prepare_readback(sources, *, slots=3)`
+
+Create a bounded stream for sampled CPU, CUDA or Vulkan observations.
+Use compact ndarrays, scalar/vector/matrix Fields or `(source, rows)` pairs
+with fixed positions in a one-dimensional source. Use the stream as a
+context manager. `submit()` can skip a busy ring. `poll()` returns the
+newest completed `ReadbackSnapshot(index, values)` once or `None`.
+Samples may be missed. Inspect `stats()` and use exact reads when every
+step matters. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).
+
 ### `ti.interop.readback_batch(sources)`
 
 Capture compact ndarrays on the active Vulkan compute queue and return a

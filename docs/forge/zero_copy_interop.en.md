@@ -4360,6 +4360,32 @@ Run `python benchmarks/torch_cuda_pipeline_retirement.py` and repeat with
 `--reverse`. It compares fixed events, grouped use of the same slots and
 changing native storage. The untimed sample tracks Python storage wrappers.
 
+## Latest-completed batch readback
+
+For a display or a sampled diagnostic, offer a snapshot after the producer update. The producer can ignore the return value and continue. A poll consumes the newest complete sample once or returns `None`. The NumPy arrays in one sample belong to the same submission and survive later updates and stream closure.
+
+```python
+# position is a 1-D vector array. status is a scalar array or Field.
+with ti.interop.prepare_readback([(position, [7, 2, 7]), status], slots=3) as stream:
+    for step in range(1, 101):
+        advance(position, status)
+        stream.submit()
+        if step % 8 == 0:
+            sample = stream.poll()
+            if sample is not None:
+                points, flags = sample.values
+                display(sample.index, points, flags)
+    counts = stream.stats()
+```
+
+- Mix ordinary compact ndarrays and scalar, vector or matrix Fields. Select rows of 1-D sources with a nonempty integer sequence or slice. Positions are zero-based, including for offset Fields. Order and duplicates are preserved. Preparation validates and freezes the indices. Rebuild the stream to change the selection. Order writers and offers on one Program queue.
+- CUDA reuses pinned host slots and Vulkan reuses host-readable staging. CPU copies eagerly. Row selection for a CPU ndarray of at most 256 KiB copies the whole source to reusable host scratch before gathering. Other projections and Field conversions launch additional kernels and may compile on first use. Preparation, close and explicit synchronization can wait. Offers and polls do not wait for device completion. Host locks still apply.
+- The default is three slots. Under pressure, a completed older sample may be replaced or the offer skipped (`False`). A `True` return means the copy was scheduled. No acknowledgement is required. A single slot may be reused before a poll. Latency and delivery rate depend on load.
+- `sample.index` counts all offers from one, including skips. It matches the step number only with one offer per step. Inspect `submitted`, `skipped`, `superseded`, `delivered`, `pending` and `packet_bytes` with `stats()`. Close retires unconsumed samples. Read explicitly if you need the exact final state.
+- For Graph JIT use `graph.submit(args, observations="latest")` and `graph.poll_observations()`. For a standalone Runtime graph exported with `add_observed_graph`, `run.submit_latest()` runs the payload once even on snapshot saturation. `run.poll_observations()` returns an `index` and a flat port dictionary in `values`. Only latest offers count towards that index and `run.latest_observation_stats()`. The method requires directly readable private slots and rejects unsupported storage before launch. Slots whose raw arrays escaped through exact leases are ineligible for latest samples.
+
+Keep exact reads or device-side decisions for convergence, rejection and alarms that require every intermediate value. Run `python benchmarks/latest_readback.py cuda --every 16` to compare preparation, submission, consumption and drain costs alongside sample counts, skips and lag. Substitute `cpu` or `vulkan` for other backends.
+
 ## Vulkan snapshots and PyTorch CUDA storage
 
 Use `ticket = ti.interop.readback_batch([counts, colors])` on the Vulkan compute queue. The ticket captures the arrays before later writes. Poll with `ticket.done()` and consume the NumPy results in input order with `counts_np, colors_np = ticket.wait()`. Each ticket owns one packed host-readable allocation. The native submission pins the resources, records the copies and a transfer-write to host-read barrier, then records a queue-prefix completion. The first wait maps, invalidates and copies once. Subsequent waits return the cached arrays. Consume tickets before resetting their Program. Materialized results survive reset. Bound the number of outstanding tickets to bound staging memory. [Khronos synchronization examples](https://docs.vulkan.org/guide/latest/synchronization_examples.html)

@@ -55,6 +55,33 @@ def field_read_coordinates(field: template(), indices: ndarray_type.ndarray(dtyp
             values[row] = field[index]
 
 
+@kernel
+def snapshot_field(field: template(), output: ndarray_type.ndarray(), offsets: template()):
+    for I in grouped(output):
+        if static(len(offsets) > 0):
+            output[I] = field[I + Vector(offsets)]
+        else:
+            output[I] = field[I]
+
+
+@kernel
+def snapshot_field_rows(field: template(), indices: ndarray_type.ndarray(i32, ndim=1),
+                        output: ndarray_type.ndarray(), serial: template()):
+    if static(serial):
+        loop_config(serialize=True)
+    for i in range(indices.shape[0]):
+        output[i] = field[indices[i]]
+
+
+@kernel
+def snapshot_array_rows(source: ndarray_type.ndarray(), indices: ndarray_type.ndarray(i32, ndim=1),
+                        output: ndarray_type.ndarray(), serial: template()):
+    if static(serial):
+        loop_config(serialize=True)
+    for i in range(indices.shape[0]):
+        output[i] = source[indices[i]]
+
+
 # A set of helper (meta)functions
 @kernel
 def fill_field(field: template(), val: template()):

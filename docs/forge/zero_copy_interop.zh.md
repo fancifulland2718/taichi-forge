@@ -2674,6 +2674,32 @@ assert residual_norm() == 16.0
 
 运行 `python benchmarks/torch_cuda_pipeline_retirement.py`，再用 `--reverse` 反向复测。比较固定事件、流水线复用相同槽和每次新建原生数组。计时外另跟踪 Python 存储包装的存活情况。
 
+## 允许延迟的批量读回
+
+实时监视可以只取最新完成的一份数据。生产者在更新之后调用 `submit()`，可忽略返回值并继续计算。读者用 `poll()` 取一份完整的 NumPy 快照，没有完成结果时得到 `None`。同一包内的值属于同一次提交，取走后可跨多次更新或关闭继续使用。
+
+```python
+# position 是一维向量数组，status 是标量数组或 Field
+with ti.interop.prepare_readback([(position, [7, 2, 7]), status], slots=3) as stream:
+    for step in range(1, 101):
+        advance(position, status)
+        stream.submit()
+        if step % 8 == 0:
+            sample = stream.poll()
+            if sample is not None:
+                points, flags = sample.values
+                display(sample.index, points, flags)
+    counts = stream.stats()
+```
+
+- 可混用普通紧凑 ndarray 和标量、向量、矩阵 Field。对一维来源可用固定的非空整数索引序列或切片。位置从零开始，保留顺序和重复项，Field 的偏移由接口处理。索引在准备时检查并固定，改变选择需要重建。各次写入和提交须在同一 Program 队列上按序进行。
+- CUDA 使用复用的锁页主机缓冲区，Vulkan 使用主机可读的暂存数组。CPU 当场复制。对单个大小不超过 256 KiB 的 CPU ndarray，选行会先复制整列到可复用的主机暂存，再按索引取值。其他选行和 Field 转换会增加内核调用，首次使用还可能编译。准备、关闭和显式同步都可能等待。提交和轮询不等待某次设备操作完成，也不保证主机线程无锁。
+- 默认三槽。槽满时可能替换完成的旧包，或跳过这次采样并返回 `False`。返回 `True` 表示已安排采样，消费者可以不领取。单槽可能在读者轮询前被复用。高负载时没有最大延迟或最低交付率保证。
+- `sample.index` 从 1 开始，计入跳过的尝试。仅在每步调用一次时与步号一致。`stats()` 报告 `submitted`、`skipped`、`superseded`、`delivered`、`pending` 及单包字节数 `packet_bytes`。关闭会清理未领取包。若需最后一步的精确值，显式读取。
+- Graph JIT 继续用 `graph.submit(args, observations="latest")` 和 `graph.poll_observations()`。已由 `add_observed_graph` 导出的独立 Runtime 图可用 `run.submit_latest()` 提交一次计算，`run.poll_observations()` 返回带 `index` 和扁平端口字典 `values` 的样本。只统计该入口的尝试，可用 `run.latest_observation_stats()` 查看。所有槽都被占用时仍执行计算。该入口需要可直接读取的私有存储，不支持时在提交前报错。已向精确读者暴露原始数组的槽不参与最新值读取。
+
+收敛、拒步、报警等不能漏掉中间结果的决策应继续使用精确读取或设备端判定。可用 `python benchmarks/latest_readback.py cuda --every 16` 比较准备、提交、消费和排空成本，检查有效样本数、跳过数及延迟。换用 `cpu` 或 `vulkan` 可测相应后端。
+
 ## Vulkan 批量快照
 
 `ticket = ti.interop.readback_batch([counts, colors])` 在当前 Vulkan 计算队列上捕获两个数组在这一时点的值。提交返回后可以继续改写源数组，也可以先取后一批的结果。`ticket.done()` 查询这一批的队列完成状态。`counts_np, colors_np = ticket.wait()` 首次等待并取回 NumPy 数组，后续调用复用同一结果。

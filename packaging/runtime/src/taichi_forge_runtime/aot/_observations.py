@@ -4,7 +4,9 @@ import ctypes as C
 import json
 import struct
 import threading
+from collections import deque
 from time import perf_counter_ns
+from typing import NamedTuple
 
 from ._workspace import WorkspaceBusyError, WorkspacePool
 
@@ -85,7 +87,7 @@ class _ObservationPool(WorkspacePool):
         return runtime.ndarray(**spec)
 
 
-def _completed_bytes(array, exposed):
+def _completed_bytes(array, exposed, *, cpu_map=False):
     # The caller holds the lease lock and has waited for this exact
     # submission. Never clear the runtime's pending set for later work.
     memory = array._memory
@@ -95,7 +97,7 @@ def _completed_bytes(array, exposed):
         with memory._runtime._lock:
             memory._check()
             return C.string_at(memory._snapshot_pointer, array.nbytes)
-    if not getattr(memory, "_snapshot_map", False):
+    if not cpu_map and not getattr(memory, "_snapshot_map", False):
         return array.read()
     runtime = memory._runtime
     with runtime._lock:
@@ -341,6 +343,11 @@ def _prepare_pair(module, payload, capture, capacity, shared, arrays):
     return call, pool
 
 
+class ObservationSnapshot(NamedTuple):
+    index: int
+    values: dict
+
+
 class ObservedGraph:
     """Prepared payload and capture calls sharing persistent public bindings."""
 
@@ -377,6 +384,8 @@ class ObservedGraph:
         self._alternate = self._policy = None
         self._lock = threading.RLock()
         self._requested = False
+        self._latest = deque()
+        self._offers = self._skipped = self._delivered = 0
         pair, trial = _guarded_recordings(trial, payload, capture)
         if pair is not None:
             try:
@@ -392,6 +401,11 @@ class ObservedGraph:
         try:
             self._payload.initialize()
             self._pool.initialize()
+            self._cpu = module._runtime.arch in ("x64", "arm64") and module._runtime._borrower is None
+            self._direct = self._cpu or all(
+                hasattr(array._memory, "_snapshot_pointer") or getattr(array._memory, "_snapshot_map", False)
+                for slot in self._pool._slots for array in slot.arrays.values()
+            )
             if trial is not None:
                 self._prepare_trial(module, trial, capture, shared, guarded=pair is not None)
         except BaseException:
@@ -429,10 +443,13 @@ class ObservedGraph:
             with self._pool._lock:
                 slot = lease._slot()
                 arrays, exposed = slot.arrays, slot.exposed
-            result = {}
-            for key, names, layout in self._groups:
-                result.update(zip(names, layout.unpack(_completed_bytes(arrays[key], exposed))))
-            return result
+            return self._decode(arrays, exposed)
+
+    def _decode(self, arrays, exposed, *, cpu_map=False):
+        result = {}
+        for key, names, layout in self._groups:
+            result.update(zip(names, layout.unpack(_completed_bytes(arrays[key], exposed, cpu_map=cpu_map))))
+        return result
 
     def request_observation(self):
         """Coalesce display requests until a requested submission can capture."""
@@ -458,6 +475,76 @@ class ObservedGraph:
         ticket._control_sample = policy.published(serial, lease is not None, perf_counter_ns())
         return ticket if lease is None else lease
 
+    def _acquire_snapshot(self, *, latest=False):
+        try:
+            return self._pool.acquire()
+        except WorkspaceBusyError:
+            # One queue. Preserve a ready display for submit-then-poll if
+            # possible. Never reclaim an exact lease from its consumer.
+            probe = 1 if latest and len(self._latest) > 1 else 0
+            if not self._latest or not self._latest[probe][1].done():
+                raise
+            self._latest.popleft()[1].discard()
+            return self._pool.acquire()
+
+    def submit_latest(self):
+        """Run the payload once and offer a best-effort sample, without a ticket.
+
+        Return whether a snapshot was scheduled. A full pool skips the snapshot
+        only. The latest-only path requires private, directly readable storage.
+        """
+        with self._lock:
+            with self._pool._lock:
+                self._pool._admit()
+            if not self._direct:
+                raise RuntimeError("Latest observations require directly readable snapshot storage")
+            try:
+                lease = self._acquire_snapshot(latest=True)
+            except WorkspaceBusyError:
+                lease = None
+            if lease is not None:
+                with self._pool._lock:
+                    exposed = lease._slot().exposed
+                if exposed:
+                    # An earlier exact consumer can still write this storage.
+                    lease.discard()
+                    lease = None
+            result = self._submit(lease)
+            self._offers += 1
+            if lease is None:
+                result.close()
+                self._skipped += 1
+                return False
+            self._latest.append((self._offers, lease))
+            return True
+
+    def poll_observations(self):
+        """Take the newest complete latest-only packet once, or None."""
+        with self._lock:
+            with self._pool._lock:
+                self._pool._admit()
+            for index, lease in reversed(self._latest):
+                if lease.done():
+                    with self._pool._lock:
+                        arrays = lease._slot().arrays
+                    values = self._decode(arrays, False, cpu_map=self._cpu)
+                    while self._latest and self._latest[0][0] <= index:
+                        self._latest.popleft()[1].discard()
+                    self._delivered += 1
+                    return ObservationSnapshot(index, values)
+            return None
+
+    def latest_observation_stats(self):
+        with self._lock:
+            pending = len(self._latest)
+            return dict(submitted=self._offers, skipped=self._skipped, delivered=self._delivered,
+                        pending=pending, superseded=self._offers - self._skipped - self._delivered - pending)
+
+    def _submit(self, lease):
+        if self._policy is not None:
+            return self._submit_trial(lease)
+        return self._payload.submit() if lease is None else lease.submit()
+
     def submit(self, *, observations=False):
         """Return a SubmissionTicket or a WorkspaceLease with named arrays.
 
@@ -473,14 +560,11 @@ class ObservedGraph:
             lease = None
             if observations is True or (observations == "requested" and self._requested):
                 try:
-                    lease = self._pool.acquire()
+                    lease = self._acquire_snapshot()
                 except WorkspaceBusyError:
                     if observations is True:
                         raise
-            if self._policy is not None:
-                result = self._submit_trial(lease)
-            else:
-                result = self._payload.submit() if lease is None else lease.submit()
+            result = self._submit(lease)
             if lease is not None and observations == "requested":
                 self._requested = False
             return result
@@ -495,6 +579,7 @@ class ObservedGraph:
             try:
                 self._pool.close()
             finally:
+                self._latest.clear()
                 try:
                     if self._alternate is not None:
                         self._alternate.close()

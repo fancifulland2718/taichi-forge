@@ -60,19 +60,26 @@ def readback_batch(sources):
         if runtime.prog is None or impl.current_cfg().arch != core.Arch.vulkan:
             raise RuntimeError("readback_batch requires a Vulkan Program")
         sources = tuple(sources)
-        layouts = []
-        size = 0
-        for source in sources:
-            if not isinstance(source, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
-                raise TypeError("readback_batch requires compact scalar, vector or matrix ndarrays")
-            if source.arr is None or source._runtime_prog is not runtime.prog:
-                raise ValueError("Readback source belongs to a retired or different Program")
-            shape = tuple(source.shape) + tuple(source.element_shape)
-            dtype = np.dtype(to_numpy_type(source.dtype))
-            layouts.append((shape, dtype, size))
-            size += math.prod(shape) * dtype.itemsize
-        if not 0 < size <= 0x7fffffff:
-            raise ValueError("Packed readback size must be between 1 and 2147483647 bytes")
+        layouts, size = _layout(sources, runtime.prog)
         staging = ScalarNdarray._graph_observation_storage(u8, (size,))
         completion = runtime.prog._submit_vulkan_readback([source.arr for source in sources], staging.arr)
         return ReadbackTicket(staging, completion, layouts)
+
+
+def _layout(sources, program, row_counts=None):
+    layouts = []
+    size = 0
+    for position, source in enumerate(sources):
+        if not isinstance(source, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
+            raise TypeError("readback_batch requires compact scalar, vector or matrix ndarrays")
+        if source.arr is None or source._runtime_prog is not program:
+            raise ValueError("Readback source belongs to a retired or different Program")
+        shape = tuple(source.shape) + tuple(source.element_shape)
+        if row_counts and position in row_counts:
+            shape = (row_counts[position], *source.element_shape)
+        dtype = np.dtype(to_numpy_type(source.dtype))
+        layouts.append((shape, dtype, size))
+        size += math.prod(shape) * dtype.itemsize
+    if not 0 < size <= 0x7fffffff:
+        raise ValueError("Packed readback size must be between 1 and 2147483647 bytes")
+    return layouts, size

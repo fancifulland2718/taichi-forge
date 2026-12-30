@@ -1,0 +1,252 @@
+"""Bounded, latest-completed host snapshots on the ordinary Program queue."""
+
+from collections import deque
+from typing import NamedTuple
+
+import numpy as np
+
+from taichi_forge._lib import core
+from taichi_forge.lang import impl
+from taichi_forge.lang._ndarray import ScalarNdarray
+from taichi_forge.lang.field import ScalarField
+from taichi_forge.lang.matrix import MatrixField, MatrixNdarray, VectorNdarray
+from taichi_forge.lang.util import to_numpy_type
+from taichi_forge.types.primitive_types import i32, u8
+
+from ._readback import _layout
+
+
+class ReadbackSnapshot(NamedTuple):
+    """One independently owned sample. Index counts all attempts, starting at one."""
+
+    index: int
+    values: tuple
+
+
+def _source(spec, position, cpu_rows):
+    """Prepare an optional projection. Its scratch is ordered before every D2H."""
+    from taichi_forge import _kernels
+    from taichi_forge.lang._field_coordinates import element_type
+
+    source, rows = spec if isinstance(spec, tuple) else (spec, None)
+    field = isinstance(source, (ScalarField, MatrixField))
+    if not field and not isinstance(source, (ScalarNdarray, VectorNdarray, MatrixNdarray)):
+        raise TypeError("Expected a scalar, vector or matrix ndarray or Field")
+    source._check_runtime()
+    if not field and rows is None:
+        return source, None
+
+    if field:
+        impl.get_runtime().materialize()
+    shape = tuple(source.shape)
+    offsets = tuple(source.snode.ptr.offset) if field else ()
+    if rows is None:
+        output = impl.ndarray(element_type(source), shape=shape)
+        return output, lambda: _kernels.snapshot_field(source, output, offsets)
+
+    if len(shape) != 1:
+        raise ValueError("Readback row selection requires a 1-D source")
+    if isinstance(rows, slice):
+        rows = np.arange(*rows.indices(shape[0]), dtype=np.int64)
+    else:
+        rows = np.asarray(rows)
+    if rows.ndim != 1 or not rows.size or rows.dtype.kind not in "iu":
+        raise ValueError("Expected nonempty 1-D integer row indices")
+    low, high = int(rows.min()), int(rows.max())
+    if low < 0 or high >= shape[0]:
+        raise ValueError("Readback row outside source extent")
+    offset = offsets[0] if offsets else 0
+    if high + offset > 2**31 - 1 or low + offset < -(2**31):
+        raise ValueError("Readback row must fit signed i32")
+    cpu = impl.current_cfg().arch in (core.Arch.x64, core.Arch.arm64)
+    if cpu and not field:
+        dtype = np.dtype(to_numpy_type(source.dtype))
+        full_shape = shape + tuple(source.element_shape)
+        # For small CPU columns a bulk read into reusable scratch and a
+        # NumPy gather cost less than dispatching a kernel per column.
+        if int(np.prod(full_shape)) * dtype.itemsize <= 256 * 1024:
+            cpu_rows[position] = (np.empty(full_shape, dtype=dtype), rows.astype(np.intp, copy=True))
+            return source, None
+    if isinstance(source, VectorNdarray):
+        output = VectorNdarray(source.n, source.dtype, (len(rows),))
+    elif isinstance(source, MatrixNdarray):
+        output = MatrixNdarray(source.n, source.m, source.dtype, (len(rows),))
+    else:
+        output = impl.ndarray(element_type(source) if field else source.dtype, shape=(len(rows),))
+    indices = impl.ndarray(i32, shape=(len(rows),))
+    indices.from_numpy(np.ascontiguousarray(rows.astype(np.int64) + offset, dtype=np.int32))
+    gather = _kernels.snapshot_field_rows if field else _kernels.snapshot_array_rows
+    # Launching a CPU worker pool dominates a small diagnostic gather.
+    serial = cpu and len(rows) <= 256
+    return output, lambda: gather(source, indices, output, serial)
+
+
+def prepare_readback(sources, *, slots=3):
+    """Prepare latest-only snapshots of ndarrays, Fields or (source, rows) pairs.
+
+    Rows are fixed zero-based 1-D positions or a slice. Submit on the producer
+    thread and poll at any cadence. Close explicitly to drain in-flight copies.
+    """
+    runtime = impl.get_runtime()
+    with runtime._graph_execution_runtime_lock:
+        if runtime.prog is None:
+            raise RuntimeError("prepare_readback requires ti.init()")
+        return _ReadbackStream(runtime, sources, slots)
+
+
+class _ReadbackStream:
+    def __init__(self, runtime, sources, slots):
+        if isinstance(slots, bool) or not isinstance(slots, (int, np.integer)) or slots < 1:
+            raise ValueError("slots must be a positive integer")
+        self._lock = runtime._graph_execution_runtime_lock
+        self._prog = runtime.prog
+        self._arch = impl.current_cfg().arch
+        self._pending = deque()
+        self._free = []
+        self._attempts = self._skipped = self._delivered = 0
+        self._failed = False
+        self._closed = True
+        self._cpu_rows = {}
+        prepared = tuple(_source(spec, i, self._cpu_rows) for i, spec in enumerate(sources))
+        self._sources = tuple(src for src, _ in prepared)
+        self._gathers = tuple(fn for _, fn in prepared if fn is not None)
+        self._arrays = tuple(src.arr for src in self._sources)
+        counts = {i: len(rows) for i, (_, rows) in self._cpu_rows.items()}
+        self._layouts, self._size = _layout(self._sources, self._prog, counts)
+        self._spans = tuple(slice(start, start + int(np.prod(shape)) * dtype.itemsize)
+                            for shape, dtype, start in self._layouts)
+        self._closed = False
+        try:
+            for _ in range(slots):
+                if self._arch == core.Arch.cuda:
+                    slot = self._prog._create_cuda_graph_observation_readback(self._size)
+                elif self._arch == core.Arch.vulkan:
+                    slot = ScalarNdarray._graph_observation_storage(u8, (self._size,))
+                elif self._arch in (core.Arch.x64, core.Arch.arm64):
+                    slot = np.empty(self._size, dtype=np.uint8)
+                else:
+                    raise RuntimeError("prepare_readback requires CPU, CUDA or Vulkan")
+                self._free.append(slot)
+        except BaseException:
+            self.close()
+            raise
+
+    def _check(self):
+        if self._closed or self._failed or impl.get_runtime().prog is not self._prog:
+            raise RuntimeError("Readback stream closed, failed or runtime reset")
+
+    def _enqueue(self, slot):
+        for gather in self._gathers:
+            gather()
+        if self._arch == core.Arch.cuda:
+            self._prog._enqueue_cuda_graph_observation_readback(slot, self._arrays)
+            return self._prog._record_runtime_completion()
+        if self._arch == core.Arch.vulkan:
+            return self._prog._submit_vulkan_readback(self._arrays, slot.arr)
+        view = memoryview(slot)
+        destinations = [view[span] for span in self._spans]
+        for i, (scratch, _) in self._cpu_rows.items():
+            destinations[i] = scratch
+        self._prog.copy_ndarrays_to_host(self._arrays, destinations)
+        for i, (scratch, rows) in self._cpu_rows.items():
+            shape, dtype, start = self._layouts[i]
+            out = np.ndarray(shape, dtype=dtype, buffer=slot, offset=start)
+            # Rows were checked and copied at preparation. Avoid NumPy's
+            # buffered output path for mode="raise".
+            np.take(scratch, rows, axis=0, out=out, mode="clip")
+        return None
+
+    def submit(self):
+        """Offer one sample without waiting for a free slot or consumer acknowledgement."""
+        with self._lock:
+            self._check()
+            self._attempts += 1
+            if not self._free:
+                # One ordered queue. Keep a completed sample when another
+                # slot exists, so submit-then-poll cannot starve the reader.
+                completion = self._pending[1 if len(self._pending) > 1 else 0][2]
+                if completion is not None and not completion.done():
+                    self._skipped += 1
+                    return False
+                _, slot, _ = self._pending.popleft()
+            else:
+                slot = self._free.pop()
+            try:
+                completion = self._enqueue(slot)
+            except BaseException:
+                # A prefix may already be in flight without a completion.
+                self._failed = True
+                self._free.append(slot)
+                raise
+            self._pending.append((self._attempts, slot, completion))
+            return True
+
+    def poll(self):
+        """Take the newest completed snapshot once, or None. Never waits for a fence."""
+        with self._lock:
+            self._check()
+            for index, slot, completion in reversed(self._pending):
+                if completion is not None and not completion.done():
+                    continue
+                fresh = np.empty(self._size, dtype=np.uint8)
+                host = fresh
+                if self._arch == core.Arch.cuda:
+                    self._prog._copy_cuda_graph_observation_readback_to_host(slot, (host,))
+                elif self._arch == core.Arch.vulkan:
+                    self._prog._copy_host_readable_graph_observations_to_host([slot.arr], [host])
+                else:
+                    # Hand the CPU storage to the reader without a second copy.
+                    host = slot
+                values = tuple(np.ndarray(shape, dtype=dtype, buffer=host, offset=start)
+                               for shape, dtype, start in self._layouts)
+                while self._pending and self._pending[0][0] <= index:
+                    retired = self._pending.popleft()[1]
+                    self._free.append(fresh if retired is host else retired)
+                self._delivered += 1
+                return ReadbackSnapshot(index, values)
+            return None
+
+    def stats(self):
+        with self._lock:
+            pending = len(self._pending)
+            return dict(submitted=self._attempts, skipped=self._skipped, delivered=self._delivered,
+                        superseded=self._attempts - self._skipped - self._delivered - pending,
+                        pending=pending, packet_bytes=self._size)
+
+    def close(self):
+        """Retire outstanding copies before returning pinned storage to the Program."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._prog is impl.get_runtime().prog:
+                if self._failed:
+                    impl.get_runtime().sync()
+                for _, slot, completion in self._pending:
+                    if completion is not None:
+                        completion.wait()
+                    self._free.append(slot)
+                if self._arch == core.Arch.cuda:
+                    for slot in self._free:
+                        self._prog._destroy_cuda_graph_observation_readback(slot)
+            self._pending.clear()
+            self._free.clear()
+            self._cpu_rows.clear()
+            self._sources = self._arrays = self._gathers = ()
+            self._prog = None
+
+    def __enter__(self):
+        self._check()
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        if not getattr(self, "_closed", True):
+            try:
+                self.close()
+            except Exception:
+                # Failed completions must not recycle pinned storage.
+                # The Program owns remaining allocations until reset.
+                pass

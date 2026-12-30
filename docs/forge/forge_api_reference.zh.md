@@ -1817,6 +1817,14 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 `import_vulkan_cuda_allocation()` 保留为 provider-specific 兼容名称；
 `current_cuda_device_uuid()` 返回当前 CUDA device 的 16-byte UUID。
 
+### `ti.interop.prepare_readback(sources, *, slots=3)`
+
+为 CPU、CUDA 或 Vulkan 创建有界读回流。接受紧凑 ndarray、标量、向量、矩阵 Field，
+也可用 `(source, rows)` 固定选择一维来源的部分位置。建议用 `with` 管理生命周期。
+`submit()` 在槽满时可以跳过采样，`poll()` 取走最新完成的 `ReadbackSnapshot(index, values)`
+或返回 `None`。用 `stats()` 查看交付情况。每步都需要结果时请使用精确读回。
+详见[允许延迟的批量读回](zero_copy_interop.zh.md#允许延迟的批量读回)。
+
 ### `ti.interop.readback_batch(sources)`
 
 在当前 Vulkan 计算队列上为一组紧密排列的 ndarray 创建快照，返回 `ReadbackTicket`。
