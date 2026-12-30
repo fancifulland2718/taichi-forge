@@ -14,6 +14,7 @@ from typing import Optional
 from taichi_forge.lang._compile_profile import python_compile_profile_event
 from taichi_forge.lang._wrap_inspect import getsourcefile, getsourcelines
 from taichi_forge.lang.ast._ast_template import ASTTemplate
+from taichi_forge.lang.exception import TaichiCompilationError
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class CallableDefinition:
             with python_compile_profile_event(f"{prefix}.ast_parse"):
                 if definition is None:
                     tree = ast.parse(source)
+                    self._check_source(tree, filename, start)
                     tree.body[0].decorator_list = []
                     definition = self._result(tree, filename, lines, start, cache)
                 else:
@@ -77,6 +79,32 @@ class CallableDefinition:
         if cache:
             self.cached_template = definition
         return tree, definition
+
+    def _check_source(self, tree, filename, start):
+        # inspect looks up the current file using the registered code's old
+        # line number. An edit can produce valid syntax for another kernel.
+        # Never lower that tree with the original launch argument layout.
+        code = inspect.unwrap(self.function).__code__
+        node = tree.body[0] if len(tree.body) == 1 else None
+        expected = tuple(self.signature.parameters)
+        found = "no single function definition"
+        if isinstance(node, ast.FunctionDef):
+            args = node.args
+            # Kernels and device functions accept only positional-or-keyword
+            # parameters. Check names in order, including self and templates.
+            if (
+                start == code.co_firstlineno
+                and node.name == code.co_name
+                and not (args.posonlyargs or args.vararg or args.kwonlyargs or args.kwarg)
+                and tuple(arg.arg for arg in args.args) == expected
+            ):
+                return
+            found = f"{node.name}({ast.unparse(args)})"
+        raise TaichiCompilationError(
+            f"Source mismatch for {code.co_name}({', '.join(expected)}) registered at "
+            f"{code.co_filename}:{code.co_firstlineno}. Found {found} at {filename}:{start}. "
+            "Reload the module or restart the process after editing device code."
+        )
 
     @staticmethod
     def _result(tree, filename, lines, start, cache):
