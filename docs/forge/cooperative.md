@@ -57,6 +57,39 @@ synchronization measured the following p50 in microseconds (merge → rank 16).
 The CUDA 4096 p99 rose from 652 to 737 µs in this short sample.
 Keep ranking opt-in. No end-to-end solver or frame speedup is implied.
 
+## Packed active indices
+
+Use `ti.algorithms.workgroup_mask_indices(words, indices, size, capacity, width,
+word_offset=0, index_offset=0)` in Taichi scope to enumerate a packed set
+without expanding it into one flag and one source index per position.
+Supply disjoint one-dimensional i32 or u32 words and i32 output elements.
+Offsets count elements of the respective arrays. Position `i` uses bit
+`31 - i % 32` of word `word_offset + i // 32`. Padding past `size` is ignored.
+
+The function writes the first `capacity` active positions in increasing
+order starting at `index_offset`, leaving the rest untouched. Each lane
+gets the **full** population. An invalid span returns -1 without writing.
+All sizes, offsets and counts must fit i32. One lane can publish the
+bounded prefix and overflow flag directly to a DeviceExtent.
+
+```python
+@ti.kernel
+def build(words: ti.types.ndarray(ti.i32, 1), indices: ti.types.ndarray(ti.i32, 1),
+          state: ti.types.ndarray(ti.i32, 1), size: ti.i32):
+    ti.loop_config(block_dim=128)
+    for lane in range(128):
+        n = ti.algorithms.workgroup_mask_indices(words, indices, size, indices.shape[0], 128)
+        if lane == 0:
+            ti.device_extent_publish(state, indices.shape[0], n)
+```
+
+Launch exactly one full CUDA or Vulkan workgroup with matching power-of-two
+width and uniform arguments. All lanes must participate, even for empty
+input. Consume the prefix in a subsequent task and check overflow before
+using it as a complete set. On CPU, or for short sparse inputs, call once
+with `width=1` in serial scope and publish the returned count directly.
+Use `DeviceWorklist.select` for flags over an existing sequence of values.
+
 ## Indexed vector packing
 
 Call `ti.algorithms.pack_vector_rows(values, batch, rows, output, offset, stride)` at

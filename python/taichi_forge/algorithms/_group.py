@@ -82,3 +82,60 @@ def _shared_exclusive_sum(value, lane, width: template()):
     total = scratch[width - 1]
     ti.simt.block.sync()
     return prefix, total
+
+
+@func
+def workgroup_mask_indices(
+    words: template(),
+    indices: template(),
+    size: ti.i32,
+    capacity: ti.i32,
+    width: template(),
+    word_offset: ti.i32 = 0,
+    index_offset: ti.i32 = 0,
+):
+    """Emit the first capacity set-bit indices in increasing order.
+
+    Bit zero is the high bit of the first 32-bit word. Return the full
+    population, or -1 for invalid spans. Pass that result to one writer
+    of device_extent_publish. Use one full GPU block, or one serial
+    invocation with width=1. Inputs must be uniform and spans disjoint.
+    """
+    ti.static_assert(width > 0 and (width & (width - 1)) == 0)
+    lane = 0
+    if ti.static(width > 1):
+        lane = ti.simt.block.thread_idx()
+
+    # Round up without overflowing a signed i32 at its largest valid size.
+    groups = 0
+    total = -1
+    if size >= 0 and capacity >= 0 and word_offset >= 0 and index_offset >= 0:
+        required = size // 32 + ti.cast(size % 32 != 0, ti.i32)
+        if word_offset <= words.shape[0] - required and index_offset <= indices.shape[0] - capacity:
+            groups = required
+            total = 0
+
+    if ti.static(width == 1):
+        ti.loop_config(serialize=True)
+    for tile in range((groups + width - 1) // width):
+        group = tile * width + lane
+        word = ti.u32(0)
+        if group < groups:
+            word = ti.cast(words[word_offset + group], ti.u32)
+            if group == groups - 1 and size % 32 != 0:
+                word &= ti.u32(0xFFFFFFFF) << (32 - size % 32)
+
+        slot = total
+        if ti.static(width > 1):
+            prefix, count = workgroup_exclusive_sum(ti.cast(ti.math.popcnt(word), ti.i32), width)
+            slot += prefix
+            total += count
+        while word != 0 and slot < capacity:
+            bit = ti.cast(ti.math.clz(word), ti.i32)
+            indices[index_offset + slot] = 32 * group + bit
+            slot += 1
+            word ^= ti.u32(1) << (31 - bit)
+        if ti.static(width == 1):
+            # Count remaining bits even when no more indices can be stored.
+            total = slot + ti.cast(ti.math.popcnt(word), ti.i32)
+    return total

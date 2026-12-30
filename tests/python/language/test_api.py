@@ -536,6 +536,7 @@ user_api[ti.algorithms] = [
     "unique_by_key",
     "warp_sum",
     "workgroup_exclusive_sum",
+    "workgroup_mask_indices",
 ]
 user_api[ti.hardware] = [
     "ACTIVATION_MODES",

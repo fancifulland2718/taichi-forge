@@ -1,6 +1,7 @@
 from ._algorithms import *
 from ._group import warp_sum as warp_sum
 from ._group import workgroup_exclusive_sum as workgroup_exclusive_sum
+from ._group import workgroup_mask_indices as workgroup_mask_indices
 from ._height_bounds import height_bounds as height_bounds
 from ._operations._reduce import argmin as argmin, argmax as argmax
 from ._operations._device_csr_components import device_csr_components as device_csr_components
