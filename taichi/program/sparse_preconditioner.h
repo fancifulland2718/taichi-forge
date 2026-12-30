@@ -64,6 +64,9 @@ class SparseJacobiPreconditionerPlan final {
   SparseJacobiPreconditionerPlan(Program *program, SparseMatrix &matrix);
   ~SparseJacobiPreconditionerPlan();
 
+  // MINRES requires an SPD inverse even for indefinite operators.
+  void require_positive_cpu_diagonal();
+
   void validate_compatible(Program *program,
                            const SparseMatrix &matrix) const;
   void refresh_numeric(Program *program);
@@ -89,6 +92,7 @@ class SparseJacobiPreconditionerPlan final {
   DataType dtype_{PrimitiveType::f32};
   std::uint64_t pattern_version_at_build_{0};
   std::uint64_t numeric_version_at_build_{0};
+  bool require_positive_diagonal_{false};
   std::vector<float32> host_inverse_f32_;
   std::vector<float64> host_inverse_f64_;
   std::vector<int32_t> diagonal_offsets_;

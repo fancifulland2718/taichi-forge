@@ -49,10 +49,12 @@ are square or block sparse. The legacy `SparseMINRES` class supports CPU
 mutable CSR/CSC and caller-owned fixed CSR/BSR with identity preconditioning.
 
 `ti.linalg.SolvePlan(method="minres")` accepts a trusted self-adjoint
-`LinearOperator`. CPU supports identity-preconditioned `f32/f64`; CUDA and
-Vulkan support `f32` fixed CSR/BSR and compiled providers. The GPU route may
-use identity, the documented fixed-CSR Jacobi or fixed-BSR SPD block-Jacobi,
-or a compatible trusted fixed-linear preconditioner. Explicit matrices must
+`LinearOperator`. CPU supports `f32/f64`. CUDA and Vulkan support `f32` fixed
+CSR/BSR and compiled providers. All three default to identity and support
+Jacobi for fixed CSR with a positive diagonal or block Jacobi for fixed BSR
+with SPD diagonal blocks. Constraint rows with a zero diagonal rule out
+scalar Jacobi. GPUs also accept a compatible trusted fixed-linear
+preconditioner. Explicit matrices must
 store both symmetric off-diagonal halves consistently.
 
 This is a reusable linear-runtime primitive, not a complete constraint or
@@ -125,7 +127,7 @@ Run `python -m taichi_forge.examples.simulation.implicit_fvm --arch cuda --cells
 | `SparseSolver` direct solve | CSR/CSC providers | Documented CSR provider | Unsupported |
 | `SparseCG` | Mutable and fixed CSR/BSR capabilities | CSR and fixed BSR capabilities; dtype/format restrictions apply | Unsupported |
 | `SparseMINRES` | Mutable and fixed CSR/BSR capabilities | Unsupported | Unsupported |
-| `ti.linalg.SolvePlan(method="minres")` | Compatible operator, identity, `f32/f64` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` |
+| `ti.linalg.SolvePlan(method="minres")` | Identity for compatible operators, Jacobi/block Jacobi for fixed CSR/BSR, `f32/f64` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` |
 | `SparseBiCGSTAB` | Mutable and fixed CSR/BSR capabilities | Unsupported | Unsupported |
 | `ti.linalg.SolvePlan(method="bicgstab")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
 | `ti.linalg.SolvePlan(method="gmres")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` |

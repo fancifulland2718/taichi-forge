@@ -1675,32 +1675,42 @@ void bind_iterative_solvers(py::module &m) {
       "_make_float_cpu_experimental_minres_solver",
       [](Program *program, LinearOperatorHandle &operator_handle,
          int max_iterations, float absolute_tolerance,
-         float relative_tolerance) {
+         float relative_tolerance, SparseMatrix *matrix,
+         SparseJacobiPreconditionerPlan *jacobi,
+         SparseBlockJacobiPreconditionerPlan *block_jacobi) {
         TI_ERROR_IF(operator_handle.program() != program,
                     "MINRES operator belongs to a different Program.");
         return std::make_unique<OperatorMINRES<Eigen::VectorXf, float>>(
             program, operator_handle.binding(), max_iterations,
-            absolute_tolerance, relative_tolerance);
+            absolute_tolerance, relative_tolerance, matrix, jacobi,
+            block_jacobi);
       },
       py::keep_alive<0, 1>(), py::keep_alive<0, 2>(),
+      py::keep_alive<0, 6>(), py::keep_alive<0, 7>(), py::keep_alive<0, 8>(),
       py::arg("program"), py::arg("operator"),
       py::arg("max_iterations"), py::arg("absolute_tolerance"),
-      py::arg("relative_tolerance") = 0.0f);
+      py::arg("relative_tolerance") = 0.0f, py::arg("matrix") = nullptr,
+      py::arg("jacobi") = nullptr, py::arg("block_jacobi") = nullptr);
   m.def(
       "_make_double_cpu_experimental_minres_solver",
       [](Program *program, LinearOperatorHandle &operator_handle,
          int max_iterations, double absolute_tolerance,
-         double relative_tolerance) {
+         double relative_tolerance, SparseMatrix *matrix,
+         SparseJacobiPreconditionerPlan *jacobi,
+         SparseBlockJacobiPreconditionerPlan *block_jacobi) {
         TI_ERROR_IF(operator_handle.program() != program,
                     "MINRES operator belongs to a different Program.");
         return std::make_unique<OperatorMINRES<Eigen::VectorXd, double>>(
             program, operator_handle.binding(), max_iterations,
-            absolute_tolerance, relative_tolerance);
+            absolute_tolerance, relative_tolerance, matrix, jacobi,
+            block_jacobi);
       },
       py::keep_alive<0, 1>(), py::keep_alive<0, 2>(),
+      py::keep_alive<0, 6>(), py::keep_alive<0, 7>(), py::keep_alive<0, 8>(),
       py::arg("program"), py::arg("operator"),
       py::arg("max_iterations"), py::arg("absolute_tolerance"),
-      py::arg("relative_tolerance") = 0.0);
+      py::arg("relative_tolerance") = 0.0, py::arg("matrix") = nullptr,
+      py::arg("jacobi") = nullptr, py::arg("block_jacobi") = nullptr);
 
   py::class_<DeviceMINRES>(m, "DeviceMINRES")
       .def("solve", &DeviceMINRES::solve)

@@ -201,7 +201,7 @@ the matrix exactly, and no implicit host fallback is performed.
 | `MatrixFreeBICGSTAB` | Nonsymmetric application operator | Field/kernel route | Field/kernel route | Available where the backend and dtype support the operator |
 | `ti.linalg.SolvePlan(method="cg")` | Trait-qualified SPD stored/kernel/Graph operator | Fixed CSR/BSR and compositions, `f32/f64`; compiled providers `f32` | Fixed CSR, compiled providers, and recordable compositions, `f32` | Fixed CSR/BSR, compiled providers, and recordable compositions, `f32` |
 | `ti.linalg.SolvePlan(method="pcg")` | Trait-qualified SPD operator and preconditioner | CSR Jacobi, BSR block-Jacobi, or fixed-linear operator, `f32/f64` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` |
-| `ti.linalg.SolvePlan(method="minres")` | Trait-qualified self-adjoint, nonsingular-in-use operator; SPD preconditioner when present | Identity, any compatible provider, `f32/f64` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` |
+| `ti.linalg.SolvePlan(method="minres")` | Trait-qualified self-adjoint, nonsingular-in-use operator; SPD preconditioner when present | Identity for compatible providers, Jacobi/block Jacobi for fixed CSR/BSR, `f32/f64` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` |
 | `ti.linalg.SolvePlan(method="bicgstab")` | General square operator | Any supported CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
 | `ti.linalg.SolvePlan(method="gmres")` | General square operator; fixed restart 1–32 | Any supported CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
 | `ti.linalg.SolvePlan(method="fgmres")` | General square operator; finite cyclic variable-linear action table; fixed restart 1–32 | Compatible CPU A/actions, `f32/f64` | Compatible device-native A/actions, `f32` | Compatible device-native A/actions, `f32` |
@@ -312,10 +312,11 @@ plan = ti.linalg.SolvePlan(
 result = plan.solve(rhs)
 ```
 
-`SolvePlan` supports identity-preconditioned CPU `f32/f64` and
-CUDA/Vulkan `f32`. CUDA/Vulkan fixed CSR/BSR may use the documented
-Jacobi/block-Jacobi options, and compatible device-native fixed-linear actions
-may be supplied as a `LinearOperator` or `PreconditionerPlan`. A preconditioner
+`SolvePlan` supports CPU `f32/f64` and CUDA/Vulkan `f32`, defaulting to
+identity. All three support `"jacobi"` on fixed CSR and `"block_jacobi"` on
+fixed BSR. CPU setup and refresh require finite positive inverse entries or
+SPD diagonal blocks. CUDA and Vulkan also accept compatible device-native
+fixed-linear actions as a `LinearOperator` or `PreconditionerPlan`. A preconditioner
 must be SPD. Operators declared singular are rejected because this route does
 not provide MINRES-QLP or minimum-length semantics. Both symmetric
 off-diagonal halves must be stored consistently; square shape or a positive

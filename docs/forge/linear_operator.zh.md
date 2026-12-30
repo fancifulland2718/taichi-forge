@@ -680,13 +680,17 @@ plan = ti.linalg.SolvePlan(
 result = plan.solve(rhs)
 ```
 
-CPU 为所有兼容的 CPU operator provider 提供 identity-preconditioned `f32/f64` MINRES。
-CUDA 与 Vulkan 为 fixed CSR/BSR 和 compiled provider 提供 `f32`
-identity-preconditioned MINRES。在 CUDA/Vulkan 上，fixed CSR 可选择 `"jacobi"`，block
-size 为 2 至 12 的 fixed BSR 可选择 `"block_jacobi"`，也可直接提供可信的
-device-native fixed-linear `LinearOperator` 或 `PreconditionerPlan`。MINRES preconditioner
-必须 self-adjoint、positive-definite 且 nonsingular；应用仍需保证所选 scalar Jacobi
-inverse 满足该数学合同。
+CPU MINRES 支持所有兼容的 `f32/f64` operator provider，CUDA 与 Vulkan 支持 `f32`
+fixed CSR/BSR 和 compiled provider。`SolvePlan` 默认使用 identity。三个后端都可为
+fixed CSR 指定 `preconditioner="jacobi"`，为块大小 2 至 12 的 fixed BSR 指定
+`preconditioner="block_jacobi"`。CUDA 与 Vulkan 还接受可信的 device-native
+fixed-linear `LinearOperator` 或 `PreconditionerPlan`。
+
+整个系统可以不定，但预条件器必须对称正定。CPU 在构建和刷新时检查 Jacobi
+逆对角元均为有限正数，或检查各对角块能通过对称正定分解。GPU 标量 Jacobi 的
+正定性由调用方保证。CPU 计划缓存预条件数据，`update_values()` 后在下次求解时
+刷新，单次求解期间固定版本。CPU fixed CSR/BSR 直接使用 9 个持久向量，
+无需额外的输入输出拷贝。逆对角元或块因子另占存储。
 
 MINRES 拒绝声明为 `singular=True` 的 operator，不提供 MINRES-QLP，也不提供兼容 singular
 系统的 minimum-length 语义。显式存储的对称 matrix 必须完整且一致地保存两个 half。
@@ -1326,7 +1330,7 @@ kernel/Graph provider 支持矩形 shape 和显式 adjoint。通用 `alpha/beta`
 | PCG + block-Jacobi | fixed BSR，`f32/f64` | fixed BSR，`f32` | fixed BSR，`f32` |
 | PCG + fixed-linear operator/plan | 受支持 provider，`f32/f64` | 可录制 compiled-kernel/Graph/composition A/M，`f32`；Graph/composition 自动使用 device-convergent | 可录制 compiled-kernel/Graph/composition A/M，`f32`；Graph/composition 自动使用 device-convergent |
 | MINRES + identity | 受支持 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，`f32` | fixed CSR/BSR 或 compiled provider，`f32` |
-| MINRES + Jacobi/block-Jacobi | 不支持 | 分别为 fixed CSR/BSR，`f32` | 分别为 fixed CSR/BSR，`f32` |
+| MINRES + Jacobi/block-Jacobi | 分别为 fixed CSR/BSR，`f32/f64` | 分别为 fixed CSR/BSR，`f32` | 分别为 fixed CSR/BSR，`f32` |
 | MINRES + fixed-linear operator/plan | 不支持 | 兼容的 device-native A/M，`f32` | 兼容的 device-native A/M，`f32` |
 | 独立批量 CG/PCG | fixed stored 或 compiled-kernel A/M，`f32` | fixed stored 或 recordable A/M，`f32` | fixed stored 或 recordable A/M，`f32` |
 | 批量异步 submission | 不支持 | fixed-budget stored/compiled-kernel 或 device-convergent recordable A/M，`f32` | fixed-budget stored/compiled-kernel 或 device-convergent recordable A/M，`f32` |

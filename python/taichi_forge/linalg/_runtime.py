@@ -5160,9 +5160,9 @@ class SolvePlan:
     device-convergent PCG requires recordable f32 A and M actions; qualified
     compiled-kernel, compiled-Graph, and composed providers share that
     capability contract.
-    MINRES supports CPU ``f32``/``f64`` identity preconditioning and device-
-    resident CUDA/Vulkan ``f32`` identity or trusted fixed-linear SPD
-    preconditioning. BiCGSTAB supports CPU ``f32``/``f64`` host actions and
+    MINRES supports identity, fixed CSR Jacobi and fixed BSR block Jacobi
+    on CPU (``f32``/``f64``) and CUDA/Vulkan (``f32``). Device plans also accept
+    trusted fixed-linear SPD actions. BiCGSTAB supports CPU ``f32``/``f64`` host actions and
     device-resident CUDA/Vulkan ``f32`` actions with an optional fixed-linear
     right preconditioner. Vulkan supports bounded masked
     execution or chunked host convergence checks, including relative tolerance.
@@ -5668,6 +5668,34 @@ class SolvePlan:
                 "preconditioners"
             )
 
+    def _build_minres_preconditioner(self):
+        preconditioner = self.preconditioner.casefold()
+        if preconditioner not in ("jacobi", "block_jacobi"):
+            raise TaichiRuntimeError(
+                "MINRES requires preconditioner='jacobi' or "
+                "'block_jacobi'"
+            )
+        if self.operator._provider_kind != "stored":
+            raise TaichiRuntimeError(
+                "built-in MINRES preconditioning requires a fixed "
+                "stored CSR/BSR provider"
+            )
+        contract = self.operator._source._get_format_contract()
+        storage = contract["identity"]["storage_format"]
+        required = "csr" if preconditioner == "jacobi" else "bsr"
+        if storage != required:
+            raise TaichiRuntimeError(
+                f"{preconditioner} MINRES requires "
+                f"{required.upper()} storage, got {storage.upper()}"
+            )
+        factory = (
+            _ti_core._make_sparse_jacobi_preconditioner_plan
+            if preconditioner == "jacobi"
+            else _ti_core._make_sparse_block_jacobi_preconditioner_plan
+        )
+        self._native_preconditioner = factory(self._program, self.operator._provider_core)
+        return preconditioner
+
     def _build_solver(self):
         arch = self._program.config().arch
         core = self.operator._provider_core
@@ -5683,11 +5711,15 @@ class SolvePlan:
         if self.method == "minres":
             self._require_self_adjoint()
             if arch in cpu_arches:
+                options = {}
                 if self.preconditioner is not None:
-                    raise TaichiRuntimeError(
-                        "CPU MINRES currently uses identity "
-                        "preconditioning only"
-                    )
+                    if not isinstance(self.preconditioner, str):
+                        raise TaichiRuntimeError(
+                            "CPU MINRES supports only identity, 'jacobi' "
+                            "or 'block_jacobi' preconditioning"
+                        )
+                    method = self._build_minres_preconditioner()
+                    options = {"matrix": core, method: self._native_preconditioner}
                 factory = (
                     _ti_core._make_float_cpu_experimental_minres_solver
                     if self.operator.dtype == f32
@@ -5699,6 +5731,7 @@ class SolvePlan:
                     self.max_iterations,
                     self.atol,
                     self.rtol,
+                    **options,
                 )
             if arch not in gpu_arches:
                 raise TaichiRuntimeError("unsupported MINRES backend")
@@ -5752,39 +5785,12 @@ class SolvePlan:
                     "PreconditionerPlan, or "
                     "preconditioner='jacobi'/'block_jacobi'"
                 )
-            preconditioner = self.preconditioner.casefold()
-            if preconditioner not in ("jacobi", "block_jacobi"):
-                raise TaichiRuntimeError(
-                    "MINRES requires preconditioner='jacobi' or "
-                    "'block_jacobi'"
-                )
-            if kind != "stored":
-                raise TaichiRuntimeError(
-                    "built-in MINRES preconditioning requires a fixed "
-                    "stored CSR/BSR provider"
-                )
-            contract = self.operator._source._get_format_contract()
-            storage = contract["identity"]["storage_format"]
-            required = "csr" if preconditioner == "jacobi" else "bsr"
-            if storage != required:
-                raise TaichiRuntimeError(
-                    f"{preconditioner} MINRES requires "
-                    f"{required.upper()} storage, got {storage.upper()}"
-                )
-            if preconditioner == "jacobi":
-                self._native_preconditioner = (
-                    _ti_core._make_sparse_jacobi_preconditioner_plan(
-                        self._program, core
-                    )
-                )
-                factory = _ti_core._make_device_jacobi_minres_solver
-            else:
-                self._native_preconditioner = (
-                    _ti_core._make_sparse_block_jacobi_preconditioner_plan(
-                        self._program, core
-                    )
-                )
-                factory = _ti_core._make_device_block_jacobi_minres_solver
+            preconditioner = self._build_minres_preconditioner()
+            factory = (
+                _ti_core._make_device_jacobi_minres_solver
+                if preconditioner == "jacobi"
+                else _ti_core._make_device_block_jacobi_minres_solver
+            )
             return configure(
                 factory(
                     self._program,

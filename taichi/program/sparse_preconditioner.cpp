@@ -88,6 +88,15 @@ void validate_vector(const char *role,
 }
 
 template <typename T>
+void validate_positive_inverse(const std::vector<T> &inverse) {
+  for (std::size_t row = 0; row < inverse.size(); ++row) {
+    TI_ERROR_IF(!(inverse[row] > 0) || !std::isfinite(inverse[row]),
+                "CPU MINRES Jacobi requires a finite positive inverse "
+                "diagonal at row {}.", row);
+  }
+}
+
+template <typename T>
 T invert_diagonal_value(T value, int row) {
   TI_ERROR_IF(!std::isfinite(value),
               "Sparse Jacobi diagonal at row {} is not finite.", row);
@@ -581,6 +590,15 @@ SparseJacobiPreconditionerPlan::~SparseJacobiPreconditionerPlan() {
   release_resources();
 }
 
+void SparseJacobiPreconditionerPlan::require_positive_cpu_diagonal() {
+  std::lock_guard<std::recursive_mutex> lock(apply_mutex_);
+  TI_ERROR_IF(backend_family_ != "cpu",
+              "Positive CPU Jacobi validation requires a CPU matrix.");
+  validate_positive_inverse(host_inverse_f32_);
+  validate_positive_inverse(host_inverse_f64_);
+  require_positive_diagonal_ = true;
+}
+
 void SparseJacobiPreconditionerPlan::validate_compatible(
     Program *program,
     const SparseMatrix &matrix) const {
@@ -629,10 +647,16 @@ void SparseJacobiPreconditionerPlan::refresh_numeric(Program *program) {
       if (dtype_ == PrimitiveType::f32) {
         auto inverse = refresh_cpu_csr_inverse<float32>(
             *matrix_, rows_, diagonal_offsets_);
+        if (require_positive_diagonal_) {
+          validate_positive_inverse(inverse);
+        }
         host_inverse_f32_.swap(inverse);
       } else {
         auto inverse = refresh_cpu_csr_inverse<float64>(
             *matrix_, rows_, diagonal_offsets_);
+        if (require_positive_diagonal_) {
+          validate_positive_inverse(inverse);
+        }
         host_inverse_f64_.swap(inverse);
       }
       numeric_version_at_build_ = current.numeric_version;

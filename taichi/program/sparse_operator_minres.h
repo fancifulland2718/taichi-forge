@@ -2,13 +2,14 @@
 
 #include "taichi/program/conjugate_gradient.h"
 #include "taichi/program/linear_operator.h"
+#include "taichi/program/sparse_preconditioner.h"
 
 #include <cstring>
 #include <limits>
 
 namespace taichi::lang {
 
-// Hardened identity-preconditioned MINRES over one provider-neutral
+// Identity or fixed SPD-preconditioned MINRES over one provider-neutral
 // OperatorPlan. The recurrence owns persistent host vectors and pins exactly
 // one operator generation for the complete solve.
 template <typename EigenT, typename DT>
@@ -18,7 +19,10 @@ class OperatorMINRES {
                  OperatorBinding operator_binding,
                  int max_iterations,
                  DT absolute_tolerance,
-                 DT relative_tolerance = static_cast<DT>(0))
+                 DT relative_tolerance = static_cast<DT>(0),
+                 SparseMatrix *matrix = nullptr,
+                 SparseJacobiPreconditionerPlan *jacobi = nullptr,
+                 SparseBlockJacobiPreconditionerPlan *block_jacobi = nullptr)
       : program_(program),
         max_iterations_(max_iterations),
         absolute_tolerance_(absolute_tolerance),
@@ -55,6 +59,18 @@ class OperatorMINRES {
                 "Operator MINRES requires finite non-negative atol and rtol "
                 "with at least one positive tolerance.");
 
+    TI_ERROR_IF((jacobi && block_jacobi) ||
+                    ((jacobi || block_jacobi) != (matrix != nullptr)),
+                "CPU MINRES requires exactly one matching preconditioner "
+                "for a stored matrix.");
+    if (jacobi) {
+      jacobi->require_positive_cpu_diagonal();
+      preconditioner_plan_ = make_solver_preconditioner_plan(
+          program_, *operator_plan_, *matrix, *jacobi, "jacobi");
+    } else if (block_jacobi) {
+      preconditioner_plan_ = make_solver_preconditioner_plan(
+          program_, *operator_plan_, *matrix, *block_jacobi, "block_jacobi");
+    }
     x_ = EigenT::Zero(rows_);
     b_ = EigenT::Zero(rows_);
     residual_ = EigenT::Zero(rows_);
@@ -64,6 +80,11 @@ class OperatorMINRES {
     p_older_ = EigenT::Zero(rows_);
     p_old_ = EigenT::Zero(rows_);
     p_ = EigenT::Zero(rows_);
+    // Fixed CPU CSR/BSR accept raw host pointers. Compiled actions need
+    // ndarrays or resolved dense storage, even for synchronous CPU kernels.
+    if (operator_plan_->provider_name() == "forge_cpu_native") {
+      return;
+    }
     try {
       operator_input_ = program_->create_ndarray(
           dtype_, {rows_}, ExternalArrayLayout::kNull, false);
@@ -92,6 +113,10 @@ class OperatorMINRES {
 
   void solve() {
     auto operator_generation = operator_plan_->pin();
+    auto preconditioner_generation =
+        preconditioner_plan_
+            ? preconditioner_plan_->update_and_pin(operator_generation)
+            : OperatorPinnedAction{};
     reset_last_result(operator_generation.resource_stamp());
     const auto previous_solve_calls =
         solve_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -141,10 +166,35 @@ class OperatorMINRES {
       return;
     }
 
+    if (preconditioner_plan_) {
+      iterate<true>(operator_generation, preconditioner_generation);
+    } else {
+      iterate<false>(operator_generation, preconditioner_generation);
+    }
+    finish_solve();
+  }
+
+ private:
+  template <bool Preconditioned>
+  void iterate(const OperatorPinnedAction &operator_generation,
+               const OperatorPinnedAction &preconditioner_generation) {
+    // Lanczos keeps a dual vector v and a primal vector z = M^-1 v.
+    // The true-residual buffer can hold z until the solution update.
+    EigenT &z = Preconditioned ? residual_ : v_;
     DT beta = static_cast<DT>(initial_residual_norm_);
+    if constexpr (Preconditioned) {
+      beta = apply_and_norm(preconditioner_generation, residual_, v_old_);
+      if (!finite_scalar(beta) || beta <= 0) {
+        status_ = SparseSolveStatus::kBreakdown;
+        return;
+      }
+    }
     const DT beta_one = beta;
-    v_old_.setZero();
     v_ = residual_ / beta;
+    if constexpr (Preconditioned) {
+      z = v_old_ / beta;
+    }
+    v_old_.setZero();
     v_new_.setZero();
     p_older_.setZero();
     p_old_.setZero();
@@ -157,11 +207,18 @@ class OperatorMINRES {
     bool terminated = false;
 
     for (int iteration = 0; iteration < max_iterations_; ++iteration) {
-      apply_operator(operator_generation, v_, v_new_);
+      apply_operator(operator_generation, z, v_new_);
       v_new_ -= beta * v_old_;
-      const DT alpha = static_cast<DT>(dot(v_new_, v_));
+      const DT alpha = static_cast<DT>(dot(v_new_, z));
       v_new_ -= alpha * v_;
-      const DT beta_new = static_cast<DT>(vector_norm(v_new_));
+      // The previous Lanczos vector is dead. Reuse it for the next
+      // preconditioned direction, including across a true residual check.
+      DT beta_new;
+      if constexpr (Preconditioned) {
+        beta_new = apply_and_norm(preconditioner_generation, v_new_, v_old_);
+      } else {
+        beta_new = static_cast<DT>(vector_norm(v_new_));
+      }
       if (!finite_scalar(alpha) || !finite_scalar(beta_new)) {
         status_ = SparseSolveStatus::kBreakdown;
         terminated = true;
@@ -188,9 +245,11 @@ class OperatorMINRES {
       s = beta_new / r1;
       p_older_ = p_old_;
       p_old_ = p_;
-      p_ = (v_ - r2 * p_old_ - r3 * p_older_) / r1;
+      p_ = (z - r2 * p_old_ - r3 * p_older_) / r1;
       x_ += beta_one * c * eta * p_;
       iterations_ = iteration + 1;
+      // Scale the relative estimate by the original residual. Only the
+      // unpreconditioned residual can certify convergence.
       estimated_residual_norm_ *= std::abs(static_cast<double>(s));
       if (!x_.allFinite() || !std::isfinite(estimated_residual_norm_)) {
         status_ = SparseSolveStatus::kBreakdown;
@@ -220,6 +279,9 @@ class OperatorMINRES {
       }
 
       eta = -s * eta;
+      if constexpr (Preconditioned) {
+        z = v_old_ / beta_new;
+      }
       v_old_ = v_;
       v_ = v_new_ / beta_new;
       beta = beta_new;
@@ -238,9 +300,36 @@ class OperatorMINRES {
                b_.allFinite()) {
       residual_norm_ = true_residual_norm(operator_generation);
     }
-    finish_solve();
   }
 
+  void submit_dense(OperatorPlan &action,
+                    const OperatorPinnedAction &generation,
+                    const EigenT &input,
+                    EigenT &output) {
+    const auto &descriptor = action.descriptor();
+    action.submit(
+        generation,
+        {OperatorApplyMode::forward,
+         OperatorVectorView::from_device_pointer(
+             program_, reinterpret_cast<std::uintptr_t>(input.data()),
+             descriptor.domain, false),
+         nullptr,
+         OperatorVectorView::from_device_pointer(
+             program_, reinterpret_cast<std::uintptr_t>(output.data()),
+             descriptor.range, true)});
+  }
+
+  DT apply_and_norm(const OperatorPinnedAction &generation,
+                    const EigenT &input,
+                    EigenT &output) {
+    submit_dense(preconditioner_plan_->action(), generation, input, output);
+    preconditioner_apply_calls_.fetch_add(1, std::memory_order_relaxed);
+    const double squared = dot(input, output);
+    return squared >= 0.0 ? static_cast<DT>(std::sqrt(squared))
+                          : std::numeric_limits<DT>::quiet_NaN();
+  }
+
+ public:
   SparseSolveResult get_last_result() const {
     return {status_, iterations_, initial_residual_norm_, residual_norm_,
             static_cast<double>(absolute_tolerance_),
@@ -295,13 +384,20 @@ class OperatorMINRES {
     result.operator_plan_invalidations = plan_statistics.invalidations;
     result.host_scalar_reductions =
         host_scalar_reductions_.load(std::memory_order_relaxed);
-    result.preconditioner_method = "identity";
-    result.preconditioner_apply_calls = 0;
+    result.preconditioner_method =
+        preconditioner_plan_ ? preconditioner_plan_->method() : "identity";
+    result.preconditioner_apply_calls =
+        preconditioner_apply_calls_.load(std::memory_order_relaxed);
     result.preconditioner_apply_calls_available = true;
-    result.preconditioner_ownership_scope = "none";
-    result.persistent_vector_count = 11;
+    result.preconditioner_ownership_scope =
+        preconditioner_plan_ ? "solve_plan" : "none";
+    if (preconditioner_plan_) {
+      append_solver_preconditioner_plan_statistics(*preconditioner_plan_,
+                                                  result);
+    }
+    result.persistent_vector_count = operator_input_ ? 11 : 9;
     result.persistent_vector_reserved_bytes =
-        static_cast<std::uint64_t>(11) *
+        static_cast<std::uint64_t>(result.persistent_vector_count) *
         static_cast<std::uint64_t>(rows_) * sizeof(DT);
     result.solver_state_rebuilt_each_solve = false;
     result.transient_solver_workspace_bytes = 0;
@@ -348,6 +444,11 @@ class OperatorMINRES {
   void apply_operator(const OperatorPinnedAction &generation,
                       const EigenT &input,
                       EigenT &output) {
+    if (!operator_input_) {
+      submit_dense(*operator_plan_, generation, input, output);
+      operator_apply_calls_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     const auto &descriptor = operator_plan_->descriptor();
     const auto input_address =
         program_->get_ndarray_data_ptr_as_int(operator_input_);
@@ -394,6 +495,8 @@ class OperatorMINRES {
 
   Program *program_{nullptr};
   std::unique_ptr<OperatorPlan> operator_plan_;
+  std::unique_ptr<PreconditionerPlan> preconditioner_plan_;
+  std::atomic<std::uint64_t> preconditioner_apply_calls_{0};
   Ndarray *operator_input_{nullptr};
   Ndarray *operator_output_{nullptr};
   DataType dtype_{PrimitiveType::f32};

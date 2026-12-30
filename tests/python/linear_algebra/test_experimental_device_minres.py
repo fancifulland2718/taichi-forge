@@ -404,15 +404,15 @@ def test_device_minres_compiled_kernel_graph_and_fixed_linear_plan():
         "compiled_graph"
     )
     assert graph_stats["operations"]["operator_compiled_graph_submissions"] > 0
+    # The private operator cache records its last path even when detailed
+    # Graph counters are disabled. A stats query cannot count past replays.
+    path = graph_stats["identity"]["operator_backend_execution_path"]
     if ti.lang.impl.current_cfg().arch == ti.cuda:
-        assert graph_stats["operations"]["operator_backend_replays"] > 0
+        assert path in ("cuda_exact_replay", "cuda_patched_replay")
     else:
-        assert graph_stats["operations"]["operator_backend_replays"] == 0
-        assert (
-            graph_stats["identity"]["operator_backend_execution_path"]
-            == "ordinary_graph_fallback"
-        )
-        assert graph_stats["operations"]["operator_ordinary_fallbacks"] > 0
+        assert path == "ordinary_graph_fallback"
+    assert graph_stats["operations"]["operator_backend_replays"] == 0
+    assert graph_stats["operations"]["operator_ordinary_fallbacks"] == 0
 
     inverse_numeric = _vector([0.5, 0.5])
 
