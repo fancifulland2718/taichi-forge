@@ -104,19 +104,20 @@ def test_block_extrema_and_accumulation_width():
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=True, offline_cache=False)
 def test_block_add_keeps_pair_order():
     @ti.kernel
-    def reduce(x: ti.types.ndarray(), out: ti.types.ndarray(), size: ti.template()):
+    def reduce(x: ti.types.ndarray(), out: ti.types.ndarray(), size: ti.template(), keep: ti.template()):
         ti.loop_config(block_dim=size)
         for i in range(x.shape[0]):
-            out[i] = ti.simt.block.reduce_add(x[i], size, i % size < size - 3)
+            out[i] = ti.simt.block.reduce_add(x[i], size, i % size < keep)
 
     data = np.random.default_rng(1234).standard_normal(4096).astype(np.float32)
     x = ti.ndarray(ti.f32, data.shape)
     out = ti.ndarray(ti.f32, data.shape)
     x.from_numpy(data)
-    for size in (32, 128):
-        reduce(x, out, size)
+    for size in (1, 2, 4, 16, 32, 64, 128):
+        keep = max(1, size - 3)
+        reduce(x, out, size, keep)
         ref = data.reshape(-1, size).copy()
-        ref[:, -3:] = 0
+        ref[:, keep:] = 0
         while ref.shape[1] > 1:
             left, right = np.split(ref, 2, axis=1)
             ref = left + right

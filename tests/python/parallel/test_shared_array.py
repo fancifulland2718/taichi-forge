@@ -36,6 +36,33 @@ def test_cpu_workgroup_partial_range_and_live_local():
         np.testing.assert_array_equal(out, expected)
 
 
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_workgroup_prefix_keeps_partial_group_and_live_lanes():
+    @ti.kernel
+    def update(dst: ti.types.ndarray(ti.i32, 1)):
+        ti.loop_config(block_dim=32)
+        for i in range(dst.shape[0]):
+            lane = ti.simt.block.thread_idx()
+            scratch = ti.simt.block.SharedArray((32,), ti.i32)
+            scratch[lane] = i
+            ti.simt.block.sync()
+            if ti.lang.ops.cmp_lt(lane, 8):
+                scratch[lane] += 10
+            ti.simt.block.sync()
+            saved = scratch[lane]
+            if ti.lang.ops.cmp_lt(lane, 4):
+                scratch[lane] += 1
+            ti.simt.block.sync()
+            dst[i] = saved + scratch[lane]
+
+    for n in (3, 32, 35, 64):
+        dst = ti.ndarray(ti.i32, n)
+        update(dst)
+        indices = np.arange(n)
+        lanes = indices % 32
+        np.testing.assert_array_equal(dst.to_numpy(), 2 * indices + 20 * (lanes < 8) + (lanes < 4))
+
+
 @test_utils.test(arch=ti.cpu)
 def test_cpu_workgroup_rejects_divergent_barrier():
     @ti.kernel

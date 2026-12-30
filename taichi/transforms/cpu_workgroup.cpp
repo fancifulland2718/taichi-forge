@@ -43,6 +43,15 @@ class GroupPhases {
         width_(width) {
   }
 
+  void emit_group(stmt_vector statements) {
+    emit(std::move(statements));
+    // Wait until all cross-phase stores have been inserted. Truncating
+    // a phase with a spill outside the guard would lose inactive lanes.
+    for (auto *loop : phases_)
+      trim_guarded_prefix(loop);
+  }
+
+ private:
   void emit(stmt_vector statements, Block *branch = nullptr) {
     for (auto &statement : statements) {
       auto *s = statement.get();
@@ -136,7 +145,46 @@ class GroupPhases {
         replaced_.push_back(std::move(s));
   }
 
- private:
+  // A reduction phase often consists solely of if (lane < K) { ... }.
+  // Iterate its live prefix directly, exposing a branch-free loop to LLVM.
+  // Neither combine levels nor reassociate floating-point operations.
+  void trim_guarded_prefix(RangeForStmt *loop) {
+    auto &body = *loop->body;
+    auto *guard = body.statements.back()->cast<IfStmt>();
+    if (!guard || !guard->true_statements ||
+        (guard->false_statements && guard->false_statements->size()))
+      return;
+    Stmt *cond = guard->cond;
+    if (auto *cast = cond->cast<UnaryOpStmt>();
+        cast && cast->op_type == UnaryOpType::cast_value &&
+        cast->cast_type == PrimitiveType::u1)
+      cond = cast->operand;
+    auto *test = cond->cast<BinaryOpStmt>();
+    if (!test || test->op_type != BinaryOpType::cmp_lt ||
+        test->lhs != body.statements.front().get())
+      return;
+    auto *limit = test->rhs->cast<ConstStmt>();
+    if (!limit || limit->ret_type != PrimitiveType::i32)
+      return;
+    int n = limit->val.val_int32();
+    if (n <= 0 || n >= width_)
+      return;
+    // start_phase emits the lane and absolute index. Allow only the
+    // comparison and its operands between those and the guarded stores.
+    for (int i = 2; i + 1 < body.size(); ++i) {
+      auto *stmt = body.statements[i].get();
+      if (stmt != limit && stmt != cond && stmt != guard->cond)
+        return;
+    }
+    loop->end = loop->insert_before_me(Stmt::make<BinaryOpStmt>(
+        BinaryOpType::min, count_, group_constant(n)));
+    auto then_body = std::move(guard->true_statements);
+    body.erase(guard);
+    for (auto &statement : then_body->statements)
+      body.insert(std::move(statement));
+  }
+
+  std::vector<RangeForStmt *> phases_;
   struct Definition {
     Stmt *value;
     Block *phase;
@@ -168,6 +216,7 @@ class GroupPhases {
                                               std::make_unique<Block>(), false,
                                               1, 0, true)
                      ->as<RangeForStmt>();
+    phases_.push_back(loop);
     lanes_ = loop->body.get();
     lane_ = lanes_->push_back<LoopIndexStmt>(loop, 0);
     index_ = lanes_->push_back<BinaryOpStmt>(BinaryOpType::add, base_, lane_);
@@ -295,7 +344,7 @@ bool materialize_cpu_workgroup(RangeForStmt &range,
     auto *index = group.push_back<LoopIndexStmt>(&range, 0);
     auto *one = group.push_back<ConstStmt>(TypedConstant(1));
     GroupPhases phases(group, range, index, original_begin, one, width);
-    phases.emit(std::move(statements));
+    phases.emit_group(std::move(statements));
     return true;
   }
   Block bounds;
@@ -323,7 +372,7 @@ bool materialize_cpu_workgroup(RangeForStmt &range,
   GroupPhases phases(group, range,
                      integer_cast(group, base, PrimitiveType::i32), original_begin,
                      integer_cast(group, active, PrimitiveType::i32), width);
-  phases.emit(std::move(statements));
+  phases.emit_group(std::move(statements));
   return true;
 }
 }  // namespace taichi::lang::irpass

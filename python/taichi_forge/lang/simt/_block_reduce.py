@@ -1,6 +1,7 @@
 """Uniform, fixed-size workgroup reductions for inlined Taichi functions."""
 
 import taichi_forge as ti
+from taichi_forge.lang import ops
 from taichi_forge.lang.kernel_impl import func
 from taichi_forge.types.annotations import template
 
@@ -77,9 +78,17 @@ def _reduce(value, size: template(), op: template(), active):
     ti.simt.block.sync()
     # Reduce the inter-warp strides first. Only a complete first CUDA
     # warp may finish the tree in registers. Keep portable IR generic.
-    for level in ti.static(range(size.bit_length() - 1 - (5 if warp else 0))):
+    # On Vulkan f32 blocks every lane can read the last two
+    # operands directly. The final reuse barrier still protects scratch.
+    # This needs no subgroup size assumption or extra dispatch.
+    pair = ti.static(size >= 2 and value.element_type() == ti.f32
+                     and not ti.lang.impl.inside_portable_capture() and ti.lang.impl.current_cfg().arch == ti.vulkan)
+    final_levels = ti.static(5 if warp else int(pair))
+    for level in ti.static(range(size.bit_length() - 1 - final_levels)):
         stride = ti.static(size >> (level + 1))
-        if lane < stride:
+        # A direct comparison keeps the active lane prefix visible to
+        # CPU phase lowering without a short-circuit temporary.
+        if ops.cmp_lt(lane, stride):
             for j in ti.static(range(width)):
                 left = scratch[j, lane]
                 right = scratch[j, lane + stride]
@@ -95,11 +104,18 @@ def _reduce(value, size: template(), op: template(), active):
     # All lanes must finish reading before the next invocation reuses
     # scratch. Carry scalars across that barrier for CPU phase lowering.
     if ti.static(value.is_tensor()):
-        components = [scratch[j, 0] for j in ti.static(range(width))]
-        ti.simt.block.sync()
-        return ti.Vector(components)
+        if ti.static(pair):
+            components = [_combine(scratch[j, 0], scratch[j, 1], op) for j in ti.static(range(width))]
+            ti.simt.block.sync()
+            return ti.Vector(components)
+        else:
+            components = [scratch[j, 0] for j in ti.static(range(width))]
+            ti.simt.block.sync()
+            return ti.Vector(components)
     else:
         result = scratch[0, 0]
+        if ti.static(pair):
+            result = _combine(result, scratch[0, 1], op)
         ti.simt.block.sync()
         return result
 

@@ -8,8 +8,12 @@
   Use exactly the same power of two in `ti.loop_config(block_dim=...)`.
   Forge rejects a mismatched explicit constant loop width when it is known
   at compilation. The caller must still ensure the actual launch width matches.
-  CUDA can finish the i32 and f32 tree with a full warp of 32 lanes. Portable
-  capture uses shared memory and keeps the same pair order.
+  CUDA can finish the i32 and f32 tree with a full warp of 32 lanes.
+  For f32 blocks of at least two lanes on Vulkan, each lane combines the
+  final pair directly. A barrier still protects shared storage before reuse.
+  On CPU, a phase that only updates a fixed prefix of lanes can loop over
+  that prefix alone. Cross-barrier values for other lanes are preserved.
+  Portable capture uses shared memory. All paths keep the same pair order.
   Pad the range to full blocks and call uniformly. Pass a scalar mask for
   inactive lanes, including the padding. An empty block yields zero for sum,
   positive infinity for minimum and negative infinity for maximum (the
