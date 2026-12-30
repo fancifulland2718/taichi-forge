@@ -24,13 +24,28 @@ class ReadbackSnapshot(NamedTuple):
 
 
 def _field_batch(specs):
-    """Pack balanced columns or contiguous windows in a single DSL loop."""
+    """Gather balanced Field columns with fixed slices or one shared row selection."""
     if not 3 <= len(specs) <= 8:
         return None
     columns = tuple(s if isinstance(s, tuple) else (s, None) for s in specs)
-    if not all(len(s) == 2 and isinstance(s[0], (ScalarField, MatrixField))
-               and (s[1] is None or isinstance(s[1], slice)) for s in columns):
+    if not all(len(s) == 2 and isinstance(s[0], (ScalarField, MatrixField)) for s in columns):
         return None
+    selection = None
+    indexed = [rows for _, rows in columns if rows is not None and not isinstance(rows, slice)]
+    if indexed:
+        if len(indexed) != len(columns):
+            return None
+        selection = np.asarray(indexed[0])
+        if selection.ndim != 1 or not selection.size or selection.dtype.kind not in "iu":
+            return None
+        low, high = int(selection.min()), int(selection.max())
+        if low < 0 or high >= 2**31:
+            return None
+        for rows in indexed[1:]:
+            if rows is not indexed[0]:
+                other = np.asarray(rows)
+                if other.dtype.kind not in "iu" or not np.array_equal(other, selection):
+                    return None
     fields = tuple(field for field, _ in columns)
     for field in fields:
         field._check_runtime()
@@ -49,25 +64,37 @@ def _field_batch(specs):
             width = field.n
         else:
             width = 0
-        start, length = 0, field.shape[0]
-        if rows is not None:
+        start, step, length = 0, 1, field.shape[0]
+        if selection is not None:
+            if high >= length:
+                return None  # General path produces the usual bounds error.
+            length = len(selection)
+        elif rows is not None:
             start, end, step = rows.indices(length)
-            if step != 1 or end <= start or end > 2**31 - 1:
+            if length > 2**31 - 1:
                 return None
-            length = end - start
+            length = len(range(start, end, step))
+            if not length:
+                return None
+            if length == 1:
+                step = 1
         shape = (length, width) if width else (length,)
         layouts.append((shape, scalar, total * scalar.itemsize))
-        spans.append((length, width, total, start))
+        spans.append((length, width, total, start, step))
         total += length * max(width, 1)
     extent = max(span[0] for span in spans)
     if extent > 2 * min(span[0] for span in spans) or not 0 < total * scalar.itemsize <= 0x7fffffff:
         return None
 
-    from taichi_forge._kernels import snapshot_field_batch
+    from taichi_forge._kernels import snapshot_field_batch, snapshot_indexed_field_batch
 
     output = ScalarNdarray._private_scratch_storage(dtype, (total,))
     spans = tuple(spans)
     serial = impl.current_cfg().arch in (core.Arch.x64, core.Arch.arm64) and extent <= 256
+    if selection is not None:
+        indices = impl.ndarray(i32, shape=(extent,))
+        indices.from_numpy(np.ascontiguousarray(selection, dtype=np.int32))
+        return output, lambda: snapshot_indexed_field_batch(fields, spans, indices, output, serial), layouts
     return output, lambda: snapshot_field_batch(fields, spans, extent, output, serial), layouts
 
 

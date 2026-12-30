@@ -1828,8 +1828,8 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 用 `stats()` 查看交付情况。
 详见[允许延迟的批量读回](zero_copy_interop.zh.md#允许延迟的批量读回)。
 
-同类型、长度接近的 3 至 8 列标量或短向量 Field 可以合并采集，支持连续切片。
-固定选行保持原顺序。依赖每一步结果的求解决策应独立执行，避免因观测跳帧而漏判。
+同类型、长度接近的 3 至 8 列标量或短向量 Field 可以合并采集。
+支持固定步长切片（含逆序）或各列共享的索引序列，保留原顺序和重复行。依赖每一步结果的求解决策应独立执行，避免因观测跳帧而漏判。
 
 ### `ti.interop.readback_batch(sources)`
 
@@ -2003,14 +2003,21 @@ prof.dump_chrome_trace("compile.json")
 ### 核内补偿更新与受检写回
 
 `x, carry = ti.math.compensated_add(x, dx, carry)` 更新 f32 标量或向量。
-余量初值为零，与主值一同保存、恢复和重置。每步先将 `dx + carry` 舍入为 f32，
-再保留该增量加到 `x` 时的舍入误差。输入和中间结果应为有限值，次正规数行为遵循设备设置。
+余量初值为零，与主值一同保存、恢复和重置。先加 `x` 和 `dx`，再合入余量，
+使正反两步抵消后仍能保留微小增量。例如从 `1` 开始，加 `2**-26` 再减 `1`，
+结果为 `2**-26`。输入和中间结果应为有限值，次正规数行为遵循设备设置。
 
 `ti.math.isfinite(x)` 逐分量检查浮点指数位。
 `value, ok = ti.math.checked_update(previous, candidate, lower, upper)`
 在所有分量均有限且位于闭区间内时接受整个标量或向量。拒绝时返回原值。
-关联余量只在接受时更新。行间存在读写依赖时，调用方仍须单独保存快照并组织整步回滚。
+关联余量只在接受时更新。
 
+可选第五个参数 `rejected` 为零维 i32 ndarray，用于汇总各行的拒绝原因。
+每次试算前将 `rejected[None]` 清零。失败的行以原子按位或累积状态，越界置 1，非有限置 2。
+单独的 NaN 置 2，越界的无穷值同时置两位。在并行循环结束后检查状态。调用方负责快照与整步回滚。
+
+行间独立时可参考[受检更新基准](../../benchmarks/graph_checked_update.py)中的 `guarded`，
+逐行备份并更新，成功时恢复循环长度为零。若行间有读写依赖，应在写入前完成整份快照。
 块内求和与极值见[协作计算](cooperative.md)。
 
 ## `taichi_forge.runtime`
@@ -5414,7 +5421,8 @@ CPU、CUDA 和 Vulkan 要求 f64 与 i64。Vulkan AOT 须声明 `spirv_has_float
 
 `ti.geometry.device_radius` 和 `GraphBuilder.device_radius` 均可传 `squared_distances`，使用独立的 f64 一维数组，
 长度为邻居容量。每条边按原邻接顺序写入中心距平方。未用槽位及失败帧填正无穷。
-半径判定和排序保持不变。普通入口与 `GraphBuilder.device_radius` 的共用参数为
+容量合适时，计数阶段可在距离输出中暂存邻居编号，较长的行仍完整复查。
+执行完成后才能读取距离。半径判定和排序保持不变。普通入口与 `GraphBuilder.device_radius` 的共用参数为
 `(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False, squared_distances=None)`。
 导出执行计划时须绑定距离输出。输入保持不变时，多个算子可以复用同一批邻接行和距离。
 每次执行都从当前数据重建非周期 CSR。计划固定点数 N > 0、维度 D 为 2 或 3、正边容量 C、截断半径与筛选选项。

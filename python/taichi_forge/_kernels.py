@@ -55,6 +55,27 @@ def field_read_coordinates(field: template(), indices: ndarray_type.ndarray(dtyp
             values[row] = field[index]
 
 
+@func
+def _pack_field_row(field: template(), span: template(), output: template(), i, row):
+    if static(span[1] == 0):
+        output[static(span[2]) + i] = field[row]
+    else:
+        value = field[row]
+        for k in static(range(span[1])):
+            output[static(span[2] + k) + i * static(span[1])] = value[k]
+
+
+@kernel
+def snapshot_indexed_field_batch(fields: template(), spans: template(), indices: ndarray_type.ndarray(i32, ndim=1),
+                                 output: ndarray_type.ndarray(ndim=1), serial: template()):
+    if static(serial):
+        loop_config(serialize=True)
+    for i in range(indices.shape[0]):
+        row = indices[i]
+        for j in static(range(len(fields))):
+            _pack_field_row(fields[j], spans[j], output, i, row)
+
+
 @kernel
 def snapshot_field_batch(fields: template(), spans: template(), extent: i32,
                          output: ndarray_type.ndarray(ndim=1), serial: template()):
@@ -64,12 +85,8 @@ def snapshot_field_batch(fields: template(), spans: template(), extent: i32,
     for i in range(extent):
         for j in static(range(len(fields))):
             if i < static(spans[j][0]):
-                if static(spans[j][1] == 0):
-                    output[static(spans[j][2]) + i] = fields[j][i + static(spans[j][3])]
-                else:
-                    value = fields[j][i + static(spans[j][3])]
-                    for k in static(range(spans[j][1])):
-                        output[static(spans[j][2] + k) + i * static(spans[j][1])] = value[k]
+                row = static(spans[j][3]) + i * static(spans[j][4])
+                _pack_field_row(fields[j], spans[j], output, i, row)
 
 
 @kernel

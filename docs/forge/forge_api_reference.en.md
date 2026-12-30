@@ -2235,8 +2235,8 @@ Consume a packet and retry the same step. Drain before closing or explicitly cal
 `close(discard=True)`. Inspect `stats()` for delivery counts. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).
 
 Three to eight balanced scalar or short vector Field columns of one dtype can share one
-packet gather, including contiguous slices. Fixed row selections retain their requested
-order. A skipped observation must never suppress a required solver decision.
+packet gather for fixed slices (including reverse strides) or a shared list of indices.
+Selections preserve order and repeated rows. A skipped observation must never suppress a required solver decision.
 
 ### `ti.interop.readback_batch(sources)`
 
@@ -2431,18 +2431,27 @@ Limits:
 ### Compensated and checked updates in Taichi scope
 
 `x, carry = ti.math.compensated_add(x, dx, carry)` advances f32 scalars or vectors.
-Start with zero carry. Save, restore and reset it with its value. Each step rounds
-`dx + carry` to f32 and retains the rounding error from adding that increment to
-`x`. Use finite inputs and finite intermediate results. Device subnormal rules apply.
+Start with zero carry. Save, restore and reset it with its value. The update adds
+`x` and `dx` before folding in the carry, so opposite steps can reveal a small
+residual. For example, adding `2**-26` to `1` and then subtracting `1` leaves
+`2**-26`. Use finite inputs and finite intermediate results. Device subnormal rules apply.
 
 `ti.math.isfinite(x)` classifies floating-point components by their exponent bits.
 `value, ok = ti.math.checked_update(previous, candidate, lower, upper)` accepts
 the entire scalar or vector only if every component is finite and in the closed
 interval. On rejection it returns the previous value. Save any associated carry
-only on acceptance. When rows depend on each other, use a separate snapshot and
-coordinate whole-step rollback explicitly.
+only on acceptance.
 
-For uniform full-block sums and extrema see [cooperative algorithms](cooperative.md).
+Pass an optional fifth argument `rejected`, a zero-dimensional i32 ndarray,
+to collect failure reasons across rows. Clear `rejected[None]` before each trial.
+Failing rows atomically OR in 1 for a bound violation and 2 for a nonfinite value.
+NaN alone sets 2. Infinity outside the bounds sets both bits. Check the mask
+after the parallel loop. The caller owns the snapshot and whole-step rollback.
+
+For independent rows the [checked update benchmark](../../benchmarks/graph_checked_update.py)
+shows how to save each row alongside its update and run a zero-length recovery
+loop on success (`guarded`). For dependent rows take a complete snapshot before
+writing. For uniform full-block sums and extrema see [cooperative algorithms](cooperative.md).
 
 ## `taichi_forge.runtime`
 
@@ -6595,7 +6604,10 @@ for the dense-group worst case.
 `ti.geometry.device_radius` and `GraphBuilder.device_radius` accept an optional disjoint f64 vector
 `squared_distances` of neighbor capacity. Each edge receives its squared center
 distance in CSR order. Unused slots and failed frames receive positive infinity.
-This preserves the original membership and ordering. Both the ordinary call and
+For suitable capacities, counting can temporarily stage neighbor IDs in this
+output to avoid a second search. Longer rows repeat the search in full. Read
+the distances only after completion. Membership and ordering are unchanged.
+Both the ordinary call and
 `GraphBuilder.device_radius` accept
 `(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False, squared_distances=None)`.
 Bind the output when exporting a plan. Consumers may reuse the rows and distances until inputs change.

@@ -259,8 +259,35 @@ def test_contiguous_field_windows_share_a_packet():
         np.testing.assert_array_equal(y[:, 0], rows[:128])
         np.testing.assert_array_equal(stream.wait_next().values[1], np.zeros(130))
 
-    # A strided selection still uses the general gather in the requested order.
+    # Unbalanced windows retain the general gather in the requested order.
     strided = [*sources[:2], (position, slice(8, 1, -2))]
     with ti.interop.prepare_readback(strided, delivery="ordered") as stream:
         assert stream.submit()
         np.testing.assert_array_equal(stream.wait_next().values[2][:, 0], [8, 6, 4, 2])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False)
+def test_field_packet_shared_indices_and_reversed_slices():
+    f = ti.field(ti.i32, shape=32)
+    g = ti.Vector.field(2, ti.i32, shape=32)
+    data = np.arange(32, dtype=np.int32)
+    f.from_numpy(data)
+    g.from_numpy(np.stack((data, -data), axis=1))
+    rows = np.array([31, 5, 5, 3, 17], np.int32)
+    for selection in (rows, slice(31, 3, -3), slice(0, 32, 3)):
+        expected = data[selection].copy()
+        sources = [(f, selection), (g, selection), (f, selection)]
+        with ti.interop.prepare_readback(sources, delivery="ordered") as stream:
+            assert len(stream._gathers) == 1
+            rows[:] = 0
+            assert stream.submit()
+            a, b, c = stream.wait_next().values
+            np.testing.assert_array_equal(a, expected)
+            np.testing.assert_array_equal(b[:, 1], -expected)
+            np.testing.assert_array_equal(c, expected)
+    with pytest.raises(ValueError, match="outside"):
+        ti.interop.prepare_readback([(f, [32])] * 3)
+    with ti.interop.prepare_readback([(f, [1]), (g, [3]), (f, [2])], delivery="ordered") as stream:
+        stream.submit()
+        a, b, c = stream.wait_next().values
+        assert (a[0], b[0, 1], c[0]) == (1, -3, 2)
