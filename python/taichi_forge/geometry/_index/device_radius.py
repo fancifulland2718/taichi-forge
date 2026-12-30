@@ -71,12 +71,13 @@ def prepare_radius(
         n, dim, extent.capacity, float(np.float32(radius)), radii is not None, closed, unordered,
         rows, query is not None, source_extent is not None, query_extent is not None, upstream_status is not None,
     )
-    plain, with_distances = _dispatches(options)
+    parallel = max(n, rows) >= 512 and ti.cfg.arch in (ti.cuda, ti.vulkan)
+    plain, with_distances = _dispatches(options, parallel)
     return (plain if squared_distances is None else with_distances), arrays, options
 
 
 @lru_cache(maxsize=64)
-def _dispatches(o):
+def _dispatches(o, parallel):
     n, dim = o.n, o.dim
     span = max(n, o.rows)
     query_base = n if o.cross else 0
@@ -94,39 +95,82 @@ def _dispatches(o):
     def cell(w: ti.template(), i):
         return ti.Vector([w[3 * span + dim * i + k] for k in ti.static(range(dim))])
 
+    # Bit 0 is the validation error. Bits 1 and 2 request exact
+    # per-group ID checks for sets that are not strictly increasing.
+    check_source, check_query = 2, 4
+
+    @ti.func
+    def locate(x: ti.template(), r: ti.template(), w: ti.template(), base, i):
+        code = 0
+        for k in ti.static(range(dim)):
+            cell_id, error = cell_coordinate(x[i, k], ti.f64(width))
+            code |= error
+            w[3 * span + dim * (base + i) + k] = cell_id
+        if ti.static(o.spheres):
+            if invalid(r[i]) or r[i] < 0 or r[i] > ti.f32(o.radius * 0.5):
+                code = 1
+        return code
+
     @ti.func
     def validate(x: ti.template(), g: ti.template(), ids: ti.template(), r: ti.template(),
-                 w: ti.template(), base, count):
-        # Reset between sets. Identities are local to a group within one set.
+                 w: ti.template(), base, count, check_ids):
+        # IDs are local to each group. Strictly increasing IDs are
+        # necessarily unique, even without consulting the groups.
         code = 0
-        for h in range(2 * span):
-            w[h] = -1
-        for i in range(count):
-            for k in ti.static(range(dim)):
-                cell_id, error = cell_coordinate(x[i, k], ti.f64(width))
-                code |= error
-                w[3 * span + dim * (base + i) + k] = cell_id
-            if ti.static(o.spheres):
-                if invalid(r[i]) or r[i] < 0 or r[i] > ti.f32(o.radius * 0.5):
-                    code = 1
-            code |= register(g, ids, w, i)
+        if check_ids:
+            # Parallel preparation has already cleared the source heads.
+            if ti.static(not parallel) or base != 0:
+                for h in range(2 * span):
+                    w[h] = -1
+            for i in range(count):
+                if ti.static(not parallel):
+                    code |= locate(x, r, w, base, i)
+                code |= register(g, ids, w, i)
         return code
 
     @ti.kernel
     def build(x: points, g: vector, ids: vector, r: sizes, q: points, qg: vector, qids: vector, qr: sizes,
               ss: vector, qs: vector, prior: vector, w: vector, status: vector):
+        if ti.static(parallel):
+            # The first link is scratch until the directory is built.
+            for h in range(2 * span):
+                w[h] = -1
+                if h == 0:
+                    w[2 * span] = 0
+            for i in range(span):
+                ns, nq = counts(ss, qs)
+                if input_status(ns, nq, ss, qs, prior) == 0:
+                    flags = 0
+                    if i < ns:
+                        flags |= locate(x, r, w, 0, i)
+                        if i > 0:
+                            if ids[i] <= ids[i - 1]:
+                                flags |= check_source
+                    if ti.static(o.cross):
+                        if i < nq:
+                            flags |= locate(q, qr, w, query_base, i)
+                            if i > 0:
+                                if qids[i] <= qids[i - 1]:
+                                    flags |= check_query
+                    if flags:
+                        ti.atomic_or(w[2 * span], flags)
         for writer in range(1):
             ns, nq = counts(ss, qs)
             code = input_status(ns, nq, ss, qs, prior)
+            flags = check_source | check_query
+            if ti.static(parallel):
+                flags = w[2 * span]
             if code == 0:
-                code = validate(x, g, ids, r, w, 0, ns)
+                code = flags & 1
+                code |= validate(x, g, ids, r, w, 0, ns, flags & check_source)
                 if ti.static(o.cross):
-                    code |= validate(q, qg, qids, qr, w, query_base, nq)
+                    code |= validate(q, qg, qids, qr, w, query_base, nq, flags & check_query)
             # Only sources enter the spatial directory. Reverse insertion
             # preserves increasing input row order within an exact cell.
             if code == 0:
-                for h in range(2 * span):
-                    w[h] = -1
+                if flags & (check_source | check_query):
+                    for h in range(2 * span):
+                        w[h] = -1
                 for t in range(ns):
                     i = ns - 1 - t
                     h = bucket(g[i], cell(w, i))
@@ -145,33 +189,49 @@ def _dispatches(o):
                 if ti.static(not write):
                     offsets[i + 1] = 0
                 if status[0] == 0 and i < nq:
+                    start, end = 0, 0
+                    if ti.static(write):
+                        # The count pass already checked every candidate,
+                        # including unresolved boundaries after the last hit.
+                        start, end = offsets[i], offsets[i + 1]
+                        if start < 0 or start >= end or end > o.capacity:
+                            continue
                     count, unresolved = 0, 0
+                    group = qg[i]
+                    origin = cell(w, query_base + i)
                     a = ti.Vector([ti.cast(q[i, k], ti.f64) for k in ti.static(range(dim))])
+                    ri = ti.f64(o.radius)
+                    if ti.static(o.spheres):
+                        ri = ti.cast(qr[i], ti.f64)
                     for slot in range(3**dim):
-                        target = cell(w, query_base + i)
+                        target = origin
                         for k in ti.static(range(dim)):
                             target[k] += slot // ti.static(3**k) % 3 - 1
-                        j = w[bucket(qg[i], target)]
+                        j = w[bucket(group, target)]
                         while 0 <= j < ns:
                             eligible = ti.static(o.cross) or i != j
                             if ti.static(o.unordered):
                                 eligible = ids[i] < ids[j]
-                            if eligible and qg[i] == g[j] and (cell(w, j) == target).all():
+                            if eligible and group == g[j] and (cell(w, j) == target).all():
                                 b = ti.Vector([ti.cast(x[j, k], ti.f64) for k in ti.static(range(dim))])
-                                ri, rj = ti.f64(o.radius), ti.f64(0.0)
+                                rj = ti.f64(0.0)
                                 if ti.static(o.spheres):
-                                    ri, rj = ti.cast(qr[i], ti.f64), ti.cast(r[j], ti.f64)
+                                    rj = ti.cast(r[j], ti.f64)
                                 hit, bad, distance2 = _compare_radius(a, b, ri, rj, ti.f64(2.0**29 / width), o.closed)
                                 unresolved |= bad
                                 if hit:
                                     if ti.static(write):
-                                        start, end = offsets[i], offsets[i + 1]
-                                        if 0 <= start <= end <= o.capacity and count < end - start:
-                                            neighbors[start + count] = j
-                                            if ti.static(emit_distances):
-                                                d2[start + count] = distance2
+                                        neighbors[start + count] = j
+                                        if ti.static(emit_distances):
+                                            d2[start + count] = distance2
                                     count += 1
+                                    if ti.static(write):
+                                        if count == end - start:
+                                            break
                             j = w[2 * span + j]
+                        if ti.static(write):
+                            if count == end - start:
+                                break
                     if ti.static(not write):
                         offsets[i + 1] = -1 if unresolved else count
 

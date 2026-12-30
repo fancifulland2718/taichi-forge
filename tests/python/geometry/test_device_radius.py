@@ -175,3 +175,58 @@ def test_device_radius_rectangular_distances():
     assert a["status"][0] == 0
     assert a["neighbors"].to_numpy().tolist() == [1, -1]
     np.testing.assert_array_equal(d2.to_numpy(), [0, np.inf])
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_device_radius_large_prefix_id_checks_and_recovery():
+    # Use the large GPU schedule with invalid inactive tails on both sides.
+    n = 513
+    a = inputs()
+    positions = np.full((n, 2), np.inf, np.float32)
+    positions[:4] = [[1, 0], [-1, 0], [0.5, 0], [0, 0]]
+    groups = np.zeros(n, np.int32)
+    groups[3] = 1
+    ids = np.arange(n, dtype=np.int32)
+    src, query = ti.DeviceExtent(n), ti.DeviceExtent(3)
+    src.set(4)
+    query.set(2)
+    q = ti.ndarray(ti.f32, (3, 2)), ti.ndarray(ti.i32, 3), ti.ndarray(ti.i32, 3)
+    q[0].from_numpy(np.array([[0, 0], [5, 0], [np.nan, 0]], np.float32))
+    q[1].fill(0)
+    q[2].from_numpy(np.array([0, 1, 0], np.int32))
+    size = ti.geometry.device_radius_workspace_size(n, 2, query_capacity=3)
+    a.update(positions=ti.ndarray(ti.f32, (n, 2)), groups=ti.ndarray(ti.i32, n), sources=ti.ndarray(ti.i32, n),
+             offsets=ti.ndarray(ti.i32, 4), neighbors=ti.ndarray(ti.i32, 4), squared_distances=ti.ndarray(ti.f64, 4),
+             workspace=ti.ndarray(ti.i32, size), extent=ti.DeviceExtent(4), source_extent=src,
+             query=q, query_extent=query, upstream_status=ti.ndarray(ti.i32, 1))
+    a["positions"].from_numpy(positions)
+    a["groups"].from_numpy(groups)
+    a["sources"].from_numpy(ids)
+    a["upstream_status"].fill(0)
+
+    def check(code):
+        ti.geometry.device_radius(**a)
+        assert a["status"][0] == code
+        assert a["extent"].state.to_numpy().tolist() == ([0, 1] if code else [3, 0])
+        assert a["offsets"].to_numpy().tolist() == ([0] * 4 if code else [0, 3, 3, 3])
+        assert a["neighbors"].to_numpy().tolist() == ([-1] * 4 if code else [1, 2, 0, -1])
+        expected = [np.inf] * 4 if code else [1.0, 0.25, 1.0, np.inf]
+        np.testing.assert_array_equal(a["squared_distances"].to_numpy(), expected)
+
+    check(0)
+    a["sources"][3] = 0  # Same ID, distinct groups.
+    check(0)
+    a["sources"][2] = 0
+    check(1)
+    a["sources"][2] = 2
+    q[2][1] = 0
+    check(1)
+    q[2][1] = -1
+    check(0)
+    src.set(5)
+    check(1)
+    a["upstream_status"].fill(42)
+    check(5)
+    a["upstream_status"].fill(0)
+    src.set(4)
+    check(0)
