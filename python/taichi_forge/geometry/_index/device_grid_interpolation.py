@@ -192,6 +192,16 @@ def _dispatches(o):
                         code = 1
                 if code != 0:
                     break
+                # Full value rows already map every stencil slot to a node.
+                # A derivative may omit slots, but cannot change their cells.
+                # At sparse knots use the directory as usual, since a linear
+                # right derivative can also introduce a new node.
+                value_start = -1
+                if ti.static(o.gradients):
+                    if component != 0:
+                        base = row - component
+                        if offsets[base + 1] - offsets[base] == width ** o.dim:
+                            value_start = offsets[base]
                 for s in range(width ** o.dim):
                     cell, weight, present, bad = candidate(cells, fractions, spacing, i, component, s)
                     if bad != 0:
@@ -201,12 +211,16 @@ def _dispatches(o):
                         if total >= o.capacity:
                             code = 3
                             break
-                        j = intern(nodes, w, size, cells[i, 0], cell)
-                        if j < 0:
-                            code = 3
-                            break
-                        if j == size:
-                            size += 1
+                        j = -1
+                        if value_start >= 0:
+                            j = columns[value_start + s]
+                        else:
+                            j = intern(nodes, w, size, cells[i, 0], cell)
+                            if j < 0:
+                                code = 3
+                                break
+                            if j == size:
+                                size += 1
                         columns[total], weights[total] = j, weight
                         total += 1
                 if code != 0:

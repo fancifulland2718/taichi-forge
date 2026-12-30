@@ -84,3 +84,31 @@ def test_grid_interpolation_support():
                     assert a["extent"].state.to_numpy().tolist() == [2 * size, 0]
                     assert a["columns"].to_numpy().tolist() == list(range(size)) * 2
                     np.testing.assert_array_equal(a["weights"].to_numpy(), np.tile(expected, 2))
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_quadratic_gradient_reuses_full_value_rows_across_knots():
+    # Adjacent stencils share columns. At x=0 the center derivative is
+    # absent despite full value support. At x=0.5 the value row is sparse.
+    a = buffers(n=4, v=12, dim=2, c=69)
+    a["offsets"] = ti.ndarray(ti.i32, 13)
+    a["gradient_spacing"] = ti.ndarray(ti.f32, 2)
+    a["gradient_spacing"].fill(1)
+    a["cells"].from_numpy(np.asarray([[0, 0, 0], [0, 1, 0], [0, 0, 0], [0, 0, 0]], np.int32))
+    a["fractions"].from_numpy(np.asarray([[x, 0.25] for x in (0.25, 0, 0.5, 0.25)], np.float32))
+    first = list(range(9))
+    second = [1, 2, 9, 4, 5, 10, 7, 8, 11]
+    sparse = [1, 2, 4, 5, 7, 8]
+    expected = first * 3 + second + [1, 9, 4, 10, 7, 11] + second + sparse * 3
+    for n in (3, 4, 3):
+        a["point_extent"].state.from_numpy(np.array([n, 0], np.int32))
+        ti.geometry.device_grid_interpolation(**a, basis="quadratic")
+        if n == 4:
+            assert a["status"][0] == 3
+            assert not a["offsets"].to_numpy().any()
+            assert (a["columns"].to_numpy() == -1).all()
+            assert not a["weights"].to_numpy().any()
+        else:
+            assert a["status"][0] == 0
+            assert a["offsets"].to_numpy().tolist() == [0, 9, 18, 27, 36, 42, 51, 57, 63, 69, 69, 69, 69]
+            assert a["columns"].to_numpy().tolist() == expected
