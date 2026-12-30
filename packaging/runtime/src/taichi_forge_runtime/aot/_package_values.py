@@ -241,12 +241,45 @@ def presence_active(owner, spec):
     return all(path_value(owner, predicate['path']) for predicate in spec.get('presence_conditions', ()))
 
 
+def check_prepare_guards(captures, version):
+    """A guard can read only another scalar predicate of this entry."""
+    direct = None
+    for item in captures:
+        if "prepare_when" not in item:
+            continue
+        if direct is None:
+            direct = {spec["name"] for spec in captures if spec.get("prepare_static")
+                      and spec.get("kind") == "value" and spec.get("dtype") == "i32"
+                      and not spec.get("element_shape") and not spec.get("path")}
+        terms = item["prepare_when"]
+        if (version < 107 or item["name"] not in direct or not isinstance(terms, (list, tuple)) or not terms
+                or any(not isinstance(t, (list, tuple)) or len(t) != 3 or type(t[0]) is not str
+                       or t[0] not in direct or t[0] == item["name"] or type(t[1]) is not bool
+                       or type(t[2]) is not int or not -(2**31) <= t[2] < 2**31 for t in terms)):
+            raise ValueError("Invalid prepared static guard or definition package format")
+
+
+def prepare_active(owner, conditions, watch=None):
+    # Lexical order matters. A disabled outer arm may own neither the
+    # next predicate nor the captured value. Watch only the visited prefix.
+    for name, equal, expected in conditions:
+        if watch is not None:
+            watch((name,))
+        value = getattr(owner, name)
+        if type(value) not in (bool, int):
+            raise ValueError("Prepared static configuration is outside its declared package domain")
+        if (value == expected) != equal:
+            return False
+    return True
+
+
 def capture_is_absent(owner, spec):
     return bool(
         spec.get("absent_devices") and owner._forge_package_owner._manifest["frontend_target"] in spec["absent_devices"]
         or any(not path_value(owner, predicate["path"]) for predicate in spec.get("nullable_booleans", ()))
         or spec.get("nullable_record") and path_value(owner, spec["nullable_record"]) is None
         or spec.get("nullable_boolean") and not path_value(owner, spec["nullable_boolean"])
+        or "prepare_when" in spec and not prepare_active(owner, spec["prepare_when"])
     )
 
 

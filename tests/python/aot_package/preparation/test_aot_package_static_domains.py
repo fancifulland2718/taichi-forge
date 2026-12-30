@@ -531,6 +531,18 @@ def test_package_specializes_only_observed_static_dependencies(tmp_path, monkeyp
             a.second=False
             a.other()
             np.testing.assert_array_equal(a.values.to_numpy(),-5)
+            # Guards from a helper are local to the consuming entry.
+            del a.second
+            del b.third
+            a.compute()
+            b.compute()
+            np.testing.assert_array_equal(a.values.to_numpy(), np.arange(3) + 40)
+            np.testing.assert_array_equal(b.values.to_numpy(), np.arange(19) + 10)
+            with np.testing.assert_raises(AttributeError):
+                a.other()
+            a.first = True
+            with np.testing.assert_raises(AttributeError):
+                a.compute()
         print('STATIC_DOMAINS_OK')
     """),
         encoding="utf8",

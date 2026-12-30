@@ -1854,7 +1854,7 @@ def _entry_contract(manifest, symbol, *, header_only=False):
             raise ValueError("Logical capture bindings require definition package version 84")
         captures = binding["captures"]
         original = contract.get("captures", ())
-        binding_keys = {"layout_owner_path", "layout_member", "prepare_static"}
+        binding_keys = {"layout_owner_path", "layout_member", "prepare_static", "prepare_when"}
         if not isinstance(captures, list) or len(captures) != len(original):
             raise ValueError("Logical capture binding differs from its numerical parameter contract")
         for current, source in zip(captures, original):
@@ -2003,7 +2003,12 @@ class entry:
     def contract(self):
         if self.family is not None:
             return self.family
-        return _entry_contract(self.package._manifest, self._logical_symbol)
+        from ._package_values import check_prepare_guards
+
+        manifest = self.package._manifest
+        contract = _entry_contract(manifest, self._logical_symbol)
+        check_prepare_guards(contract.get("captures", ()), manifest["version"])
+        return contract
 
     def __set_name__(self, owner, name):
         # Host recipes use the declared method name, even if the code is
@@ -2510,6 +2515,7 @@ class LoadedPackage:
                 104,
                 105,
                 106,
+                107,
             )
             or manifest.get("kind") != "forge_definition_package_prototype"
         ):

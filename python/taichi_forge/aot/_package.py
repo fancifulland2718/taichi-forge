@@ -3430,6 +3430,8 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                 shared = shared_entries.get(identity)
                 if (shared is None or getattr(code, "_package_rebound_dense_slots", False)
                         or any(not _same_entry_contract(c.get("prepare_static"), _prepared_choices(compilation_schema, c["name"]))
+                               or not _same_entry_contract(c.get("prepare_when"),
+                                                           compilation_schema.get(c["name"], {}).get("prepare_when"))
                                for c in shared["captures"])):
                     capture = [
                         {
@@ -3454,6 +3456,10 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                                 item["optional_array"] = dict(element=resource["element"], ndim=len(resource["shape"]))
                         if resource.get("prepare_static"):
                             item["prepare_static"] = resource["choices"]
+                            guard = resource.get("prepare_when")
+                            if guard and all(control in code.dynamic for control, _, _ in guard):
+                                item["prepare_when"] = guard
+                                manifest["version"] = max(107, manifest["version"])
                             manifest["version"] = max(81, manifest["version"])
                         item.update(nullable_capture(resource))
                         if resource.get("input_conditions"):
@@ -3489,7 +3495,7 @@ def _export_package(output, declarations, source_root, caps, artifact_format, co
                         entry_manifest["definitions"].append(definition_name)
                     projected_captures = not _same_entry_contract(entry_manifest["captures"], capture)
                     if projected_captures:
-                        binding_keys = {"layout_owner_path", "layout_member", "prepare_static"}
+                        binding_keys = {"layout_owner_path", "layout_member", "prepare_static", "prepare_when"}
                         original_captures = entry_manifest["captures"]
                         if len(capture) != len(original_captures):
                             raise PackageExportError(f"{definition_name}: shared numerical capture count changed")

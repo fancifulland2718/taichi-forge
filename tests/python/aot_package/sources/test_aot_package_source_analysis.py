@@ -140,7 +140,7 @@ def increment(value: ti.i32) -> ti.i32:
         assert code.module('definition_fixture.model').increment(7) == 8
 
 
-@test_utils.test(arch=ti.cpu, offline_cache=False)
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_selects_only_reachable_static_inputs(tmp_path, monkeypatch):
     source = '''import taichi_forge as ti
 @ti.data_oriented
@@ -166,11 +166,17 @@ class Model:
 '''
     package = _source_package(tmp_path, monkeypatch, source)
     output = tmp_path / 'sdk'
-    ti.aot.export_package(package, output)
+    manifest = ti.aot.export_package(package, output)
+    assert sum(e["definition"].endswith(".Model.step") for e in manifest["entries"].values()) == 1
+    assert not manifest["entry_families"]
+    assert manifest["version"] >= 107
     runtime = ti.lang.impl.get_runtime()
-    assert runtime._pending_aot_snode_trees
-    assert runtime.prog._debug_snode_runtime_directory_stats()["active_tree_count"] == 0
-    with Runtime('cpu') as runtime, load_package(runtime, output) as code:
+    if ti.cfg.arch == ti.vulkan:
+        assert not runtime._pending_aot_snode_trees
+    else:
+        assert runtime._pending_aot_snode_trees
+        assert runtime.prog._debug_snode_runtime_directory_stats()["active_tree_count"] == 0
+    with Runtime(manifest['target']) as runtime, load_package(runtime, output) as code:
         for mode, child in ((0, False), (1, False), (1, True), (2, True)):
             jit, aot = package.model.Model(3, mode, child), code.host.Model(3, mode, child)
             if mode != 1:
@@ -179,6 +185,28 @@ class Model:
             jit.step()
             aot.step()
             np.testing.assert_array_equal(aot.out.to_numpy(), jit.out.to_numpy())
+        # The cached guard must observe the selector even while the child
+        # is absent. A prepared graph keeps its own original snapshot.
+        aot = code.host.Model(3, 0, False)
+        del aot.a_child
+        step = aot.step
+        step()
+        step()
+        builder = code.graph_builder()
+        builder.dispatch(aot.step)
+        with builder.compile().bind({}) as prepared:
+            aot.z_mode = 1
+            with pytest.raises(AttributeError, match='a_child'):
+                step()
+            aot.a_child = True
+            step()
+            np.testing.assert_array_equal(aot.out.to_numpy(), [3] * 3)
+            prepared.run()
+            np.testing.assert_array_equal(aot.out.to_numpy(), [1] * 3)
+        aot.z_mode = 2
+        del aot.a_child
+        step()
+        np.testing.assert_array_equal(aot.out.to_numpy(), [4] * 3)
         aot = code.host.Model(3, 1, False)
         del aot.a_child
         with pytest.raises(AttributeError, match='a_child'):

@@ -9,7 +9,7 @@ import ctypes as C
 import operator
 import struct
 
-from ._package_values import HostTensor
+from ._package_values import HostTensor, prepare_active
 from ._runtime import NdArray, Scalar
 from ._value import _BoundValue
 
@@ -245,6 +245,8 @@ class OwnerGuard:
                             break
                     if actual is _MISSING or (actual is None if record else not actual):
                         return False
+                if "prepare_when" in value and not prepare_active(owner, value["prepare_when"], path):
+                    return False
                 dimensions = {**(dimensions or {}),
                               **value.get("dimensions", {}),
                               **value.get("dimension_relations", {}),

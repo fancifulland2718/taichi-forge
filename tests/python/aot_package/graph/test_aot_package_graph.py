@@ -806,6 +806,34 @@ def test_graph_captures_keep_entry_specific_prepare_domains(static_first):
         bindings.capture(owner, dict(live, dtype="f32"))
 
 
+def test_graph_keeps_conditional_statics_local_to_the_entry():
+    import itertools
+    from types import SimpleNamespace
+
+    from taichi_forge_runtime.aot._package_graph import _Bindings
+    from taichi_forge_runtime.aot._package_values import capture_value, check_prepare_guards
+
+    bindings = _Bindings(SimpleNamespace(_graph_ids=itertools.count()))
+    owner = SimpleNamespace(mode=0)
+    selector = dict(name="mode", kind="value", dtype="i32", prepare_static=[["int", 0], ["int", 1]])
+    leaf = dict(selector, name="leaf")
+    enabled = dict(leaf, prepare_when=[["mode", True, 1]])
+    disabled = dict(leaf, prepare_when=[["mode", False, 1]])
+    check_prepare_guards([selector, enabled], 107)
+    for version, specs in [(106, [selector, enabled]), (107, [enabled]),
+                           (107, [selector, dict(enabled, prepare_when=[["mode", 1, 1]])])]:
+        with pytest.raises(ValueError, match="prepared static guard"):
+            check_prepare_guards(specs, version)
+    names = [bindings.capture(owner, spec)[0] for spec in (enabled, disabled, leaf)]
+    assert len(set(names)) == 3
+    assert capture_value(owner, enabled) == 0
+    with pytest.raises(AttributeError, match="leaf"):
+        capture_value(owner, disabled)
+    owner.mode, owner.leaf = 1, 1
+    assert capture_value(owner, enabled) == 1
+    assert capture_value(owner, disabled) == 0
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_package_graph_captures_are_instance_snapshots_without_new_code(tmp_path, monkeypatch):
     package = _source_package(tmp_path, monkeypatch, OWNER_GRAPH_SOURCE)

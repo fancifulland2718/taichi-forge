@@ -83,7 +83,7 @@ _DIRECT_OPTION_KEYS = _HOST_SOURCE_POSITIONS | {
     "excluded_static_groups",
 }
 _PREPARED_OPTION_KEYS = _DIRECT_OPTION_KEYS | {
-    "prepare_static", "dynamic_storage_condition", "input_presence_attribute", "nested_query_input",
+    "prepare_static", "prepare_when", "dynamic_storage_condition", "input_presence_attribute", "nested_query_input",
 }
 
 

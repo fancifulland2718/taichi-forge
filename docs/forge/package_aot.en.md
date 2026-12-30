@@ -14,10 +14,18 @@ remain available. The exporter lowers calls. It rejects returning the constructo
 themselves to the standalone Runtime. Package host views accept whole storage
 only. See [storage views](storage_views.en.md) for other uses.
 
-Keep unconditionally declared `scope.static` attributes on the owner for
-its lifetime. Prepare can bind multiple predicates to one numerical entry.
-Removing an attribute can then raise `AttributeError` even if the selected
-branch never uses it.
+Supply a value in the declared domain when calling `scope.static`. If all
+reads of another static member on the same owner share a proven branch,
+Prepare reads and validates that member only in that branch. For example,
+if `self.child` is used only inside `if ti.static(self.mode == 1)`, it can
+be absent after switching to another mode. Switching back to mode 1 checks
+for missing and out-of-domain values again. A bound Graph keeps its snapshot.
+
+Packages that record these guards require a Runtime supporting definition
+package format 107. Guards cover direct boolean tests, negation, and equality
+or inequality with boolean or integer literals on boolean and i32 options.
+Keep the declared attributes for reflective reads, differing guards or
+unresolved calls.
 
 ## Export and call a numerical module
 

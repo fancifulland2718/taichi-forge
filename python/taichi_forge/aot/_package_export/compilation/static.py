@@ -170,6 +170,54 @@ def _dense_local_copies(function, receiver, fields, parents, kind, reads, stores
     return copies
 
 
+def _static_predicate(test, receiver):
+    """Represent a direct i32/boolean branch as (member, equal, literal)."""
+    if len(test.args) != 1 or test.keywords:
+        return None
+    expr = test.args[0]
+    negate = isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)
+    if negate:
+        expr = expr.operand
+    if isinstance(expr, ast.Compare):
+        if (len(expr.ops) != 1 or not isinstance(expr.ops[0], (ast.Eq, ast.NotEq))
+                or not isinstance(expr.comparators[0], ast.Constant)
+                or type(expr.comparators[0].value) not in (int, bool)):
+            return None
+        equal = isinstance(expr.ops[0], ast.Eq) != negate
+        value = int(expr.comparators[0].value)
+        expr = expr.left
+    else:
+        equal, value = negate, 0
+    if (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)
+            and expr.value.id == receiver and -(2**31) <= value < 2**31):
+        return expr.attr, equal, value
+    return None
+
+
+def _static_read_guards(attributes, receiver, parents, tests, indirect):
+    """Keep a guard only if it dominates every direct read of the member."""
+    guards = {}
+    for node in attributes:
+        name = node.attr
+        if name in indirect or guards.get(name) == ():
+            continue
+        terms = []
+        if isinstance(node.value, ast.Name) and node.value.id == receiver:
+            child = node
+            while (parent := parents.get(id(child))) is not None:
+                if parent in tests and child is not parent.test:
+                    predicate = tests[parent]
+                    if not predicate or predicate[0] == name:
+                        terms.clear()
+                        break
+                    flag, equal, value = predicate
+                    terms.append((flag, equal if child in parent.body else not equal, value))
+                child = parent
+        proof = tuple(reversed(terms))
+        guards[name] = proof if guards.get(name, proof) == proof else ()
+    return {key: proof for key, proof in guards.items() if proof}
+
+
 class StaticPreparation:
     def __init__(self, sources, *, method_implementations=None, portable=False, imported_modules=None):
         self._portable = portable
@@ -177,6 +225,7 @@ class StaticPreparation:
         self.uses = {}
         self._contexts = {}
         self._entry_uses = {}
+        self._guarded_reads = {}
         self._functions = {}
         self._parameters = {}
         self._names = {}
@@ -490,6 +539,13 @@ class StaticPreparation:
                     attributes.append(node)
                     for context in uses.values():
                         context.setdefault(node.attr, set())
+            tests = {n: _static_predicate(n.test, receiver) for n in nodes
+                     if isinstance(n, ast.If) and isinstance(n.test, ast.Call) and kind(n.test.func) == "static"}
+            if receiver and tests:
+                indirect_reads = {name for name, reasons in uses[False].items() if reasons}
+                guards = _static_read_guards(attributes, receiver, parents, tests, indirect_reads)
+                if guards:
+                    self._guarded_reads[identity] = guards
             self._functions[identity] = uses, edges
             member_uses.append((identity, function, kind, uses, attributes))
 
@@ -594,7 +650,7 @@ class StaticPreparation:
             self._entry_uses[identity] = result
         return result
 
-    def _collect_entry_uses(self, identity, owners=None):
+    def _collect_entry_uses(self, identity, owners=None, *, guarded=None):
         # Bind only actual owner ports. Propagate paths, never user objects,
         # through a resolved method's positional or keyword arguments.
         initial = {}
@@ -620,7 +676,18 @@ class StaticPreparation:
                 return None
 
             contexts, edges = self._functions[key]
+            proofs = None
+            if guarded is not None and key in self._guarded_reads:
+                # Do not transfer a lexical proof to a different receiver.
+                if bound.get(self._parameters[key][0]) == ():
+                    proofs = self._guarded_reads[key]
             for name, reasons in contexts[threaded].items():
+                if guarded is not None:
+                    proof = proofs and proofs.get(name)
+                    if name not in result and proof:
+                        guarded[name] = proof
+                    elif guarded.get(name) != proof:
+                        guarded.pop(name, None)
                 result.setdefault(name, set()).update(reasons)
             for callee, local, relative, forwarded, qualified in edges:
                 path = resolve(relative)
@@ -1109,8 +1176,11 @@ class StaticPreparation:
             return {"non_condition_use"}
         return {"non_condition_use"}
 
-    def schema_uses(self, paths, identity=None, *, owners=None):
-        uses = self.entry_uses(identity, owners) if identity else self.uses
+    def schema_uses(self, paths, identity=None, *, owners=None, guarded=None):
+        if guarded is not None:
+            uses = self._collect_entry_uses(identity, owners, guarded=guarded)
+        else:
+            uses = self.entry_uses(identity, owners) if identity else self.uses
         patterns = [(re.compile(key[len('getattr:'):], re.DOTALL), reasons)
                     for key, reasons in uses.items() if key.startswith('getattr:')]
         if not patterns and '*' not in uses:
@@ -1209,13 +1279,22 @@ class StaticPreparation:
                       if item['kind'] in ('owner', 'owner_input') and name in environment._paths}
             if method == identity:
                 owners[()] = owner_type
-        uses = self.schema_uses(environment._paths, identity, owners=owners)
+        guarded = {} if method == identity and self._guarded_reads and identity in self._functions else None
+        uses = self.schema_uses(environment._paths, identity, owners=owners, guarded=guarded)
         facts = self.classify(schema, environment._paths, identity, uses=uses)
         updates, projected = {}, dict(schema)
         for name, reason in facts.items():
             if reason == "prepare_condition":
                 updates[name] = RuntimeValue(primitive_types.i32, affects_plan=True)
                 projected[name] = {**schema[name], "prepare_static": True}
+        if guarded and updates and not any(name == "*" or name.startswith("getattr:") for name in uses):
+            # Restrict this proof to ordinary root predicates. Neither owner
+            # presence, layout nor the numerical specialization axis changes.
+            direct = {name for name in updates if tuple(environment._paths[name]) == (name,)
+                      and not schema[name].get("conditions") and not schema[name].get("input_conditions")}
+            for name, proof in guarded.items():
+                if name in direct and all(control in direct for control, _, _ in proof):
+                    projected[name]["prepare_when"] = proof
         result = copy.copy(environment)
         if updates:
             result._set_declarations({**environment.declarations, **updates})
