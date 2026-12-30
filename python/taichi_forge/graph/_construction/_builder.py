@@ -1206,15 +1206,31 @@ class _GraphAssembly:
         )
 
     def device_bsr_matvec(
-        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None
+        self, row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None,
+        alpha=1.0, beta=0.0,
     ):
-        """Record linalg.device_bsr_matvec with retained arrays and device status."""
+        """Record linalg.device_bsr_matvec with retained arrays and fixed coefficients."""
         from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
 
         return self._append_native(
             DeviceCSRMatvecNode(
                 row_offsets, column_indices, values, x, out, status, extent, upstream_status,
-                transpose=False, blocked=True,
+                transpose=False, blocked=True, alpha=alpha, beta=beta,
+            )
+        )
+
+    def device_bsr_residual(
+        self, row_offsets, column_indices, values, x, rhs, out, status, *, extent, upstream_status=None,
+    ):
+        """Record linalg.device_bsr_residual with a retained right-hand side."""
+        from taichi_forge.graph._operators._device_csr_matvec import DeviceCSRMatvecNode
+
+        if rhs is None:
+            raise TypeError("rhs must be a one-dimensional VectorNdarray")
+        return self._append_native(
+            DeviceCSRMatvecNode(
+                row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+                transpose=False, blocked=True, rhs=rhs,
             )
         )
 

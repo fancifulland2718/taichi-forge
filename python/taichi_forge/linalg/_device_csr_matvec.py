@@ -13,7 +13,7 @@ from taichi_forge.linalg._device_matmul import _coefficient
 
 def prepare_csr_matvec(
     row_offsets, column_indices, values, x, out, status, extent, upstream_status, *, transpose, blocked=False,
-    alpha=1.0, beta=0.0, rhs=None,
+    alpha=1.0, beta=0.0, rhs=None, bind_weights=False,
 ):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device CSR products do not support automatic differentiation")
@@ -40,7 +40,11 @@ def prepare_csr_matvec(
             raise TypeError("values must be a one-dimensional f32 or f64 MatrixNdarray")
         dtype = values.dtype
         kinds = {"values": MatrixNdarray, "x": VectorNdarray, "out": VectorNdarray}
+        if rhs is not None:
+            kinds["rhs"] = VectorNdarray
         check_record_arrays(arrays, dict.fromkeys(kinds, dtype), payloads=kinds, record_types=kinds)
+        if rhs is not None and rhs.n != out.n:
+            raise ValueError("rhs vector width must match out")
         block_shape = (values.n, values.m)
         if min(block_shape) <= 0 or ((x.n, out.n) if transpose else (out.n, x.n)) != block_shape:
             raise ValueError("Vector widths must match the positive block shape and product direction")
@@ -61,7 +65,7 @@ def prepare_csr_matvec(
     if rhs is not None and rhs.shape != (rows,):
         raise ValueError("rhs must have one entry per row")
     chained = upstream_status is not None
-    if blocked or transpose:
+    if transpose:
         return _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape), arrays
 
     # Choose from fixed schedules without reading the live device count.
@@ -76,20 +80,26 @@ def prepare_csr_matvec(
             schedule = "parallel_checks"
         elif rows >= 128 or (rows >= 16 and capacity >= 4096):
             schedule = "parallel_rows"
-    elif rows >= 2048 and capacity >= 524288:
+    elif rows >= 2048 and capacity * (values.n * values.m if blocked else 1) >= 524288:
         schedule = "cpu_team"
 
     plain = type(alpha) is float and type(beta) is float and alpha == 1.0 and beta == 0.0
-    if plain and rhs is None and schedule == "serial":
+    if plain and not blocked and rhs is None and schedule == "serial":
         kernel = _product_kernel(rows, cols, capacity, dtype, transpose, chained, block_shape)
     else:
-        kernel = _forward_kernel(dtype, chained, not plain, rhs is not None, schedule)
+        fixed = ()
         if not plain:
-            # Vary weights without compiling a new kernel for each step.
-            if not chained:
-                arrays["upstream_status"] = extent.state
-            arrays["alpha"] = _coefficient("alpha", alpha, dtype)
-            arrays["beta"] = _coefficient("beta", beta, dtype)
+            alpha = _coefficient("alpha", alpha, dtype)
+            beta = _coefficient("beta", beta, dtype)
+            if bind_weights:
+                # Retained graphs bind arrays only. Freeze validated coefficients.
+                fixed = (alpha.hex(), beta.hex())
+            else:
+                # Eager callers can vary weights without recompiling the kernel.
+                if not chained:
+                    arrays["upstream_status"] = extent.state
+                arrays["alpha"], arrays["beta"] = alpha, beta
+        kernel = _forward_kernel(dtype, chained, not plain, rhs is not None, schedule, block_shape, fixed)
     return kernel, arrays
 
 
@@ -134,16 +144,25 @@ def _csr_index_check(rows, cols, capacity):
 
 
 @lru_cache(maxsize=128)
-def _forward_kernel(dtype, chained, weighted, residual, schedule):
+def _forward_kernel(dtype, chained, weighted, residual, schedule, block_shape=(), fixed=()):
     parallel = schedule != "serial"
     cpu_team = schedule == "cpu_team"
     parallel_checks = cpu_team or schedule == "parallel_checks"
     index = ti.types.ndarray(ti.i32, 1)
-    vector = ti.types.ndarray(dtype, 1)
+    blocked = bool(block_shape)
+    if blocked:
+        width, inner = block_shape
+        coefficients = ti.types.ndarray(ti.types.matrix(width, inner, dtype), 1)
+        inputs = ti.types.ndarray(ti.types.vector(inner, dtype), 1)
+        outputs = ti.types.ndarray(ti.types.vector(width, dtype), 1)
+    else:
+        width = inner = 1
+        coefficients = inputs = outputs = ti.types.ndarray(dtype, 1)
+    fixed_alpha, fixed_beta = map(float.fromhex, fixed) if fixed else (1.0, 0.0)
     nonfinite, _ = sparse_float_checks(dtype)
 
     @ti.func
-    def forward(
+    def scalar_row(
         offsets: ti.template(), columns: ti.template(), values: ti.template(), x: ti.template(),
         out: ti.template(), rhs: ti.template(), r, alpha, beta,
     ):
@@ -171,6 +190,56 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
                 bad = bad or nonfinite(base) or nonfinite(scaled)
         out[r] = dot
         return bad or nonfinite(dot)
+
+    @ti.func
+    def block_row(
+        offsets: ti.template(), columns: ti.template(), values: ti.template(), x: ti.template(),
+        out: ti.template(), rhs: ti.template(), r, alpha, beta,
+    ):
+        acc = ti.Vector.zero(dtype, width)
+        bad = False
+        for i in range(offsets[r], offsets[r + 1]):
+            src = columns[i]
+            # Round each block dot before adding it, including duplicate columns.
+            for d in ti.static(range(width)):
+                dot = dtype(0.0)
+                for j in ti.static(range(inner)):
+                    a, b = values[i][d, j], x[src][j]
+                    product = a * b
+                    dot = dot + product
+                    if nonfinite(a) or nonfinite(b) or nonfinite(product) or nonfinite(dot):
+                        bad = True
+                acc[d] = acc[d] + dot
+                if nonfinite(acc[d]):
+                    bad = True
+            if bad:
+                break
+        if ti.static(residual or weighted):
+            for d in ti.static(range(width)):
+                if ti.static(residual):
+                    base = rhs[r][d]
+                    acc[d] = base - acc[d]
+                    bad = bad or nonfinite(base)
+                else:
+                    acc[d] = alpha * acc[d]
+                    bad = bad or nonfinite(acc[d])
+                    if beta != 0.0:
+                        base = out[r][d]
+                        scaled = beta * base
+                        acc[d] = acc[d] + scaled
+                        bad = bad or nonfinite(base) or nonfinite(scaled)
+                bad = bad or nonfinite(acc[d])
+        out[r] = acc
+        return bad
+
+    forward = block_row if blocked else scalar_row
+
+    @ti.func
+    def clear_row(out: ti.template(), r):
+        if ti.static(blocked):
+            out[r] = ti.Vector.zero(dtype, width)
+        else:
+            out[r] = dtype(0.0)
 
     @ti.func
     def run(
@@ -218,7 +287,7 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
                                 break
                     if error != 0:
                         for r in range(rows):
-                            out[r] = dtype(0.0)
+                            clear_row(out, r)
                 status[0] = error
 
         if ti.static(parallel):
@@ -233,13 +302,13 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
                         ti.atomic_max(status[0], 4)
             if status[0] != 0:
                 for r in range(rows):
-                    out[r] = dtype(0.0)
+                    clear_row(out, r)
 
     # The unused argument in each specialization reuses a bound array.
-    if weighted:
+    if weighted and not fixed:
         @ti.kernel
         def affine(
-            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            offsets: index, columns: index, values: coefficients, x: inputs, out: outputs,
             status: index, state: index, upstream: index, alpha: dtype, beta: dtype,
         ):
             run(offsets, columns, values, x, out, status, state, upstream, out, alpha, beta)
@@ -249,8 +318,8 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
     if residual and chained:
         @ti.kernel
         def subtract_after(
-            offsets: index, columns: index, values: vector, x: vector, out: vector,
-            status: index, state: index, upstream: index, rhs: vector,
+            offsets: index, columns: index, values: coefficients, x: inputs, out: outputs,
+            status: index, state: index, upstream: index, rhs: outputs,
         ):
             run(offsets, columns, values, x, out, status, state, upstream, rhs, 1.0, 0.0)
 
@@ -259,8 +328,8 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
     if residual:
         @ti.kernel
         def subtract(
-            offsets: index, columns: index, values: vector, x: vector, out: vector,
-            status: index, state: index, rhs: vector,
+            offsets: index, columns: index, values: coefficients, x: inputs, out: outputs,
+            status: index, state: index, rhs: outputs,
         ):
             run(offsets, columns, values, x, out, status, state, state, rhs, 1.0, 0.0)
 
@@ -269,18 +338,18 @@ def _forward_kernel(dtype, chained, weighted, residual, schedule):
     if chained:
         @ti.kernel
         def after(
-            offsets: index, columns: index, values: vector, x: vector, out: vector,
+            offsets: index, columns: index, values: coefficients, x: inputs, out: outputs,
             status: index, state: index, upstream: index,
         ):
-            run(offsets, columns, values, x, out, status, state, upstream, out, 1.0, 0.0)
+            run(offsets, columns, values, x, out, status, state, upstream, out, dtype(fixed_alpha), dtype(fixed_beta))
 
         return after
 
     @ti.kernel
     def multiply(
-        offsets: index, columns: index, values: vector, x: vector, out: vector, status: index, state: index,
+        offsets: index, columns: index, values: coefficients, x: inputs, out: outputs, status: index, state: index,
     ):
-        run(offsets, columns, values, x, out, status, state, state, out, 1.0, 0.0)
+        run(offsets, columns, values, x, out, status, state, state, out, dtype(fixed_alpha), dtype(fixed_beta))
 
     return multiply
 
@@ -459,8 +528,14 @@ def device_csr_transpose_matvec(row_offsets, column_indices, values, x, out, sta
     kernel(*arrays.values())
 
 
-def device_bsr_matvec(row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None):
-    """Overwrite out with A x for a mutable prefix of p-by-q blocks.
+def device_bsr_matvec(
+    row_offsets, column_indices, values, x, out, status, *, extent, upstream_status=None, alpha=1.0, beta=0.0,
+):
+    """Compute out = alpha * A x + beta * out for a mutable prefix of p-by-q blocks.
+
+    Coefficients must be zero or round to finite normal values of the block
+    dtype. A zero beta ignores the previous output. Validate A and x even
+    when alpha is zero.
 
     Use disjoint rank-one arrays. Each stored block is a matrix in values.
     x and out hold q- and p-vectors respectively, all in the same f32 or f64
@@ -471,7 +546,23 @@ def device_bsr_matvec(row_offsets, column_indices, values, x, out, status, *, ex
     the same status codes as device_csr_matvec. Keep inputs stable until done.
     """
     kernel, arrays = prepare_csr_matvec(
-        row_offsets, column_indices, values, x, out, status, extent, upstream_status, transpose=False, blocked=True
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+        transpose=False, blocked=True, alpha=alpha, beta=beta,
+    )
+    kernel(*arrays.values())
+
+
+def device_bsr_residual(row_offsets, column_indices, values, x, rhs, out, status, *, extent, upstream_status=None):
+    """Write rhs - A x in one pass using device_bsr_matvec layouts and status codes.
+
+    The read-only rhs must match the output vector array and use separate
+    storage. Empty rows retain their rhs. Failures clear the entire output.
+    """
+    if rhs is None:
+        raise TypeError("rhs must be a one-dimensional VectorNdarray")
+    kernel, arrays = prepare_csr_matvec(
+        row_offsets, column_indices, values, x, out, status, extent, upstream_status,
+        transpose=False, blocked=True, rhs=rhs,
     )
     kernel(*arrays.values())
 

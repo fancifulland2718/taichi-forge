@@ -5874,12 +5874,21 @@ assert a["normal"][0] == 0
 print(a["z"].to_numpy())
 ```
 
+* Forward multiplication accepts `alpha` and `beta` as keywords and computes
+  `out = alpha * (A x) + beta * out`. The defaults are 1 and 0. Coefficients must be zero or round
+  to finite normal values in the matrix dtype. Zero beta ignores the old output. Zero alpha still
+  checks the product inputs and intermediate values.
+* `ti.linalg.device_bsr_residual(*matrix, x, rhs, out, status, extent=extent)` writes `rhs - A x`
+  directly. Supply a separate read-only `rhs` matching `out`. An empty row contributes a zero
+  product and retains its right-hand side in the residual. Both forward operations can be recorded
+  and exported via the matching `GraphBuilder` methods. Graphs fix the coefficients while the
+  array contents and active block count can change.
 * Each p×q block occupies one matrix record in `values`. For M block rows and N block columns,
   the forward operation maps N q-vectors to M p-vectors. The transpose reverses those roles.
   All three arrays share f32 or f64 precision. Vulkan f64 requires shaderFloat64 and shaderInt64.
 * Supply M+1 nondecreasing i32 offsets from zero to the active block count and zero-based i32 columns.
   Empty rows, unordered columns and duplicates are valid. Both `column_indices` and `values` have
-  the positive capacity of `extent`. Publish the count in blocks. Each call starts from zero and
+  the positive capacity of `extent`. Publish the count in blocks. Each product starts from zero and
   adds block contributions in storage order. Within a block, finish each dot product in increasing
   input component order. Inactive blocks and unreferenced vectors do not participate.
 * Read the single i32 in `status`. Zero means success. A nonzero `upstream_status` takes priority (5).

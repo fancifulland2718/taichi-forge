@@ -134,14 +134,45 @@ def square(runtime, module):
         print("PLAN", runtime.arch, "square", call.info)
 
 
+def fused(runtime, module):
+    n = 2048
+    args = {key: runtime.ndarray("i32", size) for key, size in (
+        ("rows", n + 1), ("cols", 2 * n), ("state", 2), ("product", 1), ("residual", 1)
+    )}
+    for key, size, axes, initial in (
+        ("blocks", 2 * n, (2, 3), 1), ("x", n, (3,), 2), ("rhs", n, (2,), 16),
+        ("y", n, (2,), 8), ("r", n, (2,), 0),
+    ):
+        args[key] = runtime.ndarray("f32", size, element_shape=axes)
+        args[key].write(array("f", [initial]) * (size * math.prod(axes)))
+    args["rows"].write(array("i", range(0, 2 * n + 1, 2)))
+    args["state"].write(array("i", [2 * n, 0]))
+    with module.prepare_execution("fused", args) as call:
+        for invalid in (False, True, False):
+            cols = array("i", (i // 2 for i in range(2 * n)))
+            if invalid:
+                cols[-1] = -1
+            args["cols"].write(cols)
+            args["y"].write(array("f", [8]) * (2 * n))
+            call()
+            assert array("i", args["product"].read())[0] == (3 if invalid else 0)
+            assert array("i", args["residual"].read())[0] == (5 if invalid else 0)
+            for key, value in (("y", 20), ("r", 4)):
+                assert array("f", args[key].read()) == array("f", [0 if invalid else value]) * (2 * n)
+
+
 def main(arch, path, wide=None):
     device = int(os.environ.get("TI_TEST_VULKAN_DEVICE_INDEX", "0")) if arch == "vulkan" else 0
     with Runtime(arch, device_index=device) as runtime:
-        with runtime.load_module(path) as module:
-            products(runtime, module)
-        if wide:
+        if path == "--fused":
             with runtime.load_module(wide) as module:
-                square(runtime, module)
+                fused(runtime, module)
+        else:
+            with runtime.load_module(path) as module:
+                products(runtime, module)
+            if wide:
+                with runtime.load_module(wide) as module:
+                    square(runtime, module)
     assert "taichi_forge" not in sys.modules and "numpy" not in sys.modules
 
 

@@ -13,6 +13,7 @@ from taichi_forge.linalg._device_csr_multi_solve import device_csr_multi_solve
 from taichi_forge.linalg._device_csr_product import device_csr_gram, device_csr_product
 from taichi_forge.linalg._device_csr_matvec import (
     device_bsr_matvec,
+    device_bsr_residual,
     device_bsr_transpose_matvec,
     device_csr_matvec,
     device_csr_residual,
