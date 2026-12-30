@@ -1,31 +1,46 @@
 """Stable packed active sets with a device-owned count and overflow flag."""
 
 import numpy as np
+import pytest
 
 import taichi_forge as ti
 from taichi_forge_runtime.aot import Runtime
 from tests import test_utils
 
 
+@pytest.mark.parametrize("mapped", [False, True])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False, offline_cache=False)
-def test_mask_indices_replay(tmp_path):
+def test_mask_indices_replay(tmp_path, mapped):
     width = 1 if ti.cfg.arch == ti.cpu else 128
     n = 8195
     sizes = {"words": 1 + (n + 31) // 32, "indices": n + 2, "state": 2, "params": 4, "population": width}
+    sizes["source"] = n
+    source_values = np.arange(n, dtype=np.int32) * 11 + 7
     arr = ti.types.ndarray(ti.i32, 1)
 
+    @ti.func
+    def transform(x, index, rank):
+        return x + 3 * index - rank
+
     @ti.kernel
-    def build(words: arr, indices: arr, state: arr, params: arr, population: arr):
+    def build(words: arr, indices: arr, state: arr, params: arr, population: arr, source: arr):
         ti.loop_config(block_dim=width)
         for lane in range(width):
-            count = ti.algorithms.workgroup_mask_indices(
-                words, indices, params[0], params[1], width, params[2], params[3]
-            )
+            count = 0
+            if ti.static(mapped):
+                count = ti.algorithms.workgroup_mask_map(
+                    words, source, indices, params[0], params[1], width, transform, params[2], params[3]
+                )
+            else:
+                count = ti.algorithms.workgroup_mask_indices(
+                    words, indices, params[0], params[1], width, params[2], params[3]
+                )
             population[lane] = count
             if lane == 0:
                 ti.device_extent_publish(state, params[1], count)
 
     def exercise(args, write, run):
+        write(args["source"], source_values)
         # Poison both padding and the skipped word. Leave both destination guards intact.
         for size, capacity, active in (
             (67, 6, [0, 1, 31, 32, 63, 66]),
@@ -35,6 +50,7 @@ def test_mask_indices_replay(tmp_path):
             (n, n, np.arange(n)),
             (32, 0, [31]),
             (1, 1, [0]),
+            (n + 1, 1, [0]),  # Fits the mask, exceeds the mapped input.
             (n + 32, n, []),
             (1, n + 2, []),
             (1, -1, [0]),
@@ -49,10 +65,11 @@ def test_mask_indices_replay(tmp_path):
             expected = np.full(n + 2, -7, np.int32)
             write(args["indices"], expected)
             run()
-            invalid = not (0 <= size <= bits.size and 0 <= capacity <= n + 1)
+            invalid = not (0 <= size <= (n if mapped else bits.size) and 0 <= capacity <= n + 1)
             count = -1 if invalid else len(active)
             kept = 0 if invalid else min(capacity, count)
-            expected[1:1 + kept] = active[:kept]
+            rows = np.asarray(active[:kept], dtype=np.int32)
+            expected[1:1 + kept] = source_values[rows] + 3 * rows - np.arange(kept) if mapped else rows
             np.testing.assert_array_equal(args["population"].to_numpy(), np.full(width, count))
             np.testing.assert_array_equal(args["state"].to_numpy(), [kept, int(invalid or count > capacity)])
             np.testing.assert_array_equal(args["indices"].to_numpy(), expected)

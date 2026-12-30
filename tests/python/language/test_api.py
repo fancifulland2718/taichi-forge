@@ -537,6 +537,7 @@ user_api[ti.algorithms] = [
     "warp_sum",
     "workgroup_exclusive_sum",
     "workgroup_mask_indices",
+    "workgroup_mask_map",
 ]
 user_api[ti.hardware] = [
     "ACTIVATION_MODES",

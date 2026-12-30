@@ -90,6 +90,39 @@ using it as a complete set. On CPU, or for short sparse inputs, call once
 with `width=1` in serial scope and publish the returned count directly.
 Use `DeviceWorklist.select` for flags over an existing sequence of values.
 
+### Mapping a packed set directly
+
+For a single independent consumer, replace the index output and the second
+pass with `workgroup_mask_map`. Each selected source row contributes one
+result. Supply a pure lane-local Taichi function. Rank is zero-based in the
+active set. The invocation order across lanes is unspecified.
+
+```python
+@ti.func
+def transform(value, index, rank):
+    return 3 * value + index - rank
+
+@ti.kernel
+def gather(words: ti.types.ndarray(ti.i32, 1), source: ti.types.ndarray(ti.i32, 1),
+           output: ti.types.ndarray(ti.i32, 1), state: ti.types.ndarray(ti.i32, 1)):
+    ti.loop_config(block_dim=128)
+    for lane in range(128):
+        n = ti.algorithms.workgroup_mask_map(
+            words, source, output, source.shape[0], output.shape[0], 128, transform
+        )
+        if lane == 0:
+            ti.device_extent_publish(state, output.shape[0], n)
+```
+
+Use the same launch, overflow and bit-order rules as `workgroup_mask_indices`.
+The optional `word_offset` and `output_offset` are element offsets and do
+not shift the source index or rank. Supply disjoint arrays and at least
+`size` source rows. Only the prefix that fits is transformed. Empty input
+leaves the destination untouched. Invalid spans return -1. For repeated
+consumption, dependent updates or costly transforms, retain the index list
+and compare a subsequent `range(ti.device_extent_count(state))` against
+a capacity loop with an in-loop guard on the target backend.
+
 ## Indexed vector packing
 
 Call `ti.algorithms.pack_vector_rows(values, batch, rows, output, offset, stride)` at

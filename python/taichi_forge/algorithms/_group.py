@@ -101,6 +101,36 @@ def workgroup_mask_indices(
     of device_extent_publish. Use one full GPU block, or one serial
     invocation with width=1. Inputs must be uniform and spans disjoint.
     """
+    return _walk_mask(words, indices, size, capacity, width, word_offset, index_offset)
+
+
+@func
+def workgroup_mask_map(
+    words: template(),
+    source: template(),
+    output: template(),
+    size: ti.i32,
+    capacity: ti.i32,
+    width: template(),
+    transform: template(),
+    word_offset: ti.i32 = 0,
+    output_offset: ti.i32 = 0,
+):
+    """Apply transform(value, source_index, rank) while compacting a packed set.
+
+    Use disjoint one-dimensional arrays and a lane-local @ti.func. The same
+    bit order, full population and bounds rules as workgroup_mask_indices apply.
+    Rank starts at zero even when output_offset is nonzero.
+    """
+    ti.static_assert(transform is not None)
+    return _walk_mask(words, output, size, capacity, width, word_offset, output_offset, source, transform)
+
+
+@func
+def _walk_mask(
+    words: template(), output: template(), size: ti.i32, capacity: ti.i32, width: template(),
+    word_offset: ti.i32, output_offset: ti.i32, source: template() = None, transform: template() = None,
+):
     ti.static_assert(width > 0 and (width & (width - 1)) == 0)
     lane = 0
     if ti.static(width > 1):
@@ -109,11 +139,16 @@ def workgroup_mask_indices(
     # Round up without overflowing a signed i32 at its largest valid size.
     groups = 0
     total = -1
-    if size >= 0 and capacity >= 0 and word_offset >= 0 and index_offset >= 0:
+    if size >= 0 and capacity >= 0 and word_offset >= 0 and output_offset >= 0:
         required = size // 32 + ti.cast(size % 32 != 0, ti.i32)
-        if word_offset <= words.shape[0] - required and index_offset <= indices.shape[0] - capacity:
+        if word_offset <= words.shape[0] - required and output_offset <= output.shape[0] - capacity:
             groups = required
             total = 0
+
+    if ti.static(transform is not None):
+        if size > source.shape[0]:
+            groups = 0
+            total = -1
 
     if ti.static(width == 1):
         ti.loop_config(serialize=True)
@@ -132,7 +167,11 @@ def workgroup_mask_indices(
             total += count
         while word != 0 and slot < capacity:
             bit = ti.cast(ti.math.clz(word), ti.i32)
-            indices[index_offset + slot] = 32 * group + bit
+            index = 32 * group + bit
+            if ti.static(transform is not None):
+                output[output_offset + slot] = transform(source[index], index, slot)
+            else:
+                output[output_offset + slot] = index
             slot += 1
             word ^= ti.u32(1) << (31 - bit)
         if ti.static(width == 1):
