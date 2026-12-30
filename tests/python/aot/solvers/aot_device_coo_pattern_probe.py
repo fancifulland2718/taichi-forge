@@ -76,6 +76,13 @@ def exercise(case, double, submit, read):
             result = update(0, [1, 4, a, -4, b, math.nan], x=[1, 2, 3])
             assert result["compressed"] == [0, expected, 0, 0] and result["y"] == [2*expected, 0, 0]
             print("ORDER", "f64" if double else "f32", result["y"])
+        # The last row starts after an earlier key. Move a duplicate chain
+        # twice, then revisit an interior column with the output at capacity.
+        d = build(6, [2, 0, 2, 2, 2, 2], [2, 2, 2, 1, 0, 1])
+        assert d["offsets"] == [0, 1, 1, 4] and d["columns"] == [2, 0, 1, 2]
+        assert d["targets"] == [3, 0, 3, 2, 1, 2] and d["unique"] == [4, 0]
+        result = update(0, [3, 7, 5, 2, -2, 4], x=[1, 2, 3])
+        assert result["compressed"] == [7, -2, 6, 8] and result["y"] == [21, 0, 34]
         return
 
     rows, cols = [2, 0, 2, 0, 0, 1], [1, 0, 2, 1, 1, -1]
@@ -182,7 +189,8 @@ def replay(runtime, module, case, double):
         exercise(case, double, submit, read)
         for i, call in enumerate(calls):
             print("PLAN", runtime.arch, case, i, call.info)
-        assert [c.info["launches"] for c in calls] == ([7, 7, 6] if case == "block" else [1, 2])
+        expected_launches = {"block": [7, 7, 6], "scalar": [2, 3], "solve": [1, 2]}
+        assert [c.info["launches"] for c in calls] == expected_launches[case]
 
 
 def main(arch, path, wide=None):

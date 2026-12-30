@@ -96,45 +96,79 @@ def _pattern_kernel(rows, cols, inputs, outputs, chained):
             if ti.static(chained):
                 if upstream[0] != 0:
                     code = 5
+            if code == 0 and (size < 0 or size > inputs or state[1] != 0):
+                code = 4
+
+            # Use offsets as row heads and targets as links until publication.
+            # Prepend in reverse so each row visits sources in input order.
             if code == 0:
-                if size < 0 or size > inputs or state[1] != 0:
-                    code = 4
-                else:
-                    for i in range(size):
-                        if rr[i] < 0 or rr[i] >= rows or cc[i] < 0 or cc[i] >= cols:
-                            code = 2
-                            break
+                for r in range(rows):
+                    offsets[r] = -1
+                for k in range(size):
+                    i = size - 1 - k
+                    r = rr[i]
+                    if r < 0 or r >= rows or cc[i] < 0 or cc[i] >= cols:
+                        code = 2
+                        break
+                    targets[i] = offsets[r]
+                    offsets[r] = i
 
             used = 0
             if code == 0:
-                # Keep source indices in keys until all insertions have settled.
-                for i in range(size):
-                    pos, found = coo_position(rr, cc, keys, 0, used, i)
-                    if not found:
-                        if used == outputs:
-                            code = 1
-                            break
-                        for k in range(used - pos):
-                            keys[used - k] = keys[used - k - 1]
-                        keys[pos] = i
-                        used += 1
+                for r in range(rows):
+                    i = offsets[r]
+                    start = used
+                    offsets[r] = start
+                    max_col = -1
+                    while i >= 0:
+                        link = targets[i]
+                        col = cc[i]
+                        pos = used
+                        found = False
+                        if col > max_col:
+                            max_col = col
+                        elif col == max_col:
+                            pos = used - 1
+                            found = True
+                        else:
+                            local, found = coo_position(rr, cc, keys, start, used - start, i)
+                            pos = start + local
+
+                        # A moving key heads a chain of equal contributions.
+                        # The links use source indices, independent of position.
+                        if found:
+                            head = keys[pos]
+                            targets[i] = targets[head]
+                            targets[head] = i
+                        else:
+                            if used == outputs:
+                                code = 1
+                                break
+                            for k in range(used - pos):
+                                keys[used - k] = keys[used - k - 1]
+                            keys[pos] = i
+                            targets[i] = -1
+                            used += 1
+                        i = link
+                    if code != 0:
+                        break
+
             if code != 0:
                 used = 0
                 size = 0
-            for i in range(size):
-                pos, _found = coo_position(rr, cc, keys, 0, used, i)
-                targets[i] = pos
-            for i in range(size, inputs):
-                targets[i] = -1
-            for r in range(rows + 1):
-                offsets[r] = 0
+                for r in range(rows):
+                    offsets[r] = 0
+            offsets[rows] = used
+            # Publish each column once and give every duplicate its final ID.
             for k in range(used):
                 i = keys[k]
-                r = rr[i] + 1
-                offsets[r] = offsets[r] + 1
                 keys[k] = cc[i]
-            for r in range(rows):
-                offsets[r + 1] = offsets[r + 1] + offsets[r]
+                while i >= 0:
+                    link = targets[i]
+                    targets[i] = k
+                    i = link
+            for i in range(size, inputs):
+                targets[i] = -1
             for k in range(used, outputs):
                 keys[k] = -1
             result[0] = used

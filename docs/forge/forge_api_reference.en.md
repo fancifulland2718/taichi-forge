@@ -7098,8 +7098,11 @@ for second in (False, True):
   empty rows repeat offsets, and duplicates still merge at capacity. The two extents count
   contributions and unique positions with independent positive capacities C and U.
   Store R+1 offsets, U columns, C i32 `targets` mapping contributions to compressed positions,
-  both extent states and a build status. Insertion may move a quadratic number of entries
-  once. Refills validate and accumulate in linear passes without coordinate searches.
+  both extent states and a build status. The builder reuses the output buffers to group
+  contributions by row in input order. Increasing columns append directly. Out-of-order
+  insertions move entries only within the current row. For a long row in reverse order,
+  moves can still grow quadratically in its unique column count. Refills validate and
+  accumulate in linear passes without coordinate searches.
 - Reuse the input `extent`, pass the build output extent as `pattern_extent`, and always
   supply `pattern_status`. Both stages accept an optional `upstream_status`. A refill
   overwrites output, adding duplicates componentwise in order and retaining zero sums.

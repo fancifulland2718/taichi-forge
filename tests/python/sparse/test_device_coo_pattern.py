@@ -117,6 +117,37 @@ def test_pattern_validation_and_recovery():
         run(0)
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_coo_pattern_row_orders():
+    # Every other row is empty. Three sources share each output position.
+    row_ids = np.repeat(np.arange(1, 128, 2, dtype=np.int32), 15)
+    col_ids = np.tile(np.repeat(np.arange(5, dtype=np.int32), 3), 64)
+    n, capacity = row_ids.size, 64 * 5
+    source, unique = ti.DeviceExtent(n + 1).set(n), ti.DeviceExtent(capacity)
+    rr, cc, targets = (ti.ndarray(ti.i32, n + 1) for _ in range(3))
+    offsets, columns = ti.ndarray(ti.i32, 130), ti.ndarray(ti.i32, capacity)
+    built, updated = ti.ndarray(ti.i32, 1), ti.ndarray(ti.i32, 1)
+    values, sums = ti.ndarray(ti.f32, n + 1), ti.ndarray(ti.f32, capacity)
+    payload = np.arange(n, dtype=np.float32) % 17 - 8
+    values.from_numpy(np.r_[payload, np.float32(np.nan)])
+    args = offsets, columns, targets, built
+    order = np.arange(n)
+    for indices in (order, order.reshape(-1, 15).T.flatten(), order[::-1], np.random.default_rng(13).permutation(n)):
+        rows, cols = row_ids[indices], col_ids[indices]
+        rr.from_numpy(np.append(rows, np.int32(-1)))
+        cc.from_numpy(np.append(cols, np.int32(-1)))
+        ti.linalg.device_coo_pattern(rr, cc, *args, extent=source, output_extent=unique, ncols=5)
+        assert built[0] == 0
+        np.testing.assert_array_equal(unique.state.to_numpy(), [capacity, 0])
+        np.testing.assert_array_equal(offsets.to_numpy(), np.arange(130) // 2 * 5)
+        np.testing.assert_array_equal(columns.to_numpy(), np.tile(np.arange(5), 64))
+        expected = (rows // 2) * 5 + cols
+        np.testing.assert_array_equal(targets.to_numpy(), np.r_[expected, -1])
+        ti.linalg.device_coo_update(values, *args, sums, updated, extent=source, pattern_extent=unique, ncols=5)
+        assert updated[0] == 0
+        np.testing.assert_array_equal(sums.to_numpy(), np.bincount(expected, weights=payload))
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_pattern_recipe_identity():
     def ids(p=2, q=3, ncols=3, capacity=4, dtype=ti.f32):
