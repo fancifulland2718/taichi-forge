@@ -209,3 +209,32 @@ def test_segmented_statistics_reuse_with_changing_layout():
             np.testing.assert_array_equal(args["output"].to_numpy(), expected if op == "mean" else expected**2)
         if groups != 3 and not (ti.cfg.arch == ti.cpu and capacity == 32769):
             assert runtime.get_num_compiled_functions() == before
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False, offline_cache=False)
+def test_parallel_extrema_reuse_with_short_active_prefix():
+    runtime = ti.lang.impl.get_runtime()
+    # Capacity selects a large schedule, while only three rows have payload.
+    for groups in (2048, 2049, 4097):
+        capacity = groups * 64
+        args = _arrays(ti.f32, capacity, groups)
+        slots = ti.ndarray(ti.i32, groups)
+        args["extent"].set(7)
+        offsets = np.full(groups + 1, 5, np.int32)
+        offsets[:2] = [0, 3]
+        offsets[-1] = 7
+        data = np.full(capacity, np.nan, np.float32)
+        data[:7] = [np.nan, 0.0, -0.0, np.nan, np.nan, -3.0, -3.0]
+        args["values"].from_numpy(data)
+        args["offsets"].from_numpy(offsets)
+        before = runtime.get_num_compiled_functions()
+        ti.algorithms.device_segmented_reduce(**args, op="min", indices=slots)
+        if groups != 2048:
+            assert runtime.get_num_compiled_functions() == before
+        assert args["status"][0] == 0
+        result = args["output"].to_numpy()
+        assert result[0] == 0 and np.signbit(result[0])
+        assert np.isnan(result[1:-1]).all() and result[-1] == -3.0
+        indices = np.full(groups, -1, np.int32)
+        indices[[0, -1]] = [2, 5]
+        np.testing.assert_array_equal(slots.to_numpy(), indices)

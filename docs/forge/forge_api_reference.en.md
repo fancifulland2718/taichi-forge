@@ -3098,6 +3098,13 @@ Empty or failed segments receive NaN for mean and zero for sum of squares.
 Neither accepts indices. Ordinary sum also accepts matching vector or matrix
 records. It adds components in input order and zeros empty or failed segments.
 
+Scalar `sum`, `min` and `max` can process independent segments in parallel.
+One thread still folds each segment in input order. No extra workspace is
+required. Scheduling uses the backend, segment count and capacity without
+a host read of the active length. Reuse the same buffers with updated
+device offsets and counts. Crossing from a serial to a parallel schedule
+can incur a first-use compilation cost.
+
 Use disjoint 1D scalar arrays for scalar reductions. The input length equals the
 positive capacity. Input and output share an i32, u32, i64, u64, f32 or f64
 dtype. Capacity and the number of groups plus one must each fit i32. On Vulkan,

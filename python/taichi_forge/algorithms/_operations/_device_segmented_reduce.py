@@ -14,7 +14,7 @@ from taichi_forge.lang.exception import TaichiRuntimeError
 from taichi_forge.lang.matrix import MatrixNdarray, VectorNdarray
 
 from ._device_indexed import record_zero
-from ._device_segments import check_partition
+from ._device_segments import check_partition, check_partition_parallel
 
 
 def prepare_reduce(values, offsets, output, status, extent, op, indices, *, ordinary=False):
@@ -64,17 +64,24 @@ def prepare_reduce(values, offsets, output, status, extent, op, indices, *, ordi
     backend = reduction_backend(dtype, op)
     if backend == "vulkan" and dtype == ti.f64 and not impl.get_runtime().prog.get_device_caps().get("spirv_has_int64"):
         raise TaichiRuntimeError("Vulkan f64 reduction array storage requires shaderInt64")
-    # Small CPU reductions cost less in the validation loop than in a second
-    # parallel dispatch. Bound both the number of rows and the scalar payload.
+    # Specialize by schedule, never by a particular partition or active count.
     shape = values.element_type.shape()
-    parallel = (bool(shape) or op in ("mean", "sum_sq")) and not (
-        backend == "cpu" and groups <= 4096 and capacity * prod(shape) <= 32768
-    )
-    return _reduce_kernel(values.element_type, op, indices is not None, parallel), arrays
+    schedule = "serial"
+    if shape or op in ("mean", "sum_sq"):
+        if backend != "cpu" or groups > 4096 or capacity * prod(shape) > 32768:
+            schedule = "parallel"
+    elif backend == "cpu":
+        # Thread dispatch costs more than a short scalar fold. Comparisons
+        # amortize that cost earlier than addition.
+        if groups >= 2048 and capacity >= (524288 if op == "sum" else 131072):
+            schedule = "cpu_team"
+    elif groups >= (128 if backend == "vulkan" else 512) or (groups >= 8 and capacity >= 4096):
+        schedule = "parallel_offsets"
+    return _reduce_kernel(values.element_type, op, indices is not None, schedule), arrays
 
 
 @lru_cache(maxsize=128)
-def _reduce_kernel(dtype, op, indexed, parallel):
+def _reduce_kernel(dtype, op, indexed, schedule):
     from taichi_forge.graph._operators._reduction_ops import indexed_combiner, partition_identity, reduction_combiner
 
     tensor = bool(dtype.shape())
@@ -110,35 +117,44 @@ def _reduce_kernel(dtype, op, indexed, parallel):
                     best = best / ti.cast(end - begin, dtype)
         return best, origin
 
-    # One writer validates the entire frame before the first payload read.
+    @ti.func
+    def emit(values: ti.template(), offsets: ti.template(), output: ti.template(), indices: ti.template(), g, error):
+        result, origin = fold(values, offsets, g, error)
+        output[g] = result
+        if ti.static(indexed):
+            indices[g] = origin
+
+    @ti.func
+    def apply(values: ti.template(), offsets: ti.template(), output: ti.template(), status: ti.template(),
+              state: ti.template(), indices: ti.template() = None):
+        if ti.static(schedule == "serial"):
+            for _ in range(1):
+                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
+                for g in range(output.shape[0]):
+                    emit(values, offsets, output, indices, g, error)
+                status[0] = error
+        else:
+            if ti.static(schedule == "parallel_offsets"):
+                check_partition_parallel(state, offsets, values.shape[0], output.shape[0], status)
+            else:
+                for _ in range(1):
+                    count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
+                    status[0] = error
+            # The task boundary publishes one frame status before any payload read.
+            if ti.static(schedule == "cpu_team"):
+                ti.loop_config(parallelize=8)
+            for g in range(output.shape[0]):
+                emit(values, offsets, output, indices, g, status[0])
+
     # Keep separate signatures so an omitted index needs no dummy binding.
     if indexed:
         @ti.kernel
         def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector, indices: vector):
-            for _ in range(1):
-                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
-                for g in range(output.shape[0]):
-                    output[g], indices[g] = fold(values, offsets, g, error)
-                status[0] = error
-    elif parallel:
-        @ti.kernel
-        def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector):
-            # Independent destinations can run in parallel after frame validation.
-            for _ in range(1):
-                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
-                status[0] = error
-            for g in range(output.shape[0]):
-                result, origin = fold(values, offsets, g, status[0])
-                output[g] = result
+            apply(values, offsets, output, status, state, indices)
     else:
         @ti.kernel
         def reduce(values: payload, offsets: vector, output: payload, status: vector, state: vector):
-            for _ in range(1):
-                count, error = check_partition(state, offsets, values.shape[0], output.shape[0])
-                for g in range(output.shape[0]):
-                    result, origin = fold(values, offsets, g, error)
-                    output[g] = result
-                status[0] = error
+            apply(values, offsets, output, status, state)
 
     return reduce
 
