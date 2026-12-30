@@ -81,7 +81,12 @@ def publish(step: S, predicate: S, sample: ti.types.ndarray(ti.f32, 0), states: 
     step[None] += 1
 
 
-def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, *, entry=start, check=check_change, maskable=False):
+def record_solve(
+    b, mode, size, budget, port, x, rhs, step, changed, predicate, *,
+    entry=start, check=check_change, maskable=False, group_size=1,
+):
+    if group_size < 1 or (group_size != 1 and mode != "predicate"):
+        raise ValueError("grouped sweeps require predicate mode and a positive group size")
     solve = b.create_sequential()
     if mode == "block":
         solve.dispatch(hand_block, x, rhs, step, changed, predicate, port("checks"), port("count"),
@@ -99,20 +104,31 @@ def record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, 
                 body.dispatch(sweep, x, rhs, step, changed, count, template_args=dict(color=color, size=size))
             else:
                 body.dispatch(update, x, rhs, step, changed, predicate,
-                              template_args=dict(color=color, size=size, guarded=mode == "guarded"))
+                              template_args=dict(color=color, size=size, guarded=mode == "guarded" or group_size > 1))
         if mode == "guarded":
             for _ in range(budget):
                 solve.append(body)
         else:
             condition = b.create_sequential()
             condition.dispatch(check, changed, predicate)
-            solve.while_loop(condition, body, predicate=predicate, control_inputs=(changed,),
-                             carried_state=(x, changed), max_iterations=budget, counter=count, masked_execution=maskable,
+            # Only the outer check is amortized. The two colors still update
+            # the predicate after every sweep. Never round up the solve budget.
+            group_size = min(group_size, max(1, budget))
+            groups, tail = divmod(budget, group_size)
+            region = body
+            if group_size > 1:
+                region = b.create_sequential()
+                for _ in range(group_size):
+                    region.append(body)
+            solve.while_loop(condition, region, predicate=predicate, control_inputs=(changed,),
+                             carried_state=(x, changed), max_iterations=groups, counter=count, masked_execution=maskable,
                              lowering_mode="portable" if mode == "portable" else "auto")
+            for _ in range(tail):
+                solve.append(body)
     return solve
 
 
-def build(mode, size, loads, steps, budget):
+def build(mode, size, loads, steps, budget, group_size=1):
     args = {}
 
     def port(name, length=None, dtype=ti.i32):
@@ -124,7 +140,7 @@ def build(mode, size, loads, steps, budget):
     x, rhs = port("x", size, ti.f32), port("loads", len(loads), ti.f32)
     args["loads"].from_numpy(loads)
     args["step"].fill(0)
-    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate)
+    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, group_size=group_size)
     b.append(solve)
     sample = port("sample", dtype=ti.f32)
     b.dispatch(sample_center, x, predicate, sample)
@@ -141,12 +157,16 @@ def main():
     parser.add_argument("--mode", choices=("predicate", "counted", "portable", "guarded", "block"), default="predicate")
     parser.add_argument("--size", type=int, default=256)
     parser.add_argument("--budget", type=int, default=6)
+    parser.add_argument("--group-size", type=int, default=1,
+                        help="Guard this many sweeps per outer predicate check")
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--samples", type=int, default=64)
     parser.add_argument("--sync", action="store_true")
     parser.add_argument("--schedule", choices=("short", "mixed"), default="short",
                         help="Use mixed for a seven-load cycle that rotates across eight-step batches")
     a = parser.parse_args()
+    if a.group_size < 1 or (a.group_size != 1 and a.mode != "predicate"):
+        parser.error("--group-size must be positive and grouping requires predicate mode")
     if a.mode == "portable":
         a.sync = True
     if min(a.samples, a.rounds, a.size) < 1 or a.size % 2 or a.budget < 0:
@@ -169,7 +189,7 @@ def main():
         assert values["solve"] == dict(step=step, predicate=refs[step % n][0][2], sample=centers[step % n])
 
     start_ns = perf_counter_ns()
-    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget)
+    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget, a.group_size)
     ready = perf_counter_ns()
 
     def once():
@@ -211,6 +231,9 @@ def main():
             np.testing.assert_array_equal(args["x"].to_numpy(), refs[step % n][1])
         if not a.sync:
             assert reads.call_count == 0
+    group = min(a.group_size, max(1, a.budget))
+    outer_budget = a.budget - a.budget % group
+    outer_refs = refs if outer_budget == a.budget else [reference(load, a.size, outer_budget) for load in loads]
     counters = []
     for step in range(timed + n, steps):
         if a.sync:
@@ -221,8 +244,9 @@ def main():
         ticket.wait()
         if measure:
             region, = ticket.telemetry().regions
-            assert region.logical_iterations == refs[step % n][0][0]
-            assert region.terminal_predicate == refs[step % n][0][2]
+            sweeps, _, still_active = outer_refs[step % n][0]
+            assert region.logical_iterations == (sweeps + group - 1) // group
+            assert region.terminal_predicate == still_active
             counters.append((region.logical_iterations, region.encoded_iterations))
     assert args["step"][None] == steps and args["predicate"][None] == -1 and args["sample"][None] == -2.0
     np.testing.assert_array_equal(args["states"].to_numpy(), [refs[i % n][0][2] for i in range(steps)])

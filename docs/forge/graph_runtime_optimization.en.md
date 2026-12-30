@@ -346,6 +346,30 @@ not a fixed speed threshold. `control_flow_stats()` and explicit trace/terminal
 observation describe logical progress; logical early exit alone does not prove
 that the device stopped issuing all encoded work.
 
+### Skipping converged iterations
+
+If each inactive sweep still visits the whole domain, try wrapping one update
+in `while_loop`. Test the device residual at the original precision and keep
+the same tolerance and iteration cap. Count accepted updates in the solver.
+Keep final corrections and residual checks outside the loop. A true predicate
+at the cap indicates an unfinished solve.
+
+When control dominates, group several **already guarded** sweeps in the body.
+The outer predicate controls entry to the next group. Each inner update must
+still check convergence and leave values, counts, faults and random state
+untouched after convergence. Use the number of full groups as the loop budget
+and append guarded sweeps for the remainder. Loop telemetry counts groups.
+Keep the numerical iteration count separately.
+
+```sh
+python benchmarks/graph_projected_terminal_bench.py --arch cuda --mode predicate --budget 11 --group-size 4 --schedule mixed
+```
+
+Compare against group size 1 and `--mode guarded`. Exercise both early exit
+and budget exhaustion. Check all outputs and include binding, submission,
+final waits and consumption. Vulkan may still encode the full budget.
+Keep the fixed graph available for small or frequently exhausted solves.
+
 ### Restoring a rejected trial
 
 If each row reads and writes only its own previous value, save that value on the first write and record independent error flags. After all rows have finished validation, restore the whole batch on device if any row failed. Only then publish the accepted count, rejection count and first rejected attempt. A missed display sample cannot change the starting state of the next trial.
