@@ -1,8 +1,23 @@
-# Definition-based AOT packages (experimental)
+# Definition-based AOT packages
 
 [中文](package_aot.zh.md) · [Standalone AOT SDK](aot_sdk.en.md)
 
 Export a distributable library from existing decorated Python definitions. The producer uses the Forge frontend. Applications can run with the matching runtime alone. Supported entries depend on their resource layouts, device operations and providers.
+
+## Resource declarations and storage views
+
+Current source accepts `ti.ResourceScope(self)` and `ti.ndarray_view(field)`.
+With `from taichi_forge import ResourceScope as Scope, ndarray_view as view`,
+call `Scope(self)` and `view(field)` directly in host code. The previous
+`ti.experimental.ResourceScope` and `ti.experimental.ndarray_view` spellings
+remain available. The exporter lowers calls. It rejects returning the constructors
+themselves to the standalone Runtime. Package host views accept whole storage
+only. See [storage views](storage_views.en.md) for other uses.
+
+Keep unconditionally declared `scope.static` attributes on the owner for
+its lifetime. Prepare can bind multiple predicates to one numerical entry.
+Removing an attribute can then raise `AttributeError` even if the selected
+branch never uses it.
 
 ## Export and call a numerical module
 
@@ -296,7 +311,7 @@ The audit checks static absolute imports without executing the clients. Only blo
 
 ### One LLVM library for x64, CUDA and Vulkan
 
-For the experimental unified format, pass the imported application roots and
+For the unified format, pass the imported application roots and
 the list of consumer targets to the same export call. For example, to produce
 a clean baseline and then rebuild after editing one of its definitions,
 

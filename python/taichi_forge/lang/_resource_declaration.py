@@ -43,7 +43,7 @@ class ResourceScope:
     ``scope = ResourceScope(owner)`` forwards attributes to that same owner.
     ``scope.x = scope.field(ti.f32, shape=scope.dim('n').maximum(1))`` retains
     both the declaration and the normal Field. No process hook or kernel list.
-    The API is experimental; simple dense Fields and whole managed arrays use
+    Simple dense Fields and whole managed arrays use
     their existing storage contracts.
     """
 

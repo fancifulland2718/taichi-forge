@@ -64,7 +64,7 @@ graph.run({"state": state})
 ```
 
 The same runtime slot accepts a compatible `ti.ndarray` or an explicit
-`ti.experimental.ndarray_view(field, slices=...)`. Dtype, logical ndim, and
+`ti.ndarray_view(field, slices=...)`. Dtype, logical ndim, and
 vector/matrix element shape must exactly match the symbolic argument.
 Qualified positive-stride padded fields and rank-preserving subviews bind
 directly. Sparse, negative-stride, broadcast, overlapping, or otherwise

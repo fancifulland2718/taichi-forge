@@ -1,4 +1,4 @@
-"""Experimental borrowed, fixed-layout views of independent surface poses."""
+"""Borrowed, fixed-layout views of independent surface poses."""
 
 from operator import index
 

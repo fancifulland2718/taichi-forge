@@ -12,6 +12,11 @@ Initialization and compile options belong in [Forge options](forge_options.en.md
 > `ti.linalg.experimental` for solver execution objects. Both older paths
 > remain available in the current source.
 
+> Current source supports `ti.ndarray_view` and `ti.ResourceScope`. On 0.7.3
+> use `ti.experimental.ndarray_view` and `ti.experimental.ResourceScope`.
+> These aliases remain available. Views borrow storage. Definition-based
+> AOT package host code accepts whole-storage views only, without slices.
+
 ## Navigation
 
 | Need | Section / guide |
@@ -19,7 +24,7 @@ Initialization and compile options belong in [Forge options](forge_options.en.md
 | Basic AMD GPU backend (`ti.amdgpu`) | [ROCm/HIP setup and limits](rocm_backend.en.md) |
 | Hardware, texture, ray and graphics | [Top-level APIs](#taichi_forge-top-level-apis), [provider setup](external_hardware_providers.en.md) |
 | Runtime diagnostics | [Runtime](#taichi_forgeruntime), [execution diagnostics](execution_diagnostics.en.md) |
-| `ti.geometry` | [Curves and vector differentials](geometry_integration.md#discrete-curves), [dihedrals and stretches](geometry_integration.md#local-geometry), [experimental APIs](geometry_integration.md#experimental-geometry-inventory) |
+| `ti.geometry` | [Curves and vector differentials](geometry_integration.md#discrete-curves), [dihedrals and stretches](geometry_integration.md#local-geometry), [compatibility and limits](geometry_integration.md#geometry-compatibility-and-limits) |
 | Sort, scan, reductions and prepared plans | [Algorithms](#taichi_forgealgorithms), [usage guide](native_algorithms.en.md) |
 | Graph construction, control and completion | [Kernel and Graph APIs](#kernel-and-graph-apis), [execution guide](graph_runtime_optimization.en.md) |
 | Recipe search, report, resume and restore | [Integration guide](graph_recipe_integration.en.md) |
@@ -234,7 +239,7 @@ manually with `recording.execute(bindings)`, or append it to a root Graph with
 `GraphBuilder.append_native(recording, admission="auto")`.
 
 The current contract accepts runtime-owned Vulkan `ti.ndarray`, canonical dense
-fields, and compact program-owned `ti.experimental.ndarray_view` ranges. Byte
+fields, and compact program-owned `ti.ndarray_view` ranges. Byte
 offsets are relative to the supplied view; disjoint ranges in one allocation
 are permitted, but overlapping copies and noncompact views are rejected. No
 implicit packing or field-to-ndarray copy is performed. `graph.bind()` prepares
@@ -338,7 +343,7 @@ upload = ti.hardware.image.VulkanBufferToImageRecording(
 builder = ti.graph.GraphBuilder()
 builder.append_native(upload, admission="auto")
 graph = builder.compile()
-bindings = graph.bind({"pixels": ti.experimental.ndarray_view(pixels), "image": image})
+bindings = graph.bind({"pixels": ti.ndarray_view(pixels), "image": image})
 graph.run(bindings)  # Reads current device contents; does not wait for the host.
 # Update pixels in place and reuse bindings; close graph when finished.
 ```
@@ -2131,7 +2136,16 @@ install and expose a compatible shared library separately. In-place operation,
 independently arbitrary per-axis strides, callbacks, LTO, multi-GPU, kernel
 invocation, and AOT serialization remain unsupported.
 
-### `ti.experimental.ndarray_view(source, *, slices=None, access="readwrite")`
+### `ti.ResourceScope(owner, *, builder=None, initialization="consumer_explicit")`
+
+Declare fields and configuration on an existing owner. Assigning a field
+through the scope stores it on that same object. For example, inside the
+owner's constructor, use `scope = ti.ResourceScope(self)` followed by
+`scope.x = scope.field(ti.f32, shape=scope.dim("n"))` after assigning
+`self.n`. See [AOT resource declarations](package_aot.en.md#resource-declarations-and-storage-views)
+for the supported host syntax and binding limits.
+
+### `ti.ndarray_view(obj, *, slices=None, access="readwrite")`
 
 Creates an explicit non-owning zero-copy dense storage view over a qualified
 Forge `Ndarray`, `DenseNdarrayView`, or root-dense field. `slices` optionally
@@ -2152,7 +2166,7 @@ kernel, while affine views load the validated runtime offset/stride metadata.
 Symbolic Graph ndarray arguments use the runtime-affine specialization so one
 compiled Graph may safely bind either qualified layout.
 
-See [Experimental zero-copy dense storage views](storage_views.en.md) for the
+See [Zero-copy dense storage views](storage_views.en.md) for the
 layout matrix, lifetime behavior, Graph paths, and examples.
 
 ### `ti.interop.from_dlpack(source, *, element_shape=(), access="readwrite", copy=False)`
@@ -4263,7 +4277,7 @@ Contract:
   static Field does not appear in the runtime argument dictionary.
 - A JIT Graph `ArgKind.NDARRAY` runtime slot accepts a compatible `ti.ndarray`,
   canonical compact dense scalar/vector/matrix Field, or explicit
-  `ti.experimental.ndarray_view()`. Graph creates the runtime storage argument
+  `ti.ndarray_view()`. Graph creates the runtime storage argument
   automatically. Dtype, ndim, element-shape, or layout mismatches fail
   explicitly without copying or implicit staging. AOT Graph currently still
   requires an owning Ndarray.
@@ -8043,7 +8057,7 @@ For construction, solve, lifecycle, and backend tables, see
 
 Location: SNode and FieldsBuilder APIs.
 
-Experimental fixed-capacity hash SNode layout.
+Fixed-capacity hash SNode layout.
 
 ```python
 x = ti.field(dtype=ti.f32)

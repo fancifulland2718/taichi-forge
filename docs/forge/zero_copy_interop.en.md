@@ -16,7 +16,7 @@ A storage description does not promise that every consumer can execute every lay
 
 | Entry point | Purpose | Copy policy |
 | --- | --- | --- |
-| `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | View qualified Forge Ndarray or root-dense Field storage through the ndarray kernel ABI. | Strict zero-copy; raises on unsupported layout. |
+| `ti.ndarray_view(source, slices=..., access="readwrite")` | View qualified Forge Ndarray or root-dense Field storage through the ndarray kernel ABI. | Strict zero-copy; raises on unsupported layout. |
 | `ti.interop.from_external(source, ...)` | Adapt a DLPack tensor on CPU or CUDA, or a Torch alias from an open shared session on Vulkan. | Strict zero-copy. |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | Compatibility spelling for managed DLPack import. | Same strict contract as `from_external()`; `copy=True` and cross-device materialization are rejected. |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | Import Vulkan-exported memory and binary semaphores into a CUDA runtime. | Strict zero-copy; no staging fallback. |

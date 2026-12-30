@@ -330,7 +330,9 @@ def test_package_while_private_arrays_are_prepared_per_invocation(tmp_path, monk
             assert device['compound_terminal_observation'] == (
                 'submission_ticket' if sys.argv[2] == 'cuda' else 'unavailable')
             expected = 'cuda_conditional_while' if sys.argv[2] == 'cuda' else 'cpu_exact_while'
-            assert runtime.execution_control_capabilities() == {expected}
+            assert runtime.execution_control_capabilities() == {
+                expected, 'ordinary_parameters_f32', 'ordinary_parameters_f64',
+            }
             assert control['device_control']['while'] == (sys.argv[2] == 'cuda')
             assert control['device_control']['per_iteration_host_observation'] == (sys.argv[2] != 'cuda')
             if sys.argv[2] != 'cuda':
@@ -908,8 +910,9 @@ def test_package_graph_captures_are_instance_snapshots_without_new_code(tmp_path
     assert "OWNER_GRAPH_SOURCE_FREE_OK" in result.stdout
 
 
+@pytest.mark.parametrize("spelling", ["regular", "legacy", "import_alias"])
 @test_utils.test(arch=[ti.cpu, ti.cuda], offline_cache=False)
-def test_package_graph_retains_fixed_dense_arrays_and_live_inputs(tmp_path, monkeypatch):
+def test_package_graph_retains_fixed_dense_arrays_and_live_inputs(tmp_path, monkeypatch, spelling):
     source = '''
 import taichi_forge as ti
 @ti.kernel
@@ -936,6 +939,11 @@ class Model:
                        ti.experimental.ndarray_view(self.epoch))
         return graph.compile()
 '''
+    if spelling == "regular":
+        source = source.replace("ti.experimental.", "ti.")
+    elif spelling == "import_alias":
+        source = "from taichi_forge import ResourceScope as Scope, ndarray_view as view\n" + source
+        source = source.replace("ti.experimental.ResourceScope", "Scope").replace("ti.experimental.ndarray_view", "view")
     package = _source_package(tmp_path, monkeypatch, source)
     initial = np.arange(42, dtype=np.float32).reshape(2, 7, 3)
     reference = package.Model(7)
@@ -1148,3 +1156,23 @@ class Model:
             ticket.close()
         for snapshot in snapshots:
             snapshot.close()
+
+
+@pytest.mark.parametrize("constructor", ["view", "ti.ndarray_view", "ti.ResourceScope", "ti.experimental.ResourceScope"])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_package_resource_constructor_cannot_escape_to_host(tmp_path, monkeypatch, constructor):
+    source = """
+from taichi_forge import ndarray_view as view
+import taichi_forge as ti
+
+@ti.kernel
+def add(x: ti.i32) -> ti.i32:
+    return x + 1
+
+def factory():
+    return view
+"""
+    source = source.replace("return view", "return " + constructor)
+    package = _source_package(tmp_path, monkeypatch, source, initializer="from .model import factory\n")
+    with pytest.raises(ti.aot.PackageExportError, match="Resource constructors must be called directly"):
+        ti.aot.export_package(package, tmp_path / "sdk")

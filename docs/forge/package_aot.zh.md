@@ -1,8 +1,21 @@
-# 按包定义导出 AOT（实验接口）
+# 按包定义导出 AOT
 
 [English](package_aot.en.md) · [独立 AOT SDK](aot_sdk.zh.md)
 
 从已有的 Python 数值定义导出可分发的库。生产机使用 Forge 前端，应用可以使用配套 Runtime 独立运行。支持范围取决于入口所需的资源布局、设备操作和 provider。
+
+## 资源声明与存储视图
+
+当前源码支持 `ti.ResourceScope(self)` 和 `ti.ndarray_view(field)`。
+也可用 `from taichi_forge import ResourceScope as Scope, ndarray_view as view`，
+在 Host 代码中直接调用 `Scope(self)` 与 `view(field)`。旧写法
+`ti.experimental.ResourceScope` 和 `ti.experimental.ndarray_view` 保持兼容。
+导出器按调用识别资源，不能把构造函数本身返回给独立 Runtime。此处的视图只接受
+整块存储，切片和访问模式参数的使用范围见[存储视图](storage_views.zh.md)。
+
+对无条件声明的 `scope.static` 属性，请在对象存续期间保留它们。Prepare 可以将
+多个判断条件绑定到同一个数值入口。删除其中一个属性后，即使当前分支不读取它，
+绑定时也可能触发 `AttributeError`。
 
 ## 从一个数值模块到实际调用
 
@@ -372,7 +385,7 @@ installed.apply_update("inbox/step.update", "releases/current")
 
 ### x64、CUDA 和 Vulkan 共用一个 LLVM 库
 
-实验性的统一格式接受已导入的应用根模块和目标列表。下面的两次导出共用生产缓存。
+统一格式接受已导入的应用根模块和目标列表。下面的两次导出共用生产缓存。
 
 ```python
 def build(output):

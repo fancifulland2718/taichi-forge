@@ -1,14 +1,13 @@
-# Geometry 实验接口评估
+# Geometry 接口迁移与使用边界
 
-稳定入口与调用示例见[接口指南](geometry_integration.md)。与 `forge-v0.7.2` 对照时整理的
-24 个实验名中，现有 12 个进入 `ti.geometry`，6 个并入已有入口，6 个仍含实验能力。
-本次保留圆柱路径和正向镜头的原实验导入路径，两处指向同一实现。
-`ti.Mesh is ti.geometry.Mesh` 及已经发布的 MeshTaichi 路径保留。
+当前源码可以直接从 `ti.geometry` 使用下列入口。已发布的
+`ti.geometry.experimental` 中的八个名称继续指向同一组接口，已有调用无需迁移。
+日常用法见[接口指南](geometry_integration.md)。`ti.Mesh is ti.geometry.Mesh` 保持成立。
 
 | 原实验名 | 现在的调用方式 |
 | --- | --- |
 | `interpolate`、`scatter_add`、`perspective`、`perspective_jvp`、`perspective_vjp`、`segment_box_interval` | 直接使用 `ti.geometry` 同名函数 |
-| `BoxIndex`、`GridRays`、`bind_triangles`、`TriangleBinding`、`MaterialRows` | 使用 `ti.geometry` 同名入口。单构形使用 `MaterialRows.from_fields`。依赖实验世界视图的适配部分随该视图演进 |
+| `BoxIndex`、`GridRays`、`bind_triangles`、`TriangleBinding`、`MaterialRows` | 使用 `ti.geometry` 同名入口。单构形使用 `MaterialRows.from_fields`。多世界适配遵循 `WorldSurface` 的版本约定 |
 | 两个 `closest_point_*_f64` | 在对应的线段或三角形投影中传入编译期参数 `precision="f64"` |
 | `grid_rays`、`gather`、`transpose_add`、`sample_hit` | 状态常量归 `GridRays`，固定支撑用 `interpolate` 和 `scatter_add`，动态采样归 `WorldSurface.sample_hit` |
 
@@ -30,7 +29,7 @@
 系数宽度由向量类型决定。标定数值、绕向和余量可以作为运行时参数传递。
 `test_geometry_aot.py` 在 x64 冻结单个数值入口并换参消费，不涵盖整个求解器或渲染器。
 
-## 局部几何与实验对象
+## 局部几何与微分
 
 `ti.geometry.hinge` 和 `dihedral_angle` 分别按壳体共享边与有序链解释四点。
 `hinge_jvp`、`hinge_vjp` 接受两种结果。原始角与相对角的有效位分别对应各自的分支。
@@ -42,7 +41,7 @@
 
 ## 新增的双姿态凸包距离查询
 
-`ti.geometry.experimental.convex_distance_bounds` 在设备上求两个闭凸包在指定姿态下的无符号距离界。
+`ti.geometry.convex_distance_bounds` 在设备上求两个闭凸包在指定姿态下的无符号距离界。
 输入是局部点集，点集的凸包可退化为点、线段或平面。两个姿态由调用方在同一时刻求值。
 函数不写回姿态，不申请工作区，也不返回首次接触时间或穿透深度。
 
@@ -51,7 +50,7 @@
 span_a = ti.Vector([start_a, count_a, stride_a])
 span_b = ti.Vector([start_b, count_b, stride_b])
 state, lo, hi, axis, a, b, ia, ib, w, calls, reason, error = (
-    ti.geometry.experimental.convex_distance_bounds(
+    ti.geometry.convex_distance_bounds(
         vertices_a, vertices_b, span_a, span_b, center_a, R_a, center_b, R_b,
         margin, tolerance, budget,
     )
@@ -77,18 +76,23 @@ state, lo, hi, axis, a, b, ia, ib, w, calls, reason, error = (
 原生 AOT 将设备函数放在正常 kernel 里，按组件入口导出。示例中的 Vulkan f64 存储还需要
 `spirv_has_float64` 与 `spirv_has_int64`。组件导出和加载需匹配目标后端。
 
-## 原名单中仍含实验能力的六个入口
+## 从旧命名空间迁移
 
-下表按建议的整理顺序排列。测试名均对应 `tests/python/geometry/test_geometry_<名称>.py`。
+新代码可以使用 `from taichi_forge.geometry import camera, shell, sliding`。
+下面六个入口和上文的 `convex_distance_bounds`、`cylinder_path` 都保留原导入方式。
 
-| 入口 | 已有依据 | 建议保留的边界和下一项判据 |
+| `ti.geometry` 下的入口 | 使用约定 | 回归文件 |
 | --- | --- | --- |
-| `camera.unproject` | camera 覆盖固定光轴深度反投影。下方反例显示局部收敛的限制 | 反向仍需约定标定域的单射前提及失败语义 |
-| `shell` | hinge 覆盖定向、非流形、角度割线、正反微分和力矩平衡 | 局部铰链已公开，拓扑表与面辅助函数保留实验。原始角与相对角各有距割线 1e−4 弧度的保护区，不能共用一个有效位。先确认两侧极限及病态面阈值 |
-| `Tri3` | tri3 覆盖梯度与转置配对、物理排列、细长单元和显示投影 | 主伸长已可单独调用。当前构造即分配投影缓冲，更新几何后旧投影仍可读。检查 rebase 与 update 后的失效行为再稳定对象 |
-| `WorldSurface` | world_surface、material_history、material_rows 覆盖双布局、跨视图隔离、旧命中和动态采样 | 明确单写者、发布顺序、局部停用与版本耗尽。重新创建视图后需要重建依赖表，旧命中不可复用。多世界适配与单构形借用分开 |
-| `SphereBlocks` | [原基准](../../benchmarks/geometry_world_surface.md)在 16 个世界、每世界 512 面时，CUDA 查询到回写中位数从 0.389 降到 0.091 ms。此处引用历史测量 | 倾向作为世界球查询的执行策略。仅支持 f32，额外部分结果数为 W × Q × ceil(F / block)。将 prepare 计入整帧，按复用次数、块大小和容量测交叉点，避免固定第二套命中接口 |
-| `sliding` | sliding 覆盖平滑分支、接缝、重选与掠射。调用者提供 selected 和四分量版本标记 | 保留为条件微分。构造两个等距或等深候选，扰动到切换两侧，分开检查冻结命中的导数与重选结果。仅靠当前命中无法证明局部赢家唯一 |
+| `camera.unproject` | 调用方须保证标定圆盘内单射。仅使用 `valid` 为真的解。雅可比固定光轴深度，收敛残差无法证明全域唯一。 | `test_geometry_camera.py` |
+| `shell` | 用 `shell.HingeTable` 构造定向拓扑。检查非流形、绕向和退化状态。原始角与相对角分别检查距割线 1e−4 弧度的保护区。 | `test_geometry_hinge.py` |
+| `Tri3` | 参考位置改动后 `rebase`，当前位置改动后 `update`。两者都使旧投影失效，需再次调用 `project`。 | `test_geometry_tri3.py` |
+| `WorldSurface` | 每个世界由单一写者在位置全部写完后发布。使用前检查版本及活动状态。版本耗尽后重建视图和依赖表，禁止复用旧命中。 | `test_geometry_world_surface.py` |
+| `SphereBlocks` | 仅支持 f32，每次位置或中心改变后调用 `prepare`。预留 W × Q × ceil(F / block) 个部分结果，测量整帧时要包括准备成本。 | `test_geometry_world_surface.py` |
+| `sliding` | 调用方提供已选特征及版本标记。微分固定选中分支，在等距、等深、接缝和掠射附近须先检查选择和状态。 | `test_geometry_sliding.py` |
+
+`Tri3` 的 `projection_current` 是宿主端状态。`value, mass, normal = view.projection`
+返回原有字段，未投影或几何更新后会报错。兼容用法 `view.value`、`view.mass`、`view.out`
+和先前取得的引用仍指向可复用缓冲区。直接修改借用的字段时，调用方仍须通知视图。
 
 ## 两个可复核的边界
 
@@ -111,4 +115,4 @@ python -m pytest -q tests/python/geometry/test_geometry_camera.py tests/python/g
 在 `forge-v0.7.2` 中，`ti.linalg.experimental` 有 16 个导出，`ti.algorithms` 有 14 个带
 `experimental_` 前缀的函数。当前源码保留这些兼容名称，常规入口见
 [求解计划](linear_operator.zh.md)和[通用算法](native_algorithms.zh.md)。
-`ti.experimental` 中的存储视图、资源作用域和已弃用的 `real_func` 沿用各自的生命周期约定。
+当前源码使用 `ti.ndarray_view` 和 `ti.ResourceScope`，原路径保留。已弃用的 `ti.experimental.real_func` 继续指向 `ti.real_func`。

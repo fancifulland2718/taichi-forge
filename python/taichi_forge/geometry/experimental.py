@@ -1,11 +1,6 @@
-"""Experimental geometry, plus compatibility aliases for stable forward cameras and paths."""
+"""Compatibility imports for geometry APIs available directly under taichi_forge.geometry."""
 
-from ._collision.convex_bounds import convex_distance_bounds
-from ._differential import camera, sliding
-from ._differential import hinge as shell
-from ._differential.tri3 import Tri3
-from ._material.world_surface import SphereBlocks, WorldSurface
-from ._paths.cylinder import cylinder_path
+from . import SphereBlocks, Tri3, WorldSurface, camera, convex_distance_bounds, cylinder_path, shell, sliding
 
 __all__ = [
     "convex_distance_bounds",

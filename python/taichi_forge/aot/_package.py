@@ -1,4 +1,4 @@
-"""Experimental definition-driven package export; no model execution tracing.
+"""Definition-driven package export without model execution tracing.
 
 The supported slice is typed value/ndarray owners with ordinary decorators.
 Existing component lowering is an internal compiler service, not a registration
@@ -21,7 +21,13 @@ import time
 from types import SimpleNamespace
 
 from taichi_forge.tools._compiled_host import decorator_resolver
-from ._package_export.sources.types import qualified_kind, resolve_type, type_expression, type_spec
+from ._package_export.sources.types import (
+    RESOURCE_ROLES,
+    qualified_kind,
+    resolve_type,
+    type_expression,
+    type_spec,
+)
 from ._package_export.resources.fields import HostFieldDimensions, field_declarations, field_allocation, field_allocation_cases
 from ._package_export.sources.factories import reuse_factory_sources
 from ._package_export.owners.function_inputs import reuse_declaration_syntax
@@ -1105,7 +1111,8 @@ def _host_projection(
                 if any(a.name == "algorithms" for a in node.names):
                     self.minimum_version = max(self.minimum_version, 61)
                     self.uses_algorithms = True
-                names = [a for a in node.names if a.name not in _DECORATORS]
+                # Resource calls are lowered in visit_Call, including aliases.
+                names = [a for a in node.names if a.name not in _DECORATORS and a.name not in RESOURCE_ROLES]
                 tensors = [a for a in names if a.name in ("Vector", "Matrix")]
                 names = [a for a in names if a not in tensors]
                 if tensors:
@@ -1468,6 +1475,8 @@ def _host_projection(
 
         def visit_Attribute(self, node):
             role = qualified_kind(node, kind)
+            if isinstance(node.ctx, ast.Load) and role in RESOURCE_ROLES.values():
+                _fail(module, node, "Resource constructors must be called directly in Host code")
             if isinstance(node.ctx, ast.Load) and role == "runtime.stats" and self.host_functions:
                 # Program-wide diagnostic counters have no standalone C-API
                 # snapshot yet. Preserve the optional Host method and report
@@ -1611,6 +1620,8 @@ def _host_projection(
             return self.generic_visit(node)
 
         def visit_Name(self, node):
+            if isinstance(node.ctx, ast.Load) and kind(node) in RESOURCE_ROLES:
+                _fail(module, node, "Resource constructors must be called directly in Host code")
             if isinstance(node.ctx, ast.Load) and (
                 (
                     numerical.get(node.id, {}).get("kind") in ("func", "real_func")

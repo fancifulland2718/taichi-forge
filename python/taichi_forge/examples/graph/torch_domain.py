@@ -41,7 +41,7 @@ def run(spec, artifact, *, load):
     v.fill(0)
     force.fill(0)
     fields = dict(q=q, v=v, force=force)
-    views = {name: ti.experimental.ndarray_view(field) for name, field in fields.items()}
+    views = {name: ti.ndarray_view(field) for name, field in fields.items()}
 
     with ExitStack() as stack:
         if load:

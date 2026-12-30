@@ -1,4 +1,4 @@
-"""Experimental local inverse and legacy aliases for the forward camera."""
+"""Local inverse and forward projection on a caller-certified calibration disc."""
 
 import taichi_forge as ti
 

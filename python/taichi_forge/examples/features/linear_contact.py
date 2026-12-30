@@ -1,6 +1,6 @@
 """Bounded point/triangle sweeps on stored linear f32 trajectories.
 
-An experimental device example requiring f64 arithmetic. No global dtype
+A device example requiring f64 arithmetic. No global dtype
 changes. Times are normalized to [0, 1]. See benchmarks/geometry_linear_contact.md.
 """
 

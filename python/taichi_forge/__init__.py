@@ -31,6 +31,8 @@ from taichi_forge import (
     tools,
     types,
 )
+from taichi_forge.lang._resource_declaration import ResourceScope as ResourceScope
+from taichi_forge.lang._storage_view import ndarray_view as ndarray_view
 # Original spellings share the exact callables exported by the numerical modules.
 from taichi_forge.linalg import eig, polar_decompose, solve, svd, sym_eig
 from taichi_forge.math import randn

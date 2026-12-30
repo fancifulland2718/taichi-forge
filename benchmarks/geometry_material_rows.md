@@ -1,6 +1,6 @@
 # Material points and nodal impulses in coincident worlds
 
-Use the experimental [world surface view](geometry_world_surface.md) to borrow the
+Use the [world surface view](geometry_world_surface.md) to borrow the
 position, velocity and output Fields. For a moving triangle contact, call
 `view.sample_hit(hit, request_id)` inside the kernel. It returns the
 interpolated position and velocity, validity, original face, cell, world,
@@ -17,7 +17,7 @@ import taichi_forge as ti
 from benchmarks.geometry_tet_embedding import example
 from taichi_forge.geometry import MaterialRows
 from taichi_forge.geometry._material.tet_embedding import TetIndex
-from taichi_forge.geometry.experimental import WorldSurface
+from taichi_forge.geometry import WorldSurface
 
 ti.init(arch=ti.cpu, enable_fallback=False, fast_math=False)
 x, t, q = example()

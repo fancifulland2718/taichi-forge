@@ -16,7 +16,7 @@ Storage description 不承诺每个 consumer 都能执行所有 layout。每个 
 
 | 入口 | 用途 | Copy 策略 |
 | --- | --- | --- |
-| `ti.experimental.ndarray_view(source, slices=..., access="readwrite")` | 通过 ndarray kernel ABI 查看合格的 Forge Ndarray 或 root-dense Field storage。 | 严格 zero-copy；layout 不支持时失败。 |
+| `ti.ndarray_view(source, slices=..., access="readwrite")` | 通过 ndarray kernel ABI 查看合格的 Forge Ndarray 或 root-dense Field storage。 | 严格 zero-copy；layout 不支持时失败。 |
 | `ti.interop.from_external(source, ...)` | CPU 和 CUDA 适配 DLPack 张量，Vulkan 适配已打开共享会话中的 Torch 别名。 | 严格零复制。 |
 | `ti.interop.from_dlpack(source, element_shape=(), access="readwrite", copy=False)` | 受管 DLPack import 的兼容名称。 | 与 `from_external()` 相同的严格合同；拒绝 `copy=True` 和跨设备 materialization。 |
 | `ti.interop.import_external_allocation("vulkan_cuda", memory_handle, ...)` | 把 Vulkan 导出的 memory 与 binary semaphore 导入 CUDA runtime。 | 严格 zero-copy；没有 staging fallback。 |

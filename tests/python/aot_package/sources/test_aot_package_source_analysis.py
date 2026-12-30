@@ -214,9 +214,9 @@ class Model:
     decoded = []
     thaw = _package_capture_cache.thaw
 
-    def track(facts, *args):
+    def track(facts, *args, **kwargs):
         decoded.append(facts["maps"]["static"])
-        return thaw(facts, *args)
+        return thaw(facts, *args, **kwargs)
 
     monkeypatch.setattr(_package_capture_cache, "thaw", track)
     for mode in ("indexed", "permissive", "legacy"):

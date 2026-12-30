@@ -10,9 +10,14 @@ from ._mesh.native import mesh_local as mesh_local
 from ._mesh.native import mesh_patch_idx as mesh_patch_idx
 
 if _TYPE_CHECKING:
+    from . import camera as camera
     from . import curve as curve
+    from . import shell as shell
+    from . import sliding as sliding
     from . import experimental as experimental
     from ._api import *
+    from ._collision.convex_bounds import convex_distance_bounds as convex_distance_bounds
+    from ._material.world_surface import SphereBlocks as SphereBlocks, WorldSurface as WorldSurface
 
 
 def _load_export(name):
@@ -20,12 +25,16 @@ def _load_export(name):
     # Keep the native types importable without evaluating device decorators.
     from importlib import import_module
 
-    if name == "curve":
-        return import_module(".curve", __name__)
-    if name == "experimental":
-        return import_module(".experimental", __name__)
+    if name in ("camera", "curve", "experimental", "shell", "sliding"):
+        return import_module("." + name, __name__)
     if name in __all__:
-        value = getattr(import_module("._api", __name__), name)
+        # Keep single-surface queries independent of the world and convex kernels.
+        module = "._api"
+        if name in ("SphereBlocks", "WorldSurface"):
+            module = "._material.world_surface"
+        elif name == "convex_distance_bounds":
+            module = "._collision.convex_bounds"
+        value = getattr(import_module(module, __name__), name)
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -52,15 +61,20 @@ __all__ = [
     "MeshMetadata",
     "mesh_local",
     "mesh_patch_idx",
+    "SphereBlocks",
     "SurfaceData",
     "SurfaceTopology",
+    "Tri3",
     "TriangleBinding",
+    "WorldSurface",
     "bind_triangles",
     "brown_conrady",
+    "camera",
     "closest_point_segment",
     "closest_point_triangle",
     "closest_segment_box",
     "closest_segments",
+    "convex_distance_bounds",
     "curve",
     "cylinder_path",
     "device_grid_interpolation",
@@ -101,6 +115,8 @@ __all__ = [
     "sdf_cylinder",
     "sdf_sphere",
     "segment_box_interval",
+    "shell",
+    "sliding",
     "surface_box",
     "surface_capsule",
     "surface_cylinder",

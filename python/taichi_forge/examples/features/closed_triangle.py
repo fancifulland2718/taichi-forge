@@ -6,7 +6,7 @@ the returned weights can depend on corner order even for the same point.
 
 import taichi_forge as ti
 from taichi_forge.geometry._queries.triangle_feature import TriangleWitness, triangle_feature, triangle_witness
-from taichi_forge.geometry.experimental import sliding
+from taichi_forge.geometry import sliding
 
 
 @ti.func

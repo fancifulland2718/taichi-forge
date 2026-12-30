@@ -59,7 +59,7 @@ graph.run({"state": state})
 ```
 
 同一 runtime slot 也接受兼容的 `ti.ndarray` 或显式
-`ti.experimental.ndarray_view(field, slices=...)`。dtype、logical ndim 与
+`ti.ndarray_view(field, slices=...)`。dtype、logical ndim 与
 vector/matrix element shape 必须与 symbolic argument 精确一致。经过资格验证的正步长
 padded field 与保持 rank 的 subview 会 direct binding；sparse、负 stride、broadcast、
 overlap 或其它不支持的 layout 会明确失败，不创建 shadow ndarray，也不执行隐式 staging。

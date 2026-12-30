@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import taichi_forge as ti
 from taichi_forge.geometry._core.capabilities import has_f64, has_i64
-from taichi_forge.geometry.experimental import convex_distance_bounds
+from taichi_forge.geometry import convex_distance_bounds
 
 from tests import test_utils
 

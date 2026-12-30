@@ -27,7 +27,9 @@ def test_numerics_and_geometry_exports():
     assert ti.geometry.cylinder_path is geo.cylinder_path
     for name in ("hinge", "hinge_jvp", "hinge_vjp"):
         assert getattr(ti.geometry, name) is getattr(geo.shell, name)
-    for name in ("HingeTable", "Tri3", "WorldSurface", "SphereBlocks", "unproject"):
+    for name in geo.__all__:
+        assert getattr(ti.geometry, name) is getattr(geo, name)
+    for name in ("HingeTable", "unproject"):
         assert not hasattr(ti.geometry, name)
     for name in (
         "BoxIndex", "GridRays", "MaterialRows", "RadiusIndex", "TriangleBinding", "bind_triangles",

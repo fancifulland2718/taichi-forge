@@ -255,7 +255,7 @@ domain.close()  # 冷阶段，排空并退休资源
 控制缓冲区和声明的私有工作区；共享应用 ndarray 和 Field 仍需精确依赖。
 
 CUDA 当前覆盖 scalar/tensor JIT ndarray、live dense Field/ndarray 的紧凑 AOS
-`ti.experimental.ndarray_view()` 范围、隐式 dense Field 访问、普通与 masked 控制及
+`ti.ndarray_view()` 范围、隐式 dense Field 访问、普通与 masked 控制及
 选定的 CUDA 并行区域。ndarray 的已有 `.grad` 同时借用，支持显式反向内核；不参与
 自动 Tape/FwdMode，初始化/提交会排斥该上下文及其并发进入过程。源 Graph 的 `close()`
 不会关闭已准备实例，Field 树销毁或 Program reset 则先退休相关实例再释放代码/存储。

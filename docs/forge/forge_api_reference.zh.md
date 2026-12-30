@@ -9,6 +9,10 @@
 > 安装 0.7.3 时，14 个通用算法仍使用 `ti.algorithms.experimental_*`，求解执行对象使用
 > `ti.linalg.experimental`。当前源码也保留这些导入路径。
 
+> 当前源码支持 `ti.ndarray_view` 和 `ti.ResourceScope`。使用 0.7.3 时请写
+> `ti.experimental.ndarray_view` 和 `ti.experimental.ResourceScope`。原路径继续可用。
+> 视图借用已有存储。定义式 AOT 包的 Host 调用只接受整块存储，不能传入切片参数。
+
 ## 导航
 
 | 需求 | 章节/指南 |
@@ -16,7 +20,7 @@
 | 基础 AMD GPU 后端（`ti.amdgpu`） | [ROCm/HIP 配置与限制](rocm_backend.zh.md) |
 | hardware、texture、ray、graphics | [顶层 API](#taichi_forge-顶层-api)、[provider 配置](external_hardware_providers.zh.md) |
 | runtime 诊断 | [Runtime](#taichi_forgeruntime)、[执行诊断](execution_diagnostics.zh.md) |
-| `ti.geometry` | [曲线与向量微分](geometry_integration.md#discrete-curves)、[二面角和主伸长](geometry_integration.md#local-geometry)、[实验接口](geometry_experimental.zh.md) |
+| `ti.geometry` | [曲线与向量微分](geometry_integration.md#discrete-curves)、[二面角和主伸长](geometry_integration.md#local-geometry)、[迁移与使用边界](geometry_experimental.zh.md) |
 | sort、scan、reduce、prepared plan | [Algorithms](#taichi_forgealgorithms)、[使用指南](native_algorithms.zh.md) |
 | Graph 构建、控制与完成 | [Graph 执行指南](graph_runtime_optimization.zh.md) |
 | recipe 搜索、报告、续跑与恢复 | [接入指南](graph_recipe_integration.zh.md) |
@@ -191,7 +195,7 @@ vendor runtime 就自动成为默认 provider。
 `GraphBuilder.append_native(recording, admission="auto")` 加入 root Graph。
 
 当前支持 runtime-owned Vulkan `ti.ndarray`、规范 dense field，以及 program-owned、
-紧凑连续的 `ti.experimental.ndarray_view`。byte offset 相对于传入 view；同一 allocation
+紧凑连续的 `ti.ndarray_view`。byte offset 相对于传入 view；同一 allocation
 内不相交的区间可以复制，重叠复制与非连续 view 明确拒绝，不隐式 packing 或 field→ndarray
 复制。`graph.bind()` 只准备固定 command packet，不执行命令；布局和范围在这里验证，
 不进入已资格化的重复执行。Tree 销毁或 runtime reset 使旧绑定失效，原位更新内容不需要重新绑定。
@@ -280,7 +284,7 @@ upload = ti.hardware.image.VulkanBufferToImageRecording(
 builder = ti.graph.GraphBuilder()
 builder.append_native(upload, admission="auto")
 graph = builder.compile()
-bindings = graph.bind({"pixels": ti.experimental.ndarray_view(pixels), "image": image})
+bindings = graph.bind({"pixels": ti.ndarray_view(pixels), "image": image})
 graph.run(bindings)  # 读取设备端当前内容，不等待 host。
 # pixels 原位更新后可以继续复用 bindings；结束后关闭 graph。
 ```
@@ -1737,7 +1741,14 @@ ABI 不兼容只让该 plan 失败，不会禁用 CUDA backend。Forge 不捆绑
 in-place、逐轴独立任意 stride、callback、LTO、multi-GPU、kernel 调用与 AOT
 serialization 仍不支持。
 
-### `ti.experimental.ndarray_view(source, *, slices=None, access="readwrite")`
+### `ti.ResourceScope(owner, *, builder=None, initialization="consumer_explicit")`
+
+在已有对象上声明字段和配置。通过作用域赋值会把字段写回同一个对象。
+例如，在构造函数中先给 `self.n` 赋值，再写 `scope = ti.ResourceScope(self)`
+和 `scope.x = scope.field(ti.f32, shape=scope.dim("n"))`。
+Host 支持的语法和绑定限制见 [AOT 资源声明](package_aot.zh.md#资源声明与存储视图)。
+
+### `ti.ndarray_view(obj, *, slices=None, access="readwrite")`
 
 为经过资格验证的 Forge `Ndarray`、`DenseNdarrayView` 或 root-dense field 创建显式、
 non-owning、zero-copy 的 dense storage view。`slices` 可选地为每个 logical index axis
@@ -1756,7 +1767,7 @@ offset/stride metadata。symbolic Graph ndarray 使用 runtime-affine specializa
 compiled Graph 可安全绑定两种合格 layout。
 
 完整 layout matrix、生命周期、Graph 路径与示例见
-[实验性 Dense Storage 零拷贝视图](storage_views.zh.md)。
+[Dense Storage 零拷贝视图](storage_views.zh.md)。
 
 ### `ti.interop.from_dlpack(source, *, element_shape=(), access="readwrite", copy=False)`
 
@@ -3525,7 +3536,7 @@ graph.run({"slot": 3})
 - 闭包引用或通过 `template_args` 绑定的 Field 是 definition-time binding。其内容可在
   不同 `run()` 之间变化，但该静态 Field 不出现在 runtime 参数字典中；
 - JIT Graph 的 `ArgKind.NDARRAY` runtime slot 接受兼容 `ti.ndarray`、canonical compact
-  dense scalar/vector/matrix Field 或显式 `ti.experimental.ndarray_view()`。Graph 自动生成
+  dense scalar/vector/matrix Field 或显式 `ti.ndarray_view()`。Graph 自动生成
   runtime storage argument；dtype、ndim、element shape 与 layout 不匹配会明确失败，不复制
   或隐式 staging。AOT Graph 当前仍要求 owning Ndarray；
 - dense Field dependency 以 SNodeTree id + generation 跟踪；销毁被引用 tree 会使 Graph
@@ -6640,7 +6651,7 @@ shaderFloat64 和 shaderInt64，导出时声明这两项能力，无需双精度
 
 位置：SNode 和 FieldsBuilder API。
 
-实验性固定容量 hash SNode 布局。
+固定容量 hash SNode 布局。
 
 ```python
 x = ti.field(dtype=ti.f32)

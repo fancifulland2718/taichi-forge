@@ -1,9 +1,13 @@
-# 实验性 Dense Storage 零拷贝视图
+# Dense Storage 零拷贝视图
 
 > 适用范围：当前源码文档。请按安装版本核对[版本与安装说明](index.zh.md#版本与安装)。
 
 Taichi Forge 可以把经过资格验证、由 runtime 持有的 dense storage 直接接入现有
-`ti.types.ndarray(...)` kernel ABI，不分配第二份 buffer。该入口是显式的实验性 API：
+`ti.types.ndarray(...)` kernel ABI，不分配第二份 buffer。使用 `ti.ndarray_view` 显式创建视图。
+
+> 当前源码支持 `ti.ndarray_view` 和 `ti.ResourceScope`。使用 0.7.3 时请写
+> `ti.experimental.ndarray_view` 和 `ti.experimental.ResourceScope`。原路径继续可用。
+> 视图借用已有存储。定义式 AOT 包的 Host 调用只接受整块存储，不能传入切片参数。
 
 ```python
 import taichi_forge as ti
@@ -11,7 +15,7 @@ import taichi_forge as ti
 ti.init(arch=ti.cuda)
 
 positions = ti.Vector.field(3, dtype=ti.f32, shape=4096)
-positions_view = ti.experimental.ndarray_view(positions)
+positions_view = ti.ndarray_view(positions)
 
 
 @ti.kernel
@@ -30,7 +34,7 @@ view 创建和提交不会执行 pack、copy，也不会分配临时 storage。k
 ## API
 
 ```text
-ti.experimental.ndarray_view(
+ti.ndarray_view(
     source,
     *,
     slices=None,
@@ -48,7 +52,7 @@ Python `slice`；rank-1 source 也可直接传入单个 `slice`。边界遵循 P
 
 ```python
 particles = ti.Vector.field(3, dtype=ti.f32, shape=8192)
-even_particles = ti.experimental.ndarray_view(
+even_particles = ti.ndarray_view(
     particles,
     slices=slice(0, None, 2),
 )

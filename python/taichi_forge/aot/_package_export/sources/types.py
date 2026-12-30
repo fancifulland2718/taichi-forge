@@ -43,6 +43,14 @@ def resolve_scalar_dtype_policy(policy, namespace, module, *, owner_dtype=None, 
     }
 
 
+# Both spellings lower to the original roles. These are producer-only
+# constructors, not objects the standalone Host needs to import.
+RESOURCE_ROLES = {
+    "ResourceScope": "experimental.ResourceScope",
+    "ndarray_view": "experimental.ndarray_view",
+}
+
+
 def qualified_kind(node, kind):
     if getattr(node, "_package_role", None) is not None:
         return node._package_role
@@ -53,7 +61,7 @@ def qualified_kind(node, kind):
         parent = qualified_kind(node.value, kind)
         if parent is not None:
             result = parent + "." + node.attr
-    return result
+    return RESOURCE_ROLES.get(result, result)
 
 
 def normalize_tensor_arrays(tree, kind, scalar_types):

@@ -1,3 +1,5 @@
+"""Compatibility imports for public resource and language APIs."""
+
 import warnings
 
 from taichi_forge.lang._storage_view import ndarray_view

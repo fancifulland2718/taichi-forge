@@ -2,7 +2,7 @@
 
 import numpy as np
 import taichi_forge as ti
-from taichi_forge.geometry import experimental as geo
+from taichi_forge import geometry as geo
 
 
 def replay():

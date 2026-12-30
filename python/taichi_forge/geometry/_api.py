@@ -13,7 +13,7 @@ from ._differential.hinge import hinge_vjp as hinge_vjp
 from ._differential.perspective import perspective as perspective
 from ._differential.perspective import perspective_jvp as perspective_jvp
 from ._differential.perspective import perspective_vjp as perspective_vjp
-from ._differential.tri3 import principal_stretches as principal_stretches
+from ._differential.tri3 import Tri3 as Tri3, principal_stretches as principal_stretches
 from ._index.morton import morton30 as morton30
 from ._index.morton import morton30_numpy as morton30_numpy
 from ._index.box_index import BoxIndex as BoxIndex

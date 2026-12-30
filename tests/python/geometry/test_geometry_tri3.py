@@ -1,8 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry import SurfaceData
-from taichi_forge.geometry._differential.tri3 import Tri3
+from taichi_forge.geometry import SurfaceData, Tri3
 
 from tests import test_utils
 from tests.python.geometry.test_geometry import ARCHS
@@ -243,3 +242,26 @@ def test_split_corners_are_not_physical_nodes():
     assert len(np.unique(rows[where, 1])) == 2
     assert abs(np.prod(corners.normals.to_numpy()[where], axis=0).sum()) < 1.0e-6
     np.testing.assert_allclose(a.out.to_numpy()[perm[0]], [0.0, 2.0**-0.5, 2.0**-0.5], atol=2.0e-7)
+
+
+@test_utils.test(arch=ARCHS, fast_math=False)
+def test_projection_lifetime():
+    mesh = ti.Mesh(np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], "f"), np.array([[0, 1, 2]]))
+    x = mesh.positions
+    view = Tri3(mesh.faces, x, x)
+    values, mask = field([2]), field([1], ti.i32)
+    for step in range(3):
+        assert not view.projection_current
+        with pytest.raises(RuntimeError, match="project"):
+            _ = view.projection
+        values[0] = 2 + step
+        view.project(values, mask)
+        assert view.projection_current
+        value, mass, normal = view.projection
+        assert value is view.value and mass is view.mass and normal is view.out
+        np.testing.assert_array_equal(value.to_numpy(), np.full(3, 2 + step))
+        if step == 0:
+            x[2] = [0.0, 2.0, 0.0]
+            view.update(x)
+        elif step == 1:
+            view.rebase(x, x)

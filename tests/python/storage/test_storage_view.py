@@ -767,7 +767,7 @@ def test_positive_multiaxis_affine_view_matches_ordinary_and_graph_addressing():
     write(base, 0.0)
     np.testing.assert_array_equal(base.to_numpy(), np.arange(7)[:, None] * 10 + np.arange(8))
     base.from_numpy(initial)
-    view = ti.experimental.ndarray_view(
+    view = ti.ndarray_view(
         base,
         slices=(slice(1, 7, 2), slice(2, 8, 3)),
     )
@@ -790,8 +790,12 @@ def test_positive_multiaxis_affine_view_matches_ordinary_and_graph_addressing():
     graph_builder.dispatch(increment, symbolic_values)
     graph = graph_builder.compile()
     graph.execution_stats()
-    for _ in range(9):
+    for _ in range(8):
         graph.run({"values": view, "bias": 100.0})
+    # Make a completed recording available before checking replay. Without
+    # this boundary the ninth asynchronous submission can still be recording.
+    ti.sync()
+    graph.run({"values": view, "bias": 100.0})
     expected[np.ix_([1, 3, 5], [2, 5])] = np.array([[101.0, 102.0], [111.0, 112.0], [121.0, 122.0]], dtype=np.float32)
     np.testing.assert_array_equal(base.to_numpy(), expected)
 
@@ -863,3 +867,10 @@ def test_affine_view_composition_and_a1_exclusions():
         ti.experimental.ndarray_view(base, slices=(1, slice(None)))
     with pytest.raises(ValueError, match="exactly 2"):
         ti.experimental.ndarray_view(base, slices=(slice(None),))
+
+
+def test_resource_compatibility_imports():
+    from taichi_forge import ResourceScope, ndarray_view
+
+    assert ResourceScope is ti.experimental.ResourceScope
+    assert ndarray_view is ti.experimental.ndarray_view

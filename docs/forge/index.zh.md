@@ -39,7 +39,7 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 
 | 任务 | 文档 |
 | --- | --- |
-| 计算曲线与曲面微分，查询网格 | [几何接口指南](geometry_integration.md)、[实验接口边界](geometry_experimental.zh.md) |
+| 计算曲线与曲面微分，查询网格 | [几何接口指南](geometry_integration.md)、[迁移与使用边界](geometry_experimental.zh.md) |
 | 共享四面体拓扑并查询边界最近点 | [固定拓扑几何查询](geometry.zh.md) |
 | 执行 kernel 并复用 Graph | [快速开始](quickstart.zh.md) |
 | 理解分支变量合并规则 | [语言语义](language_semantics.zh.md) |

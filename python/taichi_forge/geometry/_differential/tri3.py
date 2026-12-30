@@ -1,4 +1,4 @@
-"""Local surface stretches and the experimental fixed-layout Tri3 view."""
+"""Local surface stretches and the fixed-layout Tri3 view."""
 
 import taichi_forge as ti
 
@@ -88,7 +88,9 @@ class Tri3:
 
     Rebuild this view for a different surface or mapping. Call rebase for
     reference edits, update after position writes, and project after either
-    before consuming display data. Differential operators run inside kernels.
+    before consuming display data. Use projection for checked host access.
+    Previously acquired field references and the raw value, mass and out
+    attributes remain reusable buffers. Differential operators run inside kernels.
     """
 
     def __init__(self, surface, rest, x):
@@ -134,14 +136,31 @@ class Tri3:
             s = principal_stretches(deformation)
             self.stretch[i] = ti.Vector([s.maximum, s.minimum])
 
+    @property
+    def projection_current(self):
+        """Whether project ran since the latest update or rebase.
+
+        This host-side flag does not track external edits to borrowed fields.
+        """
+        return self._projection_current
+
+    @property
+    def projection(self):
+        """Return the current value, mass and normal fields without copying."""
+        if not self._projection_current:
+            raise RuntimeError("Call project() after the latest update() or rebase()")
+        return self.value, self.mass, self.out
+
     def rebase(self, rest, x):
         _check(rest, self.n)
         _check(x, self.n)
+        self._projection_current = False
         self._prepare(rest)
         self._update(x)
 
     def update(self, x):
         _check(x, self.n)
+        self._projection_current = False
         self._update(x)
 
     @ti.func
@@ -232,4 +251,6 @@ class Tri3:
                 raise ValueError("expected matching scalar face Fields")
             if a is self.mass or a is self.value:
                 raise ValueError("aliased projection")
+        self._projection_current = False
         self._project(values, mask, modes[mode])
+        self._projection_current = True

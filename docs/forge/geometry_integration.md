@@ -17,18 +17,17 @@ table and regression notes](legacy_geometry_api.md).
 | `ti.geometry` | Mesh, surface data, queries, grid sampling, fixed supports, perspective correction, forward lens mapping and fixed-side cylinder paths |
 | `ti.geometry.curve` | [Ordered 3D segments, turns and vector differentials](#discrete-curves) |
 | `ti.geometry.hinge`, `dihedral_angle`, `principal_stretches` | [Local signed angles and surface stretches](#local-geometry) |
-| `ti.geometry.experimental` | Opt-in inverse camera, face helpers, hinge topology, Tri3 caches, sliding and world APIs |
+| `ti.geometry.camera`, `shell`, `sliding` | Calibrated local inversion, oriented face topology and conditional derivatives |
+| `ti.geometry.Tri3`, `WorldSurface`, `SphereBlocks` | Surface snapshots, versioned hits and blocked f32 queries |
+| `ti.geometry.convex_distance_bounds` | Distance bounds between two convex hulls at fixed poses |
 
-The experimental namespace loads on first access. Import it in Python
-scope before capturing a kernel that uses it. Its nested modules expose
-their supported names via `__all__`. For example, use
-`from taichi_forge.geometry.experimental import camera`. No caller needs
-to import the module that implements camera projections.
+Import the lazy modules in Python scope before kernel capture, for example
+`from taichi_forge.geometry import camera, shell, sliding`. The previous
+`ti.geometry.experimental` paths remain available.
 
 ## Stable device functions
 
-Use these functions directly under `ti.geometry`. Code from development
-snapshots should replace the old experimental imports.
+Use these functions directly under `ti.geometry`.
 
 | Group | Stable names | Contract |
 | --- | --- | --- |
@@ -307,18 +306,21 @@ The [array benchmark](../../benchmarks/geometry_turn.py) measures forward produc
 Graph replay. The [curve tests](../../tests/python/geometry/test_geometry_turning_angle.py)
 reuse segments on a nonuniform spatial curve, including a reversible invalid edge.
 
-## Experimental geometry inventory
+<a id="experimental-geometry-inventory"></a>
+## Geometry compatibility and limits
 
-`from taichi_forge.geometry import experimental as g` still has seven
-entries. For compatibility `g.cylinder_path`, `g.camera.distort` and
-`g.camera.project` reference the stable functions above.
-See the [per-interface assessment and reproductions (Chinese)](geometry_experimental.zh.md).
+The eight imports under `ti.geometry.experimental` also exist under
+`ti.geometry`. Both paths use the same implementations.
+See the [migration notes and reproductions (Chinese)](geometry_experimental.zh.md).
 
-| Group | Exported names | Decision before stabilizing |
-| --- | --- | --- |
-| World views | `WorldSurface`, `SphereBlocks` | Separate snapshot publication and stale-hit rejection from the f32 block reduction and its capacity. |
-| Camera | `camera.unproject` | Local convergence alone cannot certify a unique inverse. |
-| Surface derivatives | `sliding`, `shell.HingeTable`, `Tri3` | The topology table, cached views and selected-feature derivatives remain experimental. The local hinge functions also have stable imports above. |
+| Entry | Contract |
+| --- | --- |
+| `WorldSurface`, `SphereBlocks` | Publish after writes using one writer per world. Rebuild the view and dependent tables after epoch exhaustion. Run the f32 block preparation after pose or center changes and include it in timings. |
+| `camera.unproject` | The caller certifies injectivity over the calibration disc. A small local residual cannot certify uniqueness. |
+| `shell.HingeTable`, `sliding` | Check topology and branch-specific status. Differential results apply to the selected feature and version only. |
+| `Tri3` | Call `project` after `update` or `rebase`. Check `projection_current` on the host or unpack `value, mass, normal = view.projection`. The latter rejects stale data. Raw fields remain reusable buffers. Notify the view after writing borrowed positions. |
+| `convex_distance_bounds` | Requires native f64 and `fast_math=False`. An unresolved interval cannot prove separation. |
+| `cylinder_path` | The caller selects the winding side and supplies endpoints strictly outside the cylinder. |
 
 For earlier development snapshots use the stable
 projection precision keyword in place of separate f64 names, read grid
@@ -542,7 +544,7 @@ solid / acd / compound_exact directly dropped from 25 / 20 / 18 to
 any scope, including lazy imports. The remaining edges use actual
 solid, partition or refinement operations. Import internal helpers from
 their defining module inside Forge. External callers can use the
-documented experimental namespace without depending on private paths.
+documented geometry namespace without depending on private paths.
 
 The APIs here are Python source changes. Install or select a matching
 development package before use. After source edits restart the process

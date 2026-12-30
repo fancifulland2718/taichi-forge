@@ -1,6 +1,6 @@
 # Linear point–triangle sweeps
 
-This experimental [example](../python/taichi_forge/examples/features/linear_contact.py)
+This [example](../python/taichi_forge/examples/features/linear_contact.py)
 tests one moving point against three moving vertices. All four paths are
 linear on the closed time interval [0, 1]. The caller provides the pairs.
 There is no mesh mutation, candidate generation or response step.

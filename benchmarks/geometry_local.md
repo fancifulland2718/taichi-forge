@@ -1,4 +1,4 @@
-# Local analytic queries (experimental)
+# Local analytic queries
 
 Run `python python/taichi_forge/examples/features/analytic_contact.py cuda` with a matching Forge installation. The example animates a batch of capsules, tests the swept axis against a fixture, and evaluates a probe distance and first visible depth from the same resident parameters. Replace `cuda` with `cpu` or `vulkan`. A caller can dispatch the same kernels directly or through a graph.
 

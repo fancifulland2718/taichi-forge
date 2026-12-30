@@ -79,7 +79,7 @@ would require its own couple.
 
 For fully covered observations use `ti.geometry.MaterialRows.from_fields(table, x, v, out)`
 with physical fields, or `MaterialRows.from_binding(view, table, capacity=...)`
-for an experimental WorldSurface. Upload f32 impulses with `refresh(loads)`.
+for a WorldSurface. Upload f32 impulses with `refresh(loads)`.
 The world path needs another refresh after each pose publication. Both paths
 reuse the bound weights in f32. Quantization and atomic reduction order can
 differ from the NumPy path. No per-frame BVH rebuild is needed.

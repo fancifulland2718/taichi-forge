@@ -40,7 +40,7 @@ Check the support tables for [primitives](native_algorithms.en.md) and
 | Task | Start here |
 | --- | --- |
 | Run a kernel and reuse a Graph | [Quick start](quickstart.en.md) |
-| Compute curve and surface derivatives or query a mesh | [Geometry guide](geometry_integration.md), [experimental interfaces](geometry_integration.md#experimental-geometry-inventory) |
+| Compute curve and surface derivatives or query a mesh | [Geometry guide](geometry_integration.md), [compatibility and limits](geometry_integration.md#geometry-compatibility-and-limits) |
 | Understand branch variable merging | [Language semantics](language_semantics.en.md) |
 | Migrate Python ndarray annotations and NumPy inputs | [Array compatibility](python_array_migration.en.md) |
 | Track public Python API findings and individual fixes | [Issue inventory (Chinese)](python_api_issue_inventory.md) |

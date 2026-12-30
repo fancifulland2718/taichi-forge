@@ -346,7 +346,7 @@ independent arguments, control buffers and declared private workspace. Shared
 application ndarrays and Fields still require exact dependencies.
 
 The CUDA scope includes scalar/tensor JIT ndarrays, compact AOS
-`ti.experimental.ndarray_view()` ranges over live dense Fields/ndarrays,
+`ti.ndarray_view()` ranges over live dense Fields/ndarrays,
 implicit dense Field access, ordinary and masked control, and selected CUDA parallel regions.
 Existing ndarray `.grad` storage is borrowed for explicit adjoint kernels.
 Automatic Tape/FwdMode is not supported; initialization/submission rejects that

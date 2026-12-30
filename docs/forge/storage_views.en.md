@@ -1,10 +1,15 @@
-# Experimental Zero-Copy Dense Storage Views
+# Zero-Copy Dense Storage Views
 
 > Scope: current source documentation. Check [version and installation guidance](index.en.md#versions-and-installation) for your installed release.
 
 Taichi Forge can expose qualified runtime-owned dense storage through the
 existing `ti.types.ndarray(...)` kernel ABI without allocating a second
-buffer. The API is explicit and experimental:
+buffer. Create a view explicitly with `ti.ndarray_view`.
+
+> Current source supports `ti.ndarray_view` and `ti.ResourceScope`. On 0.7.3
+> use `ti.experimental.ndarray_view` and `ti.experimental.ResourceScope`.
+> These aliases remain available. Views borrow storage. Definition-based
+> AOT package host code accepts whole-storage views only, without slices.
 
 ```python
 import taichi_forge as ti
@@ -12,7 +17,7 @@ import taichi_forge as ti
 ti.init(arch=ti.cuda)
 
 positions = ti.Vector.field(3, dtype=ti.f32, shape=4096)
-positions_view = ti.experimental.ndarray_view(positions)
+positions_view = ti.ndarray_view(positions)
 
 
 @ti.kernel
@@ -32,7 +37,7 @@ backend synchronization rules still apply.
 ## API
 
 ```text
-ti.experimental.ndarray_view(
+ti.ndarray_view(
     source,
     *,
     slices=None,
@@ -51,7 +56,7 @@ combines offsets and strides without allocating or copying:
 
 ```python
 particles = ti.Vector.field(3, dtype=ti.f32, shape=8192)
-even_particles = ti.experimental.ndarray_view(
+even_particles = ti.ndarray_view(
     particles,
     slices=slice(0, None, 2),
 )

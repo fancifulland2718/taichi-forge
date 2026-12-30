@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 import taichi_forge as ti
-from taichi_forge.geometry._differential.hinge import BOUNDARY, COLLAPSED, NONMANIFOLD, OK, SINGULAR, WINDING, HingeTable, face, face_jvp, face_vjp, hinge, hinge_jvp, scatter_hinge
+from taichi_forge.geometry.shell import BOUNDARY, COLLAPSED, NONMANIFOLD, OK, SINGULAR, WINDING, HingeTable, face, face_jvp, face_vjp, hinge, hinge_jvp, scatter_hinge
 from taichi_forge.geometry import SurfaceData
 
 from tests import test_utils
