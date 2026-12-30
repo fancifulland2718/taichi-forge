@@ -2984,6 +2984,8 @@ capabilities in `ti.aot.Module(caps=...)` at export.
 Only the first m indices are checked. Each must satisfy `0 <= order[j] < n`.
 Indices may repeat or arrive out of order and m may exceed n. After validation,
 each column writes `out[j] = src[order[j]]` and zeroes the remaining tail.
+CUDA and Vulkan may check indices in parallel. CPU gathers may adjust the
+worker count based on output column size.
 Inputs are preserved. Keep bindings alive and inputs stable through completion.
 
 | `status[0]` | Meaning | Output state | Output columns |
@@ -3047,9 +3049,9 @@ Zero targets require zero contributions. Failure preserves upstream state.
 Publish valid inputs to recover on the same binding. Match the element shape and scalar type
 (i32, u32, i64, u64, f32 or f64) within each pair. One device thread per column
 adds contributions in input order without atomics. All integer partial sums
-must fit the dtype. Status does not detect arithmetic overflow. Validation
-and per-column sums are serial. Large-batch throughput is unmeasured. Floating
-addition uses the column precision. For long sequences or cancellation,
+must fit the dtype. Status does not detect arithmetic overflow. CUDA and Vulkan
+may check indices and initialize outputs in parallel. Each column retains
+its input order. Floating addition uses the column precision. For long sequences or cancellation,
 scale the error tolerance with the number and absolute sum of terms.
 Vulkan 64-bit storage requires shaderInt64. Declare it and, for f64, also
 shaderFloat64 when exporting.

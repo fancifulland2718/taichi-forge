@@ -11,12 +11,16 @@ def prepare_gather(sources, indices, outputs, output_extent, status, source_exte
         sources, indices, outputs, output_extent, status, source_extent, index_extent, scatter_op=None
     )
     for i, src in enumerate(sources):
-        dispatches.append((_copy_kernel(src.element_type), (f"src{i}", "indices", f"dst{i}", "output_state")))
+        # Avoid waking the whole CPU pool for small columns, but leave
+        # bandwidth-heavy gathers on the default schedule.
+        small_cpu = ti.cfg.arch == ti.cpu and output_extent.capacity * src._get_element_size() <= (1 << 20)
+        args = (f"src{i}", "indices", f"dst{i}", "output_state")
+        dispatches.append((_copy_kernel(src.element_type, small_cpu), args))
     return dispatches, arrays
 
 
 @lru_cache(maxsize=128)
-def _copy_kernel(dtype):
+def _copy_kernel(dtype, small_cpu):
     zero = record_zero(dtype)
 
     @ti.kernel
@@ -26,6 +30,8 @@ def _copy_kernel(dtype):
         output: ti.types.ndarray(dtype, 1),
         output_state: ti.types.ndarray(ti.i32, 1),
     ):
+        if ti.static(small_cpu):
+            ti.loop_config(parallelize=4)
         for j in output:
             if j < ti.device_extent_count(output_state):
                 output[j] = source[indices[j]]

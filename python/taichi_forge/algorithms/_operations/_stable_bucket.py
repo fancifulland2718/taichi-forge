@@ -74,6 +74,8 @@ def bucket_kernel(capacity, groups, bounded):
         indices: ti.types.ndarray(ti.i32, 1),
         output_state: ti.types.ndarray(ti.i32, 1),
     ):
+        if ti.static(ti.cfg.arch == ti.cpu):
+            ti.loop_config(serialize=True)
         for _ in range(1):
             build(keys, offsets, indices, output_state, capacity)
 
@@ -85,6 +87,8 @@ def bucket_kernel(capacity, groups, bounded):
         output_state: ti.types.ndarray(ti.i32, 1),
         input_state: ti.types.ndarray(ti.i32, 1),
     ):
+        if ti.static(ti.cfg.arch == ti.cpu):
+            ti.loop_config(serialize=True)
         for _ in range(1):
             raw = ti.device_extent_count(input_state)
             # Also bound a malformed external AOT count. Dropping an illegal

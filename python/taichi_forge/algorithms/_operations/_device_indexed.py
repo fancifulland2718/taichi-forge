@@ -62,7 +62,8 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
         if array.shape != (size,):
             raise ValueError(f"{operation} {name} must have length {size}")
 
-    dispatches = [(_validate_kernel(n, scatter), tuple(arrays))]
+    parallel = m >= 4096 and ti.cfg.arch in (ti.cuda, ti.vulkan)
+    dispatches = [(_validate_kernel(n, scatter, parallel), tuple(arrays))]
     for i, (src, dst) in enumerate(zip(sources, outputs)):
         for name, array, size in ((f"src{i}", src, src_size), (f"dst{i}", dst, dst_size)):
             if not isinstance(array, (ScalarNdarray, VectorNdarray, MatrixNdarray)) or len(array.shape) != 1:
@@ -93,27 +94,42 @@ def prepare_indexed(sources, indices, outputs, output_extent, status, domain, re
 
 
 @lru_cache(maxsize=128)
-def _validate_kernel(domain_capacity, scatter):
+def _validate_kernel(domain_capacity, scatter, parallel):
     vector = ti.types.ndarray(ti.i32, 1)
+
+    @ti.func
+    def header(domain_state: ti.template(), index_state: ti.template(), index_capacity):
+        n, m = ti.device_extent_count(domain_state), ti.device_extent_count(index_state)
+        invalid = (n < 0 or n > domain_capacity or m < 0 or m > index_capacity
+                   or ti.device_extent_overflowed(domain_state) or ti.device_extent_overflowed(index_state))
+        count = n if ti.static(scatter) else m
+        return n, m, count, invalid
 
     @ti.kernel
     def validate(indices: vector, domain_state: vector, index_state: vector, output_state: vector, status: vector):
         index_capacity = indices.shape[0]
         capacity = domain_capacity if ti.static(scatter) else index_capacity
-        for _ in range(1):
-            n, m = ti.device_extent_count(domain_state), ti.device_extent_count(index_state)
-            error = 0
-            if (n < 0 or n > domain_capacity or m < 0 or m > index_capacity
-                    or ti.device_extent_overflowed(domain_state) or ti.device_extent_overflowed(index_state)):
-                error = 1
-            else:
-                for j in range(m):
-                    if indices[j] < 0 or indices[j] >= n:
-                        error = 2
-                        break
-            # Publish once for all columns. A negative count produces [0, 1].
-            count = n if ti.static(scatter) else m
-            ti.device_extent_publish(output_state, capacity, count if error == 0 else -1)
-            status[0] = error
+        if ti.static(parallel):
+            # Invalid extents take priority. Only active indices are inspected,
+            # and publication waits for every worker before any column access.
+            n, m, count, invalid = header(domain_state, index_state, index_capacity)
+            status[0] = ti.cast(invalid, ti.i32)
+            for j in range(ti.select(invalid, 0, m)):
+                if indices[j] < 0 or indices[j] >= n:
+                    ti.atomic_or(status[0], 2)
+            ti.device_extent_publish(output_state, capacity, count if status[0] == 0 else -1)
+        else:
+            if ti.static(ti.cfg.arch == ti.cpu):
+                ti.loop_config(serialize=True)
+            for _ in range(1):
+                n, m, count, invalid = header(domain_state, index_state, index_capacity)
+                error = ti.cast(invalid, ti.i32)
+                if not invalid:
+                    for j in range(m):
+                        if indices[j] < 0 or indices[j] >= n:
+                            error = 2
+                            break
+                ti.device_extent_publish(output_state, capacity, count if error == 0 else -1)
+                status[0] = error
 
     return validate

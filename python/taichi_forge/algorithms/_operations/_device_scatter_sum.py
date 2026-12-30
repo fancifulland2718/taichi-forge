@@ -14,14 +14,16 @@ def _prepare_scatter(sources, indices, outputs, output_extent, status, contribut
     dispatches, arrays = prepare_indexed(
         sources, indices, outputs, output_extent, status, target_extent, contribution_extent, scatter_op=op
     )
+    # A separate initialization task only pays for itself on large targets.
+    parallel_clear = target_extent.capacity >= 16384 and ti.cfg.arch in (ti.cuda, ti.vulkan)
     for i, src in enumerate(sources):
         args = (f"src{i}", "indices", f"dst{i}", "contribution_state", "output_state")
-        dispatches.append((_scatter_kernel(src.element_type, op), args))
+        dispatches.append((_scatter_kernel(src.element_type, op, parallel_clear), args))
     return dispatches, arrays
 
 
 @lru_cache(maxsize=128)
-def _scatter_kernel(dtype, op):
+def _scatter_kernel(dtype, op, parallel_clear):
     from taichi_forge.graph._operators._reduction_ops import partition_identity, reduction_combiner
 
     zero = record_zero(dtype)
@@ -30,17 +32,26 @@ def _scatter_kernel(dtype, op):
     payload = ti.types.ndarray(dtype, 1)
     vector = ti.types.ndarray(ti.i32, 1)
 
+    @ti.func
+    def initialize(output: ti.template(), result: ti.template(), i):
+        if ti.static(op == "sum"):
+            output[i] = zero()
+        else:
+            # Empty targets receive the identity. Padding and failed frames are zero.
+            output[i] = initial() if i < ti.device_extent_count(result) else zero()
+
     @ti.kernel
     def scatter_column(values: payload, indices: vector, output: payload, records: vector, result: vector):
-        # A single writer preserves contribution order without requiring atomics.
-        for _ in range(1):
+        if ti.static(parallel_clear):
             for i in range(output.shape[0]):
-                if ti.static(op == "sum"):
-                    output[i] = zero()
-                else:
-                    # Active empty targets receive the identity. Padding and
-                    # failed frames are always zero, as in scatter sum.
-                    output[i] = initial() if i < ti.device_extent_count(result) else zero()
+                initialize(output, result, i)
+        # Duplicate targets still accumulate in input order.
+        if ti.static(ti.cfg.arch == ti.cpu):
+            ti.loop_config(serialize=True)
+        for _ in range(1):
+            if ti.static(not parallel_clear):
+                for i in range(output.shape[0]):
+                    initialize(output, result, i)
             if not ti.device_extent_overflowed(result):
                 for j in range(ti.device_extent_count(records)):
                     target = indices[j]
