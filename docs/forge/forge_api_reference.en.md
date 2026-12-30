@@ -2223,6 +2223,7 @@ as the provider-specific compatibility spelling, and
 ### `ti.interop.prepare_readback(sources, *, slots=3, delivery="latest")`
 
 Create a bounded stream for sampled CPU, CUDA or Vulkan observations.
+Use an integer `slots` from 1 to 256 (default 3).
 Use compact ndarrays, scalar/vector/matrix Fields or `(source, rows)` pairs
 with fixed positions in a one-dimensional source. Use the stream as a
 context manager. The optional zero-argument callback to `submit(before_capture=None)`

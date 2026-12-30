@@ -95,7 +95,7 @@ def test_latest_full_ring_never_waits_or_launches_a_gather(monkeypatch):
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False)
 def test_latest_readback_rejects_bad_bindings_and_reset():
     a = ti.ndarray(ti.i32, 4)
-    for slots in (True, 0, -1, 1.5):
+    for slots in (True, 0, -1, 1.5, 257, np.uint64(257)):
         with pytest.raises(ValueError, match="slots"):
             ti.interop.prepare_readback([a], slots=slots)
     for rows in ([-1], [4], [], [1.2], [True], [[1]], slice(1, 1)):

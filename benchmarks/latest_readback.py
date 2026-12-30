@@ -84,6 +84,8 @@ def main():
     args = parser.parse_args()
     if min(args.size, args.rows, args.slots, args.steps, args.rounds, args.poll_every, args.every) < 1:
         parser.error("all counts must be positive")
+    if args.slots > 256:
+        parser.error("slots must not exceed 256")
     if args.every > args.steps or args.size + args.steps > 2**24:
         parser.error("need at least one sample and exact f32 reference integers")
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, debug=False)

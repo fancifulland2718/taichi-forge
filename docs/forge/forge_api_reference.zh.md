@@ -1819,7 +1819,7 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 
 ### `ti.interop.prepare_readback(sources, *, slots=3, delivery="latest")`
 
-为 CPU、CUDA 或 Vulkan 创建有界读回流。接受紧凑 ndarray、标量、向量、矩阵 Field，
+为 CPU、CUDA 或 Vulkan 创建有界读回流。`slots` 为 1 至 256 的整数，默认值为 3。接受紧凑 ndarray、标量、向量、矩阵 Field，
 也可用 `(source, rows)` 固定选择一维来源的部分位置。建议用 `with` 管理生命周期。
 `submit(before_capture=None)` 仅在允许采集时才调用可选的无参回调。默认模式可以跳过采样，
 `poll()` 取走最新完成的 `ReadbackSnapshot(index, values)` 或返回 `None`。

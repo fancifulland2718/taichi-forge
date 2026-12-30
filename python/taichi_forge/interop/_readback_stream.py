@@ -137,9 +137,10 @@ def _source(spec, position, cpu_rows):
 def prepare_readback(sources, *, slots=3, delivery="latest"):
     """Prepare snapshots of ndarrays, Fields or (source, rows) pairs.
 
-    Rows are fixed zero-based 1-D positions or a slice. Submit on the producer
-    thread. The default "latest" allows skips. With "ordered", consume each
-    sample in order and handle BufferError before advancing the producer.
+    Allocate 1 to 256 slots (default 3). Rows are fixed zero-based 1-D
+    positions or a slice. Submit on the producer thread. The default "latest"
+    allows skips. With "ordered", consume each sample in order and handle
+    BufferError before advancing the producer.
     """
     runtime = impl.get_runtime()
     with runtime._graph_execution_runtime_lock:
@@ -153,8 +154,8 @@ class _ReadbackStream:
         if delivery not in ("latest", "ordered"):
             raise ValueError('delivery must be "latest" or "ordered"')
         self._ordered = delivery == "ordered"
-        if isinstance(slots, bool) or not isinstance(slots, (int, np.integer)) or slots < 1:
-            raise ValueError("slots must be a positive integer")
+        if isinstance(slots, bool) or not isinstance(slots, (int, np.integer)) or not 1 <= slots <= 256:
+            raise ValueError("slots must be an integer between 1 and 256")
         self._lock = runtime._graph_execution_runtime_lock
         self._prog = runtime.prog
         self._arch = impl.current_cfg().arch

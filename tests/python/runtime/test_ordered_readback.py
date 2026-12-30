@@ -76,3 +76,27 @@ def test_ordered_head_and_cleanup():
         stream.close(discard=True)
     assert stream.stats()["discarded"] == 1
     assert stream.stats()["superseded"] == 0
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False)
+def test_ordered_readback_at_slot_limit():
+    state = ti.ndarray(ti.i32, 1)
+    with pytest.raises(ValueError, match="256"):
+        ti.interop.prepare_readback([state], slots=257, delivery="ordered")
+
+    @ti.kernel
+    def advance(x: ti.types.ndarray(), value: ti.i32):
+        x[0] = value
+
+    with ti.interop.prepare_readback([state], slots=np.int64(256), delivery="ordered") as stream:
+        for step in range(1, 257):
+            advance(state, step)
+            stream.submit()
+        with pytest.raises(BufferError):
+            stream.submit()
+        assert stream.stats()["pending"] == 256
+        for step in range(1, 257):
+            sample = stream.wait_next()
+            assert sample.index == step
+            assert sample.values[0].item() == step
+        assert stream.stats()["pending"] == 0
