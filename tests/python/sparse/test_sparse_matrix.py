@@ -1005,6 +1005,26 @@ def test_public_bsr_pattern_matrix_spmv_update_and_sharing():
         pattern.matrix(rank_two_values)
 
 
+@pytest.mark.parametrize("dtype", [ti.f32, ti.f64])
+@test_utils.test(arch=ti.cpu, offline_cache=False)
+def test_cpu_bsr_spmv_small_and_dynamic_block_sizes(dtype):
+    def upload(array, scalar):
+        result = ti.ndarray(dtype=scalar, shape=array.size)
+        result.from_numpy(array.reshape(-1))
+        return result
+
+    offsets = upload(np.array([0, 2, 3], dtype=np.int32), ti.i32)
+    columns = upload(np.array([0, 2, 1], dtype=np.int32), ti.i32)
+    scalar = np.float32 if dtype == ti.f32 else np.float64
+    for size in (2, 3, 4, 5, 12):
+        pattern = ti.linalg.SparsePattern.bsr(2, 3, size, offsets, columns)
+        blocks = np.arange(3 * size * size, dtype=scalar).reshape(3, size, size) - 7
+        matrix = pattern.matrix(upload(blocks, dtype))
+        x = np.arange(3 * size, dtype=scalar).reshape(3, size) - 3
+        expected = np.concatenate((blocks[0] @ x[0] + blocks[1] @ x[2], blocks[2] @ x[1]))
+        np.testing.assert_array_equal((matrix @ upload(x, dtype)).to_numpy(), expected)
+
+
 @test_utils.test(arch=[ti.cpu], offline_cache=False)
 def test_public_cpu_bsr_pattern_supports_f64_values():
     row_offsets = ti.ndarray(dtype=ti.i32, shape=2)

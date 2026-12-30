@@ -2696,14 +2696,15 @@ CpuSparseBsrMatrix::~CpuSparseBsrMatrix() {
 }
 
 namespace {
-template <typename T>
-void cpu_bsr_spmv(const std::vector<int32_t> &row_offsets,
-                  const std::vector<int32_t> &column_indices,
-                  const T *values,
-                  const T *x,
-                  T *y,
-                  int block_rows,
-                  int block_size) {
+template <int FixedSize, typename T>
+void cpu_bsr_spmv_impl(const std::vector<int32_t> &row_offsets,
+                       const std::vector<int32_t> &column_indices,
+                       const T *values,
+                       const T *x,
+                       T *y,
+                       int block_rows,
+                       int runtime_size) {
+  const int block_size = FixedSize ? FixedSize : runtime_size;
   const std::size_t block_width =
       static_cast<std::size_t>(block_size * block_size);
   for (int block_row = 0; block_row < block_rows; ++block_row) {
@@ -2724,6 +2725,28 @@ void cpu_bsr_spmv(const std::vector<int32_t> &row_offsets,
       }
       y[block_row * block_size + local_row] = sum;
     }
+  }
+}
+
+template <typename T>
+void cpu_bsr_spmv(const std::vector<int32_t> &rows,
+                  const std::vector<int32_t> &cols,
+                  const T *values,
+                  const T *x,
+                  T *y,
+                  int count,
+                  int size) {
+  // Expose the inner trip count once per multiply for common small blocks.
+  // The generic path uses the same row traversal and accumulation order.
+  switch (size) {
+    case 2:
+      return cpu_bsr_spmv_impl<2>(rows, cols, values, x, y, count, size);
+    case 3:
+      return cpu_bsr_spmv_impl<3>(rows, cols, values, x, y, count, size);
+    case 4:
+      return cpu_bsr_spmv_impl<4>(rows, cols, values, x, y, count, size);
+    default:
+      return cpu_bsr_spmv_impl<0>(rows, cols, values, x, y, count, size);
   }
 }
 }  // namespace
