@@ -57,7 +57,9 @@ class _Radius(RetainedDispatchExecutable):
     @property
     def graph_physical_plan_id(self):
         o = self._options
-        suffix = ":d2" if self._source.squared_distances is not None else ""
+        suffix = ""
+        if self._source.squared_distances is not None:
+            suffix = ":d2:staged" if o.row_slots else ":d2"
         return (
             f"device-radius:v2:{self._backend}:f32:i32:{o.n}:{o.dim}:{o.capacity}:{o.radius.hex()}:"
             f"{o.spheres}:{o.closed}:{o.unordered}:{o.rows}:{o.cross}:{o.source_prefix}:{o.query_prefix}:{o.chained}{suffix}"
@@ -69,4 +71,5 @@ class _Radius(RetainedDispatchExecutable):
             **vars(self._options),
             "kind": "device_radius",
             "squared_distances": self._source.squared_distances is not None,
+            "staged_row_slots": self._options.row_slots if self._source.squared_distances is not None else 0,
         }

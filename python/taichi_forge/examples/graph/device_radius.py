@@ -7,8 +7,7 @@ import numpy as np
 import taichi_forge as ti
 
 
-def buffers(dim=3, capacity=6, *, spheres=True):
-    n = 5
+def buffers(dim=3, capacity=6, *, spheres=True, n=5):
     extent = ti.DeviceExtent(capacity)
     a = dict(
         positions=ti.ndarray(ti.f32, (n, dim)), groups=ti.ndarray(ti.i32, n), sources=ti.ndarray(ti.i32, n),

@@ -28,6 +28,14 @@ class _Options:
     query_prefix: bool
     chained: bool
 
+    @property
+    def row_slots(self):
+        # Avoid extra work for tiny directories and very sparse overallocated
+        # tables whose long unused tails are better cleared per edge.
+        if self.rows >= 512 and self.rows <= self.capacity <= 64 * self.rows:
+            return self.capacity // self.rows
+        return 0
+
 
 def device_radius_workspace_size(n, dim, *, query_capacity=None):
     """Number of i32 elements for the shared directory and each set's cells."""
@@ -178,6 +186,11 @@ def _dispatches(o, parallel):
                     w[h] = i
             status[0] = code
 
+    # During counting the distance buffer is free. Stage one column of
+    # neighbor IDs per slot across the rows. IDs fit exactly in f64.
+    slots = o.row_slots
+    cache_rows = slots > 0
+
     def make_visit(write, emit_distances=False):
         @ti.func
         def visit_rows(x: ti.template(), g: ti.template(), ids: ti.template(), r: ti.template(),
@@ -196,6 +209,11 @@ def _dispatches(o, parallel):
                         start, end = offsets[i], offsets[i + 1]
                         if start < 0 or start >= end or end > o.capacity:
                             continue
+                        if ti.static(emit_distances and cache_rows):
+                            if end - start <= slots:
+                                for k in range(end - start):
+                                    neighbors[start + k] = ti.cast(d2[k * o.rows + i], ti.i32)
+                                continue
                     count, unresolved = 0, 0
                     group = qg[i]
                     origin = cell(w, query_base + i)
@@ -222,8 +240,11 @@ def _dispatches(o, parallel):
                                 if hit:
                                     if ti.static(write):
                                         neighbors[start + count] = j
-                                        if ti.static(emit_distances):
+                                        if ti.static(emit_distances and not cache_rows):
                                             d2[start + count] = distance2
+                                    elif ti.static(emit_distances and cache_rows):
+                                        if count < slots:
+                                            d2[count * o.rows + i] = ti.cast(j, ti.f64)
                                     count += 1
                                     if ti.static(write):
                                         if count == end - start:
@@ -252,6 +273,23 @@ def _dispatches(o, parallel):
         return visit
 
     @ti.kernel
+    def finish_d2(x: points, q: points, offsets: vector, neighbors: vector, d2: distances, state: vector):
+        # All staged IDs have now been consumed, including overflow rows
+        # rebuilt by the ordinary write pass. Publish the final CSR order.
+        for i in range(o.rows):
+            if offsets[i] < offsets[i + 1]:
+                a = ti.Vector([ti.cast(q[i, k], ti.f64) for k in ti.static(range(dim))])
+                for edge in range(offsets[i], offsets[i + 1]):
+                    j = neighbors[edge]
+                    b = ti.Vector([ti.cast(x[j, k], ti.f64) for k in ti.static(range(dim))])
+                    d2[edge] = (a - b).norm_sqr()
+            edge = state[0] + i
+            while edge < o.capacity:
+                neighbors[edge] = -1
+                d2[edge] = ti.cast(ti.math.inf, ti.f64)
+                edge += o.rows
+
+    @ti.kernel
     def clear_tail_d2(neighbors: vector, d2: distances, state: vector):
         for i in range(o.capacity):
             if i >= state[0]:
@@ -274,9 +312,16 @@ def _dispatches(o, parallel):
     scratch = ("workspace", "status")
     inputs = source + query + active + chain + scratch
     rows = source + (query[0], query[1], query[3]) + active + scratch + ("offsets", "neighbors")
-    # Both variants share the count pass and exact same acceptance predicate.
+    # All variants use the same acceptance predicate and checked prefix.
     common = ((build, inputs), (make_visit(False), rows), (prefix, ("offsets", "state", "status")))
     plain = common + ((make_visit(True), rows), (clear_tail, ("neighbors", "state")))
+    if cache_rows:
+        distance_rows = rows + ("squared_distances",)
+        return plain, (
+            common[0], (make_visit(False, True), distance_rows), common[2],
+            (make_visit(True, True), distance_rows),
+            (finish_d2, (source[0], query[0], "offsets", "neighbors", "squared_distances", "state")),
+        )
     with_distances = common + (
         (make_visit(True, emit_distances=True), rows + ("squared_distances",)),
         (clear_tail_d2, ("neighbors", "squared_distances", "state")),

@@ -234,3 +234,38 @@ def test_device_radius_large_prefix_id_checks_and_recovery():
     a["upstream_status"].fill(0)
     src.set(4)
     check(0)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], fast_math=False, offline_cache=False)
+def test_device_radius_staged_cross_query_reuses_output():
+    # Query rows outnumber source points. The temporary index is the
+    # source row, not its user label, and cannot survive a shorter replay.
+    a = inputs()
+    rows = 513
+    capacity = 2 * rows + 1
+    active = ti.DeviceExtent(rows)
+    q = ti.ndarray(ti.f32, (rows, 2)), ti.ndarray(ti.i32, rows), ti.ndarray(ti.i32, rows)
+    a["positions"].from_numpy(np.array([[0, 0], [4, 0]], np.float32))
+    a["groups"].fill(0)
+    a["sources"].from_numpy(np.array([43, 57], np.int32))
+    indices = np.arange(rows, dtype=np.int32)
+    positions = np.zeros((rows, 2), np.float32)
+    positions[:, 0] = np.where(indices % 2, 3.5, 0.25)
+    q[0].from_numpy(positions)
+    q[1].fill(0)
+    q[2].from_numpy(indices)
+    size = ti.geometry.device_radius_workspace_size(2, 2, query_capacity=rows)
+    a.update(query=q, query_extent=active, offsets=ti.ndarray(ti.i32, rows + 1),
+             neighbors=ti.ndarray(ti.i32, capacity), squared_distances=ti.ndarray(ti.f64, capacity),
+             extent=ti.DeviceExtent(capacity), workspace=ti.ndarray(ti.i32, size))
+
+    for count in (rows, 114, 0, rows):
+        active.set(count)
+        ti.geometry.device_radius(**a)
+        assert a["status"][0] == 0
+        np.testing.assert_array_equal(a["offsets"].to_numpy(), np.minimum(np.arange(rows + 1), count))
+        expected = np.full(capacity, -1, np.int32)
+        expected[:count] = indices[:count] % 2
+        np.testing.assert_array_equal(a["neighbors"].to_numpy(), expected)
+        ds = np.where(expected == -1, np.inf, np.where(expected == 0, 0.0625, 0.25))
+        np.testing.assert_array_equal(a["squared_distances"].to_numpy(), ds)

@@ -12,15 +12,17 @@ from taichi_forge_runtime.aot import AotError, Runtime
 # dimension, capacity, spheres, closed, unordered
 PLANS = {"neighbors": (3, 6, True, True, True), "strict": (2, 6, True, False, True), "fixed": (2, 12, False, True, False)}
 PLANS["distances"] = PLANS["neighbors"]
+PLANS["cached"] = (2, 1024, False, True, False)
 
 
 def shapes(name):
     dim, cap, spheres, _, _ = PLANS[name]
+    n = 512 if name == "cached" else 5
     result = dict(
-        positions=(5, dim), groups=(5,), sources=(5,), offsets=(6,), neighbors=(cap,), state=(2,),
-        workspace=(5 * (3 + dim),), status=(1,), features=(5, 2), weights=(cap,), consumer=(1,), sums=(5, 2),
+        positions=(n, dim), groups=(n,), sources=(n,), offsets=(n + 1,), neighbors=(cap,), state=(2,),
+        workspace=(n * (3 + dim),), status=(1,), features=(n, 2), weights=(cap,), consumer=(1,), sums=(n, 2),
     )
-    if name == "distances":
+    if name in ("distances", "cached"):
         result["squared_distances"] = (cap,)
     if spheres:
         result["radii"] = (5,)
@@ -38,6 +40,19 @@ def frames(name):
 
     def points(xs, shift=0):
         return [v for x in xs for v in (x, *([0] * (dim - 2)), shift)]
+
+    if name == "cached":
+        # Two scratch slots per row. Include a long row alongside short
+        # and empty rows, then exceed total capacity and recover.
+        n = shapes(name)["sources"][0]
+        for label, cluster in (("mixed", 5), ("full", 34), ("repair", 3)):
+            base = dict(
+                positions=points([0.125 * (i % 4) for i in range(n)]),
+                groups=[0] * cluster + [1 + (i - cluster) // 2 for i in range(cluster, n)],
+                sources=list(range(n)), features=list(range(n * 2)), weights=[1] * cap,
+            )
+            yield label, base, 3 if cluster == 34 else 0
+        return
 
     base = dict(
         positions=points([0, 0, 0.75, 0.875, 0]), groups=[7, 7, 7, 7, -1], sources=[9, -3, 4, 8, 9],
@@ -83,7 +98,7 @@ def check(name, label, data, code):
     expected = []
     if code in (0, 3):
         # Exact dyadic all-pairs control, independent of the device hash and predicate.
-        coords = [tuple(map(Fraction, data["positions"][i:i + dim])) for i in range(0, 5 * dim, dim)]
+        coords = [tuple(map(Fraction, data["positions"][i:i + dim])) for i in range(0, len(ids) * dim, dim)]
         for i, a in enumerate(coords):
             for j, b in enumerate(coords):
                 if i == j or groups[i] != groups[j] or (unordered and ids[i] >= ids[j]):
@@ -121,7 +136,7 @@ def check(name, label, data, code):
             assert sorted(actual) == [(7, -3, 9), (7, 4, 8), (7, 4, 9)][:3 if closed else 2]
         else:
             assert count == 12
-    print("CHECK", name, label, count, code, data["sums"])
+    print("CHECK", name, label, count, code, data["sums"][:10])
 
 
 def replay(runtime, module, name):
