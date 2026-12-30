@@ -123,6 +123,36 @@ consumption, dependent updates or costly transforms, retain the index list
 and compare a subsequent `range(ti.device_extent_count(state))` against
 a capacity loop with an in-loop guard on the target backend.
 
+## Retaining the first failure
+
+For checks that run every step, keep a zero-initialized signed integer
+array of length five and a scalar sample in device storage. One ordered
+writer calls `ti.algorithms.device_record_failure(state, sample, step,
+index, reason, value, count)` after the parallel loop. Reduce the number
+of failures and the minimum failing index in that loop. Read the reason
+and sample for that index before overwriting the source. Count defaults
+to one. A zero count leaves the record alone.
+
+| Slot | Meaning |
+| --- | --- |
+| 0 | Pending failure count |
+| 1–3 | First pending step, source index and reason |
+| 4 | Lifetime failure count, also the acknowledgement token |
+
+Read state and sample at the same completed step. Pass the **observed**
+slot 4 to `ti.algorithms.device_acknowledge_failure(state, sample, observed)`
+in a later ordered device task. It returns one and clears the pending record
+and sample only when no further failure has arrived. A stale or duplicate
+acknowledgement returns zero. Obtain a fresh snapshot and handle the new
+count before acknowledging again. Keep slot 4 intact, including across
+step retries. All values must fit the selected signed type. Use i64 for
+long runs on supported devices. Never reuse a reset buffer with outstanding
+acknowledgements.
+
+The first sample and total count survive missed display frames. Applications
+that need every failure still need a lossless log. Make rejection, stopping
+and rollback decisions on the required step independently of display delivery.
+
 ## Indexed vector packing
 
 Call `ti.algorithms.pack_vector_rows(values, batch, rows, output, offset, stride)` at
