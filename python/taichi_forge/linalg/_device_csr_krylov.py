@@ -98,12 +98,22 @@ def _checked_arithmetic(dtype, at, invalid):
         result = dtype(0.0)
         if scale > 0 and not bad:
             total = dtype(0.0)
+            correction = dtype(0.0)
             for j in range(n):
-                z, failed = ratio(v[at(v, start + j)], scale)
-                squared, lost = product(z, z)
-                total += squared
-                bad = bad or failed or lost
-            result = scale * ti.sqrt(total)
+                # The first pass checked the inputs and the divisor. A lost
+                # or subnormal ratio also produces a zero or subnormal square.
+                value = v[at(v, start + j)]
+                z = value / scale
+                squared = z * z
+                bad = bad or invalid(squared) or (value != 0 and squared == 0)
+                # Recover the low part of each sum in storage order. Sums of
+                # squares and their increments are nonnegative. The two abs
+                # keep fast math from reassociating away the rounding error.
+                updated = ti.abs(total + squared)
+                absorbed = ti.abs(updated - ti.max(total, squared))
+                correction += ti.min(total, squared) - absorbed
+                total = updated
+            result = scale * ti.sqrt(total + correction)
             bad = bad or invalid(result) or result <= 0
         return result, bad
 
