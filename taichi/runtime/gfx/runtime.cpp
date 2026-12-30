@@ -22,6 +22,7 @@
 #ifdef TI_WITH_VULKAN
 #include "taichi/rhi/vulkan/vulkan_device.h"
 #include "taichi/rhi/vulkan/shader_specialization.h"
+#include "taichi/runtime/gfx/vulkan_float_controls.h"
 #endif
 
 // FIXME: (penguinliong) Special offer for `run_codegen`. Find a new home for it
@@ -716,7 +717,7 @@ std::unique_ptr<Pipeline> create_structured_pipeline(
 // Add the public kernel name only on failure. The backend pipeline name can
 // be a content hash shared by several exported entries.
 UPipeline create_task_pipeline(Device &device,
-                               const PipelineSourceDesc &source,
+                               const std::vector<uint32_t> &code,
                                const TaichiKernelAttributes &kernel,
                                size_t task_index,
                                PipelineCache *cache) {
@@ -726,6 +727,18 @@ UPipeline create_task_pipeline(Device &device,
                        task_index, task_name, reason);
   };
   try {
+    PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
+                              code.size() * sizeof(uint32_t)};
+#ifdef TI_WITH_VULKAN
+    std::vector<uint32_t> adjusted;
+    if (auto *vk = dynamic_cast<vulkan::VulkanDevice *>(&device)) {
+      adjusted = preserve_inspected_floats(*vk, code);
+      if (!adjusted.empty()) {
+        source.data = adjusted.data();
+        source.size = adjusted.size() * sizeof(uint32_t);
+      }
+    }
+#endif
     return create_compute_pipeline_checked(device, source, task_name, cache);
   } catch (const BackendRuntimeError &error) {
     throw BackendRuntimeError(error.backend(), error.backend_code(),
@@ -1262,11 +1275,9 @@ CompiledTaichiKernel::CompiledTaichiKernel(const Params &ti_params)
       pipelines_.emplace_back();
       continue;
     }
-    PipelineSourceDesc source_desc{PipelineSourceType::spirv_binary,
-                                   (void *)spirv_bins[i].data(),
-                                   spirv_bins[i].size() * sizeof(uint32_t)};
     pipelines_.emplace_back(create_task_pipeline(
-        *ti_params.device, source_desc, ti_kernel_attribs_, i, ti_params.backend_cache));
+        *ti_params.device, spirv_bins[i], ti_kernel_attribs_, i,
+        ti_params.backend_cache));
   }
 #ifdef TI_WITH_VULKAN
   // Optimization can retire an SSBO after task metadata has been collected.
@@ -1361,9 +1372,7 @@ Pipeline *CompiledTaichiKernel::bound_pipeline(int i,
     constants.emplace(1u + task.model_shared_arrays[j].allocation_id,
                       std::to_string(shape[j + 1]));
   auto code = vulkan::specialize_spirv_shader(model.spirv, constants);
-  PipelineSourceDesc source{PipelineSourceType::spirv_binary, code.data(),
-                            code.size() * sizeof(uint32_t)};
-  auto pipeline = create_task_pipeline(*device_, source, ti_kernel_attribs_, i,
+  auto pipeline = create_task_pipeline(*device_, code, ti_kernel_attribs_, i,
                                        backend_cache_);
   return model.variants.emplace(std::move(shape), std::move(pipeline))
       .first->second.get();
