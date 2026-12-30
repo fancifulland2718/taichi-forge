@@ -2633,7 +2633,7 @@ ti.algorithms.device_segmented_scan(
 只有状态码为零才可按起点写入。
 
 导出 AOT 时用 `source_bindings` 命名固定数组及 `extent.state`。整条链使用独立缓冲区。
-既有不可变 `SegmentedLayout` 的方法保持不变。可变边界路径使用单个设备写入者，不支持自动微分。
+既有不可变 `SegmentedLayout` 的方法保持不变。可变边界路径先校验全部边界。不同段可以并行扫描，每段仍按输入顺序累加。不支持自动微分。
 
 运行 `python -m taichi_forge.examples.graph.device_segmented_scan --arch cpu --archive allocate.tcm`，
 也可选 `cuda` 或 `vulkan`。示例分桶后取回记录数，按起点写点 ID，再按组对写出的 ID 求和。

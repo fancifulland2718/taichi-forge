@@ -3190,8 +3190,9 @@ The capacity check precedes addition. Writes must be guarded by status.
 
 For AOT name all fixed arrays including `extent.state` in `source_bindings`.
 Keep distinct buffers for the full chain. The existing immutable
-`SegmentedLayout` API retains its own methods. The mutable path uses a
-single device writer and does not support automatic differentiation.
+`SegmentedLayout` API retains its own methods. The mutable path checks
+all boundaries before scanning. Segments may run in parallel, with input
+order preserved within each segment. Automatic differentiation is unsupported.
 
 Run `python -m taichi_forge.examples.graph.device_segmented_scan --arch cpu --archive allocate.tcm`
 or select `cuda` or `vulkan`. The example buckets keys, gathers record counts,

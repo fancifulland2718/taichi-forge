@@ -78,6 +78,59 @@ def test_device_segmented_scan(dtype, host):
     assert len(modes) == 4
 
 
+@pytest.mark.parametrize("dtype,inclusive,limit", [(ti.i32, False, None), (ti.u32, True, None), (ti.i32, True, 512)])
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False, debug=False)
+def test_parallel_segmented_scan_recovery(dtype, inclusive, limit):
+    groups = 2048
+    capacity = 524288 if ti.cfg.arch == ti.cpu else 8192
+    host = np.int32 if dtype == ti.i32 else np.uint32
+    values, output, totals = (ti.ndarray(dtype, n) for n in (capacity, capacity, groups))
+    offsets, status = ti.ndarray(ti.i32, groups + 1), ti.ndarray(ti.i32, 1)
+    extent = ti.DeviceExtent(capacity)
+    args = values, offsets, output, totals, status
+    options = dict(extent=extent, inclusive=inclusive, segment_capacity=limit)
+    width = capacity // groups
+    full = np.arange(groups + 1, dtype=np.int32) * width
+    short = np.full(groups + 1, 4, np.int32)
+    short[:3] = [0, 2, 2]
+    broken = full.copy()
+    broken[-2] = np.iinfo(np.int32).max
+    ones = np.ones(capacity, host)
+    overflow = ones.copy()
+    overflow[::2 * width] = np.iinfo(host).max
+    if limit is not None:
+        overflow[-width] = -1
+
+    with closing(ti.graph.GraphBuilder().device_segmented_scan(*args, **options).compile()) as graph:
+        bound = graph.bind({})
+        for data, bounds, count, code in (
+            (ones, full, capacity, 0),
+            (overflow, full, capacity, 4 if limit is not None else 3),
+            (ones, short, 4, 0),
+            (overflow, broken, capacity, 2),
+            (ones, broken, -1, 1),
+            (ones, full, capacity, 0),
+        ):
+            values.from_numpy(data)
+            offsets.from_numpy(bounds)
+            extent.state.from_numpy(np.array([count, 0], np.int32))
+            expected = np.zeros(capacity, host)
+            sums = np.zeros(groups, host)
+            if code == 0:
+                sums[:] = np.diff(bounds)
+                expected[:count] = np.arange(count) - np.repeat(bounds[:-1], sums) + int(inclusive)
+            for direct in (True, False):
+                output.fill(91)
+                totals.fill(92)
+                if direct:
+                    ti.algorithms.device_segmented_scan(*args, **options)
+                else:
+                    graph.submit(bound).wait()
+                assert status[0] == code
+                np.testing.assert_array_equal(output.to_numpy(), expected)
+                np.testing.assert_array_equal(totals.to_numpy(), sums)
+
+
 @test_utils.test(arch=ti.cpu, offline_cache=False)
 def test_device_segmented_contracts():
     extent = ti.DeviceExtent(2)

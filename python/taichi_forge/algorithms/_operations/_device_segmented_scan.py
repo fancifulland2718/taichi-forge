@@ -10,13 +10,14 @@ from taichi_forge.lang._ndarray import ScalarNdarray
 from taichi_forge.lang.device_extent import DeviceExtent
 from taichi_forge.lang.exception import TaichiRuntimeError
 
-from ._device_segments import check_partition
+from ._device_segments import check_partition, check_partition_parallel
 
 
 def prepare_scan(values, offsets, output, totals, status, extent, inclusive, segment_capacity):
     if is_tape_active() or is_fwd_mode_active():
         raise TaichiRuntimeError("Device segmented scan does not support automatic differentiation")
-    if ti.cfg.arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
+    arch = ti.cfg.arch
+    if arch not in (ti.x64, ti.arm64, ti.cuda, ti.vulkan):
         raise TaichiRuntimeError("Device segmented scan requires CPU, CUDA or Vulkan")
     if not isinstance(extent, DeviceExtent):
         raise TypeError("Device segmented scan requires a DeviceExtent")
@@ -47,16 +48,59 @@ def prepare_scan(values, offsets, output, totals, status, extent, inclusive, seg
     for left, right in combinations(arrays, 2):
         if _same_ndarray_storage(arrays[left], arrays[right]):
             raise ValueError(f"Device segmented scan {left} and {right} must not alias")
-    kernel = _scan_kernel(values.dtype, capacity, groups, inclusive, segment_capacity)
+    # Choose from fixed capacities only. Active ranges can change on replay.
+    cpu = arch in (ti.x64, ti.arm64)
+    parallel = not cpu and (groups >= 512 or (groups >= 8 and capacity >= 4096))
+    kernel = _scan_kernel(values.dtype, capacity, groups, inclusive, segment_capacity, parallel, cpu)
     return kernel, arrays
 
 
 @lru_cache(maxsize=128)
-def _scan_kernel(dtype, capacity, groups, inclusive, segment_capacity):
+def _scan_kernel(dtype, capacity, groups, inclusive, segment_capacity, parallel, cpu):
     unsigned = dtype == ti.u32
     scalar = ti.u32 if unsigned else ti.i32
     allocation = segment_capacity is not None
     limit = segment_capacity if allocation else (0xFFFFFFFF if unsigned else 0x7FFFFFFF)
+
+    @ti.func
+    def scan_group(values: ti.template(), offsets: ti.template(), output: ti.template(), totals: ti.template(), g):
+        acc = scalar(0)
+        error = 0
+        for i in range(offsets[g], offsets[g + 1]):
+            value = values[i]
+            # Check headroom before adding, including in exclusive mode.
+            if ti.static(allocation):
+                if value < scalar(0) or value > scalar(limit) - acc:
+                    error = 4
+            elif ti.static(unsigned):
+                if value > scalar(limit) - acc:
+                    error = 3
+            else:
+                if value > 0:
+                    if acc > scalar(limit) - value:
+                        error = 3
+                elif value < 0:
+                    if acc < (-2147483647 - 1) - value:
+                        error = 3
+            if error != 0:
+                break
+            if ti.static(not inclusive):
+                output[i] = acc
+            acc += value
+            if ti.static(inclusive):
+                output[i] = acc
+        totals[g] = acc
+        return error
+
+    @ti.func
+    def clear_padding(output: ti.template(), totals: ti.template(), count, error):
+        start = count
+        if error != 0:
+            for g in range(groups):
+                totals[g] = scalar(0)
+            start = 0
+        for i in range(start, capacity):
+            output[i] = scalar(0)
 
     @ti.kernel
     def scan(
@@ -67,46 +111,39 @@ def _scan_kernel(dtype, capacity, groups, inclusive, segment_capacity):
         status: ti.types.ndarray(ti.i32, 1),
         state: ti.types.ndarray(ti.i32, 1),
     ):
-        # Validate every range before using a single device offset as an address.
-        for _ in range(1):
-            count, error = check_partition(state, offsets, capacity, groups)
-            if error == 0:
-                for g in range(groups):
-                    acc = scalar(0)
-                    for i in range(offsets[g], offsets[g + 1]):
-                        if error == 0:
-                            value = values[i]
-                            # Check the remaining headroom before adding. No wider
-                            # integer or device atomic support is required.
-                            if ti.static(allocation):
-                                if value < scalar(0) or value > scalar(limit) - acc:
-                                    error = 4
-                            elif ti.static(unsigned):
-                                if value > scalar(limit) - acc:
-                                    error = 3
-                            else:
-                                if value > 0:
-                                    if acc > scalar(limit) - value:
-                                        error = 3
-                                elif value < 0:
-                                    if acc < (-2147483647 - 1) - value:
-                                        error = 3
-                            if error == 0:
-                                if ti.static(not inclusive):
-                                    output[i] = acc
-                                acc += value
-                                if ti.static(inclusive):
-                                    output[i] = acc
-                    totals[g] = acc
-            # Do not expose any partial group after an error. The next
-            # invocation validates fresh contents and publishes a fresh status.
-            if error != 0:
-                for g in range(groups):
-                    totals[g] = scalar(0)
-                count = 0
-            for i in range(count, capacity):
-                output[i] = scalar(0)
-            status[0] = error
+        if ti.static(not parallel):
+            if ti.static(cpu):
+                ti.loop_config(serialize=True)
+            for _ in range(1):
+                count, error = check_partition(state, offsets, capacity, groups)
+                if error == 0:
+                    for g in range(groups):
+                        error = scan_group(values, offsets, output, totals, g)
+                        if error != 0:
+                            break
+                clear_padding(output, totals, count, error)
+                status[0] = error
+        else:
+            check_partition_parallel(state, offsets, capacity, groups, status)
+
+            # Freeze the validated range before any worker can report an
+            # arithmetic error. Each mode has just one possible failure code.
+            work = ti.select(status[0] == 0, groups, 0)
+            for g in range(work):
+                error = scan_group(values, offsets, output, totals, g)
+                if error != 0:
+                    ti.atomic_or(status[0], error)
+
+            # Successful frames only clear padding. Failed frames must not
+            # expose any partial prefix or total, even from other groups.
+            failed = status[0] != 0
+            start = ti.select(failed, 0, state[0])
+            end = ti.select(failed, ti.static(max(groups, capacity)), capacity)
+            for i in range(start, end):
+                if i < capacity:
+                    output[i] = scalar(0)
+                if failed and i < groups:
+                    totals[i] = scalar(0)
 
     return scan
 
