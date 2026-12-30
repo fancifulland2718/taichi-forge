@@ -769,14 +769,14 @@ def _select_segmented_reduce_method(dtype, method, ndarray_mode):
         return "grouped"
     if method == "grouped" or is_tape_active():
         raise RuntimeError(
-            f"experimental_segmented_reduce() Vulkan grouped ti.ndarray sum requires "
+            f"segmented_reduce() Vulkan grouped ti.ndarray sum requires "
             f"atomic support for ti.{dtype}. Use method='serial' outside Tape; "
             "reverse AD requires a supported grouped provider."
         )
     return "serial"
 
 
-def experimental_segmented_reduce(
+def segmented_reduce(
     values,
     layout,
     output,
@@ -803,10 +803,10 @@ def experimental_segmented_reduce(
         raise ValueError("Segmented reduction supports sum, min and max. Indices require min or max.")
     if is_fwd_mode_active():
         raise RuntimeError(
-            "experimental_segmented_reduce() does not support ti.ad.FwdMode()."
+            "segmented_reduce() does not support ti.ad.FwdMode()."
         )
     ndarray_mode, _in_place = _check_segmented_request(
-        "experimental_segmented_reduce()",
+        "segmented_reduce()",
         values,
         layout,
         output,
@@ -833,12 +833,12 @@ def experimental_segmented_reduce(
         return workspace
     if method == "grouped" and not ndarray_mode:
         raise RuntimeError(
-            "experimental_segmented_reduce() method='grouped' requires plain "
+            "segmented_reduce() method='grouped' requires plain "
             "ti.ndarray values/output."
         )
     if (method == "serial" or not ndarray_mode) and is_tape_active():
         raise RuntimeError(
-            "experimental_segmented_reduce() reverse AD requires the ndarray "
+            "segmented_reduce() reverse AD requires the ndarray "
             "grouped path; serial/dense-field mode is not differentiable."
         )
     if workspace is None:
@@ -876,13 +876,13 @@ def _select_segmented_scan_method(dtype, layout, method):
         return "serial"
     if method == "global_scan" and dtype in (f32, f64):
         raise ValueError(
-            "experimental_segmented_scan() global_scan is integer-only; use "
+            "segmented_scan() global_scan is integer-only; use "
             "method='serial' for numerically stable floating-point segments."
         )
     return method
 
 
-def experimental_segmented_scan(
+def segmented_scan(
     values,
     layout,
     output,
@@ -903,11 +903,11 @@ def experimental_segmented_scan(
     _warn_cuda_toolkit_reference_method(method)
     reject_unsupported_automatic_ad("segmented_scan")
     if op != "sum":
-        raise ValueError("experimental_segmented_scan() currently supports op='sum'.")
+        raise ValueError("segmented_scan() currently supports op='sum'.")
     if not isinstance(inclusive, (bool, np.bool_)):
-        raise TypeError("experimental_segmented_scan() inclusive must be bool.")
+        raise TypeError("segmented_scan() inclusive must be bool.")
     ndarray_mode, in_place = _check_segmented_request(
-        "experimental_segmented_scan()",
+        "segmented_scan()",
         values,
         layout,
         output,
@@ -952,3 +952,8 @@ def experimental_segmented_scan(
     apply(output, layout._offsets, bases, definition.num_segments, int(definition.inclusive))
     workspace._update_usage(include_scan_provider=True)
     return workspace
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_segmented_reduce = segmented_reduce
+experimental_segmented_scan = segmented_scan

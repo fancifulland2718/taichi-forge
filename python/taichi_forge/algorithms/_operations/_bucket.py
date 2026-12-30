@@ -59,7 +59,7 @@ _BUCKET_BUILDER_FIELD_DTYPES = (i32,)
 
 
 class BucketBuilderWorkspace(_OrderApplyWorkspaceMixin):
-    """Workspace for experimental fixed-bin bucket range construction.
+    """Workspace for fixed-bin bucket range construction.
 
     Native CUDA/Vulkan paths use one cached i32 cursor buffer of length
     ``num_bins``. CPU paths reuse a Program-owned count/cursor table; clear()
@@ -267,22 +267,22 @@ def _check_bucket_builder_request(keys, values, offsets, output, method, workspa
         )
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(output):
         raise NotImplementedError(
-            "experimental_bucket_builder() whole vector/matrix StructNdarray "
+            "bucket_builder() whole vector/matrix StructNdarray "
             "member views are not native-supported yet. Use a whole "
             "StructNdarray raw payload when all fields should be bucketed "
             "together, or wait for a strided bucket scatter backend."
         )
     if not (_is_1d(keys) and _is_1d(values) and _is_1d(offsets) and _is_1d(output)):
         raise ValueError(
-            "experimental_bucket_builder() expects 1D keys, values, offsets, and output."
+            "bucket_builder() expects 1D keys, values, offsets, and output."
         )
     if keys.dtype != i32 or offsets.dtype != i32:
         raise TypeError(
-            "experimental_bucket_builder() currently expects ti.i32 keys and offsets."
+            "bucket_builder() currently expects ti.i32 keys and offsets."
         )
     if values.dtype != output.dtype:
         raise TypeError(
-            "experimental_bucket_builder() values and output dtype must match."
+            "bucket_builder() values and output dtype must match."
         )
     ndarray_mode = (
         isinstance(keys, Ndarray)
@@ -314,7 +314,7 @@ def _check_bucket_builder_request(keys, values, offsets, output, method, workspa
         values, _BUCKET_BUILDER_VALUE_DTYPES
     ):
         raise TypeError(
-            "experimental_bucket_builder() ndarray mode currently supports "
+            "bucket_builder() ndarray mode currently supports "
             "ti.u32, ti.i32, ti.f32, ti.u64, ti.i64, ti.f64, and StructNdarray values."
         )
     elif (
@@ -323,17 +323,17 @@ def _check_bucket_builder_request(keys, values, offsets, output, method, workspa
         and values.dtype not in _BUCKET_BUILDER_FIELD_DTYPES
     ):
         raise TypeError(
-            "experimental_bucket_builder() field helper fallback currently "
+            "bucket_builder() field helper fallback currently "
             "supports ti.i32 values; dense native field mode supports ti.u32, "
             "ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64 values."
         )
     if keys.shape[0] != values.shape[0]:
-        raise ValueError("experimental_bucket_builder() keys and values sizes must match.")
+        raise ValueError("bucket_builder() keys and values sizes must match.")
     if offsets.shape[0] < 2:
-        raise ValueError("experimental_bucket_builder() offsets must have at least 2 items.")
+        raise ValueError("bucket_builder() offsets must have at least 2 items.")
     if output.shape[0] < values.shape[0]:
         raise ValueError(
-            "experimental_bucket_builder() output must have at least values length."
+            "bucket_builder() output must have at least values length."
         )
     if isinstance(keys, Ndarray) or isinstance(values, Ndarray) or isinstance(offsets, Ndarray) or isinstance(output, Ndarray):
         if not (
@@ -343,11 +343,11 @@ def _check_bucket_builder_request(keys, values, offsets, output, method, workspa
             and isinstance(output, Ndarray)
         ):
             raise TypeError(
-                "experimental_bucket_builder() ndarray mode requires all inputs "
+                "bucket_builder() ndarray mode requires all inputs "
                 "and outputs to be ti.ndarray."
             )
         _check_ndarray_payload_compatible(
-            values, output, "experimental_bucket_builder()"
+            values, output, "bucket_builder()"
         )
     if workspace is not None and not isinstance(workspace, BucketBuilderWorkspace):
         raise TypeError("workspace must be a BucketBuilderWorkspace instance or None.")
@@ -355,7 +355,7 @@ def _check_bucket_builder_request(keys, values, offsets, output, method, workspa
 
 def _bucket_builder_value_type(values):
     return _raw_payload_value_type(
-        values, _BUCKET_BUILDER_VALUE_TYPE, "experimental_bucket_builder()"
+        values, _BUCKET_BUILDER_VALUE_TYPE, "bucket_builder()"
     )
 
 
@@ -635,7 +635,7 @@ def _bucket_builder_kernel(keys, values, offsets, output, workspace, num_bins):
     if isinstance(keys, Ndarray):
         if values.dtype != i32:
             raise RuntimeError(
-                "experimental_bucket_builder() kernel fallback currently supports "
+                "bucket_builder() kernel fallback currently supports "
                 "only ti.i32 ndarray values; select a native backend for wider values."
             )
         cursor = workspace._get_cursor_ndarray(num_bins)
@@ -646,7 +646,7 @@ def _bucket_builder_kernel(keys, values, offsets, output, workspace, num_bins):
     else:
         if values.dtype != i32:
             raise RuntimeError(
-                "experimental_bucket_builder() field helper fallback currently "
+                "bucket_builder() field helper fallback currently "
                 "supports only ti.i32 values; select a native dense field "
                 "backend for wider values."
             )
@@ -661,7 +661,7 @@ def _bucket_builder_kernel(keys, values, offsets, output, workspace, num_bins):
         bucket_scatter_i32_field(keys, values, cursor, output, n, num_bins)
 
 
-def experimental_bucket_builder(
+def bucket_builder(
     keys, values, offsets, output, *, method="auto", workspace=None
 ):
     """Build fixed-bin bucket ranges and compacted values.
@@ -678,7 +678,7 @@ def experimental_bucket_builder(
     reject_unsupported_automatic_ad("bucket_builder")
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(output):
         _check_matching_struct_tensor_member_views(
-            "experimental_bucket_builder()", values, output
+            "bucket_builder()", values, output
         )
         if not (
             isinstance(keys, Ndarray)
@@ -687,14 +687,14 @@ def experimental_bucket_builder(
             and offsets.dtype == i32
         ):
             raise TypeError(
-                "experimental_bucket_builder() whole tensor member views "
+                "bucket_builder() whole tensor member views "
                 "require ti.ndarray i32 keys and offsets."
             )
         n = keys.shape[0]
         num_bins = offsets.shape[0] - 1
         if values.shape[0] != n or output.shape[0] < n or num_bins <= 0:
             raise ValueError(
-                "experimental_bucket_builder() keys, values, offsets, and "
+                "bucket_builder() keys, values, offsets, and "
                 "output sizes are incompatible."
             )
         if workspace is None:
@@ -796,7 +796,7 @@ def experimental_bucket_builder(
         return workspace
     if method in ("cuda_device", "cuda_two_level"):
         raise RuntimeError(
-            f"experimental_bucket_builder() method='{method}' requires CUDA "
+            f"bucket_builder() method='{method}' requires CUDA "
             "ndarray or dense field inputs and the CUDA Driver bucket-builder "
             "provider."
         )
@@ -806,7 +806,7 @@ def experimental_bucket_builder(
         return workspace
     if method in ("vulkan_native", "vulkan_two_level"):
         raise RuntimeError(
-            f"experimental_bucket_builder() method='{method}' requires Vulkan "
+            f"bucket_builder() method='{method}' requires Vulkan "
             "ndarray or contiguous dense field inputs and available native "
             "bucket-builder shaders."
         )
@@ -816,7 +816,7 @@ def experimental_bucket_builder(
         return workspace
     if method in ("cpu_native", "cpu_two_level"):
         raise RuntimeError(
-            f"experimental_bucket_builder() method='{method}' requires CPU ndarray "
+            f"bucket_builder() method='{method}' requires CPU ndarray "
             "or contiguous dense field inputs and available native bucket-builder "
             "support."
         )
@@ -827,4 +827,8 @@ def experimental_bucket_builder(
             )
         _bucket_builder_kernel(keys, values, offsets, output, workspace, num_bins)
         return workspace
-    raise RuntimeError("experimental_bucket_builder() could not find an available backend.")
+    raise RuntimeError("bucket_builder() could not find an available backend.")
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_bucket_builder = bucket_builder

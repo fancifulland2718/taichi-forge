@@ -50,10 +50,10 @@ _INDEXED_COPY_KERNEL_DTYPES = (i32, f32)
 
 
 class IndexedCopyWorkspace:
-    """Workspace metadata for experimental indexed gather/scatter.
+    """Workspace metadata for indexed gather/scatter.
 
     Current native paths are zero-workspace. The class exists to keep the
-    public experimental primitive contract aligned with sort/scan/transform and
+    public primitive contract aligned with sort/scan/transform and
     to leave room for future cached staging or validation buffers.
     """
 

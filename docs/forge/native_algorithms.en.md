@@ -36,27 +36,31 @@ capability.
 | `ti.algorithms.device_worklist_append_unique_direct(...)` | Append once per dense integer key in the current transition without clearing the tag table. |
 | `ti.algorithms.DeviceWorklistSequence(args)` | Record one worklist transition as a Graph native action. |
 | `ti.algorithms.DeterministicScatterReducePlan(indices, num_groups)` | Reuse a fixed scatter topology with stable source-order floating-point reduction. |
-| `ti.algorithms.experimental_compact(values, flags, output, count, ...)` | Filter values by flags and write compacted output. |
-| `ti.algorithms.experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, ...)` | Encode consecutive integer-key runs entirely on device. |
-| `ti.algorithms.experimental_unique(values, output, count, ...)` | Select the first item from every consecutive equal run. |
-| `ti.algorithms.experimental_unique_by_key(keys, values, unique_keys, unique_values, count, ...)` | Select the first payload from every consecutive key run. |
-| `ti.algorithms.experimental_segmented_reduce(values, layout, output, ...)` | Reduce each reusable dense segment without a host round trip. |
-| `ti.algorithms.experimental_segmented_scan(values, layout, output, ...)` | Inclusive/exclusive scan inside each reusable dense segment. |
-| `ti.algorithms.experimental_reduce(values, output, op="sum", ...)` | Reduce values into `output[0]`. |
-| `ti.algorithms.experimental_histogram(values, bins, ...)` | Histogram integer values into bins. |
-| `ti.algorithms.experimental_transform(src, dst, scale=..., bias=..., ...)` | Elementwise affine transform and copy. |
-| `ti.algorithms.experimental_gather(src, indices, dst, ...)` | Indexed read. |
-| `ti.algorithms.experimental_scatter(src, indices, dst, ...)` | Indexed write. |
-| `ti.algorithms.experimental_scatter_add(src, indices, dst, ...)` | Indexed add with backend atomics or staged reduction where supported. |
-| `ti.algorithms.experimental_bucket_builder(keys, values, offsets, output, ...)` | Build grouped/bucketed value output. |
-| `ti.algorithms.experimental_grouped_reduce(keys, values, output, ...)` | Reduce values by integer group key. |
+| `ti.algorithms.compact(values, flags, output, count, ...)` | Filter values by flags and write compacted output. |
+| `ti.algorithms.run_length_encode(keys, unique_keys, run_lengths, run_count, ...)` | Encode consecutive integer-key runs entirely on device. |
+| `ti.algorithms.unique(values, output, count, ...)` | Select the first item from every consecutive equal run. |
+| `ti.algorithms.unique_by_key(keys, values, unique_keys, unique_values, count, ...)` | Select the first payload from every consecutive key run. |
+| `ti.algorithms.segmented_reduce(values, layout, output, ...)` | Reduce each reusable dense segment without a host round trip. |
+| `ti.algorithms.segmented_scan(values, layout, output, ...)` | Inclusive/exclusive scan inside each reusable dense segment. |
+| `ti.algorithms.reduce(values, output, op="sum", ...)` | Reduce values into `output[0]`. |
+| `ti.algorithms.histogram(values, bins, ...)` | Histogram integer values into bins. |
+| `ti.algorithms.transform(src, dst, scale=..., bias=..., ...)` | Elementwise affine transform and copy. |
+| `ti.algorithms.gather(src, indices, dst, ...)` | Indexed read. |
+| `ti.algorithms.scatter(src, indices, dst, ...)` | Indexed write. |
+| `ti.algorithms.scatter_add(src, indices, dst, ...)` | Indexed add with backend atomics or staged reduction where supported. |
+| `ti.algorithms.bucket_builder(keys, values, offsets, output, ...)` | Build grouped/bucketed value output. |
+| `ti.algorithms.grouped_reduce(keys, values, output, ...)` | Reduce values by integer group key. |
 | `ti.algorithms.count_if(flags, ...)` / `any_if()` / `all_if()` | Launch device-side numeric predicate checks from Python scope. |
 | `ti.algorithms.nan_count(values, ...)` / `inf_count()` / `all_finite()` | Count NaN/Inf/non-finite values on the device. |
 | `ti.algorithms.index_bounds_check(indices, lower=..., upper=...)` | Count out-of-range indices on the device. |
 | `ti.algorithms.max_abs(values, ...)` / `max_abs_delta(values, reference, ...)` | Compute convergence/error metrics as device-side max-abs reductions. |
 
-The `experimental_` prefix means the entry point is Forge public API but may
-evolve more conservatively than long-standing vanilla APIs.
+The current source exports the 14 primitives from `compact` through
+`grouped_reduce` directly under `ti.algorithms`. For example,
+`ti.algorithms.reduce` and the 0.7.3 name `ti.algorithms.experimental_reduce`
+refer to the same function. Both names work in capability queries.
+Existing diagnostic counters retain their original keys. The `device_*`
+operations have separate device count and status contracts.
 
 For CUDA ndarray/member grouped sum, `cuda_segmented`, `cuda_two_level`,
 `segmented` and `two_level` currently select the same zero-plus-atomic
@@ -246,7 +250,7 @@ Every current primitive family has an immutable descriptor. Forge 0.7.0 uses
 schema v3 and adds `aot_routes`, separated by export entry point:
 
 ```python
-contract = ti.algorithms.primitive_capability("experimental_reduce")
+contract = ti.algorithms.primitive_capability("reduce")
 for operand in contract.operands:
     print(operand.name, operand.dtypes, operand.ranks, operand.layouts)
 for route in contract.aot_routes:
@@ -263,7 +267,7 @@ be called before `ti.init()`. They report role-specific operand dtype, rank,
 layout, and storage constraints; backend methods; stability, determinism, and
 atomic-order behavior; primal/forward/reverse/explicit-adjoint support; Graph,
 AOT, workspace, and fallback contracts. Entry-point names such as
-`experimental_reduce` are accepted as aliases for their family.
+`reduce` are accepted as aliases for their family.
 
 `aot_routes` distinguishes dedicated `Module.add_primitive`, `PrimitiveSequence`,
 prepared-recording and materialized-Graph export paths.
@@ -399,8 +403,8 @@ ordinary calls. The sequence can run directly with `seq.run()` or enter a graph
 as shown below. Each invocation reads the current keys and values.
 
 ```python
-ti.algorithms.experimental_scatter_add(values, keys, dst, method="ordered")
-ti.algorithms.experimental_grouped_reduce(keys, values, sums, method="ordered")
+ti.algorithms.scatter_add(values, keys, dst, method="ordered")
+ti.algorithms.grouped_reduce(keys, values, sums, method="ordered")
 
 seq = ti.algorithms.primitive_sequence()
 seq.scatter_add(values, keys, dst, method="ordered")
@@ -726,9 +730,9 @@ costs; neither guarantees a speedup at every scale.
   numeric primitives.
 - Sparse, non-contiguous, or complex SNode topologies should not be assumed to
   use native paths.
-- Plain `experimental_scatter()` requires unique in-range destination indices.
+- Plain `scatter()` requires unique in-range destination indices.
   CPU native scatter validates this before writing and rejects duplicates;
-  use `experimental_scatter_add()` when duplicate targets are intended.
+  use `scatter_add()` when duplicate targets are intended.
 - Floating-point duplicate-target scatter-add can differ by backend atomic
   order. Use it only where that numerical contract is acceptable.
 
@@ -1023,7 +1027,7 @@ Forge provides device-resident consecutive-run primitives:
 
 ```python
 workspace = ti.algorithms.RunLengthWorkspace(max_items=capacity)
-ti.algorithms.experimental_run_length_encode(
+ti.algorithms.run_length_encode(
     keys,
     unique_keys,
     run_lengths,
@@ -1033,8 +1037,8 @@ ti.algorithms.experimental_run_length_encode(
 )
 ```
 
-`experimental_unique()` selects the first value from each consecutive equal
-run. `experimental_unique_by_key()` also selects the first payload in each
+`unique()` selects the first value from each consecutive equal
+run. `unique_by_key()` also selects the first payload in each
 key run. None of these APIs performs an implicit sort or hash-table build.
 Sorted input produces global sorted unique output; arbitrary input preserves
 consecutive run order. Global first-occurrence unique is not implemented by
@@ -1074,10 +1078,10 @@ workspace = ti.algorithms.SegmentedWorkspace(
     max_items=layout.capacity,
     max_segments=layout.num_segments,
 )
-ti.algorithms.experimental_segmented_reduce(
+ti.algorithms.segmented_reduce(
     values, layout, per_segment_sum, workspace=workspace
 )
-ti.algorithms.experimental_segmented_scan(
+ti.algorithms.segmented_scan(
     values, layout, scanned, inclusive=True, workspace=workspace
 )
 ```
@@ -1305,7 +1309,7 @@ kind of quiescent boundary and clears these caches.
 ```python
 workspace = None
 for _ in range(num_steps):
-    workspace = ti.algorithms.experimental_transform(
+    workspace = ti.algorithms.transform(
         src, dst, scale=2.0, bias=1.0, method="auto", workspace=workspace
     )
 ```
@@ -1314,7 +1318,7 @@ Observability is opt-in and metadata reads do not wait for the device:
 
 ```python
 ti.algorithms.set_primitive_diagnostics_enabled(True, clear=True)
-ti.algorithms.experimental_transform(src, dst, method="auto")
+ti.algorithms.transform(src, dst, method="auto")
 snapshot = ti.algorithms.get_primitive_runtime_diagnostics()
 print(snapshot["providers"], snapshot["fallbacks"])
 print(ti.algorithms.get_primitive_workspace_statistics())
@@ -1362,4 +1366,4 @@ rejects graphs containing Forge native nodes.
 ## Relationship to Vanilla Taichi
 
 Vanilla-compatible `parallel_sort()` remains available. The broader dispatcher
-and `experimental_*` primitive APIs are Forge additions.
+and the primitives above are Forge additions.

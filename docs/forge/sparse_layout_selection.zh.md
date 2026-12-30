@@ -14,7 +14,7 @@
 | 可变coordinate grid、inactive read必须为0、需要struct-for | `pointer -> dense/bitmasked brick` |
 | 插入必须在线完成，事前无法知道count | 有显式逻辑上界的`dynamic` SNode |
 | 持久one-state-per-key随机lookup/update | 实验性bounded `hash` SNode |
-| 每步按重复item keys重建 | sort/RLE/scan primitives；只有不关心桶内顺序时才用`experimental_bucket_builder` |
+| 每步按重复item keys重建 | sort/RLE/scan primitives；只有不关心桶内顺序时才用`bucket_builder` |
 | fill前可得到contact/matrix row counts | device ndarray count-scan-fill |
 | unique blocks构建一次、反复采样 | 应用自有sorted arrays；需要mutable container语义时选择SNode |
 | 线性求解器反复apply固定拓扑 | CSR/BSR或matrix-free operator，不在每轮重复SNode/hash遍历 |
@@ -63,7 +63,7 @@ blocks.dense(ti.ij, (8, 8)).place(x)
 Forge提供scan、sort、RLE、compact和segmented consumer primitives，可用于这些流程。
 
 重复key需要确定顺序时，先stable sort `(key, source ordinal)`再做RLE。
-`experimental_bucket_builder`使用atomic bucket cursor，不保证桶内顺序；非法bin
+`bucket_builder`使用atomic bucket cursor，不保证桶内顺序；非法bin
 按该API既有ignore合同处理。
 
 ### key是否持久并原位更新？

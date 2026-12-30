@@ -108,8 +108,7 @@ python -m pytest -q tests/python/geometry/test_geometry_camera.py tests/python/g
 
 ## Geometry 以外
 
-`ti.experimental` 的 3 个导出和 `ti.linalg.experimental` 的 16 个导出文件与
-`forge-v0.7.2` 一致，`ti.algorithms` 的 14 个 `experimental_*` 函数名也已存在于该版。
-这些计数只覆盖显式实验命名。已弃用的 `real_func` 按原发布约定保留。
-存储视图和资源作用域应按生命周期评估，求解计划应按状态复用和失败恢复评估，
-算法原语可分别检查结果顺序、重复索引和工作区约束。本轮只核对上述名单，未变更其发布状态。
+在 `forge-v0.7.2` 中，`ti.linalg.experimental` 有 16 个导出，`ti.algorithms` 有 14 个带
+`experimental_` 前缀的函数。当前源码保留这些兼容名称，常规入口见
+[求解计划](linear_operator.zh.md)和[通用算法](native_algorithms.zh.md)。
+`ti.experimental` 中的存储视图、资源作用域和已弃用的 `real_func` 沿用各自的生命周期约定。

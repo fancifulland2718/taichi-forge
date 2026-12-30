@@ -102,7 +102,7 @@ def _record_legacy_helper_fallback(op_name, method, explicit_method):
                 "provider.rejection.legacy_helper_auto_disabled"
             )
         raise RuntimeError(
-            f"{op_name} method='auto' reached legacy Taichi-kernel fallback, "
+            f"{op_name.removeprefix('experimental_')} method='auto' reached legacy Taichi-kernel fallback, "
             "but auto fallback is disabled. Use an available native method, "
             f"pass method='{explicit_method}' explicitly, or re-enable "
             f"{_LEGACY_HELPER_AUTO_FALLBACK_ENV}."

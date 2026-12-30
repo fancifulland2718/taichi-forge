@@ -62,7 +62,6 @@ def _stored_diagonal_operator(values):
 
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
 def test_single_solve_qualification_factory_true_residual_and_matrix():
-    experimental = ti.linalg.experimental
     diagonal = np.asarray([2.0, 3.0, 5.0, 7.0], dtype=np.float32)
     operator = _diagonal_operator(diagonal)
     exact = np.asarray([0.5, -1.0, 2.0, 1.5], dtype=np.float32)
@@ -74,14 +73,14 @@ def test_single_solve_qualification_factory_true_residual_and_matrix():
             options.update(
                 execution_policy="host_check_every_k", check_interval=4
             )
-        return experimental.SolvePlan(
+        return ti.linalg.SolvePlan(
             operator,
             max_iterations=8,
             atol=1e-6,
             **options,
         )
 
-    report = experimental.qualify_solve_plan(
+    report = ti.linalg.qualify_solve_plan(
         make_plan,
         rhs,
         reference=lambda _: exact,
@@ -113,7 +112,7 @@ def test_single_solve_qualification_factory_true_residual_and_matrix():
         "single_diagonal"
     )
 
-    matrix = experimental.summarize_solve_qualifications([report])
+    matrix = ti.linalg.summarize_solve_qualifications([report])
     assert matrix["schema"] == (
         "taichi_forge.linalg.solve_qualification_matrix.v1"
     )
@@ -342,3 +341,8 @@ def test_solve_qualification_rejects_invalid_controls_and_shapes():
     assert statuses["solution_reference"] == "failed"
     with pytest.raises(TypeError, match="SolveQualificationReport"):
         experimental.summarize_solve_qualifications([object()])
+
+
+def test_solve_plan_compatibility_exports():
+    for name in ti.linalg.experimental.__all__:
+        assert getattr(ti.linalg, name) is getattr(ti.linalg.experimental, name)

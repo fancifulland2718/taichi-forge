@@ -1,4 +1,4 @@
-"""Provider-neutral qualification evidence for experimental solve plans."""
+"""Provider-neutral qualification evidence for solve plans."""
 
 import copy
 import json

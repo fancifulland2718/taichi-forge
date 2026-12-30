@@ -103,7 +103,7 @@ def simulate(cells=128, steps=4, check=False, timings=False):
         if step == 0:
             matrix = pattern.matrix(values)
             preconditioner = ti.linalg.inverse_block_diagonal(inverse, SPECIES, assume_nonsingular=True)
-            plan = ti.linalg.experimental.SolvePlan(
+            plan = ti.linalg.SolvePlan(
                 ti.linalg.aslinearoperator(matrix), method="gmres", preconditioner=preconditioner,
                 restart=8, max_iterations=48, rtol=1e-6, atol=1e-8,
             )

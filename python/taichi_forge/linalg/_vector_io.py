@@ -1,4 +1,4 @@
-"""Runtime-bound dense-field vector views for experimental linear algebra.
+"""Runtime-bound dense-field vector views for linear algebra.
 
 This module deliberately describes storage only.  It does not assign physical
 meaning to field indices or construct active sets.  Supported fields are

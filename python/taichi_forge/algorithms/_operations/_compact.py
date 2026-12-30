@@ -49,7 +49,7 @@ _SUPPORTED_COMPACT_METHODS = supported_primitive_methods("compact")
 
 
 class CompactWorkspace(_OrderApplyWorkspaceMixin):
-    """Workspace for experimental stable flag compaction.
+    """Workspace for stable flag compaction.
 
     The field path keeps a Forge-kernel prefix buffer plus a PrefixSumExecutor.
     CUDA ndarray and dense-field fast paths use the Driver-only compact
@@ -338,24 +338,24 @@ def _check_compact_request(values, flags, output, count, method, workspace):
         raise NotImplementedError(f"compact method '{method}' is not implemented.")
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(output):
         raise NotImplementedError(
-            "experimental_compact() whole vector/matrix StructNdarray member "
+            "compact() whole vector/matrix StructNdarray member "
             "views are not native-supported yet. Use a whole StructNdarray raw "
             "payload when all fields should be compacted together, or use "
             "component=... scalar member views after a strided compact backend "
             "is added."
         )
     if not (_is_1d(values) and _is_1d(flags) and _is_1d(output)):
-        raise ValueError("experimental_compact() expects 1D values, flags, and output.")
+        raise ValueError("compact() expects 1D values, flags, and output.")
     if values.shape[0] != flags.shape[0]:
-        raise ValueError("experimental_compact() values and flags must have the same length.")
+        raise ValueError("compact() values and flags must have the same length.")
     if output.shape[0] < values.shape[0]:
-        raise ValueError("experimental_compact() output must have at least input length.")
+        raise ValueError("compact() output must have at least input length.")
     if values.dtype != output.dtype:
-        raise TypeError("experimental_compact() values and output dtype must match.")
+        raise TypeError("compact() values and output dtype must match.")
     if flags.dtype != i32:
-        raise TypeError("experimental_compact() currently expects ti.i32 flags.")
+        raise TypeError("compact() currently expects ti.i32 flags.")
     if count.dtype != i32:
-        raise TypeError("experimental_compact() currently expects ti.i32 count.")
+        raise TypeError("compact() currently expects ti.i32 count.")
     if isinstance(values, Ndarray) or isinstance(flags, Ndarray) or isinstance(output, Ndarray):
         if not (
             isinstance(values, Ndarray)
@@ -364,18 +364,18 @@ def _check_compact_request(values, flags, output, count, method, workspace):
             and isinstance(count, Ndarray)
         ):
             raise TypeError(
-                "experimental_compact() ndarray mode requires values, flags, "
+                "compact() ndarray mode requires values, flags, "
                 "output, and count all to be ti.ndarray."
             )
         if not _is_1d(count) or count.shape[0] < 1:
-            raise ValueError("experimental_compact() ndarray count must be shape >= 1.")
+            raise ValueError("compact() ndarray count must be shape >= 1.")
         if not _supports_opaque_raw_payload(values, _COMPACT_VALUE_DTYPES):
             raise TypeError(
-                "experimental_compact() ndarray mode currently supports ti.u32, "
+                "compact() ndarray mode currently supports ti.u32, "
                 "ti.i32, ti.f32, ti.u64, ti.i64, ti.f64, and StructNdarray values."
             )
         _check_ndarray_payload_compatible(
-            values, output, "experimental_compact()"
+            values, output, "compact()"
         )
     else:
         count_is_scalar_field = (
@@ -405,13 +405,13 @@ def _check_compact_request(values, flags, output, count, method, workspace):
             )
         if not dense_field_native_mode and values.dtype not in _RLE_KEY_DTYPES:
             raise TypeError(
-                "experimental_compact() field_scan helper fallback currently "
+                "compact() field_scan helper fallback currently "
                 "supports 32- and 64-bit integers; dense native field mode supports "
                 "ti.u32, ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64 values."
             )
         if not count_is_scalar_field:
             raise TypeError(
-                "experimental_compact() field mode requires a scalar ti.field count."
+                "compact() field mode requires a scalar ti.field count."
             )
     if workspace is not None and not isinstance(workspace, CompactWorkspace):
         raise TypeError("workspace must be a CompactWorkspace instance or None.")
@@ -436,7 +436,7 @@ def _try_cuda_device_compact(values, flags, output, count, workspace):
     if method is None:
         return False
     value_type = _raw_payload_value_type(
-        values, _COMPACT_VALUE_TYPE, "experimental_compact()"
+        values, _COMPACT_VALUE_TYPE, "compact()"
     )
     call_args = (values.arr, flags.arr, output.arr, count.arr, value_type)
     temp_bytes = method(*call_args)
@@ -476,7 +476,7 @@ def _try_cuda_cub_compact(values, flags, output, count, workspace):
     if method is None:
         return False
     value_type = _raw_payload_value_type(
-        values, _COMPACT_VALUE_TYPE, "experimental_compact()"
+        values, _COMPACT_VALUE_TYPE, "compact()"
     )
     call_args = (values.arr, flags.arr, output.arr, count.arr, value_type)
     temp_bytes = method(*call_args)
@@ -516,7 +516,7 @@ def _try_vulkan_native_compact(values, flags, output, count, workspace):
     if method is None:
         return False
     value_type = _raw_payload_value_type(
-        values, _COMPACT_VALUE_TYPE, "experimental_compact()"
+        values, _COMPACT_VALUE_TYPE, "compact()"
     )
     call_args = (values.arr, flags.arr, output.arr, count.arr, value_type)
     temp_bytes = method(*call_args)
@@ -556,7 +556,7 @@ def _try_cpu_native_compact(values, flags, output, count, workspace):
     if method is None:
         return False
     value_type = _raw_payload_value_type(
-        values, _COMPACT_VALUE_TYPE, "experimental_compact()"
+        values, _COMPACT_VALUE_TYPE, "compact()"
     )
     call_args = (values.arr, flags.arr, output.arr, count.arr, value_type)
     temp_bytes = method(*call_args)
@@ -709,7 +709,7 @@ def _compact_field_scan(values, flags, output, count, workspace, method):
         return workspace
     if values.dtype not in _RLE_KEY_DTYPES:
         raise RuntimeError(
-            "experimental_compact() floating-point field values "
+            "compact() floating-point field values "
             "require an available native dense field compact backend."
         )
     if arch in (x64, arm64):
@@ -729,7 +729,7 @@ def _compact_field_scan(values, flags, output, count, workspace, method):
     return workspace
 
 
-def experimental_compact(
+def compact(
     values,
     flags,
     output,
@@ -740,7 +740,7 @@ def experimental_compact(
 ):
     """Stable compact values where ``flags[i] != 0``.
 
-    This is an experimental Forge primitive. ``count`` remains on device:
+    ``count`` remains on device:
     ndarray mode expects a one-element ndarray, while field mode expects a
     scalar field. Native ndarray mode supports 4-byte-aligned scalar, tensor,
     and StructNdarray raw payloads. Field fallback supports signed and unsigned
@@ -750,21 +750,21 @@ def experimental_compact(
     _warn_cuda_toolkit_reference_method(method)
     reject_unsupported_automatic_ad("compact")
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(output):
-        _check_matching_struct_tensor_member_views("experimental_compact()", values, output)
+        _check_matching_struct_tensor_member_views("compact()", values, output)
         if not (isinstance(flags, Ndarray) and isinstance(count, Ndarray)):
             raise TypeError(
-                "experimental_compact() whole tensor member views require "
+                "compact() whole tensor member views require "
                 "ti.ndarray flags and count."
             )
         if flags.dtype != i32 or count.dtype != i32:
             raise TypeError(
-                "experimental_compact() whole tensor member views require "
+                "compact() whole tensor member views require "
                 "ti.i32 flags and count."
             )
         n = values.shape[0]
         if flags.shape[0] != n or output.shape[0] < n:
             raise ValueError(
-                "experimental_compact() values, flags, and output sizes are "
+                "compact() values, flags, and output sizes are "
                 "incompatible."
             )
         if workspace is None:
@@ -860,3 +860,7 @@ def experimental_compact(
             "experimental_compact()", method, "field_scan"
         )
     _compact_field_scan(values, flags, output, count, workspace, method)
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_compact = compact

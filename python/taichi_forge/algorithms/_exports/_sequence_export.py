@@ -180,7 +180,7 @@ def _transform(call, context):
     if packed_fields:
         # Match the whole-Field entry path, which accepts the native numeric
         # types before the narrower generic Field fallback is considered.
-        algorithms._check_matching_matrix_fields("experimental_transform()", src, dst)
+        algorithms._check_matching_matrix_fields("transform()", src, dst)
         call.workspace.check_shape(algorithms._shape_numel(src))
     else:
         algorithms._check_transform_request(src, dst, call.kwargs["method"], call.workspace)

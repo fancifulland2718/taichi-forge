@@ -18,10 +18,10 @@ primitive 时，native 后端只按固定字节宽度移动完整结构元素，
 
 - `ti.algorithms.sort(keys, values)`
 - `ti.algorithms.sort_by_key(keys, values)`
-- `ti.algorithms.experimental_compact(values, flags, output, count)`
-- `ti.algorithms.experimental_gather(src, indices, dst)`
-- `ti.algorithms.experimental_scatter(src, indices, dst)`
-- `ti.algorithms.experimental_bucket_builder(keys, values, offsets, output)`
+- `ti.algorithms.compact(values, flags, output, count)`
+- `ti.algorithms.gather(src, indices, dst)`
+- `ti.algorithms.scatter(src, indices, dst)`
+- `ti.algorithms.bucket_builder(keys, values, offsets, output)`
 
 示例：
 
@@ -44,13 +44,13 @@ strided member view。它记录成员 byte offset 和 AOS stride，可在受支�
 适用入口：
 
 - `PrefixSumExecutor.run()`
-- `ti.algorithms.experimental_transform()`
-- `ti.algorithms.experimental_reduce()`
-- `ti.algorithms.experimental_gather()`
-- `ti.algorithms.experimental_scatter()`
-- `ti.algorithms.experimental_scatter_add()`
-- `ti.algorithms.experimental_grouped_reduce()`
-- `ti.algorithms.experimental_histogram()` 的 scalar integer member path
+- `ti.algorithms.transform()`
+- `ti.algorithms.reduce()`
+- `ti.algorithms.gather()`
+- `ti.algorithms.scatter()`
+- `ti.algorithms.scatter_add()`
+- `ti.algorithms.grouped_reduce()`
+- `ti.algorithms.histogram()` 的 scalar integer member path
 
 示例：
 
@@ -58,7 +58,7 @@ strided member view。它记录成员 byte offset 和 AOS stride，可在受支�
 values = ti.ndarray(payload, shape=n)
 red = values.field("color", component=0)
 
-ti.algorithms.experimental_transform(red, red, scale=0.5, bias=0.0)
+ti.algorithms.transform(red, red, scale=0.5, bias=0.0)
 ```
 
 ## Tensor member view
@@ -96,7 +96,7 @@ packed native fast path取决于成员 lane 在 AOS 布局中是否连续以及�
 ```python
 workspace = None
 for _ in range(num_steps):
-    workspace = ti.algorithms.experimental_grouped_reduce(
+    workspace = ti.algorithms.grouped_reduce(
         keys, values.field("mass"), output, method="auto", workspace=workspace
     )
 ```

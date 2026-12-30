@@ -45,7 +45,7 @@ _SUPPORTED_TRANSFORM_METHODS = supported_primitive_methods("transform")
 
 
 class TransformWorkspace:
-    """Workspace metadata for experimental affine transforms.
+    """Workspace metadata for affine transforms.
 
     CUDA driver and CPU native paths are zero-workspace. Vulkan native uses one
     cached 8-byte params buffer; field/SNode fallback stays in Forge kernels.
@@ -206,7 +206,7 @@ def _transform_value_type(dtype):
     if dtype in _REDUCE_VALUE_TYPE:
         return _REDUCE_VALUE_TYPE[dtype]
     raise TypeError(
-        "experimental_transform() currently supports ti.u32, ti.i32, ti.f32, "
+        "transform() currently supports ti.u32, ti.i32, ti.f32, "
         "ti.u64, ti.i64, and ti.f64 ndarray values."
     )
 
@@ -218,17 +218,17 @@ def _check_transform_request(src, dst, method, workspace):
     dst_shape = _shape_tuple(dst)
     if src_shape is None or dst_shape is None or len(src_shape) == 0:
         raise ValueError(
-            "experimental_transform() expects shaped source and destination."
+            "transform() expects shaped source and destination."
         )
     if src_shape != dst_shape:
         raise ValueError(
-            "experimental_transform() source and destination shapes differ."
+            "transform() source and destination shapes differ."
         )
-    _check_no_struct_numeric_payload("experimental_transform()", src, dst)
+    _check_no_struct_numeric_payload("transform()", src, dst)
     if src.dtype != dst.dtype:
-        raise TypeError("experimental_transform() source and destination dtype must match.")
+        raise TypeError("transform() source and destination dtype must match.")
     if isinstance(src, Ndarray) and isinstance(dst, Ndarray):
-        _check_ndarray_payload_compatible(src, dst, "experimental_transform()")
+        _check_ndarray_payload_compatible(src, dst, "transform()")
     src_is_view = _is_struct_scalar_member_view(src)
     dst_is_view = _is_struct_scalar_member_view(dst)
     src_view = _primitive_view(src, allow_dense_nd=True)
@@ -254,17 +254,17 @@ def _check_transform_request(src, dst, method, workspace):
             and not _is_opaque_raw_payload(dst)
         ):
             raise TypeError(
-                "experimental_transform() ndarray mode requires a ti.ndarray "
+                "transform() ndarray mode requires a ti.ndarray "
                 "or StructNdarray scalar member view source and destination."
             )
         if src.dtype not in (u32, i32, f32, u64, i64, f64):
             raise TypeError(
-                "experimental_transform() ndarray mode currently supports "
+                "transform() ndarray mode currently supports "
                 "ti.u32, ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64."
             )
     elif src.dtype not in (i32, f32):
         raise TypeError(
-            "experimental_transform() field mode currently supports ti.i32 and "
+            "transform() field mode currently supports ti.i32 and "
             "ti.f32. Use ndarray native mode for wider scalar values."
         )
     if workspace is not None and not isinstance(workspace, TransformWorkspace):
@@ -901,12 +901,12 @@ def _try_native_packed_tensor_transform(src, dst, method, value_type, scale, bia
 def _transform_kernel(src, dst, scale, bias):
     if _is_struct_scalar_member_view(src):
         raise RuntimeError(
-            "experimental_transform() StructNdarray scalar member views require "
+            "transform() StructNdarray scalar member views require "
             "a native strided-view backend."
         )
     if not _is_1d(src) or not _is_1d(dst):
         raise RuntimeError(
-            "experimental_transform() kernel fallback currently supports only "
+            "transform() kernel fallback currently supports only "
             "1D fields/ndarrays; use a native ndarray backend for dense ND "
             "transform."
         )
@@ -918,7 +918,7 @@ def _transform_kernel(src, dst, scale, bias):
             transform_affine_f32_ndarray(src, dst, scale, bias, n)
         else:
             raise RuntimeError(
-                "experimental_transform() ndarray dtype requires an available "
+                "transform() ndarray dtype requires an available "
                 "native backend."
             )
     else:

@@ -510,7 +510,7 @@ def test_fwd_mode_kernel_fallback_jvp_for_reduce_and_indexed_ops():
     reduce_out = ti.field(ti.f32, shape=(), needs_dual=True)
     reduce_src.from_numpy(np.arange(n, dtype=np.float32))
     with ti.ad.FwdMode(loss=reduce_out, param=reduce_src, seed=[1.0] * n):
-        ti.algorithms.experimental_reduce(
+        ti.algorithms.reduce(
             reduce_src,
             reduce_out,
             op="sum",
@@ -524,7 +524,7 @@ def test_fwd_mode_kernel_fallback_jvp_for_reduce_and_indexed_ops():
     gather_src.from_numpy(np.arange(n, dtype=np.float32))
     gather_indices.from_numpy(reverse)
     with ti.ad.FwdMode(loss=gather_dst, param=gather_src, seed=[1.0] * n):
-        ti.algorithms.experimental_gather(
+        ti.algorithms.gather(
             gather_src,
             gather_indices,
             gather_dst,
@@ -538,7 +538,7 @@ def test_fwd_mode_kernel_fallback_jvp_for_reduce_and_indexed_ops():
     scatter_src.from_numpy(np.arange(n, dtype=np.float32))
     scatter_indices.from_numpy(reverse)
     with ti.ad.FwdMode(loss=scatter_dst, param=scatter_src, seed=[1.0] * n):
-        ti.algorithms.experimental_scatter(
+        ti.algorithms.scatter(
             scatter_src,
             scatter_indices,
             scatter_dst,
@@ -553,7 +553,7 @@ def test_fwd_mode_kernel_fallback_jvp_for_reduce_and_indexed_ops():
     add_dst.fill(0)
     add_indices.from_numpy(duplicate)
     with ti.ad.FwdMode(loss=add_dst, param=add_src, seed=[1.0] * n):
-        ti.algorithms.experimental_scatter_add(
+        ti.algorithms.scatter_add(
             add_src,
             add_indices,
             add_dst,

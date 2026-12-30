@@ -288,7 +288,7 @@ def _rle_mark_boundaries_and_starts(
     _consecutive_head_kernel(with_indices=True, ndarray_mode=ndarray_mode)(keys, flags, starts, n, capacity)
 
 
-def experimental_unique(
+def unique(
     values,
     output,
     count,
@@ -308,9 +308,9 @@ def experimental_unique(
     _warn_cuda_toolkit_reference_method(method)
     reject_unsupported_automatic_ad("unique")
     if mode != "consecutive":
-        raise ValueError("experimental_unique() currently supports mode='consecutive'.")
+        raise ValueError("unique() currently supports mode='consecutive'.")
     capacity, n, ndarray_mode = _check_rle_key_output_count(
-        "experimental_unique()",
+        "unique()",
         values,
         output,
         count,
@@ -319,7 +319,7 @@ def experimental_unique(
         size,
     )
     _check_rle_storage_aliases(
-        "experimental_unique()", (values,), (output, count)
+        "unique()", (values,), (output, count)
     )
     if workspace is None:
         workspace = _rle_default_workspace(
@@ -356,7 +356,7 @@ def experimental_unique(
     return workspace
 
 
-def experimental_unique_by_key(
+def unique_by_key(
     keys,
     values,
     unique_keys,
@@ -374,10 +374,10 @@ def experimental_unique_by_key(
     reject_unsupported_automatic_ad("unique_by_key")
     if mode != "consecutive":
         raise ValueError(
-            "experimental_unique_by_key() currently supports mode='consecutive'."
+            "unique_by_key() currently supports mode='consecutive'."
         )
     capacity, n, ndarray_mode = _check_rle_key_output_count(
-        "experimental_unique_by_key()",
+        "unique_by_key()",
         keys,
         unique_keys,
         count,
@@ -386,14 +386,14 @@ def experimental_unique_by_key(
         size,
     )
     _check_rle_payload(
-        "experimental_unique_by_key()",
+        "unique_by_key()",
         keys,
         values,
         unique_values,
         ndarray_mode=ndarray_mode,
     )
     _check_rle_storage_aliases(
-        "experimental_unique_by_key()",
+        "unique_by_key()",
         (keys, values),
         (unique_keys, unique_values, count),
     )
@@ -459,7 +459,7 @@ def _check_run_length_encode_request(
     workspace=None,
 ):
     capacity, n, ndarray_mode = _check_rle_key_output_count(
-        "experimental_run_length_encode()",
+        "run_length_encode()",
         keys,
         unique_keys,
         run_count,
@@ -469,31 +469,31 @@ def _check_run_length_encode_request(
     )
     if not _is_1d(run_lengths):
         raise ValueError(
-            "experimental_run_length_encode() expects 1D run_lengths."
+            "run_length_encode() expects 1D run_lengths."
         )
     if run_lengths.dtype != i32:
         raise TypeError(
-            "experimental_run_length_encode() run_lengths must use ti.i32."
+            "run_length_encode() run_lengths must use ti.i32."
         )
     if run_lengths.shape[0] < capacity:
         raise ValueError(
-            "experimental_run_length_encode() run_lengths capacity must be at "
+            "run_length_encode() run_lengths capacity must be at "
             "least input length."
         )
     if _rle_uses_ndarray_storage(run_lengths) != ndarray_mode:
         raise TypeError(
-            "experimental_run_length_encode() keys, outputs, and run_lengths "
+            "run_length_encode() keys, outputs, and run_lengths "
             "must use one storage mode."
         )
     _check_rle_storage_aliases(
-        "experimental_run_length_encode()",
+        "run_length_encode()",
         (keys,),
         (unique_keys, run_lengths, run_count),
     )
     return capacity, n, ndarray_mode
 
 
-def experimental_run_length_encode(
+def run_length_encode(
     keys,
     unique_keys,
     run_lengths,
@@ -571,3 +571,9 @@ def experimental_run_length_encode(
         )
     workspace._update_usage()
     return workspace
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_unique = unique
+experimental_unique_by_key = unique_by_key
+experimental_run_length_encode = run_length_encode

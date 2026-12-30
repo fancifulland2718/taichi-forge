@@ -31,26 +31,29 @@
 | `ti.algorithms.device_worklist_append_unique_direct(...)` | 在本次 transition 内按 dense integer key 唯一 append，无需清空 tag table。 |
 | `ti.algorithms.DeviceWorklistSequence(args)` | 把一次 worklist transition 记录为 Graph native action。 |
 | `ti.algorithms.DeterministicScatterReducePlan(indices, num_groups)` | 复用固定 scatter topology，按稳定 source 顺序做浮点 reduction。 |
-| `ti.algorithms.experimental_compact(values, flags, output, count, ...)` | 按 flags 过滤并写入紧凑输出。 |
-| `ti.algorithms.experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, ...)` | 完全在 device 上编码连续整数 key run。 |
-| `ti.algorithms.experimental_unique(values, output, count, ...)` | 选择每个连续相等 run 的首项。 |
-| `ti.algorithms.experimental_unique_by_key(keys, values, unique_keys, unique_values, count, ...)` | 选择每个连续 key run 的第一个 payload。 |
-| `ti.algorithms.experimental_segmented_reduce(values, layout, output, ...)` | 无 host round-trip 地 reduce 每个可复用 dense segment。 |
-| `ti.algorithms.experimental_segmented_scan(values, layout, output, ...)` | 在每个可复用 dense segment 内做 inclusive/exclusive scan。 |
-| `ti.algorithms.experimental_reduce(values, output, op="sum", ...)` | 将 values reduce 到 `output[0]`。 |
-| `ti.algorithms.experimental_histogram(values, bins, ...)` | 将整数 values 统计到 bins。 |
-| `ti.algorithms.experimental_transform(src, dst, scale=..., bias=..., ...)` | 元素级 affine transform 和 copy。 |
-| `ti.algorithms.experimental_gather(src, indices, dst, ...)` | Indexed read。 |
-| `ti.algorithms.experimental_scatter(src, indices, dst, ...)` | Indexed write。 |
-| `ti.algorithms.experimental_scatter_add(src, indices, dst, ...)` | Indexed add；支持时走后端 atomics 或 staged reduction。 |
-| `ti.algorithms.experimental_bucket_builder(keys, values, offsets, output, ...)` | 构建 grouped/bucketed value output。 |
-| `ti.algorithms.experimental_grouped_reduce(keys, values, output, ...)` | 按整数 group key reduce values。 |
+| `ti.algorithms.compact(values, flags, output, count, ...)` | 按 flags 过滤并写入紧凑输出。 |
+| `ti.algorithms.run_length_encode(keys, unique_keys, run_lengths, run_count, ...)` | 完全在 device 上编码连续整数 key run。 |
+| `ti.algorithms.unique(values, output, count, ...)` | 选择每个连续相等 run 的首项。 |
+| `ti.algorithms.unique_by_key(keys, values, unique_keys, unique_values, count, ...)` | 选择每个连续 key run 的第一个 payload。 |
+| `ti.algorithms.segmented_reduce(values, layout, output, ...)` | 无 host round-trip 地 reduce 每个可复用 dense segment。 |
+| `ti.algorithms.segmented_scan(values, layout, output, ...)` | 在每个可复用 dense segment 内做 inclusive/exclusive scan。 |
+| `ti.algorithms.reduce(values, output, op="sum", ...)` | 将 values reduce 到 `output[0]`。 |
+| `ti.algorithms.histogram(values, bins, ...)` | 将整数 values 统计到 bins。 |
+| `ti.algorithms.transform(src, dst, scale=..., bias=..., ...)` | 元素级 affine transform 和 copy。 |
+| `ti.algorithms.gather(src, indices, dst, ...)` | Indexed read。 |
+| `ti.algorithms.scatter(src, indices, dst, ...)` | Indexed write。 |
+| `ti.algorithms.scatter_add(src, indices, dst, ...)` | Indexed add；支持时走后端 atomics 或 staged reduction。 |
+| `ti.algorithms.bucket_builder(keys, values, offsets, output, ...)` | 构建 grouped/bucketed value output。 |
+| `ti.algorithms.grouped_reduce(keys, values, output, ...)` | 按整数 group key reduce values。 |
 | `ti.algorithms.count_if(flags, ...)` / `any_if()` / `all_if()` | 在 kernel 外部发起 device-side 数值谓词检查。 |
 | `ti.algorithms.nan_count(values, ...)` / `inf_count()` / `all_finite()` | 在 device 上统计 NaN/Inf/非有限值。 |
 | `ti.algorithms.index_bounds_check(indices, lower=..., upper=...)` | 在 device 上统计越界 index。 |
 | `ti.algorithms.max_abs(values, ...)` / `max_abs_delta(values, reference, ...)` | 在 device 上计算收敛/误差类最大绝对值指标。 |
 
-名称里的 `experimental_` 表示这是 Forge 公开入口，但演进节奏会比长期 vanilla API 更保守。
+当前源码中，从 `compact` 到 `grouped_reduce` 的 14 个算法可直接通过 `ti.algorithms` 调用。
+例如，`ti.algorithms.reduce` 与 0.7.3 中的 `ti.algorithms.experimental_reduce` 指向同一个函数。
+旧名称继续可用。能力查询同时识别两种名称，历史诊断计数保留原键名。
+`device_*` 接口使用独立的设备计数和状态约定，不能按名称互换。
 
 CUDA ndarray/member 的 grouped sum 中，`cuda_segmented`、`cuda_two_level`、
 `segmented` 和 `two_level` 当前与 `cuda_device` 使用相同的清零＋原子累加实现，
@@ -193,7 +196,7 @@ CUDA capture。报告分别显示私有 flags 与最近观测到的共享 native
 新增按入口区分的 `aot_routes`：
 
 ```python
-contract = ti.algorithms.primitive_capability("experimental_reduce")
+contract = ti.algorithms.primitive_capability("reduce")
 for operand in contract.operands:
     print(operand.name, operand.dtypes, operand.ranks, operand.layouts)
 for route in contract.aot_routes:
@@ -209,7 +212,7 @@ for method in active.methods:
 `ti.init()` 前调用。它们按 operand role 报告 dtype、rank、layout、storage，
 并描述 backend method、稳定性、确定性、atomic 顺序依赖、primal/forward/reverse/
 explicit-adjoint、Graph、AOT、workspace 与 fallback 合同。也可以用
-`experimental_reduce` 等公开入口名作为 family alias。
+`reduce` 等公开入口名作为 family alias。
 
 `aot_routes` 分别列出 `Module.add_primitive`、`PrimitiveSequence`、prepared recording
 和已物化 Graph 的专用导出路径。`aot="selected_execution_plan_routes"` 表示存在所列
@@ -305,8 +308,8 @@ CPU、CUDA 和 Vulkan 支持 `method="ordered"`。以下展示普通调用和入
 若要直接重放序列，调用 `seq.run()`。每次运行都读取当前绑定的键和值。
 
 ```python
-ti.algorithms.experimental_scatter_add(values, keys, dst, method="ordered")
-ti.algorithms.experimental_grouped_reduce(keys, values, sums, method="ordered")
+ti.algorithms.scatter_add(values, keys, dst, method="ordered")
+ti.algorithms.grouped_reduce(keys, values, sums, method="ordered")
 
 seq = ti.algorithms.primitive_sequence()
 seq.scatter_add(values, keys, dst, method="ordered")
@@ -551,9 +554,9 @@ native 执行与 Graph recording 的固定成本不同，不能保证所有规�
 - Dense field/SNode 只有在能证明兼容 dense layout，或能提供安全 staging 路径时才走支持路径。
 - `StructNdarray` 可作为 order/copy 类 primitive 的 opaque payload。部分数值 primitive 支持 scalar 或 packed tensor member view；完整语义见 [StructNdarray primitive 语义](struct_ndarray_api.zh.md)。
 - 稀疏、非连续、复杂 SNode 拓扑不能默认假设走 native。
-- 普通 `experimental_scatter()` 要求所有有效 destination index 唯一。
+- 普通 `scatter()` 要求所有有效 destination index 唯一。
   CPU native scatter 会在写入前验证，并拒绝 duplicate；需要 duplicate target 时应使用
-  `experimental_scatter_add()`。
+  `scatter_add()`。
 - duplicate target 的 floating scatter-add 可能受后端 atomic 顺序影响；只有数值合同允许时才应使用。
 
 ## 设备端有效前缀 pipeline
@@ -801,7 +804,7 @@ Forge 提供 device-resident consecutive-run primitive：
 
 ```python
 workspace = ti.algorithms.RunLengthWorkspace(max_items=capacity)
-ti.algorithms.experimental_run_length_encode(
+ti.algorithms.run_length_encode(
     keys,
     unique_keys,
     run_lengths,
@@ -811,8 +814,8 @@ ti.algorithms.experimental_run_length_encode(
 )
 ```
 
-`experimental_unique()` 选择每个连续相等 run 的第一个 value；
-`experimental_unique_by_key()` 同时选择每个 key run 的第一个 payload。这些 API
+`unique()` 选择每个连续相等 run 的第一个 value；
+`unique_by_key()` 同时选择每个 key run 的第一个 payload。这些 API
 都不会隐式排序或构造 hash table。已排序输入会得到全局 sorted unique；任意输入
 保持 consecutive run 顺序。当前合同不实现 global first-occurrence unique。
 unique-by-key 接受 StructNdarray raw payload；dense MatrixField payload 当前要求
@@ -846,10 +849,10 @@ workspace = ti.algorithms.SegmentedWorkspace(
     max_items=layout.capacity,
     max_segments=layout.num_segments,
 )
-ti.algorithms.experimental_segmented_reduce(
+ti.algorithms.segmented_reduce(
     values, layout, per_segment_sum, workspace=workspace
 )
-ti.algorithms.experimental_segmented_scan(
+ti.algorithms.segmented_scan(
     values, layout, scanned, inclusive=True, workspace=workspace
 )
 ```
@@ -1028,7 +1031,7 @@ cache metadata，再在锁外清理资源；并发清理正在使用的显式或
 ```python
 workspace = None
 for _ in range(num_steps):
-    workspace = ti.algorithms.experimental_transform(
+    workspace = ti.algorithms.transform(
         src, dst, scale=2.0, bias=1.0, method="auto", workspace=workspace
     )
 ```
@@ -1037,7 +1040,7 @@ for _ in range(num_steps):
 
 ```python
 ti.algorithms.set_primitive_diagnostics_enabled(True, clear=True)
-ti.algorithms.experimental_transform(src, dst, method="auto")
+ti.algorithms.transform(src, dst, method="auto")
 snapshot = ti.algorithms.get_primitive_runtime_diagnostics()
 print(snapshot["providers"], snapshot["fallbacks"])
 print(ti.algorithms.get_primitive_workspace_statistics())
@@ -1079,5 +1082,4 @@ kernel CGraph，会拒绝包含 Forge native node 的 graph。
 
 ## 与 vanilla Taichi 的关系
 
-vanilla 兼容的 `parallel_sort()` 仍然保留。更广的 `sort()` dispatcher 和 `experimental_*`
-primitive API 是 Forge 增量能力。
+vanilla 兼容的 `parallel_sort()` 仍然保留。扩展的 `sort()` 分派和上述算法是 Forge 提供的能力。

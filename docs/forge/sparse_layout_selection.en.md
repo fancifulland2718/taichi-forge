@@ -15,7 +15,7 @@ Choose from the topology lifetime and access pattern, not from the word
 | Mutable coordinate grid, inactive reads must be zero, struct-for is useful | `pointer -> dense/bitmasked brick` |
 | Truly online append whose count is unknown before insertion | `dynamic` SNode with an explicit logical bound |
 | Persistent one-state-per-key random lookup/update | Experimental bounded `hash` SNode |
-| Rebuild duplicate item keys every step | Sort/RLE/scan primitives; use `experimental_bucket_builder` only when within-bucket order does not matter |
+| Rebuild duplicate item keys every step | Sort/RLE/scan primitives; use `bucket_builder` only when within-bucket order does not matter |
 | Counts are available before fill, such as contact or matrix rows | Device ndarray count-scan-fill |
 | Unique blocks are built once and sampled many times | Application-owned sorted arrays, or a mutable SNode when container semantics are required |
 | A linear solver repeatedly applies a fixed topology | CSR/BSR or a matrix-free operator, not repeated SNode/hash traversal |
@@ -72,7 +72,7 @@ Forge provides scan, sort, RLE, compact, and segmented consumer primitives for
 these workflows.
 
 If repeated keys require deterministic order, stable-sort `(key, source
-ordinal)` before RLE. `experimental_bucket_builder` uses bucket cursors and
+ordinal)` before RLE. `bucket_builder` uses bucket cursors and
 does not promise within-bucket order; invalid bins follow that API's documented
 ignore policy.
 

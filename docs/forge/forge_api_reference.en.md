@@ -2,10 +2,15 @@
 
 [中文](forge_api_reference.zh.md) · [Documentation](index.en.md)
 
-This reference lists public symbols, call positions and support limits for
-Taichi Forge 0.7.3. See the
+This reference covers Taichi Forge 0.7.3 and additions in the current source. See the
 [installed-version guidance](index.en.md#versions-and-installation).
 Initialization and compile options belong in [Forge options](forge_options.en.md).
+
+> **Current source names**　The [primitives](native_algorithms.en.md) and
+> [solver plans](linear_operator.en.md) below use the new names. In 0.7.3,
+> use `ti.algorithms.experimental_*` for the 14 primitives and
+> `ti.linalg.experimental` for solver execution objects. Both older paths
+> remain available in the current source.
 
 ## Navigation
 
@@ -2662,7 +2667,7 @@ Import through:
 ```python
 import taichi_forge as ti
 
-ti.algorithms.experimental_reduce(...)
+ti.algorithms.reduce(...)
 ```
 
 These APIs are Python-scope native primitives. They cannot be called inside
@@ -2972,7 +2977,7 @@ ID from its packed slot. Name fixed arrays and all three `.state` buffers in
 `python -m taichi_forge.examples.graph.device_gather --arch cpu --archive gather.tcm`
 and pass `cpu gather.tcm` to the
 [Runtime consumer](../../tests/python/aot/algorithms/aot_device_gather_probe.py).
-Export each backend separately. Fixed-length `experimental_gather` is unchanged.
+Export each backend separately. Fixed-length `gather` is unchanged.
 
 ### Sum contributions by device target index
 
@@ -3002,7 +3007,7 @@ extent states and the single i32 status element. Keep inputs and bindings
 stable until completion. Each submission validates the frame before summing
 from zero. Only the first m records contribute. Indices may repeat in any
 order, even with m greater than n. Untouched targets and the output tail
-are zero. Existing `experimental_scatter_add` accumulation is unchanged.
+are zero. Existing `scatter_add` accumulation is unchanged.
 
 | `status[0]` | Condition | `summed.state` | Result |
 | --- | --- | --- | --- |
@@ -3036,13 +3041,17 @@ The ordinary `ti.algorithms.device_scatter_min` and `device_scatter_max` take th
 same arguments as `device_scatter_sum` for one or more scalar columns. Empty
 active targets receive NaN for floats or the integer upper bound for min and
 lower bound for max. Numbers precede NaNs and negative zero sorts below positive
-zero. Padding and failed frames receive zeros.
+zero. Padding and failed frames receive zeros. With a fixed target capacity,
+validation reuses one kernel across index buffer lengths. Changing target
+capacity can still trigger compilation.
 
 ### Reduce mutable device segments and locate extrema
 
 Use `ti.algorithms.device_segmented_reduce` or `builder.device_segmented_reduce`
 for scalar sum, min and max on CPU, CUDA or Vulkan. Each invocation reads the
 current device length and boundaries. Output length fixes the number of groups.
+Ordinary calls can change capacity and group count within one runtime. The CPU
+may compile a second kernel when switching between serial and parallel work.
 
 ```python
 # The producer supplies seven values, five offsets and a ti.DeviceExtent(7).
@@ -3656,21 +3665,21 @@ alive across frames.
 
 | API | Purpose |
 | --- | --- |
-| `experimental_compact(values, flags, output, count, *, method="auto", workspace=None)` | Stable compact. Writes items whose `flags[i] != 0` into `output`, and writes the count to a device scalar. |
-| `experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | Encode consecutive equal integer-key runs into unique keys and i32 lengths. |
-| `experimental_unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select the first value from each consecutive equal-value run. |
-| `experimental_unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select one key and the first payload from each consecutive key run. |
-| `experimental_segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | Segment sums or ndarray min/max with optional original indices. |
+| `compact(values, flags, output, count, *, method="auto", workspace=None)` | Stable compact. Writes items whose `flags[i] != 0` into `output`, and writes the count to a device scalar. |
+| `run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | Encode consecutive equal integer-key runs into unique keys and i32 lengths. |
+| `unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select the first value from each consecutive equal-value run. |
+| `unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | Select one key and the first payload from each consecutive key run. |
+| `segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | Segment sums or ndarray min/max with optional original indices. |
 | `argmin(values, output, indices, *, count=None)`, `argmax(...)` | Write the extremum and first original index of a positive prefix. |
-| `experimental_segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | Inclusive or exclusive sum within each segment. |
-| `experimental_reduce(values, output, *, op="sum", method="auto", workspace=None)` | Reduce 1D `values` into scalar `output[0]`. `op` supports `"sum"`, `"min"`, and `"max"` where the selected backend supports them. |
-| `experimental_histogram(values, bins, *, method="auto", workspace=None)` | Histogram integer values into fixed bins. |
-| `experimental_transform(src, dst, *, scale=1, bias=0, method="auto", workspace=None)` | Compute `dst = src * scale + bias`. |
-| `experimental_gather(src, indices, dst, *, method="auto", workspace=None)` | Indexed read: `dst[i] = src[indices[i]]`. |
-| `experimental_scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write: `dst[indices[i]] = src[i]`. |
-| `experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add: `dst[indices[i]] += src[i]`. |
-| `experimental_bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | Build grouped output for integer bucket keys. |
-| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | Sum or select extrema with optional original positions per integer key. |
+| `segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | Inclusive or exclusive sum within each segment. |
+| `reduce(values, output, *, op="sum", method="auto", workspace=None)` | Reduce 1D `values` into scalar `output[0]`. `op` supports `"sum"`, `"min"`, and `"max"` where the selected backend supports them. |
+| `histogram(values, bins, *, method="auto", workspace=None)` | Histogram integer values into fixed bins. |
+| `transform(src, dst, *, scale=1, bias=0, method="auto", workspace=None)` | Compute `dst = src * scale + bias`. |
+| `gather(src, indices, dst, *, method="auto", workspace=None)` | Indexed read: `dst[i] = src[indices[i]]`. |
+| `scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write: `dst[indices[i]] = src[i]`. |
+| `scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add: `dst[indices[i]] += src[i]`. |
+| `bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | Build grouped output for integer bucket keys. |
+| `grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | Sum or select extrema with optional original positions per integer key. |
 
 Common limits:
 
@@ -3678,7 +3687,7 @@ Common limits:
   paths. Sparse and complex SNode trees are not treated as native-compatible.
 - StructNdarray support is member-view based; whole tensor/member semantics are
   intentionally narrower than ndarray scalar paths.
-- `experimental_scatter_add()` with duplicate floating-point targets can differ
+- `scatter_add()` with duplicate floating-point targets can differ
   across backends because atomics do not guarantee the same accumulation order.
 
 #### Consecutive RLE and Unique
@@ -3729,7 +3738,7 @@ layout = ti.algorithms.SegmentedLayout.from_offsets(
 workspace = ti.algorithms.SegmentedWorkspace(
     max_items=16, max_segments=3
 )
-ti.algorithms.experimental_segmented_scan(
+ti.algorithms.segmented_scan(
     values, layout, scanned, workspace=workspace
 )
 ```
@@ -3830,22 +3839,22 @@ Reusable workspace classes:
 
 ```python
 workspace = ti.algorithms.ReduceWorkspace(max_items=n)
-ti.algorithms.experimental_reduce(values, out, workspace=workspace)
+ti.algorithms.reduce(values, out, workspace=workspace)
 ```
 
 | Workspace | Used by |
 | --- | --- |
 | `SortWorkspace(max_items=None, device=None)` | `sort()`, `sort_by_key()` |
-| `CompactWorkspace(max_items=None)` | `experimental_compact()` |
-| `RunLengthWorkspace(max_items=None)` | `experimental_run_length_encode()`, `experimental_unique()`, `experimental_unique_by_key()` |
-| `SegmentedWorkspace(max_items=None, max_segments=None)` | `experimental_segmented_reduce()`, `experimental_segmented_scan()` |
-| `ReduceWorkspace(max_items=None, cache_native_plans=True)` | `experimental_reduce()` |
-| `HistogramWorkspace(max_items=None, max_bins=None)` | `experimental_histogram()` |
-| `TransformWorkspace(max_items=None, cache_native_plans=True)` | `experimental_transform()` |
-| `IndexedCopyWorkspace(max_items=None, cache_native_plans=True)` | `experimental_gather()`, `experimental_scatter()` |
-| `ScatterAddWorkspace(max_items=None, max_groups=None)` | `experimental_scatter_add()` |
-| `BucketBuilderWorkspace(max_items=None, max_bins=None)` | `experimental_bucket_builder()` |
-| `GroupedReduceWorkspace(max_items=None, max_groups=None)` | `experimental_grouped_reduce()` |
+| `CompactWorkspace(max_items=None)` | `compact()` |
+| `RunLengthWorkspace(max_items=None)` | `run_length_encode()`, `unique()`, `unique_by_key()` |
+| `SegmentedWorkspace(max_items=None, max_segments=None)` | `segmented_reduce()`, `segmented_scan()` |
+| `ReduceWorkspace(max_items=None, cache_native_plans=True)` | `reduce()` |
+| `HistogramWorkspace(max_items=None, max_bins=None)` | `histogram()` |
+| `TransformWorkspace(max_items=None, cache_native_plans=True)` | `transform()` |
+| `IndexedCopyWorkspace(max_items=None, cache_native_plans=True)` | `gather()`, `scatter()` |
+| `ScatterAddWorkspace(max_items=None, max_groups=None)` | `scatter_add()` |
+| `BucketBuilderWorkspace(max_items=None, max_bins=None)` | `bucket_builder()` |
+| `GroupedReduceWorkspace(max_items=None, max_groups=None)` | `grouped_reduce()` |
 | `CheckWorkspace(max_items=None)` | device-side checks returning `DeviceCheckResult` |
 | `MetricWorkspace(max_items=None)` | device-side metrics returning `DeviceMetricResult` |
 
@@ -4162,7 +4171,7 @@ best, index = ti.ndarray(ti.f32, 1), ti.ndarray(ti.i32, 1)
 spans, indices = ti.ndarray(ti.f32, 3), ti.ndarray(ti.i32, 3)
 
 ti.algorithms.argmin(values, best, index, count=6)
-ti.algorithms.experimental_segmented_reduce(values, layout, spans, op="min", indices=indices)
+ti.algorithms.segmented_reduce(values, layout, spans, op="min", indices=indices)
 
 builder = ti.graph.GraphBuilder()
 builder.reduce(values, best, count=6, op="min", indices=index)
@@ -4202,7 +4211,7 @@ table. Guard each lookup with `index >= 0`.
 ```python
 extent = ti.DeviceExtent(7)
 extent.set(7)
-ti.algorithms.experimental_grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+ti.algorithms.grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
 ti.algorithms.DevicePrefix(gaps, extent).grouped_reduce(keys, output, op="min", indices=indices)
 builder.keyed_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
 ```
@@ -5747,11 +5756,11 @@ The runtime-bound operator API is documented separately in
 | `ti.linalg.SmallBlockInverseBuilder(block_size, block_count, regularization=0, pivot_tolerance=...)` | Build row-major f32 inverse blocks on device through `build()` or one-dispatch `graph_action()`. | CPU/CUDA/Vulkan, sizes 1–12. Pivot tolerance is relative to the largest absolute regularized block coefficient; f32-unrepresentable controls fail. Per-block device status is 0 success, 1 non-finite, or 2 singular/ill-conditioned; failed output is zero. No implicit status readback or SPD inference. |
 | `ti.linalg.qualify_operator(operator, reference=..., ...)` | Generate versioned, JSON-serializable provider-neutral protocol evidence. | Records oracle/adjoint/generalized apply, synchronous timing, resource stamps, and native counters; unsupported paths do not fall back. |
 | `summarize_operator_qualifications(reports)` | Build a deterministic backend/provider support matrix from detached reports. | Schema-v1 JSON dictionary preserving passed/failed/unsupported status for every check. |
-| `ti.linalg.experimental.qualify_solve_plan(plan_or_factory, rhs, reference=..., ...)` | Generate versioned correctness, lifecycle, and execution evidence for one single or independent-batch plan. | Separates build/first/warm wall time and qualified async submit; records true residual, A/M identity, iteration/work/resource/pacer telemetry; device time is never inferred. |
+| `ti.linalg.qualify_solve_plan(plan_or_factory, rhs, reference=..., ...)` | Generate versioned correctness, lifecycle, and execution evidence for one single or independent-batch plan. | Separates build/first/warm wall time and qualified async submit; records true residual, A/M identity, iteration/work/resource/pacer telemetry; device time is never inferred. |
 | `summarize_solve_qualifications(reports)` | Build a deterministic solver/backend/provider/policy matrix from detached reports. | Schema-v1 JSON dictionary retaining checks, timing availability, normalized work metrics, and original telemetry. |
-| `ti.linalg.experimental.PreconditionerPlan(target, action, method=..., behavior=..., selection=...).setup()` | Establish provenance and compatibility for a fixed-linear approximate inverse or a bounded variable-linear action table. | `action` is one operator for `fixed_linear` or a 1-32 operator sequence for `variable_linear`; the latter uses `selection="cyclic"` for FGMRES. CPU/CUDA/Vulkan; target updates are stale by default. A recordable fixed-linear action can be consumed by Graph PCG while each ticket pins its exact approved target/action pair. A variable table validates every action before publishing any generation. |
+| `ti.linalg.PreconditionerPlan(target, action, method=..., behavior=..., selection=...).setup()` | Establish provenance and compatibility for a fixed-linear approximate inverse or a bounded variable-linear action table. | `action` is one operator for `fixed_linear` or a 1-32 operator sequence for `variable_linear`; the latter uses `selection="cyclic"` for FGMRES. CPU/CUDA/Vulkan; target updates are stale by default. A recordable fixed-linear action can be consumed by Graph PCG while each ticket pins its exact approved target/action pair. A variable table validates every action before publishing any generation. |
 | `preconditioner.pin()` / `.apply(r, out=None, iteration=0)` / `.metadata` / `.statistics()` | Pin exact target/action generations and apply a native action. | No Python hot-path callback; `iteration` selects a variable-linear action. Reports build/accepted stamps, schedule update counters, generation publish/retire/release telemetry, and refresh operation/transfer/resource counters. Solver telemetry separately reports action selections and wraps. |
-| `ti.linalg.experimental.SolvePlan(operator, method=..., preconditioner=..., execution_policy=..., check_interval=..., restart=..., submission_workspace_lanes=1, submission_workspace_saturation="wait")` | Build a persistent CG, PCG, MINRES, BiCGSTAB, restarted GMRES, or FGMRES plan. | CPU GMRES/FGMRES support compatible `f32/f64` host actions. CUDA/Vulkan `f32` support fixed stored or compiled providers; FGMRES consumes a finite variable-linear action table, stores `restart` preconditioned basis vectors, and uses direct native submission. Submission workspace options apply only to the cached f32 CG/PCG `submit()` Graph. Restart accepts integers from 1 to 32. See the detailed guide for the complete provider and policy matrix. |
+| `ti.linalg.SolvePlan(operator, method=..., preconditioner=..., execution_policy=..., check_interval=..., restart=..., submission_workspace_lanes=1, submission_workspace_saturation="wait")` | Build a persistent CG, PCG, MINRES, BiCGSTAB, restarted GMRES, or FGMRES plan. | CPU GMRES/FGMRES support compatible `f32/f64` host actions. CUDA/Vulkan `f32` support fixed stored or compiled providers; FGMRES consumes a finite variable-linear action table, stores `restart` preconditioned basis vectors, and uses direct native submission. Submission workspace options apply only to the cached f32 CG/PCG `submit()` Graph. Restart accepts integers from 1 to 32. See the detailed guide for the complete provider and policy matrix. |
 | `plan.graph_action(rhs_arg, output_arg, initial_guess=..., name=...)` | Inline a complete f32 CG/PCG solve as a structured Graph action and expose device terminal resources. | Requires recordable A and optional fixed-linear M. `action.allocate_terminal()` supplies the explicit runtime packet; one compiled Graph instance owns one completion-fenced workspace lane. |
 | `action.statistics()` / `plan.graph_action_statistics()` | Attribute enclosing Graph submissions, observed ticket completions, and explicit terminal snapshots to one action or all actions created by a plan. | Adds no device dispatch or implicit terminal readback. Iterations advance only when `terminal.snapshot()` materializes the packet; a nested packet describes its last action invocation. |
 | `plan.submit(rhs, initial_guess=None, out=None, pacer=None, lane=None, on_saturation="wait", telemetry=False, workspace_lane=None)` | Submit one complete solve and return `SolvePlanSubmission`. GPU submissions accept the same `False`/`"summary"`/`"timestamps"` modes as `Graph.submit()`; `True` aliases timestamps. | CUDA/Vulkan require a recordable f32 CG/PCG device-convergent plan, reuse one cached Graph/ticket, and materialize terminal state only in `result()`. CPU executes exact native `solve()` synchronously and returns a completed lane-0 submission without Graph telemetry. |
@@ -5759,7 +5768,7 @@ The runtime-bound operator API is documented separately in
 | `plan.submission_statistics()` | Inspect cached submission variants, lanes, bytes, calls, failures, telemetry requests, and terminal materializations. | No-initial and explicit-initial variants are independent Graphs and therefore own independent lane pools. |
 | `plan.solve(rhs, initial_guess=None, out=None)` | Return an immutable `SolveResult` with solution, true-residual terminal state, and structured `breakdown_reason`. | Scalar one-dimensional ndarray or supported dense field/view. Qualified recordable Graph Krylov binds compact/contiguous Field operands in its preamble/epilogue without separate pack/unpack submissions; other Field layouts use reusable device pack/gather and unpack/scatter. No conversion occurs inside an iteration. RHS/output aliasing is prohibited. |
 | `plan.execution_capabilities()` | Return the backend/provider policy matrix, selected default, automatic replay primitive, and structured unsupported reason. | CUDA stored f32 CSR/BSR CG/PCG defaults to auto-upgrading `bounded_convergent`. CUDA compiled-kernel f32 CG/PCG and compiled-Graph CG report `device_convergent` as `explicit_only`; recordable compiled-Graph PCG selects it automatically. Vulkan recordable compiled-kernel CG/PCG and compiled-Graph PCG select it automatically, while compiled-Graph CG remains explicit-only. Direct requests fail without fallback when unavailable. |
-| `ti.linalg.experimental.BatchedSolvePlan(operator, batch_size, independent_systems=True, ..., active_system_compaction=False)` | Build homogeneous independent f32 CG/PCG over contiguous flat partitions. | CPU/CUDA/Vulkan; per-system tolerance, status, and iteration count. Recordable A/M may explicitly select `device_convergent`; the default remains host-check execution. Active compaction is an explicit CUDA device-convergent recurrence-only capability; it does not compact A/M provider applies. |
+| `ti.linalg.BatchedSolvePlan(operator, batch_size, independent_systems=True, ..., active_system_compaction=False)` | Build homogeneous independent f32 CG/PCG over contiguous flat partitions. | CPU/CUDA/Vulkan; per-system tolerance, status, and iteration count. Recordable A/M may explicitly select `device_convergent`; the default remains host-check execution. Active compaction is an explicit CUDA device-convergent recurrence-only capability; it does not compact A/M provider applies. |
 | `batch_plan.solve(rhs_flat, initial_guess=None, out=None)` | Return a flat solution and immutable per-system `BatchedSolveResult` tuples. | Independent direct-sum systems only; not multi-RHS or block Krylov. |
 | `batch_plan.submit(rhs_flat, initial_guess=None, out=None, pacer=None, lane=None, on_saturation='wait', telemetry=False)` | Submit a solve and return `SolveSubmission`; GPU device-convergent submissions accept `False`, `"summary"`, `"timestamps"`, or compatibility `True`. | CUDA/Vulkan with `fixed_budget_masked` or qualified recordable-A/M `device_convergent`; one plan-owned slot; optional shared `SubmissionPacer`; exact generations and arrays are retained through completion. Device-convergent execution uses one Graph ticket and exposes its exact stop counter at terminal materialization. |
 | `batch_plan.prepare_telemetry(mode)` | Materialize and prepare telemetry for the cached batched Graph replay without solving. | CUDA/Vulkan `execution_policy="device_convergent"` only; fixed-budget host-orchestrated submission has no Graph telemetry arena. |
@@ -5858,6 +5867,10 @@ Failures clear all output. Updated values reuse the structure and have zero padd
 - `device_csr_scale(*csr, out, status, extent=nnz, row_scale=u, column_scale=v)` applies row
   then column factors. Provide at least one. The column count defaults to the column scale
   length or the row count. Pass `cols` for row-only scaling of a rectangular matrix.
+
+These three transforms read dimensions at call time. For the same dtype,
+option combination and execution mode, the compiled kernel can be reused
+across row counts, column counts and storage capacities.
 
 ### Products with mutable CSR rows
 

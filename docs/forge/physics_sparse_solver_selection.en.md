@@ -20,8 +20,8 @@ Choose in this order:
 | Mass-spring or SPD implicit FEM | Fixed CSR/BSR + CG with Jacobi/block-Jacobi; use BSR for natural 2–12 DOF blocks |
 | Implicit MPM with a changing active grid | Use SNodes for spatial assembly, then publish compact DOFs and an explicit or matrix-free operator before iteration |
 | Per-step particle/contact adjacency | Count-scan-fill or sorted arrays for topology; this is assembly, not a solver choice |
-| Bilateral constraints or symmetric KKT | Complete symmetric CSR/BSR or a compiled self-adjoint operator + `experimental.SolvePlan(method="minres")`; the legacy `SparseMINRES` class remains CPU-only |
-| Frictional or other nonsymmetric linearization | Start with `experimental.SolvePlan(method="bicgstab")` for low storage, or restarted `method="gmres"` when an Arnoldi minimum-residual route is required; both consume supported fixed/compiled operators |
+| Bilateral constraints or symmetric KKT | Complete symmetric CSR/BSR or a compiled self-adjoint operator + `ti.linalg.SolvePlan(method="minres")`; the legacy `SparseMINRES` class remains CPU-only |
+| Frictional or other nonsymmetric linearization | Start with `ti.linalg.SolvePlan(method="bicgstab")` for low storage, or restarted `method="gmres"` when an Arnoldi minimum-residual route is required; both consume supported fixed/compiled operators |
 
 There is no safe selector based only on matrix size, CSR/BSR format, or the word
 "sparse". Taichi does not infer symmetry or positive definiteness from storage.
@@ -48,7 +48,7 @@ matrices can be symmetric but indefinite. Do not route them to CG because they
 are square or block sparse. The legacy `SparseMINRES` class supports CPU
 mutable CSR/CSC and caller-owned fixed CSR/BSR with identity preconditioning.
 
-`experimental.SolvePlan(method="minres")` accepts a trusted self-adjoint
+`ti.linalg.SolvePlan(method="minres")` accepts a trusted self-adjoint
 `LinearOperator`. CPU supports identity-preconditioned `f32/f64`; CUDA and
 Vulkan support `f32` fixed CSR/BSR and compiled providers. The GPU route may
 use identity, the documented fixed-CSR Jacobi or fixed-BSR SPD block-Jacobi,
@@ -65,7 +65,7 @@ MINRES-QLP, minimum-length, field-split, or Schur-complement policy.
 ### Nonsymmetric
 
 Frictional contact linearization, advection-like terms, and some coupled
-systems are nonsymmetric. `experimental.SolvePlan(method="bicgstab")`
+systems are nonsymmetric. `ti.linalg.SolvePlan(method="bicgstab")`
 supports compatible CPU `f32/f64` host actions and CUDA/Vulkan `f32` fixed
 or compiled providers. It accepts identity or a fixed-linear right
 preconditioner and qualifies convergence with the original-system true
@@ -76,7 +76,7 @@ BiCGSTAB can break down and does not prove conditioning. Complementarity,
 active-set logic, Newton iteration, and nonlinear contact remain outside the
 linear runtime contract.
 
-`experimental.SolvePlan(method="gmres")` is the restarted Arnoldi alternative.
+`ti.linalg.SolvePlan(method="gmres")` is the restarted Arnoldi alternative.
 It supports compatible CPU `f32/f64` host actions and CUDA/Vulkan `f32` fixed
 or compiled providers, with identity or fixed-linear right preconditioning.
 Restart accepts integers from 1 to 32. The plan preallocates its complete basis
@@ -86,7 +86,7 @@ general linear-algebra primitive: it does not provide contact policy, an
 active-set/Newton loop, or a domain preconditioner.
 
 When the application already owns a bounded sequence of linear approximate
-inverse actions, `experimental.SolvePlan(method="fgmres")` accepts a
+inverse actions, `ti.linalg.SolvePlan(method="fgmres")` accepts a
 variable-linear `PreconditionerPlan` containing 1 to 32 actions. The cyclic
 selection continues across restart boundaries, all generations are pinned for
 the solve, and the plan reserves a persistent preconditioned `Z` basis. This
@@ -125,11 +125,11 @@ Run `python -m taichi_forge.examples.simulation.implicit_fvm --arch cuda --cells
 | `SparseSolver` direct solve | CSR/CSC providers | Documented CSR provider | Unsupported |
 | `SparseCG` | Mutable and fixed CSR/BSR capabilities | CSR and fixed BSR capabilities; dtype/format restrictions apply | Unsupported |
 | `SparseMINRES` | Mutable and fixed CSR/BSR capabilities | Unsupported | Unsupported |
-| `experimental.SolvePlan(method="minres")` | Compatible operator, identity, `f32/f64` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` |
+| `ti.linalg.SolvePlan(method="minres")` | Compatible operator, identity, `f32/f64` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` | Fixed CSR/BSR or compiled operator, identity/built-in/compatible fixed-linear preconditioner, `f32` |
 | `SparseBiCGSTAB` | Mutable and fixed CSR/BSR capabilities | Unsupported | Unsupported |
-| `experimental.SolvePlan(method="bicgstab")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
-| `experimental.SolvePlan(method="gmres")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` |
-| `experimental.SolvePlan(method="fgmres")` | Compatible host A/actions, variable-linear table, `f32/f64` | Compatible device-native A/actions, restart 1–32, `f32` | Compatible device-native A/actions, restart 1–32, `f32` |
+| `ti.linalg.SolvePlan(method="bicgstab")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
+| `ti.linalg.SolvePlan(method="gmres")` | Compatible host action, identity/fixed-linear right preconditioner, `f32/f64` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` | Fixed CSR/BSR or compiled A/M, restart 1–32, `f32` |
+| `ti.linalg.SolvePlan(method="fgmres")` | Compatible host A/actions, variable-linear table, `f32/f64` | Compatible device-native A/actions, restart 1–32, `f32` | Compatible device-native A/actions, restart 1–32, `f32` |
 | `MatrixFreeCG` | Kernel/field route | Kernel/field route | Available where the backend/dtype is supported |
 | `MatrixFreeBICGSTAB` | Kernel/field route | Kernel/field route | Available where the backend/dtype is supported |
 
@@ -158,10 +158,10 @@ linearization and contact/material treatment, not on MPM itself.
 
 Separate contact adjacency from the linear solve. If counts are available,
 build row offsets and payload exactly instead of appending through `dynamic`.
-A qualified nonsingular symmetric bilateral KKT can use the experimental
+A qualified nonsingular symmetric bilateral KKT can use the
 MINRES plan on a supported CPU/CUDA/Vulkan provider. The legacy stored-matrix
 class remains CPU-only. Frictional or otherwise nonsymmetric systems can use
-the experimental BiCGSTAB or restarted GMRES plan on a supported fixed or
+the BiCGSTAB or restarted GMRES plan on a supported fixed or
 compiled provider. An application-supplied variable-linear table may instead
 use FGMRES. BiCGSTAB remains the lower-storage method with possible numerical
 breakdown; GMRES-family methods trade preallocated V/Z basis storage and

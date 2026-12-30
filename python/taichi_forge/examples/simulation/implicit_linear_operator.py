@@ -112,7 +112,7 @@ class ImplicitSpringChain:
         self.inverse = ti.linalg.inverse_block_diagonal(
             self.inverse_blocks, block_size=2, assume_spd=True
         )
-        self.preconditioner = ti.linalg.experimental.PreconditionerPlan(
+        self.preconditioner = ti.linalg.PreconditionerPlan(
             self.operator,
             self.inverse,
             method="implicit_spring_block_diagonal",
@@ -120,7 +120,7 @@ class ImplicitSpringChain:
         policy = None
         if impl.current_cfg().arch in (ti.cuda, ti.vulkan):
             policy = "device_convergent"
-        self.solve_plan = ti.linalg.experimental.SolvePlan(
+        self.solve_plan = ti.linalg.SolvePlan(
             self.operator,
             method="pcg",
             preconditioner=self.preconditioner,

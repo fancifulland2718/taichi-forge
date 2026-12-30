@@ -5685,7 +5685,7 @@ class SolvePlan:
             if arch in cpu_arches:
                 if self.preconditioner is not None:
                     raise TaichiRuntimeError(
-                        "CPU experimental MINRES currently uses identity "
+                        "CPU MINRES currently uses identity "
                         "preconditioning only"
                     )
                 factory = (
@@ -6255,7 +6255,7 @@ class SolvePlan:
             )
         if kind != "stored":
             raise TaichiRuntimeError(
-                "experimental PCG supports fixed stored CSR/BSR providers only"
+                "PCG supports fixed stored CSR/BSR providers only"
             )
         contract = self.operator._source._get_format_contract()
         storage = contract["identity"]["storage_format"]

@@ -72,7 +72,7 @@ _GROUPED_REDUCE_FIELD_DTYPES = (i32,)
 
 
 class ScatterAddWorkspace:
-    """Workspace metadata for experimental indexed scatter-add.
+    """Workspace metadata for indexed scatter-add.
 
     CPU-native paths may reuse bounded, Program-owned host scratch for parallel
     partial sums. Larger host scratch remains call-scoped, while GPU-native
@@ -544,7 +544,7 @@ class ScatterAddWorkspace:
 
 
 class GroupedReduceWorkspace:
-    """Workspace for experimental grouped reductions.
+    """Workspace for grouped reductions.
 
     Native paths build fixed-bin bucket ranges and then reduce each bucket.
     Python-owned ndarrays cover staged paths; CPU-native parallel partials use
@@ -1003,7 +1003,7 @@ class GroupedReduceWorkspace:
 
 
 def _check_scatter_add_request(src, indices, dst, method, workspace):
-    op_name = "experimental_scatter_add()"
+    op_name = "scatter_add()"
     if method not in _SUPPORTED_SCATTER_ADD_METHODS:
         raise NotImplementedError(f"{op_name} method '{method}' is not implemented.")
     if not (_is_1d(src) and _is_1d(indices) and _is_1d(dst)):
@@ -1613,7 +1613,7 @@ def _scatter_add_kernel(src, indices, dst):
             scatter_add_f32_ndarray(src, indices, dst, n)
         else:
             raise RuntimeError(
-                "experimental_scatter_add() kernel fallback currently supports "
+                "scatter_add() kernel fallback currently supports "
                 "only i32/f32 ndarray values."
             )
     else:
@@ -1637,17 +1637,17 @@ def _check_grouped_reduce_request(keys, values, output, op, method, workspace):
 
 def _check_grouped_reduce_storage(keys, values, output, method):
     if not (_is_1d(keys) and _is_1d(values) and _is_1d(output)):
-        raise ValueError("experimental_grouped_reduce() expects 1D keys, values, and output.")
+        raise ValueError("grouped_reduce() expects 1D keys, values, and output.")
     keys_is_member = _is_struct_scalar_member_view(keys)
     values_is_member = _is_struct_scalar_member_view(values)
     output_is_member = _is_struct_scalar_member_view(output)
     _check_no_struct_numeric_payload(
-        "experimental_grouped_reduce()", keys, values, output
+        "grouped_reduce()", keys, values, output
     )
     if keys.dtype != i32:
-        raise TypeError("experimental_grouped_reduce() currently expects ti.i32 keys.")
+        raise TypeError("grouped_reduce() currently expects ti.i32 keys.")
     if values.dtype != output.dtype:
-        raise TypeError("experimental_grouped_reduce() values and output dtype must match.")
+        raise TypeError("grouped_reduce() values and output dtype must match.")
     views = tuple(_primitive_view(arr) for arr in (keys, values, output))
     dense_field_native_mode = (
         all(view is not None and view.is_dense_field for view in views)
@@ -1682,14 +1682,14 @@ def _check_grouped_reduce_storage(keys, values, output, method):
     if values.dtype not in supported_dtypes:
         if ndarray_mode:
             raise TypeError(
-                "experimental_grouped_reduce() ndarray mode currently supports "
+                "grouped_reduce() ndarray mode currently supports "
                 "ti.u32, ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64 values."
             )
-        raise TypeError("experimental_grouped_reduce() field mode currently supports ti.i32 values.")
+        raise TypeError("grouped_reduce() field mode currently supports ti.i32 values.")
     if keys.shape[0] != values.shape[0]:
-        raise ValueError("experimental_grouped_reduce() keys and values sizes must match.")
+        raise ValueError("grouped_reduce() keys and values sizes must match.")
     if output.shape[0] <= 0:
-        raise ValueError("experimental_grouped_reduce() output must contain at least one group.")
+        raise ValueError("grouped_reduce() output must contain at least one group.")
     if ndarray_mode:
         if not (
             (isinstance(keys, Ndarray) or keys_is_member)
@@ -1697,7 +1697,7 @@ def _check_grouped_reduce_storage(keys, values, output, method):
             and (isinstance(output, Ndarray) or output_is_member)
         ):
             raise TypeError(
-                "experimental_grouped_reduce() ndarray mode requires keys, values, "
+                "grouped_reduce() ndarray mode requires keys, values, "
                 "and output all to be ti.ndarray, except that scalar keys, "
                 "values, and output may be StructNdarray scalar member views."
             )

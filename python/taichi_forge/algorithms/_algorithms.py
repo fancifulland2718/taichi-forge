@@ -169,7 +169,7 @@ from taichi_forge.algorithms._operations._bucket import (
     _SUPPORTED_BUCKET_BUILDER_METHODS,
     _bucket_builder_value_type,
     _check_bucket_builder_request,
-    experimental_bucket_builder,
+    bucket_builder,
 )
 from taichi_forge.algorithms._operations._checks import (
     CheckWorkspace,
@@ -198,7 +198,7 @@ from taichi_forge.algorithms._operations._compact import (
     _COMPACT_VALUE_TYPE,
     _SUPPORTED_COMPACT_METHODS,
     _check_compact_request,
-    experimental_compact,
+    compact,
 )
 from taichi_forge.algorithms._planning import _diagnostics
 from taichi_forge.algorithms._planning._diagnostics import (
@@ -226,11 +226,11 @@ from taichi_forge.algorithms._operations._differentiable import (
     _can_native_dense_field_packed_copy_ad,
     _record_native_copy_ad,
     _record_native_dense_field_packed_copy_ad,
-    experimental_gather,
-    experimental_grouped_reduce,
-    experimental_scatter,
-    experimental_scatter_add,
-    experimental_transform,
+    gather,
+    grouped_reduce,
+    scatter,
+    scatter_add,
+    transform,
 )
 from taichi_forge.algorithms._operations._grouped_reduce import (
     GroupedReduceWorkspace,
@@ -249,7 +249,7 @@ from taichi_forge.algorithms._operations._histogram import (
     _check_histogram_request,
     _histogram_bin_type,
     _histogram_value_type,
-    experimental_histogram,
+    histogram,
 )
 from taichi_forge.algorithms._operations._indexed import (
     IndexedCopyWorkspace,
@@ -290,7 +290,7 @@ from taichi_forge.algorithms._operations._reduce import (
     _REDUCE_FIELD_PRIVATE_MIN_N,
     _SUPPORTED_REDUCE_METHODS,
     _check_reduce_request,
-    experimental_reduce,
+    reduce,
 )
 from taichi_forge.algorithms._operations._scan_ad import _ensure_native_scan_ad_supported, _record_native_scan_ad
 from taichi_forge.algorithms._operations._segmented import (
@@ -303,8 +303,8 @@ from taichi_forge.algorithms._operations._segmented import (
     _check_segmented_request,
     _segment_ids_from_offsets,
     _segmented_host_integer_array,
-    experimental_segmented_reduce,
-    experimental_segmented_scan,
+    segmented_reduce,
+    segmented_scan,
 )
 from taichi_forge.algorithms._operations._sort import (
     SortWorkspace,
@@ -331,9 +331,9 @@ from taichi_forge.algorithms._operations._unique import (
     _check_rle_payload,
     _check_rle_storage_aliases,
     _check_run_length_encode_request,
-    experimental_run_length_encode,
-    experimental_unique,
-    experimental_unique_by_key,
+    run_length_encode,
+    unique,
+    unique_by_key,
 )
 from taichi_forge.algorithms._planning._views import (
     _SCAN_VALUE_DTYPES,
@@ -545,9 +545,9 @@ def _resolve_vulkan_indexed_transform_definition(calls, prog, *, respect_prefere
         transform_call.kind != "transform"
         or gather_call.kind != "indexed_copy"
         or scatter_call.kind != "indexed_copy"
-        or transform_call.func is not experimental_transform
-        or gather_call.func is not experimental_gather
-        or scatter_call.func is not experimental_scatter
+        or transform_call.func is not transform
+        or gather_call.func is not gather
+        or scatter_call.func is not scatter
     ):
         return None
     if transform_call.kwargs.get("method", "auto") not in ("auto", "vulkan_native"):
@@ -652,7 +652,7 @@ def _try_build_vulkan_indexed_transform_sequence_plan(calls, prog, *, invoke, re
 
 
 class PrimitiveSequence:
-    """Prewarmed sequence of experimental primitive calls.
+    """Prewarmed sequence of primitive calls.
 
     The sequence owns explicit workspaces for calls added through the typed
     helpers below. After ``prewarm()``, calls with native plans replay those
@@ -899,7 +899,7 @@ class PrimitiveSequence:
             workspace = ReduceWorkspace(max_items=_shape_numel(values))
         return self._add_call(
             "reduce",
-            experimental_reduce,
+            reduce,
             (values, output),
             {"op": op, "method": method},
             workspace,
@@ -912,7 +912,7 @@ class PrimitiveSequence:
             )
         return self._add_call(
             "histogram",
-            experimental_histogram,
+            histogram,
             (values, bins),
             {"method": method},
             workspace,
@@ -925,7 +925,7 @@ class PrimitiveSequence:
             workspace = TransformWorkspace(max_items=_shape_numel(src))
         return self._add_call(
             "transform",
-            experimental_transform,
+            transform,
             (src, dst),
             {"scale": scale, "bias": bias, "method": method},
             workspace,
@@ -936,7 +936,7 @@ class PrimitiveSequence:
             workspace = IndexedCopyWorkspace(max_items=_shape_numel(indices))
         return self._add_call(
             "indexed_copy",
-            experimental_gather,
+            gather,
             (src, indices, dst),
             {"method": method},
             workspace,
@@ -947,7 +947,7 @@ class PrimitiveSequence:
             workspace = IndexedCopyWorkspace(max_items=_shape_numel(indices))
         return self._add_call(
             "indexed_copy",
-            experimental_scatter,
+            scatter,
             (src, indices, dst),
             {"method": method},
             workspace,
@@ -958,7 +958,7 @@ class PrimitiveSequence:
             workspace = ScatterAddWorkspace(max_items=_shape_numel(indices))
         return self._add_call(
             "scatter_add",
-            experimental_scatter_add,
+            scatter_add,
             (src, indices, dst),
             {"method": method},
             workspace,
@@ -971,7 +971,7 @@ class PrimitiveSequence:
             workspace = CompactWorkspace(max_items=_shape_numel(values))
         return self._add_call(
             "compact",
-            experimental_compact,
+            compact,
             (values, flags, output, count),
             {"method": method},
             workspace,
@@ -992,7 +992,7 @@ class PrimitiveSequence:
             workspace = RunLengthWorkspace(max_items=_shape_numel(keys))
         return self._add_call(
             "run_length_encode",
-            experimental_run_length_encode,
+            run_length_encode,
             (keys, unique_keys, run_lengths, run_count),
             {"size": size, "method": method},
             workspace,
@@ -1013,7 +1013,7 @@ class PrimitiveSequence:
             workspace = RunLengthWorkspace(max_items=_shape_numel(values))
         return self._add_call(
             "unique",
-            experimental_unique,
+            unique,
             (values, output, count),
             {"mode": mode, "size": size, "method": method},
             workspace,
@@ -1036,7 +1036,7 @@ class PrimitiveSequence:
             workspace = RunLengthWorkspace(max_items=_shape_numel(keys))
         return self._add_call(
             "unique_by_key",
-            experimental_unique_by_key,
+            unique_by_key,
             (keys, values, unique_keys, unique_values, count),
             {"mode": mode, "size": size, "method": method},
             workspace,
@@ -1059,7 +1059,7 @@ class PrimitiveSequence:
             )
         return self._add_call(
             "segmented_reduce",
-            experimental_segmented_reduce,
+            segmented_reduce,
             (values, layout, output),
             {"op": op, "method": method},
             workspace,
@@ -1083,7 +1083,7 @@ class PrimitiveSequence:
             )
         return self._add_call(
             "segmented_scan",
-            experimental_segmented_scan,
+            segmented_scan,
             (values, layout, output),
             {"inclusive": inclusive, "op": op, "method": method},
             workspace,
@@ -1098,7 +1098,7 @@ class PrimitiveSequence:
             )
         return self._add_call(
             "bucket_builder",
-            experimental_bucket_builder,
+            bucket_builder,
             (keys, values, offsets, output),
             {"method": method},
             workspace,
@@ -1113,7 +1113,7 @@ class PrimitiveSequence:
             )
         return self._add_call(
             "grouped_reduce",
-            experimental_grouped_reduce,
+            grouped_reduce,
             (keys, values, output),
             {"op": op, "method": method},
             workspace,
@@ -1169,6 +1169,23 @@ class _PrimitiveSequenceGraphNode(NativeGraphNode):
     def compile(self):
         return _PrimitiveSequenceGraphExecutable(self.sequence)
 
+# Legacy spellings are aliases, so prepared calls, AD and instrumentation
+# see the same callable through either public entry point.
+experimental_compact = compact
+experimental_run_length_encode = run_length_encode
+experimental_unique = unique
+experimental_unique_by_key = unique_by_key
+experimental_segmented_reduce = segmented_reduce
+experimental_segmented_scan = segmented_scan
+experimental_reduce = reduce
+experimental_histogram = histogram
+experimental_transform = transform
+experimental_gather = gather
+experimental_scatter = scatter
+experimental_scatter_add = scatter_add
+experimental_bucket_builder = bucket_builder
+experimental_grouped_reduce = grouped_reduce
+
 __all__ = [
     "PRIMITIVE_DEPENDENCY_CLASSES",
     "PRIMITIVE_CAPABILITY_SCHEMA_VERSION",
@@ -1217,6 +1234,20 @@ __all__ = [
     "get_primitive_runtime_diagnostics",
     "get_primitive_workspace_statistics",
     "clear_default_workspaces",
+    "compact",
+    "run_length_encode",
+    "unique",
+    "unique_by_key",
+    "segmented_reduce",
+    "segmented_scan",
+    "reduce",
+    "histogram",
+    "transform",
+    "gather",
+    "scatter",
+    "scatter_add",
+    "bucket_builder",
+    "grouped_reduce",
     "experimental_compact",
     "experimental_run_length_encode",
     "experimental_unique",

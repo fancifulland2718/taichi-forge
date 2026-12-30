@@ -67,7 +67,7 @@ _HISTOGRAM_FIELD_PRIVATE_CHUNK_SIZE = 2048
 
 
 class HistogramWorkspace:
-    """Workspace for experimental fixed-bin histogram.
+    """Workspace for fixed-bin histogram.
 
     CUDA production paths use the Driver-only Forge provider; explicit
     ``cuda_cub`` remains a Toolkit reference path. Vulkan ndarray fast path
@@ -381,13 +381,13 @@ def _check_histogram_request(values, bins, method, workspace):
         raise NotImplementedError(f"histogram method '{method}' is not implemented.")
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(bins):
         raise NotImplementedError(
-            "experimental_histogram() whole vector/matrix StructNdarray member "
+            "histogram() whole vector/matrix StructNdarray member "
             "views are not supported because histogram values and bins are "
             "scalar quantities."
         )
     if not (_is_1d(values) and _is_1d(bins)):
-        raise ValueError("experimental_histogram() expects 1D values and bins.")
-    _check_no_struct_numeric_payload("experimental_histogram()", values, bins)
+        raise ValueError("histogram() expects 1D values and bins.")
+    _check_no_struct_numeric_payload("histogram()", values, bins)
     values_view = _primitive_view(values)
     bins_view = _primitive_view(bins)
     dense_field_native_mode = (
@@ -408,16 +408,16 @@ def _check_histogram_request(values, bins, method, workspace):
             or bins.dtype not in _HISTOGRAM_BIN_DTYPES
         ):
             raise TypeError(
-                "experimental_histogram() native mode expects ti.i32/ti.u32 "
+                "histogram() native mode expects ti.i32/ti.u32 "
                 "values and ti.i32/ti.i64 bins."
             )
     elif values.dtype != i32 or bins.dtype != i32:
         raise TypeError(
-            "experimental_histogram() field mode currently expects ti.i32 "
+            "histogram() field mode currently expects ti.i32 "
             "values and bins."
         )
     if bins.shape[0] <= 0:
-        raise ValueError("experimental_histogram() expects at least one bin.")
+        raise ValueError("histogram() expects at least one bin.")
     if ndarray_mode:
         if not (isinstance(values, Ndarray) and isinstance(bins, Ndarray)):
             if not (
@@ -425,7 +425,7 @@ def _check_histogram_request(values, bins, method, workspace):
                 and (isinstance(bins, Ndarray) or _is_struct_scalar_member_view(bins))
             ):
                 raise TypeError(
-                    "experimental_histogram() ndarray mode requires values and "
+                    "histogram() ndarray mode requires values and "
                     "bins to be ti.ndarray or StructNdarray scalar member views."
                 )
     if workspace is not None and not isinstance(workspace, HistogramWorkspace):
@@ -839,7 +839,7 @@ def _try_staged_histogram(values, bins, method, workspace, aggregation_backend):
     return True
 
 
-def experimental_histogram(values, bins, *, method="auto", workspace=None):
+def histogram(values, bins, *, method="auto", workspace=None):
     """Count bin ids in ``values`` into integer ``bins``.
 
     ``values[i]`` is interpreted as a bin id. Native ndarray paths support
@@ -955,7 +955,7 @@ def experimental_histogram(values, bins, *, method="auto", workspace=None):
             _histogram_field_atomic(values, bins, workspace, method)
             return
         raise RuntimeError(
-            "experimental_histogram() could not find an available ndarray "
+            "histogram() could not find an available ndarray "
             "backend for the requested value/bin dtypes."
         )
     if method == "two_level":
@@ -970,3 +970,7 @@ def experimental_histogram(values, bins, *, method="auto", workspace=None):
             "experimental_histogram()", method, "field_atomic"
         )
     _histogram_field_atomic(values, bins, workspace, method)
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_histogram = histogram

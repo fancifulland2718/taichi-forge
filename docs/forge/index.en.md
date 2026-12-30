@@ -27,6 +27,14 @@ See [external providers](external_hardware_providers.en.md),
 
 Release artifacts, source archives and maintainer steps: [release process](../design/pypi_release.en.md).
 
+### API labels during beta
+
+Use `experimental` for a released interface whose intended functionality is
+still incomplete. Once implemented, use the regular name and document the
+verified backends, data types, execution modes and remaining limits separately.
+Check the support tables for [primitives](native_algorithms.en.md) and
+[solver plans](linear_operator.en.md). Compatibility aliases reflect older naming.
+
 ## Choose a task
 
 | Task | Start here |

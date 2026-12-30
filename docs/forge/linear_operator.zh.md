@@ -1,4 +1,4 @@
-# LinearOperator 与实验性 SolvePlan
+# LinearOperator 与 SolvePlan
 
 > 适用范围：当前源码。参见[版本说明](index.zh.md#版本与安装)。
 
@@ -9,8 +9,9 @@ Taichi DSL。
 
 `LinearOperator`、`OperatorTraits`、storage-view helper、composition helper 与 operator
 qualification 是公开的 `ti.linalg` API。`SolvePlan`、`PreconditionerPlan` 与
-`BatchedSolvePlan` 等求解执行对象仍位于 `ti.linalg.experimental`；下文分别说明其 backend
-和数值支持边界。
+`BatchedSolvePlan` 等求解执行对象也可以直接从 `ti.linalg` 导入。
+使用 0.7.3 时请从 `ti.linalg.experimental` 导入这些求解对象。当前源码保留原路径，
+两种写法引用相同的类和函数。后端、求解方法、精度和提交策略仍须符合下文的组合要求。
 
 
 ## 选择入口
@@ -19,7 +20,7 @@ qualification 是公开的 `ti.linalg` API。`SolvePlan`、`PreconditionerPlan` 
 | --- | --- |
 | 固定绑定的重复 apply | `operator.prepare_apply(...)`，保留 prepared owner |
 | 把 apply 放入 Graph | `operator.graph_action(...)`，由 Graph 管理录制执行 |
-| 重复求解系统 | `ti.linalg.experimental.SolvePlan`，根据数学性质选方法 |
+| 重复求解系统 | `ti.linalg.SolvePlan`，根据数学性质选方法 |
 | 观察精度与成本 | 显式 qualification/report 函数，不放入重复执行循环 |
 
 精确签名与 provider 支持范围见下文。布局、拓扑尽量一次准备，
@@ -221,7 +222,7 @@ operator = ti.linalg.aslinearoperator(
     traits=ti.linalg.OperatorTraits.spd(),
 )
 
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="cg",
     max_iterations=200,
@@ -542,7 +543,7 @@ stats = plan.statistics()
 完整求解：
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="pcg",
     preconditioner=preconditioner,
@@ -637,7 +638,7 @@ scalar-flat `vector_view(..., offset=..., length=..., stride=1)` 区间。RHS �
 应用回调：
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="pcg",
     preconditioner=inverse_operator,
@@ -667,7 +668,7 @@ operator = ti.linalg.LinearOperator.from_sparse_matrix(
         singular=False,
     ),
 )
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="minres",
     max_iterations=300,
@@ -703,7 +704,7 @@ identity preconditioner，也可在右侧应用 fixed-linear
 `LinearOperator`/`PreconditionerPlan`：
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="bicgstab",
     preconditioner=inverse_operator,
@@ -745,7 +746,7 @@ BiCGSTAB 在 nonsingular 问题上仍可能停滞或 breakdown。它是低存储
 FGMRES 的循环预条件动作在重启后接续原有顺序。
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="gmres",
     preconditioner=inverse_operator,
@@ -797,7 +798,7 @@ command replay 覆盖完整 restart cycle。compiled provider 与右预条件 pl
 和 backend execution 均可显式审计，同时不会把 Python callback 引入 Arnoldi step：
 
 ```python
-schedule = ti.linalg.experimental.PreconditionerPlan(
+schedule = ti.linalg.PreconditionerPlan(
     operator,
     (inverse0, inverse1, inverse2),
     method="external_multilevel_cycle",
@@ -805,7 +806,7 @@ schedule = ti.linalg.experimental.PreconditionerPlan(
     selection="cyclic",
 ).setup()
 
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="fgmres",
     preconditioner=schedule,
@@ -867,7 +868,7 @@ provider、execution policy 或数学问题来近似执行。
 需要更新系数、显式复用或审计来源时，应使用 `PreconditionerPlan`：
 
 ```python
-preconditioner = ti.linalg.experimental.PreconditionerPlan(
+preconditioner = ti.linalg.PreconditionerPlan(
     operator,
     inverse_operator,
     method="external_block_inverse",
@@ -883,7 +884,7 @@ inverse_operator.update_numeric(next_m, expected_topology_version=1,
                                 expected_numeric_version=7)
 preconditioner.update()  # 声明 next_m 由当前 operator generation 重建
 
-pcg = ti.linalg.experimental.SolvePlan(
+pcg = ti.linalg.SolvePlan(
     operator, method="pcg", preconditioner=preconditioner
 )
 ```
@@ -942,7 +943,7 @@ result record 本身是 frozen 的；其中的 `solution` ndarray 仍可由调�
 `execution_policy` 控制 GPU solve 在何时由 host 观察收敛状态：
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="cg",
     max_iterations=200,
@@ -1104,7 +1105,7 @@ CPU 与不可录制 provider 不宣称支持该执行模式。
 长度均为 `N` 的系统：
 
 ```python
-plan = ti.linalg.experimental.BatchedSolvePlan(
+plan = ti.linalg.BatchedSolvePlan(
     operator,
     batch_size=B,
     independent_systems=True,
@@ -1216,7 +1217,7 @@ launch、physical queue submission 与不做推测的 timing 字段。telemetry 
 CUDA/Vulkan batch plan 可以提交完整 solve，而不在调用返回前读取 terminal state：
 
 ```python
-plan = ti.linalg.experimental.BatchedSolvePlan(
+plan = ti.linalg.BatchedSolvePlan(
     operator,
     batch_size=B,
     independent_systems=True,
@@ -1408,8 +1409,8 @@ backend/provider report 自动生成确定性的支持矩阵。GPU 不支持的�
 `qualify_solve_plan()` 为公开 `SolvePlan` 或 `BatchedSolvePlan` 生成对应的执行证据：
 
 ```python
-report = ti.linalg.experimental.qualify_solve_plan(
-    lambda: ti.linalg.experimental.SolvePlan(
+report = ti.linalg.qualify_solve_plan(
+    lambda: ti.linalg.SolvePlan(
         operator,
         method="pcg",
         preconditioner=preconditioner,
@@ -1423,7 +1424,7 @@ report = ti.linalg.experimental.qualify_solve_plan(
     repetitions=10,
     metadata={"case": "poisson_level_3"},
 )
-matrix = ti.linalg.experimental.summarize_solve_qualifications([report])
+matrix = ti.linalg.summarize_solve_qualifications([report])
 ```
 
 该示例使用 CUDA/Vulkan chunk policy；CPU factory 应改用 `host_each_iteration`。

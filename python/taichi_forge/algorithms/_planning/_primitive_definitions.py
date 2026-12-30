@@ -227,9 +227,9 @@ class IndexedCopyDefinition:
     @staticmethod
     def check_size(size, src_items, dst_items, scatter):
         if scatter and src_items != size:
-            raise ValueError("experimental_scatter() expects source and indices sizes to match.")
+            raise ValueError("scatter() expects source and indices sizes to match.")
         if not scatter and dst_items != size:
-            raise ValueError("experimental_gather() expects indices and destination sizes to match.")
+            raise ValueError("gather() expects indices and destination sizes to match.")
         return size
 
     def __post_init__(self):
@@ -348,16 +348,16 @@ def _as_integral_transform_arg(name, value, *, bits, signed):
     try:
         result = int(value)
     except (TypeError, ValueError) as exc:
-        raise TypeError(f"experimental_transform() integer {name} must be integral.") from exc
+        raise TypeError(f"transform() integer {name} must be integral.") from exc
     if result != value:
-        raise TypeError(f"experimental_transform() integer {name} must be integral.")
+        raise TypeError(f"transform() integer {name} must be integral.")
     lo = -(1 << (bits - 1)) if signed else 0
     hi = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
     if result < lo or result > hi:
-        raise ValueError(f"experimental_transform() integer {name} is out of range for {'i' if signed else 'u'}{bits}.")
+        raise ValueError(f"transform() integer {name} is out of range for {'i' if signed else 'u'}{bits}.")
     if bits == 64 and abs(result) > (1 << 53) - 1:
         raise ValueError(
-            "experimental_transform() 64-bit integer scale/bias must be exactly "
+            "transform() 64-bit integer scale/bias must be exactly "
             "representable by the current native binding."
         )
     return result
@@ -389,7 +389,7 @@ def normalize_transform_args(dtype, scale, bias):
     if dtype == f64:
         return float(scale), float(bias)
     raise TypeError(
-        "experimental_transform() currently supports ti.u32, ti.i32, ti.f32, "
+        "transform() currently supports ti.u32, ti.i32, ti.f32, "
         "ti.u64, ti.i64, and ti.f64 ndarray values."
     )
 

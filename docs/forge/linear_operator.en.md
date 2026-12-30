@@ -1,4 +1,4 @@
-# LinearOperator and Experimental SolvePlan
+# LinearOperator and SolvePlan
 
 > Scope: current source. See [version guidance](index.en.md#versions-and-installation).
 
@@ -11,8 +11,10 @@ introducing physics-domain objects into the Taichi DSL.
 `LinearOperator`, `OperatorTraits`, storage-view helpers, composition helpers,
 and operator qualification are public `ti.linalg` APIs. Solver execution
 objects such as `SolvePlan`, `PreconditionerPlan`, and `BatchedSolvePlan`
-remain under `ti.linalg.experimental`; their backend and numerical support
-boundaries are documented separately below.
+are also available directly under `ti.linalg`. On 0.7.3, import these
+solver objects from `ti.linalg.experimental`. The current source keeps that
+path as an alias for the same classes and functions. Check the backend,
+method, precision and submission policy combinations below.
 
 
 ## Choose an entry point
@@ -21,7 +23,7 @@ boundaries are documented separately below.
 | --- | --- |
 | Repeated apply with fixed bindings | `operator.prepare_apply(...)`; keep the prepared owner alive |
 | Embed an apply in a Graph | `operator.graph_action(...)`; the Graph owns its recorded execution |
-| Solve a system repeatedly | `ti.linalg.experimental.SolvePlan`; choose a method from declared mathematical traits |
+| Solve a system repeatedly | `ti.linalg.SolvePlan`; choose a method from declared mathematical traits |
 | Observe accuracy or cost | Explicit qualification/report functions; do not put them in the repeated loop |
 
 Check the sections below for exact signatures and supported providers.
@@ -261,7 +263,7 @@ operator = ti.linalg.aslinearoperator(
     traits=ti.linalg.OperatorTraits.spd(),
 )
 
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="cg",
     max_iterations=200,
@@ -644,7 +646,7 @@ qualified `device_convergent` policy can own a cached one-action Graph and
 submit the complete solve asynchronously:
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="pcg",
     preconditioner=preconditioner,
@@ -760,7 +762,7 @@ preconditioner may be passed as an operator rather than as an application
 callback:
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="pcg",
     preconditioner=inverse_operator,
@@ -793,7 +795,7 @@ operator = ti.linalg.LinearOperator.from_sparse_matrix(
         singular=False,
     ),
 )
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="minres",
     max_iterations=300,
@@ -834,7 +836,7 @@ operators. It accepts identity preconditioning or a fixed-linear
 `LinearOperator`/`PreconditionerPlan` applied on the right:
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="bicgstab",
     preconditioner=inverse_operator,
@@ -883,7 +885,7 @@ uses only the remaining iteration budget. FGMRES continues the cyclic
 preconditioner schedule across restarts.
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="gmres",
     preconditioner=inverse_operator,
@@ -944,7 +946,7 @@ backend execution explicit without introducing a Python callback into an
 Arnoldi step:
 
 ```python
-schedule = ti.linalg.experimental.PreconditionerPlan(
+schedule = ti.linalg.PreconditionerPlan(
     operator,
     (inverse0, inverse1, inverse2),
     method="external_multilevel_cycle",
@@ -952,7 +954,7 @@ schedule = ti.linalg.experimental.PreconditionerPlan(
     selection="cyclic",
 ).setup()
 
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="fgmres",
     preconditioner=schedule,
@@ -1026,7 +1028,7 @@ Use `PreconditionerPlan` when coefficients change or when provenance, explicit
 reuse, and generation telemetry are required:
 
 ```python
-preconditioner = ti.linalg.experimental.PreconditionerPlan(
+preconditioner = ti.linalg.PreconditionerPlan(
     operator,
     inverse_operator,
     method="external_block_inverse",
@@ -1042,7 +1044,7 @@ inverse_operator.update_numeric(next_m, expected_topology_version=1,
                                 expected_numeric_version=7)
 preconditioner.update()  # next_m was rebuilt from the current operator
 
-pcg = ti.linalg.experimental.SolvePlan(
+pcg = ti.linalg.SolvePlan(
     operator, method="pcg", preconditioner=preconditioner
 )
 ```
@@ -1112,7 +1114,7 @@ diagnostic data, not part of the numerical result.
 host:
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="cg",
     max_iterations=200,
@@ -1312,7 +1314,7 @@ one persistent plan. It uses one flat direct-sum operator with shape
 length `N`:
 
 ```python
-plan = ti.linalg.experimental.BatchedSolvePlan(
+plan = ti.linalg.BatchedSolvePlan(
     operator,
     batch_size=B,
     independent_systems=True,
@@ -1456,7 +1458,7 @@ the qualified `"device_convergent"` policy can submit without materializing
 terminal state at the call boundary:
 
 ```python
-plan = ti.linalg.experimental.BatchedSolvePlan(
+plan = ti.linalg.BatchedSolvePlan(
     operator,
     batch_size=B,
     independent_systems=True,
@@ -1679,8 +1681,8 @@ the current machine and run and is not a cross-machine performance gate.
 public `SolvePlan` or `BatchedSolvePlan`:
 
 ```python
-report = ti.linalg.experimental.qualify_solve_plan(
-    lambda: ti.linalg.experimental.SolvePlan(
+report = ti.linalg.qualify_solve_plan(
+    lambda: ti.linalg.SolvePlan(
         operator,
         method="pcg",
         preconditioner=preconditioner,
@@ -1694,7 +1696,7 @@ report = ti.linalg.experimental.qualify_solve_plan(
     repetitions=10,
     metadata={"case": "poisson_level_3"},
 )
-matrix = ti.linalg.experimental.summarize_solve_qualifications([report])
+matrix = ti.linalg.summarize_solve_qualifications([report])
 ```
 
 The example uses the CUDA/Vulkan chunked policy; a CPU factory uses

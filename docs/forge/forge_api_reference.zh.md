@@ -2,8 +2,12 @@
 
 [English](forge_api_reference.en.md) · [文档入口](index.zh.md)
 
-本文列出 Taichi Forge 0.7.3的公共符号、调用位置与支持边界，
+本文以 Taichi Forge 0.7.3 为基础，包含当前源码新增的接口与支持范围。
 请核对[安装版本说明](index.zh.md#版本与安装)。初始化和编译配置统一见 [Forge 选项](forge_options.zh.md)。
+
+> **当前源码的名称变化**　下文的[通用算法](native_algorithms.zh.md)和[求解计划](linear_operator.zh.md)使用新名称。
+> 安装 0.7.3 时，14 个通用算法仍使用 `ti.algorithms.experimental_*`，求解执行对象使用
+> `ti.linalg.experimental`。当前源码也保留这些导入路径。
 
 ## 导航
 
@@ -2195,7 +2199,7 @@ def bsdf_eval(normal: ti.types.vector(3, ti.f32), wi: ti.types.vector(3, ti.f32)
 ```python
 import taichi_forge as ti
 
-ti.algorithms.experimental_reduce(...)
+ti.algorithms.reduce(...)
 ```
 
 这些 API 是 Python scope 的 native primitive，不能在 `@ti.kernel` 或
@@ -2455,7 +2459,7 @@ shaderFloat64，导出时通过 `ti.aot.Module(caps=...)` 声明对应能力。
 再按原边界归约并用获选槽位取回 ID。通过 `source_bindings` 命名固定数组及三份
 `.state`。运行 `python -m taichi_forge.examples.graph.device_gather --arch cpu --archive gather.tcm`，
 再将 `cpu gather.tcm` 传给[独立 Runtime 脚本](../../tests/python/aot/algorithms/aot_device_gather_probe.py)。
-其他后端分别导出对应归档。固定长度的 `experimental_gather` 保持原有语义。
+其他后端分别导出对应归档。固定长度的 `gather` 保持原有语义。
 
 ### 按设备端变长下标散射求和
 
@@ -2480,7 +2484,7 @@ builder.device_scatter_sum(
 M 和 N 可以不同。各数组都是存储互不重叠的一维紧凑 ndarray，包括三个长度状态和单元素
 i32 状态码。提交完成前保持绑定和输入内容稳定。每次提交先校验整批，再按列从零累加。
 仅前 m 项参与，允许乱序、重复及 m 大于 n。未命中目标与输出尾部都补零。原有
-`experimental_scatter_add` 的累加语义保持不变。
+`scatter_add` 的累加语义保持不变。
 
 | `status[0]` | 判定 | `summed.state` | 结果 |
 | --- | --- | --- | --- |
@@ -2506,13 +2510,16 @@ CUDA 和 Vulkan 分别用对应后端导出与重放。
 普通调用 `ti.algorithms.device_scatter_min` 和 `device_scatter_max` 使用与
 `device_scatter_sum` 相同的参数，支持单列或多列标量。空目标的浮点结果为 NaN，
 整数最小值归约取类型上界，最大值归约取下界。有数值时忽略 NaN，负零小于正零。
-非活动尾部和失败帧全部清零。
+非活动尾部和失败帧全部清零。同一目标容量可复用校验内核处理不同长度的索引数组。
+更改目标容量仍可能触发编译。
 
 ### 用设备端可变边界归约并定位极值
 
 普通入口 `ti.algorithms.device_segmented_reduce` 与
 `builder.device_segmented_reduce` 共享标量 sum、min、max。CPU、CUDA 和 Vulkan 都能直接
 使用上游写入的长度和分段边界。每次调用读取当前数据，组数由输出长度固定。
+普通调用可在同一运行时更换容量和组数。CPU 根据工作量选择串行或并行执行，
+切换执行方式时可能首次编译另一份内核。
 
 ```python
 # values 有 7 项，offsets 有 5 项，extent 是上游发布的 ti.DeviceExtent(7)。
@@ -3001,21 +3008,21 @@ workspace 可以复用 scratch buffer 和 native plan。
 
 | API | 用途 |
 | --- | --- |
-| `experimental_compact(values, flags, output, count, *, method="auto", workspace=None)` | 稳定 compact。把 `flags[i] != 0` 的元素写到 `output`，并把数量写入 device scalar。 |
-| `experimental_run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | 把连续相等的整数 key run 编码为 unique key 与 i32 length。 |
-| `experimental_unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续相等 value run 的首项。 |
-| `experimental_unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续 key run 的 key 与第一个 payload。 |
-| `experimental_segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | 按不可变布局逐段求和，ndarray 还可求 min/max 并选择输出原下标。 |
+| `compact(values, flags, output, count, *, method="auto", workspace=None)` | 稳定 compact。把 `flags[i] != 0` 的元素写到 `output`，并把数量写入 device scalar。 |
+| `run_length_encode(keys, unique_keys, run_lengths, run_count, *, size=None, method="auto", workspace=None)` | 把连续相等的整数 key run 编码为 unique key 与 i32 length。 |
+| `unique(values, output, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续相等 value run 的首项。 |
+| `unique_by_key(keys, values, unique_keys, unique_values, count, *, mode="consecutive", size=None, method="auto", workspace=None)` | 选择每个连续 key run 的 key 与第一个 payload。 |
+| `segmented_reduce(values, layout, output, *, op="sum", indices=None, method="auto", workspace=None)` | 按不可变布局逐段求和，ndarray 还可求 min/max 并选择输出原下标。 |
 | `argmin(values, output, indices, *, count=None)`, `argmax(...)` | 同时返回有效前缀中的极值和首个原下标。 |
-| `experimental_segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | 在每个 segment 内执行 inclusive/exclusive sum scan。 |
-| `experimental_reduce(values, output, *, op="sum", method="auto", workspace=None)` | 将 1D `values` reduce 到 scalar `output[0]`。选定后端支持时 `op` 可为 `"sum"`、`"min"`、`"max"`。 |
-| `experimental_histogram(values, bins, *, method="auto", workspace=None)` | 将整数 values 统计到固定 bins。 |
-| `experimental_transform(src, dst, *, scale=1, bias=0, method="auto", workspace=None)` | 计算 `dst = src * scale + bias`。 |
-| `experimental_gather(src, indices, dst, *, method="auto", workspace=None)` | Indexed read：`dst[i] = src[indices[i]]`。 |
-| `experimental_scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write：`dst[indices[i]] = src[i]`。 |
-| `experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add：`dst[indices[i]] += src[i]`。 |
-| `experimental_bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | 按整数 bucket key 构建 grouped output。 |
-| `experimental_grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | 按整数键求和或选择每组极值及其原下标。 |
+| `segmented_scan(values, layout, output, *, inclusive=True, op="sum", method="auto", workspace=None)` | 在每个 segment 内执行 inclusive/exclusive sum scan。 |
+| `reduce(values, output, *, op="sum", method="auto", workspace=None)` | 将 1D `values` reduce 到 scalar `output[0]`。选定后端支持时 `op` 可为 `"sum"`、`"min"`、`"max"`。 |
+| `histogram(values, bins, *, method="auto", workspace=None)` | 将整数 values 统计到固定 bins。 |
+| `transform(src, dst, *, scale=1, bias=0, method="auto", workspace=None)` | 计算 `dst = src * scale + bias`。 |
+| `gather(src, indices, dst, *, method="auto", workspace=None)` | Indexed read：`dst[i] = src[indices[i]]`。 |
+| `scatter(src, indices, dst, *, method="auto", workspace=None)` | Indexed write：`dst[indices[i]] = src[i]`。 |
+| `scatter_add(src, indices, dst, *, method="auto", workspace=None)` | Indexed add：`dst[indices[i]] += src[i]`。 |
+| `bucket_builder(keys, values, offsets, output, *, method="auto", workspace=None)` | 按整数 bucket key 构建 grouped output。 |
+| `grouped_reduce(keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None)` | 按整数键求和或选择每组极值及其原下标。 |
 
 共同局限：
 
@@ -3023,7 +3030,7 @@ workspace 可以复用 scratch buffer 和 native plan。
   native-compatible。
 - StructNdarray 支持以 member view 为主；whole tensor/member 语义比 ndarray
   scalar path 更窄。
-- `experimental_scatter_add()` 对 duplicate floating target 的结果可能随后端变化，
+- `scatter_add()` 对 duplicate floating target 的结果可能随后端变化，
   因为 atomic 不保证完全相同的累加顺序。
 
 #### Consecutive RLE 与 Unique
@@ -3068,7 +3075,7 @@ layout = ti.algorithms.SegmentedLayout.from_offsets(
 workspace = ti.algorithms.SegmentedWorkspace(
     max_items=16, max_segments=3
 )
-ti.algorithms.experimental_segmented_scan(
+ti.algorithms.segmented_scan(
     values, layout, scanned, workspace=workspace
 )
 ```
@@ -3158,22 +3165,22 @@ scalar，保留设备计数而不转成 Boolean。三端 metric 均支持 f32/f6
 
 ```python
 workspace = ti.algorithms.ReduceWorkspace(max_items=n)
-ti.algorithms.experimental_reduce(values, out, workspace=workspace)
+ti.algorithms.reduce(values, out, workspace=workspace)
 ```
 
 | Workspace | 对应 API |
 | --- | --- |
 | `SortWorkspace(max_items=None, device=None)` | `sort()`、`sort_by_key()` |
-| `CompactWorkspace(max_items=None)` | `experimental_compact()` |
-| `RunLengthWorkspace(max_items=None)` | `experimental_run_length_encode()`、`experimental_unique()`、`experimental_unique_by_key()` |
-| `SegmentedWorkspace(max_items=None, max_segments=None)` | `experimental_segmented_reduce()`、`experimental_segmented_scan()` |
-| `ReduceWorkspace(max_items=None, cache_native_plans=True)` | `experimental_reduce()` |
-| `HistogramWorkspace(max_items=None, max_bins=None)` | `experimental_histogram()` |
-| `TransformWorkspace(max_items=None, cache_native_plans=True)` | `experimental_transform()` |
-| `IndexedCopyWorkspace(max_items=None, cache_native_plans=True)` | `experimental_gather()`、`experimental_scatter()` |
-| `ScatterAddWorkspace(max_items=None, max_groups=None)` | `experimental_scatter_add()` |
-| `BucketBuilderWorkspace(max_items=None, max_bins=None)` | `experimental_bucket_builder()` |
-| `GroupedReduceWorkspace(max_items=None, max_groups=None)` | `experimental_grouped_reduce()` |
+| `CompactWorkspace(max_items=None)` | `compact()` |
+| `RunLengthWorkspace(max_items=None)` | `run_length_encode()`、`unique()`、`unique_by_key()` |
+| `SegmentedWorkspace(max_items=None, max_segments=None)` | `segmented_reduce()`、`segmented_scan()` |
+| `ReduceWorkspace(max_items=None, cache_native_plans=True)` | `reduce()` |
+| `HistogramWorkspace(max_items=None, max_bins=None)` | `histogram()` |
+| `TransformWorkspace(max_items=None, cache_native_plans=True)` | `transform()` |
+| `IndexedCopyWorkspace(max_items=None, cache_native_plans=True)` | `gather()`、`scatter()` |
+| `ScatterAddWorkspace(max_items=None, max_groups=None)` | `scatter_add()` |
+| `BucketBuilderWorkspace(max_items=None, max_bins=None)` | `bucket_builder()` |
+| `GroupedReduceWorkspace(max_items=None, max_groups=None)` | `grouped_reduce()` |
 | `CheckWorkspace(max_items=None)` | 返回 `DeviceCheckResult` 的 device-side check |
 | `MetricWorkspace(max_items=None)` | 返回 `DeviceMetricResult` 的 device-side metric |
 
@@ -3445,7 +3452,7 @@ best, index = ti.ndarray(ti.f32, 1), ti.ndarray(ti.i32, 1)
 spans, indices = ti.ndarray(ti.f32, 3), ti.ndarray(ti.i32, 3)
 
 ti.algorithms.argmin(values, best, index, count=6)
-ti.algorithms.experimental_segmented_reduce(values, layout, spans, op="min", indices=indices)
+ti.algorithms.segmented_reduce(values, layout, spans, op="min", indices=indices)
 
 builder = ti.graph.GraphBuilder()
 builder.reduce(values, best, count=6, op="min", indices=index)
@@ -3476,7 +3483,7 @@ builder.segmented_reduce(values, layout, spans, op="min", indices=indices)
 ```python
 extent = ti.DeviceExtent(7)
 extent.set(7)
-ti.algorithms.experimental_grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
+ti.algorithms.grouped_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
 ti.algorithms.DevicePrefix(gaps, extent).grouped_reduce(keys, output, op="min", indices=indices)
 builder.keyed_reduce(keys, gaps, output, op="min", indices=indices, extent=extent)
 ```
@@ -4723,11 +4730,11 @@ operator API 另见[LinearOperator 与 SolvePlan](linear_operator.zh.md)。
 | `ti.linalg.SmallBlockInverseBuilder(block_size, block_count, regularization=0, pivot_tolerance=...)` | 通过 `build()` 或单 dispatch `graph_action()` 在 device 上构造 row-major f32 inverse block。 | CPU/CUDA/Vulkan，size 1–12。pivot tolerance 相对于 regularized block 的最大绝对系数；f32 无法表示的控制值会失败。逐 block device status：0 成功、1 非有限、2 奇异/病态；失败输出为零。不隐式读回 status 或推断 SPD。 |
 | `ti.linalg.qualify_operator(operator, reference=..., ...)` | 生成版本化、JSON 可序列化的 provider-neutral 协议证据。 | 记录 oracle/adjoint/generalized apply、同步计时、resource stamp 与 native counter；unsupported 不 fallback。 |
 | `summarize_operator_qualifications(reports)` | 从 detached report 生成确定性的 backend/provider 支持矩阵。 | schema-v1 JSON 字典；保留每项 check 的 passed/failed/unsupported 状态。 |
-| `ti.linalg.experimental.qualify_solve_plan(plan_or_factory, rhs, reference=..., ...)` | 为单系统或独立 batch plan 生成版本化 correctness/lifecycle/execution 证据。 | 区分 build/first/warm wall time 与合格异步 submit；记录真实残差、A/M 身份、iteration/work/resource/pacer telemetry；不推测 device time。 |
+| `ti.linalg.qualify_solve_plan(plan_or_factory, rhs, reference=..., ...)` | 为单系统或独立 batch plan 生成版本化 correctness/lifecycle/execution 证据。 | 区分 build/first/warm wall time 与合格异步 submit；记录真实残差、A/M 身份、iteration/work/resource/pacer telemetry；不推测 device time。 |
 | `summarize_solve_qualifications(reports)` | 从 detached report 构造确定性的 solver/backend/provider/policy 矩阵。 | schema-v1 JSON 字典；保留 check、计时 availability、归一化 work metric 和原始 telemetry。 |
-| `ti.linalg.experimental.PreconditionerPlan(target, action, method=..., behavior=..., selection=...).setup()` | 建立 fixed-linear 近似逆或有界 variable-linear action table 的 provenance/compatibility 生命周期。 | `fixed_linear` 的 `action` 是一个 operator；`variable_linear` 接受 1-32 个 operator sequence，并通过 `selection="cyclic"` 供 FGMRES 使用。CPU/CUDA/Vulkan；target 更新默认 stale；recordable fixed-linear action 可由 Graph PCG 消费，每张 ticket 会 pin 精确 approved target/action pair；variable table 在发布任何 generation 前会先验证全部 action。 |
+| `ti.linalg.PreconditionerPlan(target, action, method=..., behavior=..., selection=...).setup()` | 建立 fixed-linear 近似逆或有界 variable-linear action table 的 provenance/compatibility 生命周期。 | `fixed_linear` 的 `action` 是一个 operator；`variable_linear` 接受 1-32 个 operator sequence，并通过 `selection="cyclic"` 供 FGMRES 使用。CPU/CUDA/Vulkan；target 更新默认 stale；recordable fixed-linear action 可由 Graph PCG 消费，每张 ticket 会 pin 精确 approved target/action pair；variable table 在发布任何 generation 前会先验证全部 action。 |
 | `preconditioner.pin()` / `.apply(r, out=None, iteration=0)` / `.metadata` / `.statistics()` | pin 精确 target/action generation 并应用 native action。 | 无 Python hot-path callback；`iteration` 选择 variable-linear action。报告 build/accepted stamp、schedule update counter、generation publish/retire/release，以及 refresh operation/transfer/resource counter；solver telemetry 另行报告 action selection/wrap。 |
-| `ti.linalg.experimental.SolvePlan(operator, method=..., preconditioner=..., execution_policy=..., check_interval=..., restart=..., submission_workspace_lanes=1, submission_workspace_saturation="wait")` | 构造 persistent CG、PCG、MINRES、BiCGSTAB、restarted GMRES 或 FGMRES plan。 | CPU GMRES/FGMRES 支持兼容的 `f32/f64` host action；CUDA/Vulkan `f32` 支持 fixed stored 或 compiled provider。FGMRES 消费有限 variable-linear action table，持有 `restart` 个预条件 basis vector，并使用 direct native submission。submission workspace 选项只作用于缓存的 f32 CG/PCG `submit()` Graph。restart 可取 1 至 32 的整数；完整 provider/policy 矩阵见详细指南。 |
+| `ti.linalg.SolvePlan(operator, method=..., preconditioner=..., execution_policy=..., check_interval=..., restart=..., submission_workspace_lanes=1, submission_workspace_saturation="wait")` | 构造 persistent CG、PCG、MINRES、BiCGSTAB、restarted GMRES 或 FGMRES plan。 | CPU GMRES/FGMRES 支持兼容的 `f32/f64` host action；CUDA/Vulkan `f32` 支持 fixed stored 或 compiled provider。FGMRES 消费有限 variable-linear action table，持有 `restart` 个预条件 basis vector，并使用 direct native submission。submission workspace 选项只作用于缓存的 f32 CG/PCG `submit()` Graph。restart 可取 1 至 32 的整数；完整 provider/policy 矩阵见详细指南。 |
 | `plan.graph_action(rhs_arg, output_arg, initial_guess=..., name=...)` | 将完整 f32 CG/PCG 求解内联为 structured Graph action，并开放 device terminal resource。 | 要求可录制的 A 与可选 fixed-linear M；`action.allocate_terminal()` 提供显式 runtime packet；每个 compiled Graph instance 持有一个由 completion fence 保护的 workspace lane。 |
 | `action.statistics()` / `plan.graph_action_statistics()` | 把外层 Graph submission、已观察 ticket completion 与显式 terminal snapshot 归属到单个 action 或 plan 创建的全部 action。 | 不增加 device dispatch，也不隐式读回 terminal。只有 `terminal.snapshot()` 物化 packet 时才累计 iteration；nested packet 描述其最后一次 action invocation。 |
 | `plan.submit(rhs, initial_guess=None, out=None, pacer=None, lane=None, on_saturation="wait", telemetry=False, workspace_lane=None)` | 提交一次完整 solve 并返回 `SolvePlanSubmission`；GPU 接受与 `Graph.submit()` 相同的 `False`/`"summary"`/`"timestamps"`，`True` 兼容 timestamps。 | CUDA/Vulkan 要求 recordable f32 CG/PCG device-convergent plan，复用一个缓存 Graph/ticket，并只在 `result()` 物化 terminal；CPU 同步执行精确 native `solve()`，返回无 Graph telemetry 的 completed lane-0 submission。 |
@@ -4735,7 +4742,7 @@ operator API 另见[LinearOperator 与 SolvePlan](linear_operator.zh.md)。
 | `plan.submission_statistics()` | 查询缓存 submission variant、lane、bytes、调用、失败、telemetry request 与 terminal materialization。 | 无 initial 与显式 initial variant 是独立 Graph，因此有独立 lane pool。 |
 | `plan.solve(rhs, initial_guess=None, out=None)` | 返回 immutable `SolveResult`，包含 solution、真实 residual terminal state 与结构化 `breakdown_reason`。 | 一维 scalar ndarray 或受支持 dense field/view。满足资格的 recordable Graph Krylov 在 preamble/epilogue 直接绑定 compact/连续 Field operand，不产生独立 pack/unpack submission；其它 Field layout 使用可复用的 device pack/gather 与 unpack/scatter。迭代内部不转换；禁止 RHS/output alias。 |
 | `plan.execution_capabilities()` | 返回 backend/provider 执行策略矩阵、选定的默认 policy、自动 replay primitive 与结构化 unsupported reason。 | CUDA stored f32 CSR/BSR CG/PCG 默认自动升级 `bounded_convergent`。CUDA compiled-kernel f32 CG/PCG 与 compiled-Graph CG 把 `device_convergent` 报告为 `explicit_only`；recordable compiled-Graph PCG 自动选中。Vulkan recordable compiled-kernel CG/PCG 与 compiled-Graph PCG 自动选中，compiled-Graph CG 保持 explicit-only。直接请求不可用时失败且不做 fallback。 |
-| `ti.linalg.experimental.BatchedSolvePlan(operator, batch_size, independent_systems=True, ..., active_system_compaction=False)` | 在连续扁平分区上构造同构、相互独立的 f32 CG/PCG plan。 | CPU/CUDA/Vulkan；逐系统 tolerance、status 与 iteration count。recordable A/M 可显式选择 `device_convergent`；默认仍为 host-check 执行。active compaction 是显式 CUDA device-convergent recurrence-only 能力，不压缩 A/M provider apply。 |
+| `ti.linalg.BatchedSolvePlan(operator, batch_size, independent_systems=True, ..., active_system_compaction=False)` | 在连续扁平分区上构造同构、相互独立的 f32 CG/PCG plan。 | CPU/CUDA/Vulkan；逐系统 tolerance、status 与 iteration count。recordable A/M 可显式选择 `device_convergent`；默认仍为 host-check 执行。active compaction 是显式 CUDA device-convergent recurrence-only 能力，不压缩 A/M provider apply。 |
 | `batch_plan.solve(rhs_flat, initial_guess=None, out=None)` | 返回扁平 solution 与逐系统 immutable `BatchedSolveResult` tuple。 | 只表示 independent direct-sum system；不是 multi-RHS 或 block Krylov。 |
 | `batch_plan.submit(rhs_flat, initial_guess=None, out=None, pacer=None, lane=None, on_saturation='wait', telemetry=False)` | 提交一次 solve 并返回 `SolveSubmission`；GPU device-convergent 提交接受 `False`、`"summary"`、`"timestamps"` 或兼容 `True`。 | CUDA/Vulkan 的 `fixed_budget_masked` 或满足 recordable A/M 资格的 `device_convergent`；一个 plan-owned slot；可加入共享 `SubmissionPacer`；精确 generation 与 array 保留到 completion。device-convergent 使用一个 Graph ticket，并在 terminal materialization 时公开精确 stop counter。 |
 | `batch_plan.prepare_telemetry(mode)` | 为 cached batched Graph replay 物化并预热 telemetry，不执行 solve。 | 仅 CUDA/Vulkan `execution_policy="device_convergent"`；fixed-budget host-orchestrated submission 没有 Graph telemetry arena。 |
@@ -4815,6 +4822,8 @@ beta 为零时不读旧输出。alpha 为零仍检查乘积。`device_csr_residu
 
 `csr` 为行偏移、列号和值。以下普通入口使用相同的状态码和可选 `upstream_status`，
 输出与输入分离，失败时全输出清零。变换后的值复用原行偏移和列号，非活动尾部清零。
+这三种变换在调用时读取矩阵尺寸。同一数据类型、参数组合与执行方式下，
+更换行数、列数或存储容量可以复用已编译的内核。
 
 - `device_csr_diagonal(*csr, out, status, extent=nnz)` 提取方阵对角。缺项为零，重复项按存储顺序相加。
 - `device_csr_add_diagonal(*csr, delta, out, status, extent=nnz)` 将每行增量加到第一个对角槽。

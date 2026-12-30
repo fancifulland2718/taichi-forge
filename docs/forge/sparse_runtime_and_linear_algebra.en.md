@@ -199,12 +199,12 @@ the matrix exactly, and no implicit host fallback is performed.
 | `SparseBiCGSTAB` | Explicit nonsymmetric square matrix | Mutable CSR/CSC and fixed CSR/BSR, `f32/f64` | Unsupported | Unsupported |
 | `MatrixFreeCG` | SPD application operator | Field/kernel route | Field/kernel route | Available where the backend and dtype support the operator |
 | `MatrixFreeBICGSTAB` | Nonsymmetric application operator | Field/kernel route | Field/kernel route | Available where the backend and dtype support the operator |
-| `experimental.SolvePlan(method="cg")` | Trait-qualified SPD stored/kernel/Graph operator | Fixed CSR/BSR and compositions, `f32/f64`; compiled providers `f32` | Fixed CSR, compiled providers, and recordable compositions, `f32` | Fixed CSR/BSR, compiled providers, and recordable compositions, `f32` |
-| `experimental.SolvePlan(method="pcg")` | Trait-qualified SPD operator and preconditioner | CSR Jacobi, BSR block-Jacobi, or fixed-linear operator, `f32/f64` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` |
-| `experimental.SolvePlan(method="minres")` | Trait-qualified self-adjoint, nonsingular-in-use operator; SPD preconditioner when present | Identity, any compatible provider, `f32/f64` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` |
-| `experimental.SolvePlan(method="bicgstab")` | General square operator | Any supported experimental CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
-| `experimental.SolvePlan(method="gmres")` | General square operator; fixed restart 1–32 | Any supported experimental CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
-| `experimental.SolvePlan(method="fgmres")` | General square operator; finite cyclic variable-linear action table; fixed restart 1–32 | Compatible CPU A/actions, `f32/f64` | Compatible device-native A/actions, `f32` | Compatible device-native A/actions, `f32` |
+| `ti.linalg.SolvePlan(method="cg")` | Trait-qualified SPD stored/kernel/Graph operator | Fixed CSR/BSR and compositions, `f32/f64`; compiled providers `f32` | Fixed CSR, compiled providers, and recordable compositions, `f32` | Fixed CSR/BSR, compiled providers, and recordable compositions, `f32` |
+| `ti.linalg.SolvePlan(method="pcg")` | Trait-qualified SPD operator and preconditioner | CSR Jacobi, BSR block-Jacobi, or fixed-linear operator, `f32/f64` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` | CSR/BSR built-in or recordable compiled/composed A/M, `f32` |
+| `ti.linalg.SolvePlan(method="minres")` | Trait-qualified self-adjoint, nonsingular-in-use operator; SPD preconditioner when present | Identity, any compatible provider, `f32/f64` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` | Fixed CSR/BSR or compiled provider, with identity, built-in, or compatible fixed-linear preconditioning, `f32` |
+| `ti.linalg.SolvePlan(method="bicgstab")` | General square operator | Any supported experimental CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
+| `ti.linalg.SolvePlan(method="gmres")` | General square operator; fixed restart 1–32 | Any supported experimental CPU provider, `f32/f64` | Fixed CSR/BSR or compiled A/M, `f32` | Fixed CSR/BSR or compiled A/M, `f32` |
+| `ti.linalg.SolvePlan(method="fgmres")` | General square operator; finite cyclic variable-linear action table; fixed restart 1–32 | Compatible CPU A/actions, `f32/f64` | Compatible device-native A/actions, `f32` | Compatible device-native A/actions, `f32` |
 
 Taichi does not infer symmetry, definiteness, nullspaces, or conditioning from
 CSR/BSR shape. The caller owns those mathematical contracts.
@@ -222,7 +222,7 @@ CUDA and Vulkan lower `f32` scale/sum/composition when every child is a
 recordable provider, using persistent or Graph-owned device workspace. Other
 GPU compositions fail explicitly without a host fallback.
 
-`experimental.SolvePlan` retains solver workspace across RHS calls and returns
+`ti.linalg.SolvePlan` retains solver workspace across RHS calls and returns
 a `SolveResult` containing the solution and complete terminal state. CUDA and
 Vulkan support explicit 4- or 8-iteration host-check chunks for the
   short-recurrence solvers. Restarted GMRES and FGMRES instead observe at their selected
@@ -302,7 +302,7 @@ operator = ti.linalg.LinearOperator.from_sparse_matrix(
         singular=False,
     ),
 )
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="minres",
     max_iterations=300,
@@ -312,7 +312,7 @@ plan = ti.linalg.experimental.SolvePlan(
 result = plan.solve(rhs)
 ```
 
-The experimental route supports identity-preconditioned CPU `f32/f64` and
+`SolvePlan` supports identity-preconditioned CPU `f32/f64` and
 CUDA/Vulkan `f32`. CUDA/Vulkan fixed CSR/BSR may use the documented
 Jacobi/block-Jacobi options, and compatible device-native fixed-linear actions
 may be supplied as a `LinearOperator` or `PreconditionerPlan`. A preconditioner
@@ -336,7 +336,7 @@ For a runtime-bound fixed or compiled operator, use the provider-neutral plan:
 
 ```python
 operator = ti.linalg.LinearOperator.from_sparse_matrix(A)
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="bicgstab",
     preconditioner="identity",
@@ -363,7 +363,7 @@ Use restarted GMRES when a general square system needs an Arnoldi
 minimum-residual method rather than BiCGSTAB's short recurrence:
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="gmres",
     preconditioner=inverse_operator,
@@ -595,7 +595,7 @@ exclusive creation of compiled cache artifacts. See
 - Reuse direct symbolic analysis only while the complete compressed pattern is
   identical.
 - Vulkan does not provide the legacy stored sparse solver classes. For
-  provider-neutral `f32` MINRES or BiCGSTAB, use `experimental.SolvePlan`
+  provider-neutral `f32` MINRES or BiCGSTAB, use `ti.linalg.SolvePlan`
   with a supported fixed or compiled operator.
 - Measure payload, metadata, list/workspace, overlapping generations, and driver
   memory separately.

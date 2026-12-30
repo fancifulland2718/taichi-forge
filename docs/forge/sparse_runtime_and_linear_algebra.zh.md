@@ -451,12 +451,12 @@ BiCGSTAB 首步投影分母为零。MINRES 第一步的最小残差解仍是零�
 | `SparseBiCGSTAB` | 显式非对称 square matrix | mutable CSR/CSC 与 fixed CSR/BSR，`f32/f64` | 不支持 | 不支持 |
 | `MatrixFreeCG` | SPD 应用 operator | field/kernel 路径 | field/kernel 路径 | backend/dtype 支持该 operator 时可用 |
 | `MatrixFreeBICGSTAB` | 非对称应用 operator | field/kernel 路径 | field/kernel 路径 | backend/dtype 支持该 operator 时可用 |
-| `experimental.SolvePlan(method="cg")` | trait-qualified SPD stored/kernel/Graph operator | fixed CSR/BSR 与 composition，`f32/f64`；compiled provider 为 `f32` | fixed CSR、compiled provider 与 recordable composition，`f32` | fixed CSR/BSR、compiled provider 与 recordable composition，`f32` |
-| `experimental.SolvePlan(method="pcg")` | trait-qualified SPD operator 与 preconditioner | CSR Jacobi、BSR block-Jacobi 或 fixed-linear operator，`f32/f64` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` |
-| `experimental.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | identity、任意兼容 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
-| `experimental.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `experimental.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
-| `experimental.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 1–32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
+| `ti.linalg.SolvePlan(method="cg")` | trait-qualified SPD stored/kernel/Graph operator | fixed CSR/BSR 与 composition，`f32/f64`；compiled provider 为 `f32` | fixed CSR、compiled provider 与 recordable composition，`f32` | fixed CSR/BSR、compiled provider 与 recordable composition，`f32` |
+| `ti.linalg.SolvePlan(method="pcg")` | trait-qualified SPD operator 与 preconditioner | CSR Jacobi、BSR block-Jacobi 或 fixed-linear operator，`f32/f64` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` | CSR/BSR 内置项或 recordable compiled/composed A/M，`f32` |
+| `ti.linalg.SolvePlan(method="minres")` | trait-qualified self-adjoint、使用时 nonsingular 的 operator；若有 preconditioner 则必须 SPD | identity、任意兼容 provider，`f32/f64` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` | fixed CSR/BSR 或 compiled provider，支持 identity、内置项或兼容 fixed-linear preconditioning，`f32` |
+| `ti.linalg.SolvePlan(method="bicgstab")` | 一般 square operator | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
+| `ti.linalg.SolvePlan(method="gmres")` | 一般 square operator；fixed restart 1–32 | 任意受支持 experimental CPU provider，`f32/f64` | fixed CSR/BSR 或 compiled A/M，`f32` | fixed CSR/BSR 或 compiled A/M，`f32` |
+| `ti.linalg.SolvePlan(method="fgmres")` | 一般 square operator；有限 cyclic variable-linear action table；fixed restart 1–32 | 兼容 CPU A/actions，`f32/f64` | 兼容 device-native A/actions，`f32` | 兼容 device-native A/actions，`f32` |
 
 Taichi 不会从 CSR/BSR shape 推断 symmetry、definiteness、nullspace 或
 conditioning，这些数学合同由调用方负责。
@@ -472,7 +472,7 @@ CUDA/Vulkan 在所有 child 都是 recordable provider 时下放 `f32`
 scale/sum/composition，并使用持久或 Graph-owned device workspace；其他 GPU composition
 明确失败，不执行 host fallback。
 
-`experimental.SolvePlan` 跨 RHS 调用保留 solver workspace，并返回同时包含 solution 与
+`ti.linalg.SolvePlan` 跨 RHS 调用保留 solver workspace，并返回同时包含 solution 与
 完整 terminal state 的 `SolveResult`。CUDA/Vulkan 为 short-recurrence solver 支持显式的
   4 或 8 iteration host-check chunk；restarted GMRES 与 FGMRES 改在选定的 restart boundary
 （1 至 32）观察状态，Vulkan 还支持 fixed-budget masked execution。两个 GPU
@@ -546,7 +546,7 @@ operator = ti.linalg.LinearOperator.from_sparse_matrix(
         singular=False,
     ),
 )
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="minres",
     max_iterations=300,
@@ -556,7 +556,7 @@ plan = ti.linalg.experimental.SolvePlan(
 result = plan.solve(rhs)
 ```
 
-实验性路径支持 identity-preconditioned CPU `f32/f64` 与 CUDA/Vulkan `f32`。
+`SolvePlan` 支持 identity-preconditioned CPU `f32/f64` 与 CUDA/Vulkan `f32`。
 CUDA/Vulkan fixed CSR/BSR 可选择文档列出的 Jacobi/block-Jacobi，也可用
 `LinearOperator` 或 `PreconditionerPlan` 提供兼容的 device-native fixed-linear action；
 preconditioner 必须 SPD。该路径不提供 MINRES-QLP 或 minimum-length 语义，因此拒绝声明为
@@ -579,7 +579,7 @@ runtime-bound fixed 或 compiled operator 应使用 provider-neutral plan：
 
 ```python
 operator = ti.linalg.LinearOperator.from_sparse_matrix(A)
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="bicgstab",
     preconditioner="identity",
@@ -603,7 +603,7 @@ breakdown 仍可能发生，也不能据此认定 matrix 属于对称不定；�
 时，可使用 restarted GMRES：
 
 ```python
-plan = ti.linalg.experimental.SolvePlan(
+plan = ti.linalg.SolvePlan(
     operator,
     method="gmres",
     preconditioner=inverse_operator,
@@ -801,7 +801,7 @@ offline-cache metadata 现在由进程持有的 OS advisory lock 保护。持久
   `atol` 下限。
 - 只有完整 compressed pattern 相同时才复用 direct symbolic analysis。
 - Vulkan 不提供旧 stored sparse solver class。provider-neutral `f32` MINRES 应使用
-  `experimental.SolvePlan` 与受支持的 fixed 或 compiled operator；同一路径也提供
+  `ti.linalg.SolvePlan` 与受支持的 fixed 或 compiled operator；同一路径也提供
   provider-neutral `f32` BiCGSTAB。
 - 分别测量 payload、metadata、list/workspace、重叠 generation 和 driver memory。
 - `ti.reset()` 后重建所有 sparse runtime object。

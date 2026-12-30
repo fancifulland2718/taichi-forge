@@ -1037,7 +1037,7 @@ def _native_ad_grouped_reduce_backward(keys, values, output):
     _ad_native_accum(temp, values_grad, n)
 
 
-def experimental_transform(
+def transform(
     src,
     dst,
     *,
@@ -1048,7 +1048,7 @@ def experimental_transform(
 ):
     """Apply ``dst = src * scale + bias`` elementwise.
 
-    This is an experimental primitive. Contiguous ndarray inputs route to
+    Contiguous ndarray inputs route to
     backend native implementations when available: CUDA uses driver-level
     device API/PTX, Vulkan uses compute shaders, and CPU uses a host native
     loop. Field/SNode fallback stays in Forge kernels to preserve layout and
@@ -1070,7 +1070,7 @@ def experimental_transform(
             return workspace
 
     if _is_matrix_field(src) or _is_matrix_field(dst):
-        _check_matching_matrix_fields("experimental_transform()", src, dst)
+        _check_matching_matrix_fields("transform()", src, dst)
         n = _shape_numel(src)
         if workspace is None:
             workspace = _get_default_workspace(
@@ -1123,10 +1123,10 @@ def experimental_transform(
         return workspace
 
     if _is_struct_tensor_member_view(src) or _is_struct_tensor_member_view(dst):
-        _check_matching_struct_tensor_member_views("experimental_transform()", src, dst)
+        _check_matching_struct_tensor_member_views("transform()", src, dst)
         if _shape_tuple(src) != _shape_tuple(dst):
             raise ValueError(
-                "experimental_transform() source and destination shapes differ."
+                "transform() source and destination shapes differ."
         )
         n = _shape_numel(src)
         if workspace is None:
@@ -1259,7 +1259,7 @@ def experimental_transform(
         )
     if src.dtype not in (i32, f32):
         raise RuntimeError(
-            "experimental_transform() dense field values with this dtype "
+            "transform() dense field values with this dtype "
             "require an available native CPU/CUDA/Vulkan transform fast path."
         )
     if method in ("kernel", "field_kernel", "auto"):
@@ -1269,13 +1269,13 @@ def experimental_transform(
             )
         _transform_kernel(src, dst, scale, bias)
         return workspace
-    raise RuntimeError("experimental_transform() could not find an available backend.")
+    raise RuntimeError("transform() could not find an available backend.")
 
 
 def _experimental_indexed_copy(
     src, indices, dst, *, method, workspace, scatter, record_ad=False
 ):
-    op_name = "experimental_scatter()" if scatter else "experimental_gather()"
+    op_name = "scatter()" if scatter else "gather()"
 
     def record_native_ad():
         if record_ad and scatter:
@@ -1438,13 +1438,13 @@ def _experimental_indexed_copy(
         )
     if method in ("kernel", "field_kernel", "auto"):
         if _should_record_legacy_helper_fallback(method):
-            _record_legacy_helper_fallback(op_name, method, "field_kernel")
+            _record_legacy_helper_fallback("experimental_" + op_name, method, "field_kernel")
         _indexed_copy_kernel(src, indices, dst, scatter)
         return workspace
     raise RuntimeError(f"{op_name} could not find an available backend.")
 
 
-def experimental_gather(src, indices, dst, *, method="auto", workspace=None):
+def gather(src, indices, dst, *, method="auto", workspace=None):
     """Apply ``dst[i] = src[indices[i]]`` for 1D arrays.
 
     Indices must be valid. Native ndarray paths are provided for CUDA, Vulkan,
@@ -1470,7 +1470,7 @@ def experimental_gather(src, indices, dst, *, method="auto", workspace=None):
     )
 
 
-def experimental_scatter(src, indices, dst, *, method="auto", workspace=None):
+def scatter(src, indices, dst, *, method="auto", workspace=None):
     """Apply ``dst[indices[i]] = src[i]`` for 1D arrays.
 
     Indices must be valid and unique for deterministic native scatter. Duplicate
@@ -1586,7 +1586,7 @@ def _try_two_level_scatter_add(src, indices, dst, method, workspace, value_type)
     return True
 
 
-def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None):
+def scatter_add(src, indices, dst, *, method="auto", workspace=None):
     """Apply ``dst[indices[i]] += src[i]`` for 1D arrays.
 
     Invalid indices are ignored. Duplicate target indices are accumulated using
@@ -1616,16 +1616,16 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
 
     if _is_matrix_field(src) or _is_matrix_field(dst):
         _check_matching_matrix_fields(
-            "experimental_scatter_add()", src, dst, require_same_shape=False
+            "scatter_add()", src, dst, require_same_shape=False
         )
         if not (_is_1d(src) and _is_1d(indices) and _is_1d(dst)):
             raise ValueError(
-                "experimental_scatter_add() expects 1D source, indices, and "
+                "scatter_add() expects 1D source, indices, and "
                 "destination."
             )
         if src.shape[0] != indices.shape[0]:
             raise ValueError(
-                "experimental_scatter_add() expects source and indices sizes to match."
+                "scatter_add() expects source and indices sizes to match."
             )
         n = indices.shape[0]
         if workspace is None:
@@ -1677,11 +1677,11 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
 
     if _is_struct_tensor_member_view(src) or _is_struct_tensor_member_view(dst):
         _check_matching_struct_tensor_member_views(
-            "experimental_scatter_add()", src, dst
+            "scatter_add()", src, dst
         )
         if src.shape[0] != indices.shape[0]:
             raise ValueError(
-                "experimental_scatter_add() expects source and indices sizes to match."
+                "scatter_add() expects source and indices sizes to match."
             )
         if workspace is None:
             workspace = _get_default_workspace(
@@ -1774,7 +1774,7 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
         return workspace
     if method in ("two_level", "cuda_two_level", "vulkan_two_level", "cpu_two_level"):
         raise RuntimeError(
-            f"experimental_scatter_add() method='{method}' requires ndarray or "
+            f"scatter_add() method='{method}' requires ndarray or "
             "StructNdarray scalar member values, ti.ndarray i32 indices, and a "
             "native grouped-reduce plus add-merge backend for the current arch."
         )
@@ -1785,7 +1785,7 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
         return workspace
     if method == "cuda_device":
         raise RuntimeError(
-            "experimental_scatter_add() method='cuda_device' requires CUDA "
+            "scatter_add() method='cuda_device' requires CUDA "
             "ndarray or dense field inputs and CUDA toolkit scatter-add support."
         )
     if method in ("auto", "vulkan_native") and _try_vulkan_scatter_add(
@@ -1800,7 +1800,7 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
         return workspace
     if method == "vulkan_native":
         raise RuntimeError(
-            "experimental_scatter_add() method='vulkan_native' currently "
+            "scatter_add() method='vulkan_native' currently "
             "requires Vulkan ndarray or dense field inputs and an available native "
             "scatter-add shader for the value dtype."
         )
@@ -1811,12 +1811,12 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
         return workspace
     if method == "cpu_native":
         raise RuntimeError(
-            "experimental_scatter_add() method='cpu_native' requires CPU ndarray "
+            "scatter_add() method='cpu_native' requires CPU ndarray "
             "or dense field inputs and available native scatter-add support."
         )
     if _is_struct_scalar_member_view(src) or _is_struct_scalar_member_view(dst):
         raise RuntimeError(
-            "experimental_scatter_add() StructNdarray member views require an "
+            "scatter_add() StructNdarray member views require an "
             "available native ndarray backend; field/kernel fallback cannot "
             "consume strided member views."
         )
@@ -1827,7 +1827,7 @@ def experimental_scatter_add(src, indices, dst, *, method="auto", workspace=None
             )
         _scatter_add_kernel(src, indices, dst)
         return workspace
-    raise RuntimeError("experimental_scatter_add() could not find an available backend.")
+    raise RuntimeError("scatter_add() could not find an available backend.")
 
 
 def _stage_grouped_reduce_member_view(
@@ -1919,7 +1919,7 @@ def _try_vulkan_grouped_reduce_staged(
     return True
 
 
-def experimental_grouped_reduce(
+def grouped_reduce(
     keys, values, output, *, op="sum", method="auto", workspace=None, indices=None, extent=None
 ):
     """Reduce values into fixed groups selected by ``keys``.
@@ -1965,7 +1965,7 @@ def experimental_grouped_reduce(
 
     if _is_struct_tensor_member_view(keys):
         raise TypeError(
-            "experimental_grouped_reduce() keys must be scalar; use "
+            "grouped_reduce() keys must be scalar; use "
             "arr.field(..., component=...) for vector/matrix key members."
         )
     if _is_matrix_field(values) or _is_matrix_field(output):
@@ -1978,21 +1978,21 @@ def experimental_grouped_reduce(
                 f"grouped reduce op must be one of {sorted(_SUPPORTED_GROUPED_REDUCE_OPS)}."
             )
         _check_matching_matrix_fields(
-            "experimental_grouped_reduce()", values, output, require_same_shape=False
+            "grouped_reduce()", values, output, require_same_shape=False
         )
         if not (_is_1d(keys) and _is_1d(values) and _is_1d(output)):
             raise ValueError(
-                "experimental_grouped_reduce() expects 1D keys, values, and output."
+                "grouped_reduce() expects 1D keys, values, and output."
             )
         if keys.dtype != i32:
-            raise TypeError("experimental_grouped_reduce() currently expects ti.i32 keys.")
+            raise TypeError("grouped_reduce() currently expects ti.i32 keys.")
         if keys.shape[0] != values.shape[0]:
             raise ValueError(
-                "experimental_grouped_reduce() keys and values sizes must match."
+                "grouped_reduce() keys and values sizes must match."
             )
         if output.shape[0] <= 0:
             raise ValueError(
-                "experimental_grouped_reduce() output must contain at least one group."
+                "grouped_reduce() output must contain at least one group."
             )
         if workspace is not None and not isinstance(workspace, GroupedReduceWorkspace):
             raise TypeError("workspace must be a GroupedReduceWorkspace instance or None.")
@@ -2048,15 +2048,15 @@ def experimental_grouped_reduce(
         if workspace is not None and not isinstance(workspace, GroupedReduceWorkspace):
             raise TypeError("workspace must be a GroupedReduceWorkspace instance or None.")
         _check_matching_struct_tensor_member_views(
-            "experimental_grouped_reduce()", values, output
+            "grouped_reduce()", values, output
         )
         if keys.shape[0] != values.shape[0]:
             raise ValueError(
-                "experimental_grouped_reduce() keys and values sizes must match."
+                "grouped_reduce() keys and values sizes must match."
             )
         if output.shape[0] <= 0:
             raise ValueError(
-                "experimental_grouped_reduce() output must contain at least one group."
+                "grouped_reduce() output must contain at least one group."
             )
         if workspace is None:
             workspace = _get_default_workspace(
@@ -2190,12 +2190,12 @@ def experimental_grouped_reduce(
         return workspace
     if method in ("cuda_segmented", "cuda_two_level"):
         raise RuntimeError(
-            f"experimental_grouped_reduce() method='{method}' requires CUDA "
+            f"grouped_reduce() method='{method}' requires CUDA "
             "ndarray inputs and CUDA toolkit two-level grouped-reduce support."
         )
     if method == "cuda_device":
         raise RuntimeError(
-            "experimental_grouped_reduce() method='cuda_device' requires CUDA "
+            "grouped_reduce() method='cuda_device' requires CUDA "
             "ndarray or contiguous dense field inputs and CUDA toolkit "
             "grouped-reduce support."
         )
@@ -2225,12 +2225,12 @@ def experimental_grouped_reduce(
         return workspace
     if method in ("vulkan_segmented", "vulkan_two_level"):
         raise RuntimeError(
-            f"experimental_grouped_reduce() method='{method}' requires Vulkan "
+            f"grouped_reduce() method='{method}' requires Vulkan "
             "ndarray inputs and available native two-level grouped-reduce shaders."
         )
     if method == "vulkan_native":
         raise RuntimeError(
-            "experimental_grouped_reduce() method='vulkan_native' requires Vulkan "
+            "grouped_reduce() method='vulkan_native' requires Vulkan "
             "ndarray or contiguous dense field inputs and available native "
             "grouped-reduce shaders."
         )
@@ -2241,13 +2241,13 @@ def experimental_grouped_reduce(
         return workspace
     if method in ("cpu_native", "cpu_two_level"):
         raise RuntimeError(
-            f"experimental_grouped_reduce() method='{method}' requires CPU ndarray "
+            f"grouped_reduce() method='{method}' requires CPU ndarray "
             "or contiguous dense field inputs and available native grouped-reduce "
             "support."
         )
     if method in ("segmented", "two_level"):
         raise RuntimeError(
-            f"experimental_grouped_reduce() method='{method}' requires CUDA, "
+            f"grouped_reduce() method='{method}' requires CUDA, "
             "Vulkan, or CPU ndarray native grouped-reduce support."
         )
     if (
@@ -2256,14 +2256,14 @@ def experimental_grouped_reduce(
         or _is_struct_scalar_member_view(output)
     ):
         raise RuntimeError(
-            "experimental_grouped_reduce() StructNdarray member views require "
+            "grouped_reduce() StructNdarray member views require "
             "an available native ndarray backend; field/kernel fallback cannot "
             "consume strided member views."
         )
     if method in ("kernel", "field_kernel", "auto"):
         if values.dtype != i32:
             raise RuntimeError(
-                "experimental_grouped_reduce() field helper fallback currently "
+                "grouped_reduce() field helper fallback currently "
                 "supports only ti.i32 values; select a native dense field "
                 "backend for wider values."
             )
@@ -2273,4 +2273,12 @@ def experimental_grouped_reduce(
             )
         _grouped_reduce_kernel(keys, values, output)
         return workspace
-    raise RuntimeError("experimental_grouped_reduce() could not find an available backend.")
+    raise RuntimeError("grouped_reduce() could not find an available backend.")
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_transform = transform
+experimental_gather = gather
+experimental_scatter = scatter
+experimental_scatter_add = scatter_add
+experimental_grouped_reduce = grouped_reduce

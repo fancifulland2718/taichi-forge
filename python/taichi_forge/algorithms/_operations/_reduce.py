@@ -148,7 +148,7 @@ def _native_ad_reduce_backward(values, output):
 
 
 class ReduceWorkspace:
-    """Workspace for experimental reductions.
+    """Workspace for reductions.
 
     CUDA production paths use the Driver-only Forge provider. Explicit
     ``cuda_cub`` remains a Toolkit reference path.
@@ -353,10 +353,10 @@ def _check_reduce_request(values, output, op, method, workspace):
     if op not in _SUPPORTED_REDUCE_OPS:
         raise ValueError(f"reduce op must be one of {sorted(_SUPPORTED_REDUCE_OPS)}.")
     if not _is_1d(values):
-        raise ValueError("experimental_reduce() expects 1D values.")
+        raise ValueError("reduce() expects 1D values.")
     if values.shape[0] <= 0:
-        raise ValueError("experimental_reduce() expects at least one input item.")
-    _check_no_struct_numeric_payload("experimental_reduce()", values, output)
+        raise ValueError("reduce() expects at least one input item.")
+    _check_no_struct_numeric_payload("reduce()", values, output)
     values_is_view = _is_struct_scalar_member_view(values)
     output_is_view = _is_struct_scalar_member_view(output)
     values_view = _primitive_view(values)
@@ -387,14 +387,14 @@ def _check_reduce_request(values, output, op, method, workspace):
             or dense_native_view
         ):
             raise TypeError(
-                "experimental_reduce() ndarray mode currently supports ti.u32, "
+                "reduce() ndarray mode currently supports ti.u32, "
                 "ti.i32, ti.f32, ti.u64, ti.i64, and ti.f64."
             )
         raise TypeError(
-            "experimental_reduce() field mode currently supports ti.i32 and ti.f32."
+            "reduce() field mode currently supports ti.i32 and ti.f32."
         )
     if output.dtype != values.dtype:
-        raise TypeError("experimental_reduce() values and output dtype must match.")
+        raise TypeError("reduce() values and output dtype must match.")
     if (
         isinstance(values, Ndarray)
         or isinstance(output, Ndarray)
@@ -407,15 +407,15 @@ def _check_reduce_request(values, output, op, method, workspace):
             and not _is_opaque_raw_payload(output)
         ):
             raise TypeError(
-                "experimental_reduce() ndarray mode requires ti.ndarray or "
+                "reduce() ndarray mode requires ti.ndarray or "
                 "StructNdarray scalar member view values/output."
             )
         if not _is_1d(output) or output.shape[0] < 1:
-            raise ValueError("experimental_reduce() ndarray output must be shape >= 1.")
+            raise ValueError("reduce() ndarray output must be shape >= 1.")
     else:
         if not hasattr(output, "shape") or output.shape != ():
             raise TypeError(
-                "experimental_reduce() field mode requires a scalar ti.field output."
+                "reduce() field mode requires a scalar ti.field output."
             )
     if workspace is not None and not isinstance(workspace, ReduceWorkspace):
         raise TypeError("workspace must be a ReduceWorkspace instance or None.")
@@ -1011,10 +1011,10 @@ def argmax(values, output, indices, *, count=None):
     locate(values, output, indices, count, "max")
 
 
-def experimental_reduce(values, output, *, op="sum", method="auto", workspace=None):
+def reduce(values, output, *, op="sum", method="auto", workspace=None):
     """Reduce a 1D array into a scalar output.
 
-    This experimental primitive currently supports ``sum``, ``min``, and
+    This primitive supports ``sum``, ``min``, and
     ``max`` for u32/i32/f32/u64/i64/f64 ndarray values. CUDA uses the
     Driver-only Forge provider; ``cuda_cub`` is an explicit reference path.
     Vulkan ndarray input uses native
@@ -1040,15 +1040,15 @@ def experimental_reduce(values, output, *, op="sum", method="auto", workspace=No
 
     if _is_matrix_field(values) or _is_matrix_field(output):
         _check_matching_matrix_fields(
-            "experimental_reduce()", values, output, require_same_shape=False
+            "reduce()", values, output, require_same_shape=False
         )
         if not _is_1d(values):
-            raise ValueError("experimental_reduce() expects 1D values.")
+            raise ValueError("reduce() expects 1D values.")
         if values.shape[0] <= 0:
-            raise ValueError("experimental_reduce() expects at least one input item.")
+            raise ValueError("reduce() expects at least one input item.")
         if _shape_tuple(output) != ():
             raise TypeError(
-                "experimental_reduce() whole vector/matrix field output must "
+                "reduce() whole vector/matrix field output must "
                 "have scalar field shape=()."
             )
         if workspace is None:
@@ -1094,12 +1094,12 @@ def experimental_reduce(values, output, *, op="sum", method="auto", workspace=No
 
     if _is_struct_tensor_member_view(values) or _is_struct_tensor_member_view(output):
         _check_matching_struct_tensor_member_views(
-            "experimental_reduce()", values, output
+            "reduce()", values, output
         )
         if values.shape[0] <= 0:
-            raise ValueError("experimental_reduce() expects at least one input item.")
+            raise ValueError("reduce() expects at least one input item.")
         if output.shape[0] < 1:
-            raise ValueError("experimental_reduce() ndarray output must be shape >= 1.")
+            raise ValueError("reduce() ndarray output must be shape >= 1.")
         if workspace is None:
             workspace = _get_default_workspace(
                 "reduce",
@@ -1199,15 +1199,19 @@ def experimental_reduce(values, output, *, op="sum", method="auto", workspace=No
         )
     if isinstance(values, Ndarray) or _is_struct_scalar_member_view(values):
         raise RuntimeError(
-            "experimental_reduce() ndarray input is currently supported only "
+            "reduce() ndarray input is currently supported only "
             "by native CPU/CUDA/Vulkan reduce fast paths. Use a field input "
             "or an available native backend."
         )
     if values.dtype not in _REDUCE_FIELD_DTYPES:
         raise RuntimeError(
-            "experimental_reduce() dense field values with this dtype require "
+            "reduce() dense field values with this dtype require "
             "an available native CPU/CUDA/Vulkan reduce fast path."
         )
     if _should_record_legacy_helper_fallback(method):
         _record_legacy_helper_fallback("experimental_reduce()", method, "field_atomic")
     _reduce_field_atomic(values, output, op, workspace)
+
+
+# Compatibility names for existing imports and serialized references.
+experimental_reduce = reduce

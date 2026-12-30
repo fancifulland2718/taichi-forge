@@ -686,7 +686,7 @@ _CAPABILITIES = {
     ),
     "compact": _capability(
         "compact",
-        entry_points=("experimental_compact",),
+        entry_points=("compact", "experimental_compact"),
         dtypes=_SCALAR_DTYPES,
         storages=(
             "ndarray",
@@ -748,7 +748,7 @@ _CAPABILITIES = {
     ),
     "run_length_encode": _capability(
         "run_length_encode",
-        entry_points=("experimental_run_length_encode",),
+        entry_points=("run_length_encode", "experimental_run_length_encode"),
         dtypes=("i32", "u32", "i64", "u64"),
         storages=("ndarray", "dense_field"),
         operands=(
@@ -798,7 +798,7 @@ _CAPABILITIES = {
     ),
     "unique": _capability(
         "unique",
-        entry_points=("experimental_unique",),
+        entry_points=("unique", "experimental_unique"),
         dtypes=("i32", "u32", "i64", "u64"),
         storages=("ndarray", "dense_field"),
         operands=(
@@ -840,7 +840,7 @@ _CAPABILITIES = {
     ),
     "unique_by_key": _capability(
         "unique_by_key",
-        entry_points=("experimental_unique_by_key",),
+        entry_points=("unique_by_key", "experimental_unique_by_key"),
         dtypes=("i32", "u32", "i64", "u64"),
         storages=(
             "ndarray",
@@ -906,7 +906,7 @@ _CAPABILITIES = {
     ),
     "segmented_reduce": _capability(
         "segmented_reduce",
-        entry_points=("experimental_segmented_reduce",),
+        entry_points=("segmented_reduce", "experimental_segmented_reduce"),
         dtypes=_SCALAR_DTYPES,
         storages=("ndarray", "dense_field", "segmented_layout"),
         operands=(
@@ -959,7 +959,7 @@ _CAPABILITIES = {
     ),
     "segmented_scan": _capability(
         "segmented_scan",
-        entry_points=("experimental_segmented_scan",),
+        entry_points=("segmented_scan", "experimental_segmented_scan"),
         dtypes=_SCALAR_DTYPES,
         storages=("ndarray", "dense_field", "segmented_layout"),
         operands=(
@@ -1006,7 +1006,7 @@ _CAPABILITIES = {
     ),
     "reduce": _capability(
         "reduce",
-        entry_points=("experimental_reduce",),
+        entry_points=("reduce", "experimental_reduce"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1039,7 +1039,7 @@ _CAPABILITIES = {
     ),
     "histogram": _capability(
         "histogram",
-        entry_points=("experimental_histogram",),
+        entry_points=("histogram", "experimental_histogram"),
         dtypes=("i32", "u32", "i64"),
         storages=("ndarray", "dense_field", "struct_scalar_member"),
         operands=(
@@ -1070,7 +1070,7 @@ _CAPABILITIES = {
     ),
     "transform": _capability(
         "transform",
-        entry_points=("experimental_transform",),
+        entry_points=("transform", "experimental_transform"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1095,7 +1095,7 @@ _CAPABILITIES = {
     ),
     "gather": _capability(
         "gather",
-        entry_points=("experimental_gather",),
+        entry_points=("gather", "experimental_gather"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1128,7 +1128,7 @@ _CAPABILITIES = {
     ),
     "scatter": _capability(
         "scatter",
-        entry_points=("experimental_scatter",),
+        entry_points=("scatter", "experimental_scatter"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1161,7 +1161,7 @@ _CAPABILITIES = {
     ),
     "scatter_add": _capability(
         "scatter_add",
-        entry_points=("experimental_scatter_add",),
+        entry_points=("scatter_add", "experimental_scatter_add"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1202,7 +1202,7 @@ _CAPABILITIES = {
     ),
     "bucket_builder": _capability(
         "bucket_builder",
-        entry_points=("experimental_bucket_builder",),
+        entry_points=("bucket_builder", "experimental_bucket_builder"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(
@@ -1245,7 +1245,7 @@ _CAPABILITIES = {
     ),
     "grouped_reduce": _capability(
         "grouped_reduce",
-        entry_points=("experimental_grouped_reduce",),
+        entry_points=("grouped_reduce", "experimental_grouped_reduce"),
         dtypes=_SCALAR_DTYPES,
         storages=_NUMERIC_STORAGES,
         operands=(

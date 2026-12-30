@@ -28,6 +28,13 @@ vendor 库及 Vulkan shader 编译 addon 另有显式依赖。
 
 提交代码、验证候选 wheel 和选择 GPU 检查见[持续集成](continuous_integration.zh.md)。
 
+### Beta 阶段的接口标识
+
+`experimental` 用于已发布、仍有约定功能尚未实现的接口。实现完成后，即使验证还在进行，
+也按常规名称提供，并单独说明已经验证的后端、数据类型、执行方式和已知限制。
+使用前请核对[通用算法](native_algorithms.zh.md)和[求解计划](linear_operator.zh.md)的支持范围。
+为兼容旧代码保留的名称不代表当前实现的成熟度。
+
 ## 按任务选择入口
 
 | 任务 | 文档 |

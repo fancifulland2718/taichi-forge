@@ -1,9 +1,4 @@
-"""Experimental solver execution APIs.
-
-The runtime-bound operator model and its storage, composition, and
-qualification helpers are public from ``taichi_forge.linalg``. Persistent
-solver and preconditioner execution plans remain in this namespace.
-"""
+"""Compatibility imports for the solver execution APIs in ``taichi_forge.linalg``."""
 
 from taichi_forge.linalg._runtime import (
     BatchedSolvePlan,
