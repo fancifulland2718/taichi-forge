@@ -88,20 +88,7 @@ def _dense_native_bulk_host_copy_needs_sync():
     return impl.current_cfg().arch in (cuda, vulkan)
 
 
-def _dense_native_device_host_copy_requires_contiguous():
-    from taichi_forge.lang.misc import cuda, vulkan  # pylint: disable=C0415
-
-    return impl.current_cfg().arch in (cuda, vulkan)
-
-
-def _dense_native_uses_compiled_field_offsets():
-    from taichi_forge.lang.misc import vulkan  # pylint: disable=C0415
-
-    return impl.current_cfg().arch in (vulkan,)
-
-
-def _dense_native_root_child_ptr(field):
-    snode_ptr = field.snode.ptr
+def _dense_native_root_child_ptr(snode_ptr):
     parent_ptr = snode_ptr.parent
     if parent_ptr is None:
         return None, None
@@ -116,12 +103,16 @@ def _dense_native_root_child_ptr(field):
 
 
 def _dense_native_field_layout_supported(field):
+    return _dense_native_snode_layout_supported(field.snode, impl.current_cfg().arch)
+
+
+def _dense_native_snode_layout_supported(snode, arch):
     global _DENSE_NATIVE_LAYOUT_SUPPORT_CACHE_GENERATION  # pylint: disable=global-statement
 
-    if _dense_native_uses_compiled_field_offsets():
+    if arch == _ti_core.Arch.vulkan:
         return True
 
-    root_ptr, root_child_ptr = _dense_native_root_child_ptr(field)
+    root_ptr, root_child_ptr = _dense_native_root_child_ptr(snode.ptr)
     if root_ptr is None or root_child_ptr is None:
         return False
     generation = impl.runtime_generation()
@@ -149,10 +140,13 @@ def _dense_native_field_layout_supported(field):
 
 
 def _dense_native_field_is_contiguous(field, value_type):
+    return _dense_native_snode_is_contiguous(field.snode, value_type)
+
+
+def _dense_native_snode_is_contiguous(snode, value_type):
     item_bytes = _dense_value_type_size(value_type)
     if item_bytes == 0:
         return False
-    snode = field.snode
     parent = snode.parent()
     if parent is None:
         return False
@@ -609,17 +603,20 @@ class ScalarField(Field):
     @python_scope
     def to_numpy(self, dtype=None):
         """Converts this field to a `numpy.ndarray`."""
-        if self.parent()._snode.ptr.type == _ti_core.SNodeType.dynamic:
+        snode = self.snode
+        if snode.parent()._snode.ptr.type == _ti_core.SNodeType.dynamic:
             warn(
                 "You are trying to convert a dynamic snode to a numpy array, be aware that inactive items in the snode will be converted to zeros in the resulting array."
             )
         if dtype is None:
-            dtype = to_numpy_type(self.dtype)
+            dtype = to_numpy_type(snode._dtype)
         import numpy as np  # pylint: disable=C0415
 
-        arr = np.zeros(shape=self.shape, dtype=dtype)
-        if self._try_native_dense_to_numpy(arr):
+        arr = np.empty(shape=snode.shape, dtype=dtype)
+        if self._try_native_dense_to_numpy(arr, snode=snode):
             return arr
+        # The fallback iterates active cells only.
+        arr.fill(0)
         from taichi_forge._kernels import tensor_to_ext_arr  # pylint: disable=C0415
 
         tensor_to_ext_arr(self, arr)
@@ -667,88 +664,56 @@ class ScalarField(Field):
 
     @python_scope
     def _from_external_arr(self, arr):
-        if len(self.shape) != len(arr.shape):
-            raise ValueError(f"ti.field shape {self.shape} does not match" f" the numpy array shape {arr.shape}")
-        for i, _ in enumerate(self.shape):
-            if self.shape[i] != arr.shape[i]:
-                raise ValueError(f"ti.field shape {self.shape} does not match" f" the numpy array shape {arr.shape}")
-        if self._try_native_dense_from_numpy(arr):
+        snode = self.snode
+        shape = snode.shape
+        if shape != tuple(arr.shape):
+            raise ValueError(f"ti.field shape {shape} does not match the numpy array shape {arr.shape}")
+        if self._try_native_dense_from_numpy(arr, snode=snode):
             return
         from taichi_forge._kernels import ext_arr_to_tensor  # pylint: disable=C0415
 
         ext_arr_to_tensor(arr, self)
         taichi_forge.lang.runtime_ops.sync()
 
-    def _try_native_dense_from_numpy(self, arr):
+    def _try_native_dense_from_numpy(self, arr, *, snode=None, sync_before=True):
+        return self._try_native_dense_host_copy(arr, snode, upload=True, sync_before=sync_before)
+
+    def _try_native_dense_to_numpy(self, arr, *, snode=None, sync_before=True):
+        return self._try_native_dense_host_copy(arr, snode, upload=False, sync_before=sync_before)
+
+    def _try_native_dense_host_copy(self, arr, snode, *, upload, sync_before):
         if not hasattr(arr, "flags") or not arr.flags.c_contiguous:
             return False
-
-        if not _dense_native_bulk_arch_enabled():
+        # Reuse the checked leaf for this call only. Accessing its pointer
+        # still validates the runtime and tree lifetime after materialization.
+        runtime = impl.get_runtime()
+        arch = runtime.prog.config().arch
+        device = arch in (_ti_core.Arch.cuda, _ti_core.Arch.vulkan)
+        if not device and arch not in (_ti_core.Arch.x64, _ti_core.Arch.arm64):
             return False
-        value_type = _dense_host_copy_value_type(self.dtype)
-        if value_type is None:
+        if snode is None:
+            snode = self.snode
+        dtype = snode._dtype
+        value_type = _dense_host_copy_value_type(dtype)
+        if value_type is None or arr.dtype != to_numpy_type(dtype):
             return False
-        if (
-            _dense_native_device_host_copy_requires_contiguous()
-            and not _dense_native_field_is_contiguous(self, value_type)
-        ):
+        if device and not _dense_native_snode_is_contiguous(snode, value_type):
             return False
-        if not _dense_native_field_layout_supported(self):
+        if not _dense_native_snode_layout_supported(snode, arch):
             return False
-        if arr.dtype != to_numpy_type(self.dtype):
-            return False
-        prog = impl.get_runtime().prog
-        method = _dense_native_method_descriptor(prog, "copy_dense_field_from_host")
+        name = "copy_dense_field_from_host" if upload else "copy_dense_field_to_host"
+        method = _dense_native_method_descriptor(runtime.prog, name)
         if method is None:
             return False
-        impl.get_runtime().materialize()
-        if _dense_native_bulk_host_copy_needs_sync():
-            impl.get_runtime().sync()
+        runtime.materialize()
+        if sync_before and device:
+            runtime.sync()
         try:
-            method(prog, self.snode.ptr, arr, value_type, int(arr.size))
+            method(runtime.prog, snode.ptr, arr, value_type, int(arr.size))
         except RuntimeError as exc:
             message = str(exc)
-            if (
-                "Native dense field host copy" not in message
-                and "Native dense field path" not in message
-            ):
-                raise
-            return False
-        return True
-
-    def _try_native_dense_to_numpy(self, arr, *, sync_before=True):
-        if not hasattr(arr, "flags") or not arr.flags.c_contiguous:
-            return False
-
-        if not _dense_native_bulk_arch_enabled():
-            return False
-        value_type = _dense_host_copy_value_type(self.dtype)
-        if value_type is None:
-            return False
-        if (
-            _dense_native_device_host_copy_requires_contiguous()
-            and not _dense_native_field_is_contiguous(self, value_type)
-        ):
-            return False
-        if not _dense_native_field_layout_supported(self):
-            return False
-        if arr.dtype != to_numpy_type(self.dtype):
-            return False
-        prog = impl.get_runtime().prog
-        method = _dense_native_method_descriptor(prog, "copy_dense_field_to_host")
-        if method is None:
-            return False
-        impl.get_runtime().materialize()
-        if sync_before and _dense_native_bulk_host_copy_needs_sync():
-            impl.get_runtime().sync()
-        try:
-            method(prog, self.snode.ptr, arr, value_type, int(arr.size))
-        except RuntimeError as exc:
-            message = str(exc)
-            if (
-                "Native dense field host readback" not in message
-                and "Native dense field path" not in message
-            ):
+            unavailable = "Native dense field host copy" if upload else "Native dense field host readback"
+            if unavailable not in message and "Native dense field path" not in message:
                 raise
             return False
         return True

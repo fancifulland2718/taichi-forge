@@ -203,6 +203,73 @@ def test_matrix_field_dense_bulk_api_correctness(dtype, np_dtype):
     np.testing.assert_array_equal(x.to_numpy(), np.zeros((n, 2, 2), dtype=np_dtype))
 
 
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], offline_cache=False)
+def test_soa_field_host_transfers():
+    n = 256
+    tensor = ti.Matrix.field(2, 3, ti.f32, shape=n, layout=ti.Layout.SOA)
+    vector = ti.Vector.field(3, ti.i32, shape=n, layout=ti.Layout.SOA)
+    # Large planes use the bounded component path.
+    large = ti.Vector.field(3, ti.i32, shape=131072, layout=ti.Layout.SOA)
+
+    @ti.kernel
+    def overwrite():
+        for i in tensor:
+            tensor[i] = ti.Matrix.zero(ti.f32, 2, 3)
+
+    overwrite()
+    runtime = impl.get_runtime()
+    prog = runtime.prog
+    compiled = runtime.get_num_compiled_functions()
+    for field, src in (
+        (tensor, np.arange(n * 6, dtype=np.float32).reshape(n, 2, 3)[::-1]),
+        (vector, np.arange(n * 3, dtype=np.int32).reshape(n, 3, 1)),
+        (large, np.arange(131072 * 3, dtype=np.int32).reshape(-1, 3)),
+    ):
+        expected = src.copy()
+        before = prog._runtime_statistics_snapshot()
+        field.from_numpy(src)
+        after = prog._runtime_statistics_snapshot()
+        assert after["transfer"]["host_to_device_bytes"] - before["transfer"]["host_to_device_bytes"] == src.nbytes
+        if ti.cfg.arch in (ti.cuda, ti.vulkan):
+            assert after["synchronization"]["program_syncs"] - before["synchronization"]["program_syncs"] == 1
+        src.fill(-1)
+        out = field.to_numpy(keep_dims=field is vector)
+        np.testing.assert_array_equal(out, expected)
+        # Read a single component independently of the batched readback path.
+        lane = field.get_scalar_field(1, field.m - 1)
+        np.testing.assert_array_equal(lane.to_numpy(), expected.reshape(len(src), -1)[:, 2 * field.m - 1])
+    assert runtime.get_num_compiled_functions() == compiled
+
+
+@test_utils.test(arch=[ti.cuda, ti.vulkan], offline_cache=False)
+def test_soa_upload_rejects_nonadjacent_planes_before_writing():
+    field = ti.Vector.field(3, ti.i32, shape=256, layout=ti.Layout.SOA)
+    original = np.arange(768, dtype=np.int32).reshape(256, 3)
+    field.from_numpy(original)
+    prog = impl.get_runtime().prog
+    nodes = [field.get_scalar_field(i).snode.ptr for i in range(3)]
+    src = np.full((3, 256), -7, np.int32)
+    for invalid in (nodes[::-1], [nodes[0], nodes[1], nodes[1]], [nodes[0], nodes[2]]):
+        assert not prog._try_copy_dense_field_planes_from_host(invalid, src[:len(invalid)], 0, 256)
+    assert not prog._try_copy_dense_field_planes_from_host(nodes, src, 0, 255)
+    np.testing.assert_array_equal(field.to_numpy(), original)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], exclude=[(ti.vulkan, "Darwin")], offline_cache=False)
+def test_sparse_numpy_readback_keeps_inactive_elements_zero():
+    scalar = ti.field(ti.i32)
+    vector = ti.Vector.field(2, ti.i32)
+    ti.root.pointer(ti.i, 8).dense(ti.i, 4).place(scalar, vector)
+    scalar[9] = 7
+    vector[9] = [5, 3]
+    expected = np.zeros(32, np.int32)
+    expected[9] = 7
+    np.testing.assert_array_equal(scalar.to_numpy(), expected)
+    pair = np.zeros((32, 2), np.int32)
+    pair[9] = [5, 3]
+    np.testing.assert_array_equal(vector.to_numpy(), pair)
+
+
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], exclude=[(ti.vulkan, "Darwin")])
 def test_dense_from_numpy_after_sparse_snode_tree():
     n = 27
@@ -590,7 +657,7 @@ def test_matrix_mult_field():
         foo()
 
 
-@test_utils.test(exclude=[ti.x64, ti.arm64, ti.cuda])
+@test_utils.test(exclude=[ti.x64, ti.arm64, ti.cuda], vulkan_sparse_experimental=False)
 def test_sparse_not_supported():
     with pytest.raises(ti.TaichiRuntimeError, match="Pointer SNode is not supported on this backend."):
         ti.root.pointer(ti.i, 10)

@@ -25,7 +25,7 @@ from taichi_forge.lang.field import (
     _dense_host_copy_value_type,
     _dense_native_bulk_arch_enabled,
     _dense_native_bulk_host_copy_needs_sync,
-    _dense_native_field_layout_supported,
+    _dense_native_snode_layout_supported,
     _dense_native_method_descriptor,
     _dense_native_copy_ad_required,
     _dense_native_packed_plan,
@@ -1422,9 +1422,11 @@ class MatrixField(Field):
             dtype = to_numpy_type(self.dtype)
         as_vector = self.m == 1 and not keep_dims
         shape_ext = (self.n,) if as_vector else (self.n, self.m)
-        arr = np.zeros(self.shape + shape_ext, dtype=dtype)
+        arr = np.empty(self.shape + shape_ext, dtype=dtype)
         if self._try_native_dense_to_numpy(arr, as_vector):
             return arr
+        # A fallback after a partial component copy must also zero inactive cells.
+        arr.fill(0)
         from taichi_forge._kernels import matrix_to_ext_arr  # pylint: disable=C0415
 
         matrix_to_ext_arr(self, arr, as_vector)
@@ -1436,7 +1438,7 @@ class MatrixField(Field):
             return False
         if self._try_native_dense_packed_to_numpy(arr, as_vector):
             return True
-        if self._try_native_soa_to_numpy(arr, as_vector):
+        if self._try_native_soa_host_copy(arr, as_vector, upload=False):
             return True
         tmp = np.empty(self.shape, dtype=arr.dtype)
         for lane, (i, j) in enumerate(self._native_dense_component_indices(as_vector)):
@@ -1450,29 +1452,41 @@ class MatrixField(Field):
                 arr[..., i, j] = tmp
         return True
 
-    def _try_native_soa_to_numpy(self, arr, as_vector):
-        if (len(self.shape) != 1 or self.n * self.m <= 1 or not getattr(self, "_aot_tensor_soa", False)
-                or not _dense_native_bulk_host_copy_needs_sync() or not arr.flags.c_contiguous
-                or _dense_host_copy_value_type(self.dtype) is None):
-            return False
-        # Vulkan retains its staging allocation. Batch short planes where
-        # submission dominates, and keep large reads within one plane of scratch.
-        if impl.current_cfg().arch == ti_python_core.Arch.vulkan and arr.nbytes > 1 << 20:
+    def _try_native_soa_host_copy(self, arr, as_vector, *, upload):
+        if not getattr(self, "_aot_tensor_soa", False) or self.n * self.m <= 1:
             return False
         runtime = impl.get_runtime()
-        method = _dense_native_method_descriptor(runtime.prog, "_try_copy_dense_field_planes_to_host")
+        arch = runtime.prog.config().arch
+        if arch not in (ti_python_core.Arch.cuda, ti_python_core.Arch.vulkan):
+            return False
+        # Bound the extra host transpose and the retained Vulkan staging buffer.
+        if arr.nbytes > 1 << 20 and (upload or arch == ti_python_core.Arch.vulkan):
+            return False
+        shape = self.shape
+        lanes = (self.n,) if as_vector else (self.n, self.m)
+        if len(shape) != 1 or not shape[0] or arr.shape != shape + lanes or not arr.flags.c_contiguous:
+            return False
+        value_type = _dense_host_copy_value_type(self.dtype)
+        if value_type is None:
+            return False
+        name = "_try_copy_dense_field_planes_from_host" if upload else "_try_copy_dense_field_planes_to_host"
+        method = _dense_native_method_descriptor(runtime.prog, name)
         if method is None:
             return False
         runtime.materialize()
-        components = [self.get_scalar_field(i, j) for i, j in self._native_dense_component_indices(as_vector)]
-        if not all(_dense_native_field_layout_supported(field) for field in components):
+        nodes = [self.get_scalar_field(i, j).snode for i, j in self._native_dense_component_indices(as_vector)]
+        if not all(_dense_native_snode_layout_supported(node, arch) for node in nodes):
             return False
-        planes = np.empty((len(components), self.shape[0]), dtype=arr.dtype)
-        if not method(runtime.prog, [field.snode.ptr for field in components], planes, self.shape[0]):
+        records = arr.reshape(shape[0], -1)
+        if upload:
+            planes = np.ascontiguousarray(records.T)
+            runtime.sync()
+            return method(runtime.prog, [node.ptr for node in nodes], planes, value_type, shape[0])
+        planes = np.empty((len(nodes), shape[0]), dtype=arr.dtype)
+        if not method(runtime.prog, [node.ptr for node in nodes], planes, shape[0]):
             return False
-        output = arr.reshape(self.shape[0], -1)
         for lane, plane in enumerate(planes):
-            output[:, lane] = plane
+            records[:, lane] = plane
         return True
 
     def _try_native_dense_packed_to_numpy(self, arr, as_vector):
@@ -1507,15 +1521,16 @@ class MatrixField(Field):
             return False
         if self._try_native_dense_packed_from_numpy(arr, as_vector):
             return True
-        for i in range(self.n):
-            js = (0,) if as_vector else range(self.m)
-            for j in js:
-                component = arr[..., i] if as_vector else arr[..., i, j]
-                component = np.ascontiguousarray(component)
-                if not self.get_scalar_field(i, j)._try_native_dense_from_numpy(
-                    component
-                ):
-                    return False
+        if self._try_native_soa_host_copy(arr, as_vector, upload=True):
+            return True
+        # Each synchronous upload consumes its source before returning.
+        # Only the first lane needs to wait for the previous device producer.
+        for lane, (i, j) in enumerate(self._native_dense_component_indices(as_vector)):
+            component = arr[..., i] if as_vector else arr[..., i, j]
+            if not self.get_scalar_field(i, j)._try_native_dense_from_numpy(
+                np.ascontiguousarray(component), sync_before=lane == 0
+            ):
+                return False
         return True
 
     def _try_native_dense_packed_from_numpy(self, arr, as_vector):

@@ -36,6 +36,7 @@
 #include "taichi/program/cuda_cusparselt_capture.h"
 #include "taichi/program/cuda_cudss_capture.h"
 #include "taichi/runtime/cuda/cudss_plan.h"
+#include "taichi/program/execution/dense_field_planes.h"
 #include "taichi/program/extension.h"
 #include "taichi/program/kernel_compile_request.h"
 #include "taichi/program/ndarray.h"
@@ -418,6 +419,35 @@ void bind_cpu_scan_and_transfer(ProgramBinding &program) {
                                              value_type, n);
           },
           py::arg("src"), py::arg("dst"), py::arg("value_type"), py::arg("n"))
+      .def(
+          "_try_copy_dense_field_planes_from_host",
+          [](Program &program, const std::vector<SNode *> &planes,
+             py::array src, int value_type, std::size_t n) {
+            const auto arch = program.compile_config().arch;
+            if (arch != Arch::cuda && arch != Arch::vulkan) {
+              return false;
+            }
+            const char kind = src.dtype().kind();
+            if (!(src.flags() & py::array::c_style) ||
+                (kind != 'i' && kind != 'u' && kind != 'f')) {
+              throw py::value_error(
+                  "Dense field upload requires a contiguous numeric array");
+            }
+            auto info = src.request();
+            const auto bytes = checked_buffer_nbytes(
+                info, "Invalid dense field buffer", "Oversized dense field buffer");
+            py::gil_scoped_release release;
+            auto guard = program.acquire_runtime_resource_submission_guard();
+            if (!program_detail::dense_field_plane_span(program, planes, bytes, n)) {
+              return false;
+            }
+            // The validated span starts at the first scalar field. Reuse its
+            // synchronous upload and the existing Vulkan staging allocation.
+            program.copy_dense_field_from_host(
+                planes.front(), reinterpret_cast<std::uintptr_t>(info.ptr),
+                bytes, value_type, info.size);
+            return true;
+          })
       .def(
           "_try_copy_dense_field_planes_to_host",
           [](Program &program, const std::vector<SNode *> &planes,

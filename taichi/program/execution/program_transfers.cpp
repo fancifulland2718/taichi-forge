@@ -1,4 +1,5 @@
 #include "taichi/program/program.h"
+#include "taichi/program/execution/dense_field_planes.h"
 #include "taichi/rhi/host_transfer.h"
 #include "taichi/analysis/gather_snode_tree_dependencies.h"
 
@@ -2337,35 +2338,14 @@ bool Program::try_copy_dense_field_planes_to_host(
   }
   synchronize();
   auto guard = acquire_runtime_resource_submission_guard();
-  const auto plane_bytes = dst_bytes / planes.size();
-  DevicePtr first{};
-  for (std::size_t i = 0; i < planes.size(); ++i) {
-    SNode *leaf = planes[i];
-    if (!leaf || leaf->type != SNodeType::place || !leaf->parent ||
-        leaf->parent->type != SNodeType::dense || !leaf->parent->parent ||
-        leaf->parent->parent->type != SNodeType::root ||
-        leaf->num_active_indices != 1 || !leaf->dt->is<PrimitiveType>() ||
-        leaf->is_bit_level || leaf->dt != planes[0]->dt ||
-        leaf->get_total_num_elements_towards_root() != n) {
-      return false;
-    }
-    const std::size_t item_bytes = data_type_size(leaf->dt);
-    if (item_bytes < 4 || plane_bytes % item_bytes ||
-        plane_bytes / item_bytes != n ||
-        get_dense_field_stride(leaf, item_bytes) != item_bytes) {
-      return false;
-    }
-    const DevicePtr ptr = get_dense_field_device_ptr(leaf);
-    if (i == 0) {
-      first = ptr;
-    } else if (ptr.device != first.device || ptr.alloc_id != first.alloc_id ||
-               ptr.offset < first.offset || ptr.offset - first.offset != i * plane_bytes) {
-      return false;
-    }
+  const auto first =
+      program_detail::dense_field_plane_span(*this, planes, dst_bytes, n);
+  if (!first) {
+    return false;
   }
   ScopedRuntimeTransferStatistics transfer_statistics(
       this, RuntimeTransferKind::kDeviceToHost, dst_bytes);
-  read_dense_device_span_to_host(first, dst, dst_bytes);
+  read_dense_device_span_to_host(*first, dst, dst_bytes);
   return true;
 }
 
