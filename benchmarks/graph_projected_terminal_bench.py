@@ -83,7 +83,7 @@ def publish(step: S, predicate: S, sample: ti.types.ndarray(ti.f32, 0), states: 
 
 def record_solve(
     b, mode, size, budget, port, x, rhs, step, changed, predicate, *,
-    entry=start, check=check_change, maskable=False, group_size=1,
+    entry=start, check=check_change, maskable=False, group_size=1, chunk_size=None, first_chunk="auto",
 ):
     if group_size < 1 or (group_size != 1 and mode != "predicate"):
         raise ValueError("grouped sweeps require predicate mode and a positive group size")
@@ -122,13 +122,14 @@ def record_solve(
                     region.append(body)
             solve.while_loop(condition, region, predicate=predicate, control_inputs=(changed,),
                              carried_state=(x, changed), max_iterations=groups, counter=count, masked_execution=maskable,
+                             chunk_size=chunk_size, vulkan_first_chunk_strategy=first_chunk,
                              lowering_mode="portable" if mode == "portable" else "auto")
             for _ in range(tail):
                 solve.append(body)
     return solve
 
 
-def build(mode, size, loads, steps, budget, group_size=1):
+def build(mode, size, loads, steps, budget, group_size=1, chunk_size=None, first_chunk="auto"):
     args = {}
 
     def port(name, length=None, dtype=ti.i32):
@@ -140,7 +141,8 @@ def build(mode, size, loads, steps, budget, group_size=1):
     x, rhs = port("x", size, ti.f32), port("loads", len(loads), ti.f32)
     args["loads"].from_numpy(loads)
     args["step"].fill(0)
-    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate, group_size=group_size)
+    solve = record_solve(b, mode, size, budget, port, x, rhs, step, changed, predicate,
+                         group_size=group_size, chunk_size=chunk_size, first_chunk=first_chunk)
     b.append(solve)
     sample = port("sample", dtype=ti.f32)
     b.dispatch(sample_center, x, predicate, sample)
@@ -159,6 +161,8 @@ def main():
     parser.add_argument("--budget", type=int, default=6)
     parser.add_argument("--group-size", type=int, default=1,
                         help="Guard this many sweeps per outer predicate check")
+    parser.add_argument("--chunk-size", type=int, help="Outer groups per Vulkan control chunk (1 to 64)")
+    parser.add_argument("--first-chunk", choices=("auto", "compact", "coarse_conditional"), default="auto")
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--samples", type=int, default=64)
     parser.add_argument("--sync", action="store_true")
@@ -167,6 +171,14 @@ def main():
     a = parser.parse_args()
     if a.group_size < 1 or (a.group_size != 1 and a.mode != "predicate"):
         parser.error("--group-size must be positive and grouping requires predicate mode")
+    if a.chunk_size is not None or a.first_chunk != "auto":
+        if a.mode != "predicate" or a.arch != "vulkan" or a.sync:
+            parser.error("chunk options require asynchronous Vulkan predicate mode")
+        if a.chunk_size is not None and not 1 <= a.chunk_size <= 64:
+            parser.error("--chunk-size must be between 1 and 64")
+        groups = a.budget // min(a.group_size, max(1, a.budget))
+        if groups > 8 * (a.chunk_size or 64):
+            parser.error("Vulkan compound submission supports up to eight chunks")
     if a.mode == "portable":
         a.sync = True
     if min(a.samples, a.rounds, a.size) < 1 or a.size % 2 or a.budget < 0:
@@ -189,7 +201,7 @@ def main():
         assert values["solve"] == dict(step=step, predicate=refs[step % n][0][2], sample=centers[step % n])
 
     start_ns = perf_counter_ns()
-    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget, a.group_size)
+    graph, bound, args = build(a.mode, a.size, loads, steps, a.budget, a.group_size, a.chunk_size, a.first_chunk)
     ready = perf_counter_ns()
 
     def once():
@@ -201,7 +213,19 @@ def main():
     first = once()
     warm = perf_counter_ns()
     check(first, 0)
+    # Include every batch, including backpressure on a full replay ring.
+    # Take counter snapshots outside the timed region.
+    queue_start = _graph._queue_submission_snapshot()
+    waits_start = ti.runtime.stats().synchronization.backend_waits
     submit, tail, read, whole = measure_batches(a, graph, bound, once, check)
+    waits_end = ti.runtime.stats().synchronization.backend_waits
+    queue_end = _graph._queue_submission_snapshot()
+    batch_totals = {}
+    if waits_start is not None and waits_end is not None:
+        batch_totals["backend_waits"] = waits_end - waits_start
+    if queue_start and queue_end:
+        for key in ("queue_submit_calls", "submitted_command_buffers"):
+            batch_totals[key] = queue_end[key] - queue_start[key]
     m = graph.execution_stats().memory
     assert m.observation_host_readback_bytes == 16 * timed
     # Count control reads separately. Check that the complete numerical
@@ -235,6 +259,7 @@ def main():
     outer_budget = a.budget - a.budget % group
     outer_refs = refs if outer_budget == a.budget else [reference(load, a.size, outer_budget) for load in loads]
     counters = []
+    skipped_chunks = []
     for step in range(timed + n, steps):
         if a.sync:
             check(once(), step)
@@ -248,6 +273,7 @@ def main():
             assert region.logical_iterations == (sweeps + group - 1) // group
             assert region.terminal_predicate == still_active
             counters.append((region.logical_iterations, region.encoded_iterations))
+            skipped_chunks.append(region.coarse_skipped_chunk_count)
     assert args["step"][None] == steps and args["predicate"][None] == -1 and args["sample"][None] == -2.0
     np.testing.assert_array_equal(args["states"].to_numpy(), [refs[i % n][0][2] for i in range(steps)])
     np.testing.assert_array_equal(args["centers"].to_numpy(), [centers[i % n] for i in range(steps)])
@@ -259,7 +285,7 @@ def main():
                           inclusive_us=((warm - start_ns) / 1000 + whole.sum() * a.rounds) / timed,
                           known=m.persistent_bytes, slot_waits=m.observation_arena_waits,
                           storage_waits=m.internal_storage_waits, reads=reads.call_count, telemetry=counters,
-                          delivery=delivery,
+                          skipped_chunks=skipped_chunks, batch_totals=batch_totals, delivery=delivery,
                           exact=timed, display=a.samples, host=m.observation_host_readback_bytes)))
     graph.close()
 

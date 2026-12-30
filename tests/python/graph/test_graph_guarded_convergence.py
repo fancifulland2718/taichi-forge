@@ -1,14 +1,22 @@
 """Early exit for an already guarded iteration, with an exact logical budget."""
 
+import json
+from pathlib import Path
+import subprocess
+import sys
+
 import numpy as np
+import pytest
+
 import taichi_forge as ti
 from taichi_forge_runtime.aot import Runtime
 from tests import test_utils
 
 
+@pytest.mark.parametrize("budget,batch", [(11, 4), (96, 8)])
 @test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False, offline_cache=False)
-def test_guarded_convergence(tmp_path):
-    budget, batch = 11, 4
+def test_guarded_convergence(tmp_path, budget, batch):
+    chunked = ti.cfg.arch == ti.vulkan and budget == 96
     vector = ti.types.ndarray(ti.i32, 1)
 
     @ti.kernel
@@ -37,16 +45,21 @@ def test_guarded_convergence(tmp_path):
     for _ in range(batch):
         body.dispatch(advance, values, state)
     builder.while_loop(check, body, predicate=predicate, control_inputs=(state,),
-                       carried_state=(values, state), max_iterations=(budget + batch - 1) // batch)
+                       carried_state=(values, state), max_iterations=(budget + batch - 1) // batch,
+                       chunk_size=2 if chunked else None)
     graph = builder.compile()
     n = 257
 
     def exercise(args, write, run):
-        for peak in (0, 1, 4, 9, budget, budget + 3, 0):
+        for peak in (0, 1, batch, 2 * batch, 2 * batch + 1, budget, budget + 3, 0):
             start = np.arange(n, dtype=np.int32) % (peak + 1)
             write(args["values"], start)
             write(args["state"], np.array([0, np.count_nonzero(start)], np.int32))
-            run()
+            region = run()
+            if region is not None:
+                assert region.logical_iterations == (min(peak, budget) + batch - 1) // batch
+                assert region.encoded_iterations == budget // batch
+                assert region.terminal_predicate == int(peak > budget)
             expected = np.maximum(start - budget, 0)
             np.testing.assert_array_equal(args["values"].to_numpy(), expected)
             np.testing.assert_array_equal(args["state"].to_numpy(), [min(peak, budget), np.count_nonzero(expected)])
@@ -61,6 +74,11 @@ def test_guarded_convergence(tmp_path):
         def execute():
             if not native:
                 graph.run(bound)
+            elif chunked:
+                ticket = graph.submit(bound, observations=False, telemetry="summary")
+                ticket.wait()
+                region, = ticket.telemetry().regions
+                return region
             else:
                 graph.submit(bound, observations=False).wait()
 
@@ -81,3 +99,25 @@ def test_guarded_convergence(tmp_path):
                 runtime.wait()
 
             exercise(args, lambda a, x: a.write(x.tobytes()), replay)
+
+
+@test_utils.test(arch=ti.vulkan, debug=False, offline_cache=False)
+def test_compound_replay_saturation_submits_pending_prefix():
+    caps = ti.graph.structured_control_capabilities()["device_control"]
+    if not caps["compound_structured_submit"]:
+        pytest.skip(caps["structured_submit_reason"])
+
+    # Six chunks per submission compete for eight slots. With several
+    # outstanding submissions, the next slot may belong to the open batch.
+    # Bound the child process so a pending-fence wait cannot hang pytest.
+    bench = Path(__file__).resolve().parents[3] / "benchmarks" / "graph_projected_terminal_bench.py"
+    result = subprocess.run(
+        [sys.executable, str(bench), "--arch", "vulkan", "--schedule", "mixed",
+         "--budget", "97", "--group-size", "8", "--chunk-size", "2", "--samples", "32", "--rounds", "4"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(next(line for line in result.stdout.splitlines() if line.startswith('{"config":')))
+    assert report["exact"] == 129 and report["display"] == 32
+    assert report["reads"] == 0
+    assert report["telemetry"] and all(encoded == 12 for _, encoded in report["telemetry"])

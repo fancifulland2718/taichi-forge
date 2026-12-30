@@ -2930,8 +2930,10 @@ GfxRuntime::GraphReplayExecutable::acquire_ready_slot(
     // A compound structured submission can consume all fixed replay slots.
     // Waiting at the allocation boundary prevents a later invocation from
     // publishing a prefix of its chunks and then failing halfway through.
-    // Queue execution does not require host_api_mutex_, so the oldest
-    // round-robin slot can make progress while this host call is blocked.
+    // Key-based slot selection is not FIFO. The round-robin candidate can
+    // belong to the open batch, whose fence cannot signal until submitted.
+    // Flush only this prefix on saturation and leave the outer batch open.
+    device->get_compute_stream()->flush_submission_batch();
     auto &oldest = slots[next_slot];
     if (oldest.completion && oldest.completion->wait()) {
       for (int preference = 0; preference != 4; ++preference) {

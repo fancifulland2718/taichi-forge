@@ -370,6 +370,29 @@ and budget exhaustion. Check all outputs and include binding, submission,
 final waits and consumption. Vulkan may still encode the full budget.
 Keep the fixed graph available for small or frequently exhausted solves.
 
+Vulkan can finish the encoded budget with empty dispatches after convergence.
+The example below groups 96 sweeps into 12 groups, two groups per control
+chunk, followed by one separately guarded sweep. Convergence at sweep 16
+can report `[2, 12]` for groups entered and groups encoded. Skipping a whole
+chunk does not shorten the encoded budget. The separate diagnostic window
+also reports `skipped_chunks` for coarse conditional skips. Zero such skips
+still allows empty dispatches within a chunk.
+
+If a full replay ring requires a wait, the runtime submits the pending
+prefix before waiting and keeps the batch open for subsequent commands.
+The timed window reports available backend wait, queue submission and
+command buffer counts in `batch_totals`, including replay backpressure.
+
+```sh
+python benchmarks/graph_projected_terminal_bench.py --arch vulkan --mode predicate --budget 97 --group-size 8 --chunk-size 2 --schedule mixed
+```
+
+Use `--first-chunk coarse_conditional` to gate the first chunk too on devices
+with conditional rendering. Larger groups need more task packets per body.
+Smaller chunks can increase submission costs. Check compiled task counts
+against device limits and compare with default chunking, per-sweep checks
+and the fixed budget.
+
 ### Restoring a rejected trial
 
 If each row reads and writes only its own previous value, save that value on the first write and record independent error flags. After all rows have finished validation, restore the whole batch on device if any row failed. Only then publish the accepted count, rejection count and first rejected attempt. A missed display sample cannot change the starting state of the next trial.
