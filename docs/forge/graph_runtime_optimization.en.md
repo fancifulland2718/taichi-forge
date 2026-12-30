@@ -346,6 +346,17 @@ not a fixed speed threshold. `control_flow_stats()` and explicit trace/terminal
 observation describe logical progress; logical early exit alone does not prove
 that the device stopped issuing all encoded work.
 
+### Restoring a rejected trial
+
+If each row reads and writes only its own previous value, save that value on the first write and record independent error flags. After all rows have finished validation, restore the whole batch on device if any row failed. Only then publish the accepted count, rejection count and first rejected attempt. A missed display sample cannot change the starting state of the next trial.
+
+- The example uses separate error bits for negative and nonfinite values. On one Vulkan device, combining a floating-point comparison and an exponent test in a single logical OR missed a NaN produced by arithmetic. Test both computed and directly loaded exceptional values.
+- For a short recovery, use a parallel trial followed by `range(ti.select(rejected[None] != 0, n, 0))` in the same kernel. Clear the predicate before each trial. An empty range can still incur dispatch costs.
+- To select a sequence of kernels, dispatch the flag reset and parallel trial separately in the condition of `if_then_else`. Restore in the true branch and publish the result after the branch. Use `native_required` when device selection is mandatory. The portable CPU branch uses host selection.
+- For cross-row dependencies, snapshot the whole input first or write candidates to a separate buffer. Defer external publication, clock advances and irreversible history changes until acceptance. The model defines the state to restore and the diagnostic counters to retain. This handles explicit model rejections only. A kernel failure can leave a partial update.
+
+The [runnable example](../../benchmarks/graph_checked_update.py) compares exact host checks, a device-controlled range and a conditional graph. Run `python benchmarks/graph_checked_update.py cuda --every 8` to inject two consecutive rejections before every eighth accepted step. Use `--every 0` for a clean run. The first round includes initial compilation. Later rounds alternate order. Total time per accepted step includes graph construction for the round, allocation, uploads, all attempts, synchronization, final reads and closure. Measure each size and rejection rate separately.
+
 ### Dynamic frontiers and display sampling
 
 `benchmarks/graph_frontier_bench.py` cycles through empty, point, stripe,
