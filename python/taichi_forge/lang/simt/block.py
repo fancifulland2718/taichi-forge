@@ -3,6 +3,21 @@ from taichi_forge.lang import impl
 from taichi_forge.lang.expr import make_expr_group
 from taichi_forge.lang.util import taichi_scope
 
+_REDUCTIONS = ("reduce_add", "reduce_min", "reduce_max")
+
+
+def __dir__():
+    return sorted(set(globals()).union(_REDUCTIONS))
+
+
+def __getattr__(name):
+    # impl imports SharedArray before the @func decorator is available.
+    if name in _REDUCTIONS:
+        from . import _block_reduce
+
+        return getattr(_block_reduce, name)
+    raise AttributeError(name)
+
 
 def arch_uses_spv(arch):
     return arch == _ti_core.vulkan or arch == _ti_core.metal or arch == _ti_core.opengl or arch == _ti_core.dx11

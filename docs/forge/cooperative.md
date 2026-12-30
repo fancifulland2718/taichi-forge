@@ -1,5 +1,16 @@
 # Cooperative device algorithms
 
+* `ti.simt.block.reduce_add(value, block_dim, active=True)`, `reduce_min` and
+  `reduce_max` broadcast a componentwise reduction to every lane. Use finite
+  f32, f64 (where available) or i32 scalars and vectors. Cast before the call
+  to widen accumulation. Keep integer intermediates in range. The reduction
+  tree can round differently from a sequential sum.
+  Use exactly the same power of two in `ti.loop_config(block_dim=...)`.
+  Pad the range to full blocks and call uniformly. Pass a scalar mask for
+  inactive lanes, including the padding. An empty block yields zero for sum,
+  positive infinity for minimum and negative infinity for maximum (the
+  corresponding i32 extrema for integers). Finish consuming vector results
+  before another CPU workgroup barrier. No inter-block synchronization occurs.
 * `ti.algorithms.warp_sum(x, dtype=ti.f32, broadcast=True)` uses a fixed
   16, 8, 4, 2, 1 shuffle tree on a full CUDA warp. Choose f32 or i32 and
   pad tails with zeros. Every lane must participate. Set broadcast to
