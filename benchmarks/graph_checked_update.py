@@ -22,12 +22,7 @@ flag = ti.types.ndarray(ti.i32, 0)
 def try_row(x: ti.template(), commands: ti.template(), counts: ti.template(), rejected: ti.template(), i):
     change = ti.select(i == x.shape[0] - 1, commands[counts[0]], 1.0)
     after = x[i] + change
-    x[i] = after
-    # Keep independent reason bits for the domain check and the f32 exponent.
-    if after < 0:
-        ti.atomic_or(rejected[None], 1)
-    if not ti.math.isfinite(after):
-        ti.atomic_or(rejected[None], 2)
+    x[i], _ = ti.math.checked_update(x[i], after, 0., ti.math.inf, rejected)
 
 
 @ti.func
@@ -83,7 +78,7 @@ def finish(counts: history, rejected: flag):
     publish(counts, rejected)
 
 
-def build_graph():
+def build_graph(*, guarded_range=False):
     # A separate dispatch for each phase also allows Vulkan indirect branches.
     builder = ti.graph.GraphBuilder()
     arg = ti.graph.ArgKind.NDARRAY
@@ -92,6 +87,11 @@ def build_graph():
     commands = ti.graph.Arg(arg, "commands", ti.f32, ndim=1)
     counts = ti.graph.Arg(arg, "counts", ti.i32, ndim=1)
     rejected = ti.graph.Arg(arg, "rejected", ti.i32, ndim=0)
+    if guarded_range:
+        # Only the recovery range is conditional. A single graph dispatch
+        # can keep the predicate on device and the save next to its write.
+        builder.dispatch(range_step, x, saved, commands, counts, rejected)
+        return builder.compile(), ti.cfg.arch in (ti.cuda, ti.vulkan)
     condition, rollback = builder.create_sequential(), builder.create_sequential()
     condition.dispatch(clear, rejected)
     condition.dispatch(attempt, x, saved, commands, counts, rejected)
@@ -114,7 +114,9 @@ def workload(steps, every):
 
 def measure(size, commands, mode):
     start = perf_counter_ns()
-    graph, native = build_graph() if mode in ("branch", "bound") else (None, None)
+    graph, native = None, None
+    if mode in ("branch", "bound", "guarded"):
+        graph, native = build_graph(guarded_range=mode == "guarded")
     built = perf_counter_ns()
     try:
         result, history, prepared, issued, drained = run_steps(size, commands, mode, graph, native)
@@ -127,7 +129,8 @@ def measure(size, commands, mode):
     expected = [len(commands), accepted, len(failed), failed[0] + 1 if failed.size else 0]
     np.testing.assert_array_equal(history, expected)
     np.testing.assert_array_equal(result, np.full(size, accepted, np.float32))
-    return dict(mode=mode, device_branch=native, attempts=len(commands), accepted=accepted,
+    return dict(mode=mode, device_branch=False if mode == "guarded" else native,
+                attempts=len(commands), accepted=accepted,
                 backup_bytes=size * 4, build_us=(built - start) / 1e3, setup_us=(prepared - built) / 1e3,
                 issue_us=(issued - prepared) / 1e3, drain_read_us=(drained - issued) / 1e3,
                 close_us=(end - drained) / 1e3, us_per_accepted=(end - start) / (1e3 * accepted))
@@ -143,12 +146,12 @@ def run_steps(size, commands, mode, graph, native):
     counts.fill(0)
     inputs.from_numpy(commands)
     args = dict(x=x, saved=saved, commands=inputs, counts=counts, rejected=rejected)
-    if mode == "bound":
-        # Same graph and observations as branch. Include prebinding in setup.
+    if mode in ("bound", "guarded"):
+        # Include prebinding in setup for both graph representations.
         args = graph.bind(args)
     prepared = perf_counter_ns()
     for _ in commands:
-        if mode in ("branch", "bound"):
+        if graph is not None:
             if native:
                 graph.submit(args, observations=False)
             else:
@@ -181,7 +184,7 @@ def main():
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, debug=False)
     commands = workload(args.steps, args.every)
     print(json.dumps(vars(args)))
-    modes = ("host", "range", "branch", "bound")
+    modes = ("host", "range", "branch", "bound", "guarded")
     for r in range(args.rounds + 1):
         for mode in (reversed(modes) if r % 2 else modes):
             row = measure(args.size, commands, mode)

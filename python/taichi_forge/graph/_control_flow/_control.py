@@ -66,15 +66,24 @@ def _control_scalar_values(values, names, *, use_transfer_planner):
     # scalar i32 ndarray before any condition dispatch. Portable observation
     # therefore only performs the dynamic device read; repeating owner, dtype,
     # and shape validation in every loop/branch observation is redundant.
+    program = impl.get_runtime().prog
+    if len(values) == 1:
+        # Common if/switch and predicate-only while. Keep the same transfer
+        # path and its synchronization, avoiding per-value reshapes.
+        host = np.empty((), dtype=np.int32)
+        if use_transfer_planner:
+            program.copy_graph_observations_to_host([values[0].arr], [host])
+        else:
+            program.copy_ndarrays_to_host([values[0].arr], [host])
+        return (host.item(),), host.nbytes
     sources = [value.arr for value in values]
     hosts = [np.empty(shape=(), dtype=np.int32) for _ in values]
-    program = impl.get_runtime().prog
     if use_transfer_planner:
         program.copy_graph_observations_to_host(sources, hosts)
     else:
         program.copy_ndarrays_to_host(sources, hosts)
     return (
-        tuple(int(host.reshape(-1)[0]) for host in hosts),
+        tuple(host.item() for host in hosts),
         sum(host.nbytes for host in hosts),
     )
 

@@ -13,7 +13,7 @@ def test_consecutive_rejections_and_retry(tmp_path):
     # Cross a workgroup boundary. Only the final row fails, after all other
     # rows have also been modified. Each successful retry advances one step.
     n = 1025
-    for mode in ("host", "range", "branch", "bound"):
+    for mode in ("host", "range", "branch", "bound", "guarded"):
         result = measure(n, workload(4, 2), mode)
         assert result["attempts"] == 8 and result["accepted"] == 4
 
@@ -21,6 +21,11 @@ def test_consecutive_rejections_and_retry(tmp_path):
     try:
         module = ti.aot.Module()
         module.add_execution_plan("step", graph)
+        guarded, _ = build_graph(guarded_range=True)
+        try:
+            module.add_execution_plan("guarded", guarded)
+        finally:
+            guarded.close()
         module.add_kernel(range_step, name="range_step")
         module.save(str(tmp_path))
     finally:
@@ -50,5 +55,6 @@ def test_consecutive_rejections_and_retry(tmp_path):
 
         step = loaded.kernel("range_step")
         check(lambda: step(args["x"], args["saved"], args["commands"], args["counts"], args["rejected"]))
-        with loaded.execution_plan("step").prepare(loaded, args) as run:
-            check(run.run)
+        for name in ("step", "guarded"):
+            with loaded.execution_plan(name).prepare(loaded, args) as run:
+                check(run.run)

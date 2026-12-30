@@ -29,7 +29,7 @@ from taichi_forge.lang.ops import (
     tanh,
 )
 from taichi_forge.types import matrix, template, vector
-from taichi_forge.types.primitive_types import f32, f64, i64, u32, u64
+from taichi_forge.types.primitive_types import f32, f64, i32, i64, u32, u64
 
 from .rotation import rot_by_axis, rot_yaw_pitch_roll, rotation2d, rotation3d
 
@@ -688,14 +688,28 @@ def isfinite(x):
 
 
 @func
-def checked_update(previous, candidate, lower, upper):
+def checked_update(previous, candidate, lower, upper, rejected: template() = None):
     """Return (value, accepted) for one independent scalar or vector update.
 
     All components must be finite and inside the inclusive bounds. A failed
-    check preserves the complete previous value. The caller owns any global
-    rejection flag, checkpoint and rollback across rows.
+    check preserves the complete previous value. An optional scalar i32
+    rejected[None] accumulates out-of-bounds (1) and nonfinite (2) bits.
+    Clear it before the trial. The caller owns whole-step rollback.
     """
-    valid = isfinite(candidate) & (candidate >= lower) & (candidate <= upper)
+    magnitude, infinity = _magnitude_and_infinity_bits(candidate)
+    finite = magnitude < infinity
+    inside = (candidate >= lower) & (candidate <= upper)
+    valid = finite & inside
+    if static(rejected is not None):
+        # A NaN is unordered. Infinity can also violate a finite bound.
+        outside = (~inside) & (magnitude <= infinity)
+        reason = 0
+        if static(candidate.is_tensor()):
+            reason = ops.cast(outside.any(), i32) | (ops.cast(not finite.all(), i32) << 1)
+        else:
+            reason = ops.cast(outside, i32) | (ops.cast(not finite, i32) << 1)
+        if reason != 0:
+            ops.atomic_or(rejected[None], reason)
     if static(candidate.is_tensor()):
         accepted = valid.all()
         return ops.select(accepted, candidate, previous), accepted
@@ -722,13 +736,26 @@ def compensated_add(value, increment, remainder):
         value.element_type() == f32 and increment.element_type() == f32 and remainder.element_type() == f32,
         "compensated_add expects f32 inputs",
     )
-    delta = _rounded_f32(increment + remainder)
-    rounded = _rounded_f32(value + delta)
-    # FastTwoSum needs the larger magnitude first, independently per lane.
-    large = abs(value) >= abs(delta)
-    hi = ops.select(large, value, delta)
-    lo = ops.select(large, delta, value)
-    return rounded, lo - _rounded_f32(rounded - hi)
+    # Add the new increment before folding in the previous remainder.
+    # Otherwise a large reversing step can swallow the carry before the
+    # primary values cancel. FastTwoSum orders each vector lane separately.
+    large = abs(value) >= abs(increment)
+    hi = ops.select(large, value, increment)
+    lo = ops.select(large, increment, value)
+    if static(not impl.inside_portable_capture() and impl.current_cfg().arch in (_ti_core.x64, _ti_core.arm64)):
+        a, b = ops.cast(hi, f64), ops.cast(lo, f64)
+        carry = ops.cast(remainder, f64)
+        updated = ops.cast((a + b) + carry, f32)
+        # Opposite operands leave exactly the carry. Subtracting a tiny
+        # updated value from a first can otherwise count that carry twice.
+        rest = ops.cast(((a - ops.cast(updated, f64)) + b) + carry, f32)
+        cancel = (ops.bit_cast(value, u32) ^ ops.bit_cast(increment, u32)) == u32(0x80000000)
+        return ops.select(cancel, remainder, updated), ops.select(cancel, f32(0.), rest)
+    primary = _rounded_f32(value + increment)
+    error = _rounded_f32(lo - _rounded_f32(primary - hi))
+    tail = _rounded_f32(error + remainder)
+    updated = _rounded_f32(primary + tail)
+    return updated, tail - _rounded_f32(updated - primary)
 
 
 @func
