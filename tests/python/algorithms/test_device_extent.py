@@ -146,7 +146,11 @@ def test_device_extent_normalizes_existing_count_producer_without_readback():
 
     # Normalization is device work, not a transfer/readback or implicit sync.
     assert after_enqueue["transfer"] == before["transfer"]
-    assert after_enqueue["synchronization"] == before["synchronization"]
+    # Even an uncontended host lock can cross the periodic sampling boundary.
+    # Keep checking contention, wait times and all device synchronization counters.
+    for key, value in before["synchronization"].items():
+        if key != "backend_lock_samples":
+            assert after_enqueue["synchronization"][key] == value, key
     snapshot = extent.snapshot()
     assert snapshot.count == capacity
     assert snapshot.overflow
