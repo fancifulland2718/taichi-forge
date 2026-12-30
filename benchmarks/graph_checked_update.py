@@ -26,7 +26,7 @@ def try_row(x: ti.template(), commands: ti.template(), counts: ti.template(), re
     # Keep independent reason bits for the domain check and the f32 exponent.
     if after < 0:
         ti.atomic_or(rejected[None], 1)
-    if (ti.bit_cast(after, ti.i32) & 0x7f800000) == 0x7f800000:
+    if not ti.math.isfinite(after):
         ti.atomic_or(rejected[None], 2)
 
 
@@ -114,7 +114,7 @@ def workload(steps, every):
 
 def measure(size, commands, mode):
     start = perf_counter_ns()
-    graph, native = build_graph() if mode == "branch" else (None, None)
+    graph, native = build_graph() if mode in ("branch", "bound") else (None, None)
     built = perf_counter_ns()
     try:
         result, history, prepared, issued, drained = run_steps(size, commands, mode, graph, native)
@@ -143,9 +143,12 @@ def run_steps(size, commands, mode, graph, native):
     counts.fill(0)
     inputs.from_numpy(commands)
     args = dict(x=x, saved=saved, commands=inputs, counts=counts, rejected=rejected)
+    if mode == "bound":
+        # Same graph and observations as branch. Include prebinding in setup.
+        args = graph.bind(args)
     prepared = perf_counter_ns()
     for _ in commands:
-        if mode == "branch":
+        if mode in ("branch", "bound"):
             if native:
                 graph.submit(args, observations=False)
             else:
@@ -178,7 +181,7 @@ def main():
     ti.init(arch=getattr(ti, args.arch), enable_fallback=False, debug=False)
     commands = workload(args.steps, args.every)
     print(json.dumps(vars(args)))
-    modes = ("host", "range", "branch")
+    modes = ("host", "range", "branch", "bound")
     for r in range(args.rounds + 1):
         for mode in (reversed(modes) if r % 2 else modes):
             row = measure(args.size, commands, mode)

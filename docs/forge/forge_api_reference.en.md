@@ -2234,6 +2234,10 @@ waits for it or returns `None` on an empty queue. A full stream raises `BufferEr
 Consume a packet and retry the same step. Drain before closing or explicitly call
 `close(discard=True)`. Inspect `stats()` for delivery counts. See [batch readback](zero_copy_interop.en.md#latest-completed-batch-readback).
 
+Three to eight balanced scalar or short vector Field columns of one dtype can share one
+packet gather, including contiguous slices. Fixed row selections retain their requested
+order. A skipped observation must never suppress a required solver decision.
+
 ### `ti.interop.readback_batch(sources)`
 
 Capture compact ndarrays on the active Vulkan compute queue and return a
@@ -2423,6 +2427,22 @@ Limits:
   lifecycle-lock, backend materialization/synchronization/resource-release,
   executable-retirement, and kernel-definition-retirement scopes. They are
   diagnostic phase boundaries, not stable per-pass ABI names.
+
+### Compensated and checked updates in Taichi scope
+
+`x, carry = ti.math.compensated_add(x, dx, carry)` advances f32 scalars or vectors.
+Start with zero carry. Save, restore and reset it with its value. Each step rounds
+`dx + carry` to f32 and retains the rounding error from adding that increment to
+`x`. Use finite inputs and finite intermediate results. Device subnormal rules apply.
+
+`ti.math.isfinite(x)` classifies floating-point components by their exponent bits.
+`value, ok = ti.math.checked_update(previous, candidate, lower, upper)` accepts
+the entire scalar or vector only if every component is finite and in the closed
+interval. On rejection it returns the previous value. Save any associated carry
+only on acceptance. When rows depend on each other, use a separate snapshot and
+coordinate whole-step rollback explicitly.
+
+For uniform full-block sums and extrema see [cooperative algorithms](cooperative.md).
 
 ## `taichi_forge.runtime`
 
@@ -6572,12 +6592,13 @@ for the dense-group worst case.
 
 ### Grouped radius neighbors on device
 
-Ordinary `ti.geometry.device_radius` accepts an optional disjoint f64 vector
+`ti.geometry.device_radius` and `GraphBuilder.device_radius` accept an optional disjoint f64 vector
 `squared_distances` of neighbor capacity. Each edge receives its squared center
 distance in CSR order. Unused slots and failed frames receive positive infinity.
 This preserves the original membership and ordering. Both the ordinary call and
 `GraphBuilder.device_radius` accept
-`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`.
+`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False, squared_distances=None)`.
+Bind the output when exporting a plan. Consumers may reuse the rows and distances until inputs change.
 Each call rebuilds the nonperiodic CSR. Keep disjoint compact scalar ndarrays
 alive and unchanged while in flight. The plan fixes N > 0, D = 2 or 3, positive
 edge capacity C, cutoff and selection options.

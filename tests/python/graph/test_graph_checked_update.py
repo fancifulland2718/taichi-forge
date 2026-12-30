@@ -13,7 +13,7 @@ def test_consecutive_rejections_and_retry(tmp_path):
     # Cross a workgroup boundary. Only the final row fails, after all other
     # rows have also been modified. Each successful retry advances one step.
     n = 1025
-    for mode in ("host", "range", "branch"):
+    for mode in ("host", "range", "branch", "bound"):
         result = measure(n, workload(4, 2), mode)
         assert result["attempts"] == 8 and result["accepted"] == 4
 

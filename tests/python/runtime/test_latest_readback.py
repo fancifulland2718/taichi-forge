@@ -237,3 +237,30 @@ def test_preparation_error_keeps_previous_sample_and_allows_retry():
         assert stream.poll().values[0].item() == 9
         with pytest.raises(RuntimeError, match="closed"):
             stream.submit(before_capture=stream.close)
+
+
+@test_utils.test(arch=[ti.cpu, ti.cuda, ti.vulkan], debug=False)
+def test_contiguous_field_windows_share_a_packet():
+    position = ti.Vector.field(2, ti.f32, shape=512)
+    energy = ti.field(ti.f32, shape=500)
+    rows = np.arange(512, dtype=np.float32)
+    position.from_numpy(np.stack([rows, -rows], axis=1))
+    energy.from_numpy(rows[:500])
+    sources = [(position, slice(90, 218)), (energy, slice(-140, -10)), (position, slice(0, 128))]
+    with ti.interop.prepare_readback(sources, delivery="ordered") as stream:
+        assert len(stream._gathers) == len(stream._arrays) == 1
+        assert stream.stats()["packet_bytes"] == (128 * 4 + 130) * 4
+        assert stream.submit()
+        energy.fill(0)
+        assert stream.submit()
+        x, e, y = stream.wait_next().values
+        np.testing.assert_array_equal(x[:, 1], -rows[90:218])
+        np.testing.assert_array_equal(e, rows[360:490])
+        np.testing.assert_array_equal(y[:, 0], rows[:128])
+        np.testing.assert_array_equal(stream.wait_next().values[1], np.zeros(130))
+
+    # A strided selection still uses the general gather in the requested order.
+    strided = [*sources[:2], (position, slice(8, 1, -2))]
+    with ti.interop.prepare_readback(strided, delivery="ordered") as stream:
+        assert stream.submit()
+        np.testing.assert_array_equal(stream.wait_next().values[2][:, 0], [8, 6, 4, 2])

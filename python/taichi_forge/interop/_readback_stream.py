@@ -24,18 +24,23 @@ class ReadbackSnapshot(NamedTuple):
 
 
 def _field_batch(specs):
-    """Pack a short, balanced set of complete columns in one DSL loop."""
-    if not 3 <= len(specs) <= 8 or not all(isinstance(f, (ScalarField, MatrixField)) for f in specs):
+    """Pack balanced columns or contiguous windows in a single DSL loop."""
+    if not 3 <= len(specs) <= 8:
         return None
-    for field in specs:
+    columns = tuple(s if isinstance(s, tuple) else (s, None) for s in specs)
+    if not all(len(s) == 2 and isinstance(s[0], (ScalarField, MatrixField))
+               and (s[1] is None or isinstance(s[1], slice)) for s in columns):
+        return None
+    fields = tuple(field for field, _ in columns)
+    for field in fields:
         field._check_runtime()
     impl.get_runtime().materialize()
-    dtype = specs[0].dtype
+    dtype = fields[0].dtype
     scalar = np.dtype(to_numpy_type(dtype))
     spans = []
     layouts = []
     total = 0
-    for field in specs:
+    for field, rows in columns:
         if field.dtype != dtype or len(field.shape) != 1 or any(field.snode.ptr.offset):
             return None
         if isinstance(field, MatrixField):
@@ -44,10 +49,15 @@ def _field_batch(specs):
             width = field.n
         else:
             width = 0
-        length = field.shape[0]
+        start, length = 0, field.shape[0]
+        if rows is not None:
+            start, end, step = rows.indices(length)
+            if step != 1 or end <= start or end > 2**31 - 1:
+                return None
+            length = end - start
         shape = (length, width) if width else (length,)
         layouts.append((shape, scalar, total * scalar.itemsize))
-        spans.append((length, width, total))
+        spans.append((length, width, total, start))
         total += length * max(width, 1)
     extent = max(span[0] for span in spans)
     if extent > 2 * min(span[0] for span in spans) or not 0 < total * scalar.itemsize <= 0x7fffffff:
@@ -57,7 +67,8 @@ def _field_batch(specs):
 
     output = ScalarNdarray._private_scratch_storage(dtype, (total,))
     spans = tuple(spans)
-    return output, lambda: snapshot_field_batch(specs, spans, extent, output), layouts
+    serial = impl.current_cfg().arch in (core.Arch.x64, core.Arch.arm64) and extent <= 256
+    return output, lambda: snapshot_field_batch(fields, spans, extent, output, serial), layouts
 
 
 def _source(spec, position, cpu_rows):

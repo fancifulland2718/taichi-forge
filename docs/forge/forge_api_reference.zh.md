@@ -1828,6 +1828,9 @@ compact AOS typed-offset view。多个 view 共享一次 Graph access epoch。
 用 `stats()` 查看交付情况。
 详见[允许延迟的批量读回](zero_copy_interop.zh.md#允许延迟的批量读回)。
 
+同类型、长度接近的 3 至 8 列标量或短向量 Field 可以合并采集，支持连续切片。
+固定选行保持原顺序。依赖每一步结果的求解决策应独立执行，避免因观测跳帧而漏判。
+
 ### `ti.interop.readback_batch(sources)`
 
 在当前 Vulkan 计算队列上为一组紧密排列的 ndarray 创建快照，返回 `ReadbackTicket`。
@@ -1996,6 +1999,19 @@ prof.dump_chrome_trace("compile.json")
 - profiling 开启时，SNode tree add/destroy 会记录粗粒度 lifecycle-lock、backend
   materialization/synchronization/resource-release、executable retirement 与 kernel-definition
   retirement scope。它们是诊断阶段边界，不是稳定的 per-pass ABI 名称。
+
+### 核内补偿更新与受检写回
+
+`x, carry = ti.math.compensated_add(x, dx, carry)` 更新 f32 标量或向量。
+余量初值为零，与主值一同保存、恢复和重置。每步先将 `dx + carry` 舍入为 f32，
+再保留该增量加到 `x` 时的舍入误差。输入和中间结果应为有限值，次正规数行为遵循设备设置。
+
+`ti.math.isfinite(x)` 逐分量检查浮点指数位。
+`value, ok = ti.math.checked_update(previous, candidate, lower, upper)`
+在所有分量均有限且位于闭区间内时接受整个标量或向量。拒绝时返回原值。
+关联余量只在接受时更新。行间存在读写依赖时，调用方仍须单独保存快照并组织整步回滚。
+
+块内求和与极值见[协作计算](cooperative.md)。
 
 ## `taichi_forge.runtime`
 
@@ -5396,10 +5412,11 @@ CPU、CUDA 和 Vulkan 要求 f64 与 i64。Vulkan AOT 须声明 `spirv_has_float
 
 ### 设备端分组半径查邻
 
-普通调用 `ti.geometry.device_radius` 可传 `squared_distances`，使用独立的 f64 一维数组，
+`ti.geometry.device_radius` 和 `GraphBuilder.device_radius` 均可传 `squared_distances`，使用独立的 f64 一维数组，
 长度为邻居容量。每条边按原邻接顺序写入中心距平方。未用槽位及失败帧填正无穷。
 半径判定和排序保持不变。普通入口与 `GraphBuilder.device_radius` 的共用参数为
-`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False)`。
+`(positions, groups, sources, offsets, neighbors, status, workspace, *, extent, radius, radii=None, closed=True, unordered=False, squared_distances=None)`。
+导出执行计划时须绑定距离输出。输入保持不变时，多个算子可以复用同一批邻接行和距离。
 每次执行都从当前数据重建非周期 CSR。计划固定点数 N > 0、维度 D 为 2 或 3、正边容量 C、截断半径与筛选选项。
 使用互不重叠的紧凑标量 ndarray，单个数组字节数须在有符号 32 位范围内。执行期间保持资源存活，外部不得改写。
 
