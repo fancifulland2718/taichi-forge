@@ -851,6 +851,7 @@ def test_wheel_tools_invalidate_assembly_but_not_unified_definitions(tmp_path, m
 
 def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
     from taichi_forge_build import FrozenBuildCache
+    from taichi_forge_build._indexed import apply_updates, metadata_updates, write_index
 
     src = tmp_path / "src"
     src.mkdir()
@@ -858,8 +859,13 @@ def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
     loader.write_text("def read(): return 1")
     out = tmp_path / "definitions"
     out.mkdir()
-    manifest = out / "package.json"
-    manifest.write_text('{"base":{"sources":{}}}')
+    # Use the actual indexed provenance reader used by frozen builds.
+    def evidence(sources):
+        modules = {name: {"path": name + ".py"} for name in sources}
+        return dict(sources=sources, dependencies={"missing_modules": modules})
+
+    manifest = write_index(out, dict(module_roots=["model"], entries={}, **evidence({})),
+                           ["x64"], {"x64": []}, "0" * 64)
 
     def recipe(*extra):
         return FrozenBuildCache(tmp_path / "cache", inputs=[src, *extra], toolchain=[], settings="unit",
@@ -875,13 +881,13 @@ def test_wheel_source_edits_respect_definition_and_explicit_inputs(tmp_path):
     loader.write_text("def read(): return 2")
     # A newly imported module can become part of a subsequent full export.
     (src / "model.py").write_text("import loader")
-    manifest.write_text('{"base":{"sources":{"loader":"compiled"}}}')
+    apply_updates(out, metadata_updates(manifest, evidence({"loader": "compiled"})))
     active = recipe()
     assert not active.reuse(out)
     active.record(out)
     loader.write_text("def read(): return 3")
     assert not recipe().reuse(out)
-    manifest.write_text('{"base":{"sources":{}}}')
+    apply_updates(out, metadata_updates(manifest, evidence({})))
     explicit = recipe(loader)
     assert not explicit.reuse(out)
     explicit.record(out)

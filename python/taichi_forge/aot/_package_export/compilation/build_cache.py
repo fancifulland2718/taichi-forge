@@ -154,6 +154,7 @@ class _CaptureScope:
         self.configuration_key = configuration_key
         self._indices = {}
         self._field_digests = {}
+        self.native_miss = None
 
     def field_inputs(self, code):
         # Owner reads (including nested typed owners) go through _Capture.attribute.
@@ -454,6 +455,8 @@ class PackageBuildCache:
         self.single_entry_hits = 0
         self.entry_families = {}
         self.entry_family_hits = 0
+        self.capture_object_attempts = 0
+        self.capture_object_hits = 0
         self.capture_syntax = {}
         self.relinker = None
         self.recover_root = None
@@ -937,7 +940,7 @@ class PackageBuildCache:
                 return None
             candidates = ((symbol, record),)
         for symbol, record in candidates:
-            if symbol in module._exported_kernels:
+            if symbol in module._exported_kernels or record is scope.native_miss:
                 continue
             try:
                 # This small header only rejects candidates. On a hit (or with
@@ -1039,8 +1042,17 @@ class PackageBuildCache:
                 continue
             if relinked:
                 record = self._capture_record(scope.key, symbol, native, entry, facts)
-            elif not self._restore_native(module._aot_builder, symbol, native, tree_ids):
-                continue
+            else:
+                self.capture_object_attempts += 1
+                if not self._restore_native(module._aot_builder, symbol, native, tree_ids):
+                    # Family replay stops at its first miss. Discovery then
+                    # revisits that same record. Skip only an unchanged native
+                    # object in this scope, never a relocated or rebound one.
+                    if (cached_entry is not None and not tree_ids and not compilation.portable
+                            and record is records.get(symbol)):
+                        scope.native_miss = record
+                    continue
+                self.capture_object_hits += 1
             if self.relinker and (facts.get("typed_leaves") or facts.get("method_units")):
                 self.relinker.retain(json.loads(native), self.previous, self.call_offsets,
                                      restored_leaves=facts.get("typed_leaves", ()))

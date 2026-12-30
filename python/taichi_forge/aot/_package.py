@@ -2369,6 +2369,8 @@ def export_package(package, output, *, arch=None, caps=None, source_root=None, a
         result = _export_package(output, declarations, source_root, caps, artifact_format, compilation, cache, assets,
                                  log=log)
     if log:
+        if cache and cache.capture_object_attempts:
+            log.write(f"restored native capture objects: {cache.capture_object_hits}/{cache.capture_object_attempts}")
         log.finish()
     return manifest_for_files(result) if files_only else result
 

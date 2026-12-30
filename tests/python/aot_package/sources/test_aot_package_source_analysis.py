@@ -189,7 +189,7 @@ class Model:
 
 
 @test_utils.test(arch=ti.cpu, offline_cache=True)
-def test_package_cache_rejects_static_variants_before_decode(tmp_path, monkeypatch):
+def test_package_cache_rejects_static_variants_before_decode(tmp_path, monkeypatch, capsys):
     from taichi_forge.aot._package_export.compilation import capture_cache as _package_capture_cache
 
     ti.lang.impl.current_cfg().offline_cache_file_path = str(tmp_path / "native")
@@ -219,8 +219,14 @@ class Model:
         return thaw(facts, *args, **kwargs)
 
     monkeypatch.setattr(_package_capture_cache, "thaw", track)
-    for mode in ("indexed", "permissive", "legacy"):
+    for mode in ("family", "indexed", "permissive", "legacy", "missing_object"):
         history = json.loads(seed)
+        # A family receipt chooses the right symbol directly, even for
+        # permissive headers. Exercise the independent index without it.
+        if mode in ("indexed", "permissive", "legacy"):
+            history.pop("entry_families")
+        else:
+            assert history["entry_families"]
         bucket, = history["captures"].values()
         assert len(bucket) == 4
         # Visit the wrong branch first. A permissive or missing header must
@@ -235,9 +241,26 @@ class Model:
         Path(module.__file__).write_text(source + "\n# " + mode, encoding="utf8")
         decoded.clear()
         output = tmp_path / mode
-        ti.aot.export_package(module, output, artifact_format="bc", build_cache=cache)
-        if mode == "indexed":
+        with monkeypatch.context() as patch:
+            if mode == "missing_object":
+                from taichi_forge.aot._package_export.compilation.build_cache import PackageBuildCache
+
+                patch.setenv("TI_AOT_BUILD_LOG", "1")
+
+                attempted = []
+
+                def miss(self, builder, symbol, native, tree_ids=None):
+                    attempted.append(symbol)
+                    return False
+
+                patch.setattr(PackageBuildCache, "_restore_native", miss)
+            ti.aot.export_package(module, output, artifact_format="bc", build_cache=cache)
+        if mode == "missing_object":
+            assert len(attempted) == len(set(attempted)) == 4
+            assert "restored native capture objects: 0/4" in capsys.readouterr().err
+        if mode in ("family", "indexed", "missing_object"):
             assert len(decoded) == 4
+            assert sorted(values[0][1][1] for values in decoded) == [1, 2, 3, 4]
         else:
             assert len(decoded) > 4
         with Runtime("cpu") as runtime, load_package(runtime, output) as package:

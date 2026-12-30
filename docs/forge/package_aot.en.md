@@ -60,6 +60,16 @@ When switching configurations, retain a separate output directory for each one. 
 
 The producer keeps a complete current declaration file. When a new build is published, the index can store older declarations of at least 1 MiB as exact byte ranges from a retained file plus the remaining bytes, if this saves space. A whole-package hit does not expand them. The first edit after a switch can reconstruct a file and checks its digest against the receipt before reuse. A missing or damaged reference invalidates that shortcut. Before evicting a referenced file, the index restores any surviving records that depend directly on it. These files stay in the build cache.
 
+For native object reuse, keep both the offline cache and the local build
+receipts in private user directories. Changing `build_cache` alone does
+not move device objects. If other users can replace files through an ancestor
+directory, native reuse is refused and the producer recompiles missing code.
+A static family receipt selects objects directly. Without it, the producer
+checks candidate dependencies individually. For device-specific exports,
+`TI_AOT_BUILD_LOG=1` reports successful direct restores and attempts as
+`restored native capture objects`. Whole-package reuse and relinking are
+separate paths.
+
 Direct reuse assumes deterministic inputs from the source tree and active Forge toolchain. Keep the cache and output outside that tree. Use the explicit recipe below for additional configuration files, external installations or generators.
 
 The frozen cache ignores the scratch directory variables `TEMP`, `TMP` and `TMPDIR`, and the stream encoding `PYTHONIOENCODING`. Workers still inherit these settings. If your generator uses any of them to select content, include the values in the recipe's `settings` and declare the files it reads in `inputs`.
