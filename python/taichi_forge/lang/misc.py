@@ -387,7 +387,7 @@ def init(
     default_fp=None,
     default_ip=None,
     _test_mode=False,
-    enable_fallback=True,
+    enable_fallback=False,
     require_version=None,
     startup_profile=None,
     execution_mode=None,
@@ -399,6 +399,7 @@ def init(
     This should always be the entry point of your Taichi program. Most
     importantly, it sets the backend used throughout the program.
 
+    GPU selection tries the requested candidates without appending CPU by default.
     CPU execution defaults to ``fast_math=False`` after backend selection.
     Set ``fast_math=True`` to opt into relaxed floating-point transformations.
 

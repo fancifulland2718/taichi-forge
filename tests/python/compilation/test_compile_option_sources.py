@@ -86,3 +86,19 @@ def test_cpu_fast_math_accepts_explicit_policy(monkeypatch):
             assert core._get_compile_option_sources(cfg)["fast_math"] == "init_keyword"
     finally:
         ti.reset()
+
+
+def test_gpu_selection_stays_on_requested_devices(monkeypatch):
+    from taichi_forge.lang import misc
+
+    monkeypatch.delenv("TI_ARCH", raising=False)
+    monkeypatch.setattr(misc, "is_arch_supported", lambda arch: arch in (ti.metal, ti.cpu))
+    try:
+        ti.init(arch=[ti.cuda, ti.metal], _test_mode=True)
+        assert impl.default_cfg().arch == ti.metal
+        # An explicit CPU candidate remains available to the caller.
+        ti.init(arch=[ti.cuda, ti.cpu], _test_mode=True)
+        assert impl.default_cfg().arch == ti.cpu
+        assert impl.default_cfg().fast_math is False
+    finally:
+        ti.reset()
