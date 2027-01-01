@@ -269,6 +269,10 @@ timestep 仍受益于优化代码时，这比全局关闭更合适。
 - `use_fused_passes`、`vulkan_listgen_lite_barrier`、
   `vulkan_launch_buffer_pool` 等已删除/no-op 设置应直接从应用配置移除，不要维护
   按版本分支。
+- `ti.init()` 按最终选择的后端设置默认值。CPU 默认 `fast_math=False`，
+  便于用固定遍历顺序做数值参考。GPU 保持原默认值。显式 `fast_math` 优先于
+  `TI_FAST_MATH`，二者都优先于设备默认值。此设置不固定并行原子累加的执行顺序，
+  也不保证跨设备或编译器逐位相同。
 - `fast_math=True` 可能采用更快的浮点变换。若严格 IEEE 行为、异常值或紧密跨后端
   一致性比吞吐更重要，应关闭并重新测量。
 - 诊断展开导致的编译增长时优先使用警告。unroll/inline hard limit 仅供显式选择，默认

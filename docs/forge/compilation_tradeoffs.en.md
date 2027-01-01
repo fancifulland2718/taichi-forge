@@ -356,6 +356,11 @@ locally. The example only demonstrates tier overrides.
 - Remove retired/no-op settings such as `use_fused_passes`,
   `vulkan_listgen_lite_barrier`, and `vulkan_launch_buffer_pool` from
   application configuration instead of carrying version-specific branches.
+- `ti.init()` defaults to `fast_math=False` on CPU to support reference computations with a fixed traversal order.
+  GPU defaults are unchanged. Explicit `fast_math` takes precedence over
+  `TI_FAST_MATH`, and both override the device default. This setting neither
+  orders concurrent atomic additions nor guarantees bitwise equality across
+  devices or compiler versions.
 - `fast_math=True` may use faster floating-point transformations. Disable it
   when strict IEEE behavior, exceptional values, or tight cross-backend
   agreement is more important than throughput.

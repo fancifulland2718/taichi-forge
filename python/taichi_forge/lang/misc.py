@@ -399,6 +399,9 @@ def init(
     This should always be the entry point of your Taichi program. Most
     importantly, it sets the backend used throughout the program.
 
+    CPU execution defaults to ``fast_math=False`` after backend selection.
+    Set ``fast_math=True`` to opt into relaxed floating-point transformations.
+
     Reinitialization prepares the Python configuration before replacing the
     current runtime. A failure during that preparation leaves existing data
     and compiled calls usable. Successful initialization still resets them.
@@ -576,6 +579,11 @@ def init(
         _logging.info(f"Following TI_ARCH setting up for arch={env_arch}")
         arch = _ti_core.arch_from_name(env_arch)
     cfg.arch = adaptive_arch_select(arch, enable_fallback)
+    # Use CPU as the numerical reference.
+    # Consult the resolved option so explicit keywords and TI_FAST_MATH win.
+    if cfg.arch == cpu and _ti_core._get_compile_option_sources(cfg)["fast_math"] == "unspecified":
+        cfg.fast_math = False
+        _ti_core._set_compile_option_source(cfg, "fast_math", "derived")
     if not _test_mode:
         # This setter performs native bool conversion. Apply it only after
         # configuration preparation, but before retiring the live Program so

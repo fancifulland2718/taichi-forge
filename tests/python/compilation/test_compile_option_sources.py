@@ -37,3 +37,52 @@ def test_keyword_environment_precedence_preserves_false_and_zero(monkeypatch):
     for name in ("compile_tier", "llvm_opt_level", "full_simplify_global_iter_cap"):
         assert sources[name] == "environment"
     ti.reset()
+
+
+def test_fast_math_follows_selected_backend(monkeypatch):
+    from taichi_forge.lang import misc
+
+    monkeypatch.delenv("TI_FAST_MATH", raising=False)
+    monkeypatch.delenv("TI_ARCH", raising=False)
+    monkeypatch.setattr(misc, "is_arch_supported", lambda arch: arch == ti.cpu)
+    try:
+        for arch in (None, ti.cpu):
+            ti.init(arch=arch, _test_mode=True)
+            cfg = impl.default_cfg()
+            assert cfg.arch == ti.cpu
+            assert cfg.fast_math is False
+            assert core._get_compile_option_sources(cfg)["fast_math"] == "derived"
+
+        # Choose a GPU without creating a device. A previous CPU init must
+        # leave the original backend default and its provenance intact.
+        monkeypatch.setattr(misc, "is_arch_supported", lambda arch: True)
+        for arch in (ti.cuda, ti.vulkan):
+            ti.init(arch=arch, _test_mode=True)
+            cfg = impl.default_cfg()
+            assert cfg.arch == arch
+            assert cfg.fast_math is True
+            assert core._get_compile_option_sources(cfg)["fast_math"] == "unspecified"
+
+        monkeypatch.setenv("TI_ARCH", ti.cpu.name)
+        ti.init(_test_mode=True)
+        assert impl.default_cfg().arch == ti.cpu
+        assert impl.default_cfg().fast_math is False
+    finally:
+        ti.reset()
+
+
+def test_cpu_fast_math_accepts_explicit_policy(monkeypatch):
+    monkeypatch.delenv("TI_ARCH", raising=False)
+    try:
+        for enabled in (True, False):
+            monkeypatch.setenv("TI_FAST_MATH", str(int(enabled)))
+            ti.init(arch=ti.cpu, _test_mode=True)
+            cfg = impl.default_cfg()
+            assert cfg.fast_math is enabled
+            assert core._get_compile_option_sources(cfg)["fast_math"] == "environment"
+            ti.init(arch=ti.cpu, fast_math=not enabled, _test_mode=True)
+            cfg = impl.default_cfg()
+            assert cfg.fast_math is not enabled
+            assert core._get_compile_option_sources(cfg)["fast_math"] == "init_keyword"
+    finally:
+        ti.reset()
